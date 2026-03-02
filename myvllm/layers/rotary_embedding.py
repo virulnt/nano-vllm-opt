@@ -1,4 +1,4 @@
-from functools import lru_cache
+import math
 import torch
 from torch import nn
 
@@ -14,6 +14,28 @@ def apply_rotary_emb(
     return torch.cat((y1, y2), dim=-1).to(x.dtype)
 
 
+def _apply_llama3_scaling(inv_freq: torch.Tensor, rope_scaling: dict) -> torch.Tensor:
+    """Llama 3.x 的 NTK-by-parts RoPE 频率缩放，与 HF LlamaRotaryEmbedding 一致。
+
+    低频（长波长）分量整体除以 factor，高频分量保持不变，中间区间做平滑插值。
+    Llama-3.2 未加这段缩放会导致位置编码与官方权重不匹配、生成质量下降。
+    """
+    factor = rope_scaling["factor"]
+    low_freq_factor = rope_scaling["low_freq_factor"]
+    high_freq_factor = rope_scaling["high_freq_factor"]
+    old_context_len = rope_scaling["original_max_position_embeddings"]
+
+    low_freq_wavelen = old_context_len / low_freq_factor
+    high_freq_wavelen = old_context_len / high_freq_factor
+
+    wavelen = 2 * math.pi / inv_freq
+    inv_freq_llama = torch.where(wavelen > low_freq_wavelen, inv_freq / factor, inv_freq)
+    smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
+    smoothed = (1 - smooth) * inv_freq_llama / factor + smooth * inv_freq_llama
+    is_medium = (wavelen <= low_freq_wavelen) & (wavelen >= high_freq_wavelen)
+    return torch.where(is_medium, smoothed, inv_freq_llama)
+
+
 class RotaryEmbedding(nn.Module):
 
     def __init__(
@@ -22,11 +44,14 @@ class RotaryEmbedding(nn.Module):
         rotary_dim: int,
         max_position_embeddings: int,
         base: float,
+        rope_scaling: dict | None = None,
     ) -> None:
         super().__init__()
         self.head_size = head_size
         assert rotary_dim == head_size
         inv_freq = 1.0 / (base**(torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
+        if rope_scaling and rope_scaling.get("rope_type") in ("llama3", "llama3.1"):
+            inv_freq = _apply_llama3_scaling(inv_freq, rope_scaling)
         t = torch.arange(max_position_embeddings, dtype=torch.float)
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
         cos = freqs.cos()
@@ -48,12 +73,25 @@ class RotaryEmbedding(nn.Module):
         return query, key
 
 
-@lru_cache(1)
+# rope_scaling 是 dict（不可 hash），无法直接用 functools.lru_cache，改用手写缓存。
+# 缓存的意义：多层若参数相同则复用同一份 cos_sin_cache buffer，省显存。
+_rope_cache: dict = {}
+
+
 def get_rope(
     head_size: int,
     rotary_dim: int,
     max_position: int,
     base: float,
+    rope_scaling: dict | None = None,
 ):
-    rotary_emb = RotaryEmbedding(head_size, rotary_dim, max_position, base)
-    return rotary_emb
+    key = (
+        head_size,
+        rotary_dim,
+        max_position,
+        base,
+        tuple(sorted(rope_scaling.items())) if rope_scaling else None,
+    )
+    if key not in _rope_cache:
+        _rope_cache[key] = RotaryEmbedding(head_size, rotary_dim, max_position, base, rope_scaling)
+    return _rope_cache[key]
