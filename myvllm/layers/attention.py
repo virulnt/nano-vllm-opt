@@ -4,7 +4,18 @@ import triton
 import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from myvllm.kernels.triton_attn import paged_decode_triton
 from myvllm.utils.context import get_context
+
+# decode 后端开关，由 ModelRunner 依据 Config.attention_backend 设置。
+# 用模块级全局而非构造参数，避免把 config 穿透到每个模型的 Attention 构造处。
+_ATTENTION_BACKEND = "flash_attn"
+
+
+def set_attention_backend(backend: str):
+    global _ATTENTION_BACKEND
+    assert backend in ("flash_attn", "triton")
+    _ATTENTION_BACKEND = backend
 
 
 @triton.jit
@@ -69,7 +80,14 @@ class Attention(nn.Module):
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         else:    # decode
-            o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables, 
-                                        softmax_scale=self.scale, causal=True)
+            if _ATTENTION_BACKEND == "triton":
+                # 自研分页 kernel：q/输出为 (batch, num_heads, head_dim)，
+                # 无 host 同步，可被 CUDA graph 捕获
+                o = paged_decode_triton(q, k_cache, v_cache,
+                                        context.block_tables, context.context_lens,
+                                        scale=self.scale)
+            else:
+                o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
+                                            cache_seqlens=context.context_lens, block_table=context.block_tables,
+                                            softmax_scale=self.scale, causal=True)
         return o
