@@ -1,0 +1,289 @@
+"""Varlen prefill attention（自研 Triton，单 kernel 双特化）。
+
+- varlen_prefill_triton:       连续 varlen K/V（普通 prefill、warmup）
+- paged_prefill_triton:        K/V 从分页 KV cache 经 block_table 读取（prefix cache 命中）
+- reference_prefill_attention: PyTorch 参考实现，测试用
+
+两个入口共用 _varlen_prefill_kernel，PAGED: tl.constexpr 编译期特化，
+online softmax / GQA / causal mask 主体只写一份。
+causal 语义与 flash_attn_varlen_func 一致：query 局部位置 i 的绝对位置是
+cached_len + i（cached_len = seqlen_k - seqlen_q），只可见 key 位置 j <= cached_len + i。
+"""
+import torch
+import triton
+import triton.language as tl
+
+
+# tile 尺寸：网格搜索（BM∈{32,64,128}×BN∈{32,64,128}×num_warps∈{2,4,8}×
+# num_stages∈{2,3,4}，Qwen3-0.6B 形状 nq=16/nkv=8/hd=128）选出的最优组合，
+# 较之前的 64×64/w4/s2 在各 batch/seqlen 下一致提速 35-40%；
+# BLOCK_N 仍整除 kvcache_block_size(256)，保证分页路径一个 tile 不跨物理页
+BLOCK_M = 128
+BLOCK_N = 64
+NUM_WARPS = 8
+NUM_STAGES = 2
+
+
+@triton.jit
+def _varlen_prefill_kernel(
+    Q_ptr, K_ptr, V_ptr, Out_ptr,
+    CuSeqlensQ_ptr, CuSeqlensK_ptr,
+    BlockTable_ptr,
+    # Q strides: (total_q, num_q_heads, head_dim)
+    stride_qt, stride_qh, stride_qd,
+    # K strides: PAGED=False → (total_k, num_kv_heads, head_dim)，stride_kb 传 0 不用
+    #            PAGED=True  → cache (num_blocks, block_size, num_kv_heads, head_dim)
+    stride_kb, stride_kn, stride_kh, stride_kd,
+    stride_vb, stride_vn, stride_vh, stride_vd,
+    # Out strides: 同 Q
+    stride_ot, stride_oh, stride_od,
+    # block table 行 stride: (num_seqs, max_blocks)，PAGED=False 传 0
+    stride_btb,
+    # 运行时标量
+    num_kv_heads,
+    num_q_heads,
+    scale,
+    # 编译期常量
+    BLOCK_SIZE: tl.constexpr,   # KV cache 物理块大小（PAGED=False 时不参与寻址）
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGED: tl.constexpr,
+):
+    """
+    Grid: (cdiv(max_seqlen_q, BM), num_seqs, num_q_heads)
+    每个 program 处理一个 (Q 块, 序列, Q 头)。
+    PAGED 只改变 K/V 寻址：逻辑 key 位置经 block table 翻译到物理块；
+    BN 整除 BLOCK_SIZE 且 start_n 按 BN 步进 => 每 tile 落在同一物理块，
+    一次标量查表即可，加载仍是合并访存（与 _paged_decode_attn_kernel 同思路）。
+    """
+    block_m_idx = tl.program_id(0)
+    seq_idx     = tl.program_id(1)
+    q_head_idx  = tl.program_id(2)
+    kv_head_idx = q_head_idx * num_kv_heads // num_q_heads
+
+    q_start  = tl.load(CuSeqlensQ_ptr + seq_idx)
+    seqlen_q = tl.load(CuSeqlensQ_ptr + seq_idx + 1) - q_start
+    if block_m_idx * BM >= seqlen_q:    # 本序列没有这么多 Q 块（grid 按 max_seqlen_q 铺）
+        return
+    k_start  = tl.load(CuSeqlensK_ptr + seq_idx)
+    seqlen_k = tl.load(CuSeqlensK_ptr + seq_idx + 1) - k_start
+    cached_len = seqlen_k - seqlen_q    # prefix cache 命中长度，无缓存时为 0
+
+    offs_m = block_m_idx * BM + tl.arange(0, BM)
+    offs_d = tl.arange(0, HEAD_DIM)
+    mask_m = offs_m < seqlen_q
+
+    q_ptrs = (Q_ptr + (q_start + offs_m[:, None]) * stride_qt
+              + q_head_idx * stride_qh + offs_d[None, :] * stride_qd)
+    q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
+
+    m_i = tl.full([BM], -1e38, dtype=tl.float32)
+    l_i = tl.zeros([BM], dtype=tl.float32)
+    acc = tl.zeros([BM, HEAD_DIM], dtype=tl.float32)
+
+    bt_base = BlockTable_ptr + seq_idx * stride_btb
+
+    # causal 上界：本 Q 块最后一行可见的 key 数，跳过对角线右侧的整 tile
+    hi = tl.minimum(seqlen_k, cached_len + block_m_idx * BM + BM)
+    for start_n in range(0, hi, BN):
+        offs_n = start_n + tl.arange(0, BN)
+        mask_n = offs_n < seqlen_k
+        if PAGED:
+            # 逻辑块号 → 物理块号（int64 防 phys_block * stride_kb 溢出 int32）
+            phys_block = tl.load(bt_base + start_n // BLOCK_SIZE).to(tl.int64)
+            in_block = start_n % BLOCK_SIZE + tl.arange(0, BN)
+            k_row = phys_block * stride_kb + in_block * stride_kn
+            v_row = phys_block * stride_vb + in_block * stride_vn
+        else:
+            # K/V 可能是 fused qkv 的切片视图（token stride 不同，如 RoPE 后的
+            # 连续 K 配上仍为切片的 V），必须各用各的 stride 寻址
+            k_row = (k_start + offs_n) * stride_kn
+            v_row = (k_start + offs_n) * stride_vn
+
+        k_ptrs = K_ptr + k_row[:, None] + kv_head_idx * stride_kh + offs_d[None, :] * stride_kd
+        k_blk = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)          # (BN, HEAD_DIM)
+
+        qk = tl.dot(q, tl.trans(k_blk)) * scale                           # fp32 (BM, BN)
+        visible = (cached_len + offs_m[:, None]) >= offs_n[None, :]
+        qk = tl.where(visible & mask_n[None, :], qk, -1e38)
+
+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.exp(m_i - m_new)
+        p     = tl.exp(qk - m_new[:, None])
+        acc   = acc * alpha[:, None]
+
+        v_ptrs = V_ptr + v_row[:, None] + kv_head_idx * stride_vh + offs_d[None, :] * stride_vd
+        v_blk = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
+        acc += tl.dot(p.to(v_blk.dtype), v_blk)
+
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_new
+
+    out = acc / l_i[:, None]
+    o_ptrs = (Out_ptr + (q_start + offs_m[:, None]) * stride_ot
+              + q_head_idx * stride_oh + offs_d[None, :] * stride_od)
+    tl.store(o_ptrs, out.to(Out_ptr.dtype.element_ty), mask=mask_m[:, None])
+
+
+def _check_prefill_args(q, num_kv_heads):
+    _, num_q_heads, head_dim = q.shape
+    assert head_dim & (head_dim - 1) == 0, f"head_dim 必须是 2 的幂，收到 {head_dim}"
+    assert num_q_heads % num_kv_heads == 0, "num_q_heads 必须是 num_kv_heads 的整数倍"
+    assert q.dtype in (torch.float16, torch.bfloat16), f"仅支持 fp16/bf16，收到 {q.dtype}"
+
+
+def varlen_prefill_triton(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """
+    连续 K/V 的 varlen prefill（普通 prefill、warmup 路径）。
+
+    Args:
+        q:   (total_q, num_q_heads, head_dim)，fp16/bf16
+        k/v: (total_k, num_kv_heads, head_dim)；无缓存时 total_k == total_q
+        cu_seqlens_q / cu_seqlens_k: (num_seqs+1,) int32
+        max_seqlen_q: batch 内最长 Q 长度（决定 grid，engine context 已有）
+        scale: 默认 head_dim ** -0.5
+
+    Returns:
+        out: (total_q, num_q_heads, head_dim)，与 q 同 dtype
+    """
+    total_q, num_q_heads, head_dim = q.shape
+    _, num_kv_heads, _ = k.shape
+    _check_prefill_args(q, num_kv_heads)
+    if scale is None:
+        scale = head_dim ** -0.5
+
+    num_seqs = cu_seqlens_q.numel() - 1
+    out  = torch.empty_like(q)
+    grid = (triton.cdiv(max_seqlen_q, BLOCK_M), num_seqs, num_q_heads)
+
+    _varlen_prefill_kernel[grid](
+        q, k, v, out,
+        cu_seqlens_q, cu_seqlens_k,
+        cu_seqlens_q,    # 占位指针，PAGED=False 分支被编译期裁剪，不会读取
+        q.stride(0), q.stride(1), q.stride(2),
+        0, k.stride(0), k.stride(1), k.stride(2),
+        0, v.stride(0), v.stride(1), v.stride(2),
+        out.stride(0), out.stride(1), out.stride(2),
+        0,
+        num_kv_heads, num_q_heads, scale,
+        BLOCK_SIZE=256,
+        BM=BLOCK_M, BN=BLOCK_N,
+        HEAD_DIM=head_dim,
+        PAGED=False,
+        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+    )
+    return out
+
+
+def paged_prefill_triton(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """
+    prefix-cache 命中时的 prefill：K/V 全量（cached+new）已在分页 cache 中
+    （store_kvcache 先把新 token 写入），经 block_table 寻址读取。
+
+    Args:
+        q:            (total_q, num_q_heads, head_dim)，仅新 token
+        k_cache:      (num_blocks, block_size, num_kv_heads, head_dim)
+        v_cache:      同上
+        block_tables: (num_seqs, max_blocks) int32，-1 padding
+        cu_seqlens_q: (num_seqs+1,) int32，新 token 前缀和
+        cu_seqlens_k: (num_seqs+1,) int32，cached+new 全量前缀和
+        max_seqlen_q: batch 内最长新 token 数
+        scale:        默认 head_dim ** -0.5
+
+    Returns:
+        out: (total_q, num_q_heads, head_dim)，与 q 同 dtype
+    """
+    total_q, num_q_heads, head_dim = q.shape
+    num_blocks, block_size, num_kv_heads, _ = k_cache.shape
+    _check_prefill_args(q, num_kv_heads)
+    assert block_tables.stride(1) == 1, "block_tables 需按行连续"
+    assert block_size % BLOCK_N == 0, \
+        f"block_size({block_size}) 必须是 BLOCK_N({BLOCK_N}) 的整数倍"
+    if scale is None:
+        scale = head_dim ** -0.5
+
+    num_seqs = cu_seqlens_q.numel() - 1
+    out  = torch.empty_like(q)
+    grid = (triton.cdiv(max_seqlen_q, BLOCK_M), num_seqs, num_q_heads)
+
+    _varlen_prefill_kernel[grid](
+        q, k_cache, v_cache, out,
+        cu_seqlens_q, cu_seqlens_k,
+        block_tables,
+        q.stride(0), q.stride(1), q.stride(2),
+        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
+        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
+        out.stride(0), out.stride(1), out.stride(2),
+        block_tables.stride(0),
+        num_kv_heads, num_q_heads, scale,
+        BLOCK_SIZE=block_size,
+        BM=BLOCK_M, BN=BLOCK_N,
+        HEAD_DIM=head_dim,
+        PAGED=True,
+        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+    )
+    return out
+
+
+def reference_prefill_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """
+    PyTorch 参考实现（fp32 计算），逐序列循环，仅测试用。
+
+    Args:
+        q:            (total_q, num_q_heads, head_dim)
+        k/v:          (total_k, num_kv_heads, head_dim)，每序列为 cached+new 全量
+        cu_seqlens_q: (num_seqs+1,) int32
+        cu_seqlens_k: (num_seqs+1,) int32
+        scale:        默认 head_dim ** -0.5
+
+    Returns:
+        out: (total_q, num_q_heads, head_dim)，与 q 同 dtype
+    """
+    _, num_q_heads, head_dim = q.shape
+    _, num_kv_heads, _ = k.shape
+    groups = num_q_heads // num_kv_heads
+    if scale is None:
+        scale = head_dim ** -0.5
+
+    out = torch.empty_like(q)
+    cq = cu_seqlens_q.tolist()
+    ck = cu_seqlens_k.tolist()
+    for i in range(len(cq) - 1):
+        q_i = q[cq[i]:cq[i + 1]].float()                                   # (sq, nq, hd)
+        k_i = k[ck[i]:ck[i + 1]].float().repeat_interleave(groups, dim=1)  # (sk, nq, hd)
+        v_i = v[ck[i]:ck[i + 1]].float().repeat_interleave(groups, dim=1)
+        sq, sk = q_i.shape[0], k_i.shape[0]
+        cached = sk - sq
+
+        scores = torch.einsum("qhd,khd->hqk", q_i, k_i) * scale            # (nq, sq, sk)
+        pos_q = torch.arange(sq, device=q.device)[:, None] + cached
+        pos_k = torch.arange(sk, device=q.device)[None, :]
+        scores.masked_fill_(pos_k > pos_q, float("-inf"))
+        attn = scores.softmax(dim=-1)
+        out[cq[i]:cq[i + 1]] = torch.einsum("hqk,khd->qhd", attn, v_i).to(q.dtype)
+    return out
