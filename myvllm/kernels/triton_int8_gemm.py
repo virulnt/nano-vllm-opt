@@ -1,4 +1,4 @@
-"""自研 INT8×INT8→INT32 GEMM（Triton），反量化融进 epilogue。
+"""INT8×INT8→INT32 GEMM（Triton），反量化融进 epilogue。
 
 - int8_gemm:           triton 实现，输出 fp16
 - reference_int8_gemm: 精确 int32 参考（正确性 oracle）

@@ -25,8 +25,32 @@ class Scheduler:
     def schedule(self) -> tuple[list[Sequence], bool]:
         scheduled_seqs = []
         num_batched_tokens = 0
+        num_prefill_seqs = 0
 
-        # prefill
+        # ---- decode 优先：保证 running 序列本步一定前进 ----
+        decoded = []
+        while (self.running and len(scheduled_seqs) < self.max_num_seqs
+               and num_batched_tokens < self.max_num_batched_tokens):
+            seq = self.running.popleft()
+            while not self.block_manager.can_append(seq):
+                if self.running:
+                    self.preempt(self.running.pop())
+                else:
+                    self.preempt(seq)
+                    seq = None
+                    break
+            if seq is None:
+                continue
+            seq.num_scheduled_tokens = 1
+            seq.is_prefill = False
+            self.block_manager.may_append(seq)
+            num_batched_tokens += 1
+            scheduled_seqs.append(seq)
+            decoded.append(seq)
+        # 成功调度的 decode 序列放回 running 头部，保持 FIFO 与在跑状态
+        self.running.extendleft(reversed(decoded))
+
+        # ---- 用剩余 budget 排 prefill（chunked）：不早退，与 decode 同批 ----
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
@@ -39,7 +63,8 @@ class Scheduler:
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
+            # 只允许本步「首个」prefill seq 分块，其余需完整放下，避免碎片
+            if remaining < num_tokens and num_prefill_seqs > 0:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
@@ -50,27 +75,10 @@ class Scheduler:
                 self.waiting.popleft()
                 self.running.append(seq)
             scheduled_seqs.append(seq)
+            num_prefill_seqs += 1
 
-        if scheduled_seqs:
-            return scheduled_seqs, True
-
-        # decode
-        while self.running and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
-                    break
-            else:
-                seq.num_scheduled_tokens = 1
-                seq.is_prefill = False
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
         assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
-        return scheduled_seqs, False
+        return scheduled_seqs, num_prefill_seqs > 0
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING

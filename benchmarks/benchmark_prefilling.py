@@ -2,10 +2,10 @@
 
 对比（需安装 flash-attn 作对照）：
   1. flash_attn_varlen_func —— 库实现（性能上限参照）
-  2. varlen_prefill_triton  —— 自研连续 K/V 版（普通 prefill）
-  3. paged_prefill_triton   —— 自研分页版（prefix cache 命中路径）
+  2. varlen_prefill_triton  —— 连续 K/V 版（普通 prefill）
+  3. paged_prefill_triton   —— 分页版（prefix cache 命中路径）
 
-用途：量化自研 prefill kernel 与 flash_attn 的差距（prefill 为算力瓶颈，
+用途：量化prefill kernel 与 flash_attn 的差距（prefill 为算力瓶颈，
 报告等效 TFLOPS）。
 """
 import torch
@@ -103,7 +103,7 @@ def main():
         del q, kc, vc, bt
         torch.cuda.empty_cache()
 
-    print("\n(tr/fa 为相对 flash_attn 的速度，>1 表示自研更快；best-TF 为最快实现的等效算力)")
+    print("\n(tr/fa 为相对 flash_attn 的速度，>1 表示更快；best-TF 为最快实现的等效算力)")
 
 
 if __name__ == "__main__":

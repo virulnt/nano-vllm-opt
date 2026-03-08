@@ -16,7 +16,7 @@ class Config:
     eos: int = 0
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
-    # attention 后端（全链路 prefill+decode）："triton"（自研 kernel，默认）| "flash_attn"（对比基线，需装库）
+    # attention 后端（全链路 prefill+decode）："triton"（kernel，默认）| "flash_attn"（对比基线，需装库）
     attention_backend: str = "triton"
     # 量化: None（fp16，默认）| "int8"（W8A8：权重 per-channel int8、激活 per-token 动态 int8）
     quantization: str | None = None

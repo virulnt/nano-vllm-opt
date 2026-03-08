@@ -1,4 +1,4 @@
-"""自研 Triton attention kernel 数值正确性测试。
+"""Triton attention kernel 数值正确性测试。
 
 运行方式: python tests/test_kernels.py  (或 pytest tests/test_kernels.py)
 

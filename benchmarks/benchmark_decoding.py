@@ -2,11 +2,11 @@
 
 在真实的分页 KV cache 布局上对比：
   1. flash_attn_with_kvcache   —— 引擎默认后端（手写 CUDA，性能上限参照）
-  2. paged_decode_triton       —— 自研单 kernel 分页版（引擎 triton 后端）
-  3. paged_flash_decode_triton —— 自研分页 split-K 版（Flash Decoding）
+  2. paged_decode_triton       —— 单 kernel 分页版（引擎 triton 后端）
+  3. paged_flash_decode_triton —— 分页 split-K 版（Flash Decoding）
 
 用途：
-  - 量化自研 kernel 与 flash_attn 的差距
+  - 量化kernel 与 flash_attn 的差距
   - 找出 split-K 相对单 kernel 版的收益区间，校准引擎的 SPLIT_THRESHOLD
 """
 import torch
@@ -93,7 +93,7 @@ def main():
         del q, kc, vc, bt, lens
         torch.cuda.empty_cache()
 
-    print("\n(paged/fa、splitK/fa 为相对 flash_attn 的速度，>1 表示自研更快；"
+    print("\n(paged/fa、splitK/fa 为相对 flash_attn 的速度，>1 表示更快；"
           "best-BW 为最快实现的等效 KV 读带宽)")
 
 
