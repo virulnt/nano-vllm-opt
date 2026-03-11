@@ -100,11 +100,16 @@ class BlockManager:
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
+    def _blocks_for(self, num_tokens: int) -> int:
+        return (num_tokens + self.block_size - 1) // self.block_size
+
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+        need = self._blocks_for(seq.num_tokens) - len(seq.block_table)
+        return len(self.free_block_ids) >= max(0, need)
 
     def may_append(self, seq: Sequence):
-        if len(seq) % self.block_size == 1:
+        target = self._blocks_for(seq.num_tokens)
+        while len(seq.block_table) < target:
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):

@@ -1,0 +1,72 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import torch
+from types import SimpleNamespace
+from myvllm.engine.model_runner import ModelRunner
+from myvllm.engine.sequence import Sequence
+from myvllm.sampling_params import SamplingParams
+from myvllm.layers.sampler import Sampler
+
+
+def make_seq(prompt_len, temp=1.0):
+    return Sequence(list(range(prompt_len)), SamplingParams(temperature=temp, ignore_eos=True))
+
+
+def bind_verify():
+    """构造一个仅挂 sampler 的壳，直接调用 ModelRunner.verify_seq（不初始化模型）。"""
+    shell = SimpleNamespace(sampler=Sampler())
+    return lambda seq, logits: ModelRunner.verify_seq(shell, seq, logits)
+
+
+def peaked_logits(rows_argmax, v):
+    out = torch.full((len(rows_argmax), v), -10.0)
+    for r, idx in enumerate(rows_argmax):
+        out[r, idx] = 10.0
+    return out
+
+
+def test_partial_prefill_returns_empty():
+    verify = bind_verify()
+    seq = make_seq(10)
+    seq.is_prefill = True
+    seq.num_cached_tokens = 0
+    seq.num_scheduled_tokens = 4          # 只 prefill 了前 4 个 < 10
+    logits = peaked_logits([0, 1, 2, 3], v=16)
+    assert verify(seq, logits) == []
+
+
+def test_complete_prefill_samples_last_row():
+    verify = bind_verify()
+    seq = make_seq(10)
+    seq.is_prefill = True
+    seq.num_cached_tokens = 6
+    seq.num_scheduled_tokens = 4          # 6+4 == 10 完成
+    logits = peaked_logits([0, 0, 0, 9], v=16)  # 末行 argmax=9
+    assert verify(seq, logits) == [9]
+
+
+def test_decode_with_draft_all_accepted():
+    verify = bind_verify()
+    seq = make_seq(5)
+    seq.is_prefill = False
+    seq.stage_drafts([2, 3])
+    seq.num_scheduled_tokens = 3          # 1 + 2 drafts
+    seq.num_cached_tokens = 5
+    # probs 行：位置0 argmax=2（接受 d0=2），位置1 argmax=3（接受 d1=3），位置2 bonus argmax=7
+    logits = peaked_logits([2, 3, 7], v=16)
+    assert verify(seq, logits) == [2, 3, 7]
+
+
+def test_decode_with_draft_reject_middle():
+    verify = bind_verify()
+    seq = make_seq(5)
+    seq.is_prefill = False
+    seq.stage_drafts([2, 3])
+    seq.num_scheduled_tokens = 3
+    seq.num_cached_tokens = 5
+    # 位置0 argmax=2 接受；位置1 argmax=8 ≠ draft 3 且 p[3]≈0 → 拒 → 纠正=8
+    logits = peaked_logits([2, 8, 7], v=16)
+    assert verify(seq, logits) == [2, 8]

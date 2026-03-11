@@ -3,6 +3,7 @@ from collections import deque
 from myvllm.config import Config
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.block_manager import BlockManager
+from myvllm.engine.ngram_proposer import NgramProposer
 
 
 class Scheduler:
@@ -15,6 +16,11 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.speculative = getattr(config, "speculative", False)
+        self.proposer = (
+            NgramProposer(config.num_speculative_tokens, config.ngram_max, config.ngram_min)
+            if self.speculative else None
+        )
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -41,10 +47,15 @@ class Scheduler:
                     break
             if seq is None:
                 continue
-            seq.num_scheduled_tokens = 1
             seq.is_prefill = False
+            draft = self.proposer.propose(seq.token_ids) if self.speculative else []
+            if draft:
+                seq.stage_drafts(draft)
+                if not self.block_manager.can_append(seq):   # draft 需要的块不够
+                    seq.drop_drafts()
+            seq.num_scheduled_tokens = 1 + len(seq.draft_tokens)
             self.block_manager.may_append(seq)
-            num_batched_tokens += 1
+            num_batched_tokens += seq.num_scheduled_tokens
             scheduled_seqs.append(seq)
             decoded.append(seq)
         # 成功调度的 decode 序列放回 running 头部，保持 FIFO 与在跑状态
@@ -98,3 +109,46 @@ class Scheduler:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)
+
+    def postprocess_speculative(self, seqs: list[Sequence], accepted_lists: list[list[int]]):
+        for seq, accepted in zip(seqs, accepted_lists):
+            if seq.is_prefill:
+                # prefill 段：accepted 为 [] (未完成) 或 [token] (完成)
+                self.block_manager.hash_blocks(seq)
+                seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = 0
+                if not accepted:
+                    continue
+                seq.append_token(accepted[0])
+                self._check_finish(seq, accepted[0])
+                continue
+            # decode 段：变长接受
+            accepted = self._truncate_on_stop(seq, accepted)
+            seq.commit_verified(accepted)                  # 先定型 token_ids（含被截断的输出）
+            if seq.is_finished:
+                continue                                    # 已 deallocate，无需再记 KV
+            seq.num_scheduled_tokens = len(accepted)       # 本步实际入 cache 的 token 数
+            self.block_manager.hash_blocks(seq)
+            seq.num_cached_tokens += seq.num_scheduled_tokens
+            seq.num_scheduled_tokens = 0
+
+    def _truncate_on_stop(self, seq: Sequence, accepted: list[int]) -> list[int]:
+        # 在接受区间内逐 token 判 EOS / max_tokens，命中即截断并 FINISH。
+        base = (seq.num_tokens - len(seq.draft_tokens)) - seq.num_prompt_tokens  # 本步前已有的完成数
+        result = []
+        for tok in accepted:
+            result.append(tok)
+            hit_eos = (not seq.ignore_eos) and tok == self.eos
+            if hit_eos or base + len(result) >= seq.max_tokens:
+                self._finish(seq)
+                return result
+        return result
+
+    def _check_finish(self, seq: Sequence, token_id: int):
+        if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+            self._finish(seq)
+
+    def _finish(self, seq: Sequence):
+        seq.status = SequenceStatus.FINISHED
+        self.block_manager.deallocate(seq)
+        self.running.remove(seq)

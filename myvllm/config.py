@@ -20,6 +20,11 @@ class Config:
     attention_backend: str = "triton"
     # 量化: None（fp16，默认）| "int8"（W8A8：权重 per-channel int8、激活 per-token 动态 int8）
     quantization: str | None = None
+    # 投机解码（prompt-lookup n-gram）。speculative=False 时行为与非投机完全一致。
+    speculative: bool = False
+    num_speculative_tokens: int = 4     # 每步最多提案的 draft token 数 K
+    ngram_max: int = 3                  # 后缀匹配最大阶
+    ngram_min: int = 2                  # 后缀匹配最小阶
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -27,5 +32,7 @@ class Config:
         assert self.attention_backend in ("flash_attn", "triton")
         assert self.quantization in (None, "int8")
         assert 1 <= self.tensor_parallel_size <= 8
+        assert self.num_speculative_tokens >= 1
+        assert self.ngram_max >= self.ngram_min >= 1
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings) # 训练时确定的最大绝对上下文长度， 由位置编码确认

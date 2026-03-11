@@ -10,6 +10,7 @@ from myvllm.models.qwen3 import Qwen3ForCausalLM
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.layers.sampler import Sampler
 from myvllm.utils.context import set_context, get_context, reset_context
+from myvllm.engine.speculative import rejection_verify
 from myvllm.layers.attention import set_attention_backend
 from myvllm.layers.linear import set_quant_mode
 from myvllm.utils.loader import load_model
@@ -240,6 +241,44 @@ class ModelRunner:
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
+
+    def verify_seq(self, seq: Sequence, seq_logits: torch.Tensor) -> list[int]:
+        # 部分 prefill 未完成：本序列不产出 token
+        if seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_prompt_tokens:
+            return []
+        d = len(seq.draft_tokens)
+        rows = seq_logits if d > 0 else seq_logits[-1:]
+        temps = torch.full((rows.size(0),), seq.temperature,
+                           dtype=torch.float32, device=rows.device)
+        probs = self.sampler.probs(rows, temps)
+        return rejection_verify(seq.draft_tokens, probs, self.sampler)
+
+    @torch.inference_mode()
+    def run_speculative(self, seqs: list[Sequence]) -> list[list[int]] | None:
+        # 复用变长 prefill 路径；draft 已在 schedule 中 stage 进 token_ids
+        input_ids, positions = self.prepare_prefill(seqs)
+        # 只保留验证需要的 logits 行：decode 序列全部 query 行、prefill 序列仅末位，
+        # 避免对长 prompt 的每个 token 都算全词表 logits（显存/算力浪费甚至 OOM）。
+        logits_indices = []
+        kept = []
+        offset = 0
+        for seq in seqs:
+            q = seq.num_scheduled_tokens
+            if seq.is_prefill:
+                logits_indices.append(offset + q - 1)
+                kept.append(1)
+            else:
+                logits_indices.extend(range(offset, offset + q))
+                kept.append(q)
+            offset += q
+        get_context().logits_indices = torch.tensor(logits_indices, dtype=torch.int64, device=input_ids.device)
+        logits = self.run_model(input_ids, positions, True)  # (sum(kept), vocab)，rank0 有效
+        accepted_lists = None
+        if self.rank == 0:
+            chunks = torch.split(logits, kept, dim=0)
+            accepted_lists = [self.verify_seq(seq, ch) for seq, ch in zip(seqs, chunks)]
+        reset_context()
+        return accepted_lists
 
     @torch.inference_mode()
     def capture_cudagraph(self):
