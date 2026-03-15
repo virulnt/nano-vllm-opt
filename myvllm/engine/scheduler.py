@@ -28,6 +28,18 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
+    def abort(self, seq_id: int) -> bool:
+        # 只允许在两次 step 之间调用（引擎线程），与调度中的批次无竞争。
+        # waiting 中 chunked prefill 中途的序列也可能持块，统一 deallocate（空 block_table 无害）
+        for q in (self.waiting, self.running):
+            for seq in q:
+                if seq.seq_id == seq_id:
+                    q.remove(seq)
+                    self.block_manager.deallocate(seq)
+                    seq.status = SequenceStatus.FINISHED
+                    return True
+        return False
+
     def schedule(self) -> tuple[list[Sequence], bool]:
         scheduled_seqs = []
         num_batched_tokens = 0
