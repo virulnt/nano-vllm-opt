@@ -83,3 +83,23 @@ def test_max_tokens_truncates_accepted():
     assert seq.num_completion_tokens == 2               # 被 max_tokens 截断
     assert seq.token_ids[-1] == 9
     assert seq.is_finished
+
+
+def test_schedule_falls_back_to_shared_corpus_when_self_has_no_repeat():
+    sched = make_sched(spec=True, k=4)
+    # 模拟另一条序列早前贡献的语料：上下文 [4,5,6] 后面接 777
+    sched.corpus.record([100, 4, 5, 6, 777])
+    # 本序列自身历史 [1,2,3,4,5,6] 全不重复，自身 proposer 找不到任何 draft
+    seq = add_decode_seq(sched, [1, 2, 3, 4, 5], 6)
+    seqs, _ = sched.schedule()
+    assert seq in seqs
+    assert seq.draft_tokens == [777]        # 靠共享语料命中，不是自身历史
+
+
+def test_decode_commit_records_into_shared_corpus():
+    sched = make_sched(spec=True, k=4)
+    seq = add_decode_seq(sched, [1, 2, 3, 4], 5)   # 自身历史全不重复，不触发 draft
+    seqs, _ = sched.schedule()
+    sched.postprocess_speculative(seqs, [[111, 222]])   # 接受 2 个全新 token
+    # 提交后，共享语料应该能查到刚生成的这段延续，供其它序列复用
+    assert sched.corpus.lookup([1, 2, 3, 4, 5]) == [111, 222]

@@ -25,6 +25,8 @@ class Config:
     num_speculative_tokens: int = 4     # 每步最多提案的 draft token 数 K
     ngram_max: int = 3                  # 后缀匹配最大阶
     ngram_min: int = 2                  # 后缀匹配最小阶
+    # 跨序列共享 draft 语料的容量上限（有界 LRU，防止长期运行无限膨胀）
+    ngram_corpus_max_entries: int = 65536
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -34,5 +36,6 @@ class Config:
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
+        assert self.ngram_corpus_max_entries >= 1
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings) # 训练时确定的最大绝对上下文长度， 由位置编码确认

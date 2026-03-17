@@ -4,6 +4,7 @@ from myvllm.config import Config
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.ngram_proposer import NgramProposer
+from myvllm.engine.ngram_corpus import SharedNgramCorpus
 
 
 class Scheduler:
@@ -19,6 +20,14 @@ class Scheduler:
         self.speculative = getattr(config, "speculative", False)
         self.proposer = (
             NgramProposer(config.num_speculative_tokens, config.ngram_max, config.ngram_min)
+            if self.speculative else None
+        )
+        # 跨序列共享的 draft 语料：自身历史没有重复时的兜底来源（如公共 system
+        # prompt、代码套路在别的并发请求里已经出现过）。同进程内共享，随 decode
+        # 提交增量更新。
+        self.corpus = (
+            SharedNgramCorpus(config.num_speculative_tokens, config.ngram_max, config.ngram_min,
+                               max_entries=getattr(config, "ngram_corpus_max_entries", 65536))
             if self.speculative else None
         )
 
@@ -61,6 +70,8 @@ class Scheduler:
                 continue
             seq.is_prefill = False
             draft = self.proposer.propose(seq.token_ids) if self.speculative else []
+            if self.speculative and not draft:
+                draft = self.corpus.lookup(seq.token_ids)  # 自身无重复，退而找共享语料
             if draft:
                 seq.stage_drafts(draft)
                 if not self.block_manager.can_append(seq):   # draft 需要的块不够
@@ -137,6 +148,7 @@ class Scheduler:
             # decode 段：变长接受
             accepted = self._truncate_on_stop(seq, accepted)
             seq.commit_verified(accepted)                  # 先定型 token_ids（含被截断的输出）
+            self.corpus.record(seq.token_ids)              # 喂给共享语料，供其它序列复用
             if seq.is_finished:
                 continue                                    # 已 deallocate，无需再记 KV
             seq.num_scheduled_tokens = len(accepted)       # 本步实际入 cache 的 token 数
