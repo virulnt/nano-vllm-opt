@@ -42,3 +42,8 @@ build-backend = "setuptools.build_meta"
 where = ["."]
 include = ["myvllm*"]
 namespaces = true
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu: 需要 GPU 的测试（PD 解耦一致性等）",
+]

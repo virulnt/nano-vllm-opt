@@ -1,3 +1,8 @@
+import os
+# 须在 import torch 前设置：部分环境 TorchInductor 编译触发 addr2line 挂死。
+# torch 惰性缓存该配置，导入后再设无效，故置于文件最顶。
+os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
+
 import atexit
 import gc
 
