@@ -3,6 +3,7 @@ from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
+import torch
 import torch.multiprocessing as mp
 
 from myvllm.config import Config
@@ -57,6 +58,20 @@ class LLMEngine:
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
+
+    def forward_logits(self, token_ids: list[int]) -> torch.Tensor:
+        """teacher-forced 全位置 logits (len, vocab)，供 eval harness 计算 PPL。
+        强制 fresh 分配（绕开 prefix cache），保证每个位置都参与前向。仅 tp=1 直接可用。"""
+        bm = self.scheduler.block_manager
+        seq = Sequence(list(token_ids))
+        seq.num_scheduled_tokens = seq.num_tokens
+        if len(bm.free_block_ids) < seq.num_blocks:
+            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
+        bm.allocate(seq, 0)
+        try:
+            return self.model_runner.call("_prefill_logits", seq)
+        finally:
+            bm.deallocate(seq)
 
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()

@@ -19,6 +19,7 @@ class Config:
     # attention 后端（全链路 prefill+decode）："triton"（kernel，默认）| "flash_attn"（对比基线，需装库）
     attention_backend: str = "triton"
     # 量化: None（fp16，默认）| "int8"（W8A8：权重 per-channel int8、激活 per-token 动态 int8）
+    #       | "w4a16"（权重 group int4 packed + group scale，激活 fp16，走 Marlin）
     quantization: str | None = None
     # 投机解码（prompt-lookup n-gram）。speculative=False 时行为与非投机完全一致。
     speculative: bool = False
@@ -32,7 +33,7 @@ class Config:
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert self.attention_backend in ("flash_attn", "triton")
-        assert self.quantization in (None, "int8")
+        assert self.quantization in (None, "int8", "w4a16")
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
