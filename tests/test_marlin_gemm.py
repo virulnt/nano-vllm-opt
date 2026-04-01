@@ -3,8 +3,8 @@
 流程：一组已知 fp16 权重 -> 对称 group 量化 + GPTQ 打包 -> marlin_gemm，
 对照 x @ dequant(w).T 的 fp16 结果，断言相对误差 < 3e-2（g128 W4 量化误差量级）。
 
-需 CUDA 且已编译 gptqmodel_marlin_kernels（GPTQModel 的 gptqmodel_ext）；
-缺任一则跳过。运行: pytest tests/test_marlin_gemm.py
+需 CUDA 且装好 GPTQModel（7.x 的 Marlin 内核首次使用时 JIT 编译，约 1~2 分钟，
+之后缓存复用）；缺任一则跳过。运行: pytest tests/test_marlin_gemm.py
 """
 import sys
 from pathlib import Path
@@ -15,9 +15,12 @@ import torch
 import pytest
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
-pytest.importorskip("gptqmodel_marlin_kernels", reason="需要编译好的 Marlin 扩展")
+pytest.importorskip("gptqmodel", reason="需要 GPTQModel 提供 Marlin 内核")
 
-from myvllm.kernels.marlin_gemm import marlin_gemm
+from myvllm.kernels.marlin_gemm import marlin_available, marlin_gemm
+
+if torch.cuda.is_available() and not marlin_available(torch.float16):
+    pytest.skip("Marlin torch.ops 扩展不可用（JIT 编译失败？）", allow_module_level=True)
 
 
 def _sym_group_quant_pack(w: torch.Tensor, g_size: int):

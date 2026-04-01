@@ -42,6 +42,12 @@ class ModelRunner:
         self.enforce_eager = config.enforce_eager
         set_attention_backend(config.attention_backend)
         set_quant_mode(config.quantization)
+        if config.quantization == "w4a16":
+            # GPTQModel 7.x 的 Marlin 内核首次使用时才 JIT 编译（约 1~2 分钟，之后
+            # 落盘缓存）。冷缓存时不预热的话，这笔开销会砸在第一个 token 上。
+            from myvllm.kernels.marlin_gemm import prewarm
+
+            prewarm(hf_config.dtype)
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
