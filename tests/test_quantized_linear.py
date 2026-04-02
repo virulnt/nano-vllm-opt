@@ -20,6 +20,10 @@ def _dist():
     torch.set_default_device("cuda")
     torch.set_default_dtype(torch.float16)  # 对齐引擎：模型在 hf_config.dtype(fp16) 下构建
     yield
+    # 必须还原：默认设备/dtype 是进程级全局状态，不还原会泄漏给之后所有测试，
+    # 让整个套件的结果依赖执行顺序（例如 CPU 张量比较会撞上 cuda 默认设备）
+    torch.set_default_device("cpu")
+    torch.set_default_dtype(torch.float32)
 
 
 def test_row_parallel_int8_matches_fp16():

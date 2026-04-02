@@ -23,37 +23,24 @@ if torch.cuda.is_available() and not marlin_available(torch.float16):
     pytest.skip("Marlin torch.ops 扩展不可用（JIT 编译失败？）", allow_module_level=True)
 
 
+from myvllm.quant.rtn import dequant_gptq, pack_int4_gptq, quantize_group_sym
+
+
 def _sym_group_quant_pack(w: torch.Tensor, g_size: int):
     """把 fp16 权重 w (N, K) 做对称 group 量化，返回 GPTQ 原生 layout。
+
+    量化与打包本身转调 myvllm.quant.rtn——这里只负责搬到 CUDA 上。
+    这样 RTN 若写错，本文件的 Marlin 数值测试会一起红，等于多一道背书。
 
     返回:
       qweight: int32 (K//8, N) —— LSB-first 打包，零点恒为 8
       scales:  fp16  (K//g, N)
       dq:      fp16  (N, K)    —— 反量化权重（做 fp16 oracle 用）
     """
-    n, k = w.shape
-    assert k % g_size == 0 and k % 8 == 0
-    wt = w.t().contiguous().float()                       # (K, N)，GPTQ 存转置
-    wt_g = wt.reshape(k // g_size, g_size, n)             # (K//g, g, N)
-    absmax = wt_g.abs().amax(dim=1)                       # (K//g, N)
-    scales = (absmax / 7.0).clamp(min=1e-8)              # 对称 4bit：幅度 /7
-    scales_exp = scales.repeat_interleave(g_size, dim=0)  # (K, N)
-    q = (wt / scales_exp).round().to(torch.int64) + 8     # 零点 8
-    q = q.clamp(0, 15)                                    # (K, N) in [0,15]
-
-    # 沿 K 每 8 个 int4 LSB-first 打进一个 int32
-    q_r = q.reshape(k // 8, 8, n)                         # (K//8, 8, N)
-    qweight = torch.zeros(k // 8, n, dtype=torch.int64, device=q.device)
-    for i in range(8):
-        qweight |= (q_r[:, i, :] & 0xF) << (4 * i)
-    qweight = qweight.to(torch.int32)
-
-    dq = ((q - 8).float() * scales_exp).t().contiguous()  # (N, K)
-    return (
-        qweight.cuda(),
-        scales.to(torch.float16).cuda(),
-        dq.to(torch.float16).cuda(),
-    )
+    q, scales = quantize_group_sym(w, g_size)
+    qweight = pack_int4_gptq(q)
+    dq = dequant_gptq(qweight, scales, g_size)
+    return qweight.cuda(), scales.cuda(), dq.cuda()
 
 
 @cuda
