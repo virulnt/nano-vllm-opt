@@ -25,13 +25,19 @@ GPTQ_V1_STORED_ZERO = 7
 PACK_FACTOR = 8
 # 对称 4bit 的正半幅：量化到 [-7, 7] 再加零点
 _SYM_MAX = 7.0
+# scale 的下界必须取 fp16 能表示的最小正规数：scale 落盘就是 fp16，任何比这更小的
+# 下界都会在 .to(float16) 时归零，守卫等于没写。归零的后果是整个 group 静默变成 0，
+# 而逐权重误差被其余正常 group 稀释掉，测试抓不住。
+# （Qwen3-4B 实测最小非零 scale 8.4e-5，只比这个值高 1.4 倍，余量并不宽。）
+_MIN_SCALE = torch.finfo(torch.float16).tiny
 
 
 def quantize_group_sym(w: torch.Tensor, g_size: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
     """对称 group RTN 量化。
 
     Args:
-        w: (N, K) 权重，nn.Linear 的原始朝向（输出维在前）
+        w: (N, K) 权重，nn.Linear 的原始朝向（输出维在前）。fp16/bf16 直接传，
+           不必先 .float()——内部会在转置那一步一并升到 fp32
         g_size: group 大小，须整除 K
 
     Returns:
@@ -40,9 +46,10 @@ def quantize_group_sym(w: torch.Tensor, g_size: int = 128) -> tuple[torch.Tensor
     """
     n, k = w.shape
     assert k % g_size == 0, f"K={k} 不能被 group 大小 {g_size} 整除"
+    # 先转置后升精度：反过来会多一份全尺寸 fp32 中间张量，且慢三成
     wt = w.t().contiguous().float()                        # (K, N)
     absmax = wt.reshape(k // g_size, g_size, n).abs().amax(dim=1)   # (K//g, N)
-    scales = (absmax / _SYM_MAX).clamp(min=1e-8)
+    scales = (absmax / _SYM_MAX).clamp(min=_MIN_SCALE)
     scales_exp = scales.repeat_interleave(g_size, dim=0)   # (K, N)
     q = (wt / scales_exp).round().to(torch.int32) + GPTQ_ZERO_POINT
     return q.clamp(0, 15).to(torch.uint8), scales.to(torch.float16)
@@ -70,8 +77,13 @@ def unpack_int4_gptq(qweight: torch.Tensor) -> torch.Tensor:
     return q.reshape(rows * PACK_FACTOR, n).to(torch.uint8)
 
 
-def dequant_gptq(qweight: torch.Tensor, scales: torch.Tensor, g_size: int) -> torch.Tensor:
-    """反量化回 (N, K) fp16，零点按 Marlin 的约定硬编码为 8（不读 qzeros）。"""
+def dequant_gptq_sym(qweight: torch.Tensor, scales: torch.Tensor, g_size: int) -> torch.Tensor:
+    """反量化回 (N, K) fp16，零点按 Marlin 的约定硬编码为 8（不读 qzeros）。
+
+    名字里的 sym 是硬前提，不是修饰：只对 sym=True 的 checkpoint 成立。喂一个
+    非对称的进来不会报错，会安静地算出错误权重——这正是量化路径最难查的一类故障，
+    所以把前提写进函数名，让调用方在写下这个名字时就得先确认它。
+    """
     q = unpack_int4_gptq(qweight).to(torch.float32)        # (K, N)
     scales_exp = scales.float().repeat_interleave(g_size, dim=0)
     w = (q - GPTQ_ZERO_POINT) * scales_exp                 # (K, N)

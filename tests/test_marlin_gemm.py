@@ -14,6 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import torch
 import pytest
 
+# 纯 torch、不碰 CUDA，可以和其它 import 并列；下面两道跳过守卫只挡 GPTQModel 相关的
+from myvllm.quant.rtn import dequant_gptq_sym, pack_int4_gptq, quantize_group_sym
+
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
 pytest.importorskip("gptqmodel", reason="需要 GPTQModel 提供 Marlin 内核")
 
@@ -21,9 +24,6 @@ from myvllm.kernels.marlin_gemm import marlin_available, marlin_gemm
 
 if torch.cuda.is_available() and not marlin_available(torch.float16):
     pytest.skip("Marlin torch.ops 扩展不可用（JIT 编译失败？）", allow_module_level=True)
-
-
-from myvllm.quant.rtn import dequant_gptq, pack_int4_gptq, quantize_group_sym
 
 
 def _sym_group_quant_pack(w: torch.Tensor, g_size: int):
@@ -39,7 +39,7 @@ def _sym_group_quant_pack(w: torch.Tensor, g_size: int):
     """
     q, scales = quantize_group_sym(w, g_size)
     qweight = pack_int4_gptq(q)
-    dq = dequant_gptq(qweight, scales, g_size)
+    dq = dequant_gptq_sym(qweight, scales, g_size)
     return qweight.cuda(), scales.cuda(), dq.cuda()
 
 
