@@ -1,7 +1,7 @@
 """RTN 量化与 GPTQ v1 原生 layout 的打包/解包纯函数。
 
 纯函数：不碰文件系统、不依赖 nn.Module、不依赖 GPTQModel，CPU 与 GPU 皆可跑。
-Stage 3 的"主循环内 W4 解包成 INT8"直接复用这里的 unpack。
+这里的 unpack 同时作为 W4A16 checkpoint 格式验证与反量化 oracle。
 
 格式约定（GPTQModel 7.3.1 的 FORMAT.GPTQ，即 v1，已在真实 checkpoint 上核实）：
 
