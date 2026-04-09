@@ -516,19 +516,22 @@ class AttributionResult:
 # --- 数据 ----------------------------------------------------------------------
 
 
-def load_corpus_chunks(tokenizer, num_samples: int, seq_len: int) -> list[list[int]]:
-    """从本地 wikitext-2 **test** 划分切出定长 token 块。
+def load_corpus_chunks(
+    tokenizer, num_samples: int, seq_len: int, split: str = "test"
+) -> list[list[int]]:
+    """从本地 wikitext-2 指定划分切出定长 token 块。
 
-    刻意用 test 而不是 train：train 是 Task 3 的 SmoothQuant 校准集，手册 §8.3 要求
-    校准与评估数据不重叠。归因属于评估侧，先用 test 占住这条边界，免得 Task 3 上线后
-    才发现结论是在校准集上自我验证出来的。
+    默认 **test**：train 是 Task 3 的 SmoothQuant 校准集，手册 §8.3 要求校准与评估数据
+    不重叠。归因与所有 PPL 评估都属于评估侧，用 test 占住这条边界；只有 Task 3 的校准
+    显式传 `split="train"`。两侧共用同一个切块与指纹实现，才能保证"不重叠"这句话是
+    可验证的，而不是两处各写一遍后各自漂移。
     """
     from datasets import load_dataset
 
     data = load_dataset(
         "Salesforce/wikitext",
         "wikitext-2-raw-v1",
-        split="test",
+        split=split,
         cache_dir=str(_DATASET_CACHE_DIR),
     )
     ids = tokenizer("\n\n".join(data["text"])).input_ids
