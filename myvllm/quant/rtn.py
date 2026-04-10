@@ -1,9 +1,9 @@
 """RTN 量化与 GPTQ v1 原生 layout 的打包/解包纯函数。
 
-纯函数：不碰文件系统、不依赖 nn.Module、不依赖 GPTQModel，CPU 与 GPU 皆可跑。
+纯函数：不碰文件系统、不依赖 nn.Module 或外部量化框架，CPU 与 GPU 皆可跑。
 这里的 unpack 同时作为 W4A16 checkpoint 格式验证与反量化 oracle。
 
-格式约定（GPTQModel 7.3.1 的 FORMAT.GPTQ，即 v1，已在真实 checkpoint 上核实）：
+内部 kernel 格式约定（与 compressed-tensors W4 布局互为转置）：
 
     qweight: (K // 8, N) int32  —— 沿 K 每 8 个 4bit 值 LSB-first 打进一个 int32
     scales:  (K // g, N) fp16   —— 每 group 每输出列一个
@@ -94,7 +94,7 @@ def make_qzeros_v1_sym(k: int, n: int, g_size: int, device=None) -> torch.Tensor
     """产 v1 对称量化的常量 qzeros：(K//g, N//8) int32，每 nibble 为 7。
 
     nano-vllm 自己不读 qzeros（Marlin 隐含零点 8），写它纯粹是为了让产物符合
-    GPTQ v1 标准格式，能被 GPTQModel / transformers 之类的外部工具加载。
+    兼容旧 GPTQ v1 对称零点约定，仅供格式 oracle 使用；生产产物采用 compressed-tensors。
     """
     assert n % PACK_FACTOR == 0, f"N={n} 不能被 {PACK_FACTOR} 整除"
     assert k % g_size == 0, f"K={k} 不能被 group 大小 {g_size} 整除"

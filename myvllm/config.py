@@ -19,8 +19,10 @@ class Config:
     # attention 后端（全链路 prefill+decode）："triton"（kernel，默认）| "flash_attn"（对比基线，需装库）
     attention_backend: str = "triton"
     # 量化: None（fp16，默认）| "int8"（W8A8：权重 per-channel int8、激活 per-token 动态 int8）
-    #       | "w4a16"（权重 group int4 packed + group scale，激活 fp16，走 Marlin）
+    #       | "w4a16"（权重 group int4 packed + group scale，激活 fp16）
     quantization: str | None = None
+    # W4A16 GEMM：triton 为项目内实现；marlin 为独立高性能可选后端。
+    w4a16_backend: str = "marlin"
     # 投机解码（prompt-lookup n-gram）。speculative=False 时行为与非投机完全一致。
     speculative: bool = False
     num_speculative_tokens: int = 4     # 每步最多提案的 draft token 数 K
@@ -34,6 +36,7 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         assert self.attention_backend in ("flash_attn", "triton")
         assert self.quantization in (None, "int8", "w4a16")
+        assert self.w4a16_backend in ("triton", "marlin")
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
