@@ -103,7 +103,9 @@ class _PDWorkerBase(ModelRunner):
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
         self.model = get_model_class(hf_config)(hf_config)
-        load_model(self.model, config.model)
+        self.load_report = load_model(
+            self.model, config.model, metadata=config.quant_artifact_metadata
+        )
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
