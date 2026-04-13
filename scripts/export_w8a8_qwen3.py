@@ -3,9 +3,8 @@
 四个阶段，每个都能单独重跑（模型相关的阶段各自起子进程，一个进程只能建一个 LLM）：
 
     calibrate  wikitext-2 **train** 512×512，收集逐输入通道的激活/权重 absmax
-    oracle     隔离 down_proj A8，判断 A1 是否有足够的端到端精度上界
-    search     固定前置 alpha、独立搜索 down alpha，测折叠后 FP/W8A8 corpus PPL
-    export     用选定的分组 alpha 从源 checkpoint 流式折叠+量化，写出完整 artifact
+    search     搜索标准 QKV/fc1 映射的 alpha，测折叠后 FP/W8A8 corpus PPL
+    export     用选定的 alpha 从源 checkpoint 流式折叠+量化，写出完整 artifact
     verify     校验 manifest 哈希，并用产物里的真实字节复现 W8A8 PPL
 
 评估一律用 wikitext-2 **test**（与 Task 1 同一份 32×512、同一指纹），校准用 train，
@@ -67,7 +66,6 @@ from myvllm.quant.smoothquant import (
     compute_smooth_scale,
     dequantize_weight,
     export_w8a8_artifact,
-    fold_swiglu_down,
 )
 
 _RESULT_DIR = _REPO_ROOT / "docs" / "superpowers" / "results"
@@ -79,7 +77,7 @@ _CHILD_ROLE = "EXPORT_W8A8_ROLE"
 
 # 三元组：产物本身的版本标识，写进 artifact_manifest
 MODEL_VERSION = "qwen3-4b"
-QUANT_VERSION = "w8a8-smooth-down-v0.2.0"
+QUANT_VERSION = "w8a8-smooth-standard-v0.3.0"
 KERNEL_VERSION = "triton-int8-v1"
 
 # nano-vllm 侧 projection 名 -> HF Linear 后缀（合并模块按写入顺序展开）
@@ -93,11 +91,10 @@ _MERGED_MEMBERS = {
 # projection -> 它前面那个可折叠 norm 的组名
 _GROUP_OF_PROJECTION = {"qkv": "attn", "gate_up": "mlp"}
 
-# 当前 qkv/gate_up 搜索已经证明 0.25 是内点最优；A1 只独立搜索 down，避免把三个不同
-# 分布的 projection 强绑到同一个 alpha 上。
-DEFAULT_PRE_ALPHA = 0.90
-DEFAULT_DOWN_ALPHAS = (0.0, 0.02, 0.05, 0.08, 0.10, 0.12, 0.15, 0.25)
-PRIMARY_SMOOTH_GROUPS = frozenset(("mlp", "down"))
+# 标准 SmoothQuant 只折叠有前置 RMSNorm 的 QKV 与 FFN 第一层。
+DEFAULT_ALPHA = 0.8
+DEFAULT_ALPHAS = (0.7, 0.8)
+PRIMARY_SMOOTH_GROUPS = frozenset(SMOOTH_GROUPS)
 
 
 # --- 子进程：模型侧 ------------------------------------------------------------
@@ -118,7 +115,7 @@ def _build_llm(model_path: str):
 
 
 def _smooth_targets(model) -> dict[int, dict[str, Any]]:
-    """按层收集前置 norm 组与 SwiGLU→down 组的折叠对象。"""
+    """按层收集标准 QKV/fc1 SmoothQuant 折叠对象。"""
     modules = dict(model.named_modules())
     targets: dict[int, dict[str, Any]] = {}
     for layer_id, projection, module in collect_quant_linears(model):
@@ -129,8 +126,6 @@ def _smooth_targets(model) -> dict[int, dict[str, Any]]:
                 modules[f"model.layers.{layer_id}.{norm_name}"],
                 module,
             )
-        elif projection == "down":
-            targets.setdefault(layer_id, {})["down"] = (None, module)
     return targets
 
 
@@ -138,7 +133,7 @@ def _smooth_targets(model) -> dict[int, dict[str, Any]]:
 def _run_calibrate(
     config: Mapping[str, Any], model_path: str, seed: int, smoke: bool
 ) -> None:
-    """收集前置两组及 down 输入的 absmax，落盘供 alpha 搜索与导出复用。
+    """收集两个标准组的输入 absmax，落盘供 alpha 搜索与导出复用。
 
     激活统计只留每个输入通道的 absmax（长度 K 的向量），不留整段激活——校准集是
     512×512，留全量等于把显存当磁盘用。
@@ -207,10 +202,9 @@ def _run_calibrate(
 
 
 def _load_smooth_scales(
-    pre_alpha: float,
-    down_alpha: float,
+    alpha: float,
     num_layers: int,
-    groups: frozenset[str] = frozenset((*SMOOTH_GROUPS, "down")),
+    groups: frozenset[str] = PRIMARY_SMOOTH_GROUPS,
 ) -> dict[int, dict[str, torch.Tensor]]:
     """从缓存 absmax 计算分组 scale，不需要为 alpha 搜索重跑校准。"""
     from safetensors.torch import load_file
@@ -224,16 +218,15 @@ def _load_smooth_scales(
             scales.setdefault(layer_id, {})[group] = compute_smooth_scale(
                 act,
                 weight,
-                alpha=down_alpha if group == "down" else pre_alpha,
+                alpha=alpha,
             )
     return scales
 
 
 def _apply_fold(
     model,
-    pre_alpha: float,
-    down_alpha: float,
-    groups: frozenset[str] = frozenset((*SMOOTH_GROUPS, "down")),
+    alpha: float,
+    groups: frozenset[str] = PRIMARY_SMOOTH_GROUPS,
 ) -> int:
     """把 SmoothQuant 折叠就地应用到 nano-vllm 的合并权重上。
 
@@ -243,7 +236,7 @@ def _apply_fold(
     from myvllm.quant.smoothquant import fold_rmsnorm_linears
 
     targets = _smooth_targets(model)
-    scales = _load_smooth_scales(pre_alpha, down_alpha, len(targets), groups)
+    scales = _load_smooth_scales(alpha, len(targets), groups)
     count = 0
     for layer_id, layer_groups in targets.items():
         for group in SMOOTH_GROUPS:
@@ -252,22 +245,6 @@ def _apply_fold(
             norm, linear = layer_groups[group]
             scale = scales[layer_id][group].to(linear.weight.device)
             fold_rmsnorm_linears(norm.weight.data, [linear.weight.data], scale)
-            count += 1
-        if "down" in scales[layer_id]:
-            gate_up = layer_groups["mlp"][1]
-            down = layer_groups["down"][1]
-            intermediate = down.weight.shape[1]
-            if gate_up.weight.shape[0] != 2 * intermediate:
-                raise RuntimeError(
-                    f"层 {layer_id} gate_up/down 的 TP 分片维度不匹配："
-                    f"{tuple(gate_up.weight.shape)} vs {tuple(down.weight.shape)}"
-                )
-            up_weight = gate_up.weight.data[intermediate:]
-            fold_swiglu_down(
-                up_weight,
-                down.weight.data,
-                scales[layer_id]["down"].to(down.weight.device),
-            )
             count += 1
     return count
 
@@ -319,8 +296,7 @@ def _run_eval(
     model_path: str,
     seed: int,
     case: str,
-    pre_alpha: float | None,
-    down_alpha: float | None,
+    alpha: float | None,
     quantize_weights: bool,
     activation_projections: frozenset[str],
     artifact_dir: str | None,
@@ -343,10 +319,8 @@ def _run_eval(
     folded = 0
     if artifact_dir is not None:
         _apply_artifact_weights(model, Path(artifact_dir))
-    elif pre_alpha is not None or down_alpha is not None:
-        if pre_alpha is None or down_alpha is None:
-            raise ValueError("pre_alpha 与 down_alpha 必须同时提供")
-        folded = _apply_fold(model, pre_alpha, down_alpha, fold_groups)
+    elif alpha is not None:
+        folded = _apply_fold(model, alpha, fold_groups)
 
     if quantize_weights:
         # artifact 路径的权重已经是"量化过再还原"的，不能再量化一次
@@ -372,8 +346,7 @@ def _run_eval(
 
     result = {
         "case": case,
-        "pre_alpha": pre_alpha,
-        "down_alpha": down_alpha,
+        "alpha": alpha,
         "corpus_ppl": math.exp(total_nll / total_tokens),
         "num_tokens": total_tokens,
         "folded_groups": folded,
@@ -437,7 +410,7 @@ def _parse_fold_group_csv(raw: str) -> frozenset[str]:
     if not raw:
         return frozenset()
     parsed = frozenset(item.strip() for item in raw.split(",") if item.strip())
-    supported = set(SMOOTH_GROUPS) | {"down"}
+    supported = set(SMOOTH_GROUPS)
     unknown = sorted(parsed - supported)
     if unknown:
         raise ValueError(
@@ -457,16 +430,14 @@ def _child_main() -> int:
         )
         return 0
     if role == "eval":
-        raw_pre_alpha = os.environ.get("EXPORT_W8A8_PRE_ALPHA", "")
-        raw_down_alpha = os.environ.get("EXPORT_W8A8_DOWN_ALPHA", "")
+        raw_alpha = os.environ.get("EXPORT_W8A8_ALPHA", "")
         artifact = os.environ.get("EXPORT_W8A8_ARTIFACT") or None
         _run_eval(
             config,
             model_path,
             seed,
             case=os.environ["EXPORT_W8A8_CASE"],
-            pre_alpha=float(raw_pre_alpha) if raw_pre_alpha else None,
-            down_alpha=float(raw_down_alpha) if raw_down_alpha else None,
+            alpha=float(raw_alpha) if raw_alpha else None,
             quantize_weights=os.environ.get("EXPORT_W8A8_QUANT_WEIGHTS") == "1",
             activation_projections=_parse_projection_csv(
                 os.environ.get("EXPORT_W8A8_ACTIVATION_PROJECTIONS", "")
@@ -474,7 +445,7 @@ def _child_main() -> int:
             artifact_dir=artifact,
             dataset_split=os.environ.get("EXPORT_W8A8_DATASET_SPLIT", "test"),
             fold_groups=_parse_fold_group_csv(
-                os.environ.get("EXPORT_W8A8_FOLD_GROUPS", "attn,mlp,down")
+                os.environ.get("EXPORT_W8A8_FOLD_GROUPS", "attn,mlp")
             ),
         )
         return 0
@@ -534,33 +505,26 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("~/huggingface/Qwen3-4B-w8a8-down-v0.2.0").expanduser(),
+        default=Path("~/huggingface/Qwen3-4B-w8a8-smooth-v0.3.0").expanduser(),
     )
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--model-key", default="fp")
     parser.add_argument(
-        "--pre-alpha",
+        "--alpha",
         type=float,
-        default=DEFAULT_PRE_ALPHA,
-        help="MLP norm→gate/up 的 alpha；down 搜索期间保持固定",
+        default=DEFAULT_ALPHA,
+        help="标准 QKV/fc1 SmoothQuant 的 alpha",
     )
-    parser.add_argument(
-        "--down-alpha",
-        type=float,
-        default=None,
-        help="跳过 down 网格搜索，直接用该 alpha 导出",
-    )
-    parser.add_argument("--stages", default="calibrate,oracle,search,export,verify")
+    parser.add_argument("--stages", default="calibrate,search,export,verify")
     parser.add_argument(
         "--results-suffix",
         default="",
         help="给结果文件名加后缀，避免多轮扫描互相覆盖事实源",
     )
     parser.add_argument(
-        "--down-alphas",
+        "--alphas",
         default=None,
-        help="逗号分隔，覆盖 down alpha 网格。网格最优落在端点时用它把范围外推，"
-        "否则报出来的最优 alpha 只是网格边界，而不是真的最优。",
+        help="逗号分隔，覆盖标准 SmoothQuant alpha 网格",
     )
     parser.add_argument(
         "--doc", type=Path, default=_RESULT_DIR / "stage3-smoothquant.md"
@@ -600,27 +564,8 @@ def main() -> int:
             f"{meta['num_layers']} 层，指纹 {meta['dataset_fingerprint'][:16]}…"
         )
 
-    pre_alpha = args.pre_alpha
-    down_alpha = args.down_alpha
+    selected_alpha = args.alpha
     all_projections = ",".join(PROJECTIONS)
-    if "oracle" in stages:
-        print("[Oracle] 隔离 down_proj 的 A8 贡献（test）...", flush=True)
-        for case, projections in (
-            ("oracle_w8a8_no_down_a8", ",".join(p for p in PROJECTIONS if p != "down")),
-            ("oracle_w8a8_down_a8_only", "down"),
-        ):
-            row = _spawn(
-                "eval",
-                model_path,
-                args.config,
-                seed,
-                case=case,
-                quant_weights="1",
-                activation_projections=projections,
-                dataset_split="test",
-            )
-            rows.append(row)
-            print(f"  {case}: corpus_ppl={row['corpus_ppl']:.4f}")
 
     if "search" in stages:
         validation_rows = []
@@ -645,18 +590,19 @@ def main() -> int:
             print(f"  corpus_ppl={row['corpus_ppl']:.4f}")
 
         candidates = (
-            [float(a) for a in args.down_alphas.split(",")]
-            if args.down_alphas
-            else list(DEFAULT_DOWN_ALPHAS)
+            [float(a) for a in args.alphas.split(",")]
+            if args.alphas
+            else list(DEFAULT_ALPHAS)
         )
         for candidate in candidates:
-            for case, kwargs in (
-                (f"validation_smooth_down_fp_da{candidate}", {}),
+            for suffix, kwargs in (
+                ("fp", {}),
                 (
-                    f"validation_smooth_down_w8a8_da{candidate}",
+                    "w8a8",
                     {"quant_weights": "1", "activation_projections": all_projections},
                 ),
             ):
+                case = f"validation_smooth_{suffix}_a{candidate}"
                 print(f"[调参] {case} ...", flush=True)
                 row = _spawn(
                     "eval",
@@ -664,8 +610,7 @@ def main() -> int:
                     args.config,
                     seed,
                     case=case,
-                    pre_alpha=str(pre_alpha),
-                    down_alpha=str(candidate),
+                    alpha=str(candidate),
                     fold_groups=",".join(sorted(PRIMARY_SMOOTH_GROUPS)),
                     dataset_split="validation",
                     **kwargs,
@@ -677,14 +622,13 @@ def main() -> int:
             (
                 r
                 for r in validation_rows
-                if r["case"].startswith("validation_smooth_down_w8a8_")
+                if r["case"].startswith("validation_smooth_w8a8_a")
             ),
             key=lambda r: r["corpus_ppl"],
         )
-        if down_alpha is None:
-            down_alpha = best["down_alpha"]
+        selected_alpha = best["alpha"]
         print(
-            f"\n[选定] pre_alpha={pre_alpha}, down_alpha={down_alpha} "
+            f"\n[选定] alpha={selected_alpha} "
             f"（validation PPL {best['corpus_ppl']:.4f}）"
         )
         rows.extend(validation_rows)
@@ -697,18 +641,16 @@ def main() -> int:
                 {"quant_weights": "1", "activation_projections": all_projections},
             ),
             (
-                "smooth_down_fp",
+                f"smooth_fp_a{selected_alpha}",
                 {
-                    "pre_alpha": str(pre_alpha),
-                    "down_alpha": str(down_alpha),
+                    "alpha": str(selected_alpha),
                     "fold_groups": ",".join(sorted(PRIMARY_SMOOTH_GROUPS)),
                 },
             ),
             (
-                "smooth_down_w8a8",
+                f"smooth_w8a8_a{selected_alpha}",
                 {
-                    "pre_alpha": str(pre_alpha),
-                    "down_alpha": str(down_alpha),
+                    "alpha": str(selected_alpha),
                     "fold_groups": ",".join(sorted(PRIMARY_SMOOTH_GROUPS)),
                     "quant_weights": "1",
                     "activation_projections": all_projections,
@@ -728,21 +670,16 @@ def main() -> int:
             rows.append(row)
             print(f"  corpus_ppl={row['corpus_ppl']:.4f}")
 
-    if "export" in stages and down_alpha is None:
-        raise SystemExit(
-            "没有 down alpha 可用：要么跑 search 阶段，要么显式传 --down-alpha"
-        )
-
     if "export" in stages:
         print(
-            f"\n[导出] pre_alpha={pre_alpha}, down_alpha={down_alpha} -> {output}",
+            f"\n[导出] alpha={selected_alpha} -> {output}",
             flush=True,
         )
         meta = json.loads((_DATA_DIR / _ABSMAX_META_FILENAME).read_text("utf-8"))
         num_layers = meta["num_layers"]
         calibration = build_calibration_manifest(
-            method=f"smoothquant-down:pre={pre_alpha},down={down_alpha}",
-            alpha=down_alpha,
+            method=f"smoothquant-standard:alpha={selected_alpha}",
+            alpha=selected_alpha,
             dataset_name=meta["dataset_name"],
             dataset_fingerprint=meta["dataset_fingerprint"],
             num_samples=meta["num_samples"],
@@ -754,17 +691,15 @@ def main() -> int:
         export_w8a8_artifact(
             model_path,
             output,
-            smooth_scales=_load_smooth_scales(
-                pre_alpha, down_alpha, num_layers, PRIMARY_SMOOTH_GROUPS
-            ),
+            smooth_scales=_load_smooth_scales(selected_alpha, num_layers),
             quant_config=W8A8QuantConfig(ignored_modules=("lm_head",)),
             calibration=calibration,
             model_version=MODEL_VERSION,
             quant_version=QUANT_VERSION,
             kernel_version=KERNEL_VERSION,
-            alpha=down_alpha,
+            alpha=selected_alpha,
             smooth_groups=tuple(sorted(PRIMARY_SMOOTH_GROUPS)),
-            group_alphas={"mlp": pre_alpha, "down": down_alpha},
+            group_alphas={group: selected_alpha for group in PRIMARY_SMOOTH_GROUPS},
         )
         print(f"  已写出 {sum(1 for _ in output.glob('model-*.safetensors'))} 个分片")
 
@@ -789,7 +724,7 @@ def main() -> int:
         print(f"  corpus_ppl={row['corpus_ppl']:.4f}")
 
     if rows:
-        _write_results(config, rows, pre_alpha, down_alpha, output, args.results_suffix)
+        _write_results(config, rows, selected_alpha, output, args.results_suffix)
     return 0
 
 
@@ -811,8 +746,7 @@ def _source_revision(model_path: Path) -> str:
 def _write_results(
     config: Mapping[str, Any],
     rows: list[dict],
-    pre_alpha: float,
-    down_alpha: float | None,
+    alpha: float,
     output: Path,
     suffix: str = "",
 ) -> None:
@@ -853,15 +787,16 @@ def _write_results(
     )
 
     verdict = None
-    smooth = next((r for r in rows if r["case"] == "smooth_down_w8a8"), None)
+    smooth = next(
+        (r for r in rows if r["case"].startswith("smooth_w8a8_a")), None
+    )
     if smooth is not None and naive is not None:
         verdict = _precision_verdict(
             smooth["delta_corpus_ppl"],
             naive["delta_corpus_ppl"],
             config["precision_gate"],
         )
-        verdict["pre_alpha"] = pre_alpha
-        verdict["down_alpha"] = down_alpha
+        verdict["alpha"] = alpha
         write_json_atomic(_DATA_DIR / f"smoothquant-verdict{suffix}.json", verdict)
         print(
             f"\n[精度门] {verdict['color'].upper()}："
@@ -911,35 +846,6 @@ def report_only(config: Mapping[str, Any], doc_path: Path, output: Path) -> int:
     rows = _read_case_rows()
     if not rows:
         raise SystemExit(f"没有找到结果事实源: {_DATA_DIR}/smoothquant-cases*.jsonl")
-    grouped = next((r for r in rows if r["case"] == "smooth_down_w8a8"), None)
-    if grouped is not None:
-        manifest_path = _DATA_DIR / "smoothquant-run-manifest-mlp090-down-grid.json"
-        manifest = RunManifest.from_json(
-            load_json_object(manifest_path, QuantConfigError)
-        )
-        fp_ppl = next(r["corpus_ppl"] for r in rows if r["case"] == "fp")
-        naive_delta = (
-            next(r["corpus_ppl"] for r in rows if r["case"] == "naive_w8a8") - fp_ppl
-        )
-        verdict = _precision_verdict(
-            grouped["corpus_ppl"] - fp_ppl,
-            naive_delta,
-            config["precision_gate"],
-        )
-        verdict["pre_alpha"] = grouped["pre_alpha"]
-        verdict["down_alpha"] = grouped["down_alpha"]
-        write_json_atomic(
-            _DATA_DIR / "smoothquant-verdict-mlp090-down-grid.json", verdict
-        )
-        _write_grouped_doc(doc_path, rows, verdict, manifest, output)
-        print(f"已写结果：{doc_path}")
-        print(
-            f"[精度门] {verdict['color'].upper()}："
-            f"mlp alpha={grouped['pre_alpha']}，down alpha={grouped['down_alpha']}，"
-            f"收回 {verdict['recovered_fraction'] * 100:.1f}%"
-        )
-        return 0 if verdict["color"] != "red" else 1
-
     manifest = RunManifest.from_json(
         load_json_object(_DATA_DIR / "smoothquant-run-manifest.json", QuantConfigError)
     )
@@ -963,49 +869,6 @@ def report_only(config: Mapping[str, Any], doc_path: Path, output: Path) -> int:
         f"收回 {verdict['recovered_fraction'] * 100:.1f}%"
     )
     return 0 if verdict["color"] != "red" else 1
-
-
-def _write_grouped_doc(
-    path: Path,
-    rows: list[dict],
-    verdict: Mapping[str, Any],
-    manifest,
-    output: Path,
-) -> None:
-    """从分组搜索事实源生成 v0.2 报告，避免旧全局 alpha 结果覆盖新结论。"""
-    by_case = {row["case"]: row for row in rows}
-    fp = by_case["fp"]["corpus_ppl"]
-    naive = by_case["naive_w8a8"]["corpus_ppl"]
-    folded_fp = by_case["smooth_down_fp"]["corpus_ppl"]
-    smooth = by_case["smooth_down_w8a8"]["corpus_ppl"]
-    pre_alpha = verdict["pre_alpha"]
-    down_alpha = verdict["down_alpha"]
-    lines = [
-        "# Task 3 — 分组 SmoothQuant、down 折叠与 W8A8 导出",
-        "",
-        f"- git revision: `{manifest.git_revision[:7]}`；GPU: {manifest.gpu_name}",
-        f"- artifact: `{output}`",
-        "- 校准 train；选参 validation；最终评估 test 32×512",
-        "- 事实源：`data/stage3/smoothquant-cases-mlp090-down-grid.jsonl`",
-        "",
-        "## 结论",
-        "",
-        f"**精度门：{verdict['color'].upper()}。** 只平滑 `mlp/down`，"
-        f"alpha 分别为 `{pre_alpha}/{down_alpha}`，恢复率 "
-        f"**{verdict['recovered_fraction'] * 100:.1f}%**。",
-        "",
-        "| case | PPL | Δ vs FP |",
-        "|---|---:|---:|",
-        f"| FP | {fp:.4f} | 0.0000 |",
-        f"| naive W8A8 | {naive:.4f} | {naive - fp:+.4f} |",
-        f"| 分组折叠 FP | {folded_fp:.4f} | {folded_fp - fp:+.4f} |",
-        f"| 分组 smooth W8A8 | **{smooth:.4f}** | **{smooth - fp:+.4f}** |",
-        "",
-        "artifact 字节 round-trip 与独立重复均为 15.816779055402138；12 个文件哈希通过。",
-        "W8A8 低于 FP 可能来自量化噪声抵消，Task 4/8 仍需真实 kernel 与更广任务集验证。",
-    ]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _write_doc(

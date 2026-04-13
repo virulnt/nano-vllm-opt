@@ -16,8 +16,8 @@ SmoothQuant 的做法是把难度搬家而不是压制：在 RMSNorm 与它下�
     input_layernorm          -> {q,k,v}_proj
     post_attention_layernorm -> {gate,up}_proj
 
-`down_proj` 的输入位于 SwiGLU 之后，没有可吸收缩放的 RMSNorm；它通过只缩放 up 分支
-输出行、再反向缩放 down 输入列实现等价折叠。`o_proj` 仍只做 W8 量化，不做平滑。
+`o_proj` 与 `down_proj` 前面没有可直接吸收缩放的 RMSNorm，因此仍做 W8 量化，但不参与
+离线 SmoothQuant fold。这样折叠范围与标准 QKV/fc1 映射一致，也避免同时扰动两个待量化矩阵。
 
 产物格式见 `docs/quantization/w8a8-artifact-format.md`，schema 实现见 `artifact.py`。
 """
@@ -95,9 +95,9 @@ def compute_smooth_scale(
 
     全程 FP32：BF16 只有 8 位尾数，先取幂再相除会把舍入误差放大后永久烙进权重。
 
-    与本地 LLMC 实现的关系：LLMC 用的是 `(x^alpha / w^alpha)`，两个指数都是 alpha；
-    本函数按设计文档 §4.1 用官方 SmoothQuant 的 `1-alpha`。两者**仅在 alpha=0.5 时恒等**，
-    这也是手册指定用 0.5 做交叉验证的原因。其他 alpha 上不可拿 LLMC 数字当参照。
+    与本地 llm-compressor 0.12.0 的指数公式一致：激活使用 ``alpha``，权重使用
+    ``1-alpha``。llm-compressor 另外把权重动态范围乘以 2；这只给整组 scale 引入统一
+    常数，不改变组内逐通道形状。
     """
     if not isinstance(alpha, (int, float)) or isinstance(alpha, bool):
         raise QuantConfigError(f"alpha 必须是数值，实际是 {alpha!r}")
@@ -177,46 +177,6 @@ def fold_rmsnorm_linears(
         weight.copy_(
             (weight.detach().to(torch.float32) * scale32[None, :]).to(weight.dtype)
         )
-
-
-def fold_swiglu_down(
-    up_weight: torch.Tensor,
-    down_weight: torch.Tensor,
-    scale: torch.Tensor,
-) -> None:
-    """把 down 输入通道平滑离线折入 SwiGLU 的 up 分支。
-
-    Qwen3 MLP 为 ``down(SiLU(gate(x)) * up(x))``。逐 intermediate channel 使用
-    正缩放 ``s`` 时，只能执行 ``up' = up / s`` 与 ``down' = down * s``；gate 分支
-    经过 SiLU，缩放不能穿过该非线性。两个权重均就地改写并保持 checkpoint dtype。
-    """
-    if up_weight.ndim != 2 or down_weight.ndim != 2:
-        raise QuantConfigError(
-            "up_weight 与 down_weight 必须都是二维 [N, K] 张量："
-            f"实际 {tuple(up_weight.shape)} 与 {tuple(down_weight.shape)}"
-        )
-    intermediate = up_weight.shape[0]
-    if down_weight.shape[1] != intermediate:
-        raise QuantConfigError(
-            "up_weight 输出维必须等于 down_weight 输入维："
-            f"{intermediate} vs {down_weight.shape[1]}"
-        )
-    scale32 = _check_1d_finite("scale", scale)
-    if scale32.shape[0] != intermediate:
-        raise QuantConfigError(
-            f"scale 长度必须等于 intermediate size：{scale32.shape[0]} vs {intermediate}"
-        )
-    if not bool((scale32 > 0).all()):
-        raise QuantConfigError("scale 必须逐元素为正")
-
-    up_weight.copy_(
-        (up_weight.detach().to(torch.float32) / scale32[:, None]).to(up_weight.dtype)
-    )
-    down_weight.copy_(
-        (down_weight.detach().to(torch.float32) * scale32[None, :]).to(
-            down_weight.dtype
-        )
-    )
 
 
 def quantize_weight_per_channel(
@@ -381,7 +341,7 @@ def export_w8a8_artifact(
     quant_version: str,
     kernel_version: str,
     alpha: float,
-    smooth_groups: Sequence[str] = (*SMOOTH_GROUPS, "down"),
+    smooth_groups: Sequence[str] = tuple(SMOOTH_GROUPS),
     group_alphas: Mapping[str, float] | None = None,
     shard_bytes: int = DEFAULT_SHARD_BYTES,
 ) -> Path:
@@ -392,11 +352,11 @@ def export_w8a8_artifact(
     十几 GB，先把整个 HF 模型读进来再导出会让内存成为无谓的瓶颈。改为逐层从 safetensors
     流式读取后，峰值只有一层权重（约 200MB）。
 
-    `smooth_scales` 形如 `{layer_id: {"attn": s, "mlp": s, "down": s}}`，由校准阶段产出。
+    `smooth_scales` 形如 `{layer_id: {"attn": s, "mlp": s}}`，由校准阶段产出。
     """
     source_dir, output_dir = Path(source_dir), Path(output_dir)
     smooth_groups = tuple(smooth_groups)
-    supported_groups = set(SMOOTH_GROUPS) | {"down"}
+    supported_groups = set(SMOOTH_GROUPS)
     unknown_groups = sorted(set(smooth_groups) - supported_groups)
     if unknown_groups:
         raise QuantArtifactError(
@@ -465,14 +425,6 @@ def export_w8a8_artifact(
                 tensors[norm_name + ".weight"],
                 [tensors[n + ".weight"] for n in linear_names],
                 scales[group],
-            )
-        if "down" in smooth_groups:
-            if "down" not in scales:
-                raise QuantArtifactError(f"层 {layer_id} 缺少 down 组的 smooth scale")
-            fold_swiglu_down(
-                tensors["mlp.up_proj.weight"],
-                tensors["mlp.down_proj.weight"],
-                scales["down"],
             )
         for suffix, tensor in tensors.items():
             name = prefix + suffix

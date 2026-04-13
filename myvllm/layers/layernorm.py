@@ -1,6 +1,8 @@
 import torch
 from torch import nn
 
+from myvllm.kernels.triton_fused_quant import rmsnorm_quantized
+
 
 class RMSNorm(nn.Module):
 
@@ -48,3 +50,13 @@ class RMSNorm(nn.Module):
             return self.rms_forward(x)
         else:
             return self.add_rms_forward(x, residual)
+
+    def forward_quantized(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
+        """RMSNorm 直接产生 A8；有 residual 时同时返回更新后的 residual。"""
+        return rmsnorm_quantized(x, self.weight, self.eps, residual)

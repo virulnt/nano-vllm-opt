@@ -1,4 +1,6 @@
+import json
 import pickle
+from pathlib import Path
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -12,8 +14,19 @@ from myvllm.layers.sampler import Sampler
 from myvllm.utils.context import set_context, get_context, reset_context
 from myvllm.engine.speculative import rejection_verify
 from myvllm.layers.attention import set_attention_backend
-from myvllm.layers.linear import set_quant_mode
+from myvllm.layers.linear import (
+    set_quant_mode,
+    set_w8a8_path_metrics,
+    set_w8a8_producer_fusion,
+)
 from myvllm.kernels.w4a16 import set_w4a16_backend
+from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
+from myvllm.quant.dispatch import (
+    bind_runtime,
+    current_runtime_signature,
+    new_w8a8_path_metrics,
+    read_w8a8_path_metrics,
+)
 from myvllm.utils.loader import load_model
 
 
@@ -41,15 +54,32 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        set_attention_backend(config.attention_backend)
-        set_quant_mode(config.quantization)
-        set_w4a16_backend(config.w4a16_backend)
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
-
-        self.dist_url = "tcp://localhost:2333"
         self._init_distributed()
+        set_attention_backend(config.attention_backend)
+        set_quant_mode(config.quantization)
+        set_w4a16_backend(config.w4a16_backend)
+        self.w8a8_path_metrics = (
+            new_w8a8_path_metrics(torch.device("cuda", rank))
+            if config.quantization == "w8a8"
+            else None
+        )
+        set_w8a8_path_metrics(self.w8a8_path_metrics)
+        self.w8a8_execution_profile = config.w8a8_execution_profile
+        if self.w8a8_execution_profile is not None:
+            self.w8a8_execution_profile = bind_runtime(
+                self.w8a8_execution_profile,
+                current_runtime_signature(rank),
+                input_dtype=str(hf_config.dtype).removeprefix("torch."),
+                strict=config.w8a8_dispatch_strict,
+            )
+        self.w8a8_producer_fusion = config.w8a8_producer_fusion and (
+            self.w8a8_execution_profile is None
+            or self.w8a8_execution_profile.compatible
+        )
+        set_w8a8_producer_fusion(self.w8a8_producer_fusion)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
@@ -62,6 +92,9 @@ class ModelRunner:
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
+        self.reset_w8a8_path_metrics()
+        if config.quantization == "w8a8" and rank == 0:
+            self._log_w8a8_runtime()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -75,6 +108,7 @@ class ModelRunner:
                 self.loop()
 
     def _init_distributed(self):
+        self.dist_url = "tcp://localhost:2333"
         dist.init_process_group("nccl", self.dist_url, world_size=self.world_size, rank=self.rank)
         torch.cuda.set_device(self.rank)
 
@@ -85,9 +119,59 @@ class ModelRunner:
             if self.rank == 0:
                 self.shm.unlink()
         if not self.enforce_eager:
-            del self.graphs, self.graph_pool
+            self.destroy_cudagraph()
         torch.cuda.synchronize()
+        set_w8a8_path_metrics(None)
         dist.destroy_process_group()
+
+    def reset_w8a8_path_metrics(self) -> None:
+        """device 上清零，不读取计数器；graph capture 后调用以排除 warmup。"""
+        if self.w8a8_path_metrics is not None:
+            self.w8a8_path_metrics.zero_()
+
+    def get_w8a8_path_metrics(self) -> dict[str, dict[str, int]]:
+        """benchmark 结束时唯一允许的 host 同步读取入口。"""
+        if self.w8a8_path_metrics is None:
+            return {
+                "unfused": {"calls": 0, "token_rows": 0},
+                "fused": {"calls": 0, "token_rows": 0},
+            }
+        return read_w8a8_path_metrics(self.w8a8_path_metrics)
+
+    def _log_w8a8_runtime(self) -> None:
+        metadata = self.config.quant_artifact_metadata
+        manifest_path = Path(self.config.model) / ARTIFACT_MANIFEST_FILENAME
+        artifact_triple = None
+        if manifest_path.is_file():
+            artifact_triple = list(load_artifact_manifest(manifest_path).version_triple)
+        profile = self.w8a8_execution_profile
+        fallback_reasons = (
+            list(profile.compatibility_reasons)
+            if profile is not None
+            else ["profile_not_configured"]
+        )
+        print(
+            "W8A8_RUNTIME "
+            + json.dumps(
+                {
+                    "artifact_path": metadata.path if metadata else self.config.model,
+                    "artifact_triple": artifact_triple,
+                    "profile_id": profile.profile_id if profile else None,
+                    "profile_compatible": profile.compatible if profile else None,
+                    "producer_fusion_enabled": self.w8a8_producer_fusion,
+                    "producer_fusion_capability": {
+                        "rmsnorm_qkv": self.w8a8_producer_fusion,
+                        "rmsnorm_gate_up": self.w8a8_producer_fusion,
+                        "silu_mul_down": self.w8a8_producer_fusion,
+                        "o_proj": False,
+                    },
+                    "fallback_reasons": fallback_reasons,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+            flush=True,
+        )
 
     def loop(self):
         while True:
@@ -320,6 +404,8 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        if hasattr(self, "graphs"):
+            self.destroy_cudagraph()
         config = self.config
         hf_config = config.hf_config
         max_bs = min(self.config.max_num_seqs, 512)
@@ -330,7 +416,11 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        self.graph_bs = sorted(
+            {bs for bs in [1, 2, 4, 8] if bs <= max_bs}
+            | set(range(16, max_bs + 1, 16))
+            | {max_bs}
+        )
         self.graphs = {}
         self.graph_pool = None
 
@@ -354,3 +444,24 @@ class ModelRunner:
             block_tables=block_tables,
             outputs=outputs,
         )
+        self.cudagraph_signature = self._current_cudagraph_signature()
+        self.cudagraph_generation = getattr(self, "cudagraph_generation", 0) + 1
+
+    def _current_cudagraph_signature(self) -> tuple[str, str | None, str]:
+        """graph 只属于当前 artifact/profile/kernel 三元组，禁止跨配置复用。"""
+        profile = self.w8a8_execution_profile
+        return (
+            str(Path(self.config.model).resolve()),
+            profile.profile_id if profile is not None else None,
+            "triton-w8a8-v1",
+        )
+
+    def destroy_cudagraph(self) -> None:
+        """切换 artifact/profile 前清除 runner 持有的全部旧 graph 引用。"""
+        graphs = getattr(self, "graphs", None)
+        if graphs is not None:
+            graphs.clear()
+        for name in ("graphs", "graph_pool", "graph_vars", "graph_bs"):
+            if hasattr(self, name):
+                delattr(self, name)
+        self.cudagraph_signature = None
