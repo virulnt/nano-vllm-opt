@@ -1,0 +1,33 @@
+[project]
+name = "nano-vllm-opt"
+version = "0.1.0"
+description = "A minimal, from-scratch reimplementation of nano-vllm (Qwen3 inference)"
+readme = "README.md"
+# Python 3.10~3.12（实测 3.12 + torch2.8 + flash-attn 预编译 wheel）
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=4.51.0",
+    "flash-attn>=2.0.0",
+    "xxhash>=3.0.0",
+    "numpy>=1.24",
+    "huggingface_hub>=0.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "black>=23.0",
+    "isort>=5.0",
+]
+
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+# 导入名与目录名一致，均为 myvllm；engine/layers/models/utils 为 PEP420 命名空间子包，
+# 故用 find_namespace 自动发现（含无 __init__.py 的子包）。
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["myvllm*"]
+namespaces = true
