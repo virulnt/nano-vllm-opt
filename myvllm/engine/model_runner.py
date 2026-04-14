@@ -7,9 +7,27 @@ from multiprocessing.shared_memory import SharedMemory
 from myvllm.config import Config
 from myvllm.engine.sequence import Sequence
 from myvllm.models.qwen3 import Qwen3ForCausalLM
+from myvllm.models.llama import LlamaForCausalLM
 from myvllm.layers.sampler import Sampler
 from myvllm.utils.context import set_context, get_context, reset_context
 from myvllm.utils.loader import load_model
+
+
+# 按 hf_config.architectures 选择模型实现。新增模型只需在此注册。
+MODEL_REGISTRY = {
+    "Qwen3ForCausalLM": Qwen3ForCausalLM,
+    "LlamaForCausalLM": LlamaForCausalLM,
+}
+
+
+def get_model_class(hf_config):
+    for arch in getattr(hf_config, "architectures", None) or []:
+        if arch in MODEL_REGISTRY:
+            return MODEL_REGISTRY[arch]
+    raise ValueError(
+        f"暂不支持的模型架构 {getattr(hf_config, 'architectures', None)}，"
+        f"已支持：{list(MODEL_REGISTRY)}"
+    )
 
 
 class ModelRunner:
@@ -28,7 +46,7 @@ class ModelRunner:
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
+        self.model = get_model_class(hf_config)(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
         self.warmup_model()
