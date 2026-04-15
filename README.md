@@ -26,7 +26,7 @@ UV_HTTP_TIMEOUT=600 uv sync --extra quant --extra marlin --extra dev
 离线量化使用 llm-compressor，并直接保存 compressed-tensors 标准 checkpoint：
 
 ```bash
-.venv/bin/python scripts/quantize_qwen3_4b_gptq.py
+.venv/bin/python scripts/quantize_w4a16_gptq.py
 ```
 
 脚本使用 wikitext-2 train 的 512 个定长样本，序列长度为 1024。加载产物时无需再执行格式转换：
@@ -56,13 +56,11 @@ Qwen3-4B 使用 WikiText-2 test 的 32×512 corpus PPL；各结果均计分 1635
 | BF16 | 无 | 无 | 16.1576 | — |
 | baseline | LLMC SQ α=0.8 | LLMC GPTQ | 16.2288 | +0.071 |
 | naive | 无 | LLMC GPTQ | 16.2973 | +0.140 |
-| ours α=0.7（旧） | attn/mlp/down fold | LLMC GPTQ | 16.3704 | +0.213 |
-| ours α=0.8（旧） | attn/mlp/down fold | LLMC GPTQ | 16.3909 | +0.233 |
-| ours α=0.7（修复后） | 标准 attn/mlp fold | LLMC GPTQ | 16.3562 | +0.199 |
-| ours α=0.8（修复后） | 标准 attn/mlp fold | LLMC GPTQ | 16.4102 | +0.253 |
+| ours α=0.7 | 标准 attn/mlp fold | LLMC GPTQ | 16.3562 | +0.199 |
+| ours α=0.8 | 标准 attn/mlp fold | LLMC GPTQ | 16.4102 | +0.253 |
 | ours α=0.8（controlled） | 使用 LLMC 实际 scale 的标准 attn/mlp fold | LLMC GPTQ | 16.2742 | +0.117 |
 
-修复后的 fold 每层只包含两组标准映射：
+fold 每层只包含两组标准映射：
 
 - `input_layernorm → q_proj/k_proj/v_proj`
 - `post_attention_layernorm → gate_proj/up_proj`
@@ -97,3 +95,44 @@ controlled 实验进一步从 LLMC α=0.8 checkpoint 的 RMSNorm 权重恢复其
 16.4102 降至 16.2742，改善 0.1360，并优于 naive 的 16.2973。由此确认主要退化来自
 SmoothQuant 统计不一致。controlled 与 LLMC oneshot 16.2288 仍相差 0.0454，剩余变量是
 两阶段 checkpoint 舍入和重新启动 GPTQ 与 LLMC 单次 oneshot pipeline 的交互。
+
+## W8A8 真实引擎路径的下游 Recovery 与数值保真度
+
+上一节的 PPL 与自研 oracle 校验只反映权重反量化后的语言建模损失，覆盖不到真实
+INT8×INT8 kernel。这里补一套走**真实引擎路径**（`quantization="w8a8"` → 激活逐 token
+量化 → `int8_gemm`，非反量化 oracle）的评测：进程内 lm-evaluation-harness 适配器驱动
+nano-vLLM，FP16 基线与 W8A8 各起独立子进程，逐任务算 Recovery% = W8A8 / FP16。
+
+W8A8 产物为 `llmc-a0.8`（LLMC SmoothQuant α=0.8 + GPTQ，即上表 baseline 配置），抽样
+`limit=200`，`lm_head` 不量化。
+
+### 下游任务 Recovery%
+
+| 任务 | 指标 | 样本 | FP16 | W8A8 | Δ | Recovery |
+|---|---|--:|--:|--:|--:|--:|
+| GSM8K (5-shot) | exact_match | 200 | 0.860 | 0.855 | -0.005 | 99.4% |
+| ARC-Challenge (25-shot) | acc_norm | 200 | 0.620 | 0.560 | -0.060 | 90.3% |
+| HellaSwag (10-shot) | acc_norm | 200 | 0.640 | 0.645 | +0.005 | 100.8% |
+| Macro | — | — | — | — | — | 96.8% |
+
+GSM8K 数学推理几乎无损（99.4%），HellaSwag 在抽样误差内持平；ARC-Challenge 最敏感
+（90.3%），是当前 W8A8 主要的下游退化点。`limit=200` 为抽样结果，非完整社区 benchmark
+分数（各任务约 ±3.5% 置信区间）。
+
+### 数值保真度门禁（FP16 vs 真实 W8A8 逐 logits）
+
+在 WikiText-2 test 的 2040 个预测位置上比对 FP16 与真实 W8A8 的 logits：
+
+| 指标 | 值 |
+|---|--:|
+| top-1 一致率 | 92.5% |
+| KL 中位数 | 0.0098 |
+| KL 均值 | 0.0495 |
+| finite 比例 | 100% |
+
+top-1 与 KL 中位数说明主体分布高度一致；该门禁定位为 kernel/loader 回归护栏，不作为质量
+终判（KL 在近基线区与下游质量并非线性相关）。
+
+评测脚本：`scripts/eval_recovery.py`（Recovery%）、`scripts/eval_fidelity.py`（保真度门禁）、
+`scripts/eval_adapter_parity.py`（适配器 vs HF 后端对齐），纯函数逻辑见
+`tests/test_{eval_recovery,fidelity_gate,lm_eval_adapter}.py`。

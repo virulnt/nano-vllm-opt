@@ -35,6 +35,10 @@ serve = [
     "fastapi>=0.115",
     "uvicorn>=0.32",
 ]
+# 下游任务准确率评测：EleutherAI lm-evaluation-harness（进程内适配器驱动真实引擎）。
+eval = [
+    "lm-eval>=0.4.3",
+]
 dev = [
     "black>=23.12",
     "isort>=5.13",

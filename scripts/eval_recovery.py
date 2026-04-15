@@ -1,0 +1,119 @@
+"""下游任务 Recovery%：FP16 与真实 W8A8 各起子进程跑 lm-eval，父进程算 Recovery% + Δ。
+
+--w8a8 必须是 compressed-tensors 产物（真实引擎路径只认它），非 nano-native int8_w8a8。
+
+运行（regression 档）:
+    .venv/bin/python scripts/eval_recovery.py \
+        --fp ~/huggingface/Qwen3-4B --w8a8 ~/huggingface/w8a8-community/llmc-a0.8 \
+        --profile regression
+"""
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from benchmarks.metrics import (
+    parse_metric_key,
+    recovery_pct,
+    abs_delta,
+    macro_recovery,
+    worst_task_recovery,
+)
+from benchmarks.subprocess_quant import WorkerRequest, run_worker
+
+# 标准 shot 数与 headline metric,filter。metric,filter 键（如 exact_match,flexible-extract）
+# 与 lm-eval 的 task yaml 版本绑定：升级 harness 若改了 filter 命名，parse_metric_key 会
+# 直接 KeyError 报出缺失键而非静默取错值。锁定的 harness 版本见 pyproject（lm-eval>=0.4.3）。
+TASKS = [
+    {"name": "gsm8k", "num_fewshot": 5, "metric": "exact_match,flexible-extract"},
+    {"name": "arc_challenge", "num_fewshot": 25, "metric": "acc_norm,none"},
+    {"name": "hellaswag", "num_fewshot": 10, "metric": "acc_norm,none"},
+]
+PROFILE_LIMIT = {"smoke": 30, "regression": 300, "release": None}
+
+
+def build_recovery_table(fp: dict, w8: dict, tasks: list[dict]) -> dict:
+    rows, pairs = [], []
+    for t in tasks:
+        f = parse_metric_key(fp[t["name"]], t["metric"])
+        w = parse_metric_key(w8[t["name"]], t["metric"])
+        rows.append({
+            "task": t["name"], "metric": t["metric"],
+            "fp16": f, "w8a8": w,
+            "delta": abs_delta(f, w), "recovery": recovery_pct(f, w),
+        })
+        pairs.append((f, w))
+    return {
+        "rows": rows,
+        "macro_recovery": macro_recovery(pairs),
+        "worst_recovery": worst_task_recovery(pairs),
+    }
+
+
+def op_lm_eval(req) -> dict:
+    from transformers import AutoTokenizer
+    from lm_eval import simple_evaluate
+
+    from myvllm import LLM
+    from benchmarks.lm_eval_adapter import NanoVLLMLM
+    from benchmarks.activation_quant_analysis import (
+        _GPU_MEMORY_UTILIZATION,
+        _MAX_MODEL_LEN,
+        _MAX_NUM_BATCHED_TOKENS,
+    )
+
+    cfg = req.config
+    # few-shot（尤其 ARC-C 25-shot）prompt 常超默认 1024，故 max_model_len 可配；
+    # 单序列 forward_logits 绕开调度器 token 预算，max_num_batched_tokens 取够即可。
+    max_model_len = cfg.get("max_model_len", _MAX_MODEL_LEN)
+    tokenizer = AutoTokenizer.from_pretrained(req.model_path)
+    llm = LLM(
+        req.model_path,
+        enforce_eager=True,
+        tensor_parallel_size=1,
+        quantization=req.quantization,
+        gpu_memory_utilization=_GPU_MEMORY_UTILIZATION,
+        max_model_len=max_model_len,
+        max_num_batched_tokens=max(max_model_len, _MAX_NUM_BATCHED_TOKENS),
+    )
+    adapter = NanoVLLMLM(llm=llm, tokenizer=tokenizer, max_length=max_model_len)
+    scores = {}
+    for t in cfg["tasks"]:
+        res = simple_evaluate(
+            model=adapter, tasks=[t["name"]],
+            num_fewshot=t["num_fewshot"], limit=cfg["limit"],
+        )
+        scores[t["name"]] = res["results"][t["name"]]
+    return scores
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--fp", required=True)
+    p.add_argument("--w8a8", required=True)
+    p.add_argument("--profile", choices=list(PROFILE_LIMIT), default="regression")
+    p.add_argument("--tasks", default=None, help="逗号分隔任务名子集，默认全部")
+    p.add_argument("--limit", type=int, default=None, help="覆盖 profile 的样本上限")
+    p.add_argument("--max-model-len", type=int, default=4096)
+    args = p.parse_args()
+
+    tasks = TASKS if not args.tasks else [
+        t for t in TASKS if t["name"] in set(args.tasks.split(","))
+    ]
+    limit = args.limit if args.limit is not None else PROFILE_LIMIT[args.profile]
+    cfg = {"tasks": tasks, "limit": limit, "max_model_len": args.max_model_len}
+    with tempfile.TemporaryDirectory() as d:
+        fp = run_worker(WorkerRequest("lm_eval", args.fp, None, cfg), f"{d}/fp")
+        w8 = run_worker(WorkerRequest("lm_eval", args.w8a8, "w8a8", cfg), f"{d}/w8")
+    table = build_recovery_table(fp, w8, tasks)
+    table["profile"] = args.profile
+    table["sampled"] = args.profile != "release"
+    print("RECOVERY_JSON " + json.dumps(table, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

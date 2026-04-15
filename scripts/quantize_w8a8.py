@@ -27,7 +27,7 @@
     eval     用 fake-quant oracle 测 corpus PPL
 
 用法：
-    python scripts/quantize_w8a8_community.py --alpha 0.8 --work-dir ~/huggingface/w8a8-community
+    python scripts/quantize_w8a8.py --alpha 0.8 --work-dir ~/huggingface/w8a8-community
 """
 
 import argparse
@@ -44,10 +44,34 @@ import torch
 
 from myvllm.quant.smoothquant import (
     SMOOTH_GROUPS,
-    _source_readers,
     compute_smooth_scale,
     fold_rmsnorm_linears,
 )
+
+
+def _source_readers(source_dir: Path):
+    """打开源 checkpoint 的全部分片，返回 (weight_map, 文件名 -> safetensors 句柄)。
+
+    同时支持分片布局（带 `model.safetensors.index.json`）与单文件小模型两种。
+    """
+    from safetensors import safe_open
+
+    index_path = source_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        single = source_dir / "model.safetensors"
+        if not single.is_file():
+            raise SystemExit(
+                f"源 checkpoint 既没有 {index_path.name} 也没有 {single.name}: {source_dir}"
+            )
+        with safe_open(single, framework="pt") as handle:
+            weight_map = {name: single.name for name in handle.keys()}
+    handles = {
+        filename: safe_open(source_dir / filename, framework="pt")
+        for filename in sorted(set(weight_map.values()))
+    }
+    return weight_map, handles
 
 _DATA_DIR = _REPO_ROOT / "docs" / "superpowers" / "results" / "data" / "stage3"
 _ABSMAX = _DATA_DIR / "smoothquant-absmax.safetensors"
@@ -215,7 +239,8 @@ def _load_absmax() -> dict:
 
     if not _ABSMAX.is_file():
         raise SystemExit(
-            f"缺少校准统计 {_ABSMAX}；先跑 scripts/export_w8a8_qwen3.py --stages calibrate"
+            f"缺少校准统计 {_ABSMAX}（应随仓库提交）；smooth 阶段消费这份逐输入通道 absmax，"
+            "默认 oneshot 阶段则由 llm-compressor 自行采集，不依赖它"
         )
     return load_file(_ABSMAX)
 
