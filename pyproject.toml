@@ -3,30 +3,33 @@ name = "nano-vllm-opt"
 version = "0.1.0"
 description = "A minimal, from-scratch reimplementation of nano-vllm (Qwen3 inference)"
 readme = "README.md"
-# Python 3.10~3.12（实测 3.12 + torch2.8 + flash-attn 预编译 wheel）
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.12,<3.13"
+
 dependencies = [
-    "torch>=2.4.0",
-    "transformers>=4.51.0",
-    "flash-attn>=2.0.0",
-    "xxhash>=3.0.0",
-    "numpy>=1.24",
-    "huggingface_hub>=0.20",
+    "torch==2.8.0",
+    "transformers==5.12.1",
+    # 仅用于 benchmark/测试对比（flash_attn 对比后端与对照组），引擎默认 triton 后端不依赖。
+    # 官方针对 Python 3.12 + CUDA 12 + Torch 2.8 预编译的 wheel 包
+    "flash-attn @ https://ghfast.top/https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/flash_attn-2.8.3.post1+cu12torch2.8cxx11abiFalse-cp312-cp312-linux_x86_64.whl",
+    "xxhash==3.7.0",
+    "numpy==2.4.6",
+    "huggingface_hub==1.20.1",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0",
-    "black>=23.0",
-    "isort>=5.0",
+    "black>=23.12",
+    "isort>=5.13",
+    "pytest>=8.0",
 ]
 
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = [
+    "setuptools==70.2.0",
+    "wheel==0.47.0"
+]
 build-backend = "setuptools.build_meta"
 
-# 导入名与目录名一致，均为 myvllm；engine/layers/models/utils 为 PEP420 命名空间子包，
-# 故用 find_namespace 自动发现（含无 __init__.py 的子包）。
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["myvllm*"]
