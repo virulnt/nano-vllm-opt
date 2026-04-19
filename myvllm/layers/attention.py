@@ -55,6 +55,7 @@ def store_kvcache_kernel(
 
 
 def store_kvcache(key: torch.Tensor, value: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, slot_mapping: torch.Tensor):
+    # [N，num_kv_head, head_dim] , N 为所有用户拼再一块的token 数量， 拒绝padding, flat(3 + 4 + 5)
     N, num_heads, head_dim = key.shape
     D = num_heads * head_dim
     assert key.stride(-1) == 1 and value.stride(-1) == 1
@@ -92,6 +93,8 @@ class Attention(nn.Module):
                                              context.cu_seqlens_q, context.cu_seqlens_k,
                                              context.max_seqlen_q, scale=self.scale)
                 else:
+                    #   prompt tokens  -->  Q,K,V 线性投影  -->  store_kvcache 写入
+                    #                     -->  flash_attn_varlen（整段或带 prefix 的 cache）
                     o = varlen_prefill_triton(q, k, v,
                                               context.cu_seqlens_q, context.cu_seqlens_k,
                                               context.max_seqlen_q, scale=self.scale)
@@ -111,6 +114,8 @@ class Attention(nn.Module):
                                         context.block_tables, context.context_lens,
                                         scale=self.scale)
             else:
+                #   1 new token      -->  Q ；K,V 新向量写入 cache
+                #                     -->  flash_attn_with_kvcache（读大块 cache）
                 o = _import_flash_attn().flash_attn_with_kvcache(
                     q.unsqueeze(1), k_cache, v_cache,
                     cache_seqlens=context.context_lens, block_table=context.block_tables,

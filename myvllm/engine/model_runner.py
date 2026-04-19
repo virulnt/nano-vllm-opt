@@ -11,6 +11,7 @@ from myvllm.models.llama import LlamaForCausalLM
 from myvllm.layers.sampler import Sampler
 from myvllm.utils.context import set_context, get_context, reset_context
 from myvllm.layers.attention import set_attention_backend
+from myvllm.layers.linear import set_quant_mode
 from myvllm.utils.loader import load_model
 
 
@@ -39,6 +40,7 @@ class ModelRunner:
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
         set_attention_backend(config.attention_backend)
+        set_quant_mode(config.quantization)
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
