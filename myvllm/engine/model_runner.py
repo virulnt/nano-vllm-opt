@@ -1,25 +1,34 @@
 import json
 import pickle
+from multiprocessing.shared_memory import SharedMemory
+from multiprocessing.synchronize import Event
 from pathlib import Path
+
 import torch
 import torch.distributed as dist
-from multiprocessing.synchronize import Event
-from multiprocessing.shared_memory import SharedMemory
 
 from myvllm.config import Config
+from myvllm.engine.kv_backend import (
+    build_kv_backend,
+    set_attention_backend,
+    set_kv_backend,
+)
+from myvllm.engine.kv_layout import (
+    bind_kv_cache_to_modules,
+    build_kv_cache,
+    kv_block_bytes,
+)
 from myvllm.engine.sequence import Sequence
-from myvllm.models.qwen3 import Qwen3ForCausalLM
-from myvllm.models.llama import LlamaForCausalLM
-from myvllm.layers.sampler import Sampler
-from myvllm.utils.context import set_context, get_context, reset_context
 from myvllm.engine.speculative import rejection_verify
-from myvllm.layers.attention import set_attention_backend
+from myvllm.kernels.w4a16 import set_w4a16_backend
 from myvllm.layers.linear import (
     set_quant_mode,
     set_w8a8_path_metrics,
     set_w8a8_producer_fusion,
 )
-from myvllm.kernels.w4a16 import set_w4a16_backend
+from myvllm.layers.sampler import Sampler
+from myvllm.models.llama import LlamaForCausalLM
+from myvllm.models.qwen3 import Qwen3ForCausalLM
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 from myvllm.quant.dispatch import (
     bind_runtime,
@@ -27,8 +36,8 @@ from myvllm.quant.dispatch import (
     new_w8a8_path_metrics,
     read_w8a8_path_metrics,
 )
+from myvllm.utils.context import get_context, reset_context, set_context
 from myvllm.utils.loader import load_model
-
 
 # 按 hf_config.architectures 选择模型实现。新增模型只需在此注册。
 MODEL_REGISTRY = {
@@ -58,7 +67,7 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self._init_distributed()
-        set_attention_backend(config.attention_backend)
+        set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
         set_quant_mode(config.quantization)
         set_w4a16_backend(config.w4a16_backend)
         self.w8a8_path_metrics = (
@@ -109,7 +118,9 @@ class ModelRunner:
 
     def _init_distributed(self):
         self.dist_url = "tcp://localhost:2333"
-        dist.init_process_group("nccl", self.dist_url, world_size=self.world_size, rank=self.rank)
+        dist.init_process_group(
+            "nccl", self.dist_url, world_size=self.world_size, rank=self.rank
+        )
         torch.cuda.set_device(self.rank)
 
     def exit(self):
@@ -184,7 +195,7 @@ class ModelRunner:
         assert self.world_size > 1 and self.rank > 0
         self.event.wait()
         n = int.from_bytes(self.shm.buf[0:4], "little")
-        method_name, *args = pickle.loads(self.shm.buf[4:n+4])
+        method_name, *args = pickle.loads(self.shm.buf[4 : n + 4])
         self.event.clear()
         return method_name, args
 
@@ -193,7 +204,7 @@ class ModelRunner:
         data = pickle.dumps([method_name, *args])
         n = len(data)
         self.shm.buf[0:4] = n.to_bytes(4, "little")
-        self.shm.buf[4:n+4] = data
+        self.shm.buf[4 : n + 4] = data
         for event in self.event:
             event.set()
 
@@ -206,7 +217,10 @@ class ModelRunner:
     def warmup_model(self):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
+        max_num_batched_tokens, max_model_len = (
+            self.config.max_num_batched_tokens,
+            self.config.max_model_len,
+        )
         seq_len = min(max_num_batched_tokens, max_model_len)
         num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
@@ -226,7 +240,9 @@ class ModelRunner:
             logits = self.run_model(input_ids, positions, True)
             expected = (len(seqs), self.config.hf_config.vocab_size)
             if tuple(logits.shape) != expected:
-                raise RuntimeError(f"W8A8 启动检查 logits 形状应为 {expected}，实际 {tuple(logits.shape)}")
+                raise RuntimeError(
+                    f"W8A8 启动检查 logits 形状应为 {expected}，实际 {tuple(logits.shape)}"
+                )
             if not torch.isfinite(logits).all().item():
                 raise RuntimeError("W8A8 启动检查发现非有限 logits")
             temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
@@ -242,23 +258,34 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
-        head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        block_bytes = kv_block_bytes(
+            hf_config, self.block_size, config.kvcache_dtype, self.world_size
+        )
+        config.num_kvcache_blocks = (
+            int(total * config.gpu_memory_utilization - used - peak + current)
+            // block_bytes
+        )
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
-        layer_id = 0
-        for module in self.model.modules():
-            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
-                layer_id += 1
+        payload, qparams = build_kv_cache(
+            hf_config,
+            config.num_kvcache_blocks,
+            self.block_size,
+            config.kvcache_dtype,
+            torch.device("cuda", self.rank),
+            self.world_size,
+        )
+        self.kv_cache = payload
+        self.kv_qparams = qparams
+        bind_kv_cache_to_modules(self.model, payload, qparams)
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
-        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        block_tables = [
+            seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs
+        ]
+        block_tables = torch.tensor(
+            block_tables, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):
@@ -281,7 +308,7 @@ class ModelRunner:
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
-            if not seq.block_table:    # warmup
+            if not seq.block_table:  # warmup
                 continue
             start_block = start // self.block_size
             end_block = (end + self.block_size - 1) // self.block_size
@@ -292,16 +319,37 @@ class ModelRunner:
                 if i != end_block - 1:
                     slot_end = seq.block_table[i] * self.block_size + self.block_size
                 else:
-                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
+                    slot_end = (
+                        seq.block_table[i] * self.block_size + end - i * self.block_size
+                    )
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
             block_tables = self.prepare_block_tables(seqs)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
+            non_blocking=True
+        )
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
+            non_blocking=True
+        )
+        cu_seqlens_q = torch.tensor(
+            cu_seqlens_q, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        cu_seqlens_k = torch.tensor(
+            cu_seqlens_k, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(
+            slot_mapping, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        set_context(
+            True,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            slot_mapping,
+            None,
+            block_tables,
+        )
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
@@ -313,22 +361,41 @@ class ModelRunner:
             input_ids.append(seq.last_token)
             positions.append(len(seq) - 1)
             context_lens.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+            slot_mapping.append(
+                seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
+            )
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
+            non_blocking=True
+        )
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
+            non_blocking=True
+        )
+        slot_mapping = torch.tensor(
+            slot_mapping, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        context_lens = torch.tensor(
+            context_lens, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+        set_context(
+            False,
+            slot_mapping=slot_mapping,
+            context_lens=context_lens,
+            block_tables=block_tables,
+        )
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
-        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
+        temperatures = torch.tensor(
+            temperatures, dtype=torch.float32, pin_memory=True
+        ).cuda(non_blocking=True)
         return temperatures
 
     @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+    def run_model(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool
+    ):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
@@ -342,15 +409,21 @@ class ModelRunner:
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+            graph_vars["block_tables"][
+                :bs, : context.block_tables.size(1)
+            ] = context.block_tables
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        input_ids, positions = (
+            self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        )
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        token_ids = (
+            self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        )
         reset_context()
         return token_ids
 
@@ -366,12 +439,16 @@ class ModelRunner:
 
     def verify_seq(self, seq: Sequence, seq_logits: torch.Tensor) -> list[int]:
         # 部分 prefill 未完成：本序列不产出 token
-        if seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_prompt_tokens:
+        if (
+            seq.is_prefill
+            and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_prompt_tokens
+        ):
             return []
         d = len(seq.draft_tokens)
         rows = seq_logits if d > 0 else seq_logits[-1:]
-        temps = torch.full((rows.size(0),), seq.temperature,
-                           dtype=torch.float32, device=rows.device)
+        temps = torch.full(
+            (rows.size(0),), seq.temperature, dtype=torch.float32, device=rows.device
+        )
         probs = self.sampler.probs(rows, temps)
         return rejection_verify(seq.draft_tokens, probs, self.sampler)
 
@@ -393,8 +470,12 @@ class ModelRunner:
                 logits_indices.extend(range(offset, offset + q))
                 kept.append(q)
             offset += q
-        get_context().logits_indices = torch.tensor(logits_indices, dtype=torch.int64, device=input_ids.device)
-        logits = self.run_model(input_ids, positions, True)  # (sum(kept), vocab)，rank0 有效
+        get_context().logits_indices = torch.tensor(
+            logits_indices, dtype=torch.int64, device=input_ids.device
+        )
+        logits = self.run_model(
+            input_ids, positions, True
+        )  # (sum(kept), vocab)，rank0 有效
         accepted_lists = None
         if self.rank == 0:
             chunks = torch.split(logits, kept, dim=0)
@@ -426,10 +507,15 @@ class ModelRunner:
 
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
-            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
+            set_context(
+                False,
+                slot_mapping=slot_mapping[:bs],
+                context_lens=context_lens[:bs],
+                block_tables=block_tables[:bs],
+            )
+            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # warmup
             with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # capture
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
             self.graphs[bs] = graph
