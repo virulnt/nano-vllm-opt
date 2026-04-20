@@ -1,0 +1,327 @@
+"""RMSNorm/SiluAndMul producer fusion 的数值与 CUDA graph 门禁。"""
+
+import pytest
+import torch
+from torch import nn
+
+from myvllm.layers.activation import SiluAndMul
+from myvllm.layers.layernorm import RMSNorm
+from myvllm.layers.quant import quant_per_token
+
+
+def _compiled_rmsnorm_reference(norm, x, residual):
+    """复现 Inductor 实际融合后的 opmath 精度，而非禁用 compile 的 eager 舍入。"""
+    source = x.float() if residual is None else x.float() + residual.float()
+    variance = source.square().mean(dim=-1, keepdim=True)
+    output = (
+        source * torch.rsqrt(variance + norm.eps) * norm.weight.float()
+    ).to(x.dtype)
+    residual_out = source.to(x.dtype) if residual is not None else None
+    return output, residual_out
+
+
+def _compiled_silu_and_mul_reference(x):
+    """复现 Inductor 在单 kernel 内以 FP32 opmath 执行 SiLU 与乘法的语义。"""
+    gate, up = x.chunk(2, dim=-1)
+    return (gate.float() / (1.0 + torch.exp(-gate.float())) * up.float()).to(
+        x.dtype
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m,k", [(1, 2560), (33, 3584)])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_rmsnorm_forward_quantized_matches_compiled_chain(dtype, m, k, with_residual):
+    torch.manual_seed(m + k)
+    norm = RMSNorm(k, eps=1e-6).cuda().to(dtype)
+    norm.weight.data.uniform_(0.5, 1.5)
+    x = (torch.randn(m, k, device="cuda", dtype=dtype) * 0.5).contiguous()
+    residual = (
+        (torch.randn_like(x) * 0.25).contiguous() if with_residual else None
+    )
+
+    # conftest 为测试稳定性禁用了 torch.compile，因此显式构造生产编译路径的
+    # reference，避免 eager 在 norm 与 weight 之间插入额外的低精度舍入。
+    reference_fp, reference_residual = _compiled_rmsnorm_reference(
+        norm, x, residual
+    )
+    expected_q, expected_scale = quant_per_token(reference_fp)
+
+    actual = norm.forward_quantized(x, residual)
+    if with_residual:
+        actual_q, actual_scale, actual_residual = actual
+        assert torch.equal(actual_residual, reference_residual)
+    else:
+        actual_q, actual_scale = actual
+    assert torch.equal(actual_q, expected_q)
+    assert torch.equal(actual_scale, expected_scale)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rmsnorm_forward_quantized_zero_rows(dtype):
+    norm = RMSNorm(256).cuda().to(dtype)
+    x = torch.zeros(4, 256, device="cuda", dtype=dtype)
+    x_q, scale = norm.forward_quantized(x)
+    assert torch.count_nonzero(x_q) == 0
+    assert torch.equal(scale, torch.ones_like(scale))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rmsnorm_forward_quantized_supports_strided_residual_rows(dtype):
+    torch.manual_seed(7)
+    norm = RMSNorm(256, eps=1e-6).cuda().to(dtype)
+    x = torch.randn(5, 256, device="cuda", dtype=dtype)
+    residual = torch.randn(10, 256, device="cuda", dtype=dtype)[::2]
+    assert residual.stride(0) != x.stride(0)
+    reference_fp, reference_residual = _compiled_rmsnorm_reference(
+        norm, x, residual
+    )
+    expected_q, expected_scale = quant_per_token(reference_fp)
+
+    actual_q, actual_scale, actual_residual = norm.forward_quantized(x, residual)
+
+    assert torch.equal(actual_q, expected_q)
+    assert torch.equal(actual_scale, expected_scale)
+    assert torch.equal(actual_residual, reference_residual)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m,k", [(1, 2560), (33, 9728)])
+def test_silu_and_mul_forward_quantized_matches_compiled_chain(dtype, m, k):
+    torch.manual_seed(m + k)
+    activation = SiluAndMul().cuda()
+    x = (torch.randn(m, 2 * k, device="cuda", dtype=dtype) * 0.5).contiguous()
+    expected_q, expected_scale = quant_per_token(
+        _compiled_silu_and_mul_reference(x)
+    )
+
+    actual_q, actual_scale = activation.forward_quantized(x)
+
+    assert torch.equal(actual_q, expected_q)
+    assert torch.equal(actual_scale, expected_scale)
+
+
+def test_fused_quantized_producers_are_cuda_graph_capturable():
+    dtype = torch.bfloat16
+    norm = RMSNorm(2560).cuda().to(dtype)
+    activation = SiluAndMul().cuda()
+    static_norm = torch.randn(8, 2560, device="cuda", dtype=dtype)
+    static_gate_up = torch.randn(8, 2 * 9728, device="cuda", dtype=dtype)
+
+    norm.forward_quantized(static_norm)
+    activation.forward_quantized(static_gate_up)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        norm_q, norm_scale = norm.forward_quantized(static_norm)
+        act_q, act_scale = activation.forward_quantized(static_gate_up)
+
+    for seed in range(3):
+        torch.manual_seed(seed + 1)
+        new_norm = torch.randn_like(static_norm)
+        new_gate_up = torch.randn_like(static_gate_up)
+        static_norm.copy_(new_norm)
+        static_gate_up.copy_(new_gate_up)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager_norm_q, eager_norm_scale = norm.forward_quantized(new_norm)
+        eager_act_q, eager_act_scale = activation.forward_quantized(new_gate_up)
+        actual = (norm_q, norm_scale, act_q, act_scale)
+        expected = (eager_norm_q, eager_norm_scale, eager_act_q, eager_act_scale)
+        for got, want in zip(actual, expected):
+            assert torch.equal(got, want)
+
+
+class _LinearStub(nn.Module):
+    def __init__(self, output):
+        super().__init__()
+        self.output = output
+        self.quantized_args = None
+        self.plain_arg = None
+
+    def forward(self, x):
+        self.plain_arg = x
+        return self.output
+
+    def forward_quantized(self, *args):
+        self.quantized_args = args
+        return self.output
+
+
+class _ActivationStub(nn.Module):
+    def __init__(self, output):
+        super().__init__()
+        self.output = output
+        self.arg = None
+
+    def forward_quantized(self, x):
+        self.arg = x
+        return self.output
+
+
+def test_qwen3_mlp_quantized_chain_connects_three_fused_stages():
+    from myvllm.models.qwen3 import Qwen3MLP
+
+    mlp = Qwen3MLP.__new__(Qwen3MLP)
+    nn.Module.__init__(mlp)
+    gate_up = torch.randn(2, 16)
+    down_q = torch.randint(-127, 128, (2, 8), dtype=torch.int8)
+    down_scale = torch.rand(2)
+    result = torch.randn(2, 4)
+    mlp.gate_up_proj = _LinearStub(gate_up)
+    mlp.act_fn = _ActivationStub((down_q, down_scale))
+    mlp.down_proj = _LinearStub(result)
+    x_q = torch.randint(-127, 128, (2, 4), dtype=torch.int8)
+    x_scale = torch.rand(2)
+
+    actual = mlp.forward_quantized(x_q, x_scale)
+
+    assert actual is result
+    assert mlp.gate_up_proj.quantized_args[0] is x_q
+    assert mlp.gate_up_proj.quantized_args[1] is x_scale
+    assert mlp.act_fn.arg is gate_up
+    assert mlp.down_proj.quantized_args[0] is down_q
+    assert mlp.down_proj.quantized_args[1] is down_scale
+
+
+class _RotaryStub(nn.Module):
+    def forward(self, positions, q, k):
+        return q, k
+
+
+class _AttentionStub(nn.Module):
+    def forward(self, q, k, v):
+        return q
+
+
+def test_qwen3_attention_quantized_chain_keeps_o_proj_on_dynamic_a8():
+    from myvllm.models.qwen3 import Qwen3Attention
+
+    attention = Qwen3Attention.__new__(Qwen3Attention)
+    nn.Module.__init__(attention)
+    attention.q_size = 4
+    attention.kv_size = 2
+    attention.num_heads = 2
+    attention.num_kv_heads = 1
+    attention.head_dim = 2
+    attention.qkv_bias = False
+    qkv = torch.randn(3, 8)
+    result = torch.randn(3, 4)
+    attention.qkv_proj = _LinearStub(qkv)
+    attention.q_norm = nn.Identity()
+    attention.k_norm = nn.Identity()
+    attention.rotary_emb = _RotaryStub()
+    attention.attn = _AttentionStub()
+    attention.o_proj = _LinearStub(result)
+    x_q = torch.randint(-127, 128, (3, 4), dtype=torch.int8)
+    x_scale = torch.rand(3)
+
+    actual = attention.forward_quantized(torch.arange(3), x_q, x_scale)
+
+    assert actual is result
+    assert attention.qkv_proj.quantized_args[0] is x_q
+    assert attention.qkv_proj.quantized_args[1] is x_scale
+    assert attention.o_proj.plain_arg.shape == (3, 4)
+    assert attention.o_proj.quantized_args is None
+
+
+class _NormStub(nn.Module):
+    def __init__(self, without_residual, with_residual):
+        super().__init__()
+        self.without_residual = without_residual
+        self.with_residual = with_residual
+        self.calls = []
+
+    def forward_quantized(self, x, residual=None):
+        self.calls.append((x, residual))
+        return self.without_residual if residual is None else self.with_residual
+
+
+def test_qwen3_decoder_w8a8_connects_norm_producers_to_consumers():
+    from myvllm.models.qwen3 import Qwen3DecoderLayer
+
+    layer = Qwen3DecoderLayer.__new__(Qwen3DecoderLayer)
+    nn.Module.__init__(layer)
+    layer.w8a8 = True
+    first_q = torch.ones(2, 4, dtype=torch.int8)
+    first_scale = torch.ones(2)
+    second_q = torch.full((2, 4), 2, dtype=torch.int8)
+    second_scale = torch.full((2,), 2.0)
+    residual_out = torch.randn(2, 4)
+    attention_out = torch.randn(2, 4)
+    mlp_out = torch.randn(2, 4)
+    layer.input_layernorm = _NormStub(
+        (first_q, first_scale), (first_q, first_scale, residual_out)
+    )
+    layer.post_attention_layernorm = _NormStub(
+        (second_q, second_scale), (second_q, second_scale, residual_out)
+    )
+    layer.self_attn = _LinearStub(attention_out)
+    layer.mlp = _LinearStub(mlp_out)
+    hidden = torch.randn(2, 4)
+
+    positions = torch.arange(2)
+    actual_hidden, actual_residual = layer(positions, hidden, None)
+
+    assert actual_hidden is mlp_out
+    assert actual_residual is residual_out
+    assert layer.self_attn.quantized_args[0] is positions
+    assert layer.self_attn.quantized_args[1] is first_q
+    assert layer.self_attn.quantized_args[2] is first_scale
+    assert layer.mlp.quantized_args[0] is second_q
+    assert layer.mlp.quantized_args[1] is second_scale
+    assert layer.post_attention_layernorm.calls[0][0] is attention_out
+    assert layer.post_attention_layernorm.calls[0][1] is hidden
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [(None, False), ("int8", False), ("w4a16", False), ("w8a8", True)],
+)
+def test_qwen3_decoder_enables_fusion_only_for_formal_w8a8(mode, expected, monkeypatch):
+    from transformers import Qwen3Config
+    from myvllm.layers.linear import set_quant_mode, set_w8a8_producer_fusion
+    from myvllm.models.qwen3 import Qwen3DecoderLayer
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    config = Qwen3Config(
+        hidden_size=256,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        attention_bias=False,
+    )
+    set_quant_mode(mode)
+    set_w8a8_producer_fusion(True)
+    try:
+        layer = Qwen3DecoderLayer(config)
+        assert layer.w8a8 is expected
+    finally:
+        set_quant_mode(None)
+
+
+def test_qwen3_decoder_can_disable_formal_w8a8_producer_fusion(monkeypatch):
+    from transformers import Qwen3Config
+    from myvllm.layers.linear import set_quant_mode, set_w8a8_producer_fusion
+    from myvllm.models.qwen3 import Qwen3DecoderLayer
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    config = Qwen3Config(
+        hidden_size=256,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        attention_bias=False,
+    )
+    set_quant_mode("w8a8")
+    set_w8a8_producer_fusion(False)
+    try:
+        assert not Qwen3DecoderLayer(config).w8a8
+    finally:
+        set_w8a8_producer_fusion(True)
+        set_quant_mode(None)

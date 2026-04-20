@@ -194,9 +194,5 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 .codegraph
-# docs 默认仍忽略；Stage 3 的协议与执行日志是可审查交付物，单独纳入版本控制。
 docs
 cache
-AGENTS.md
-CLAUDE.md
-tests
