@@ -1,4 +1,4 @@
-"""Varlen prefill attention（自研 Triton，单 kernel 双特化）。
+"""Varlen prefill attention（Triton，单 kernel 双特化）。
 
 - varlen_prefill_triton:       连续 varlen K/V（普通 prefill、warmup）
 - paged_prefill_triton:        K/V 从分页 KV cache 经 block_table 读取（prefix cache 命中）

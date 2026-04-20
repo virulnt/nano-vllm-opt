@@ -108,7 +108,7 @@ class Attention(nn.Module):
                     softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         else:    # decode
             if _ATTENTION_BACKEND == "triton":
-                # 自研分页 kernel：q/输出为 (batch, num_heads, head_dim)，
+                # 分页 kernel：q/输出为 (batch, num_heads, head_dim)，
                 # 无 host 同步，可被 CUDA graph 捕获
                 o = paged_decode_triton(q, k_cache, v_cache,
                                         context.block_tables, context.context_lens,

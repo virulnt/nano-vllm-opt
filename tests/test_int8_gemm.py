@@ -1,4 +1,4 @@
-"""自研 triton int8 gemm 数值正确性测试。
+"""triton int8 gemm 数值正确性测试。
 
 对照:
 - reference_int8_gemm: 精确 int32 参考（a.int32 @ b.int32.T 再乘 scale）
