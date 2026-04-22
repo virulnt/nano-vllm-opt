@@ -401,7 +401,11 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
     )
     actual = CudaInt8KVBackend().prefill(q, k, v, cuda_storage, metadata, 0.125)
 
-    assert torch.equal(actual, expected)
+    # CUDA 路径走融合 int8 prefill（tile 内反量化 + fp16 dot），与 fp32 reference
+    # 在容差内一致，而非逐位相等；store 侧仍逐位对齐 reference。
+    tolerance = 1e-2 if dtype == torch.float16 else 5e-2
+    assert (actual.float() - expected.float()).abs().max().item() < tolerance
+    assert torch.isfinite(actual).all()
     assert torch.equal(cuda_storage.k_cache, reference_storage.k_cache)
     assert torch.equal(cuda_storage.v_qparams, reference_storage.v_qparams)
 

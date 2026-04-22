@@ -430,12 +430,41 @@ class ModelRunner:
     @torch.inference_mode()
     def _prefill_logits(self, seq: Sequence) -> torch.Tensor:
         """对单个已分配 block 的序列做一次 prefill，返回全位置 logits (len, vocab)。
-        供 eval harness 的 PPL 用；复用 run_speculative 的 logits_indices 模式。"""
+        供 eval harness 的 PPL 用；复用 run_speculative 的 logits_indices 模式。
+
+        注意：整段一次性 prefill 是 fresh 路径（block_tables=None），attention 读
+        raw FP16 K/V，**不经过 INT8 KV cache 读取**。要度量 KV 量化质量须用
+        _prefill_logits_chunked。"""
         input_ids, positions = self.prepare_prefill([seq])
         get_context().logits_indices = torch.arange(len(seq), device=input_ids.device)
         logits = self.run_model(input_ids, positions, True)
         reset_context()
         return logits
+
+    def _prefill_logits_chunked(self, seq: Sequence, chunk_size: int) -> torch.Tensor:
+        """cache-aware 分块 teacher forcing：逐块 prefill，返回全位置 logits (len, vocab)。
+
+        第 N 块（N>0）的 num_cached_tokens>0 触发 prepare_prefill 走 prefix 分支，
+        经 block table 读取前 N-1 块已量化写入的 KV，从而让 INT8 KV 真正参与
+        attention——这是与整段 fresh prefill 的关键区别，也是 KV 量化质量评测的前提。
+        第 0 块为 fresh（raw FP16）并写入 cache，两配置共用同一基线，KL/PPL delta 中
+        自然抵消。chunk_size=1 最接近逐 token decode，128/256/512 测 chunked prefill。"""
+        assert chunk_size >= 1, "chunk_size 必须 >= 1"
+        total = len(seq)
+        rows = []
+        start = 0
+        while start < total:
+            end = min(start + chunk_size, total)
+            seq.num_cached_tokens = start
+            seq.num_scheduled_tokens = end - start
+            input_ids, positions = self.prepare_prefill([seq])
+            get_context().logits_indices = torch.arange(
+                end - start, device=input_ids.device
+            )
+            rows.append(self.run_model(input_ids, positions, True))
+            reset_context()
+            start = end
+        return torch.cat(rows, dim=0)
 
     def verify_seq(self, seq: Sequence, seq_logits: torch.Tensor) -> list[int]:
         # 部分 prefill 未完成：本序列不产出 token

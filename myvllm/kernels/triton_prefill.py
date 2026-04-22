@@ -23,12 +23,20 @@ BLOCK_N = 64
 NUM_WARPS = 8
 NUM_STAGES = 2
 
+# INT8 融合 prefill 的独立 BM：tile 内反量化临时值抬高寄存器压力，沿用 FP16 的
+# BM=128 在 head_dim=128 会 spill（255 regs / 4 spills）；BM=64 降到 206 regs / 0
+# spills 且更快（16K/512：3.25ms vs 3.77ms）。BN/warps/stages 与 FP16 共用。
+# 印证评审 §4：INT8 路径最佳 tile 与 FP16 不同。
+INT8_BLOCK_M = 64
+
 
 @triton.jit
 def _varlen_prefill_kernel(
     Q_ptr, K_ptr, V_ptr, Out_ptr,
     CuSeqlensQ_ptr, CuSeqlensK_ptr,
     BlockTable_ptr,
+    # INT8=True 时 K/V payload 的 per-token-per-head [scale, zero] 页；否则占位
+    KQ_ptr, VQ_ptr,
     # Q strides: (total_q, num_q_heads, head_dim)
     stride_qt, stride_qh, stride_qd,
     # K strides: PAGED=False → (total_k, num_kv_heads, head_dim)，stride_kb 传 0 不用
@@ -39,6 +47,9 @@ def _varlen_prefill_kernel(
     stride_ot, stride_oh, stride_od,
     # block table 行 stride: (num_seqs, max_blocks)，PAGED=False 传 0
     stride_btb,
+    # qparams strides: (num_blocks, block_size, num_kv_heads, 2)，INT8=False 传 0
+    stride_kqb, stride_kqn, stride_kqh, stride_kqp,
+    stride_vqb, stride_vqn, stride_vqh, stride_vqp,
     # 运行时标量
     num_kv_heads,
     num_q_heads,
@@ -49,6 +60,7 @@ def _varlen_prefill_kernel(
     BN: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PAGED: tl.constexpr,
+    INT8: tl.constexpr,         # True: 分页 uint8 payload，tile 内反量化（INT8 ⟹ PAGED）
 ):
     """
     Grid: (cdiv(max_seqlen_q, BM), num_seqs, num_q_heads)
@@ -56,6 +68,9 @@ def _varlen_prefill_kernel(
     PAGED 只改变 K/V 寻址：逻辑 key 位置经 block table 翻译到物理块；
     BN 整除 BLOCK_SIZE 且 start_n 按 BN 步进 => 每 tile 落在同一物理块，
     一次标量查表即可，加载仍是合并访存（与 _paged_decode_attn_kernel 同思路）。
+    INT8=True 时借鉴 QServe 的 consumer-fused read：直接读分页 uint8 KV，
+    在 tile 内按 (x - zero) * scale 反量化到 model dtype 后立刻参与 QK/PV，
+    绝不物化完整 FP16 KV；scale/zero 每 tile 各一次查表，softmax/累加仍走 FP32。
     """
     block_m_idx = tl.program_id(0)
     seq_idx     = tl.program_id(1)
@@ -95,6 +110,16 @@ def _varlen_prefill_kernel(
             in_block = start_n % BLOCK_SIZE + tl.arange(0, BN)
             k_row = phys_block * stride_kb + in_block * stride_kn
             v_row = phys_block * stride_vb + in_block * stride_vn
+            if INT8:
+                # scale/zero 与 payload 共用 (phys_block, in_block, kv_head)，每 tile 一次查表
+                kq_base = (KQ_ptr + phys_block * stride_kqb
+                           + in_block * stride_kqn + kv_head_idx * stride_kqh)
+                vq_base = (VQ_ptr + phys_block * stride_vqb
+                           + in_block * stride_vqn + kv_head_idx * stride_vqh)
+                k_scale = tl.load(kq_base, mask=mask_n, other=0.0).to(tl.float32)
+                k_zero  = tl.load(kq_base + stride_kqp, mask=mask_n, other=0.0).to(tl.float32)
+                v_scale = tl.load(vq_base, mask=mask_n, other=0.0).to(tl.float32)
+                v_zero  = tl.load(vq_base + stride_vqp, mask=mask_n, other=0.0).to(tl.float32)
         else:
             # K/V 可能是 fused qkv 的切片视图（token stride 不同，如 RoPE 后的
             # 连续 K 配上仍为切片的 V），必须各用各的 stride 寻址
@@ -102,7 +127,12 @@ def _varlen_prefill_kernel(
             v_row = (k_start + offs_n) * stride_vn
 
         k_ptrs = K_ptr + k_row[:, None] + kv_head_idx * stride_kh + offs_d[None, :] * stride_kd
-        k_blk = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)          # (BN, HEAD_DIM)
+        if INT8:
+            # uint8 tile 载入寄存器即反量化到 model dtype，不落完整 FP16 KV
+            k_u8 = tl.load(k_ptrs, mask=mask_n[:, None], other=0).to(tl.float32)
+            k_blk = ((k_u8 - k_zero[:, None]) * k_scale[:, None]).to(Q_ptr.dtype.element_ty)
+        else:
+            k_blk = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)      # (BN, HEAD_DIM)
 
         qk = tl.dot(q, tl.trans(k_blk)) * scale                           # fp32 (BM, BN)
         visible = (cached_len + offs_m[:, None]) >= offs_n[None, :]
@@ -114,7 +144,11 @@ def _varlen_prefill_kernel(
         acc   = acc * alpha[:, None]
 
         v_ptrs = V_ptr + v_row[:, None] + kv_head_idx * stride_vh + offs_d[None, :] * stride_vd
-        v_blk = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
+        if INT8:
+            v_u8 = tl.load(v_ptrs, mask=mask_n[:, None], other=0).to(tl.float32)
+            v_blk = ((v_u8 - v_zero[:, None]) * v_scale[:, None]).to(Q_ptr.dtype.element_ty)
+        else:
+            v_blk = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
         acc += tl.dot(p.to(v_blk.dtype), v_blk)
 
         l_i = l_i * alpha + tl.sum(p, axis=1)
@@ -169,16 +203,19 @@ def varlen_prefill_triton(
         q, k, v, out,
         cu_seqlens_q, cu_seqlens_k,
         cu_seqlens_q,    # 占位指针，PAGED=False 分支被编译期裁剪，不会读取
+        cu_seqlens_q, cu_seqlens_q,   # KQ/VQ 占位，INT8=False 分支被裁剪
         q.stride(0), q.stride(1), q.stride(2),
         0, k.stride(0), k.stride(1), k.stride(2),
         0, v.stride(0), v.stride(1), v.stride(2),
         out.stride(0), out.stride(1), out.stride(2),
         0,
+        0, 0, 0, 0, 0, 0, 0, 0,       # qparams strides 占位
         num_kv_heads, num_q_heads, scale,
         BLOCK_SIZE=256,
         BM=BLOCK_M, BN=BLOCK_N,
         HEAD_DIM=head_dim,
         PAGED=False,
+        INT8=False,
         num_warps=NUM_WARPS, num_stages=NUM_STAGES,
     )
     return out
@@ -228,16 +265,99 @@ def paged_prefill_triton(
         q, k_cache, v_cache, out,
         cu_seqlens_q, cu_seqlens_k,
         block_tables,
+        block_tables, block_tables,   # KQ/VQ 占位，INT8=False 分支被裁剪
         q.stride(0), q.stride(1), q.stride(2),
         k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
         v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
         out.stride(0), out.stride(1), out.stride(2),
         block_tables.stride(0),
+        0, 0, 0, 0, 0, 0, 0, 0,       # qparams strides 占位
         num_kv_heads, num_q_heads, scale,
         BLOCK_SIZE=block_size,
         BM=BLOCK_M, BN=BLOCK_N,
         HEAD_DIM=head_dim,
         PAGED=True,
+        INT8=False,
+        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+    )
+    return out
+
+
+def paged_prefill_int8_triton(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_qparams: torch.Tensor,
+    v_qparams: torch.Tensor,
+    block_tables: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """分页 uint8 KV 的融合 prefill（consumer-fused read）。
+
+    借鉴 QServe：tile 内反量化 INT8 K/V 直接参与 QK/PV，不物化完整 FP16 KV。
+    仅服务 prefix/chunked 命中（K/V 全量已量化写入分页 cache）；fresh prefill 由
+    上层用 raw FP16 走 varlen_prefill_triton，无需本路径。
+
+    Args:
+        q:            (total_q, num_q_heads, head_dim)，fp16/bf16，仅新 token
+        k_cache/v_cache: (num_blocks, block_size, num_kv_heads, head_dim) uint8
+        k_qparams/v_qparams: payload.shape[:-1] + (2,)，末维 [scale, zero]，dtype 跟随 q
+        block_tables: (num_seqs, max_blocks) int32，-1 padding
+        cu_seqlens_q: (num_seqs+1,) int32，新 token 前缀和
+        cu_seqlens_k: (num_seqs+1,) int32，cached+new 全量前缀和
+        max_seqlen_q: batch 内最长新 token 数
+        scale:        默认 head_dim ** -0.5
+
+    Returns:
+        out: (total_q, num_q_heads, head_dim)，与 q 同 dtype
+    """
+    total_q, num_q_heads, head_dim = q.shape
+    num_blocks, block_size, num_kv_heads, _ = k_cache.shape
+    _check_prefill_args(q, num_kv_heads)
+    if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
+        raise TypeError("K/V payload 必须为 torch.uint8，拒绝 signed torch.int8")
+    if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
+        raise ValueError("K/V payload 必须同 shape 且为四维")
+    expected_qparams_shape = tuple(k_cache.shape[:-1]) + (2,)
+    if (tuple(k_qparams.shape) != expected_qparams_shape
+            or tuple(v_qparams.shape) != expected_qparams_shape):
+        raise ValueError("K/V qparams shape 必须等于 payload.shape[:-1] + (2,)")
+    if k_qparams.dtype != q.dtype or v_qparams.dtype != q.dtype:
+        raise TypeError("K/V qparams dtype 必须跟随 q")
+    if (not k_cache.is_contiguous() or not v_cache.is_contiguous()
+            or not k_qparams.is_contiguous() or not v_qparams.is_contiguous()):
+        raise ValueError("K/V payload 与 qparams 必须连续")
+    assert block_tables.stride(1) == 1, "block_tables 需按行连续"
+    assert block_size % BLOCK_N == 0, \
+        f"block_size({block_size}) 必须是 BLOCK_N({BLOCK_N}) 的整数倍"
+    if scale is None:
+        scale = head_dim ** -0.5
+
+    num_seqs = cu_seqlens_q.numel() - 1
+    out  = torch.empty_like(q)
+    grid = (triton.cdiv(max_seqlen_q, INT8_BLOCK_M), num_seqs, num_q_heads)
+
+    _varlen_prefill_kernel[grid](
+        q, k_cache, v_cache, out,
+        cu_seqlens_q, cu_seqlens_k,
+        block_tables,
+        k_qparams, v_qparams,
+        q.stride(0), q.stride(1), q.stride(2),
+        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
+        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
+        out.stride(0), out.stride(1), out.stride(2),
+        block_tables.stride(0),
+        k_qparams.stride(0), k_qparams.stride(1), k_qparams.stride(2), k_qparams.stride(3),
+        v_qparams.stride(0), v_qparams.stride(1), v_qparams.stride(2), v_qparams.stride(3),
+        num_kv_heads, num_q_heads, scale,
+        BLOCK_SIZE=block_size,
+        BM=INT8_BLOCK_M, BN=BLOCK_N,
+        HEAD_DIM=head_dim,
+        PAGED=True,
+        INT8=True,
         num_warps=NUM_WARPS, num_stages=NUM_STAGES,
     )
     return out
