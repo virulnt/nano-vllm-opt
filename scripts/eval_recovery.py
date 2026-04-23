@@ -53,6 +53,17 @@ def build_recovery_table(fp: dict, w8: dict, tasks: list[dict]) -> dict:
     }
 
 
+def build_kv_column(fp_task: dict, kv_task: dict, task: dict) -> dict:
+    """单任务 FP16 vs W8A8+INT8KV 的 Recovery 行（组合配置质量列）。"""
+    f = parse_metric_key(fp_task, task["metric"])
+    w = parse_metric_key(kv_task, task["metric"])
+    return {
+        "task": task["name"], "metric": task["metric"],
+        "fp16": f, "w8a8_int8kv": w,
+        "delta": abs_delta(f, w), "recovery": recovery_pct(f, w),
+    }
+
+
 def op_lm_eval(req) -> dict:
     from transformers import AutoTokenizer
     from lm_eval import simple_evaluate
@@ -75,6 +86,7 @@ def op_lm_eval(req) -> dict:
         enforce_eager=True,
         tensor_parallel_size=1,
         quantization=req.quantization,
+        kvcache_dtype=req.kvcache_dtype,
         gpu_memory_utilization=_GPU_MEMORY_UTILIZATION,
         max_model_len=max_model_len,
         max_num_batched_tokens=max(max_model_len, _MAX_NUM_BATCHED_TOKENS),
@@ -109,6 +121,15 @@ def main() -> int:
         fp = run_worker(WorkerRequest("lm_eval", args.fp, None, cfg), f"{d}/fp")
         w8 = run_worker(WorkerRequest("lm_eval", args.w8a8, "w8a8", cfg), f"{d}/w8")
     table = build_recovery_table(fp, w8, tasks)
+    # 第三次 worker：W8A8 + INT8KV，仅 GSM8K
+    gsm8k = next(t for t in TASKS if t["name"] == "gsm8k")
+    with tempfile.TemporaryDirectory() as d:
+        kv_cfg = {"tasks": [gsm8k], "limit": limit, "max_model_len": args.max_model_len}
+        kv = run_worker(
+            WorkerRequest("lm_eval", args.w8a8, "w8a8", kv_cfg, kvcache_dtype="int8"),
+            f"{d}/kv",
+        )
+    table["gsm8k_int8kv"] = build_kv_column(fp["gsm8k"], kv["gsm8k"], gsm8k)
     table["profile"] = args.profile
     table["sampled"] = args.profile != "release"
     print("RECOVERY_JSON " + json.dumps(table, ensure_ascii=False))

@@ -17,6 +17,8 @@ class WorkerRequest:
     model_path: str
     quantization: str | None
     config: dict
+    # KV Cache 精度轴，与 quantization 正交；默认 fp16 保持旧调用点行为不变。
+    kvcache_dtype: str = "fp16"
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self), ensure_ascii=False)
@@ -57,6 +59,9 @@ def worker_main(req_path: str, res_path: str) -> None:
     elif req.operation == "hf_lm_eval":
         from scripts.eval_adapter_parity import op_hf_lm_eval
         result = op_hf_lm_eval(req)
+    elif req.operation == "needle":
+        from benchmarks.needle_probe import op_needle
+        result = op_needle(req)
     else:
         raise ValueError(f"未知 operation：{req.operation}")
     with open(res_path, "w", encoding="utf-8") as f:

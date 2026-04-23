@@ -136,3 +136,21 @@ top-1 与 KL 中位数说明主体分布高度一致；该门禁定位为 kernel
 评测脚本：`scripts/eval_recovery.py`（Recovery%）、`scripts/eval_fidelity.py`（保真度门禁）、
 `scripts/eval_adapter_parity.py`（适配器 vs HF 后端对齐），纯函数逻辑见
 `tests/test_{eval_recovery,fidelity_gate,lm_eval_adapter}.py`。
+
+## W8A8 + INT8 KV Cache 统一 benchmark（12 GB 卡）
+
+在一张 12 GB RTX 4070 SUPER 上把 W8A8 与 INT8 KV Cache 叠起来实测：FP16 Qwen3-4B 只能服务
+到 4K 上下文（8K 即 OOM）；W8A8 权重砍半后同卡能吃到 16K，叠加 INT8 KV 把 KV 预算再翻一倍
+（相对 FP16 共 **7.6×**），质量在 GSM8K 与 16K passkey 检索上零损失、解码吞吐在 CUDA graph
+下与 FP16 持平。
+
+| 配置 | KV 池容量(token) | 最大上下文@bs=1 | 端到端吞吐(tok/s,graph) | GSM8K(limit=200) | 16K passkey |
+|---|--:|:--:|--:|--:|:--:|
+| FP16 | 7,936（1.0×）| 4K（8K OOM）| 326.1 | 0.870 | 无法运行 |
+| W8A8（fp16 KV）| 30,976（3.9×）| ≥16K | 328.2 | 0.865（99.4%）| 1.00 |
+| W8A8 + INT8 KV | 60,416（**7.6×**）| ≥16K | 330.4 | 0.870（**100.0%**）| **1.00** |
+
+完整显存账、needle 长度×深度扫、eager vs CUDA graph 吞吐口径、kernel 融合说明与已知局限
+见 [`docs/superpowers/results/2026-07-24-w8a8-kvint8-benchmark.md`](docs/superpowers/results/2026-07-24-w8a8-kvint8-benchmark.md)。
+评测脚本：`scripts/eval_recovery.py`（GSM8K 组合列）、`benchmarks/needle_probe.py`（长上下文
+passkey）、`benchmarks/perf_matrix.py`（KV 容量/显存/吞吐）。
