@@ -26,6 +26,7 @@ class Sequence:
         self.num_scheduled_tokens = 0
         self.is_prefill = True
         self.block_table = []
+        self.draft_tokens: list[int] = []
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
@@ -69,15 +70,41 @@ class Sequence:
         self.last_token = token_id
         self.num_tokens += 1
 
+    def stage_drafts(self, draft: list[int]) -> None:
+        self.draft_tokens = list(draft)
+        self.token_ids.extend(draft)
+        self.num_tokens = len(self.token_ids)
+        if self.token_ids:
+            self.last_token = self.token_ids[-1]
+
+    def drop_drafts(self) -> None:
+        if self.draft_tokens:
+            del self.token_ids[len(self.token_ids) - len(self.draft_tokens):]
+            self.num_tokens = len(self.token_ids)
+            self.last_token = self.token_ids[-1]
+        self.draft_tokens = []
+
+    def commit_verified(self, accepted: list[int]) -> None:
+        # 先撤销暂存的 draft（回到验证前长度），再追加接受结果
+        pre = self.num_tokens - len(self.draft_tokens)
+        del self.token_ids[pre:]
+        self.token_ids.extend(accepted)
+        self.num_tokens = len(self.token_ids)
+        self.last_token = self.token_ids[-1]
+        self.draft_tokens = []
+
     def __getstate__(self):
-        last_state = self.last_token if not self.is_prefill else self.token_ids
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state)
+        # prefill 传完整 token_ids；decode/验证只传 query 段（num_cached 之后的
+        # 已提交末 token + 暂存 draft），worker 侧 prepare_prefill 需要按绝对下标切片。
+        tokens = self.token_ids if self.is_prefill else self.token_ids[self.num_cached_tokens:]
+        return (self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, tokens)
 
     def __setstate__(self, state):
-        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state = state
-        if isinstance(last_state, list):
-            self.token_ids = last_state
-            self.last_token = self.token_ids[-1]
+        self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, tokens = state
+        self.draft_tokens = []
+        if self.is_prefill:
+            self.token_ids = tokens
         else:
-            self.token_ids = []
-            self.last_token = last_state
+            # 用占位补齐绝对下标，使 seq[num_cached:num_cached+num_scheduled] 命中 query 段
+            self.token_ids = [0] * self.num_cached_tokens + tokens
+        self.last_token = self.token_ids[-1]

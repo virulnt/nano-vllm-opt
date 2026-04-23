@@ -50,9 +50,15 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         # num_scheduled_tokens 在 postprocess 中会清零，须在此之前统计
         decode_tokens = sum(1 for seq in seqs if not seq.is_prefill)
-        prefill_tokens = sum(seq.num_scheduled_tokens for seq in seqs) - decode_tokens
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        # prefill_tokens 扣除 draft 数，只计真实 prefill token
+        prefill_tokens = sum(seq.num_scheduled_tokens for seq in seqs) \
+            - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
+        if self.scheduler.speculative:
+            accepted = self.model_runner.call("run_speculative", seqs)
+            self.scheduler.postprocess_speculative(seqs, accepted)
+        else:
+            token_ids = self.model_runner.call("run", seqs, is_prefill)
+            self.scheduler.postprocess(seqs, token_ids, is_prefill)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, prefill_tokens, decode_tokens
 

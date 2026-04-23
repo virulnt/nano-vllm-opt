@@ -55,7 +55,10 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     def forward(self, x: torch.Tensor):
         context = get_context()
-        if context.is_prefill:
+        if context.logits_indices is not None:
+            # 投机验证：只保留需要的 query 行（decode 全行 + prefill 末位）
+            x = x[context.logits_indices].contiguous()
+        elif context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
         logits = F.linear(x, self.weight)
