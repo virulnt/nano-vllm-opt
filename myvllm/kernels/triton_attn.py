@@ -230,7 +230,10 @@ def _paged_decode_attn_kernel(
         m_i = m_new
         l_i = l_new
 
-    out_vec = acc / l_i
+    # context_lens 是逐序列张量，某条 context_len==0 时循环不执行、l_i==0，
+    # acc/l_i 会静默输出 NaN；用 safe_l 兜底输出 0（与 split-K 版一致）
+    safe_l  = tl.where(l_i > 0.0, l_i, 1.0)
+    out_vec = acc / safe_l
     out_ptr = Out_ptr + batch_idx * stride_ob + q_head_idx * stride_oh
     tl.store(out_ptr + d_range * stride_od, out_vec.to(Out_ptr.dtype.element_ty))
 

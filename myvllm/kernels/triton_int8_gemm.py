@@ -37,6 +37,7 @@ def _int8_gemm_kernel(
 
     a_ptrs = A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
     # b 视作 [K, N]: 行 offs_k、列 offs_n
+    # "隐式转置"省去物理拷贝
     b_ptrs = B_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
@@ -48,11 +49,13 @@ def _int8_gemm_kernel(
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
+    # epilogue:反量化融合,int32 不落 HBM
     a_scale = tl.load(As_ptr + offs_m, mask=offs_m < M, other=0.0).to(tl.float32)
     b_scale = tl.load(Bs_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
     c = acc.to(tl.float32) * a_scale[:, None] * b_scale[None, :]
     c = c.to(C_ptr.dtype.element_ty)  # 跟随输出 tensor dtype（fp16 / bf16）
     c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+    # 全程只写了一次HBM
     tl.store(c_ptrs, c, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
 
