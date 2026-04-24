@@ -50,7 +50,6 @@ def score_retrieval(generated: str, passkey: str) -> bool:
     return extract_passkey(generated) == passkey
 
 
-LENGTHS = [2048, 4096, 8192, 16384]
 DEPTHS = [0.1, 0.5, 0.9]
 SAMPLES = 5
 # 长长度 KV 池容量不足 / 显存不足的预期失败；分类为 oom 而非崩整轮。
@@ -58,7 +57,7 @@ _OOM_ERRORS = (RuntimeError, AssertionError, MemoryError)
 
 
 def aggregate_grid(results: dict) -> dict:
-    """三配置 cells 并成 {label: {(length, depth): accuracy | "oom"}}。"""
+    """各配置 cells 并成 {label: {(length, depth): accuracy | "oom"}}。"""
     grid = {}
     for label, res in results.items():
         grid[label] = {
@@ -127,31 +126,40 @@ def op_needle(req) -> dict:
 
 
 def main() -> int:
-    """父进程：三配置 × 各长度各起一子进程（一进程一 LLM），聚合网格并打印 JSON。"""
+    """父进程：四配置 × 各长度各起一子进程（一进程一 LLM），聚合网格并打印 JSON。"""
     import argparse
     import tempfile
+    from benchmarks.baselines import LENGTHS, build_configs
     from benchmarks.subprocess_quant import WorkerRequest, run_worker
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--fp", required=True)
     p.add_argument("--w8a8", required=True)
     p.add_argument("--samples", type=int, default=SAMPLES)
+    p.add_argument("--lengths", default=None, help="逗号分隔长度，默认 2K…32K")
+    p.add_argument("--labels", default=None, help="逗号分隔的基线标签子集")
     args = p.parse_args()
 
-    configs = [
-        ("fp16", args.fp, None, "fp16"),
-        ("w8a8_fp16kv", args.w8a8, "w8a8", "fp16"),
-        ("w8a8_int8kv", args.w8a8, "w8a8", "int8"),
-    ]
+    lengths = [int(x) for x in args.lengths.split(",")] if args.lengths else LENGTHS
+    configs = build_configs(
+        args.fp, args.w8a8, args.labels.split(",") if args.labels else None
+    )
     # 每 (label) 累积各长度子进程返回的 cells，供 aggregate_grid 与原始 status 观测。
-    results = {label: {"cells": []} for label, *_ in configs}
+    results = {b.label: {"cells": []} for b in configs}
     with tempfile.TemporaryDirectory() as droot:
-        for label, path, quant, kv in configs:
-            for length in LENGTHS:
+        for baseline in configs:
+            for length in lengths:
                 cfg = {"length": length, "depths": DEPTHS, "samples": args.samples}
-                req = WorkerRequest("needle", path, quant, cfg, kvcache_dtype=kv)
-                res = run_worker(req, os.path.join(droot, f"{label}-{length}"))
-                results[label]["cells"].extend(res["cells"])
+                req = WorkerRequest(
+                    "needle", baseline.model_path, baseline.quantization, cfg,
+                    kvcache_dtype=baseline.kvcache_dtype,
+                )
+                res = run_worker(
+                    req, os.path.join(droot, f"{baseline.label}-{length}")
+                )
+                results[baseline.label]["cells"].extend(res["cells"])
+                print(f"# {baseline.code} {baseline.label} @{length}: "
+                      f"{[c['status'][:24] for c in res['cells']]}", flush=True)
     grid = aggregate_grid(results)
     printable = {lbl: {f"{L}x{d}": v for (L, d), v in cells.items()}
                  for lbl, cells in grid.items()}

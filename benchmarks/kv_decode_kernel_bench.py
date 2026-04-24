@@ -1,0 +1,243 @@
+"""解码侧 KV 注意力三档核基准：甲 FP16 / 乙 物化再解码 / 丙 融合 INT8。
+
+三档的定义（与预填充微基准 `kv_cache_kernel_bench.py` 完全同构）：
+    甲 `paged_decode_triton`      —— FP16 分页 KV，量化前的原始成本，收益的分母；
+    乙 `dequantize_paged_kv` + 甲 —— 先把 INT8 物化成 FP16 再解码，
+                                     「不写融合核时任何人都会写的实现」；
+    丙 `paged_decode_int8`        —— 消费端融合，tile 内反量化直接参与 QK/PV。
+
+甲∶丙 回答「INT8 KV 省显存是否以解码变慢为代价」；乙∶丙 回答「融合本身值多少」。
+两问分开，避免把 torch 参考实现的慢速注意力开销算进融合核的功劳。
+
+每格三列带宽：理论流量字节（`benchmarks/bandwidth.py` 的字节账）、实测 GB/s、
+占 504 GB/s 峰值百分比。乙档在长上下文可能先 OOM——按 OOM 记入表，
+这本身就是融合避免临时张量的直接证据，不当作实验失败。
+
+运行：.venv/bin/python -m benchmarks.kv_decode_kernel_bench  （需 CUDA）
+"""
+
+import argparse
+import json
+import sys
+
+import torch
+
+from benchmarks.bandwidth import (
+    GPU_NAME,
+    PEAK_GB_S,
+    achieved_gb_s,
+    bench_ms,
+    dequant_traffic_bytes,
+    fp16_read_bytes,
+    int8_read_bytes,
+    is_l2_resident,
+    num_slots,
+    peak_mib,
+    peak_pct,
+)
+from myvllm.kernels.dequant_kv import dequantize_paged_kv
+from myvllm.kernels.int8_kv_reference import quantize_asymmetric_uint8
+from myvllm.kernels.paged_decode_int8 import paged_decode_int8
+from myvllm.kernels.triton_attn import paged_decode_triton
+
+BLOCK_SIZE = 256
+# Qwen3-4B 的注意力形状（GQA 32/8，head_dim 128）
+NUM_Q_HEADS, NUM_KV_HEADS, HEAD_DIM = 32, 8, 128
+DTYPE = torch.float16
+CONTEXTS = [2048, 4096, 8192, 16384, 32768]
+BATCHES = [1, 4, 8, 16, 32]
+# 单格 KV token 上限：三档同时在显存里（int8 池 + fp16 池 + 乙档临时池），
+# 超过此值在 12 GB 卡上必然 OOM，直接标 skip 比让整轮崩掉有用。
+MAX_KV_TOKENS = 262144
+# 建 cache 时每次量化的块数：量化器内部会开 fp32 临时张量，整池一次量化在长上下文
+# 上就会在**准备阶段**先 OOM，掩盖掉真正要测的三档差异。
+SETUP_CHUNK_BLOCKS = 16
+_OOM = (torch.cuda.OutOfMemoryError, RuntimeError)
+
+
+def _fill_int8_cache(total_blocks: int, negate: bool):
+    """分块量化随机 KV，返回 (payload, qparams)，峰值临时显存与块数无关。"""
+    payload = torch.empty(
+        total_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM,
+        dtype=torch.uint8, device="cuda",
+    )
+    qparams = torch.empty(
+        total_blocks, BLOCK_SIZE, NUM_KV_HEADS, 2, dtype=DTYPE, device="cuda"
+    )
+    for start in range(0, total_blocks, SETUP_CHUNK_BLOCKS):
+        end = min(start + SETUP_CHUNK_BLOCKS, total_blocks)
+        chunk = torch.randn(
+            end - start, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM,
+            dtype=DTYPE, device="cuda",
+        )
+        if negate:
+            chunk = chunk.neg()
+        payload[start:end], qparams[start:end] = quantize_asymmetric_uint8(chunk)
+        del chunk
+    return payload, qparams
+
+
+def setup_case(batch: int, seq_len: int):
+    """构造 INT8 分页 cache 与其对应的 FP16 cache（同一份数据，只是精度不同）。
+
+    FP16 档必须读「反量化后的同一份数据」而不是另一堆随机数，否则两档比的是
+    两组不同的张量，带宽虽同但缓存行为不可比。
+    """
+    max_blocks = (seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+    total_blocks = batch * max_blocks
+    k_cache, k_qparams = _fill_int8_cache(total_blocks, negate=False)
+    v_cache, v_qparams = _fill_int8_cache(total_blocks, negate=True)
+    block_tables = (
+        torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
+        .reshape(batch, max_blocks)
+        .contiguous()
+    )
+    # 甲档的 FP16 池：由同一份 INT8 数据物化而来，逐元素等于乙档的中间结果。
+    fp_k, fp_v, fp_tables = dequantize_paged_kv(
+        k_cache, v_cache, k_qparams, v_qparams, block_tables
+    )
+    q = torch.randn(batch, NUM_Q_HEADS, HEAD_DIM, dtype=DTYPE, device="cuda")
+    lens = torch.full((batch,), seq_len, dtype=torch.int32, device="cuda")
+    return dict(
+        q=q, k_cache=k_cache, v_cache=v_cache, k_qparams=k_qparams,
+        v_qparams=v_qparams, block_tables=block_tables,
+        fp_k=fp_k, fp_v=fp_v, fp_tables=fp_tables, lens=lens,
+        max_blocks=max_blocks, total_blocks=total_blocks,
+    )
+
+
+def tier_b_call(case):
+    """乙档一次完整调用：物化 + FP16 解码（两段都计时，不许只算后半段）。"""
+    fp_k, fp_v, remapped = dequantize_paged_kv(
+        case["k_cache"], case["v_cache"], case["k_qparams"], case["v_qparams"],
+        case["block_tables"],
+    )
+    return paged_decode_triton(case["q"], fp_k, fp_v, remapped, case["lens"])
+
+
+def bench_cell(batch: int, seq_len: int, iters: int) -> dict:
+    """单格三档：延迟、峰值临时显存、理论流量与实测带宽。"""
+    try:
+        case = setup_case(batch, seq_len)
+    except torch.cuda.OutOfMemoryError as e:
+        torch.cuda.empty_cache()
+        return {"batch": batch, "seq_len": seq_len, "tiers": {},
+                "status": f"setup_oom:{e!r}"[:200]}
+    itemsize = torch.tensor([], dtype=DTYPE).element_size()
+    attended = num_slots(batch * seq_len, NUM_KV_HEADS)
+    materialized = num_slots(case["total_blocks"] * BLOCK_SIZE, NUM_KV_HEADS)
+
+    plans = {
+        "fp16": (
+            lambda: paged_decode_triton(
+                case["q"], case["fp_k"], case["fp_v"], case["fp_tables"], case["lens"]
+            ),
+            fp16_read_bytes(attended, HEAD_DIM, itemsize),
+        ),
+        "dequant": (
+            lambda: tier_b_call(case),
+            dequant_traffic_bytes(materialized, attended, HEAD_DIM, itemsize),
+        ),
+        "fused_int8": (
+            lambda: paged_decode_int8(
+                case["q"], case["k_cache"], case["v_cache"], case["k_qparams"],
+                case["v_qparams"], case["block_tables"], case["lens"]
+            ),
+            int8_read_bytes(attended, HEAD_DIM, itemsize),
+        ),
+    }
+
+    row = {"batch": batch, "seq_len": seq_len, "tiers": {}}
+    for name, (fn, nbytes) in plans.items():
+        try:
+            ms = bench_ms(fn, warmup=5, iters=iters)
+            mib = peak_mib(fn)
+        except _OOM as e:
+            if not isinstance(e, torch.cuda.OutOfMemoryError) and "out of memory" not in str(e):
+                raise
+            row["tiers"][name] = {"status": f"oom:{e!r}"[:200], "bytes": nbytes}
+            torch.cuda.empty_cache()
+            continue
+        gb_s = achieved_gb_s(nbytes, ms)
+        row["tiers"][name] = {
+            "status": "ok", "ms": ms, "peak_mib": mib, "bytes": nbytes,
+            "gb_s": gb_s, "peak_pct": peak_pct(gb_s),
+            "l2_resident": is_l2_resident(nbytes),
+        }
+    del case
+    torch.cuda.empty_cache()
+    return row
+
+
+def format_table(rows: list[dict]) -> str:
+    header = (
+        f"{'batch':>5} {'ctx':>6} | {'甲_ms':>8} {'乙_ms':>8} {'丙_ms':>8} "
+        f"| {'甲GB/s':>7} {'乙GB/s':>7} {'丙GB/s':>7} "
+        f"| {'甲%':>5} {'乙%':>5} {'丙%':>5} | {'乙_MiB':>8} {'丙_MiB':>7} {'丙/甲':>6}"
+    )
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        tiers = row["tiers"]
+
+        def cell(name, key, fmt):
+            entry = tiers.get(name, {})
+            if entry.get("status") != "ok":
+                return "OOM" if entry else "—"
+            text = format(entry[key], fmt)
+            # 工作集小于 L2 两倍的格子：测到的是缓存带宽，标 * 提示不可当带宽利用率。
+            if key in ("gb_s", "peak_pct") and entry.get("l2_resident"):
+                text = text[1:] + "*" if text.startswith(" ") else text + "*"
+            return text
+
+        fp16, fused = tiers.get("fp16", {}), tiers.get("fused_int8", {})
+        ratio = (
+            f"{fused['ms'] / fp16['ms']:.2f}x"
+            if fp16.get("status") == "ok" and fused.get("status") == "ok"
+            else "—"
+        )
+        lines.append(
+            f"{row['batch']:>5} {row['seq_len']:>6} | "
+            f"{cell('fp16', 'ms', '>8.3f')} {cell('dequant', 'ms', '>8.3f')} "
+            f"{cell('fused_int8', 'ms', '>8.3f')} | "
+            f"{cell('fp16', 'gb_s', '>7.0f')} {cell('dequant', 'gb_s', '>7.0f')} "
+            f"{cell('fused_int8', 'gb_s', '>7.0f')} | "
+            f"{cell('fp16', 'peak_pct', '>5.0f')} {cell('dequant', 'peak_pct', '>5.0f')} "
+            f"{cell('fused_int8', 'peak_pct', '>5.0f')} | "
+            f"{cell('dequant', 'peak_mib', '>8.1f')} "
+            f"{cell('fused_int8', 'peak_mib', '>7.1f')} {ratio:>6}"
+        )
+    return "\n".join(lines)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--contexts", default=None, help="逗号分隔上下文长度")
+    p.add_argument("--batches", default=None, help="逗号分隔 batch")
+    p.add_argument("--json", default=None, help="把原始结果写入该 JSON 路径")
+    args = p.parse_args()
+
+    contexts = [int(x) for x in args.contexts.split(",")] if args.contexts else CONTEXTS
+    batches = [int(x) for x in args.batches.split(",")] if args.batches else BATCHES
+
+    print(f"# {GPU_NAME} 峰值 {PEAK_GB_S} GB/s；GQA nq={NUM_Q_HEADS} nkv={NUM_KV_HEADS} "
+          f"head_dim={HEAD_DIM} block={BLOCK_SIZE} dtype={DTYPE}")
+    print("# 甲=FP16 分页解码核；乙=物化 FP16 后解码；丙=融合 INT8 解码核")
+    print(f"# 流量口径：甲读 FP16 payload；丙读 uint8 payload+qparams；"
+          f"乙读 uint8+qparams、写 FP16、再读 FP16（临时张量一写一读全计）")
+    rows = []
+    for batch in batches:
+        for seq_len in contexts:
+            if batch * seq_len > MAX_KV_TOKENS:
+                continue
+            iters = 50 if batch * seq_len <= 262144 else 20
+            rows.append(bench_cell(batch, seq_len, iters))
+            print(f"# done batch={batch} ctx={seq_len}", flush=True)
+    print(format_table(rows))
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False, indent=2)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

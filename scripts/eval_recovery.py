@@ -53,13 +53,13 @@ def build_recovery_table(fp: dict, w8: dict, tasks: list[dict]) -> dict:
     }
 
 
-def build_kv_column(fp_task: dict, kv_task: dict, task: dict) -> dict:
-    """单任务 FP16 vs W8A8+INT8KV 的 Recovery 行（组合配置质量列）。"""
+def build_kv_column(fp_task: dict, kv_task: dict, task: dict, label: str) -> dict:
+    """单任务 FP16 vs 某基线的 Recovery 行（组合配置质量列）。"""
     f = parse_metric_key(fp_task, task["metric"])
     w = parse_metric_key(kv_task, task["metric"])
     return {
-        "task": task["name"], "metric": task["metric"],
-        "fp16": f, "w8a8_int8kv": w,
+        "task": task["name"], "metric": task["metric"], "label": label,
+        "fp16": f, "score": w,
         "delta": abs_delta(f, w), "recovery": recovery_pct(f, w),
     }
 
@@ -121,15 +121,22 @@ def main() -> int:
         fp = run_worker(WorkerRequest("lm_eval", args.fp, None, cfg), f"{d}/fp")
         w8 = run_worker(WorkerRequest("lm_eval", args.w8a8, "w8a8", cfg), f"{d}/w8")
     table = build_recovery_table(fp, w8, tasks)
-    # 第三次 worker：W8A8 + INT8KV，仅 GSM8K
+    # 两条 INT8 KV 基线（B2 原精度权重 + INT8 KV、B3 W8A8 + INT8 KV）各起一 worker。
+    # 只跑 GSM8K：另两项走 lm-eval loglikelihood → forward_logits 整段 fresh prefill，
+    # 读的是原精度 KV，测不到 KV 量化，跑了也只是复制 B0/B1 的数（既有局限）。
     gsm8k = next(t for t in TASKS if t["name"] == "gsm8k")
-    with tempfile.TemporaryDirectory() as d:
-        kv_cfg = {"tasks": [gsm8k], "limit": limit, "max_model_len": args.max_model_len}
-        kv = run_worker(
-            WorkerRequest("lm_eval", args.w8a8, "w8a8", kv_cfg, kvcache_dtype="int8"),
-            f"{d}/kv",
-        )
-    table["gsm8k_int8kv"] = build_kv_column(fp["gsm8k"], kv["gsm8k"], gsm8k)
+    kv_cfg = {"tasks": [gsm8k], "limit": limit, "max_model_len": args.max_model_len}
+    int8kv_rows = {}
+    for label, path, quant in (
+        ("bf16_int8kv", args.fp, None), ("w8a8_int8kv", args.w8a8, "w8a8"),
+    ):
+        with tempfile.TemporaryDirectory() as d:
+            res = run_worker(
+                WorkerRequest("lm_eval", path, quant, kv_cfg, kvcache_dtype="int8"),
+                f"{d}/{label}",
+            )
+        int8kv_rows[label] = build_kv_column(fp["gsm8k"], res["gsm8k"], gsm8k, label)
+    table["gsm8k_int8kv"] = int8kv_rows
     table["profile"] = args.profile
     table["sampled"] = args.profile != "release"
     print("RECOVERY_JSON " + json.dumps(table, ensure_ascii=False))

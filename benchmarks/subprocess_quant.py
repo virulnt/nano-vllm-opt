@@ -14,6 +14,7 @@ import sys
 @dataclasses.dataclass
 class WorkerRequest:
     operation: str            # "dump_logits" | "lm_eval" | "hf_lm_eval"
+                              # | "needle" | "perf" | "kv_tier_scan"
     model_path: str
     quantization: str | None
     config: dict
@@ -62,6 +63,12 @@ def worker_main(req_path: str, res_path: str) -> None:
     elif req.operation == "needle":
         from benchmarks.needle_probe import op_needle
         result = op_needle(req)
+    elif req.operation == "perf":
+        from benchmarks.perf_matrix import op_perf
+        result = op_perf(req)
+    elif req.operation == "kv_tier_scan":
+        from benchmarks.kv_engine_scan import op_kv_tier_scan
+        result = op_kv_tier_scan(req)
     else:
         raise ValueError(f"未知 operation：{req.operation}")
     with open(res_path, "w", encoding="utf-8") as f:
