@@ -19,6 +19,7 @@ def kv_cache_memory_report(hf_config, block_size: int, world_size: int = 1) -> d
     slots = 2 * num_layers * block_size * num_kv_heads  # 2 = K/V 两路
     payload_bytes = slots * head_dim  # uint8 每元素 1 字节
     scale_bytes = slots * 2 * itemsize  # 每 token-head 的 [scale, zero]
+    score_bytes = 4  # 每物理块 1 个 float32 驱逐分数，跨层共用
 
     fp16_block = kv_block_bytes(hf_config, block_size, "fp16", world_size)
     int8_block = kv_block_bytes(hf_config, block_size, "int8", world_size)
@@ -27,5 +28,6 @@ def kv_cache_memory_report(hf_config, block_size: int, world_size: int = 1) -> d
         "int8_bytes_per_token": int8_block / block_size,
         "int8_payload_bytes_per_token": payload_bytes / block_size,
         "int8_scale_bytes_per_token": scale_bytes / block_size,
+        "int8_score_bytes_per_token": score_bytes / block_size,
         "compression_ratio": fp16_block / int8_block,
     }

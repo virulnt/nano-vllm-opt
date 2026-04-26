@@ -8,6 +8,7 @@ import torch.multiprocessing as mp
 
 from myvllm.config import Config
 from myvllm.sampling_params import SamplingParams
+from myvllm.engine.eviction import PagedEvictionRunner
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.model_runner import ModelRunner
@@ -42,6 +43,21 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         self.eos = config.eos
         self.scheduler = Scheduler(config)
+        # 块级 PagedEviction：决策在引擎侧（调度进程 = rank0 runner 同进程），
+        # 分数张量由 allocate_kv_cache 构造，经闭包晚绑定。
+        self.eviction = (
+            PagedEvictionRunner(
+                self.scheduler.block_manager,
+                config.kvcache_block_size,
+                config.kv_eviction_budget_tokens,
+                config.kv_eviction_recent_window,
+                config.kv_eviction_protect_sink,
+                lambda: self.model_runner.kv_score_sum,
+                strategy=config.kv_eviction_strategy,
+            )
+            if config.kv_eviction_budget_tokens is not None
+            else None
+        )
         atexit.register(self.exit)
 
     def exit(self):
@@ -111,6 +127,8 @@ class LLMEngine:
         else:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        if self.eviction is not None:
+            self.eviction.step(seqs)
         outputs = []
         for seq, before in zip(seqs, befores):
             delta = seq.completion_token_ids[before:]

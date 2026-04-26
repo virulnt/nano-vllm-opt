@@ -35,12 +35,13 @@ def test_fp16_block_bytes_matches_legacy_formula():
     assert kv_block_bytes(hf, bs, "fp16") == expect
 
 
-def test_int8_block_bytes_is_payload_plus_qparams():
+def test_int8_block_bytes_is_payload_plus_qparams_plus_score():
     hf = make_hf()
     bs = 256
     payload = 2 * 28 * bs * 8 * 128
     qparams = 2 * 28 * bs * 8 * 2 * 2
-    assert kv_block_bytes(hf, bs, "int8") == payload + qparams
+    score = 4  # 每物理块 1 个 float32 驱逐分数
+    assert kv_block_bytes(hf, bs, "int8") == payload + qparams + score
 
 
 def test_int8_payload_is_half_of_fp16_payload():
@@ -48,8 +49,10 @@ def test_int8_payload_is_half_of_fp16_payload():
     bs = 256
     fp16 = kv_block_bytes(hf, bs, "fp16")
     int8_payload = fp16 // 2
-    # INT8 总量 = 半个 FP16 payload + K/V 各自的 [scale, zero]。
-    assert kv_block_bytes(hf, bs, "int8") == (int8_payload + 2 * 28 * bs * 8 * 2 * 2)
+    # INT8 总量 = 半个 FP16 payload + K/V 各自的 [scale, zero] + 块驱逐分数。
+    assert kv_block_bytes(hf, bs, "int8") == (
+        int8_payload + 2 * 28 * bs * 8 * 2 * 2 + 4
+    )
 
 
 def test_block_bytes_rejects_unknown_dtype():
@@ -59,17 +62,18 @@ def test_block_bytes_rejects_unknown_dtype():
 
 def test_build_fp16_returns_no_qparams():
     hf = make_hf()
-    payload, qparams = build_kv_cache(
+    payload, qparams, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="fp16", device="cpu"
     )
     assert qparams is None
+    assert score_sum is None
     assert payload.shape == (2, 28, 4, 256, 8, 128)
     assert payload.dtype == torch.float16
 
 
 def test_build_int8_payload_and_qparams_share_block_dim():
     hf = make_hf()
-    payload, qparams = build_kv_cache(
+    payload, qparams, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="int8", device="cpu"
     )
     assert payload.dtype == torch.uint8
@@ -81,6 +85,11 @@ def test_build_int8_payload_and_qparams_share_block_dim():
     layer, block = 3, 2
     assert payload[0, layer, block].shape == (256, 8, 128)
     assert qparams[0, layer, block].shape == (256, 8, 2)
+    # 驱逐分数按物理块旁挂，初始为零。
+    assert score_sum is not None
+    assert score_sum.shape == (4,)
+    assert score_sum.dtype == torch.float32
+    assert torch.equal(score_sum, torch.zeros(4))
 
 
 def test_build_rejects_unknown_dtype():
@@ -106,16 +115,18 @@ def test_bind_places_qparams_on_modules_under_same_index():
             return iter(self._attns)
 
     model = FakeModel(28)
-    payload, qparams = build_kv_cache(
+    payload, qparams, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="int8", device="cpu"
     )
-    bound = bind_kv_cache_to_modules(model, payload, qparams)
+    bound = bind_kv_cache_to_modules(model, payload, qparams, score_sum)
     assert bound == 28
     for i, attn in enumerate(model._attns):
         assert attn.k_cache.data_ptr() == payload[0, i].data_ptr()
         assert attn.v_cache.data_ptr() == payload[1, i].data_ptr()
         assert attn.k_qparams.data_ptr() == qparams[0, i].data_ptr()
         assert attn.v_qparams.data_ptr() == qparams[1, i].data_ptr()
+        # 全层共享同一驱逐分数张量
+        assert attn.kv_score_sum.data_ptr() == score_sum.data_ptr()
 
 
 def test_bind_fp16_leaves_no_qparams_attr():
@@ -134,11 +145,12 @@ def test_bind_fp16_leaves_no_qparams_attr():
             return iter(self._attns)
 
     model = FakeModel(2)
-    payload, qparams = build_kv_cache(
+    payload, qparams, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="fp16", device="cpu"
     )
-    bind_kv_cache_to_modules(model, payload, qparams)
+    bind_kv_cache_to_modules(model, payload, qparams, score_sum)
     assert not hasattr(model._attns[0], "k_qparams")
+    assert not hasattr(model._attns[0], "kv_score_sum")
 
 
 def test_config_has_kvcache_dtype_default_fp16():

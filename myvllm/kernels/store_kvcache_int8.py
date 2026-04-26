@@ -4,6 +4,11 @@ import torch
 import triton
 import triton.language as tl
 
+# 驱逐分数 ‖V‖₂/(‖K‖₂+ε) 的分母下限，核与 oracle 必须共用同一常量。
+SCORE_EPS = 1e-6
+# Triton 核内只能访问 constexpr 形式的全局量。
+_SCORE_EPS = tl.constexpr(SCORE_EPS)
+
 
 @triton.jit
 def _div_rn_f32(numerator, denominator):
@@ -61,6 +66,7 @@ def _quantize_and_scatter_int8_kernel(
     v_cache_ptr,
     k_qparams_ptr,
     v_qparams_ptr,
+    score_sum_ptr,
     stride_kt,
     stride_kh,
     stride_vt,
@@ -69,6 +75,8 @@ def _quantize_and_scatter_int8_kernel(
     head_dim: tl.constexpr,
     BLOCK_D: tl.constexpr,
     QPARAM_MAX: tl.constexpr,
+    CACHE_BLOCK: tl.constexpr,
+    HAS_SCORE: tl.constexpr,
 ):
     token = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -88,6 +96,16 @@ def _quantize_and_scatter_int8_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
+
+    if HAS_SCORE:
+        # 驱逐分数取量化前 BF16/FP16 的范数比；padding 位为 0 不影响平方和。
+        # 每个 (token, kv_head) 贡献一次，块分数即跨层跨头跨 token 的原子累加总和。
+        key_norm = tl.sqrt(tl.sum(key * key, axis=0))
+        value_norm = tl.sqrt(tl.sum(value * value, axis=0))
+        tl.atomic_add(
+            score_sum_ptr + slot // CACHE_BLOCK,
+            value_norm / (key_norm + _SCORE_EPS),
+        )
 
     quantized_key, key_scale, key_zero = _quantize_asymmetric_uint8(
         key,
@@ -128,8 +146,12 @@ def quantize_and_scatter_int8(
     v_cache: torch.Tensor,
     k_qparams: torch.Tensor,
     v_qparams: torch.Tensor,
+    score_sum: torch.Tensor | None = None,
 ) -> None:
-    """融合量化 K/V 并写入共享 physical slot 的 payload 与 qparams 页。"""
+    """融合量化 K/V 并写入共享 physical slot 的 payload 与 qparams 页。
+
+    score_sum 非 None 时顺带把每个 (token, kv_head) 的 ‖V‖₂/(‖K‖₂+ε)
+    原子累加到对应物理块（slot // block_size），供块级驱逐排序。"""
     if not key.is_cuda or any(
         tensor.device != key.device
         for tensor in (
@@ -171,6 +193,17 @@ def quantize_and_scatter_int8(
         raise TypeError("K/V qparams 必须连续且 dtype 跟随 key/value")
     if slot_mapping.dtype != torch.int32 or slot_mapping.numel() != key.shape[0]:
         raise ValueError("slot_mapping 必须为长度等于 token 数的 int32 tensor")
+    if score_sum is not None:
+        if score_sum.dtype != torch.float32:
+            raise TypeError("score_sum 必须为 float32")
+        if (
+            score_sum.ndim != 1
+            or not score_sum.is_contiguous()
+            or score_sum.numel() != k_cache.shape[0]
+        ):
+            raise ValueError("score_sum 必须为长度等于物理块数的一维连续 tensor")
+        if score_sum.device != key.device:
+            raise ValueError("score_sum 必须与输入位于同一 CUDA device")
 
     num_tokens, num_kv_heads, head_dim = key.shape
     if not num_tokens:
@@ -184,6 +217,7 @@ def quantize_and_scatter_int8(
         v_cache,
         k_qparams,
         v_qparams,
+        score_sum if score_sum is not None else k_cache,
         key.stride(0),
         key.stride(1),
         value.stride(0),
@@ -192,5 +226,7 @@ def quantize_and_scatter_int8(
         head_dim=head_dim,
         BLOCK_D=block_d,
         QPARAM_MAX=torch.finfo(key.dtype).max,
+        CACHE_BLOCK=k_cache.shape[1],
+        HAS_SCORE=score_sum is not None,
         num_warps=4,
     )

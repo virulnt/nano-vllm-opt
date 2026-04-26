@@ -27,6 +27,11 @@ class Sequence:
         self.is_prefill = True
         self.block_table = []
         self.draft_tokens: list[int] = []
+        # 发生过任何驱逐后置位：哈希链前缀断裂，本序列不再注册精确前缀。
+        self.eviction_dirty = False
+        # 整页驱逐蒸发的 token 数（块大小整数倍）。RoPE 位置按真实序号增长，
+        # 物理寻址（槽位、块数、解码上下文长度）一律由保留长度驱动。
+        self.num_evicted_tokens = 0
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
@@ -54,12 +59,18 @@ class Sequence:
         return self.token_ids[self.num_prompt_tokens:]
 
     @property
+    def retained_tokens(self):
+        return self.num_tokens - self.num_evicted_tokens
+
+    @property
     def num_blocks(self):
-        return (self.num_tokens + self.block_size - 1) // self.block_size
+        # 保留长度驱动：未驱逐时与真实长度一致；驱逐后块表紧凑化，
+        # 保持「除尾块外全满」不变式，块数即保留 token 的覆盖数。
+        return (self.retained_tokens + self.block_size - 1) // self.block_size
 
     @property
     def last_block_num_tokens(self):
-        return self.num_tokens - (self.num_blocks - 1) * self.block_size
+        return self.retained_tokens - (self.num_blocks - 1) * self.block_size
 
     def block(self, i):
         assert 0 <= i < self.num_blocks
@@ -96,11 +107,12 @@ class Sequence:
     def __getstate__(self):
         # prefill 传完整 token_ids；decode/验证只传 query 段（num_cached 之后的
         # 已提交末 token + 暂存 draft），worker 侧 prepare_prefill 需要按绝对下标切片。
+        # num_evicted_tokens 随行：worker 侧槽位与解码上下文长度由保留长度推导。
         tokens = self.token_ids if self.is_prefill else self.token_ids[self.num_cached_tokens:]
-        return (self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, tokens)
+        return (self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.num_evicted_tokens, self.block_table, tokens)
 
     def __setstate__(self, state):
-        self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, tokens = state
+        self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.num_evicted_tokens, self.block_table, tokens = state
         self.draft_tokens = []
         if self.is_prefill:
             self.token_ids = tokens
