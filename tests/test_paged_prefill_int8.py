@@ -145,12 +145,23 @@ def test_paged_prefill_int8_is_cuda_graph_capturable():
         assert error < 4e-2
 
 
-def test_paged_prefill_int8_no_register_spill():
-    """INT8 融合 prefill 不得寄存器溢出（评审 §3 性能门禁）。
+# 溢出上限。当前配置（BM=64/warps=4）实测 head_dim=64 为 0、head_dim=128 为 8。
+# 这个门禁拦的是**配置塌陷**而不是溢出本身：同一网格里 BM=64/warps=2 溢出 192、
+# BM=128/warps=2 溢出 982，两者分别慢 2.3× 与 6.7×，而溢出 8 的当前配置反而是最快解。
+# 故上限取 32——对实测值留 4 倍余量，同时远低于任何塌陷配置的量级。
+MAX_INT8_PREFILL_SPILLS = 32
 
-    head_dim=128 沿用 FP16 的 BM=128 会 spill（255 regs/4 spills），故 INT8 路径
-    用 BM=64（206 regs/0 spills）。清空编译缓存后只编译 INT8 变体再自省，避免与
-    同进程其它测试编译的 FP16 变体混淆（两者同名不可按 name 区分）。
+
+def test_paged_prefill_int8_register_pressure():
+    """INT8 融合 prefill 的寄存器压力不得塌陷（评审 §3 性能门禁）。
+
+    **这里刻意不用 `n_spills == 0`**。溢出为零曾被当作性能代理指标，实测下来它与
+    速度反相关：溢出为零的 BM=64/warps=8 在 query_len≥128 时比 FP16 慢 1.4~1.9×，
+    而溢出 8 的 BM=64/warps=4 全网格最差只有 1.25×。真正要拦的是溢出上百的塌陷配置，
+    故门禁改为上限而非零，配置选优以实测延迟为准（见 triton_prefill 的配置注释）。
+
+    清空编译缓存后只编译 INT8 变体再自省，避免与同进程其它测试编译的 FP16 变体
+    混淆（两者同名不可按 name 区分）。
     """
     _varlen_prefill_kernel.device_caches.clear()
     for head_dim in (64, 128):
@@ -165,7 +176,10 @@ def test_paged_prefill_int8_no_register_spill():
         for compiled in cache.values():
             max_spills = max(max_spills, compiled.n_spills)
             max_regs = max(max_regs, compiled.n_regs)
-    assert max_spills == 0, f"INT8 prefill 寄存器溢出 n_spills={max_spills} n_regs={max_regs}"
+    assert max_spills <= MAX_INT8_PREFILL_SPILLS, (
+        f"INT8 prefill 寄存器溢出塌陷 n_spills={max_spills} n_regs={max_regs}，"
+        f"上限 {MAX_INT8_PREFILL_SPILLS}"
+    )
 
 
 def test_paged_prefill_int8_rejects_mismatched_qparams_layout():

@@ -18,7 +18,15 @@ import json
 
 import torch
 
-from benchmarks.bandwidth import GPU_NAME, PEAK_GB_S, achieved_gb_s, bench_ms, peak_pct
+from benchmarks.bandwidth import (
+    GPU_NAME,
+    PEAK_GB_S,
+    achieved_gb_s,
+    bench_ms_repeats,
+    median,
+    peak_pct,
+    spread_pct,
+)
 from myvllm.kernels.triton_int8_gemm import int8_gemm
 
 # Qwen3-4B（hidden 2560，32 个 q 头 / 8 个 kv 头 / head_dim 128，MLP 中间层 9728）
@@ -75,12 +83,15 @@ def bench_shape(name: str, n: int, k: int, m: int) -> dict:
         lambda: torch.randn(n, k, dtype=torch.float16, device="cuda"), fp16_copies
     )
 
-    int8_ms = bench_ms(
+    # 多轮重复取中位数：轮换缓冲压不掉小形状（如 10 MiB 的 o_proj）的轮间摆动，
+    # 只报单轮均值会把 ±25 个百分点的噪声写成带宽利用率的性质。
+    int8_samples = bench_ms_repeats(
         lambda: int8_gemm(a, take_b(), a_scale, b_scale), warmup=20, iters=200
     )
-    fp16_ms = bench_ms(
+    fp16_samples = bench_ms_repeats(
         lambda: torch.nn.functional.linear(fp_a, take_fp_b()), warmup=20, iters=200
     )
+    int8_ms, fp16_ms = median(int8_samples), median(fp16_samples)
     int8_bytes = n * k                 # 权重 int8 一整份
     fp16_bytes = n * k * 2             # 权重 fp16 一整份
     int8_gb_s = achieved_gb_s(int8_bytes, int8_ms)
@@ -91,6 +102,8 @@ def bench_shape(name: str, n: int, k: int, m: int) -> dict:
         "layer": name, "M": m, "N": n, "K": k,
         "int8_copies": int8_copies, "fp16_copies": fp16_copies,
         "int8_ms": int8_ms, "fp16_ms": fp16_ms,
+        "int8_spread_pct": spread_pct(int8_samples),
+        "fp16_spread_pct": spread_pct(fp16_samples),
         "int8_gb_s": int8_gb_s, "int8_peak_pct": peak_pct(int8_gb_s),
         "fp16_gb_s": fp16_gb_s, "fp16_peak_pct": peak_pct(fp16_gb_s),
         "speedup": fp16_ms / int8_ms,
@@ -100,14 +113,18 @@ def bench_shape(name: str, n: int, k: int, m: int) -> dict:
 def format_table(rows: list[dict]) -> str:
     header = (
         f"{'layer':>13} {'M':>3} {'N':>6} {'K':>6} | {'int8_ms':>8} {'fp16_ms':>8} "
-        f"| {'int8 GB/s':>9} {'峰值%':>6} | {'fp16 GB/s':>9} {'峰值%':>6} | {'加速':>5}"
+        f"| {'int8 GB/s':>9} {'峰值%':>6} {'极差%':>6} | {'fp16 GB/s':>9} {'峰值%':>6} "
+        f"| {'加速':>5}"
     )
     lines = [header, "-" * len(header)]
     for r in rows:
+        # 极差超过一成的格子标 !：该格的带宽利用率是噪声主导的，不可单独引用。
+        flag = "!" if max(r["int8_spread_pct"], r["fp16_spread_pct"]) > 10 else " "
         lines.append(
             f"{r['layer']:>13} {r['M']:>3} {r['N']:>6} {r['K']:>6} | "
             f"{r['int8_ms']:>8.4f} {r['fp16_ms']:>8.4f} | "
-            f"{r['int8_gb_s']:>9.1f} {r['int8_peak_pct']:>5.1f}% | "
+            f"{r['int8_gb_s']:>9.1f} {r['int8_peak_pct']:>5.1f}% "
+            f"{r['int8_spread_pct']:>5.1f}%{flag}| "
             f"{r['fp16_gb_s']:>9.1f} {r['fp16_peak_pct']:>5.1f}% | "
             f"{r['speedup']:>4.2f}x"
         )
@@ -134,10 +151,16 @@ def main() -> int:
 
     decode = [r for r in rows if r["M"] == 1]
     if decode:
-        lo = min(r["int8_peak_pct"] for r in decode)
-        hi = max(r["int8_peak_pct"] for r in decode)
+        stable = [r for r in decode if r["int8_spread_pct"] <= 10]
+        noisy = [r["layer"] for r in decode if r["int8_spread_pct"] > 10]
+        source = stable or decode
+        lo = min(r["int8_peak_pct"] for r in source)
+        hi = max(r["int8_peak_pct"] for r in source)
         print(f"\n# M=1 的 INT8 权重带宽利用率区间：{lo:.0f}% ~ {hi:.0f}% "
               f"（访谈稿声明为 60% ~ 87%）")
+        if noisy:
+            print(f"# 已排除轮间极差超过一成的形状：{'、'.join(noisy)}"
+                  f"——这些格的权重接近 L2 容量，驻留比例波动主导测量")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(rows, f, ensure_ascii=False, indent=2)

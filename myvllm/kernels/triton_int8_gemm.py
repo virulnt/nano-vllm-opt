@@ -11,6 +11,23 @@ import triton
 import triton.language as tl
 
 
+# autotune 的 M 分桶上限：配置表里最大的 BLOCK_M 就是 128，M 超过它之后
+# 最优配置不再随 M 变化，故所有 M>128 共用一个桶。
+M_BUCKET_CAP = 128
+
+
+def m_bucket(m: int) -> int:
+    """把 M 归到 2 的幂桶（上限 M_BUCKET_CAP），作为 autotune 的 key。
+
+    autotune 直接按 key=["M",...] 分档时，每出现一个没见过的 M 就跑一次约两秒的
+    配置扫描。M 在预填充是本步 token 数、解码是本步序列数，线上取值连续，
+    等于每来一个新长度的请求就在它的首字延迟里塞进两秒——那是调优不是推理。
+    分桶把档数钉死为 8 个（1/2/4/…/128），扫描总次数因此有界。
+    配置表按 BLOCK_M 的 2 倍关系分档，桶内选同一配置不损失性能。
+    """
+    return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
+
+
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=4, num_warps=4),
@@ -18,7 +35,7 @@ import triton.language as tl
         triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=3, num_warps=4),
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=3, num_warps=8),
     ],
-    key=["M", "N", "K"],
+    key=["M_BUCKET", "N", "K"],
 )
 @triton.jit
 def _int8_gemm_kernel(
@@ -27,6 +44,7 @@ def _int8_gemm_kernel(
     stride_am, stride_ak,
     stride_bn, stride_bk,
     stride_cm, stride_cn,
+    M_BUCKET,   # 仅参与 autotune key 的分档，kernel 主体不读
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
@@ -77,6 +95,7 @@ def int8_gemm(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: 
         a.stride(0), a.stride(1),
         b.stride(0), b.stride(1),
         c.stride(0), c.stride(1),
+        m_bucket(M),
     )
     return c
 

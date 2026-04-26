@@ -85,6 +85,30 @@ def bench_ms(fn, warmup: int = 5, iters: int = 20) -> float:
     return start.elapsed_time(end) / iters
 
 
+def bench_ms_repeats(fn, repeats: int = 5, warmup: int = 5, iters: int = 20) -> list[float]:
+    """重复整轮计时，返回每轮的单次耗时（ms）。
+
+    单轮均值读不出轮间离散度。权重小到接近 L2 容量的形状（如 Qwen3-4B 的
+    o_proj 只有 10 MiB），轮换缓冲仍会因驻留比例波动而在轮间摆出几十个百分点，
+    此时只报一个均值会把噪声写成性质。调用方据此报中位数与极差。
+    """
+    return [bench_ms(fn, warmup=warmup, iters=iters) for _ in range(repeats)]
+
+
+def spread_pct(samples: list[float]) -> float:
+    """极差占中位数的百分比，用于判断某格的测量是否可信。"""
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    median = ordered[len(ordered) // 2]
+    return (ordered[-1] - ordered[0]) / median * 100.0 if median else 0.0
+
+
+def median(samples: list[float]) -> float:
+    ordered = sorted(samples)
+    return ordered[len(ordered) // 2]
+
+
 def peak_mib(fn) -> float:
     """单次调用相对调用前的显存分配峰值增量（MiB）。"""
     torch.cuda.synchronize()

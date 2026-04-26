@@ -37,6 +37,7 @@ def op_perf(req) -> dict:
     import torch
 
     from myvllm import LLM, SamplingParams
+    from benchmarks.kv_budget import budget_cell, probe_kv_budget
     from benchmarks.steploop import run_with_latency, warmup_shapes
 
     cfg = req.config
@@ -48,6 +49,8 @@ def op_perf(req) -> dict:
     oom_errors = (torch.cuda.OutOfMemoryError,) + _OOM_ERRORS
 
     torch.cuda.reset_peak_memory_stats()
+    # 块数是环境相关量，必须连同预算分子一起记，否则跨配置比值不可解释。
+    budget_probe = probe_kv_budget()
     try:
         llm = LLM(
             req.model_path, enforce_eager=enforce_eager, tensor_parallel_size=1,
@@ -66,6 +69,8 @@ def op_perf(req) -> dict:
         # 建好后的总占用（权重 + 按 util 填满的 KV 池），三配置会被 util 顶到近似
         # 常数；权重差异体现在 kv_blocks 而非此值。
         "total_mem_after_build_gb": round(torch.cuda.memory_allocated() / 1e9, 3),
+        # 预算分子四项：跨配置比较块数时必须一并读，否则读不出环境漂移。
+        **budget_cell(llm, budget_probe),
     }
 
     seed(0)
@@ -130,6 +135,51 @@ def format_matrix(matrix: dict, lengths: list[int]) -> str:
     return "\n".join(lines)
 
 
+def format_budget_audit(matrix: dict, lengths: list[int], groups: dict) -> str:
+    """KV 池预算审计：同权重下不同 KV 精度的预算分子必须相等，不等即环境漂移。
+
+    没有这一节时，「INT8 KV 把池翻了几倍」读起来像量化的性质，实际上可能只是两次
+    子进程之间桌面显存变了。分子与 `kvcache_dtype` 无关，是一条可机检的不变量。
+
+    Args:
+        groups: {权重路径: [标签]}，同组内的格才可互相比较块数。
+    """
+    from benchmarks.kv_budget import blocks_needed, drift_note
+
+    lines = ["\n## KV 池预算审计（块数是环境相关量，跨配置比较前先看这里）",
+             "| 长度 | 配置 | 实得块数 | 该长度需要 | 预算 MiB | 环境占用 MiB "
+             "| 环境清零后块数（上界） |",
+             "|---|---|--:|--:|--:|--:|--:|"]
+    warnings = []
+    for length in lengths:
+        for labels in groups.values():
+            group_cells = {}
+            for label in labels:
+                cells = matrix.get(label, {})
+                cell = cells.get(str(length)) or cells.get(length)
+                if cell is None or not cell.get("budget_bytes"):
+                    continue
+                group_cells[label] = cell
+                blocks = cell.get("kv_blocks") or 0
+                block_size = (cell["kv_tokens_capacity"] // blocks) if blocks else 0
+                need = blocks_needed(length, block_size) if block_size else 0
+                lines.append(
+                    f"| {length // 1024}K | {label} | {blocks} | {need or '—'} "
+                    f"| {cell['budget_bytes'] / 2**20:.0f} "
+                    f"| {cell['env_occupied_bytes'] / 2**20:.0f} "
+                    f"| {cell['blocks_at_zero_env']} |"
+                )
+            note = drift_note(group_cells)
+            if note:
+                warnings.append(f"- {length // 1024}K，{'/'.join(group_cells)}：{note}")
+    if warnings:
+        lines.append("\n**环境漂移告警——以下长度的跨配置块数比不可用作结论：**")
+        lines.extend(warnings)
+    else:
+        lines.append("\n预算分子跨配置一致，块数比可用作结论。")
+    return "\n".join(lines)
+
+
 def main() -> int:
     from benchmarks.baselines import LENGTHS, build_configs
     from benchmarks.subprocess_quant import WorkerRequest, run_worker
@@ -172,6 +222,11 @@ def main() -> int:
             matrix[baseline.label] = cells
     print("PERF_MATRIX " + json.dumps(matrix, ensure_ascii=False))
     print(format_matrix(matrix, lengths))
+    # 同权重的基线才可互比块数（B0/B2 一组、B1/B3 一组）。
+    groups: dict[str, list[str]] = {}
+    for baseline in configs:
+        groups.setdefault(baseline.model_path, []).append(baseline.label)
+    print(format_budget_audit(matrix, lengths, groups))
     return 0
 
 

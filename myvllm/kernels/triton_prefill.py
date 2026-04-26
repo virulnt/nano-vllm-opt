@@ -23,11 +23,22 @@ BLOCK_N = 64
 NUM_WARPS = 8
 NUM_STAGES = 2
 
-# INT8 融合 prefill 的独立 BM：tile 内反量化临时值抬高寄存器压力，沿用 FP16 的
-# BM=128 在 head_dim=128 会 spill（255 regs / 4 spills）；BM=64 降到 206 regs / 0
-# spills 且更快（16K/512：3.25ms vs 3.77ms）。BN/warps/stages 与 FP16 共用。
-# 印证评审 §4：INT8 路径最佳 tile 与 FP16 不同。
+# INT8 融合 prefill 的独立启动配置。tile 内反量化临时值抬高寄存器压力，沿用 FP16 的
+# BM=128 在 head_dim=128 会 spill，故 BM 取 64。**warps 必须与 BM 一同调**：
+# NUM_WARPS=8 是为 BM=128 搜出来的，BM 减半而 warps 不变会让每个 warp 只分到
+# 8×BN 的 tile，这正是「预填充侧融合核比 FP16 慢 1.4~1.9×」的成因，与融合语义无关。
+# 含 num_warps 的完整网格（BM∈{32,64,128} × warps∈{2,4,8} × stages∈{2,3,4}，
+# 8 个 (ctx, query_len) 形状）按「相对甲档 FP16 的最差比值」选优：
+#     BM=64 w=8 s=2（旧）: 最差 1.82×，逐格 1.42 1.30 1.62 1.41 0.90 1.82 1.46 1.70
+#     BM=64 w=4 s=2（新）: 最差 1.25×，逐格 0.98 0.91 1.13 0.98 0.86 1.25 1.00 1.16
+# 新配置 n_regs=255 / n_spills=8：溢出不为零但实测全面更快（同网格里溢出为零的最优
+# 解 BM=32/w=4 最差 1.47×），故寄存器溢出是记录项而非门禁，
+# 见 tests/test_paged_prefill_int8.py::test_paged_prefill_int8_register_pressure。
+# 换 warps 会改变 tl.dot 的归约顺序，输出与旧配置有约 1 个 fp16 ULP 的差异。
+# BN 与 FP16 共用。
 INT8_BLOCK_M = 64
+INT8_NUM_WARPS = 4
+INT8_NUM_STAGES = 2
 
 
 @triton.jit
@@ -358,7 +369,7 @@ def paged_prefill_int8_triton(
         HEAD_DIM=head_dim,
         PAGED=True,
         INT8=True,
-        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+        num_warps=INT8_NUM_WARPS, num_stages=INT8_NUM_STAGES,
     )
     return out
 
