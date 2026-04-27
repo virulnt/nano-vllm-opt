@@ -12,6 +12,11 @@ from myvllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 
 
 class LlamaAttention(nn.Module):
+    """Tensor-parallel Llama GQA block over flattened token-major activations.
+
+    Q/K/V 按本 rank 的 heads 投影并应用 RoPE；Llama 路径不包含 Q/K RMSNorm。
+    attention 输出经 row-parallel ``o_proj`` 汇总回完整 hidden size。
+    """
 
     def __init__(
         self,
@@ -82,6 +87,7 @@ class LlamaAttention(nn.Module):
 
 
 class LlamaMLP(nn.Module):
+    """合并 gate/up 投影的 SwiGLU MLP，down projection 负责 TP 归约。"""
 
     def __init__(
         self,
@@ -112,6 +118,7 @@ class LlamaMLP(nn.Module):
 
 
 class LlamaDecoderLayer(nn.Module):
+    """带 fused residual-add RMSNorm 语义的 pre-norm decoder layer。"""
 
     def __init__(
         self,
@@ -155,6 +162,7 @@ class LlamaDecoderLayer(nn.Module):
 
 
 class LlamaModel(nn.Module):
+    """仅返回最终 hidden states 的 Llama decoder 主干。"""
 
     def __init__(
         self,
@@ -179,6 +187,12 @@ class LlamaModel(nn.Module):
 
 
 class LlamaForCausalLM(nn.Module):
+    """Llama 主干与词表并行 LM head 的推理封装。
+
+    ``forward`` 保持 hidden-state 路径，``compute_logits`` 单独执行词表投影，
+    使 runner 可以只为需要采样或评测的位置计算 logits。
+    """
+
     # Llama 与 Qwen3 权重命名一致，直接复用同一套打包映射。
     packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),

@@ -6,6 +6,12 @@ from myvllm.utils.context import get_context
 
 
 class Attention(nn.Module):
+    """按当前批次 ``Context`` 执行 prefill 或 paged decode attention。
+
+    输入 q/k/v 使用展平 token 维，shape 分别为 ``[T, Hq, D]``、
+    ``[T, Hkv, D]``、``[T, Hkv, D]``。KV payload、可选 qparams 与驱逐分数
+    由 ``ModelRunner`` 按层绑定，具体读写路径由进程级 KV backend 决定。
+    """
 
     def __init__(
         self,

@@ -6,12 +6,22 @@ from myvllm.sampling_params import SamplingParams
 
 
 class SequenceStatus(Enum):
+    """请求在 scheduler 队列之间迁移时的主机侧状态。"""
+
     WAITING = auto()
     RUNNING = auto()
     FINISHED = auto()
 
 
 class Sequence:
+    """调度器持有的一条请求序列及其分页 KV 状态。
+
+    ``num_tokens`` 记录包含已暂存 draft 的逻辑总长度；``num_cached_tokens`` 和
+    ``num_scheduled_tokens`` 分别表示已写入 KV cache 与本轮待执行的 token 数。
+    驱逐只压缩物理块表，不改变 token 的绝对位置，因此物理寻址必须使用
+    ``retained_tokens``，RoPE 与停止条件仍使用逻辑总长度。
+    """
+
     block_size = 256
     counter = count()
 
@@ -82,6 +92,7 @@ class Sequence:
         self.num_tokens += 1
 
     def stage_drafts(self, draft: list[int]) -> None:
+        """把候选 token 暂存进逻辑序列，供一次变长 decode 验证。"""
         self.draft_tokens = list(draft)
         self.token_ids.extend(draft)
         self.num_tokens = len(self.token_ids)
@@ -89,6 +100,7 @@ class Sequence:
             self.last_token = self.token_ids[-1]
 
     def drop_drafts(self) -> None:
+        """撤销未执行的候选 token，恢复到提案前的逻辑长度。"""
         if self.draft_tokens:
             del self.token_ids[len(self.token_ids) - len(self.draft_tokens):]
             self.num_tokens = len(self.token_ids)
@@ -96,6 +108,7 @@ class Sequence:
         self.draft_tokens = []
 
     def commit_verified(self, accepted: list[int]) -> None:
+        """用验证通过的 token 替换整段暂存 draft。"""
         # 先撤销暂存的 draft（回到验证前长度），再追加接受结果
         pre = self.num_tokens - len(self.draft_tokens)
         del self.token_ids[pre:]

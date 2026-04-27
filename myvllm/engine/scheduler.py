@@ -8,6 +8,12 @@ from myvllm.engine.ngram_corpus import SharedNgramCorpus
 
 
 class Scheduler:
+    """在 token budget 内协调 decode、chunked prefill 与 KV block 生命周期。
+
+    每轮先保证已有 decode 请求前进，再用剩余 budget 接纳 waiting 请求。
+    调度器是 ``Sequence`` 状态和 block 引用关系的唯一写入者；调用方必须在
+    model step 完成后通过对应的 postprocess 方法提交结果。
+    """
 
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
@@ -50,6 +56,11 @@ class Scheduler:
         return False
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        """构造下一批序列，并返回批次中是否包含 prefill 工作。
+
+        返回的序列已完成 block 分配及 ``num_scheduled_tokens`` 设置；若内存
+        不足，调度器会从队尾抢占较新的 running 序列以释放 blocks。
+        """
         scheduled_seqs = []
         num_batched_tokens = 0
         num_prefill_seqs = 0
@@ -115,12 +126,14 @@ class Scheduler:
         return scheduled_seqs, num_prefill_seqs > 0
 
     def preempt(self, seq: Sequence):
+        """释放序列的 KV blocks，并把它放回 waiting 队首重新 prefill。"""
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
+        """提交普通解码结果并同步缓存进度、停止状态与 block 引用。"""
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
@@ -134,6 +147,7 @@ class Scheduler:
                 self.running.remove(seq)
 
     def postprocess_speculative(self, seqs: list[Sequence], accepted_lists: list[list[int]]):
+        """提交投机验证结果，只把最终接受的 token 计入缓存进度。"""
         for seq, accepted in zip(seqs, accepted_lists):
             if seq.is_prefill:
                 # prefill 段：accepted 为 [] (未完成) 或 [token] (完成)

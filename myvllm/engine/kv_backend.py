@@ -35,6 +35,12 @@ class KVCacheStorage:
 
 
 class KVCacheBackend(Protocol):
+    """Attention 的 KV 写入与读取策略接口。
+
+    ``prefill`` 和 ``decode`` 必须先把本轮 K/V 写入 ``storage``，再按
+    ``metadata`` 选择 dense 或 paged 读取；返回张量保持 query 的逻辑 shape。
+    """
+
     def prefill(
         self,
         q: torch.Tensor,
@@ -380,6 +386,7 @@ def set_kv_backend(backend: KVCacheBackend) -> None:
 
 
 def get_kv_backend() -> KVCacheBackend:
+    """返回当前进程所有 Attention 层共享的 KV backend。"""
     return _KV_BACKEND
 
 

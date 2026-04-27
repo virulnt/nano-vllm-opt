@@ -7,6 +7,11 @@ from myvllm.utils.context import get_context
 
 
 class VocabParallelEmbedding(nn.Module):
+    """沿词表维切分的 embedding。
+
+    每个 TP rank 只保存自己的连续词表区间；越界 token 在本地置零，随后通过
+    all-reduce 合成完整 embedding。
+    """
 
     def __init__(
         self,
@@ -43,6 +48,7 @@ class VocabParallelEmbedding(nn.Module):
 
 
 class ParallelLMHead(VocabParallelEmbedding):
+    """复用词表分片权重计算 logits；TP>1 时仅 rank 0 收集完整词表维。"""
 
     def __init__(
         self,

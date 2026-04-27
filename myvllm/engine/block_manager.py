@@ -6,6 +6,11 @@ from myvllm.engine.sequence import Sequence
 
 
 class Block:
+    """一个可复用物理 KV block 的主机侧元数据。
+
+    ``ref_count`` 为 0 仅表示 block 可重新分配；哈希和 token 元数据会保留，
+    使空闲但内容尚未被覆盖的完整 block 仍可命中前缀缓存。
+    """
 
     def __init__(self, block_id):
         self.block_id = block_id
@@ -24,6 +29,12 @@ class Block:
 
 
 class BlockManager:
+    """管理物理 KV blocks、前缀共享及序列到 block 的引用关系。
+
+    ``free_block_ids`` 与 ``used_block_ids`` 必须互斥。序列共享命中时只增加
+    ``ref_count``；只有最后一个引用释放后 block 才回到空闲队列。重新分配
+    block 时才移除其旧哈希注册，避免前缀缓存指向已被覆盖的内容。
+    """
 
     def __init__(self, num_blocks: int, block_size: int):
         self.block_size = block_size
@@ -34,6 +45,7 @@ class BlockManager:
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
+        """计算链式块哈希，使相同 token block 在不同前缀下不会混淆。"""
         h = xxhash.xxh64()
         if prefix != -1:
             h.update(prefix.to_bytes(8, "little"))
@@ -56,6 +68,10 @@ class BlockManager:
         self.free_block_ids.append(block_id)
 
     def can_allocate(self, seq: Sequence) -> int:
+        """返回可复用的完整前缀块数；物理空间不足时返回 -1。
+
+        尾块可能继续追加 token，因此即使已填满也不参与跨序列前缀共享。
+        """
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
@@ -73,6 +89,7 @@ class BlockManager:
         return num_cached_blocks
 
     def allocate(self, seq: Sequence, num_cached_blocks: int):
+        """为新序列绑定已命中的前缀块，并补齐其余物理块。"""
         assert not seq.block_table
         h = -1
         for i in range(num_cached_blocks):
@@ -92,6 +109,7 @@ class BlockManager:
         seq.num_cached_tokens = num_cached_blocks * self.block_size
 
     def deallocate(self, seq: Sequence):
+        """释放序列持有的全部引用，但保留可供前缀命中的块内容元数据。"""
         for block_id in reversed(seq.block_table):
             block = self.blocks[block_id]
             block.ref_count -= 1
@@ -139,6 +157,7 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):
+        """注册本轮刚写满的 blocks；未封闭尾块留到后续轮次再注册。"""
         # 驱逐删中间块后哈希链前缀断裂，任何后续注册都会污染前缀缓存。
         if seq.eviction_dirty:
             return

@@ -293,6 +293,7 @@ class CalibrationManifest:
 
 
 def load_calibration_manifest(path: Path | str) -> CalibrationManifest:
+    """从 JSON 加载并完整校验 calibration manifest。"""
     path = Path(path)
     with _reporting_path(path, QuantConfigError):
         return CalibrationManifest.from_json(
@@ -422,6 +423,7 @@ class ArtifactManifest:
 
 
 def load_artifact_manifest(path: Path | str) -> ArtifactManifest:
+    """从 JSON 加载版本三元组与受哈希保护的 artifact 文件清单。"""
     path = Path(path)
     with _reporting_path(path, QuantArtifactError):
         return ArtifactManifest.from_json(

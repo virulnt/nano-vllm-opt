@@ -21,6 +21,7 @@ IGNORED_PARAMS = frozenset({
 
 
 class ApiError(Exception):
+    """携带 HTTP status 与 OpenAI error type 的结构化请求错误。"""
 
     def __init__(self, message: str, status: int = 400, err_type: str = "invalid_request_error"):
         super().__init__(message)

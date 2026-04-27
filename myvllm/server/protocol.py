@@ -2,15 +2,21 @@ from pydantic import BaseModel, ConfigDict
 
 
 class StreamOptions(BaseModel):
+    """流式响应的兼容选项；当前只实现结束前附带 usage。"""
+
     include_usage: bool = False
 
 
 class ChatMessage(BaseModel):
+    """chat template 接受的单条 role/content 消息。"""
+
     role: str
     content: str
 
 
 class CompletionRequest(BaseModel):
+    """服务端当前支持的 OpenAI completions 请求子集。"""
+
     # 未声明的参数（top_p 等）收进 model_extra，忽略并告警，不硬拒——标准工具常带
     model_config = ConfigDict(extra="allow")
 
@@ -27,6 +33,8 @@ class CompletionRequest(BaseModel):
 
 
 class ChatCompletionRequest(BaseModel):
+    """服务端当前支持的 OpenAI chat completions 请求子集。"""
+
     model_config = ConfigDict(extra="allow")
 
     model: str = ""

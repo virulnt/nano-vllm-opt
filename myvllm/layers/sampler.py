@@ -3,6 +3,11 @@ from torch import nn
 
 
 class Sampler(nn.Module):
+    """逐序列执行贪心或 temperature sampling。
+
+    ``temperatures`` 与 logits 的 batch 行一一对应；零温度行走 argmax，其余行
+    使用 Gumbel-max，因而同一批次可混合两种策略。
+    """
 
     @torch.compile
     def forward(self, logits: torch.Tensor, temperatures: torch.Tensor):

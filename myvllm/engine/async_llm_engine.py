@@ -11,6 +11,8 @@ from myvllm.sampling_params import SamplingParams
 
 @dataclass
 class StreamDelta:
+    """一次流式推送的增量；文本已避开未闭合的 UTF-8 token 边界。"""
+
     token_ids: list[int]        # 本次新增 token
     text_delta: str             # 本次新增文本（已处理 UTF-8 边界）
     finish_reason: str | None   # "stop" | "length" | None

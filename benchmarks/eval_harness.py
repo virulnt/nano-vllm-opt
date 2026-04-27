@@ -8,7 +8,6 @@
 运行冒烟：python -m benchmarks.eval_harness  (需 CUDA + 一个本地模型)
 """
 import time
-import math
 import torch
 
 
