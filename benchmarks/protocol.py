@@ -1,21 +1,23 @@
-"""Stage 3 实验协议：run manifest、结构化结果落盘与数据指纹。
+"""Benchmark 公共协议：run manifest、结构化结果落盘与数据指纹。
 
-一条规则：任何一份 Stage 3 数字都必须能回答"在哪个 revision、哪块卡、哪个 seed、
+一条规则：任何一份正式 benchmark 数字都必须能回答"在哪个 revision、哪块卡、哪个 seed、
 哪份数据、用什么命令跑出来的"。答不上来的运行不允许被标记为正式结果（`is_official`
 为 False），只能当探索性数字看。
 
 分工：规范化 JSON / 原子写 / 哈希这些原语只在 `myvllm.quant.artifact` 里实现一份，
 本模块只做 benchmark 侧的组装。JSONL/CSV 是结果事实源，Markdown 一律由脚本从中生成。
 
-多进程写文件的约定沿用 `benchmarks/stage1_baseline.py`：子进程只往 stdout 打一行带
-固定前缀的 JSON，父进程收齐后一次性原子写完整 JSONL。不实现跨进程"原子 append"。
+多进程写文件的约定由本模块定义：子进程只往 stdout 打一行带固定前缀的 JSON，父进程
+收齐后一次性原子写完整 JSONL。不实现跨进程"原子 append"——多写者同时 append 无法
+保证行不交错，而 benchmark 每格都要单起子进程（引擎用全局进程组与固定 shm 名，
+一个进程只能建一个 LLM）。
 """
 
 import math
 import os
 import subprocess
 import sys
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -38,10 +40,16 @@ from myvllm.quant.artifact import (
     load_json_object,
 )
 
+from benchmarks.timing import AttributionRow
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 STAGE3_CONFIG_PATH = _REPO_ROOT / "configs" / "benchmarks" / "stage3-w8a8.json"
+OPERATOR_ATTRIBUTION_CONFIG_PATH = (
+    _REPO_ROOT / "configs" / "benchmarks" / "operator-attribution-qwen3-4b.json"
+)
 
-# 子进程结果协议：与 stage1_baseline.py 同款前缀式单行 JSON
+# 子进程结果协议：前缀式单行 JSON。带前缀而非裸 JSON，是为了让子进程的 stderr 诊断
+# 与库的启动噪声可以自由输出而不污染结果解析。
 RESULT_PREFIX = "RESULT_JSON "
 
 # benchmark 配置的顶层必填字段。多一个少一个都拒绝：拼错的键静默生效比缺字段更难查。
@@ -101,6 +109,22 @@ _SECTION_KEYS = {
 
 _SUPPORTED_DTYPES = frozenset({"float16", "bfloat16"})
 _ATTRIBUTION_CASES = frozenset({"fp16", "w8a16_fake", "w16a8_fake", "w8a8_fake"})
+_OPERATOR_ATTRIBUTION_KEYS = frozenset(
+    {
+        "schema_version",
+        "model",
+        "seed",
+        "warmup",
+        "repeats",
+        "prefill_tokens",
+        "decode_batches",
+        "decode_contexts",
+        "baseline_labels",
+        "execution_modes",
+    }
+)
+_OPERATOR_BASELINE_LABELS = frozenset({"w8a8_fp16kv", "w8a8_int8kv"})
+_OPERATOR_EXECUTION_MODES = frozenset({"eager", "cuda_graph"})
 
 # 缺任一项就不算正式结果：环境三件套 + 复现三件套
 _OFFICIAL_REQUIRED = (
@@ -356,6 +380,117 @@ def load_benchmark_config(path: Path | str = STAGE3_CONFIG_PATH) -> dict:
     return payload
 
 
+@dataclass(frozen=True, slots=True)
+class OperatorAttributionConfig:
+    """Dependency-aware operator attribution 的完整运行矩阵。"""
+
+    schema_version: int
+    model: Path
+    seed: int
+    warmup: int
+    repeats: int
+    prefill_tokens: tuple[int, ...]
+    decode_batches: tuple[int, ...]
+    decode_contexts: tuple[int, ...]
+    baseline_labels: tuple[str, ...]
+    execution_modes: tuple[str, ...]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "model": str(self.model),
+            "seed": self.seed,
+            "warmup": self.warmup,
+            "repeats": self.repeats,
+            "prefill_tokens": list(self.prefill_tokens),
+            "decode_batches": list(self.decode_batches),
+            "decode_contexts": list(self.decode_contexts),
+            "baseline_labels": list(self.baseline_labels),
+            "execution_modes": list(self.execution_modes),
+        }
+
+
+def load_operator_attribution_config(
+    path: Path | str = OPERATOR_ATTRIBUTION_CONFIG_PATH,
+) -> OperatorAttributionConfig:
+    """读取独立 P0 配置，未知字段与不存在的 checkpoint 均立即失败。"""
+    path = Path(path)
+    source = str(path)
+    payload = load_json_object(path, QuantConfigError)
+    check_exact_keys(payload, _OPERATOR_ATTRIBUTION_KEYS, QuantConfigError, source)
+    if payload["schema_version"] != 1:
+        raise QuantConfigError(
+            f"{source}.schema_version 期望 1，实际是 {payload['schema_version']!r}"
+        )
+    check_nonempty_string(f"{source}.model", payload["model"], QuantConfigError)
+    model = Path(os.path.expanduser(payload["model"])).resolve()
+    if not model.is_dir():
+        raise QuantConfigError(f"{source}.model 路径不存在: {model}")
+    check_integer(f"{source}.seed", payload["seed"], QuantConfigError)
+    check_integer(f"{source}.warmup", payload["warmup"], QuantConfigError, minimum=0)
+    check_integer(f"{source}.repeats", payload["repeats"], QuantConfigError, minimum=1)
+    for name in ("prefill_tokens", "decode_batches", "decode_contexts"):
+        _check_positive_int_list(payload[name], name, source)
+    baseline_labels = _check_supported_string_list(
+        payload["baseline_labels"],
+        "baseline_labels",
+        source,
+        _OPERATOR_BASELINE_LABELS,
+    )
+    execution_modes = _check_supported_string_list(
+        payload["execution_modes"],
+        "execution_modes",
+        source,
+        _OPERATOR_EXECUTION_MODES,
+    )
+    return OperatorAttributionConfig(
+        schema_version=payload["schema_version"],
+        model=model,
+        seed=payload["seed"],
+        warmup=payload["warmup"],
+        repeats=payload["repeats"],
+        prefill_tokens=tuple(payload["prefill_tokens"]),
+        decode_batches=tuple(payload["decode_batches"]),
+        decode_contexts=tuple(payload["decode_contexts"]),
+        baseline_labels=baseline_labels,
+        execution_modes=execution_modes,
+    )
+
+
+def _check_supported_string_list(
+    value: Any,
+    name: str,
+    source: str,
+    supported: frozenset[str],
+) -> tuple[str, ...]:
+    values = _config_list(value, name, source)
+    _check_unique(values, name, source)
+    for index, item in enumerate(values):
+        check_nonempty_string(f"{source}.{name}[{index}]", item, QuantConfigError)
+    unknown = [item for item in values if item not in supported]
+    if unknown:
+        raise QuantConfigError(
+            f"{source}.{name} 出现不支持的值 {unknown!r}；支持集为 {sorted(supported)!r}"
+        )
+    return tuple(values)
+
+
+def write_attribution_rows(
+    path: Path | str,
+    rows: Iterable[AttributionRow],
+) -> None:
+    """校验 row 类型后复用公共原子 JSONL writer 一次性落盘。"""
+    serialized = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, AttributionRow):
+            raise QuantConfigError(
+                f"operator attribution rows[{index}] 必须是 AttributionRow，"
+                f"实际是 {type(row).__name__}"
+            )
+        serialized.append(asdict(row))
+    write_jsonl_atomic(path, serialized)
+
+
 def config_fingerprint(config: Mapping[str, Any]) -> str:
     """配置本身的指纹：改了矩阵或 seed 就换指纹，结果表因此不会被悄悄混算。"""
     return sha256(
@@ -437,7 +572,7 @@ def _torch_environment() -> dict[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class RunManifest:
-    """一次 Stage 3 运行的可复现描述。
+    """一次 benchmark 运行的可复现描述。
 
     `benchmark_config` 直接存整份配置字典：矩阵、warmup、门限都在里面，事后不必再
     去翻当时的配置文件版本。frozen 只保证字段不被重绑定，嵌套字典的可变性在这里
@@ -557,7 +692,7 @@ class RunManifest:
     def missing_for_official(self) -> tuple[str, ...]:
         """列出缺失到足以让本次运行不能进正式结论表的字段。
 
-        工作区脏不在其列：Stage 3 全程不自动 commit，脏是常态而非异常。
+        工作区脏不在其列：benchmark 开发与运行期间脏是常态而非异常。
         """
         missing = []
         for name in _OFFICIAL_REQUIRED:

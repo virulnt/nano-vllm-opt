@@ -143,7 +143,7 @@ compressed-tensors 的标准量化语义。
 
 相关测试：
 
-- `tests/test_w8a8_loader.py`：标准契约、header 覆盖、构造前失败与严格加载；
-- `tests/test_compressed_tensors_layout.py`：标准布局转换；
-- `tests/test_quant_artifact.py`：可选 manifest 与规范化 JSON；
-- `tests/test_quant_dispatch.py`：artifact/profile/runtime 绑定。
+- `tests/quantization/test_w8a8_loader.py`：标准契约、header 覆盖、构造前失败与严格加载；
+- `tests/quantization/test_compressed_tensors_layout.py`：标准布局转换；
+- `tests/quantization/test_quant_artifact.py`：可选 manifest 与规范化 JSON；
+- `tests/quantization/test_quant_dispatch.py`：artifact/profile/runtime 绑定。

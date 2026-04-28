@@ -7,7 +7,7 @@ import triton.language as tl
 # 启动 warps 数。提出为常量而非写死在 launch 处：预填充侧就是因为 num_warps 被当成
 # 跟着别处走的常数、从未单独扫过，导致 query_len≥128 时白白慢 1.5 倍
 # （见 triton_prefill.INT8_NUM_WARPS 的注释）。本值的扫描结果记在
-# tests/test_paged_decode_int8.py::test_decode_num_warps_is_tuned 的注释里。
+# tests/kernels/test_paged_decode_int8.py::test_decode_num_warps_is_tuned 的注释里。
 DECODE_NUM_WARPS = 4
 
 

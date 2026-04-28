@@ -12,7 +12,7 @@
     w8a8_fake   两者都做           对照真实 INT8 路径
 
 四路各起一个子进程（nano-vllm 用全局 process group 和固定共享内存名，一个进程只能建
-一个 LLM），沿用 `benchmarks/stage1_baseline.py` 的单行 JSON 协议。
+一个 LLM），沿用 `benchmarks/protocol.py` 的单行 JSON 协议。
 
 逐层误差在 fp16 子进程里以"探针"方式测：同一份真实 FP 输入 x 与真实 FP 权重 W 同时算
 出四种组合的输出并两两对照。这样做的原因是显存——12GB 卡上放不下 Qwen3-4B 的第二份 FP
