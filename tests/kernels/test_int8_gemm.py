@@ -30,6 +30,7 @@ def _quant_rows(x):
     return x_q, scale
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("M,N,K", [(1, 128, 256), (17, 512, 1024), (128, 896, 4864)])
 def test_matches_int_reference(M, N, K):
     torch.manual_seed(0)
@@ -44,6 +45,7 @@ def test_matches_int_reference(M, N, K):
     torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("M,N,K", [(4, 512, 1024), (128, 896, 2048)])
 def test_matches_fp16_linear(M, N, K):
     torch.manual_seed(0)
@@ -77,6 +79,7 @@ def test_m_bucket_range_is_bounded():
     assert buckets == {1, 2, 4, 8, 16, 32, 64, M_BUCKET_CAP}
 
 
+@pytest.mark.gpu
 def test_autotune_cache_bounded_across_many_m():
     """连续变化的 M 不得让 autotune 缓存无限增长（同一 N/K 下至多 8 条）。"""
     N, K = 256, 512
@@ -93,6 +96,7 @@ def test_autotune_cache_bounded_across_many_m():
     )
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("M", [1, 3, 17, 63, 129, 1024])
 def test_bucketed_dispatch_keeps_numerics(M):
     """分桶只改配置选择，不得改数值：桶内任意 M 都要与精确参考一致。"""

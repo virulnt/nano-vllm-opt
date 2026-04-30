@@ -5,16 +5,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import pytest
-import torch
-from conftest import close_engine
+from helpers import close_engine
 
 from myvllm import LLM, SamplingParams
 
 MODEL = os.environ.get("SPEC_TEST_MODEL", "")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or not MODEL,
-                    reason="需要 CUDA 且设置 SPEC_TEST_MODEL 指向本地模型目录")
+@pytest.mark.gpu
+@pytest.mark.optional
+@pytest.mark.skipif(not MODEL, reason="需要 SPEC_TEST_MODEL 指向本地模型目录")
 def test_speculative_matches_and_accepts_multi_token():
     prompt = "def add(a, b):\n    return a + b\ndef add(a, b):\n    return a + b\ndef add(a, b):\n    return"
     sp = SamplingParams(temperature=0.8, max_tokens=32, ignore_eos=True)

@@ -17,7 +17,6 @@
 """
 
 import argparse
-import json
 
 import torch
 
@@ -34,6 +33,7 @@ from benchmarks.bandwidth import (
     peak_mib,
     peak_pct,
 )
+from benchmarks.protocol import write_result_document
 from myvllm.kernels.dequant_kv import dequantize_paged_kv
 from myvllm.kernels.int8_kv_reference import quantize_asymmetric_uint8
 from myvllm.kernels.paged_decode_int8 import paged_decode_int8
@@ -233,8 +233,28 @@ def main() -> int:
             print(f"# done batch={batch} ctx={seq_len}", flush=True)
     print(format_table(rows))
     if args.json:
-        with open(args.json, "w", encoding="utf-8") as f:
-            json.dump(rows, f, ensure_ascii=False, indent=2)
+        result, manifest = write_result_document(
+            args.json,
+            rows,
+            config={
+                "benchmark": "kv_decode_kernel_bench",
+                "contexts": contexts,
+                "batches": batches,
+                "block_size": BLOCK_SIZE,
+                "num_q_heads": NUM_Q_HEADS,
+                "num_kv_heads": NUM_KV_HEADS,
+                "head_dim": HEAD_DIM,
+                "dtype": str(DTYPE),
+                "max_kv_tokens": MAX_KV_TOKENS,
+                "peak_gb_s": PEAK_GB_S,
+            },
+            # 每格的 iters 随 KV token 数在 50/20 之间切换（见上方循环），
+            # 故 manifest 记 warmup 与较大的那档，逐格实际值在结果行里。
+            warmup=5,
+            repeats=50,
+        )
+        print(f"# 结果 {result}")
+        print(f"# manifest {manifest}")
     return 0
 
 

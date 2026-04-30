@@ -309,8 +309,25 @@ def main() -> int:
             print("EVICTION_MATRIX " + json.dumps(rows, ensure_ascii=False))
             print(format_perf(rows, modes, lengths))
     if args.json:
-        with open(args.json, "w", encoding="utf-8") as f:
-            json.dump(rows, f, ensure_ascii=False, indent=2)
+        from benchmarks.protocol import write_result_document
+
+        # 模型是原精度 Qwen3-4B（非 compressed-tensors 产物），没有 artifact manifest
+        # 可读，故只把路径记进 config 参与指纹，不传 artifact_path。
+        result, manifest = write_result_document(
+            args.json,
+            rows,
+            config={
+                "benchmark": "eviction_matrix",
+                "scenario": args.scenario,
+                "modes": modes,
+                "lengths": lengths,
+                "budget": args.budget,
+                "decode_tokens": args.decode_tokens,
+                "model": args.model,
+            },
+        )
+        print(f"# 结果 {result}")
+        print(f"# manifest {manifest}")
     return 0
 
 

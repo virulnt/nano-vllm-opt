@@ -1,16 +1,23 @@
 """lm-eval 适配器纯逻辑测试：注入可控 logits/假引擎，不需真模型。
 
-运行: pytest tests/test_lm_eval_adapter.py -v
+运行: pytest tests/evals/test_lm_eval_adapter.py -v
 """
 import sys
 from collections import namedtuple
 from pathlib import Path
 
+import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+# 适配器在模块级 import lm_eval，而它属于 eval extra（CI 与最小环境都不装）。
+# 收集期先探测，缺失时整文件跳过，避免可选依赖把全量回归变成收集错误。
+pytest.importorskip("lm_eval", reason="需要 eval extra（uv sync --extra eval）")
+
 from benchmarks.lm_eval_adapter import encode_pair, NanoVLLMLM
+
+pytestmark = pytest.mark.optional
 
 Req = namedtuple("Req", ["args"])
 

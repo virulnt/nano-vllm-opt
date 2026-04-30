@@ -26,7 +26,9 @@ from benchmarks.protocol import (
     fingerprint_dataset,
     load_benchmark_config,
     load_operator_attribution_config,
+    manifest_path_for,
     write_attribution_rows,
+    write_result_document,
     write_json_atomic,
     write_jsonl_atomic,
 )
@@ -427,3 +429,57 @@ def test_write_attribution_rows_replaces_complete_file_on_repeat(tmp_path):
     lines = path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     assert json.loads(lines[0])["case_id"] == "second"
+
+
+def test_manifest_path_sits_next_to_result_with_stable_suffix(tmp_path):
+    assert manifest_path_for(tmp_path / "kv-decode.json") == tmp_path / "kv-decode.manifest.json"
+    # 结果文件换后缀（JSONL 也是结果事实源之一）不改变配对规则。
+    assert manifest_path_for(tmp_path / "rows.jsonl") == tmp_path / "rows.manifest.json"
+
+
+def test_write_result_document_emits_payload_and_run_identity(tmp_path):
+    path = tmp_path / "kv-decode.json"
+    rows = [{"batch": 1, "ctx": 2048, "ms": 0.074}]
+    config = {"benchmark": "kv_decode_kernel_bench", "batches": [1], "contexts": [2048]}
+
+    result, manifest_file = write_result_document(
+        path, rows, config=config, warmup=5, repeats=50
+    )
+
+    assert result == path
+    assert manifest_file == tmp_path / "kv-decode.manifest.json"
+    # 结果的 schema 由调用方决定，本函数不得包装或改写。
+    assert json.loads(result.read_text(encoding="utf-8")) == rows
+
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert manifest["benchmark_config"] == config
+    assert manifest["config_fingerprint"] == config_fingerprint(config)
+    assert manifest["warmup"] == 5 and manifest["repeats"] == 50
+    assert manifest["command"] == list(sys.argv)
+    # 「哪个 commit / 哪块卡 / 哪个 seed」三问必须有字段承接，缺一就答不上。
+    for key in ("git_revision", "gpu_name", "torch_version", "triton_version",
+                "cuda_version", "created_at"):
+        assert key in manifest
+
+
+def test_write_result_document_refuses_non_finite_and_leaves_no_partial_result(tmp_path):
+    path = tmp_path / "rows.json"
+
+    with pytest.raises(ValueError):
+        write_result_document(
+            path, [{"ms": math.inf}], config={"benchmark": "x"}
+        )
+
+    # 结果事实源要么完整正确要么不存在；manifest 先写不影响这一点。
+    assert not path.exists()
+
+
+def test_write_result_document_replaces_both_files_on_repeat(tmp_path):
+    path = tmp_path / "rows.json"
+    write_result_document(path, [{"run": 1}], config={"benchmark": "x", "n": 1})
+
+    write_result_document(path, [{"run": 2}], config={"benchmark": "x", "n": 2})
+
+    assert json.loads(path.read_text(encoding="utf-8")) == [{"run": 2}]
+    manifest = json.loads(manifest_path_for(path).read_text(encoding="utf-8"))
+    assert manifest["benchmark_config"]["n"] == 2

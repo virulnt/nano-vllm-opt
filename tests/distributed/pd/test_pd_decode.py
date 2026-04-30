@@ -1,13 +1,11 @@
 import os
 import pytest
-import torch
 
 pytestmark = pytest.mark.gpu
 
 MODEL = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 GPU")
 def test_decode_emits_first_token_then_generates():
     from myvllm.config import Config
     from myvllm.sampling_params import SamplingParams

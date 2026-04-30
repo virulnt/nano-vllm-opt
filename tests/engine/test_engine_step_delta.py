@@ -5,7 +5,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
-import torch
 
 from myvllm import LLM, SamplingParams
 from myvllm.engine.llm_engine import _finish_reason
@@ -13,9 +12,11 @@ from myvllm.engine.sequence import Sequence, SequenceStatus
 
 MODEL = os.environ.get("MYVLLM_TEST_MODEL", os.path.expanduser("~/huggingface/Qwen3-0.6B"))
 
-needs_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or not os.path.isdir(MODEL),
-    reason="需要 CUDA 且本地存在测试模型（MYVLLM_TEST_MODEL 可覆盖路径）",
+# 本文件只有真跑引擎的三条需要 GPU 与模型，纯逻辑的 _finish_reason 用例不需要，
+# 故逐条声明而非 pytestmark。
+needs_model = pytest.mark.skipif(
+    not os.path.isdir(MODEL),
+    reason="需要本地测试模型（MYVLLM_TEST_MODEL 可覆盖路径）",
 )
 
 
@@ -34,7 +35,9 @@ def test_finish_reason_unit():
     assert _finish_reason(seq2, eos=5) == "length"
 
 
-@needs_gpu
+@pytest.mark.gpu
+@pytest.mark.optional
+@needs_model
 def test_step_deltas_match_generate(engine_factory):
     llm = engine_factory(LLM, MODEL, enforce_eager=True, max_model_len=512)
     prompts = [list(range(100, 132)), list(range(200, 248))]
@@ -60,7 +63,9 @@ def test_step_deltas_match_generate(engine_factory):
     assert [o["token_ids"] for o in outs] == [acc[k] for k in sorted(acc)]
 
 
-@needs_gpu
+@pytest.mark.gpu
+@pytest.mark.optional
+@needs_model
 def test_abort_releases_blocks(engine_factory):
     llm = engine_factory(LLM, MODEL, enforce_eager=True, max_model_len=512)
     bm = llm.scheduler.block_manager
@@ -87,7 +92,9 @@ def test_abort_releases_blocks(engine_factory):
     assert llm.abort_request(999999) is False
 
 
-@needs_gpu
+@pytest.mark.gpu
+@pytest.mark.optional
+@needs_model
 def test_speculative_step_deltas(engine_factory):
     llm = engine_factory(LLM, MODEL, enforce_eager=True, speculative=True,
                          num_speculative_tokens=4, max_model_len=512)

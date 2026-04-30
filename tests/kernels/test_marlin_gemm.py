@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from myvllm.kernels.triton_w4a16 import w4a16_gemm as triton_gemm
 from myvllm.quant.rtn import dequant_gptq_sym, pack_int4_gptq, quantize_group_sym
 
-cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+cuda = pytest.mark.gpu
 
 
 def test_marlin_wrapper_uses_kernel_hub_contract(monkeypatch):

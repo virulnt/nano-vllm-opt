@@ -157,6 +157,55 @@ def write_jsonl_atomic(path: Path | str, rows: Iterable[Mapping[str, Any]]) -> N
     dump_canonical_jsonl(rows, path)
 
 
+def manifest_path_for(result_path: Path | str) -> Path:
+    """结果文件对应的 manifest 路径：同目录、同主名、`.manifest.json` 后缀。
+
+    约定成对而非塞进结果文件本身，是因为结果的 schema 由各 benchmark 自己定
+    （有的是 rows 数组、有的是嵌套矩阵），而运行身份的字段必须跨 benchmark 一致，
+    才能事后横向比对「这两张表是不是同一次环境跑的」。
+    """
+    result_path = Path(result_path)
+    return result_path.with_suffix(".manifest.json")
+
+
+def write_result_document(
+    result_path: Path | str,
+    payload: Any,
+    *,
+    config: Mapping[str, Any],
+    artifact_path: Path | str | None = None,
+    dataset_fingerprint: str = "",
+    warmup: int | None = None,
+    repeats: int | None = None,
+) -> tuple[Path, Path]:
+    """原子写「结果 + manifest」这一对文件，返回两者的路径。
+
+    `payload` 的结构完全由调用方决定，本函数不校验也不改写——各 benchmark 的表
+    形状不同，强行统一只会逼出一层无意义的包装。本函数保证的是另外两件事：
+
+    1. 落盘是原子的（先写临时文件再 rename），中断不会留下半份结果；
+    2. 每份结果旁边必有 manifest，记下 commit、脏文件、GPU、驱动、
+       Torch/Triton/CUDA 版本、seed、warmup/repeats、完整命令行与配置指纹。
+
+    没有第 2 条，一张性能表事后答不出「哪个 revision、哪块卡、哪个 seed」，
+    就只能当探索性数字看（见 `.claude/rules/benchmarks.md` 的测量纪律）。
+    """
+    result_path = Path(result_path)
+    manifest_path = manifest_path_for(result_path)
+    manifest = build_run_manifest(
+        config,
+        artifact_path,
+        dataset_fingerprint=dataset_fingerprint,
+        warmup=warmup,
+        repeats=repeats,
+    )
+    # 先写 manifest 再写结果：若中途失败，留下的是「有身份没数据」而不是
+    # 「有数据没身份」——后者会被误当成可信结果引用。
+    write_json_atomic(manifest_path, asdict(manifest))
+    dump_canonical_json(payload, result_path)
+    return result_path, manifest_path
+
+
 def fingerprint_dataset(records: Iterable[Mapping[str, Any]]) -> str:
     """对一串记录求稳定指纹：逐条规范化 JSON 后按顺序喂进 sha256。
 

@@ -1,5 +1,7 @@
 # nano-vllm-opt
 
+[![CI](https://github.com/wangjinxi0814/nano-vllm-opt/actions/workflows/ci.yml/badge.svg)](https://github.com/wangjinxi0814/nano-vllm-opt/actions/workflows/ci.yml)
+
 在 RTX 4070 SUPER 12 GB 上面向 Qwen3-4B 的三项核心优化：
 
 1. W8A8 + INT8 KV 与融合 Triton kernel；
@@ -7,7 +9,8 @@
 3. page 级 KV cache 驱逐。
 
 PD 解耦、OpenAI API、N-gram 投机解码、W4A16/Marlin 与 mixed-batch 作为补充能力保留，
-不计入三项核心优化。完整边界、架构、实测证据与未覆盖项见
+不计入三项核心优化。总体架构与阅读导航见
+[`docs/architecture.md`](docs/architecture.md)，完整边界、实测证据与未覆盖项见
 [`docs/project-design-report.md`](docs/project-design-report.md)；三项核心优化的独立设计契约见
 [`docs/rfcs/`](docs/rfcs/README.md)。
 
@@ -29,6 +32,24 @@ UV_HTTP_TIMEOUT=600 uv sync --extra quant --extra marlin --extra dev
 ```
 
 `uv lock` 只解析并更新锁文件；`uv sync` 才按锁文件创建或更新 `.venv`。
+
+## 测试与 CI
+
+```bash
+uv run pytest tests -q -m "not gpu"    # CPU 快回归，516 条，约 10s
+uv run pytest tests -q                 # 全量 746 条，需要 CUDA
+```
+
+`gpu` marker 由 `tests/conftest.py` 的收集钩子兑现：无 CUDA 时自动跳过，因此同一条
+`pytest tests -q` 在有卡和无卡机器上都不会失败，只是覆盖面不同。
+
+CI（GitHub Actions，免费 runner 无 GPU）装 CPU 版 torch 后跑三道闸门：`compileall`
+静态检查、`-m "not gpu"` 快回归、以及**无 CUDA 全量回归**——最后一道等价于 marker
+自检，需要 GPU 却漏标 marker 的新用例会在这里失败。依赖清单由
+`scripts/ci_requirements.py` 从 `pyproject.toml` 与 `uv.lock` 推导，不手抄版本号。
+
+CI 绿**不代表**全量回归通过：kernel 数值、CUDA graph、真模型端到端仍只能在本地
+4070 SUPER 上验证，覆盖率同理只统计 CPU 可达路径（约 55%）。
 
 ## 离线量化与 W4A16 推理
 
@@ -144,7 +165,7 @@ top-1 与 KL 中位数说明主体分布高度一致；该门禁定位为 kernel
 
 评测脚本：`scripts/eval_recovery.py`（Recovery%）、`scripts/eval_fidelity.py`（保真度门禁）、
 `scripts/eval_adapter_parity.py`（适配器 vs HF 后端对齐），纯函数逻辑见
-`tests/test_{eval_recovery,fidelity_gate,lm_eval_adapter}.py`。
+`tests/evals/`。
 
 ## W8A8 + INT8 KV Cache 统一 benchmark（12 GB 卡）
 

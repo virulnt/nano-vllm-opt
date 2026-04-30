@@ -8,9 +8,7 @@ from myvllm.kernels.int8_kv_reference import (
     quantize_asymmetric_uint8,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="需要 CUDA"
-)
+pytestmark = pytest.mark.gpu
 
 
 def _make_cache(num_blocks, block_size, heads, dim, dtype=torch.float16):

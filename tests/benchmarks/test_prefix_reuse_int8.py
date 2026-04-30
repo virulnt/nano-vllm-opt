@@ -30,9 +30,11 @@ import torch
 MODEL = os.environ.get(
     "MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B")
 )
+# CUDA 由 gpu marker 的 conftest 钩子裁决；模型是否在本机只能就地判断。
+pytestmark = [pytest.mark.gpu, pytest.mark.optional]
+
 needs_gpu_and_model = pytest.mark.skipif(
-    not torch.cuda.is_available() or not os.path.isdir(MODEL),
-    reason="需要 CUDA 与 Qwen3-4B 模型",
+    not os.path.isdir(MODEL), reason="需要 Qwen3-4B 模型"
 )
 
 SEQ_LEN = 1024          # 对拍序列长度：4 个整块，块 1..3 经块表回读 INT8 KV

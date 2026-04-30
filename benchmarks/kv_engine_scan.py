@@ -204,6 +204,7 @@ def format_concurrency(rows: list[dict], contexts: list[int]) -> str:
 
 
 def main() -> int:
+    from benchmarks.protocol import write_result_document
     from benchmarks.subprocess_quant import WorkerRequest, run_worker
 
     p = argparse.ArgumentParser(description=__doc__)
@@ -246,8 +247,24 @@ def main() -> int:
     print("\n注：全档 eager（乙档每次读都要新分配临时 FP16 KV，与 CUDA graph 的"
           "静态显存假设不合）；绝对延迟高于 graph 下的部署值，档间比值才是结论。")
     if args.json:
-        with open(args.json, "w", encoding="utf-8") as f:
-            json.dump(rows, f, ensure_ascii=False, indent=2)
+        # 传 artifact 路径而不只是记在 config 里：manifest 会连同产物的 version triple
+        # 一起落盘，换一份 W8A8 权重就换一份身份，两轮结果不会被误当成可比。
+        result, manifest = write_result_document(
+            args.json,
+            rows,
+            config={
+                "benchmark": "kv_engine_scan",
+                "mode": args.mode,
+                "tiers": list(tiers),
+                "batches": batches,
+                "contexts": contexts,
+                "decode_tokens": args.decode_tokens,
+                "w8a8": args.w8a8,
+            },
+            artifact_path=args.w8a8,
+        )
+        print(f"# 结果 {result}")
+        print(f"# manifest {manifest}")
     return 0
 
 

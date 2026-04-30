@@ -23,7 +23,6 @@ torch oracle 降级为纯数值参考，只在 `tests/kernels/test_paged_prefill
 """
 
 import argparse
-import json
 
 import torch
 
@@ -40,6 +39,7 @@ from benchmarks.bandwidth import (
     peak_mib,
     peak_pct,
 )
+from benchmarks.protocol import write_result_document
 from myvllm.kernels.dequant_kv import dequantize_paged_kv
 from myvllm.kernels.int8_kv_reference import quantize_asymmetric_uint8
 from myvllm.kernels.triton_prefill import (
@@ -209,17 +209,36 @@ def main() -> int:
     print("# 甲=FP16 分页预填充核；乙=物化 FP16 后预填充；丙=融合 INT8 预填充核")
     print("# GB/s 按「KV 强制一读」算，是实际 DRAM 带宽的下界（q>BLOCK_M 时 KV 被逐 tile 重读）")
 
+    contexts = [int(x) for x in args.contexts.split(",")]
+    query_lens = [int(x) for x in args.query_lens.split(",")]
     rows = []
-    for context_len in [int(x) for x in args.contexts.split(",")]:
-        for query_len in [int(x) for x in args.query_lens.split(",")]:
+    for context_len in contexts:
+        for query_len in query_lens:
             if query_len > context_len:
                 continue
             rows.append(bench_cell(context_len, query_len))
             print(f"# done ctx={context_len} q={query_len}", flush=True)
     print(format_table(rows))
     if args.json:
-        with open(args.json, "w", encoding="utf-8") as f:
-            json.dump(rows, f, ensure_ascii=False, indent=2)
+        result, manifest = write_result_document(
+            args.json,
+            rows,
+            config={
+                "benchmark": "kv_cache_kernel_bench",
+                "contexts": contexts,
+                "query_lens": query_lens,
+                "block_size": BLOCK_SIZE,
+                "num_q_heads": NUM_Q_HEADS,
+                "num_kv_heads": NUM_KV_HEADS,
+                "head_dim": HEAD_DIM,
+                "dtype": str(DTYPE),
+                "peak_gb_s": PEAK_GB_S,
+            },
+            warmup=5,
+            repeats=20,
+        )
+        print(f"# 结果 {result}")
+        print(f"# manifest {manifest}")
     return 0
 
 

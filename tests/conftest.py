@@ -3,27 +3,32 @@ import os
 # torch 惰性缓存该配置，导入后再设无效，故置于文件最顶。
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
 
-import atexit
 import gc
 
 import pytest
 import torch
 import torch.distributed as dist
 
+from helpers import close_engine
 
-def close_engine(engine):
-    """显式释放引擎（LLMEngine 或 AsyncLLMEngine）。幂等，可在测试中途提前调用。
 
-    atexit 持有 engine.exit 的 bound method 引用，光 del 不释放权重；
-    同进程串行建多个引擎必须显式退出，否则 KV cache 按剩余显存分配会失败。
+def pytest_collection_modifyitems(config, items):
+    """让 `gpu` marker 自带执行力：无 CUDA 时统一跳过，而不是让用例报错。
+
+    marker 只声明「这条用例要 GPU」，能不能跑由本钩子在收集期裁决。没有它，
+    每个文件就得各写一份 `skipif(not torch.cuda.is_available())`，重复之外还会
+    让 `-m "not gpu"` 失真——只有写了 marker 的那几个文件被过滤掉，其余在无卡
+    机器上照样炸。新增需要 CUDA 的用例只加 marker，不要再写 skipif。
+
+    模型、数据集或可选依赖的缺失不在此裁决：那是 `optional` marker 加各自
+    skipif 的职责，因为条件因用例而异（模型路径、环境变量、第三方包）。
     """
-    if hasattr(engine, "shutdown"):  # AsyncLLMEngine，自身幂等
-        engine.shutdown()
-    elif hasattr(engine, "model_runner"):  # LLMEngine，exit 后属性被删，以此判幂等
-        atexit.unregister(engine.exit)
-        engine.exit()
-    gc.collect()
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        return
+    skip_gpu = pytest.mark.skip(reason="需要 CUDA GPU（由 gpu marker 声明）")
+    for item in items:
+        if "gpu" in item.keywords:
+            item.add_marker(skip_gpu)
 
 
 @pytest.fixture

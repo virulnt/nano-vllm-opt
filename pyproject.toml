@@ -39,10 +39,16 @@ serve = [
 eval = [
     "lm-eval>=0.4.3",
 ]
+docs = [
+    "mkdocs-material>=9.6,<10",
+]
 dev = [
     "black>=23.12",
     "isort>=5.13",
     "pytest>=8.0",
+    # 覆盖率度量（CI 只报告不设阈值：GPU 路径在 CPU runner 上被 marker 跳过，
+    # 阈值会把「这台机器跑不到」误判成「没测」）
+    "pytest-cov>=5.0",
     # 服务层测试依赖（TestClient 的传输层是 httpx）
     "fastapi>=0.115",
     "uvicorn>=0.32",
@@ -71,7 +77,9 @@ include = ["myvllm*"]
 namespaces = true
 
 [tool.pytest.ini_options]
-addopts = ["--import-mode=importlib"]
+# --strict-markers：marker 打错字（如 gpuu）直接报错。没有它，拼错的 gpu marker
+# 会静默失效——用例在无卡环境不再被 conftest 跳过，CI 才发现，属于本可在本地拦下的失误。
+addopts = ["--import-mode=importlib", "--strict-markers"]
 pythonpath = [".", "tests"]
 markers = [
     "gpu: 需要 CUDA GPU 的测试",

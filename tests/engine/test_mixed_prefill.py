@@ -9,7 +9,7 @@ import torch
 from myvllm.kernels.triton_prefill import paged_prefill_triton, reference_prefill_attention
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+@pytest.mark.gpu
 def test_mixed_qlen_paged_prefill():
     torch.manual_seed(0)
     device, dtype = "cuda", torch.float16

@@ -6,7 +6,7 @@ import torch
 
 from myvllm.engine.kv_backend import CudaInt8KVBackend, KVCacheStorage
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+pytestmark = pytest.mark.gpu
 
 BLOCKS, BLOCK_SIZE, HEADS, DIM = 6, 256, 4, 64
 

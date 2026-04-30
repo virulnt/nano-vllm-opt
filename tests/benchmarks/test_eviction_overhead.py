@@ -11,9 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="需要 CUDA"
-)
+pytestmark = pytest.mark.gpu
 
 L, BLOCKS, BS, H, D = 2, 4, 256, 2, 64
 

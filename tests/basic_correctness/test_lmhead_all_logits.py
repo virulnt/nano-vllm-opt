@@ -10,7 +10,7 @@ import torch.distributed as dist
 from myvllm.utils.context import set_context, reset_context
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+@pytest.mark.gpu
 def test_return_all_logits_keeps_every_row():
     created_pg = not dist.is_initialized()
     if created_pg:

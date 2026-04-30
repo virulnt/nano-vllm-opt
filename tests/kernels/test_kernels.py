@@ -13,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import pytest
 import torch
 
 try:
@@ -30,6 +31,10 @@ from myvllm.kernels.triton_flash_decode import (
     flash_decode_triton,
     paged_flash_decode_triton,
 )
+
+# 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
+# 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
+pytestmark = pytest.mark.gpu
 
 torch.manual_seed(0)
 BLOCK_SIZE = 256  # 与引擎 kvcache_block_size 一致（flash_attn 分页也要求 256 的倍数）
