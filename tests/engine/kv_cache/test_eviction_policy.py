@@ -191,9 +191,10 @@ def test_config_rejects_invalid_eviction_combinations():
     # 预算开启必须 int8 KV
     with pytest.raises(AssertionError, match="INT8"):
         Config(model, kv_eviction_budget_tokens=2048)
-    # 预算必须整除块大小
+    # 预算必须整除块大小（2001 相对默认 block_size=16 不整除；256 时代用的 2000
+    # 在 16 下已整除，改用不整除 16 的值）
     with pytest.raises(AssertionError):
-        Config(model, kvcache_dtype="int8", kv_eviction_budget_tokens=2000)
+        Config(model, kvcache_dtype="int8", kv_eviction_budget_tokens=2001)
     # 与投机解码互斥
     with pytest.raises(AssertionError, match="投机"):
         Config(

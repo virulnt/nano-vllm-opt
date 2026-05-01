@@ -39,7 +39,7 @@ Markdown 由 `benchmarks/benchmark_activation_quant.py --report-only` 从同一�
 ## 复现命令
 
 ```bash
-python -m benchmarks.benchmark_activation_quant --config configs/benchmarks/stage3-w8a8.json
+python -m benchmarks.benchmark_activation_quant --config configs/benchmarks/w8a8.json
 ```
 
 纯函数单测：`tests/test_benchmark_protocol.py`

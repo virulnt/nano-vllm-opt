@@ -27,7 +27,8 @@ def _cumulative(lengths):
     return prefix
 
 
-def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype):
+def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype,
+                block_size=256):
     """构造分页 INT8 KV、block table 与 varlen q。
 
     context_lens 为每序列 cached+new 的全量长度，query_lens 仅新 token；
@@ -35,7 +36,6 @@ def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dt
     """
     assert len(context_lens) == len(query_lens)
     assert all(0 < q <= c for q, c in zip(query_lens, context_lens))
-    block_size = 256
     max_blocks = max((c + block_size - 1) // block_size for c in context_lens)
     total_blocks = len(context_lens) * max_blocks + 5
     torch.manual_seed(sum(context_lens) + sum(query_lens) + head_dim)
@@ -128,6 +128,31 @@ def test_paged_prefill_int8_non_aligned_prefix_boundaries(dtype, cached_len):
     assert torch.isfinite(actual).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("context_len", [1, 15, 16, 17, 33])
+def test_paged_prefill_int8_block_size_16(dtype, context_len):
+    """block_size=16（新默认值，见 config.py）下的 BN=16 tile 路径正确性。
+
+    覆盖非整除边界：context_len 相对 block_size=16 分别是
+    远小于一块 / 差 1 不满一块 / 恰好一块 / 差 1 跨块 / 恰好两块整。
+    """
+    query_len = context_len
+    case = _make_case(
+        [context_len], [query_len], 8, 2, 64, dtype, block_size=16
+    )
+    q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+    expected = paged_prefill_attention_int8_reference(
+        q, kc, vc, ks, vs, block_tables, cu_q, cu_k
+    )
+
+    actual = paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+
+    error = (actual.float() - expected.float()).abs()
+    tolerance = 8e-3 if dtype == torch.float16 else 4e-2
+    assert error.max().item() < tolerance
+    assert torch.isfinite(actual).all()
+
+
 def test_paged_prefill_int8_is_cuda_graph_capturable():
     case = _make_case([300, 257], [80, 257], 8, 2, 64, torch.bfloat16)
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
@@ -183,6 +208,33 @@ def test_paged_prefill_int8_register_pressure():
     assert max_spills <= MAX_INT8_PREFILL_SPILLS, (
         f"INT8 prefill 寄存器溢出塌陷 n_spills={max_spills} n_regs={max_regs}，"
         f"上限 {MAX_INT8_PREFILL_SPILLS}"
+    )
+
+
+def test_paged_prefill_int8_block_size_16_register_pressure():
+    """block_size=16（BN=16, BM=128, w=4, s=2）tile 配置的寄存器压力不得塌陷。
+
+    实测（RTX 4070 SUPER）：head_dim=64 时 n_spills=0/n_regs=215，
+    head_dim=128 时 n_spills=8/n_regs=255——与 BN=64 时代的 BM=64/w=4 配置
+    （head_dim=128 时 n_spills=8）同量级，沿用同一上限 32（同样是"拦配置塌陷
+    不是拦溢出本身"，见 test_paged_prefill_int8_register_pressure 的门禁理由）。
+    """
+    _varlen_prefill_kernel.device_caches.clear()
+    for head_dim in (64, 128):
+        case = _make_case([512], [128], 16, 8, head_dim, torch.float16, block_size=16)
+        q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+        paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+
+    max_spills = 0
+    max_regs = 0
+    for entry in _varlen_prefill_kernel.device_caches.values():
+        cache = entry[0] if isinstance(entry, tuple) else entry
+        for compiled in cache.values():
+            max_spills = max(max_spills, compiled.n_spills)
+            max_regs = max(max_regs, compiled.n_regs)
+    assert max_spills <= MAX_INT8_PREFILL_SPILLS, (
+        f"block_size=16 INT8 prefill 寄存器溢出塌陷 n_spills={max_spills} "
+        f"n_regs={max_regs}，上限 {MAX_INT8_PREFILL_SPILLS}"
     )
 
 

@@ -31,7 +31,7 @@ class Config:
     eos: int = (
         -1
     )  # "未设置" 哨兵；LLMEngine 用 tokenizer.eos_token_id 覆盖。0 是真实 token id，不能作默认
-    kvcache_block_size: int = 256
+    kvcache_block_size: int = 16
     # KV Cache payload 精度："fp16"（模型 dtype，默认）|
     # "int8"（分页 uint8 + 模型 dtype [scale, zero] 页）
     kvcache_dtype: str = "fp16"
@@ -42,7 +42,11 @@ class Config:
     # 分数来自 INT8 融合写入核旁挂统计，仅 kvcache_dtype="int8" 可用；
     # 与投机解码互斥（被拒 draft 的分数残留会污染排序键）。
     kv_eviction_budget_tokens: int | None = None
-    kv_eviction_recent_window: int = 2  # 近期窗口：保护最近 W 个已封闭块
+    # 近期窗口：保护最近 W 个已封闭块。默认 32（对应 32*16=512 token），延续
+    # block_size=256 时代"保护最近约 512 token"的语义；不是"保护最近 2 个块"这个
+    # 块数语义——后者在 16 粒度下只等价 32 token，保护强度形同虚设。
+    # 见 docs/superpowers/specs/2026-07-28-kvcache-block-size-16-design.md §4.4。
+    kv_eviction_recent_window: int = 32
     kv_eviction_protect_sink: bool = True  # 沉没块保护（消融开关，论文无此项）
     # 受害者选择："score"（范数比最低，本设计）| "oldest"（最旧候选，
     # 配合 protect_sink 组成滑动窗口 / StreamingLLM 块级等价两条对照基线）
@@ -75,7 +79,10 @@ class Config:
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
-        assert self.kvcache_block_size % 256 == 0
+        # 2 的幂且 >= 16：16 是 vLLM 上游默认粒度与 Triton tile 对齐下界，
+        # 2 的幂是 BLOCK_N = min(64, block_size) 动态推导与 warp 对齐的前提。
+        # 见 docs/superpowers/specs/2026-07-28-kvcache-block-size-16-design.md。
+        assert self.kvcache_block_size >= 16 and (self.kvcache_block_size & (self.kvcache_block_size - 1)) == 0
         assert self.kvcache_dtype in ("fp16", "int8")
         assert self.attention_backend in ("flash_attn", "triton")
         assert self.quantization in (None, "int8", "w4a16", "w8a8")

@@ -466,7 +466,8 @@ def test_child_result_roundtrips_structured_failure_row() -> None:
 
 
 def test_matrix_filters_only_shrink_configured_cases_and_labels() -> None:
-    config = load_operator_attribution_config()
+    # 只关心矩阵展开与筛选，不需要本机存在 checkpoint（CPU-only CI 上没有）。
+    config = load_operator_attribution_config(require_model=False)
     cases = build_replay_cases(config, "w8a8_fp16kv")
 
     selected = filter_replay_cases(cases, "decode-b1-c2048")

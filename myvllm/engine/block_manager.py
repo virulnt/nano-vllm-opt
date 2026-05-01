@@ -139,7 +139,7 @@ class BlockManager:
                 num_freed += 1
         if table_indices:
             seq.eviction_dirty = True
-            # 候选恒为 256 满块（保护规则排除未封闭尾块），驱逐即蒸发整块 token
+            # 候选恒为整块（保护规则排除未封闭尾块），驱逐即蒸发整块 token
             seq.num_evicted_tokens += self.block_size * len(table_indices)
         return num_freed
 

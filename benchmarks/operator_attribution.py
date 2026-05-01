@@ -545,8 +545,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    # --model 会整体替换配置里的 checkpoint，此时不必再要求配置默认路径存在；
+    # _override_model 对覆盖值做同样的存在性校验，不存在放宽的路径。
     config = _override_model(
-        load_operator_attribution_config(args.config),
+        load_operator_attribution_config(
+            args.config,
+            require_model=args.model is None,
+        ),
         args.model,
     )
     if args._child:

@@ -43,9 +43,12 @@ from myvllm.quant.artifact import (
 from benchmarks.timing import AttributionRow
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-STAGE3_CONFIG_PATH = _REPO_ROOT / "configs" / "benchmarks" / "stage3-w8a8.json"
+STAGE3_CONFIG_PATH = _REPO_ROOT / "configs" / "benchmarks" / "w8a8.json"
 OPERATOR_ATTRIBUTION_CONFIG_PATH = (
     _REPO_ROOT / "configs" / "benchmarks" / "operator-attribution-qwen3-4b.json"
+)
+MIXED_BATCH_TRACE_CONFIG_PATH = (
+    _REPO_ROOT / "configs" / "benchmarks" / "mixed-batch-trace-qwen3-4b.json"
 )
 
 # 子进程结果协议：前缀式单行 JSON。带前缀而非裸 JSON，是为了让子进程的 stderr 诊断
@@ -125,6 +128,36 @@ _OPERATOR_ATTRIBUTION_KEYS = frozenset(
 )
 _OPERATOR_BASELINE_LABELS = frozenset({"w8a8_fp16kv", "w8a8_int8kv"})
 _OPERATOR_EXECUTION_MODES = frozenset({"eager", "cuda_graph"})
+_MIXED_BATCH_TRACE_KEYS = frozenset(
+    {
+        "schema_version",
+        "model",
+        "seed",
+        "max_num_seqs",
+        "kvcache_block_size",
+        "gpu_memory_utilization",
+        "warmup_runs",
+        "repeats",
+        "budgets",
+        "kv_variants",
+        "execution_modes",
+        "decode_stream",
+        "injections",
+    }
+)
+_MIXED_BATCH_STREAM_KEYS = frozenset(
+    {
+        "concurrency",
+        "prompt_tokens",
+        "output_tokens",
+        "total_requests",
+        "arrival_period_steps",
+    }
+)
+_MIXED_BATCH_INJECTION_KEYS = frozenset({"at_step", "prompt_tokens", "output_tokens"})
+# 两个 P0 benchmark 共用同一套 KV 对照词汇：同一份 W8A8 产物、只换 KV payload 精度。
+# 拆成两份常量迟早会漂移，读者也说不清「这两张表的 w8a8_int8kv 是不是同一档」。
+_MIXED_BATCH_KV_VARIANTS = _OPERATOR_BASELINE_LABELS
 
 # 缺任一项就不算正式结果：环境三件套 + 复现三件套
 _OFFICIAL_REQUIRED = (
@@ -461,8 +494,19 @@ class OperatorAttributionConfig:
 
 def load_operator_attribution_config(
     path: Path | str = OPERATOR_ATTRIBUTION_CONFIG_PATH,
+    *,
+    require_model: bool = True,
 ) -> OperatorAttributionConfig:
-    """读取独立 P0 配置，未知字段与不存在的 checkpoint 均立即失败。"""
+    """读取独立 P0 配置，未知字段与不存在的 checkpoint 均立即失败。
+
+    Args:
+        path: 配置文件路径。
+        require_model: 是否要求 `model` 指向已存在的目录。真实运行路径必须保持
+            True——缺 checkpoint 要在跑任何昂贵工作前就炸。只有两种场景可以传
+            False：调用方随后会用 `--model` 覆盖掉这个字段；或调用方只校验
+            schema 本身（无 GPU、无权重的 CPU-only CI）。传 False 不会放宽任何
+            其他校验，也不会让缺失的 checkpoint 在后续加载时被静默跳过。
+    """
     path = Path(path)
     source = str(path)
     payload = load_json_object(path, QuantConfigError)
@@ -473,7 +517,7 @@ def load_operator_attribution_config(
         )
     check_nonempty_string(f"{source}.model", payload["model"], QuantConfigError)
     model = Path(os.path.expanduser(payload["model"])).resolve()
-    if not model.is_dir():
+    if require_model and not model.is_dir():
         raise QuantConfigError(f"{source}.model 路径不存在: {model}")
     check_integer(f"{source}.seed", payload["seed"], QuantConfigError)
     check_integer(f"{source}.warmup", payload["warmup"], QuantConfigError, minimum=0)
@@ -522,6 +566,162 @@ def _check_supported_string_list(
             f"{source}.{name} 出现不支持的值 {unknown!r}；支持集为 {sorted(supported)!r}"
         )
     return tuple(values)
+
+
+@dataclass(frozen=True, slots=True)
+class MixedBatchTraceConfig:
+    """Mixed-batch 公平性 trace 的完整扫描配置。
+
+    `decode_stream` 与 `injections` 保持 mapping 形态原样透传给
+    `benchmarks.mixed_batch_trace.build_workload`：字段全部在加载期校验过，再包一层
+    dataclass 只是把同一组键抄第二遍。
+    """
+
+    schema_version: int
+    model: Path
+    seed: int
+    max_num_seqs: int
+    # 显式钉住而不是继承 Config 默认：块大小决定 chunked prefill 的对齐粒度和
+    # 融合注意力核能否启用，跟着引擎默认漂移会让不同时期跑的两张表不可比。
+    kvcache_block_size: int
+    gpu_memory_utilization: float
+    warmup_runs: int
+    repeats: int
+    budgets: tuple[int, ...]
+    kv_variants: tuple[str, ...]
+    execution_modes: tuple[str, ...]
+    decode_stream: Mapping[str, int]
+    injections: tuple[Mapping[str, int], ...]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "model": str(self.model),
+            "seed": self.seed,
+            "max_num_seqs": self.max_num_seqs,
+            "kvcache_block_size": self.kvcache_block_size,
+            "gpu_memory_utilization": self.gpu_memory_utilization,
+            "warmup_runs": self.warmup_runs,
+            "repeats": self.repeats,
+            "budgets": list(self.budgets),
+            "kv_variants": list(self.kv_variants),
+            "execution_modes": list(self.execution_modes),
+            "decode_stream": dict(self.decode_stream),
+            "injections": [dict(item) for item in self.injections],
+        }
+
+
+def load_mixed_batch_trace_config(
+    path: Path | str = MIXED_BATCH_TRACE_CONFIG_PATH,
+    *,
+    require_model: bool = True,
+) -> MixedBatchTraceConfig:
+    """读取 mixed-batch trace 配置；未知字段与不存在的 checkpoint 立即失败。
+
+    Args:
+        path: 配置文件路径。
+        require_model: 是否要求 `model` 指向已存在的目录。真实运行必须保持 True；
+            只有调用方随后会用 `--model` 覆盖，或只校验 schema 本身（CPU-only CI）
+            时才允许传 False。传 False 不放宽任何其他校验。
+    """
+    path = Path(path)
+    source = str(path)
+    payload = load_json_object(path, QuantConfigError)
+    check_exact_keys(payload, _MIXED_BATCH_TRACE_KEYS, QuantConfigError, source)
+    if payload["schema_version"] != 1:
+        raise QuantConfigError(
+            f"{source}.schema_version 期望 1，实际是 {payload['schema_version']!r}"
+        )
+    check_nonempty_string(f"{source}.model", payload["model"], QuantConfigError)
+    model = Path(os.path.expanduser(payload["model"])).resolve()
+    if require_model and not model.is_dir():
+        raise QuantConfigError(f"{source}.model 路径不存在: {model}")
+    check_integer(f"{source}.seed", payload["seed"], QuantConfigError)
+    check_integer(
+        f"{source}.max_num_seqs", payload["max_num_seqs"], QuantConfigError, minimum=1
+    )
+    block_size = payload["kvcache_block_size"]
+    check_integer(
+        f"{source}.kvcache_block_size", block_size, QuantConfigError, minimum=16
+    )
+    # 与 Config.__post_init__ 同一条约束：2 的幂。这里提前拒绝，省得跑到子进程
+    # 起引擎时才炸，把一整格记成 engine_failed。
+    if block_size & (block_size - 1):
+        raise QuantConfigError(
+            f"{source}.kvcache_block_size 必须是 2 的幂，实际是 {block_size!r}"
+        )
+    _check_number(
+        "gpu_memory_utilization",
+        payload["gpu_memory_utilization"],
+        source,
+        minimum=0.1,
+        maximum=1.0,
+    )
+    check_integer(
+        f"{source}.warmup_runs", payload["warmup_runs"], QuantConfigError, minimum=0
+    )
+    check_integer(f"{source}.repeats", payload["repeats"], QuantConfigError, minimum=1)
+    _check_positive_int_list(payload["budgets"], "budgets", source)
+    kv_variants = _check_supported_string_list(
+        payload["kv_variants"], "kv_variants", source, _MIXED_BATCH_KV_VARIANTS
+    )
+    execution_modes = _check_supported_string_list(
+        payload["execution_modes"],
+        "execution_modes",
+        source,
+        _OPERATOR_EXECUTION_MODES,
+    )
+
+    stream = payload["decode_stream"]
+    if not isinstance(stream, Mapping):
+        raise QuantConfigError(f"{source}.decode_stream 必须是 object")
+    check_exact_keys(
+        stream, _MIXED_BATCH_STREAM_KEYS, QuantConfigError, f"{source}.decode_stream"
+    )
+    for name in _MIXED_BATCH_STREAM_KEYS:
+        check_integer(
+            f"{source}.decode_stream.{name}", stream[name], QuantConfigError, minimum=1
+        )
+    if stream["total_requests"] < stream["concurrency"]:
+        raise QuantConfigError(
+            f"{source}.decode_stream.total_requests 不能小于 concurrency"
+            f"（{stream['total_requests']} < {stream['concurrency']}）"
+        )
+
+    # at_step 不要求互不相同：同一步同时插入两条长 prompt 恰好触发调度器
+    # 「只允许本步首个 prefill seq 分块」那条规则，是要能表达的公平性场景。
+    # 同步注入的先后由配置书写顺序定（build_workload 用稳定排序）。
+    injections = _config_list(payload["injections"], "injections", source)
+    for index, injection in enumerate(injections):
+        item_source = f"{source}.injections[{index}]"
+        if not isinstance(injection, Mapping):
+            raise QuantConfigError(f"{item_source} 必须是 object")
+        check_exact_keys(
+            injection, _MIXED_BATCH_INJECTION_KEYS, QuantConfigError, item_source
+        )
+        # at_step 允许为 0：注入与背景流同步起跑是合法（也最严苛）的对照。
+        check_integer(f"{item_source}.at_step", injection["at_step"], QuantConfigError,
+                      minimum=0)
+        for name in ("prompt_tokens", "output_tokens"):
+            check_integer(
+                f"{item_source}.{name}", injection[name], QuantConfigError, minimum=1
+            )
+
+    return MixedBatchTraceConfig(
+        schema_version=payload["schema_version"],
+        model=model,
+        seed=payload["seed"],
+        max_num_seqs=payload["max_num_seqs"],
+        kvcache_block_size=block_size,
+        gpu_memory_utilization=payload["gpu_memory_utilization"],
+        warmup_runs=payload["warmup_runs"],
+        repeats=payload["repeats"],
+        budgets=tuple(payload["budgets"]),
+        kv_variants=kv_variants,
+        execution_modes=execution_modes,
+        decode_stream=dict(stream),
+        injections=tuple(dict(item) for item in injections),
+    )
 
 
 def write_attribution_rows(

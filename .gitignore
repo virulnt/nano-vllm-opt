@@ -197,9 +197,20 @@ ci-requirements.txt
 .cursorignore
 .cursorindexingignore
 .codegraph
-docs
-cache
-logs
-data
+# 锚定到仓库根：裸 `cache` / `logs` 会匹配任意层级的同名目录，曾把
+# docs/superpowers/logs/ 下的阶段操作日志一并吞掉。
+/cache/
+/logs/
 .claude
 .codex
+
+# docs/ 有意入库：CLAUDE.md §11 把 project-design-report / architecture / rfcs /
+# decisions / benchmarks 定义为项目设计的事实源，忽略它们等于事实源不可追溯。
+# mkdocs 的构建产物是仓库根的 site/，已由上方「mkdocs documentation」一节排除。
+
+# data/ 是评测生成物目录：权重快照、中间张量等大文件不入库，但 benchmark 的结构化
+# 结果与 run manifest 必须入库——results/*.md 把它们当事实源引用，答不出「哪个
+# revision 跑的」的表只能算探索性数字（见 .claude/rules/benchmarks.md）。
+data/
+results
+docs

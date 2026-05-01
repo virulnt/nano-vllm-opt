@@ -332,6 +332,73 @@ def test_prefill_paged():
     assert ok
 
 
+def test_prefill_paged_block_size_16():
+    """FP16 paged prefill 在 block_size=16（新默认值）下的 BN=16 tile 路径正确性。
+
+    与 test_prefill_paged 的 BLOCK_SIZE=256 用例互补：本用例独立构造 block_size=16
+    的分页 cache，不复用模块级 BLOCK_SIZE 常量，避免牵动其余按 256 假设写的用例。
+    覆盖非整除边界：context_len 相对 16 分别是不满一块 / 恰好一块 / 跨块。
+    """
+    from myvllm.kernels.triton_prefill import (
+        paged_prefill_triton,
+        reference_prefill_attention,
+    )
+    print("== paged prefill kernel（block_size=16）vs PyTorch 参考 ==")
+    block_size = 16
+    ok = True
+    # [(cached, new)]：cached 必须整除 block_size
+    cases = [
+        ([(0, 1)], 8, 2, 64),      # 单 token，不满一块
+        ([(0, 16)], 8, 2, 64),     # 恰好一块
+        ([(16, 17)], 8, 2, 64),    # prefix 命中一块 + 跨入下一块
+        ([(0, 5), (32, 3)], 16, 4, 128),  # 多序列混合
+    ]
+    for dtype in (torch.float16, torch.bfloat16):
+        for specs, nq, nkv, hd in cases:
+            full_lens = [c + n for c, n in specs]
+            new_lens = [n for _, n in specs]
+            blocks_per_seq = [(l + block_size - 1) // block_size for l in full_lens]
+            total_blocks = sum(blocks_per_seq) + 3
+            max_blocks = max(blocks_per_seq)
+
+            k_cache = torch.zeros(total_blocks, block_size, nkv, hd, dtype=dtype, device="cuda")
+            v_cache = torch.zeros_like(k_cache)
+            perm = torch.randperm(total_blocks).tolist()
+
+            q_parts, k_parts, v_parts, bt_rows = [], [], [], []
+            cursor = 0
+            for (cached, new), full, nb in zip(specs, full_lens, blocks_per_seq):
+                assert cached % block_size == 0
+                blocks = perm[cursor:cursor + nb]
+                cursor += nb
+                k_full = torch.randn(full, nkv, hd, dtype=dtype, device="cuda")
+                v_full = torch.randn_like(k_full)
+                for j, b in enumerate(blocks):
+                    rows = k_full[j * block_size:(j + 1) * block_size]
+                    k_cache[b, :rows.shape[0]] = rows
+                    v_cache[b, :rows.shape[0]] = v_full[j * block_size:(j + 1) * block_size]
+                q_parts.append(torch.randn(new, nq, hd, dtype=dtype, device="cuda"))
+                k_parts.append(k_full)
+                v_parts.append(v_full)
+                bt_rows.append(blocks + [-1] * (max_blocks - nb))
+
+            q = torch.cat(q_parts)
+            k_packed, v_packed = torch.cat(k_parts), torch.cat(v_parts)
+            bt = torch.tensor(bt_rows, dtype=torch.int32, device="cuda")
+            cu_q = torch.tensor([0] + torch.tensor(new_lens).cumsum(0).tolist(),
+                                dtype=torch.int32, device="cuda")
+            cu_k = torch.tensor([0] + torch.tensor(full_lens).cumsum(0).tolist(),
+                                dtype=torch.int32, device="cuda")
+            max_q = max(new_lens)
+
+            ref = reference_prefill_attention(q, k_packed, v_packed, cu_q, cu_k)
+            out = paged_prefill_triton(q, k_cache, v_cache, bt, cu_q, cu_k, max_q)
+            tag = f"{str(dtype).split('.')[-1]}/specs={specs}/hd{hd}"
+            tol = 1e-2 if dtype == torch.float16 else 5e-2
+            ok &= _check(f"paged_prefill block16 [{tag}]", out, ref, tol)
+    assert ok
+
+
 if __name__ == "__main__":
     test_dense_kernels()
     test_paged_kernels()
@@ -339,4 +406,5 @@ if __name__ == "__main__":
     test_prefill_varlen()
     test_prefill_varlen_fused_qkv()
     test_prefill_paged()
+    test_prefill_paged_block_size_16()
     print("\nALL PASS")

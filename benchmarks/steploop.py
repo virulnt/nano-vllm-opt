@@ -88,8 +88,12 @@ def percentile(values: list[float], q: float) -> float | None:
     return ordered[min(rank, len(ordered)) - 1]
 
 
-class _SeqRecorder:
-    """单序列的时间戳记账；只被 run_with_latency 使用。"""
+class SeqRecorder:
+    """单序列的时间戳记账。
+
+    `run_with_latency`（一次性提交）与 `mixed_batch_trace`（到达驱动）共用同一份
+    时间戳归属口径，两张表的 TTFT/ITL 因此可以直接横向比较。
+    """
 
     __slots__ = ("seq_id", "submit_t", "mark_t", "last_token_t", "first_token_t",
                  "ttft", "intervals", "num_tokens", "num_cached_tokens",
@@ -144,7 +148,7 @@ class _SeqRecorder:
         )
 
 
-def _submit(engine, prompts, sampling_params, clock) -> list[_SeqRecorder]:
+def _submit(engine, prompts, sampling_params, clock) -> list[SeqRecorder]:
     """逐条 add_request 并从 scheduler.waiting 队尾取回其 seq_id。
 
     引擎的 add_request 不返回 seq_id；waiting 是 FIFO deque，刚加入的必在队尾。
@@ -154,7 +158,7 @@ def _submit(engine, prompts, sampling_params, clock) -> list[_SeqRecorder]:
         engine.add_request(prompt, params)
         submit_t = clock()
         seq = engine.scheduler.waiting[-1]
-        recorders.append(_SeqRecorder(seq.seq_id, submit_t))
+        recorders.append(SeqRecorder(seq.seq_id, submit_t))
     return recorders
 
 
