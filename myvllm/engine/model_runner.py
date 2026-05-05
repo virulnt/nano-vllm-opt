@@ -46,8 +46,8 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
-        torch.cuda.set_device(rank)
+        self.dist_url = "tcp://localhost:2333"
+        self._init_distributed()
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
@@ -69,6 +69,10 @@ class ModelRunner:
                 dist.barrier()
                 self.shm = SharedMemory(name="myvllm")
                 self.loop()
+
+    def _init_distributed(self):
+        dist.init_process_group("nccl", self.dist_url, world_size=self.world_size, rank=self.rank)
+        torch.cuda.set_device(self.rank)
 
     def exit(self):
         if self.world_size > 1:
