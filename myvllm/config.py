@@ -69,8 +69,15 @@ class Config:
     )
     # W4A16 GEMM：triton 为项目内实现；marlin 为独立高性能可选后端。
     w4a16_backend: str = "marlin"
-    # 投机解码（prompt-lookup n-gram）。speculative=False 时行为与非投机完全一致。
+    # 投机解码。speculative=False 时行为与非投机完全一致。
     speculative: bool = False
+    # draft 提案方法。"ngram" 为已实现的 prompt-lookup；"eagle3" 目前只有 Stage A
+    # （特征暴露 + 独立 draft 模型 + 离线探测，见
+    # docs/superpowers/specs/2026-07-30-eagle3-speculative-decoding-design.md）；
+    # scheduler 构造 proposer 时仍显式 NotImplementedError，不做静默回退到 ngram。
+    speculative_method: str = "ngram"
+    # EAGLE-3 draft checkpoint 目录；speculative_method="eagle3" 时必填。
+    eagle3_model: str | None = None
     num_speculative_tokens: int = 4  # 每步最多提案的 draft token 数 K
     ngram_max: int = 3  # 后缀匹配最大阶
     ngram_min: int = 2  # 后缀匹配最小阶
@@ -97,6 +104,7 @@ class Config:
             assert self.kv_eviction_budget_tokens % self.kvcache_block_size == 0
             assert self.kv_eviction_budget_tokens >= self.kvcache_block_size
             assert self.kv_eviction_strategy in ("score", "oldest")
+        assert self.speculative_method in ("ngram", "eagle3")
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
         assert self.ngram_corpus_max_entries >= 1
@@ -161,3 +169,19 @@ class Config:
         self.max_model_len = min(
             self.max_model_len, self.hf_config.max_position_embeddings
         )  # 训练时确定的最大绝对上下文长度， 由位置编码确认
+        if self.speculative_method == "eagle3":
+            # 只做"配置是否自洽"检查，不加载权重（真正加载在
+            # myvllm/models/eagle3.py 的加载函数里，两处重复校验服务不同调用路径：
+            # 这里更早失败，避免 Scheduler/ModelRunner 构造到一半才报错）。
+            assert self.eagle3_model is not None and os.path.isdir(self.eagle3_model), (
+                "speculative_method='eagle3' 需要提供存在的 eagle3_model 目录"
+            )
+            eagle_config_path = os.path.join(self.eagle3_model, "config.json")
+            with open(eagle_config_path, encoding="utf-8") as handle:
+                eagle_hf_config = json.load(handle)
+            for key in ("hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim"):
+                target_value = getattr(self.hf_config, key)
+                eagle_value = eagle_hf_config.get(key)
+                assert eagle_value == target_value, (
+                    f"EAGLE-3 checkpoint {key}={eagle_value!r} 与目标模型 {key}={target_value!r} 不一致"
+                )

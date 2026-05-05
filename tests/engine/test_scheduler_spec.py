@@ -2,8 +2,11 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from myvllm.engine.ngram import NgramProposer
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
 from myvllm.sampling_params import SamplingParams
@@ -11,12 +14,13 @@ from myvllm.sampling_params import SamplingParams
 BS = 256
 
 
-def make_sched(spec=True, k=4, max_tokens_budget=1024, num_blocks=64):
+def make_sched(spec=True, k=4, max_tokens_budget=1024, num_blocks=64, method="ngram"):
     Sequence.block_size = BS
     cfg = SimpleNamespace(
         max_num_seqs=8, max_num_batched_tokens=max_tokens_budget, eos=-1,
         kvcache_block_size=BS, num_kvcache_blocks=num_blocks,
-        speculative=spec, num_speculative_tokens=k, ngram_max=3, ngram_min=2,
+        speculative=spec, speculative_method=method,
+        num_speculative_tokens=k, ngram_max=3, ngram_min=2,
     )
     return Scheduler(cfg)
 
@@ -103,3 +107,22 @@ def test_decode_commit_records_into_shared_corpus():
     sched.postprocess_speculative(seqs, [[111, 222]])   # 接受 2 个全新 token
     # 提交后，共享语料应该能查到刚生成的这段延续，供其它序列复用
     assert sched.corpus.lookup([1, 2, 3, 4, 5]) == [111, 222]
+
+
+def test_default_method_is_ngram():
+    sched = make_sched(spec=True)
+    assert isinstance(sched.proposer, NgramProposer)
+
+
+def test_eagle3_method_raises_not_implemented():
+    # 尚未实现 draft head / hidden-state 取样，构造时必须显式报错，
+    # 不能静默退化为 ngram 或普通 decode。
+    with pytest.raises(NotImplementedError):
+        make_sched(spec=True, method="eagle3")
+
+
+def test_eagle3_method_without_speculative_is_inert():
+    # speculative=False 时行为与 method 取值无关，不触发 eagle3 校验。
+    sched = make_sched(spec=False, method="eagle3")
+    assert sched.proposer is None
+    assert sched.corpus is None

@@ -3,8 +3,7 @@ from collections import deque
 from myvllm.config import Config
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.block_manager import BlockManager
-from myvllm.engine.ngram_proposer import NgramProposer
-from myvllm.engine.ngram_corpus import SharedNgramCorpus
+from myvllm.engine.ngram import NgramProposer, SharedNgramCorpus
 
 
 class Scheduler:
@@ -24,6 +23,13 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.speculative = getattr(config, "speculative", False)
+        speculative_method = getattr(config, "speculative_method", "ngram")
+        if self.speculative and speculative_method == "eagle3":
+            # 预留取值：draft head、hidden-state 取样与 checkpoint 加载均未实现，
+            # 显式报错而非静默退回 ngram，避免用户以为已经跑上了 EAGLE-3。
+            raise NotImplementedError(
+                "speculative_method='eagle3' 尚未实现；当前唯一可用方法是 'ngram'。"
+            )
         self.proposer = (
             NgramProposer(config.num_speculative_tokens, config.ngram_max, config.ngram_min)
             if self.speculative else None

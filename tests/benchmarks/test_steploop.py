@@ -52,11 +52,15 @@ class FakeEngine:
     script: 每步的 [(seq_id, num_tokens, finish)] 列表。
     """
 
-    def __init__(self, script, cached_blocks=None):
+    def __init__(self, script, cached_blocks=None, prefill_tokens_by_step=None):
         self.scheduler = FakeScheduler()
         self.script = list(script)
         # {seq_id: 前缀命中块数}，供 allocate 上报。
         self.cached_blocks = cached_blocks or {}
+        # 每步的 prefill_tokens 返回值（默认全 0，即纯 decode）；
+        # 供 test_steady_state_excludes_intervals_polluted_by_same_step_prefill
+        # 模拟"decode 与另一序列的预填充共享同一次 model forward"。
+        self.prefill_tokens_by_step = list(prefill_tokens_by_step or [])
         self._next_id = 0
 
     def add_request(self, prompt, sampling_params):
@@ -87,7 +91,7 @@ class FakeEngine:
                 for seq in list(self.scheduler.running):
                     if seq.seq_id == seq_id:
                         self.scheduler.running.remove(seq)
-        return outputs, 0, len(batch)
+        return outputs, self.prefill_tokens_by_step.pop(0) if self.prefill_tokens_by_step else 0, len(batch)
 
 
 def test_ttft_measured_from_submit_to_first_token():
@@ -203,6 +207,38 @@ def test_steady_state_excludes_intervals_polluted_by_later_prefill():
     # 整段 TPOT 含两个 10 秒的等待
     assert seq0.tpot_mean_s == pytest.approx((10 + 10 + 1 + 1) / 4)
     # 稳态起点为 seq1 首字时刻 22.0，只剩 @23 那一个间隔
+    assert seq0.tpot_steady_mean_s == pytest.approx(1.0)
+    assert run.summary()["tpot_steady_mean_s"] == pytest.approx(1.0)
+
+
+def test_steady_state_excludes_intervals_polluted_by_same_step_prefill():
+    """固定池分批错开入场时，与新序列预填充共享同一步的 token 也要从稳态排除。
+
+    仅按「首字时刻」过滤（steady_from）在这种场景下不够：seq2 迟迟没有被
+    调度（池里暂时腾不出整段预填充所需的块），直到 seq0/seq1 部分完成后才
+    获准预填充；seq2 的预填充与 seq0 的 decode 共享同一次 model forward，
+    落在 seq0 已经过了 steady_from 的区间里，仅按时刻过滤看不出来
+    （2026-07-28 block_size=16 迁移的场景 C 重测中实测复现过这个问题，
+    TPOT 被拖高约 10 倍，见 results/stage4-paged-eviction-block16.md 第五节）。
+    """
+    # start, 提交0/1/2, 步末 1/2/3/4/5, 收尾
+    clock = FakeClock([0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 13.0, 14.0, 14.0])
+    engine = FakeEngine(
+        [
+            [(0, 1, None), (1, 1, None)],           # step1: seq0/seq1 首字，纯 decode
+            [(0, 1, None), (1, 1, "stop")],          # step2: 纯 decode，seq1 结束
+            [(0, 1, None)],                          # step3: seq0 decode，但混有 seq2 的预填充
+            [(0, 1, None), (2, 1, None)],             # step4: seq0 decode + seq2 首字，同一步预填充
+            [(0, 1, "length"), (2, 1, "stop")],       # step5: 纯 decode，干净
+        ],
+        prefill_tokens_by_step=[0, 0, 5, 3, 0],
+    )
+    run = run_with_latency(engine, ["a", "b", "c"], object(), clock=clock)
+    seq0 = next(s for s in run.seqs if s.seq_id == 0)
+    # 整段 TPOT 含被污染的 10 秒间隔
+    assert seq0.tpot_mean_s == pytest.approx((1.0 + 1.0 + 10.0 + 1.0) / 4)
+    # 稳态起点是 seq2 首字时刻 13.0；仅按时刻过滤会把 dt=10.0 那个被污染的
+    # 间隔也算进去（token_t 恰好等于 steady_from），必须额外按污染标记排除。
     assert seq0.tpot_steady_mean_s == pytest.approx(1.0)
     assert run.summary()["tpot_steady_mean_s"] == pytest.approx(1.0)
 

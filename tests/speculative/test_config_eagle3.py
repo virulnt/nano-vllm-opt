@@ -1,0 +1,53 @@
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import pytest
+
+from myvllm.config import Config
+
+MODEL = os.environ.get("MYVLLM_TEST_MODEL", os.path.expanduser("~/huggingface/Qwen3-0.6B"))
+
+
+def test_eagle3_method_without_model_dir_rejected():
+    with pytest.raises(AssertionError, match="eagle3_model"):
+        Config(MODEL, speculative_method="eagle3", eagle3_model=None)
+
+
+def test_eagle3_method_with_missing_dir_rejected(tmp_path):
+    missing = tmp_path / "does-not-exist"
+    with pytest.raises(AssertionError, match="eagle3_model"):
+        Config(MODEL, speculative_method="eagle3", eagle3_model=str(missing))
+
+
+def test_eagle3_checkpoint_shape_mismatch_rejected(tmp_path):
+    # hidden_size 故意与目标模型（1024）不一致
+    (tmp_path / "config.json").write_text(json.dumps({
+        "hidden_size": 999,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+    }))
+    with pytest.raises(AssertionError, match="hidden_size"):
+        Config(MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path))
+
+
+def test_eagle3_checkpoint_matching_shape_accepted(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "hidden_size": 1024,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+    }))
+    config = Config(MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path))
+    assert config.eagle3_model == str(tmp_path)
+
+
+def test_default_ngram_method_unaffected():
+    # 默认 speculative_method="ngram" 时不触碰 eagle3_model 分支，既有行为不变。
+    config = Config(MODEL)
+    assert config.speculative_method == "ngram"
+    assert config.eagle3_model is None

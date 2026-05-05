@@ -22,8 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from myvllm.engine.ngram_corpus import SharedNgramCorpus
-from myvllm.engine.ngram_proposer import NgramProposer
+from myvllm.engine.ngram import NgramProposer, SharedNgramCorpus
 
 NGRAM_MIN, NGRAM_MAX, K = 2, 3, 3
 CORPUS_MAX_ENTRIES = 8192

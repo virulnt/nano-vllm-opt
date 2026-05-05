@@ -30,9 +30,13 @@ class SeqLatency:
     tpot_mean_s: float | None           # 逐 token 延迟均值；输出 ≤1 token 时为 None
     tpot_p50_s: float | None
     tpot_p99_s: float | None
-    # 稳态逐 token 延迟：只统计「全部序列都已出首字」之后的间隔。
-    # 批量场景下后加入序列的预填充步会插在先到序列的两个 token 之间，
-    # 把它算进 TPOT 会得到虚高数倍的值——那是预填充成本，不是解码成本。
+    # 稳态逐 token 延迟：只统计「全部序列都已出首字」之后、且本步没有混入
+    # 其它序列预填充工作的间隔。批量场景下后加入序列的预填充步会插在先到
+    # 序列的两个 token 之间，把它算进 TPOT 会得到虚高数倍的值——那是预填充
+    # 成本，不是解码成本。仅按「首字时刻」过滤不够：固定显存池下序列分批
+    # 錯开入场（一条跑完、下一条才开始预填充）时，后一波的预填充会插在
+    # 已经过了稳态起点的序列的最后一个间隔里，必须额外按「产出该 token 的
+    # 那一步是否混有预填充」逐 token 过滤才能排除（见 run_with_latency）。
     tpot_steady_mean_s: float | None
     tpot_steady_p99_s: float | None
     num_output_tokens: int
@@ -106,14 +110,22 @@ class SeqRecorder:
         self.last_token_t: float | None = None
         self.first_token_t: float | None = None
         self.ttft: float | None = None
-        # 每项为 (该 token 的时刻, 距上一 token 的间隔)，时刻用于筛稳态区间。
-        self.intervals: list[tuple[float, float]] = []
+        # 每项为 (该 token 的时刻, 距上一 token 的间隔, 本步是否混有其它序列的
+        # 预填充)，时刻用于筛稳态区间，污染标记用于排除跨序列的预填充串扰。
+        self.intervals: list[tuple[float, float, bool]] = []
         self.num_tokens = 0
         self.num_cached_tokens = 0
         self.finish_reason: str | None = None
 
-    def observe(self, now: float, num_tokens: int) -> None:
-        """把本步产出的 num_tokens 个 token 均匀铺在 (mark_t, now] 上。"""
+    def observe(self, now: float, num_tokens: int, contaminated: bool = False) -> None:
+        """把本步产出的 num_tokens 个 token 均匀铺在 (mark_t, now] 上。
+
+        contaminated: 本步（对应 llm.step() 返回的批次）里除了这些 token 外，
+        是否还捎带了别的序列的预填充工作（即该步 prefill_tokens > 0）。
+        固定显存池下序列分批错开入场时，某条已过稳态起点的序列仍可能在
+        它自己收尾的那一步与新入场序列的预填充共享同一次 model forward，
+        仅按时刻过滤（steady_from）看不出这种「本步被别人预填充拖慢」。
+        """
         if num_tokens <= 0:
             return
         step = (now - self.mark_t) / num_tokens
@@ -123,15 +135,16 @@ class SeqRecorder:
                 self.ttft = token_t - self.submit_t
                 self.first_token_t = token_t
             else:
-                self.intervals.append((token_t, token_t - self.last_token_t))
+                self.intervals.append((token_t, token_t - self.last_token_t, contaminated))
             self.last_token_t = token_t
         self.mark_t = now
         self.num_tokens += num_tokens
 
     def finalize(self, steady_from: float | None) -> SeqLatency:
-        deltas = [dt for _, dt in self.intervals]
+        deltas = [dt for _, dt, _ in self.intervals]
         steady = (
-            [dt for token_t, dt in self.intervals if token_t >= steady_from]
+            [dt for token_t, dt, contaminated in self.intervals
+             if token_t >= steady_from and not contaminated]
             if steady_from is not None else []
         )
         return SeqLatency(
@@ -247,14 +260,18 @@ def run_with_latency(engine, prompts, sampling_params, clock=perf_counter) -> Ru
     num_steps = 0
     with _PrefixHitProbe(engine) as probe:
         while not engine.is_finished():
-            outputs, _, _ = engine.step()
+            outputs, prefill_tokens, _ = engine.step()
             now = clock()
             num_steps += 1
+            # 本步只要混有任何 prefill token（无论来自哪条序列），这一步产出的
+            # 所有 token 的间隔都不能算进稳态 TPOT——decode 与 prefill 共享同一次
+            # model forward，无法把本步的墙钟时间拆给"纯 decode"那部分。
+            step_had_prefill = prefill_tokens > 0
             for seq_id, delta, finish in outputs:
                 recorder = by_id.get(seq_id)
                 if recorder is None:
                     continue
-                recorder.observe(now, len(delta))
+                recorder.observe(now, len(delta), contaminated=step_had_prefill)
                 if finish is not None:
                     recorder.finish_reason = finish
     for seq_id, hit in probe.hits.items():

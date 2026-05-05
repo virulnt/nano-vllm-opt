@@ -251,7 +251,7 @@ def _finalize_request(
         prompt_tokens=spec.prompt_tokens,
         submit_step=submit_step,
         ttft_s=recorder.ttft,
-        intervals_s=tuple(dt for _, dt in recorder.intervals),
+        intervals_s=tuple(dt for _, dt, _ in recorder.intervals),
         num_output_tokens=recorder.num_tokens,
         num_prefill_chunks=num_prefill_chunks,
         finish_reason=recorder.finish_reason,

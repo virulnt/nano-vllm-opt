@@ -232,13 +232,45 @@ class Qwen3Model(nn.Module):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-    ) -> torch.Tensor:
+        return_eagle_features: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """``return_eagle_features=True`` 额外返回 EAGLE-3 draft head 需要的
+        3 层融合特征：在 idx∈{2, N//2, N-3} 层的**输入**（即前一层完整残差流
+        输出，取 ``hidden_states + residual``，而不是 fused pre-norm 惯例下
+        尚未并入 residual 的 delta）处取样，按 idx 升序拼接成
+        ``(seq, 3*hidden_size)``。取样位置与官方 SafeAILab/EAGLE
+        ``modeling_qwen3_kv.py``、sglang ``Qwen3Model``（其 aux hidden states
+        同样显式做 ``hidden_states + residual``）一致。默认 False 时零额外
+        开销，现有调用方（CUDA graph、W8A8 fused/unfused）行为不变。
+
+        W8A8 融合层的中间态是量化前/后混合表示，与 EAGLE checkpoint 训练时
+        用的浮点 hidden states 分布不同，两者组合会静默产出错误特征，故显式拒绝。
+        """
         hidden_states = self.embed_tokens(input_ids)
         residual = None
-        for layer in self.layers:
+        taps = []
+        tap_indices: set[int] = set()
+        if return_eagle_features:
+            n = len(self.layers)
+            assert n >= 4, "EAGLE-3 特征暴露要求至少 4 层，layer 数不足以取 low/mid/high 三个不重叠位置"
+            tap_indices = {2, n // 2, n - 3}
+        for idx, layer in enumerate(self.layers):
+            if idx in tap_indices:
+                # decoder layer 返回的 hidden_states 是尚未并入 residual 的
+                # attn+mlp 融合 delta（fused pre-norm 惯例），真正的"该层输入"
+                # 残差流值需要把它加回 residual 才是训练时看到的浮点特征——
+                # 与 sglang Qwen3Model 对 EAGLE-3 aux hidden states 的取法一致
+                # （`hidden_states + residual if residual is not None else
+                # hidden_states`），不能直接拿 hidden_states 当作该层输入。
+                taps.append(hidden_states + residual if residual is not None else hidden_states)
+            if return_eagle_features:
+                assert not layer.w8a8, "EAGLE-3 特征暴露与 W8A8 融合路径互斥：量化中间态不是训练时的浮点特征分布"
             hidden_states, residual = layer(positions, hidden_states, residual)
         hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+        if not return_eagle_features:
+            return hidden_states
+        fused = torch.cat(taps, dim=-1)
+        return hidden_states, fused
 
 
 class Qwen3ForCausalLM(nn.Module):
@@ -270,8 +302,9 @@ class Qwen3ForCausalLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.model(input_ids, positions)
+        return_eagle_features: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.model(input_ids, positions, return_eagle_features)
 
     def compute_logits(
         self,
