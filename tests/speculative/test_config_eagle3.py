@@ -11,6 +11,11 @@ from myvllm.config import Config
 
 MODEL = os.environ.get("MYVLLM_TEST_MODEL", os.path.expanduser("~/huggingface/Qwen3-0.6B"))
 
+pytestmark = [
+    pytest.mark.optional,
+    pytest.mark.skipif(not os.path.isdir(MODEL), reason="需要 MYVLLM_TEST_MODEL 指向本地模型目录"),
+]
+
 
 def test_eagle3_method_without_model_dir_rejected():
     with pytest.raises(AssertionError, match="eagle3_model"):
