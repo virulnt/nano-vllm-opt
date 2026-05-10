@@ -246,6 +246,16 @@ class ModelRunner:
         reset_context()
         return token_ids
 
+    @torch.inference_mode()
+    def _prefill_logits(self, seq: Sequence) -> torch.Tensor:
+        """对单个已分配 block 的序列做一次 prefill，返回全位置 logits (len, vocab)。
+        供 eval harness 的 PPL 用；复用 run_speculative 的 logits_indices 模式。"""
+        input_ids, positions = self.prepare_prefill([seq])
+        get_context().logits_indices = torch.arange(len(seq), device=input_ids.device)
+        logits = self.run_model(input_ids, positions, True)
+        reset_context()
+        return logits
+
     def verify_seq(self, seq: Sequence, seq_logits: torch.Tensor) -> list[int]:
         # 部分 prefill 未完成：本序列不产出 token
         if seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_prompt_tokens:

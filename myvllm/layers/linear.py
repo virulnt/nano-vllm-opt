@@ -4,6 +4,7 @@ import torch.nn.functional as F
 import torch.distributed as dist
 
 from myvllm.kernels.triton_int8_gemm import int8_gemm
+from myvllm.kernels.marlin_gemm import marlin_gemm
 from myvllm.layers.quant import quant_per_token, quant_per_channel
 
 # 量化开关（照搬 attention.py 的模块级后端开关惯例），由 ModelRunner 设置
@@ -12,7 +13,7 @@ _QUANT_MODE: str | None = None
 
 def set_quant_mode(mode: str | None):
     global _QUANT_MODE
-    assert mode in (None, "int8")
+    assert mode in (None, "int8", "w4a16")
     _QUANT_MODE = mode
 
 
@@ -36,10 +37,22 @@ class LinearBase(nn.Module):
         self.tp_dim = tp_dim
         self.tp_rank = dist.get_rank()
         self.tp_size = dist.get_world_size()
-        self.quantized = _QUANT_MODE == "int8" and self.quantizable
-        if self.quantized:
+        self.quant_mode = _QUANT_MODE if self.quantizable else None
+        self.quantized = self.quant_mode == "int8"    # 兼容既有 int8 forward/loader 分支
+        self.w4a16 = self.quant_mode == "w4a16"
+        if self.quant_mode == "int8":
             self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=torch.int8), requires_grad=False)
             self.register_buffer("weight_scale", torch.empty(output_size, dtype=torch.float16))
+        elif self.quant_mode == "w4a16":
+            # GPTQ 原生 layout：沿 K（输入维）每 8 个 int4 LSB-first 打包进一个 int32，
+            # 输出维在 dim 1，便于 loader 直接 copy checkpoint 的 qweight/scales，
+            # 也让 forward 传给 marlin_gemm 的张量稳定（重排缓存可命中）。
+            self.g_size = 128
+            assert input_size % 8 == 0 and input_size % self.g_size == 0
+            self.weight = nn.Parameter(torch.empty(input_size // 8, output_size, dtype=torch.int32), requires_grad=False)
+            # weight_scale 设为 Parameter（非 buffer），使 loader 的 get_parameter 能寻址到它
+            self.weight_scale = nn.Parameter(torch.empty(input_size // self.g_size, output_size, dtype=torch.float16), requires_grad=False)
+            self.weight_scale.weight_loader = self.weight_loader
         else:
             self.weight = nn.Parameter(torch.empty(output_size, input_size))
             self.weight_scale = None
@@ -85,6 +98,11 @@ class ColumnParallelLinear(LinearBase):
         super().__init__(input_size, divide(output_size, tp_size), bias, 0)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        if self.w4a16:
+            # GPTQ 直存：qweight/scales 直接 copy（tp=1 无需分片）；输出维在 dim 1
+            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
+            param.data.copy_(loaded_weight)
+            return
         shard_size = self.weight.size(self.tp_dim)
         start_idx = self.tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
@@ -96,6 +114,11 @@ class ColumnParallelLinear(LinearBase):
             param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.w4a16:
+            y = marlin_gemm(x, self.weight, self.weight_scale, self.g_size)
+            if self.bias is not None:
+                y = y + self.bias
+            return y
         if self.quantized:
             x_q, x_scale = quant_per_token(x)
             y = int8_gemm(x_q, self.weight, x_scale, self.weight_scale, out_dtype=x.dtype)
@@ -117,6 +140,13 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         super().__init__(input_size, sum(output_sizes), bias)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int):
+        if self.w4a16:
+            # GPTQ 直存：按输出维（dim 1）把该 shard 放进合并权重/scale 的对应区段
+            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
+            shard_offset = sum(self.output_sizes[:loaded_shard_id])
+            shard_size = self.output_sizes[loaded_shard_id]
+            param.data.narrow(1, shard_offset, shard_size).copy_(loaded_weight)
+            return
         shard_offset = sum(self.output_sizes[:loaded_shard_id]) // self.tp_size
         shard_size = self.output_sizes[loaded_shard_id] // self.tp_size
         loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
@@ -157,6 +187,11 @@ class QKVParallelLinear(ColumnParallelLinear):
         else:
             shard_size = self.num_kv_heads * self.head_size
             shard_offset = self.num_heads * self.head_size + self.num_kv_heads * self.head_size
+        if self.w4a16:
+            # GPTQ 直存：按输出维（dim 1）把 q/k/v 放进合并 qkv 权重/scale 的对应区段
+            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
+            param.data.narrow(1, shard_offset, shard_size).copy_(loaded_weight)
+            return
         loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
         if self.quantized:
             w_q, w_scale = quant_per_channel(loaded_weight)
@@ -183,6 +218,11 @@ class RowParallelLinear(LinearBase):
         if param.data.ndim == 1:  # bias，不量化
             param.data.copy_(loaded_weight)
             return
+        if self.w4a16:
+            # GPTQ 直存：qweight/scales 直接 copy（tp=1 无需沿输入维分片）
+            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
+            param.data.copy_(loaded_weight)
+            return
         shard_size = self.weight.size(self.tp_dim)
         start_idx = self.tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
@@ -194,7 +234,11 @@ class RowParallelLinear(LinearBase):
             param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.quantized:
+        if self.w4a16:
+            y = marlin_gemm(x, self.weight, self.weight_scale, self.g_size)
+            if self.bias is not None and self.tp_rank == 0:
+                y = y + self.bias
+        elif self.quantized:
             x_q, x_scale = quant_per_token(x)
             y = int8_gemm(x_q, self.weight, x_scale, self.weight_scale, out_dtype=x.dtype)
             if self.bias is not None and self.tp_rank == 0:
