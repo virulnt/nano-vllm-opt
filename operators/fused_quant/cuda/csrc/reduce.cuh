@@ -1,0 +1,74 @@
+#pragma once
+
+#include <cuda_runtime.h>
+#include <float.h>
+
+namespace nano_fused_quant {
+
+constexpr int kWarpSize = 32;
+constexpr int kMaxWarps = 32;
+
+// warp 内 shuffle 归约。掩码固定 0xffffffff：本文件的 kernel 都让整个 block 无分支地
+// 走到归约点（尾部元素靠中性初值而非提前 return 处理），所以 warp 永远是满的。
+template <typename Op>
+__device__ __forceinline__ float warp_reduce(float value, Op op) {
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        value = op(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+// block 归约：先 warp 内，再由 warp 0 归约各 warp 的结果，最后广播回全 block。
+// `scratch` 由调用方提供，长度至少 kMaxWarps。两次 __syncthreads 之间复用同一块
+// scratch 是安全的，但调用方若连续做两次归约必须保证中间没有其他人写 scratch。
+template <typename Op>
+__device__ __forceinline__ float block_reduce(float value, float identity, float* scratch, Op op) {
+    const int lane = threadIdx.x % kWarpSize;
+    const int warp = threadIdx.x / kWarpSize;
+    const int num_warps = (blockDim.x + kWarpSize - 1) / kWarpSize;
+
+    value = warp_reduce(value, op);
+    if (lane == 0) {
+        scratch[warp] = value;
+    }
+    __syncthreads();
+
+    float result = (threadIdx.x < num_warps) ? scratch[threadIdx.x] : identity;
+    if (warp == 0) {
+        result = warp_reduce(result, op);
+        if (lane == 0) {
+            scratch[0] = result;
+        }
+    }
+    __syncthreads();
+    result = scratch[0];
+    __syncthreads(); // 保证所有人读完再允许下一轮覆盖 scratch
+    return result;
+}
+
+struct SumOp {
+    __device__ __forceinline__ float operator()(float a, float b) const { return a + b; }
+};
+
+struct MaxOp {
+    __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); }
+};
+
+// 对称 per-token INT8 的公共量化尾段，三个 backend 必须完全一致：
+//   scale = absmax == 0 ? 1.0 : absmax / 127
+//   q     = clamp(rint(y * (1/scale)), -127, 127)
+// 全零行取 scale=1.0 而不是某个 epsilon——FP16 下 1e-8 会下溢成 0，之后除法产生 inf。
+// 乘以倒数（而不是做除法）是为了和 Triton 实现同口径，两者最后一位并不总是相等。
+constexpr float kSymMax = 127.0f;
+
+__device__ __forceinline__ float symmetric_scale(float absmax) {
+    return absmax == 0.0f ? 1.0f : absmax / kSymMax;
+}
+
+__device__ __forceinline__ int8_t quantize_symmetric(float y, float inv_scale) {
+    const float q = fminf(fmaxf(rintf(y * inv_scale), -kSymMax), kSymMax);
+    return static_cast<int8_t>(q);
+}
+
+} // namespace nano_fused_quant
