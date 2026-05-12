@@ -7,7 +7,7 @@ from myvllm.kernels.int8_kv_reference import (
     paged_prefill_attention_int8_reference,
     quantize_asymmetric_uint8,
 )
-from myvllm.kernels.triton_prefill import (
+from operators.attention.triton.prefill import (
     _varlen_prefill_kernel,
     paged_prefill_int8_triton,
 )

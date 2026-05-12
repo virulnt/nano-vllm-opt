@@ -13,8 +13,8 @@ import torch
 
 from myvllm.engine.kv_backend import CudaInt8KVBackend, KVCacheStorage, _has_storage
 from myvllm.kernels.dequant_kv import dequantize_paged_kv
-from myvllm.kernels.triton_attn import paged_decode_triton
-from myvllm.kernels.triton_prefill import paged_prefill_triton, varlen_prefill_triton
+from operators.attention.triton.decode import paged_decode_triton
+from operators.attention.triton.prefill import paged_prefill_triton, varlen_prefill_triton
 from myvllm.utils.context import Context
 
 

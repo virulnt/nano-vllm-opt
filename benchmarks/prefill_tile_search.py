@@ -13,7 +13,7 @@ import time
 import torch
 import triton
 
-from myvllm.kernels.triton_prefill import _varlen_prefill_kernel
+from operators.attention.triton.prefill import _varlen_prefill_kernel
 
 NUM_Q_HEADS = 32
 NUM_KV_HEADS = 8

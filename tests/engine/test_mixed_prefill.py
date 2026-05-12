@@ -6,7 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 
-from myvllm.kernels.triton_prefill import paged_prefill_triton, reference_prefill_attention
+from operators.attention.pytorch import varlen_attention_ref
+from operators.attention.triton.prefill import paged_prefill_triton
 
 
 @pytest.mark.gpu
@@ -48,7 +49,7 @@ def test_mixed_qlen_paged_prefill():
 
     out = paged_prefill_triton(q, k_cache, v_cache, block_tables,
                                cu_seqlens_q, cu_seqlens_k, max_seqlen_q)
-    ref = reference_prefill_attention(q, k, v, cu_seqlens_q, cu_seqlens_k)
+    ref = varlen_attention_ref(q, k, v, cu_seqlens_q, cu_seqlens_k)
 
     diff = (out.float() - ref.float()).abs().max().item()
     assert diff < 1e-2, f"混排 paged prefill 与参考不符：max_diff={diff:.2e}"

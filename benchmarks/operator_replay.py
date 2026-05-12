@@ -603,9 +603,9 @@ class Qwen3ReplayAdapter:
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> None:
-        from myvllm.kernels.paged_decode_int8 import paged_decode_int8
-        from myvllm.kernels.triton_attn import paged_decode_triton
-        from myvllm.kernels.triton_prefill import varlen_prefill_triton
+        from operators.attention.triton.paged_decode_int8 import paged_decode_int8
+        from operators.attention.triton.decode import paged_decode_triton
+        from operators.attention.triton.prefill import varlen_prefill_triton
         from myvllm.utils.context import get_context
 
         if getattr(self.runner.config, "attention_backend") != "triton":

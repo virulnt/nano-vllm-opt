@@ -40,7 +40,7 @@ def test_matches_reference_dequantization(heads, dim):
 def test_remapped_table_feeds_fp16_paged_decode():
     """物化 + 重映射块表后，既有 FP16 分页解码核的输出应与 INT8 oracle 一致。"""
     from myvllm.kernels.int8_kv_reference import paged_attention_int8_reference
-    from myvllm.kernels.triton_attn import paged_decode_triton
+    from operators.attention.triton.decode import paged_decode_triton
 
     torch.manual_seed(1)
     heads, dim, block_size = 8, 128, 256

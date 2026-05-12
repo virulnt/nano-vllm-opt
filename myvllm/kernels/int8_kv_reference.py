@@ -3,8 +3,10 @@
 import torch
 
 from myvllm.kernels.store_kvcache_int8 import SCORE_EPS
-from myvllm.kernels.triton_attn import reference_decode_attention
-from myvllm.kernels.triton_prefill import reference_prefill_attention
+
+# attention 公式的唯一事实源在 operators；这里只负责 INT8 KV 的量化/gather 语义，
+# 不复制一份 softmax 实现（spec §8.2）。
+from operators.attention.pytorch import decode_attention_ref, varlen_attention_ref
 
 
 def quantize_asymmetric_uint8(
@@ -247,7 +249,7 @@ def paged_attention_int8_reference(
         start = int(cu[sequence].item())
         end = int(cu[sequence + 1].item())
         rows.append(
-            reference_decode_attention(
+            decode_attention_ref(
                 q[sequence : sequence + 1].unsqueeze(1),
                 keys[start:end].unsqueeze(0),
                 values[start:end].unsqueeze(0),
@@ -278,7 +280,7 @@ def paged_prefill_attention_int8_reference(
         block_tables,
         context_lens,
     )
-    return reference_prefill_attention(
+    return varlen_attention_ref(
         q,
         keys,
         values,

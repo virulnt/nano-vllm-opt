@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from myvllm.kernels.triton_fused_quant import rmsnorm_quantized
+from operators.fused_quant.triton import rmsnorm_quantized
 
 
 class RMSNorm(nn.Module):

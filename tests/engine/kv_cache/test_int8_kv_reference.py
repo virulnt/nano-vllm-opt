@@ -11,8 +11,8 @@ from myvllm.kernels.int8_kv_reference import (
     quantize_asymmetric_uint8,
     scatter_int8_reference,
 )
-from myvllm.kernels.triton_attn import reference_decode_attention
-from myvllm.kernels.triton_prefill import reference_prefill_attention
+from operators.attention.pytorch import decode_attention_ref
+from operators.attention.pytorch import varlen_attention_ref
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -242,7 +242,7 @@ def test_paged_attention_int8_reference_covers_boundaries_gqa_and_sparse_blocks(
     for seq, length in enumerate(lengths):
         start, end = cu_k[seq].item(), cu_k[seq + 1].item()
         rows.append(
-            reference_decode_attention(
+            decode_attention_ref(
                 q[seq : seq + 1].unsqueeze(1),
                 packed_k[start:end].unsqueeze(0),
                 packed_v[start:end].unsqueeze(0),
@@ -275,7 +275,7 @@ def test_paged_prefill_int8_reference_materializes_only_batch_context(dtype):
         block_tables,
         torch.tensor(full_lengths, dtype=torch.int32),
     )
-    expected = reference_prefill_attention(q, packed_k, packed_v, cu_q, gathered_cu)
+    expected = varlen_attention_ref(q, packed_k, packed_v, cu_q, gathered_cu)
 
     assert torch.equal(gathered_cu, cu_k)
     assert packed_k.shape[0] == sum(full_lengths)
