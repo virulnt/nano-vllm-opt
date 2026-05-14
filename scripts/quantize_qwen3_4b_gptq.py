@@ -11,7 +11,7 @@ Marlin 友好配置：bits=4, group_size=128, sym=True, desc_act=False。
 用法：
     python scripts/quantize_qwen3_4b_gptq.py
 
-前置：装好 GPTQModel（本地源码，含 gptqmodel_ext）。见计划 Task 3。
+前置：装好 GPTQModel 7.x（`uv pip install gptqmodel==7.3.1`，内核首次使用时 JIT 编译）。
 """
 
 import os
@@ -53,21 +53,9 @@ def prepare_calibration_dataset(tokenizer, nsamples=N_CALIB_SAMPLES, seqlen=CALI
     return samples
 
 
-def _patch_transformers_compat():
-    """transformers 5.x 把 no_init_weights 从 modeling_utils 挪到 initialization；
-    GPTQModel(dev) 仍按旧路径导入，这里补一个别名让其可导入。"""
-    import transformers.modeling_utils as mu
-
-    if not hasattr(mu, "no_init_weights"):
-        from transformers.initialization import no_init_weights
-
-        mu.no_init_weights = no_init_weights
-
-
 def main():
     import torch  # noqa: F401 — 触发 CUDA 初始化，确保设备可用
 
-    _patch_transformers_compat()
     from gptqmodel import GPTQModel, QuantizeConfig
     from transformers import AutoTokenizer
 
@@ -87,7 +75,6 @@ def main():
         sym=True,
         desc_act=False,
         true_sequential=True,
-        v2=False,
     )
 
     print(
