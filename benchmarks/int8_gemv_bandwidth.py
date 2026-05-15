@@ -27,7 +27,7 @@ from benchmarks.bandwidth import (
     spread_pct,
 )
 from benchmarks.protocol import write_result_document
-from myvllm.kernels.triton_int8_gemm import int8_gemm
+from operators.gemm.triton import int8_gemm
 
 # Qwen3-4B（hidden 2560，32 个 q 头 / 8 个 kv 头 / head_dim 128，MLP 中间层 9728）
 # 的四类线性层：(名称, N 输出通道, K 输入通道)

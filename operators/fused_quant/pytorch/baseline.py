@@ -1,6 +1,6 @@
 """producer-fused quantization 的独立 PyTorch oracle。
 
-期望值由公式**直接**算出，不调用 `myvllm.kernels.triton_quant.quant_per_token` 之类的
+期望值由公式**直接**算出，不调用 `operators.fused_quant.triton.quant_per_token` 之类的
 生产 helper——用生产量化器当唯一判据，等于让被测融合核和判据共享同一个舍入实现，
 scale 或 round 模式写错时两边会一起错。
 

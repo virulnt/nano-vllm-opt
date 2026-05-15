@@ -22,7 +22,7 @@ from benchmarks.protocol import (
     write_json_atomic,
     write_jsonl_atomic,
 )
-from myvllm.kernels.triton_quant import quant_per_token_triton
+from operators.fused_quant.triton import quant_per_token as quant_per_token_triton
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _RESULT_DIR = _REPO_ROOT / "results"

@@ -6,8 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 
-from operators.attention.pytorch import varlen_attention_ref
-from operators.attention.triton.prefill import paged_prefill_triton
+from operators.mini_flash_attention.pytorch import varlen_attention_ref
+from operators.mini_flash_attention.triton.prefill import paged_prefill_triton
 
 
 @pytest.mark.gpu

@@ -617,20 +617,6 @@ wheels = [
 ]
 
 [[package]]
-name = "kernels"
-version = "0.12.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "huggingface-hub" },
-    { name = "packaging" },
-    { name = "pyyaml" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/b3/84/9f68f355f6ce99e977872021fbdbafadcf2820f51d3f7bd697ec3801cb7a/kernels-0.12.3.tar.gz", hash = "sha256:87e29716578e7e71dc5a7578e0132bfdae305bedaeb602698f87c88ca6c60e32", size = 57407, upload-time = "2026-03-20T10:20:42.166Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e7/3e/778e4a86830e9139df2d16d86c4488fce426ec19daa83cbd2854ef389030/kernels-0.12.3-py3-none-any.whl", hash = "sha256:5d1d33fcb774e03bb7f0688ac24d91ef6b963692f80f0a85ddd2286e69f3cf2f", size = 55501, upload-time = "2026-03-20T10:20:40.643Z" },
-]
-
-[[package]]
 name = "llmcompressor"
 version = "0.12.0"
 source = { registry = "https://pypi.org/simple" }
@@ -956,9 +942,6 @@ docs = [
 eval = [
     { name = "lm-eval" },
 ]
-marlin = [
-    { name = "kernels" },
-]
 quant = [
     { name = "llmcompressor" },
     { name = "torchvision" },
@@ -977,7 +960,6 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "huggingface-hub", specifier = "==1.20.1" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.13" },
-    { name = "kernels", marker = "extra == 'marlin'", specifier = "==0.12.3" },
     { name = "llmcompressor", marker = "extra == 'quant'", specifier = "==0.12.0" },
     { name = "lm-eval", marker = "extra == 'eval'", specifier = ">=0.4.3" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.6,<10" },
@@ -992,7 +974,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'serve'", specifier = ">=0.32" },
     { name = "xxhash", specifier = "==3.7.0" },
 ]
-provides-extras = ["quant", "marlin", "serve", "eval", "docs", "dev"]
+provides-extras = ["quant", "serve", "eval", "docs", "dev"]
 
 [[package]]
 name = "narwhals"

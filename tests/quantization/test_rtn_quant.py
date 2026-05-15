@@ -53,8 +53,8 @@ def test_quantize_dequantize_error_matches_theory(n, k):
     ≈ 0.118σ。权重本身的 RMS 是 σ，所以相对误差 ≈ 0.118——4bit 就是这个量级。
 
     用双侧带而非单侧上界：下界能挡住"测试退化成自己跟自己比"这类假绿。
-    注意别把这个数与 test_marlin_gemm.py 的 3e-2 混淆——那是 GEMM 输出的误差，
-    沿 K 累加会把舍入噪声平均掉，自然远小于逐权重误差。
+    注意别把这个数与 GEMM 输出误差混淆——沿 K 累加会把舍入噪声平均掉，
+    自然远小于逐权重误差。
     """
     torch.manual_seed(0)
     g_size = 128

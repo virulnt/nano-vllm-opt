@@ -14,10 +14,14 @@ import argparse
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 
-__all__ = ["Case", "Report", "relative_error", "make_arg_parser", "time_op", "print_manifest"]
+__all__ = [
+    "Case", "Report", "relative_error", "make_arg_parser", "time_op", "print_manifest",
+    "add_plot_arg", "plot_benchmark",
+]
 
 
 @dataclass
@@ -232,3 +236,125 @@ def try_load(report: Report, loader: Callable[[], object], label: str) -> bool:
         report.skip(f"{label} 不可用：{type(exc).__name__}: {exc}")
         return False
     return True
+
+
+def add_plot_arg(parser: argparse.ArgumentParser) -> None:
+    """给 benchmark 入口加 `--plot` 开关；默认关闭，配合 `plot_benchmark` 使用。"""
+    parser.add_argument(
+        "--plot", action="store_true",
+        help="额外画多 backend 折线图，存到 benchmark_results.png（需要 "
+             "matplotlib/pandas/seaborn，本项目主依赖不含它们）",
+    )
+
+
+def plot_benchmark(
+    records: list[dict],
+    *,
+    x: str,
+    y: str,
+    hue: str,
+    png_path: str | Path,
+    title: str,
+    xlabel: str = "",
+    ylabel: str = "",
+    facet: str | None = None,
+    xscale_log2: bool = True,
+) -> None:
+    """通用的多 backend 折线图：可选按 `facet` 列分面，折线尾端标 `hue` 名代替图例。
+
+    样式与"尾端标名代替图例"的手法参考同一作者维护的另一个仓库
+    `gpu-kernel-cookbook/operators/sgemm/benchmark.py`（纯风格参考，无代码/数据依赖）：
+    fivethirtyeight + seaborn-v0_8-talk 底色、log2 x 轴、单色系区分 hue。
+
+    每个 operator 的 benchmark.py 只负责把 `time_op` 的结果整理成 `records`
+    （一条记录一个 dict，至少含 `x`/`y`/`hue`，可选 `facet` 列），具体指标（延迟、
+    带宽、TFLOPs/s）与采样形状仍由各自决定——这里只统一渲染逻辑，不统一语义。
+
+    matplotlib/pandas/seaborn 不在项目主依赖里，只在调用这个函数时才 import；
+    缺依赖会报清晰的错误而不是让整个基准跑到一半失败。
+
+    Args:
+        records: 每条一个 dict，至少含 `x`/`y`/`hue` 三个 key（`facet` 给定时还需该 key）。
+        x: x 轴列名，需要是数值（用于 log2 定位刻度）。
+        y: y 轴列名。
+        hue: 分组着色的列名（通常是 backend 名）。
+        png_path: 输出文件路径。
+        title: 图标题（建议带 GPU 型号，调用方自行拼接）。
+        xlabel: x 轴标签；facet 面板复用同一个标签。
+        ylabel: y 轴标签；只标在最左侧面板，其余面板留空避免重复。
+        facet: 可选的分面列名；为 None 时只画一张图。分面存在的理由：facet 维度
+            通常代表"算得多满"（如 GEMM 的 K），把不同档位叠进同一张图会让"这个
+            backend 更快"和"这一档算得更满"混在一起，误导读图。
+        xscale_log2: x 轴是否用 log2 刻度；批大小/序列长度这类几何增长的扫描
+            维度适合 log2，均匀线性扫描应传 False。
+    """
+    try:
+        import matplotlib
+        import pandas as pd
+        import seaborn as sn
+    except ImportError as exc:
+        raise RuntimeError(
+            "画图需要 matplotlib/pandas/seaborn，本项目主依赖不含它们，请先 "
+            "`uv pip install matplotlib pandas seaborn`（或等价方式）安装"
+        ) from exc
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    matplotlib.style.use("fivethirtyeight")
+    matplotlib.style.use("seaborn-v0_8-talk")
+    matplotlib.rcParams["font.family"] = "monospace"
+    matplotlib.rcParams["figure.dpi"] = 200
+    plt.rcParams["savefig.facecolor"] = "white"
+
+    df = pd.DataFrame(records)
+    hues = sorted(df[hue].unique())
+    colors = sn.color_palette("husl", len(hues))
+    cmap = dict(zip(hues, colors))
+    facets = sorted(df[facet].unique()) if facet else [None]
+
+    fig, axes = plt.subplots(1, len(facets), figsize=(9 * len(facets), 8), sharey=True)
+    axes = [axes] if len(facets) == 1 else list(axes)
+
+    for ax, f in zip(axes, facets):
+        sub = df if f is None else df[df[facet] == f]
+        sn.lineplot(data=sub, x=x, y=y, hue=hue, palette=cmap, ax=ax, legend=False)
+        sn.scatterplot(data=sub, x=x, y=y, hue=hue, palette=cmap, ax=ax, legend=False)
+
+        if xscale_log2:
+            ax.set_xscale("log", base=2)
+        xs = sorted(sub[x].unique())
+        ax.set_xticks(xs)
+        ax.set_xticklabels([str(v) for v in xs], rotation=45, ha="right", rotation_mode="anchor")
+        if f is not None:
+            ax.set_title(f"{facet}={f}")
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel if ax is axes[0] else "")
+
+        # 把 hue 名标在各自曲线末端，替代图例（同 sgemm 的做法）。sgemm 的 12 条曲线
+        # 末端天然拉开了量级差距，直接摆不会重叠；这里的 backend 数更少、有些又贴得
+        # 很近（比如同一 backend 的 +res 变体），原样照搬会把标签叠成一团看不清，
+        # 所以按纵坐标排序后做一遍最小间距的贪心错开，只挪标签、不挪曲线本身。
+        span = sub[y].max()
+        min_gap = span * 0.15
+        tails = []
+        for h in hues:
+            line = sub[sub[hue] == h]
+            if line.empty:
+                continue
+            tail = line.sort_values(x).iloc[-1]
+            tails.append((float(tail[y]), h, float(tail[x])))
+        tails.sort()
+        for i in range(1, len(tails)):
+            prev_y = tails[i - 1][0]
+            if tails[i][0] - prev_y < min_gap:
+                tails[i] = (prev_y + min_gap, tails[i][1], tails[i][2])
+        for label_y, h, tail_x in tails:
+            ax.text(tail_x, label_y + span * 0.02, h, color=cmap[h],
+                   horizontalalignment="left", weight="medium")
+        ax.set_xlim(right=sub[x].max() * 2.5)
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(png_path)
+    print(f"\nSaved plot: {png_path}")

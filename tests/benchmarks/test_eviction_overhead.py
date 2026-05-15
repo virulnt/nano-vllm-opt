@@ -17,7 +17,7 @@ L, BLOCKS, BS, H, D = 2, 4, 256, 2, 64
 
 
 def _build_storage():
-    from myvllm.kernels.store_kvcache_int8 import quantize_and_scatter_int8
+    from operators.kv_cache.triton import quantize_and_scatter_int8
 
     torch.manual_seed(0)
     payload = torch.zeros(

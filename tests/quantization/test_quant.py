@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 
-from myvllm.kernels.triton_quant import quant_per_token_triton
+from operators.fused_quant.triton import quant_per_token as quant_per_token_triton
 from myvllm.layers.quant import (
     quant_per_channel,
     quant_per_token,

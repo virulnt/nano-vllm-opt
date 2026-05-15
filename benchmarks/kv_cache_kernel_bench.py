@@ -40,9 +40,9 @@ from benchmarks.bandwidth import (
     peak_pct,
 )
 from benchmarks.protocol import write_result_document
-from myvllm.kernels.dequant_kv import dequantize_paged_kv
-from myvllm.kernels.int8_kv_reference import quantize_asymmetric_uint8
-from operators.attention.triton.prefill import (
+from operators.kv_cache.pytorch import quantize_asymmetric_uint8
+from operators.kv_cache.triton import dequantize_paged_kv
+from operators.mini_flash_attention.triton.prefill import (
     _varlen_prefill_kernel,
     paged_prefill_int8_triton,
     paged_prefill_triton,

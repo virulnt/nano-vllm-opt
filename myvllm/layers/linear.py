@@ -3,8 +3,8 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
-from myvllm.kernels.triton_int8_gemm import int8_gemm
-from myvllm.kernels.w4a16 import w4a16_gemm
+from operators.gemm.triton import int8_gemm
+from operators.w4a16.triton import w4a16_gemm
 from myvllm.layers.quant import quant_per_token, quant_per_channel
 from myvllm.quant.dispatch import record_w8a8_path
 
@@ -87,7 +87,7 @@ class LinearBase(nn.Module):
         elif self.quant_mode == "w4a16":
             # GPTQ 原生 layout：沿 K（输入维）每 8 个 int4 LSB-first 打包进一个 int32，
             # 输出维在 dim 1，便于 loader 直接 copy checkpoint 的 qweight/scales，
-            # 也让 forward 传给 marlin_gemm 的张量稳定（重排缓存可命中）。
+            # 也让 forward 传给 w4a16_gemm 的张量稳定（重排缓存可命中）。
             self.g_size = 128
             assert input_size % 8 == 0 and input_size % self.g_size == 0
             self.weight = nn.Parameter(torch.empty(input_size // 8, output_size, dtype=torch.int32), requires_grad=False)

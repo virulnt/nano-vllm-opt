@@ -9,7 +9,7 @@
 2. INT8 KV 对 nano-vLLM prefix cache 的适配；
 3. page 级 KV cache 驱逐。
 
-PD 解耦、OpenAI API、N-gram 投机解码、W4A16/Marlin 与 mixed-batch 作为补充能力保留，
+PD 解耦、OpenAI API、N-gram 投机解码、W4A16 与 mixed-batch 作为补充能力保留，
 不计入三项核心优化。
 
 ## 文档
@@ -38,26 +38,27 @@ UV_HTTP_TIMEOUT=600 uv lock
 UV_HTTP_TIMEOUT=600 uv sync --extra quant --extra dev
 ```
 
-如需 Marlin，再同步可选的 Kernel Hub 客户端：
-
-```bash
-UV_HTTP_TIMEOUT=600 uv sync --extra quant --extra marlin --extra dev
-```
-
 `uv lock` 只解析并更新锁文件；`uv sync` 才按锁文件创建或更新 `.venv`。
 
 ## 独立算子（operators/）
 
-attention 与 producer-fused quantization 的实现事实源在仓库根目录的 `operators/`，
-每个算子按 `pytorch/`（独立 oracle）、`triton/`（生产路径）、`cuda/`（native CUDA/CuTe）
-分 backend。三者是平级对照实现，不做自动 dispatch：选错 backend 会报错，不会被悄悄
-换成另一个。
+全部算子（attention、producer-fused quantization、通用 per-token 量化、W8A8 INT8
+GEMM、W4A16、KV cache store/dequant）的实现事实源在仓库根目录的 `operators/`，
+`myvllm/kernels/` 已整体删除。每个算子按 `pytorch/`（独立 oracle）、`triton/`（生产
+路径）、`cuda/`（native CUDA/CuTe，部分 family 另有 `cutlass/`）分 backend。多个
+backend 是平级对照实现，不做自动 dispatch：选错 backend 会报错，不会被悄悄换成
+另一个。
 
 ```bash
-uv run python operators/attention/test.py        # 124 项三 backend 对拍
+uv run python operators/mini_flash_attention/test.py        # 124 项三 backend 对拍
 uv run python operators/fused_quant/test.py      # 448 项，含量化边界与 CUDA graph
-uv run python operators/attention/benchmark.py   # 微基准（先跑 build.sh 预编译）
+uv run python operators/fused_quant/quant_test.py      # 独立 per-token 量化三 backend 对拍
+uv run python operators/w4a16/test.py            # W4A16 pytorch/triton 对拍
+uv run python operators/mini_flash_attention/benchmark.py   # 微基准（先跑 build.sh 预编译）
 ```
+
+`operators/gemm/`、`operators/w4a16/` 的 CUDA/CUTLASS backend 与 `operators/kv_cache/`
+的 CUDA backend（须复现 `PagedEviction` 依赖的 `score_sum` 统计）仍在推进中。
 
 CUDA backend 是**可选**能力：默认安装与 CPU CI 都不编译它，extension 在第一次调用
 kernel 时才构建。attention 的 CuTe 核需要 CUTLASS——用 `CUTLASS_DIR` 指向本地 CUTLASS，
@@ -65,18 +66,21 @@ kernel 时才构建。attention 的 CuTe 核需要 CUTLASS——用 `CUTLASS_DIR
 
 ```bash
 export CUTLASS_DIR=/path/to/cutlass
-./operators/attention/cuda/build.sh              # 显式预编译，避免把 nvcc 计入基准
-uv run python operators/attention/test.py --backends pytorch,triton   # 无 CUTLASS 时
+./operators/mini_flash_attention/cuda/build.sh              # 显式预编译，避免把 nvcc 计入基准
+uv run python operators/mini_flash_attention/test.py --backends pytorch,triton   # 无 CUTLASS 时
 ```
 
 设计与迁移边界见
-[`docs/superpowers/specs/2026-08-12-operators-extraction-design.md`](docs/superpowers/specs/2026-08-12-operators-extraction-design.md)。
+[`docs/superpowers/specs/2026-08-12-operators-extraction-design.md`](docs/superpowers/specs/2026-08-12-operators-extraction-design.md)
+（attention/fused_quant 首批迁移）与
+[`docs/superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md`](docs/superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md)
+（GEMM/quant/W4A16/KV cache 全量迁移，本节其余内容对应此轮）。
 
 ## 测试与 CI
 
 ```bash
-uv run pytest tests -q -m "not gpu"    # CPU 快回归，579 条，约 10s
-uv run pytest tests -q                 # 全量 821 条，需要 CUDA
+uv run pytest tests -q -m "not gpu"    # CPU 快回归，578 条，约 10s
+uv run pytest tests -q                 # 全量 817 条，需要 CUDA
 ```
 
 `tests/` 验证的是引擎接线；单个算子的三 backend 对拍与微基准在
@@ -109,13 +113,11 @@ from myvllm import LLM
 llm = LLM(
     "/home/wangjinxi/huggingface/Qwen3-4B-gptq-w4a16",
     quantization="w4a16",
-    w4a16_backend="marlin",
 )
 ```
 
-`marlin` 是默认后端；`triton` 是项目内核，便于 AI Infra 开发和调试。Marlin 使用
-`RedHatAI/quantization` 固定提交中与 Torch 2.10/CUDA 12.8 匹配的预编译内核，
-适合作为性能部署后端。需要研究项目内核时，把 `w4a16_backend` 改为 `"triton"`。
+W4A16 唯一 backend 是项目内 Triton 实现，不再有后端选择开关；此前依赖 HF Kernel Hub
+预编译内核的 Marlin 后端已删除（不是本仓库自研实现，也不体现本项目的算子设计）。
 
 ## W8A8 SmoothQuant 精度对比
 

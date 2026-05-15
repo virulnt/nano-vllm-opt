@@ -19,7 +19,6 @@ from myvllm.engine.kv_layout import (
 )
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import rejection_verify
-from myvllm.kernels.w4a16 import set_w4a16_backend
 from myvllm.layers.linear import (
     set_quant_mode,
     set_w8a8_path_metrics,
@@ -93,7 +92,6 @@ class ModelRunner:
         self._init_distributed()
         set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
         set_quant_mode(config.quantization)
-        set_w4a16_backend(config.w4a16_backend)
         self.w8a8_path_metrics = (
             new_w8a8_path_metrics(torch.device("cuda", rank))
             if config.quantization == "w8a8"

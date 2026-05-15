@@ -15,12 +15,12 @@ from myvllm.engine.kv_backend import (
     get_kv_backend,
     set_kv_backend,
 )
-from myvllm.kernels.int8_kv_reference import (
+from myvllm.layers.attention import Attention
+from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,
     paged_prefill_attention_int8_reference,
     scatter_int8_reference,
 )
-from myvllm.layers.attention import Attention
 from myvllm.utils.context import reset_context, set_context
 
 
@@ -159,7 +159,7 @@ def test_reference_backend_regular_prefill_uses_fresh_high_precision_kv(dtype):
         cu_seqlens_k=torch.tensor([0, 3], dtype=torch.int32),
         max_seqlen_q=3,
     )
-    from operators.attention.pytorch import varlen_attention_ref
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
     out = TorchReferenceKVBackend().prefill(q, k, v, storage, metadata, 0.125)
     expected = varlen_attention_ref(
@@ -348,7 +348,7 @@ def test_cuda_backend_regular_prefill_keeps_attention_on_fresh_kv(dtype):
         cu_seqlens_k=torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
         max_seqlen_q=5,
     )
-    from operators.attention.pytorch import varlen_attention_ref
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
     actual = CudaInt8KVBackend().prefill(q, k, v, storage, metadata, 0.125)
     expected = varlen_attention_ref(

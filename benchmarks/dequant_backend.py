@@ -12,9 +12,9 @@ FP16 KV，丙档在 kernel tile 内反量化。两档之差因此干净地归因
 import torch
 
 from myvllm.engine.kv_backend import CudaInt8KVBackend, KVCacheStorage, _has_storage
-from myvllm.kernels.dequant_kv import dequantize_paged_kv
-from operators.attention.triton.decode import paged_decode_triton
-from operators.attention.triton.prefill import paged_prefill_triton, varlen_prefill_triton
+from operators.mini_flash_attention.triton.decode import paged_decode_triton
+from operators.kv_cache.triton import dequantize_paged_kv
+from operators.mini_flash_attention.triton.prefill import paged_prefill_triton, varlen_prefill_triton
 from myvllm.utils.context import Context
 
 

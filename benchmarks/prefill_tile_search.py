@@ -1,7 +1,7 @@
 """paged prefill tile 配置网格搜索（block_size=16 专用）。
 
 block_size 从 256 降到 16 后，BN 从固定 64 变为 16，tile 形状变化，原先为 BN=64
-搜索的 warps/stages 组合不能沿用（见 myvllm/kernels/triton_prefill.py 顶部注释）。
+搜索的 warps/stages 组合不能沿用（见 operators/mini_flash_attention/triton/prefill.py 顶部注释）。
 本脚本在 BN=16 固定的前提下扫 BM×num_warps×num_stages，用 Qwen3-4B 的
 nq=32/nkv=8/hd=128 形状，分别对 FP16 与 INT8 两条 paged prefill 路径选优。
 
@@ -13,7 +13,7 @@ import time
 import torch
 import triton
 
-from operators.attention.triton.prefill import _varlen_prefill_kernel
+from operators.mini_flash_attention.triton.prefill import _varlen_prefill_kernel
 
 NUM_Q_HEADS = 32
 NUM_KV_HEADS = 8

@@ -8,8 +8,9 @@ import pytest
 import torch
 
 from myvllm.engine.model_runner import first_write_blocks
-from myvllm.kernels.int8_kv_reference import scatter_int8_reference
-from myvllm.kernels.store_kvcache_int8 import SCORE_EPS, quantize_and_scatter_int8
+from operators.kv_cache.pytorch import scatter_int8_reference
+from operators.kv_cache.triton import quantize_and_scatter_int8
+from operators.kv_cache.triton.store_int8 import SCORE_EPS
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 256

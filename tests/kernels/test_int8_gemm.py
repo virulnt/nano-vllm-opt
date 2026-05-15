@@ -14,13 +14,9 @@ import torch
 import torch.nn.functional as F
 import pytest
 
-from myvllm.kernels.triton_int8_gemm import (
-    M_BUCKET_CAP,
-    _int8_gemm_kernel,
-    int8_gemm,
-    m_bucket,
-    reference_int8_gemm,
-)
+from operators.gemm.pytorch import reference_int8_gemm
+from operators.gemm.triton import M_BUCKET_CAP, int8_gemm, m_bucket
+from operators.gemm.triton.kernel import _int8_gemm_kernel
 
 
 def _quant_rows(x):

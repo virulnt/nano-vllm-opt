@@ -5,22 +5,21 @@ from typing import Protocol
 
 import torch
 
-from myvllm.kernels.int8_kv_reference import (
-    paged_attention_int8_reference,
-    paged_prefill_attention_int8_reference,
-    scatter_int8_reference,
-)
-from myvllm.kernels.store_kvcache import store_kvcache
-from myvllm.kernels.store_kvcache_int8 import quantize_and_scatter_int8
 from myvllm.utils.context import Context
-from operators.attention.pytorch import varlen_attention_ref
-from operators.attention.triton.decode import paged_decode_triton
-from operators.attention.triton.paged_decode_int8 import paged_decode_int8
-from operators.attention.triton.prefill import (
+from operators.mini_flash_attention.pytorch import varlen_attention_ref
+from operators.mini_flash_attention.triton.decode import paged_decode_triton
+from operators.mini_flash_attention.triton.paged_decode_int8 import paged_decode_int8
+from operators.mini_flash_attention.triton.prefill import (
     paged_prefill_int8_triton,
     paged_prefill_triton,
     varlen_prefill_triton,
 )
+from operators.kv_cache.pytorch import (
+    paged_attention_int8_reference,
+    paged_prefill_attention_int8_reference,
+    scatter_int8_reference,
+)
+from operators.kv_cache.triton import quantize_and_scatter_int8, store_kvcache
 
 
 @dataclass(slots=True)

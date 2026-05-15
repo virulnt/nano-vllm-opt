@@ -1,6 +1,6 @@
 """native CUDA producer-fused quantization backend 的加载与包装。
 
-与 `operators.attention.cuda` 同一套约束：import 不编译、缺 CUDA 显式报错、不静默
+与 `operators.mini_flash_attention.cuda` 同一套约束：import 不编译、缺 CUDA 显式报错、不静默
 fallback 到 Triton。区别是这里不依赖 CUTLASS，只用 CUDA runtime 与 ATen，所以构建快得多。
 """
 
@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 __all__ = [
+    "quant_per_token",
     "rmsnorm_quantized",
     "silu_and_mul_quantized",
     "load_extension",
@@ -45,6 +46,7 @@ def load_extension(verbose: bool = False):
             name=_EXTENSION_NAME,
             sources=[
                 str(_CSRC_DIR / "bindings.cpp"),
+                str(_CSRC_DIR / "quant_per_token.cu"),
                 str(_CSRC_DIR / "rmsnorm_quant.cu"),
                 str(_CSRC_DIR / "silu_mul_quant.cu"),
             ],
@@ -62,6 +64,11 @@ def load_extension(verbose: bool = False):
             verbose=verbose,
         )
         return _ext
+
+
+def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """量化已物化的 FP16/BF16 激活为 per-token 对称 INT8。"""
+    return tuple(load_extension().quant_per_token(x))
 
 
 def rmsnorm_quantized(
