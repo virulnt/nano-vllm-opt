@@ -1,6 +1,7 @@
 # nano-vllm-opt
 
 [![CI](https://github.com/wangjinxi0814/nano-vllm-opt/actions/workflows/ci.yml/badge.svg)](https://github.com/wangjinxi0814/nano-vllm-opt/actions/workflows/ci.yml)
+[![文档 OpenWiki](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-OpenWiki-1A6FB5)](openwiki/quickstart.md)
 
 在 RTX 4070 SUPER 12 GB 上面向 Qwen3-4B 的三项核心优化：
 
@@ -9,10 +10,22 @@
 3. page 级 KV cache 驱逐。
 
 PD 解耦、OpenAI API、N-gram 投机解码、W4A16/Marlin 与 mixed-batch 作为补充能力保留，
-不计入三项核心优化。总体架构与阅读导航见
-[`docs/architecture.md`](docs/architecture.md)，完整边界、实测证据与未覆盖项见
-[`docs/project-design-report.md`](docs/project-design-report.md)；三项核心优化的独立设计契约见
-[`docs/rfcs/`](docs/rfcs/README.md)。
+不计入三项核心优化。
+
+## 文档
+
+代码导航、架构边界与不变式由仓库内的 OpenWiki 承载（`openwiki/`，AI 生成，用
+`openwiki --update` 在本地手动更新，最近一次更新对应的 commit 见
+`openwiki/.last-update.json`）：
+
+- [导航与任务路由](openwiki/quickstart.md)——想改什么 → 先读哪页 → 跑哪个测试
+- [架构与能力边界](openwiki/architecture/overview.md)——组件、主运行链路、能力归属
+- [W8A8 工件与执行](openwiki/quantization/w8a8.md) ·
+  [分页 KV Cache](openwiki/architecture/kv-cache.md) ·
+  [算子与内核](openwiki/kernels/operators.md)
+
+wiki 描述的是代码现状；本 README 与 [`results/`](results/) 下的报告是实测证据，
+两者对数值结论不一致时以 `results/` 为准。
 
 ## 环境同步
 
@@ -67,7 +80,7 @@ uv run pytest tests -q                 # 全量 821 条，需要 CUDA
 ```
 
 `tests/` 验证的是引擎接线；单个算子的三 backend 对拍与微基准在
-[`operators/`](#独立算子-operators) 下有各自的入口。
+[`operators/`](#独立算子operators) 下有各自的入口。
 
 `gpu` marker 由 `tests/conftest.py` 的收集钩子兑现：无 CUDA 时自动跳过，因此同一条
 `pytest tests -q` 在有卡和无卡机器上都不会失败，只是覆盖面不同。
