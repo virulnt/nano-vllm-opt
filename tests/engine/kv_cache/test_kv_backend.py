@@ -431,6 +431,7 @@ def test_cuda_backend_decode_dispatches_to_fused_kernel(monkeypatch):
         slot_mapping=torch.tensor([0], dtype=torch.int32, device="cuda"),
         block_tables=torch.tensor([[0]], dtype=torch.int32, device="cuda"),
         context_lens=torch.tensor([1], dtype=torch.int32, device="cuda"),
+        max_seqlen_k=8192,
     )
     sentinel = torch.randn_like(q)
     calls = []
@@ -449,3 +450,4 @@ def test_cuda_backend_decode_dispatches_to_fused_kernel(monkeypatch):
     assert calls[0][0][1] is storage.k_cache
     assert calls[0][0][3] is storage.k_qparams
     assert calls[0][1]["scale"] == 0.125
+    assert calls[0][1]["max_context_len"] == 8192

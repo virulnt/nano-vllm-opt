@@ -1,4 +1,4 @@
-"""非 split-K 的融合 INT8 paged decode attention。"""
+"""融合 asymmetric-uint8 paged decode attention，含显式 split-K 路由。"""
 
 import torch
 import triton
@@ -9,6 +9,12 @@ import triton.language as tl
 # （见 triton_prefill.INT8_NUM_WARPS 的注释）。本值的扫描结果记在
 # tests/kernels/test_paged_decode_int8.py::test_decode_num_warps_is_tuned 的注释里。
 DECODE_NUM_WARPS = 4
+
+# 延迟到常量定义之后导入，split-K 模块复用同一 launch 配置而不形成循环初始化。
+from .paged_decode_int8_splitk import (  # noqa: E402
+    auto_int8_decode_num_splits,
+    paged_decode_int8_splitk,
+)
 
 
 @triton.jit
@@ -152,8 +158,17 @@ def paged_decode_int8(
     block_tables: torch.Tensor,
     context_lens: torch.Tensor,
     scale: float | None = None,
+    *,
+    max_context_len: int | None = None,
+    num_splits: int | None = None,
 ) -> torch.Tensor:
-    """在 kernel tile 内反量化 INT8 K/V 并完成 paged decode。"""
+    """在 tile 内反量化 INT8 K/V 并完成 paged decode。
+
+    ``max_context_len`` 是 runner 已知的 host-side batch 元数据。提供它时，默认
+    路由会在长上下文、CTA 数不足的 eager decode 上选择 split-K；不提供时固定
+    single-kernel，避免为设备 ``context_lens`` 做 host 同步。传入
+    ``num_splits`` 可强制某一路径用于可复现 benchmark 或 CUDA graph capture。
+    """
     tensors = (
         k_cache,
         v_cache,
@@ -211,8 +226,37 @@ def paged_decode_int8(
     block_n = min(64, block_size)
     if block_size % block_n:
         raise ValueError("block_size 必须能被 decode tile 整除")
+    if max_context_len is not None and max_context_len < 1:
+        raise ValueError("max_context_len 必须为正整数")
+    if num_splits is not None and num_splits < 1:
+        raise ValueError("num_splits 必须 >= 1")
     if scale is None:
         scale = head_dim**-0.5
+
+    # Never derive this from context_lens.max().item(): that would synchronize
+    # every layer and is illegal while CUDA graph capture is active.
+    if num_splits is None:
+        num_splits = (
+            auto_int8_decode_num_splits(max_context_len, num_q_heads, batch)
+            if max_context_len is not None
+            else 1
+        )
+    if num_splits > 1:
+        if max_context_len is None:
+            raise ValueError("split-K decode 需要 runner 提供 max_context_len")
+        return paged_decode_int8_splitk(
+            q,
+            k_cache,
+            v_cache,
+            k_qparams,
+            v_qparams,
+            block_tables,
+            context_lens,
+            max_context_len=max_context_len,
+            num_splits=num_splits,
+            scale=scale,
+        )
+
     output = torch.empty_like(q)
     _paged_decode_int8_kernel[(batch, num_q_heads)](
         q,

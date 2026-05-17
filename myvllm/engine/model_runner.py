@@ -438,6 +438,9 @@ class ModelRunner:
         self._reset_block_scores(reset_blocks)
         set_context(
             False,
+            # Keep this host-known maximum with the decode metadata so INT8
+            # attention can route split-K without synchronizing context_lens.
+            max_seqlen_k=max(context_lens),
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,

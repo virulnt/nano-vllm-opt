@@ -4,9 +4,13 @@
     ./operators/fused_quant/cuda/build.sh        # 先预编译
     uv run python operators/fused_quant/benchmark.py
 
-对照的关键不是"三个 backend 谁快"，而是**融合 vs 不融合**：非融合链要把 FP 激活写回
-全局内存再读一遍做量化，融合核省掉的正是这一趟往返。所以每组 shape 都同时给出
-`producer FP 输出 + 独立 per-token A8` 的非融合基线。
+对照分三档，不能把朴素 PyTorch chain 的多次 launch/中间张量全算成 fusion 收益：
+
+A. `naive-pytorch`：与高层 PyTorch chain 和历史数字对照；
+B. `two-kernel-triton`：独立优化的 producer + standalone optimized per-token A8；
+C. `fused-*`：producer 直接生成 A8。
+
+真正的 fusion gain 只能比较 C vs B；C vs A 只表示相对朴素 PyTorch chain 的收益。
 
 ``--plot`` 按算子（RMSNorm / SiLU-and-Mul）分面画延迟折线图，渲染逻辑在
 `operators._harness.plot_benchmark`（全部 operator 的 benchmark.py 共用一份）。两个
@@ -32,7 +36,10 @@ from operators._harness import (  # noqa: E402
     add_plot_arg, make_arg_parser, plot_benchmark, print_manifest, selected, time_op,
 )
 from operators.fused_quant.triton import (  # noqa: E402
+    quant_per_token as quant_per_token_triton,
+    rmsnorm as rmsnorm_standalone_triton,
     rmsnorm_quantized as rmsnorm_triton,
+    silu_and_mul as silu_standalone_triton,
     silu_and_mul_quantized as silu_triton,
 )
 
@@ -54,13 +61,8 @@ def _row(records: list[dict], op: str, backend: str, m: int, stats: dict[str, fl
     records.append({"op": op, "backend": backend, "M": m, "ms": stats["median_ms"]})
 
 
-def _unfused_quant(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """非融合基线的量化段：对已经落在全局内存里的 FP 激活做 per-token A8。
-
-    刻意用朴素的 PyTorch 实现而不是独立 `quant_per_token` 版本：这里要衡量的是
-    "多一趟全局内存往返"的代价，换成另一个高度优化的 kernel 会把这笔开销掩掉，
-    对照就失去意义。
-    """
+def _naive_quant(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A 档：朴素 PyTorch quant，只用于与历史高层链对照。"""
     y_f32 = y.float()
     absmax = y_f32.abs().amax(dim=-1)
     scale = torch.where(absmax == 0, torch.ones_like(absmax), absmax / 127.0)
@@ -68,17 +70,32 @@ def _unfused_quant(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, scale
 
 
-def _unfused_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float):
+def _naive_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float):
     variance = (x.float() * x.float()).mean(dim=-1, keepdim=True)
     y = (x.float() * torch.rsqrt(variance + eps) * w.float()).to(x.dtype)
-    return _unfused_quant(y)
+    return _naive_quant(y)
 
 
-def _unfused_silu(x: torch.Tensor):
+def _naive_silu(x: torch.Tensor):
     k = x.shape[-1] // 2
     gate, up = x[..., :k].float(), x[..., k:].float()
     y = (gate * torch.sigmoid(gate) * up).to(x.dtype)
-    return _unfused_quant(y)
+    return _naive_quant(y)
+
+
+def _fair_rmsnorm(
+    x: torch.Tensor, w: torch.Tensor, eps: float, residual: torch.Tensor | None = None
+):
+    """B 档：两个独立优化 kernel，强制 FP producer 输出先落 HBM。"""
+    output = rmsnorm_standalone_triton(x, w, eps, residual)
+    if residual is not None:
+        output, _ = output
+    return quant_per_token_triton(output)
+
+
+def _fair_silu(x: torch.Tensor):
+    """B 档：optimized SiLU-and-Mul 写 FP，再由 standalone A8 kernel 读取。"""
+    return quant_per_token_triton(silu_standalone_triton(x))
 
 
 def bench_rmsnorm(records: list[dict], backends: set[str], warmup: int, repeat: int) -> None:
@@ -89,20 +106,25 @@ def bench_rmsnorm(records: list[dict], backends: set[str], warmup: int, repeat: 
         res = torch.randn(m, RMSNORM_K, device=DEV, dtype=DTYPE)
 
         if "triton" in backends:
-            _row(records, "rmsnorm", "triton", m,
+            _row(records, "rmsnorm", "fused-triton", m,
                 time_op(lambda: rmsnorm_triton(x, w, 1e-6), warmup, repeat))
-            _row(records, "rmsnorm", "triton+res", m,
+            _row(records, "rmsnorm", "fused-triton+res", m,
                 time_op(lambda: rmsnorm_triton(x, w, 1e-6, res), warmup, repeat))
         if "cuda" in backends:
             from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_cuda
 
-            _row(records, "rmsnorm", "cuda", m,
+            _row(records, "rmsnorm", "fused-cuda", m,
                 time_op(lambda: rmsnorm_cuda(x, w, 1e-6), warmup, repeat))
-            _row(records, "rmsnorm", "cuda+res", m,
+            _row(records, "rmsnorm", "fused-cuda+res", m,
                 time_op(lambda: rmsnorm_cuda(x, w, 1e-6, res), warmup, repeat))
+        if "triton" in backends:
+            _row(records, "rmsnorm", "two-kernel-triton", m,
+                time_op(lambda: _fair_rmsnorm(x, w, 1e-6), warmup, repeat))
+            _row(records, "rmsnorm", "two-kernel-triton+res", m,
+                time_op(lambda: _fair_rmsnorm(x, w, 1e-6, res), warmup, repeat))
         if "pytorch" in backends:
-            _row(records, "rmsnorm", "unfused", m,
-                time_op(lambda: _unfused_rmsnorm(x, w, 1e-6), warmup, repeat))
+            _row(records, "rmsnorm", "naive-pytorch", m,
+                time_op(lambda: _naive_rmsnorm(x, w, 1e-6), warmup, repeat))
 
 
 def bench_silu(records: list[dict], backends: set[str], warmup: int, repeat: int) -> None:
@@ -111,13 +133,17 @@ def bench_silu(records: list[dict], backends: set[str], warmup: int, repeat: int
         x = torch.randn(m, 2 * SILU_K, device=DEV, dtype=DTYPE)
 
         if "triton" in backends:
-            _row(records, "silu", "triton", m, time_op(lambda: silu_triton(x), warmup, repeat))
+            _row(records, "silu", "fused-triton", m, time_op(lambda: silu_triton(x), warmup, repeat))
         if "cuda" in backends:
             from operators.fused_quant.cuda import silu_and_mul_quantized as silu_cuda
 
-            _row(records, "silu", "cuda", m, time_op(lambda: silu_cuda(x), warmup, repeat))
+            _row(records, "silu", "fused-cuda", m, time_op(lambda: silu_cuda(x), warmup, repeat))
+        if "triton" in backends:
+            _row(records, "silu", "two-kernel-triton", m,
+                time_op(lambda: _fair_silu(x), warmup, repeat))
         if "pytorch" in backends:
-            _row(records, "silu", "unfused", m, time_op(lambda: _unfused_silu(x), warmup, repeat))
+            _row(records, "silu", "naive-pytorch", m,
+                time_op(lambda: _naive_silu(x), warmup, repeat))
 
 
 def main() -> int:

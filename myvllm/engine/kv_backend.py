@@ -351,6 +351,9 @@ class CudaInt8KVBackend:
             metadata.block_tables,
             metadata.context_lens,
             scale=softmax_scale,
+            # Decode scheduler already knows this host integer.  Passing it
+            # avoids a per-layer device→host sync merely to choose split-K.
+            max_context_len=getattr(metadata, "max_seqlen_k", 0) or None,
         )
 
 
