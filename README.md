@@ -22,7 +22,7 @@ PD 解耦、OpenAI API、N-gram 投机解码、W4A16 与 mixed-batch 作为补�
 - [架构与能力边界](openwiki/architecture/overview.md)——组件、主运行链路、能力归属
 - [W8A8 工件与执行](openwiki/quantization/w8a8.md) ·
   [分页 KV Cache](openwiki/architecture/kv-cache.md) ·
-  [算子与内核](openwiki/kernels/operators.md)
+  [算子](openwiki/operators/overview.md)
 
 wiki 描述的是代码现状；本 README 与 [`results/`](results/) 下的报告是实测证据，
 两者对数值结论不一致时以 `results/` 为准。

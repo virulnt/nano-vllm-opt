@@ -17,7 +17,7 @@ tags: [architecture, inference, w8a8, kv-cache]
 |---|---|---|
 | 调度和前缀复用 | `Scheduler`、`BlockManager`、`Sequence` 负责本仓库的接线、INT8 适配和驱逐协同 | 前缀链式哈希、引用计数、空闲队列来自 nano-vLLM 的既有设计；不是本项目原创 |
 | W8A8 | 仅 `compressed-tensors` 的 `int-quantized` 工件可走正式 `quantization="w8a8"` 路径；见 [W8A8 工件与执行](../quantization/w8a8.md) | `rtn.py`、`smoothquant.py` 和在线 `int8` 不能替代该生产血缘 |
-| 注意力/融合量化 | 引擎导入 `operators.attention.triton`；producer 融合量化来自 `operators.fused_quant.triton` | PyTorch 是 oracle；CUDA、Triton、PyTorch 三后端平级，绝无自动后端择优 |
+| 注意力/融合量化 | 引擎导入 `operators.mini_flash_attention.triton`；producer 融合量化来自 `operators.fused_quant.triton` | PyTorch 是 oracle；CUDA、Triton、PyTorch 三后端平级，绝无自动后端择优 |
 | INT8 KV | `uint8` payload 与逐 token、逐 KV head 的 qparams 分页绑定，Triton consumer 读取 | 不是一般“int8 tensor”缓存，也不支持用 FlashAttention 读取 INT8 KV |
 | PD 与投机 | N-gram 已接入；PD 是双 worker 原型；EAGLE-3 只有 Stage A | EAGLE-3 不可经 `Scheduler` 运行；PD 不共享主引擎的 prefix cache/BlockManager |
 | 外部组件 | FlashAttention 仅对照后端；llm-compressor 生产量化工件；Marlin 是可选 W4A16 后端 | 不应把外部库、上游 vLLM/nano-vLLM、EAGLE/SGLang 的能力归功本仓库 |
@@ -46,7 +46,7 @@ flowchart TD
 2. **INT8 KV 是在线 asymmetric `uint8`。** 每个 token、每个 KV head 都有同位置 `[scale, zero]`，生命周期与物理 block 一致，绝不能把 scale/zero 脱离 payload 复用；详见[分页 KV Cache](kv-cache.md)。
 3. **`kvcache_block_size` 不是普通调参。** 默认 16，且必须为不小于 16 的 2 的幂；这是 Triton tile/warp 对齐以及布局、slot 映射、驱逐闭块判定共同依赖的硬约束。详见[引擎执行与调度](engine.md)。
 4. **禁止 silent fallback。** 未注册模型、未知量化/KV/注意力后端、缺失 FlashAttention、非法工件和 EAGLE-3 调度均显式报错。W8A8 profile 非严格不兼容是唯一受控降级：禁用 producer fusion 并发 `W8A8_DISPATCH` 结构化 warning；严格模式直接失败。算子不自动选择后端。
-5. **评测口径必须指明路径。** fresh PPL 不读取 INT8 KV；只有 chunked 路径会消费分页量化 KV。性能、精度、抽样与环境口径见[质量评测协议](../operations/evaluation.md)和[性能实验](../operations/benchmarks.md)。
+5. **评测口径必须指明路径。** fresh PPL 不读取 INT8 KV；只有 chunked 路径会消费分页量化 KV。性能、精度、抽样与环境口径见[质量评测协议](../profiling/evaluation.md)和[性能实验](../profiling/benchmarks.md)。
 
 ## 页面导航
 
@@ -54,7 +54,7 @@ flowchart TD
 - [分页 KV Cache](kv-cache.md)：布局、backend、前缀复用、驱逐、物理生命周期。
 - [W8A8 工件与执行](../quantization/w8a8.md)：唯一生产量化路径与 profile。
 - [模型层与加载](../model/layers.md)：Qwen3/Llama、TP Linear、attention 与采样。
-- [算子与内核](../kernels/operators.md)：Triton 接线、oracle、GEMM、KV 写入和 W4A16。
+- [算子](../operators/overview.md)：Triton 接线、oracle、GEMM、KV 写入和 W4A16。
 - [异步、投机、PD](../engine/async.md)：附加运行模型的边界。
 
 ## 验证
