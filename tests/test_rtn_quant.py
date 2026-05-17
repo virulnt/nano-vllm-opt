@@ -19,7 +19,7 @@ from myvllm.quant.rtn import (
     GPTQ_ZERO_POINT,
     GPTQ_V1_STORED_ZERO,
     PACK_FACTOR,
-    dequant_gptq,
+    dequant_gptq_sym,
     make_g_idx,
     make_qzeros_v1_sym,
     pack_int4_gptq,
@@ -66,7 +66,7 @@ def test_quantize_dequantize_error_matches_theory(n, k):
     assert scales.shape == (k // g_size, n) and scales.dtype == torch.float16
     assert int(q.min()) >= 0 and int(q.max()) <= 15
 
-    dq = dequant_gptq(pack_int4_gptq(q), scales, g_size)
+    dq = dequant_gptq_sym(pack_int4_gptq(q), scales, g_size)
     assert dq.shape == (n, k)
     rel = (dq.float() - w).norm() / w.norm()
     assert 0.08 < rel < 0.15, f"相对误差 {rel:.4f} 偏离 4bit 理论值 0.118"
@@ -98,6 +98,8 @@ def test_make_qzeros_and_g_idx():
 # 的默认输出（FORMAT.GPTQ，即 v1）一致——这一点不当默认前提，由下面的第零层显式断言。
 
 REF_CKPT = os.path.expanduser("~/huggingface/Qwen3-4B-gptq-w4a16")
+# 我们自己的产物，由 scripts/rtn_quant.py 生成
+RTN_CKPT = os.path.expanduser("~/huggingface/Qwen3-4B-rtn-w4a16")
 REF_G_SIZE = 128
 # 挑三层覆盖不同形状：方阵、GQA 的窄输出、MLP 的宽输入
 REF_LAYERS = [
@@ -109,22 +111,25 @@ REF_LAYERS = [
 needs_ref = pytest.mark.skipif(
     not os.path.isdir(REF_CKPT), reason=f"缺参照 checkpoint {REF_CKPT}"
 )
+needs_rtn = pytest.mark.skipif(
+    not os.path.isdir(RTN_CKPT), reason=f"缺 RTN 产物 {RTN_CKPT}"
+)
 
 
-def _load_ref_layer(name: str) -> dict[str, torch.Tensor]:
-    """从参照 checkpoint 读一层的四个张量。"""
+def _load_ref_layer(name: str, ckpt: str = REF_CKPT) -> dict[str, torch.Tensor]:
+    """从 checkpoint 读一层的四个张量。"""
     from glob import glob
 
     from safetensors import safe_open
 
     want = {f"{name}.{s}" for s in ("qweight", "scales", "qzeros", "g_idx")}
     out: dict[str, torch.Tensor] = {}
-    for shard in sorted(glob(os.path.join(REF_CKPT, "*.safetensors"))):
+    for shard in sorted(glob(os.path.join(ckpt, "*.safetensors"))):
         with safe_open(shard, "pt", "cpu") as f:
             for key in f.keys():
                 if key in want:
                     out[key.rsplit(".", 1)[1]] = f.get_tensor(key)
-    assert want == {f"{name}.{s}" for s in out}, f"{name} 在参照 checkpoint 里不完整"
+    assert want == {f"{name}.{s}" for s in out}, f"{name} 在 {ckpt} 里不完整"
     return out
 
 
@@ -139,16 +144,35 @@ def _unpack_qzeros_along_n(qzeros: torch.Tensor) -> torch.Tensor:
     return z.reshape(rows, packed_n * PACK_FACTOR)
 
 
-@needs_ref
-def test_ref_checkpoint_is_gptq_v1_sym():
-    """第零层：参照 checkpoint 必须符合 v1 对称格式，后三层才有意义。"""
-    with open(os.path.join(REF_CKPT, "quantize_config.json")) as f:
+@pytest.mark.parametrize(
+    "ckpt",
+    [
+        pytest.param(REF_CKPT, marks=needs_ref, id="gptq-ref"),
+        pytest.param(RTN_CKPT, marks=needs_rtn, id="rtn-ours"),
+    ],
+)
+def test_checkpoint_is_gptq_v1_sym(ckpt):
+    """第零层：checkpoint 必须符合 v1 对称格式。
+
+    两个都验：参照物过了，后面几层拿它当基准才有意义；我们自己的产物过了，才说明
+    量化脚本落盘的东西和函数级测试验的是同一种格式——之前这一层只盯着参照物，
+    产物本身（形状、g_idx、配置文件）是没有任何断言的。
+    """
+    with open(os.path.join(ckpt, "quantize_config.json")) as f:
         cfg = json.load(f)
-    assert cfg["checkpoint_format"] == "gptq", "参照物不是 v1 格式"
+    assert cfg["checkpoint_format"] == "gptq", f"{ckpt} 不是 v1 格式"
     assert cfg["bits"] == 4 and cfg["group_size"] == REF_G_SIZE
     assert cfg["sym"] is True and cfg["desc_act"] is False
 
-    t = _load_ref_layer(REF_LAYERS[0])
+    # 量化配置要落两处：GPTQModel 认 quantize_config.json，transformers 只认
+    # config.json 里的这个字段，缺了就会把模型当 fp16 加载
+    with open(os.path.join(ckpt, "config.json")) as f:
+        model_cfg = json.load(f)
+    assert model_cfg.get("quantization_config") == cfg, (
+        f"{ckpt} 的 config.json 缺 quantization_config 或与 quantize_config.json 不一致"
+    )
+
+    t = _load_ref_layer(REF_LAYERS[0], ckpt)
     k = t["qweight"].shape[0] * PACK_FACTOR
     n = t["qweight"].shape[1]
     assert t["scales"].shape == (k // REF_G_SIZE, n)
@@ -186,7 +210,7 @@ def test_ref_checkpoint_dequant_matches_v1_formula(layer):
     zeros = (_unpack_qzeros_along_n(t["qzeros"]) + 1).to(torch.float32)  # v1 +1 还原
     ref = t["scales"].float()[g_idx] * (q - zeros[g_idx])          # (K, N)
 
-    ours = dequant_gptq(t["qweight"], t["scales"], REF_G_SIZE)    # (N, K) fp16
+    ours = dequant_gptq_sym(t["qweight"], t["scales"], REF_G_SIZE)    # (N, K) fp16
     # 两边都是 float32 下"先减后乘"，浮点结果应位相同
     assert torch.equal(ours, ref.t().contiguous().to(torch.float16))
 
@@ -229,10 +253,10 @@ def test_rtn_weight_error_has_correct_signature(layer):
     """
     w = _load_fp16_weight(layer)                                   # (N, K)
     q, scales = quantize_group_sym(w, REF_G_SIZE)
-    ours = dequant_gptq(pack_int4_gptq(q), scales, REF_G_SIZE).float()
+    ours = dequant_gptq_sym(pack_int4_gptq(q), scales, REF_G_SIZE).float()
 
     t = _load_ref_layer(layer)
-    theirs = dequant_gptq(t["qweight"], t["scales"], REF_G_SIZE).float()
+    theirs = dequant_gptq_sym(t["qweight"], t["scales"], REF_G_SIZE).float()
 
     norm = w.norm()
     rel_rtn = ((ours - w).norm() / norm).item()
@@ -287,7 +311,7 @@ def test_ref_dequant_matches_gptqmodel_torch_linear():
     except Exception as e:                      # 上游 API 漂移 → 跳过而非红
         pytest.skip(f"GPTQModel TorchLinear 参考路径不可用：{e}")
 
-    ours = dequant_gptq(t["qweight"], t["scales"], REF_G_SIZE)   # (N, K) fp16
+    ours = dequant_gptq_sym(t["qweight"], t["scales"], REF_G_SIZE)   # (N, K) fp16
     ref_nk = ref.float().t().contiguous()
     rel = (ours.float() - ref_nk).norm() / ref_nk.norm().clamp(min=1e-6)
     assert rel < 1e-3, f"与 TorchLinear 的相对误差 {rel:.2e} 过大"
