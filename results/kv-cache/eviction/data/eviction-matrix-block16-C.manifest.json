@@ -1,0 +1,52 @@
+{
+  "artifact_path": null,
+  "artifact_triple": null,
+  "benchmark_config": {
+    "benchmark": "eviction_matrix",
+    "budget": 2048,
+    "decode_tokens": null,
+    "lengths": [
+      4096
+    ],
+    "model": "/home/wangjinxi/huggingface/Qwen3-4B",
+    "modes": [
+      "full",
+      "sliding",
+      "sink_recent",
+      "paged"
+    ],
+    "scenario": "C"
+  },
+  "command": [
+    "/home/wangjinxi/Projects/nano-vllm-opt/benchmarks/eviction_matrix.py",
+    "--scenario",
+    "C",
+    "--lengths",
+    "4096",
+    "--budget",
+    "2048",
+    "--json",
+    "results/data/eviction-matrix-block16-C.json"
+  ],
+  "config_fingerprint": "0a4e47d1c78af2a411cceaf349aa35fca4ce6331303ea607088ceedf1a5972d9",
+  "created_at": "2026-07-29T12:26:44+00:00",
+  "cuda_version": "12.8",
+  "dataset_fingerprint": "",
+  "driver_version": "610.43.02",
+  "git_dirty_files": [
+    "CLAUDE.md",
+    "benchmarks/eviction_matrix.py",
+    "benchmarks/steploop.py",
+    "coding-log.md",
+    "mkdocs.yml",
+    "operations-log.md",
+    "tests/benchmarks/test_steploop.py"
+  ],
+  "git_revision": "b480aceb8498f22a74abfa566bcd2d6d89dccc21",
+  "gpu_name": "NVIDIA GeForce RTX 4070 SUPER",
+  "repeats": 0,
+  "seed": null,
+  "torch_version": "2.10.0+cu128",
+  "triton_version": "3.6.0",
+  "warmup": 0
+}

@@ -1,6 +1,6 @@
 # 阶段三收敛：前缀复用的 INT8 适配验证与冷/热首字延迟表
 
-> 对应 spec：`docs/superpowers/specs/2026-07-25-stage3-prefix-reuse-convergence.md`。
+> 对应 spec：`.superpowers/specs/2026-07-25-stage3-prefix-reuse-convergence.md`。
 > 硬件：RTX 4070 SUPER 12 GB；基座 Qwen3-4B（BF16）；W8A8 产物
 > `w8a8-community/llmc-a0.8`；INT8 KV 为在线 per-token-per-KV-head asymmetric uint8。
 > **环境口径**：本轮桌面会话常驻占用约 1.8 GB 显存（kwin/VS Code 等），与

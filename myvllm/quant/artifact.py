@@ -3,7 +3,7 @@
 只依赖标准库：不 import torch、不 import safetensors、不碰 CUDA。量化产物的协议层
 必须能在没有显卡的机器上被完整验证，也必须能在 loader/导出脚本之外被独立复用。
 
-设计取舍（与 `docs/superpowers/specs/2026-07-21-stage3-w8a8-activation-design.md` §5.3 一致）：
+设计取舍（与 `.superpowers/specs/2026-07-21-stage3-w8a8-activation-design.md` §5.3 一致）：
 
 * v0.1 的每个枚举字段只有唯一合法取值。宁可拒绝也不猜测：未知取值、未知字段、
   未知 format_version 一律 fail-fast，异常里带上期望值与实际值。

@@ -1,7 +1,7 @@
 """EAGLE-3 draft head（Stage A，非 engine 集成）。
 
 只覆盖 chain 模式（``top_k=1`` 贪心单链，官方树形算法的合法退化，见
-``docs/superpowers/specs/2026-07-30-eagle3-speculative-decoding-design.md``）。
+``.superpowers/specs/2026-07-30-eagle3-speculative-decoding-design.md``）。
 draft 自身的 K/V（``prime``/``forward_chain`` 的 ``kv_cache`` 参数）由调用方
 以普通 Python 局部变量持有、跨多次调用增量扩展，不接入 ``Sequence``/
 ``BlockManager`` 的分页生命周期，也不读写 ``myvllm.utils.context`` 的全局

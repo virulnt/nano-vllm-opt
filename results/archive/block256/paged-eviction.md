@@ -1,6 +1,6 @@
 # 阶段四结果：块级 PagedEviction（INT8 KV 场景适配）
 
-> 设计定稿：`docs/superpowers/specs/2026-07-25-stage4-paged-eviction-int8-design.md`。
+> 设计定稿：`.superpowers/specs/2026-07-25-stage4-paged-eviction-int8-design.md`。
 > 环境：RTX 4070 SUPER 12 GB（桌面共享显存）、Qwen3-4B BF16 权重（≈8 GB）、
 > INT8 KV（payload + 同页 qparams）、全部 eager、tp=1。
 > 本文所有绝对延迟高于 CUDA graph 部署值，对照组间比值才是结论。

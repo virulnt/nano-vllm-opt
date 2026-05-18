@@ -114,7 +114,7 @@ def op_eviction_matrix(req) -> dict:
         # 在同一 step 内封闭后立即驱逐（Runner.step 在 scheduler.postprocess
         # 之后同步执行），真实瞬时峰值只比预算多 1 块，+2 留 1 块安全余量，
         # 与 block_size 无关（不是"按 token 等价缩放"的量，见
-        # docs/superpowers/specs/2026-07-28-kvcache-block-size-16-design.md
+        # .superpowers/specs/2026-07-28-kvcache-block-size-16-design.md
         # §4.4 的更正说明——2026-07-28 曾误判为容量公式随 block_size 缩放不足，
         # 实测重新核实后确认真正问题在 TPOT 统计口径，见 benchmarks/steploop.py
         # 的 contaminated 过滤与 results/stage4-paged-eviction-block16.md 第五节）。

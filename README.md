@@ -71,9 +71,7 @@ uv run python operators/mini_flash_attention/test.py --backends pytorch,triton  
 ```
 
 设计与迁移边界见
-[`docs/superpowers/specs/2026-08-12-operators-extraction-design.md`](docs/superpowers/specs/2026-08-12-operators-extraction-design.md)
-（attention/fused_quant 首批迁移）与
-[`docs/superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md`](docs/superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md)
+[`.superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md`](.superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md)
 （GEMM/quant/W4A16/KV cache 全量迁移，本节其余内容对应此轮）。
 
 ## 测试与 CI
@@ -225,7 +223,9 @@ top-1 与 KL 中位数说明主体分布高度一致；该门禁定位为 kernel
 | W8A8 + INT8 KV | 60,416（**7.6×**）| ≥16K | 330.4 | 0.870（**100.0%**）| **1.00** |
 
 完整显存账、needle 长度×深度扫、eager vs CUDA graph 吞吐口径、kernel 融合说明与已知局限
-见 [`results/stage1-baseline.md`](results/stage1-baseline.md)、
-[`results/stage2-fused-attention.md`](results/stage2-fused-attention.md)。
+见 [`results/archive/block256/baseline.md`](results/archive/block256/baseline.md)、
+[`results/archive/block256/fused-attention.md`](results/archive/block256/fused-attention.md)——
+两份数据均为 `kvcache_block_size=256` 时代，block=16（当前默认）下尚未重跑，见
+[`results/README.md`](results/README.md) 的口径缺口说明。
 评测脚本：`scripts/eval_recovery.py`（GSM8K 组合列）、`benchmarks/needle_probe.py`（长上下文
 passkey）、`benchmarks/perf_matrix.py`（KV 容量/显存/吞吐）。

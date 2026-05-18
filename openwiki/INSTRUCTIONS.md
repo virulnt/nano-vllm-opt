@@ -12,13 +12,14 @@
    - `kvcache_block_size` 默认 16，合法值必须是 2 的幂且 >= 16，这是 Triton tile 对齐的硬约束，不是可自由调节的调度参数
    - 项目不允许 silent fallback：目标 kernel/量化格式/执行路径不可用时必须显式报错或由 Config 字段明确选择
    - 不要把 nano-vLLM 原有的前缀哈希、引用计数、空闲队列表述为本项目原创
+   - W4A16 只有项目内 Triton 实现（`operators/w4a16/triton/`，`myvllm/layers/linear.py` 硬导入并断言 tp=1）；Marlin 已整体删除，`pyproject.toml` 也没有 `marlin` extra，`Config` 中不存在 `w4a16_backend` 字段。现存的 `architecture/overview.md`「Marlin 是可选 W4A16 后端」与 `quantization/other-paths.md`「`w4a16_backend` 仅允许 `triton`/`marlin`」是过期口径，重新生成时必须纠正
 
 3. 事实源优先级（写文档时按此裁决冲突）
-   用户当前任务要求 > 已确认 feature spec（docs/superpowers/specs/，本地保留、未公开） > results/ 下的实测证据 > 当前代码/测试/配置 > README 与本 wiki 等说明文档
+   用户当前任务要求 > 已确认 feature spec（.superpowers/specs/，本地保留、未公开） > results/ 下的实测证据 > 当前代码/测试/配置 > README 与本 wiki 等说明文档
 
 4. 需要跳过/降权的内容
    - `data/`、`logs/`、`.codegraph/` 视为生成物或索引缓存，不需要当作文档来源
-   - `docs/superpowers/plans/` 是历史计划，不代表当前状态
+   - `.superpowers/plans/` 是历史计划，不代表当前状态
    - `docs/architecture.md` 与 `docs/project-design-report.md` 已从仓库移除，不要再引用或按它们的口径裁决冲突；原本由它们承担的项目范围与架构导航，现在由本 wiki 的 `quickstart.md` 和 `architecture/overview.md` 承担
    - 未实测的性能或精度数字一律不得写成已验证结论，没有 results/ 佐证时写明“未覆盖”
 

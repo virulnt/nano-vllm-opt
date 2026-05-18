@@ -1,6 +1,6 @@
 # 阶段二结果：融合 INT8 分页注意力三档诚实对照
 
-> 对应 `docs/project-design-report.md` 阶段二（M2）。环境同 [stage1-baseline.md](stage1-baseline.md)
+> 对应 `docs/project-design-report.md` 阶段二（M2）。环境同 [baseline.md](baseline.md)
 > §一（2026-07-25，桌面占用约 1.86 GB，全程 eager）。固定 W8A8 权重，唯一变量是 KV
 > 的读写方式，故档间差异干净地归因于"KV 精度 + 消费端是否融合"。
 
