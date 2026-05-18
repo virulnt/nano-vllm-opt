@@ -7,15 +7,10 @@
 判据是 `operators.kv_cache.pytorch.scatter_int8_reference`。triton/cuda 各自独立
 与它对齐，不互相当 oracle（`.claude/rules/kernels.md`）。
 
-payload/qparams 判据是 **<=1 LSB 且仅限极少数元素**，不是要求逐位相等：量化公式
-（先除后减求 scale、scale/zero 经存储 dtype 舍入、round-to-nearest 除法、
-floor(x+0.5) 取整）在三个 backend 里完全同构，但 `zero_fp32 = -xmin/safe_scale`
-的 FP32 除法在 CPU（oracle 默认跑在 CPU）与 CUDA 上可能有 1 ULP 差异——绝大多数
-情况下这点差异不影响舍入结果，但当 FP32 结果恰好落在两个相邻 FP16/BF16 可表示值
-的 round-to-even tie 上时，1 ULP 的输入差异会让舍入结果跳到 tie 另一侧，进而让
-该 (token, kv_head) 行里卡在整数边界上的少数 payload 元素跳 1（详见下方
-MAX_LSB 常量的注释，含一次实测复现）。这与 `operators/fused_quant/quant_test.py` 记录的
-CPU/CUDA/Triton 除法精度差异是同一类现象，不是量化公式不一致。
+payload 与缩放页判据是**逐位相等**。scale-only 对称契约下写侧只剩 absmax 归约、
+一次 `div.rn.f32`、`floor(x+0.5)` 与钳位，每一步都能与 oracle 对上；旧非对称契约
+里那条 `zero_fp32 = -xmin/safe_scale` 的除法（其 1 ULP 分歧曾迫使这里放宽到
+<=1 LSB）已经不存在了。放宽的容差会盖掉舍入模式写错这类真实缺陷，因此不保留。
 
 score_sum 判据用 `max_abs_error`：多个 (token, kv_head) 原子加到同一物理块时，
 浮点加法不满足结合律，累加顺序（由 CUDA/Triton 的调度决定）不保证与 oracle 的
@@ -23,7 +18,12 @@ score_sum 判据用 `max_abs_error`：多个 (token, kv_head) 原子加到同一
 
 覆盖 `.claude/rules/kv-cache.md` 与迁移 spec §7.3 的边界：block_size 覆盖非 256
 的合法值（16/32/64）、乱序物理块、``-1`` padding slot（跳过写入）、payload 必须是
-``torch.uint8``、``score_sum`` 数值对齐、CUDA graph capture/replay。
+signed ``torch.int8``、缩放页必须是 ``torch.float32``、``score_sum`` 数值对齐，以及
+Triton 路径的 CUDA graph capture/replay。
+
+cuda backend 走独立的原生对称 INT8 写入核，并与 PyTorch oracle 逐位对拍；它不回落到
+Triton，extension 构建失败即为该 backend 的明确错误。为在 launch 前拒绝 NaN/Inf，
+其 Python wrapper 有 host 同步，故原生 CUDA backend 不支持 CUDA graph capture。
 """
 
 from __future__ import annotations
@@ -42,7 +42,6 @@ from operators._harness import (  # noqa: E402
     make_arg_parser,
     require_cuda,
     selected,
-    try_load,
 )
 from operators.kv_cache.pytorch import scatter_int8_reference  # noqa: E402
 from operators.kv_cache.triton.store_int8 import (  # noqa: E402
@@ -54,30 +53,20 @@ NUM_BLOCKS = 32
 # score_sum 是多线程/多 program 原子加的顺序敏感归约，允许有界浮点噪声。T 越大
 # 单个物理块可能累加的 (token, kv_head) 项越多，噪声上界随之松一点。
 SCORE_TOL = 3e-4
-# payload/qparams 的允许差异：1 LSB，且只能发生在极少数元素上。
-#
-# 这不是在放宽"三方同一算法应当逐位相等"的预期，而是同一个已经在
-# operators/fused_quant/quant_test.py 里记录过的现象：zero_fp32 = -xmin/safe_scale 在
-# CPU 和 CUDA 上的 FP32 除法结果可能有 1 ULP 差异（实测复现：CPU 除法给
-# 143.43751525878906，CUDA 给 143.43748474121094），当这个 FP32 值恰好落在
-# 两个相邻 FP16 可表示值的精确中点上（round-to-even 的 tie）时，1 ULP 的输入
-# 差异会让舍入结果跳到 tie 的另一侧，进而让该 (token, kv_head) 行里恰好卡在
-# 整数边界上的少数 payload 元素跳 1。这是 PyTorch CPU/CUDA 除法实现本身的
-# 已知精度差异，不是三个 backend 的量化公式不一致——`operators.kv_cache.cuda`
-# 走的是 CUDA `/`（本 extension 不开 `--use_fast_math`，即 IEEE `div.rn.f32`），
-# 是三方里数值上最精确的一个。
-MAX_LSB = 1
-MAX_MISMATCH_RATIO = 2e-3
+# payload 与缩放页的允许差异：0（逐位相等），理由见模块头部。
+MAX_LSB = 0
+MAX_MISMATCH_RATIO = 0.0
 
 
 def _make_storage(num_blocks: int, block_size: int, kv_heads: int, head_dim: int,
                   dtype: torch.dtype):
-    k_cache = torch.zeros(num_blocks, block_size, kv_heads, head_dim, dtype=torch.uint8,
+    """dtype 只决定该组用例的 K/V 输入精度；缩放页恒为 FP32。"""
+    k_cache = torch.zeros(num_blocks, block_size, kv_heads, head_dim, dtype=torch.int8,
                           device=DEV)
     v_cache = torch.zeros_like(k_cache)
-    k_qparams = torch.zeros(num_blocks, block_size, kv_heads, 2, dtype=dtype, device=DEV)
-    v_qparams = torch.zeros_like(k_qparams)
-    return k_cache, v_cache, k_qparams, v_qparams
+    k_scales = torch.zeros(num_blocks, block_size, kv_heads, dtype=torch.float32, device=DEV)
+    v_scales = torch.zeros_like(k_scales)
+    return k_cache, v_cache, k_scales, v_scales
 
 
 def _make_kv(kind: str, tokens: int, kv_heads: int, head_dim: int, dtype: torch.dtype,
@@ -126,10 +115,9 @@ def _make_slots(tokens: int, num_blocks: int, block_size: int, order: str,
     return slots
 
 
-def _check_case(report: Report, name: str, k_cache_a, v_cache_a, kq_a, vq_a, score_a,
-                k_cache_b, v_cache_b, kq_b, vq_b, score_b) -> None:
-    # payload：允许 <=1 LSB 且仅限极少数元素——见模块头部 MAX_LSB 的注释
-    # （CPU/CUDA FP32 除法在 FP16 舍入 tie 边界上的已知 1 ULP 分歧）。
+def _check_case(report: Report, name: str, k_cache_a, v_cache_a, ks_a, vs_a, score_a,
+                k_cache_b, v_cache_b, ks_b, vs_b, score_b) -> None:
+    # payload：逐位相等（MAX_LSB=0），见模块头部。
     payload_diff = torch.cat([
         (k_cache_a.int() - k_cache_b.int()).abs().reshape(-1),
         (v_cache_a.int() - v_cache_b.int()).abs().reshape(-1),
@@ -141,19 +129,14 @@ def _check_case(report: Report, name: str, k_cache_a, v_cache_a, kq_a, vq_a, sco
               detail=f"mismatch={mismatch}/{payload_diff.numel()}")
     report.add(f"{name} [payload mismatch ratio]", ratio, MAX_MISMATCH_RATIO)
 
-    # qparams：同一现象——scale/zero 本身是 FP16/BF16 的存储值，tie 边界上
-    # 1 ULP 的除法差异会让个别 (token, head) 的 scale 或 zero 跳到相邻的
-    # 可表示值，用相对误差而不是逐位比较。
-    qparam_diff = torch.cat([
-        (kq_a.float() - kq_b.float()).abs().reshape(-1),
-        (vq_a.float() - vq_b.float()).abs().reshape(-1),
+    # 缩放页：同样逐位相等——FP32 缩放不再经模型 dtype 舍入，没有 tie 边界可跳。
+    scale_diff = torch.cat([
+        (ks_a - ks_b).abs().reshape(-1),
+        (vs_a - vs_b).abs().reshape(-1),
     ])
-    qparam_ref = torch.cat([kq_a.float().reshape(-1), vq_a.float().reshape(-1)])
-    denom = qparam_ref.abs().clamp_min(torch.finfo(torch.float32).tiny)
-    qparam_rel = float((qparam_diff / denom).max()) if qparam_diff.numel() else 0.0
-    qparam_mismatch = int((qparam_diff > 0).sum())
-    report.add(f"{name} [qparams 相对误差]", qparam_rel, 5e-3,
-              detail=f"mismatch={qparam_mismatch}/{qparam_diff.numel()}")
+    scale_mismatch = int((scale_diff > 0).sum())
+    report.add(f"{name} [缩放页逐位相等]", float(scale_mismatch), 0.5,
+              detail=f"mismatch={scale_mismatch}/{scale_diff.numel()}")
 
     if score_a is not None:
         err = float((score_a - score_b).abs().max())
@@ -198,7 +181,7 @@ def _numeric_cases(report: Report, label: str, fn) -> None:
             if kind == "extreme":
                 # 见 _make_kv：极端输入下 score_sum 的 FP32 sumsq 可能溢出成
                 # inf/nan，oracle 与 backend 会一致地产出同样的 NaN——只对拍
-                # payload/qparams，score_sum 的相等性单独在下面显式验证。
+                # payload/缩放页，score_sum 的相等性单独在下面显式验证。
                 _check_case(report, f"{label} boundary {kind} {dtype_tag(dtype)}",
                            *ref, None, *got, None)
                 same_nan_mask = torch.equal(torch.isnan(score_ref), torch.isnan(score_got))
@@ -241,19 +224,18 @@ def _error_paths(report: Report, label: str, fn) -> None:
         dtype = torch.float16
         key, value = _make_kv("normal", tokens, kv_heads, head_dim, dtype, 7)
         slots = _make_slots(tokens, NUM_BLOCKS, block_size, "sequential", 8)
-        k_cache, v_cache, k_qparams, v_qparams = _make_storage(
+        k_cache, v_cache, k_scales, v_scales = _make_storage(
             NUM_BLOCKS, block_size, kv_heads, head_dim, dtype
         )
-        k_cache_int8 = k_cache.to(torch.int8)  # signed，必须被拒绝
+        k_cache_uint8 = k_cache.view(torch.uint8)  # 旧契约的 unsigned payload，必须被拒绝
 
         checks = [
             ("fp32 key 被拒绝", lambda: fn(key.float(), value, slots, k_cache, v_cache,
-                                        k_qparams, v_qparams, None)),
-            ("signed int8 payload 被拒绝", lambda: fn(key, value, slots, k_cache_int8, v_cache,
-                                                    k_qparams, v_qparams, None)),
-            ("qparams dtype 不匹配被拒绝", lambda: fn(key, value, slots, k_cache, v_cache,
-                                                  k_qparams.bfloat16() if dtype == torch.float16
-                                                  else k_qparams.half(), v_qparams, None)),
+                                        k_scales, v_scales, None)),
+            ("unsigned uint8 payload 被拒绝", lambda: fn(key, value, slots, k_cache_uint8,
+                                                      v_cache, k_scales, v_scales, None)),
+            ("模型 dtype 缩放页被拒绝", lambda: fn(key, value, slots, k_cache, v_cache,
+                                              k_scales.to(dtype), v_scales, None)),
         ]
         # 越界 slot 的边界检查刻意不测：triton 版 kernel 本身不做 slot 范围校验
         # （只有 pytorch oracle 显式抛 IndexError），block manager 保证调用方永远
@@ -279,7 +261,7 @@ def _graph_replay(report: Report, label: str, fn) -> None:
         dtype = torch.float16
         static_key, static_value = _make_kv("normal", tokens, kv_heads, head_dim, dtype, 9)
         slots = _make_slots(tokens, NUM_BLOCKS, block_size, "shuffled", 10)
-        k_cache, v_cache, k_qparams, v_qparams = _make_storage(
+        k_cache, v_cache, k_scales, v_scales = _make_storage(
             NUM_BLOCKS, block_size, kv_heads, head_dim, dtype
         )
         score_sum = torch.zeros(NUM_BLOCKS, dtype=torch.float32, device=DEV)
@@ -288,7 +270,7 @@ def _graph_replay(report: Report, label: str, fn) -> None:
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(3):
-                fn(static_key, static_value, slots, k_cache, v_cache, k_qparams, v_qparams,
+                fn(static_key, static_value, slots, k_cache, v_cache, k_scales, v_scales,
                    score_sum)
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
@@ -296,7 +278,7 @@ def _graph_replay(report: Report, label: str, fn) -> None:
         graph = torch.cuda.CUDAGraph()
         score_sum.zero_()
         with torch.cuda.graph(graph):
-            fn(static_key, static_value, slots, k_cache, v_cache, k_qparams, v_qparams,
+            fn(static_key, static_value, slots, k_cache, v_cache, k_scales, v_scales,
                score_sum)
 
         for seed in range(3):
@@ -308,17 +290,17 @@ def _graph_replay(report: Report, label: str, fn) -> None:
             graph.replay()
             torch.cuda.synchronize()
             graph_kc, graph_vc = k_cache.clone(), v_cache.clone()
-            graph_kq, graph_vq = k_qparams.clone(), v_qparams.clone()
+            graph_ks, graph_vs = k_scales.clone(), v_scales.clone()
             graph_score = score_sum.clone()
 
-            eager_kc, eager_vc, eager_kq, eager_vq = _make_storage(
+            eager_kc, eager_vc, eager_ks, eager_vs = _make_storage(
                 NUM_BLOCKS, block_size, kv_heads, head_dim, dtype
             )
             eager_score = torch.zeros(NUM_BLOCKS, dtype=torch.float32, device=DEV)
-            fn(new_key, new_value, slots, eager_kc, eager_vc, eager_kq, eager_vq, eager_score)
+            fn(new_key, new_value, slots, eager_kc, eager_vc, eager_ks, eager_vs, eager_score)
 
             _check_case(report, f"{label} graph replay seed={seed}", eager_kc, eager_vc,
-                       eager_kq, eager_vq, eager_score, graph_kc, graph_vc, graph_kq, graph_vq,
+                       eager_ks, eager_vs, eager_score, graph_kc, graph_vc, graph_ks, graph_vs,
                        graph_score)
 
 
@@ -339,13 +321,13 @@ def main() -> int:
         _graph_replay(report, "triton", store_int8_triton)
 
     if "cuda" in backends:
-        from operators.kv_cache.cuda import load_extension, store_int8 as store_int8_cuda
+        from operators.kv_cache.cuda import store_int8 as store_int8_cuda
 
-        if try_load(report, load_extension, "operators.kv_cache.cuda extension"):
-            with report.guard("cuda"):
-                _numeric_cases(report, "cuda", store_int8_cuda)
-            _error_paths(report, "cuda", store_int8_cuda)
-            _graph_replay(report, "cuda", store_int8_cuda)
+        with report.guard("cuda"):
+            _numeric_cases(report, "cuda", store_int8_cuda)
+        _error_paths(report, "cuda", store_int8_cuda)
+        # wrapper 的非有限输入诊断会同步读取 CUDA 归约结果，不能被 graph capture；
+        # 生产写入固定走 Triton，capture/replay 覆盖保留在上面的 Triton 路径。
 
     return report.summary(allow_skip=args.allow_skip)
 

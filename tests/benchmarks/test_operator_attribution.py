@@ -331,7 +331,7 @@ def test_qwen3_adapter_describes_packed_dispatches_and_serving_logits_rows() -> 
     kv_store = next(item for item in invocations if item.family == "kv_store")
     lm_head = next(item for item in invocations if item.family == "lm_head")
     assert attention.kv_dtype == "float16"
-    assert kv_store.kv_dtype == "uint8"
+    assert kv_store.kv_dtype == "int8"   # scale-only 对称契约的 payload dtype
     assert lm_head.shape_signature["rows"] == 1
     assert adapter.path_identity()["producer_fusion"] == 1
 
@@ -340,7 +340,8 @@ def test_qwen3_adapter_describes_packed_dispatches_and_serving_logits_rows() -> 
     ("kv_dtype", "baseline_label", "expected_consumer"),
     [
         ("fp16", "w8a8_fp16kv", "float16"),
-        ("int8", "w8a8_int8kv", "uint8"),
+        ("int8", "w8a8_int8kv", "int8"),
+        ("int8_per_token_head", "w8a8_int8kv", "int8"),
     ],
 )
 def test_qwen3_adapter_decode_identity_matches_configured_kv_path(
@@ -367,6 +368,25 @@ def test_qwen3_adapter_decode_identity_matches_configured_kv_path(
     )
 
     assert attention.kv_dtype == expected_consumer
+
+
+def test_qwen3_adapter_refuses_fp8_replay_instead_of_decoding_as_fp16() -> None:
+    adapter = Qwen3ReplayAdapter.from_engine(
+        _fake_qwen3_engine("fp8_per_token_head"),
+        seed=0,
+    )
+    case = ReplayCase(
+        case_id="decode-b1-c2048",
+        phase="decode",
+        batch_size=1,
+        query_tokens=1,
+        context_tokens=2048,
+        baseline_label="w8a8_fp8kv",
+        execution_mode="eager",
+    )
+
+    with pytest.raises(ValueError, match="does not support FP8 KV"):
+        adapter.describe(case)
 
 
 def _child_result(row: AttributionRow | None = None) -> ChildRunResult:

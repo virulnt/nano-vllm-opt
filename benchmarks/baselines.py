@@ -11,6 +11,8 @@
 
 from dataclasses import dataclass
 
+from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
+
 # 权重来源占位符：build_configs 时替换为实际路径。
 _FP = "fp"
 _W8A8 = "w8a8"
@@ -29,7 +31,9 @@ class Baseline:
 
     @property
     def int8_kv(self) -> bool:
-        return self.kvcache_dtype == "int8"
+        # 经 KVQuantMode 判档，不比字符串：kvcache_dtype 允许别名（"int8"）与
+        # 规范名（"int8_per_token_head"）两种拼写，字符串比较会漏掉后者。
+        return get_kv_quant_mode(self.kvcache_dtype) is KVQuantMode.INT8_PER_TOKEN_HEAD
 
 
 # (label, code, 中文表头, 权重来源, quantization, kvcache_dtype)

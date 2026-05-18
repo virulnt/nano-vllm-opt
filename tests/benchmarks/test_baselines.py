@@ -23,8 +23,22 @@ def test_weight_source_maps_to_the_right_path():
 
 
 def test_int8_kv_flag_matches_dtype():
+    from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
+
     for config in build_configs("/fp", "/w8"):
-        assert config.int8_kv == (config.kvcache_dtype == "int8")
+        mode = get_kv_quant_mode(config.kvcache_dtype)
+        assert config.int8_kv == (mode is KVQuantMode.INT8_PER_TOKEN_HEAD)
+
+
+def test_int8_kv_flag_survives_canonical_spelling():
+    """别名与规范名必须给出同一个判档结果（字符串比较会在这里失效）。"""
+    from dataclasses import replace
+
+    from benchmarks.baselines import build_configs as _build
+
+    alias = [c for c in _build("/fp", "/w8") if c.label == "w8a8_int8kv"][0]
+    assert alias.int8_kv
+    assert replace(alias, kvcache_dtype="int8_per_token_head").int8_kv
 
 
 def test_label_subset_selects_and_preserves_order():

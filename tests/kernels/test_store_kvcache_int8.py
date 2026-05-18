@@ -1,4 +1,9 @@
-"""融合 quantize-and-scatter INT8 写核测试。"""
+"""融合 quantize-and-scatter INT8 写核测试（scale-only 对称契约）。
+
+判据是**与 PyTorch oracle 逐位相等**，不是容差比对：写侧只有 absmax 归约、一次
+`div.rn.f32`、`floor(x+0.5)` 与钳位，两侧的每一步都能对上，容差会把舍入模式的
+分歧（截断 vs round-half-up）盖掉——那正是这条路径最容易写错的地方。
+"""
 
 import pytest
 import torch
@@ -11,22 +16,23 @@ from operators.kv_cache.triton import quantize_and_scatter_int8
 pytestmark = pytest.mark.gpu
 
 
-def _make_cache(dtype, num_blocks=4, block_size=256, heads=2, head_dim=64):
+def _make_cache(num_blocks=4, block_size=256, heads=2, head_dim=64):
+    """预填非零毒值：未被 slot_mapping 命中的位置必须原样保留。"""
     k_cache = torch.full(
         (num_blocks, block_size, heads, head_dim),
         13,
-        dtype=torch.uint8,
+        dtype=torch.int8,
         device="cuda",
     )
-    v_cache = torch.full_like(k_cache, 17)
-    k_qparams = torch.full(
-        (num_blocks, block_size, heads, 2),
-        -2,
-        dtype=dtype,
+    v_cache = torch.full_like(k_cache, -17)
+    k_scales = torch.full(
+        (num_blocks, block_size, heads),
+        -2.0,
+        dtype=torch.float32,
         device="cuda",
     )
-    v_qparams = torch.full_like(k_qparams, 3)
-    return k_cache, v_cache, k_qparams, v_qparams
+    v_scales = torch.full_like(k_scales, 3.0)
+    return k_cache, v_cache, k_scales, v_scales
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -36,7 +42,7 @@ def test_quantize_and_scatter_int8_matches_reference_bitwise(dtype, head_dim):
     key = torch.randn(5, 2, head_dim, dtype=dtype, device="cuda")
     value = torch.randn_like(key)
     slots = torch.tensor([0, 257, -1, 511, 768], dtype=torch.int32, device="cuda")
-    actual = _make_cache(dtype, head_dim=head_dim)
+    actual = _make_cache(head_dim=head_dim)
     expected = tuple(tensor.clone() for tensor in actual)
 
     scatter_int8_reference(key, value, slots, *expected)
@@ -44,6 +50,48 @@ def test_quantize_and_scatter_int8_matches_reference_bitwise(dtype, head_dim):
 
     for got, want in zip(actual, expected):
         assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [80, 128])
+def test_cuda_store_int8_matches_reference_bitwise(dtype, head_dim):
+    """原生 CUDA 写核是独立实现，INT8 payload 与 FP32 缩放页仍必须逐位相等。"""
+    from operators.kv_cache.cuda import store_int8 as store_int8_cuda
+
+    torch.manual_seed(70 + head_dim)
+    key = torch.randn(5, 2, head_dim, dtype=dtype, device="cuda")
+    value = torch.randn_like(key)
+    slots = torch.tensor([0, 17, -1, 33, 48], dtype=torch.int32, device="cuda")
+    actual = _make_cache(head_dim=head_dim)
+    expected = tuple(tensor.clone() for tensor in actual)
+
+    scatter_int8_reference(key, value, slots, *expected)
+    store_int8_cuda(key, value, slots, *actual)
+
+    for got, want in zip(actual, expected):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize(
+    ("target", "invalid"),
+    [("key", float("nan")), ("value", float("inf"))],
+)
+def test_cuda_store_int8_rejects_nonfinite_input_before_writing(target, invalid):
+    """原生 CUDA wrapper 必须与 PyTorch oracle 一样拒绝 K/V 的 NaN/Inf。"""
+    from operators.kv_cache.cuda import store_int8 as store_int8_cuda
+
+    key = torch.ones(1, 1, 64, dtype=torch.float16, device="cuda")
+    value = torch.ones_like(key)
+    (key if target == "key" else value)[0, 0, 0] = invalid
+    slots = torch.zeros(1, dtype=torch.int32, device="cuda")
+    actual = _make_cache(heads=1)
+    before = tuple(tensor.clone() for tensor in actual)
+
+    with pytest.raises(ValueError, match="不允许包含 NaN/Inf"):
+        store_int8_cuda(key, value, slots, *actual)
+
+    for got, previous in zip(actual, before):
+        assert torch.equal(got, previous)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -64,7 +112,7 @@ def test_quantize_and_scatter_int8_supports_fused_qkv_strided_views(dtype):
     )
     assert key.stride(0) != key.shape[1] * key.shape[2]
     slots = torch.tensor([0, 256, 512, 513, 769], dtype=torch.int32, device="cuda")
-    actual = _make_cache(dtype)
+    actual = _make_cache()
     expected = tuple(tensor.clone() for tensor in actual)
 
     scatter_int8_reference(key, value, slots, *expected)
@@ -74,32 +122,43 @@ def test_quantize_and_scatter_int8_supports_fused_qkv_strided_views(dtype):
         assert torch.equal(got, want)
 
 
-def test_quantize_and_scatter_int8_rejects_signed_payload():
+def test_quantize_and_scatter_int8_rejects_unsigned_payload_and_half_scales():
+    """旧非对称契约的 uint8 payload 与模型 dtype 缩放页都必须被显式拒绝。"""
     key = torch.randn(1, 2, 64, dtype=torch.float16, device="cuda")
     value = torch.randn_like(key)
     slots = torch.zeros(1, dtype=torch.int32, device="cuda")
-    k_cache, v_cache, k_qparams, v_qparams = _make_cache(torch.float16)
+    k_cache, v_cache, k_scales, v_scales = _make_cache()
 
     with pytest.raises(TypeError, match="payload"):
         quantize_and_scatter_int8(
             key,
             value,
             slots,
-            k_cache.to(torch.int8),
+            k_cache.view(torch.uint8),
             v_cache,
-            k_qparams,
-            v_qparams,
+            k_scales,
+            v_scales,
+        )
+    with pytest.raises(TypeError, match="缩放页"):
+        quantize_and_scatter_int8(
+            key,
+            value,
+            slots,
+            k_cache,
+            v_cache,
+            k_scales.half(),
+            v_scales,
         )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_quantize_and_scatter_int8_masks_padding_and_keeps_kv_qparams_independent(
+def test_quantize_and_scatter_int8_masks_padding_and_keeps_kv_scales_independent(
     dtype,
 ):
     key = torch.linspace(1, 9, 80, dtype=dtype, device="cuda").reshape(1, 1, 80)
     value = -torch.linspace(2, 6, 80, dtype=dtype, device="cuda").reshape(1, 1, 80)
     slots = torch.tensor([0], dtype=torch.int32, device="cuda")
-    actual = _make_cache(dtype, heads=1, head_dim=80)
+    actual = _make_cache(heads=1, head_dim=80)
     expected = tuple(tensor.clone() for tensor in actual)
 
     scatter_int8_reference(key, value, slots, *expected)
@@ -111,14 +170,21 @@ def test_quantize_and_scatter_int8_masks_padding_and_keeps_kv_qparams_independen
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_quantize_and_scatter_int8_matches_reference_fallbacks(dtype):
-    key = torch.full((2, 1, 64), 3.5, dtype=dtype, device="cuda")
-    value = torch.full((2, 1, 64), -7.0, dtype=dtype, device="cuda")
+def test_quantize_and_scatter_int8_matches_reference_at_quant_boundaries(dtype):
+    """常量向量、模型 dtype 极值、全零向量三种边界仍须与 oracle 逐位相等。
+
+    全零向量是 scale-only 契约唯一的退化情形：absmax=0 时缩放因子被
+    `KV_SCALE_MIN` 钳住，payload 全 0；旧非对称契约里 `max == min` 那条
+    退化分支在这里换成了这一条。"""
+    key = torch.full((3, 1, 64), 3.5, dtype=dtype, device="cuda")
+    value = torch.full((3, 1, 64), -7.0, dtype=dtype, device="cuda")
     if dtype == torch.float16:
         key[1, 0, 0] = 32768.0
         key[1, 0, 1:] = 32800.0
-    slots = torch.tensor([0, 257], dtype=torch.int32, device="cuda")
-    actual = _make_cache(dtype, heads=1)
+    key[2] = 0.0
+    value[2] = 0.0
+    slots = torch.tensor([0, 257, 513], dtype=torch.int32, device="cuda")
+    actual = _make_cache(heads=1)
     expected = tuple(tensor.clone() for tensor in actual)
 
     scatter_int8_reference(key, value, slots, *expected)
@@ -133,7 +199,7 @@ def test_quantize_and_scatter_int8_is_cuda_graph_capturable():
     key = torch.randn(4, 2, 64, dtype=dtype, device="cuda")
     value = torch.randn_like(key)
     slots = torch.tensor([0, 1, 256, 257], dtype=torch.int32, device="cuda")
-    cache = _make_cache(dtype)
+    cache = _make_cache()
     quantize_and_scatter_int8(key, value, slots, *cache)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -146,7 +212,7 @@ def test_quantize_and_scatter_int8_is_cuda_graph_capturable():
         key.copy_(new_key)
         value.copy_(new_value)
         graph.replay()
-        expected = _make_cache(dtype)
+        expected = _make_cache()
         scatter_int8_reference(new_key, new_value, slots, *expected)
         for got, want in zip(cache, expected):
             assert torch.equal(got, want)

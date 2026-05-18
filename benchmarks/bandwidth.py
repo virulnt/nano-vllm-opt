@@ -32,14 +32,19 @@ def fp16_read_bytes(slots: int, head_dim: int, itemsize: int = 2) -> int:
 
 
 def int8_read_bytes(slots: int, head_dim: int, itemsize: int = 2) -> int:
-    """丙档：读一遍 uint8 payload 加同槽位的 [scale, zero] 两个模型 dtype 值。"""
-    return slots * (head_dim + 2 * itemsize)
+    """丙档：读一遍 int8 payload 加同槽位的 FP32 缩放因子。
+
+    ``itemsize`` 保留在签名里是为了调用点口径统一，缩放页本身固定 4 B，与模型
+    dtype 无关；BF16 模型下它与旧非对称契约的 ``2 * itemsize`` 恰好同值
+    （spec §2.1：本次重构没有显存收益）。
+    """
+    return slots * (head_dim + 4)
 
 
 def dequant_traffic_bytes(
     materialized_slots: int, attended_slots: int, head_dim: int, itemsize: int = 2
 ) -> int:
-    """乙档：物化段（读 uint8+qparams、写 FP16）加注意力段（读 FP16）。
+    """乙档：物化段（读 int8+缩放页、写 FP16）加注意力段（读 FP16）。
 
     materialized_slots 按块表整表算，可能大于真正参与注意力的 attended_slots
     （块表尾部 padding 与未满的尾块）——这是朴素实现的真实代价，不予扣除。

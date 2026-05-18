@@ -31,6 +31,8 @@ def test_report_decomposition_and_compression_ratio():
     assert report["int8_scale_bytes_per_token"] == 256
     assert report["int8_score_bytes_per_token"] == 4 / 256
     assert report["int8_bytes_per_token"] == 8448 + 4 / 256
+    # 两种 8-bit payload 都绑定同尺寸 FP32 缩放页，故存储足迹必须完全相同。
+    assert report["fp8_bytes_per_token"] == report["int8_bytes_per_token"]
     # payload + scale + score 必须等于总量
     assert (
         report["int8_payload_bytes_per_token"]
@@ -40,12 +42,23 @@ def test_report_decomposition_and_compression_ratio():
     )
 
 
+def test_score_sidecar_is_only_counted_when_enabled():
+    with_score = kv_cache_memory_report(_fake_hf_config(), block_size=256)
+    without_score = kv_cache_memory_report(
+        _fake_hf_config(), block_size=256, enable_eviction_score=False
+    )
+    assert without_score["int8_score_bytes_per_token"] == 0
+    assert without_score["int8_bytes_per_token"] == with_score["int8_bytes_per_token"] - 4 / 256
+    assert without_score["fp8_bytes_per_token"] == without_score["int8_bytes_per_token"]
+
+
 def test_compression_ratio_below_theoretical_two():
     report = kv_cache_memory_report(_fake_hf_config(), block_size=256)
     ratio = report["compression_ratio"]
-    # scale 元数据使实际压缩比严格小于 2.0，但仍应接近
+    # scale 元数据使实际压缩比严格小于 2.0，但仍应接近。
     assert 1.9 < ratio < 2.0
     assert abs(ratio - 16384 / (8448 + 4 / 256)) < 1e-9
+    assert report["fp8_compression_ratio"] == ratio
 
 
 def test_bf16_scale_overhead_doubles():

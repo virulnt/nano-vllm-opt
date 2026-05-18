@@ -35,13 +35,26 @@ def test_fp16_block_bytes_matches_legacy_formula():
     assert kv_block_bytes(hf, bs, "fp16") == expect
 
 
-def test_int8_block_bytes_is_payload_plus_qparams_plus_score():
+def test_int8_block_bytes_is_payload_plus_scale_page_plus_score():
     hf = make_hf()
     bs = 256
+    payload = 2 * 28 * bs * 8 * 128        # int8，1 B/元素
+    scales = 2 * 28 * bs * 8 * 4           # 每 (token, kv_head) 一个 FP32
+    score = 4                              # 每物理块 1 个 float32 驱逐分数
+    assert kv_block_bytes(hf, bs, "int8") == payload + scales + score
+
+
+def test_symmetric_layout_costs_exactly_as_many_bytes_as_asymmetric_baseline():
+    """scale-only 契约没有显存收益：FP32 单 scale 与旧的 BF16 [scale, zero] 同为 4 B。
+
+    这是 spec §2.1 的硬校验点——block_bytes 一旦与基线不同就是布局算错了，
+    对外叙事也不得把本次重构写成"元数据减半"。
+    """
+    hf = make_hf()
+    bs = 256
+    legacy_meta = 2 * 28 * bs * 8 * 2 * hf.dtype.itemsize  # 旧 [scale, zero] 各 2 B
     payload = 2 * 28 * bs * 8 * 128
-    qparams = 2 * 28 * bs * 8 * 2 * 2
-    score = 4  # 每物理块 1 个 float32 驱逐分数
-    assert kv_block_bytes(hf, bs, "int8") == payload + qparams + score
+    assert kv_block_bytes(hf, bs, "int8") == payload + legacy_meta + 4
 
 
 def test_int8_payload_is_half_of_fp16_payload():
@@ -49,9 +62,9 @@ def test_int8_payload_is_half_of_fp16_payload():
     bs = 256
     fp16 = kv_block_bytes(hf, bs, "fp16")
     int8_payload = fp16 // 2
-    # INT8 总量 = 半个 FP16 payload + K/V 各自的 [scale, zero] + 块驱逐分数。
+    # INT8 总量 = 半个 FP16 payload + K/V 各自的 FP32 缩放页 + 块驱逐分数。
     assert kv_block_bytes(hf, bs, "int8") == (
-        int8_payload + 2 * 28 * bs * 8 * 2 * 2 + 4
+        int8_payload + 2 * 28 * bs * 8 * 4 + 4
     )
 
 
@@ -60,31 +73,31 @@ def test_block_bytes_rejects_unknown_dtype():
         kv_block_bytes(make_hf(), 256, "fp8")
 
 
-def test_build_fp16_returns_no_qparams():
+def test_build_fp16_returns_no_scale_cache():
     hf = make_hf()
-    payload, qparams, score_sum = build_kv_cache(
+    payload, scale_cache, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="fp16", device="cpu"
     )
-    assert qparams is None
+    assert scale_cache is None
     assert score_sum is None
     assert payload.shape == (2, 28, 4, 256, 8, 128)
     assert payload.dtype == torch.float16
 
 
-def test_build_int8_payload_and_qparams_share_block_dim():
+def test_build_int8_payload_and_scale_cache_share_block_dim():
     hf = make_hf()
-    payload, qparams, score_sum = build_kv_cache(
+    payload, scale_cache, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="int8", device="cpu"
     )
-    assert payload.dtype == torch.uint8
+    assert payload.dtype == torch.int8
     assert payload.shape == (2, 28, 4, 256, 8, 128)
-    assert qparams is not None
-    assert qparams.shape == (2, 28, 4, 256, 8, 2)
-    assert qparams.dtype == torch.float16
-    # 同一 (layer, block) 索引同时命中 payload 与 qparams。
+    assert scale_cache is not None
+    assert scale_cache.shape == (2, 28, 4, 256, 8)
+    assert scale_cache.dtype == torch.float32
+    # 同一 (layer, block) 索引同时命中 payload 与缩放页。
     layer, block = 3, 2
     assert payload[0, layer, block].shape == (256, 8, 128)
-    assert qparams[0, layer, block].shape == (256, 8, 2)
+    assert scale_cache[0, layer, block].shape == (256, 8)
     # 驱逐分数按物理块旁挂，初始为零。
     assert score_sum is not None
     assert score_sum.shape == (4,)
@@ -99,7 +112,7 @@ def test_build_rejects_unknown_dtype():
         )
 
 
-def test_bind_places_qparams_on_modules_under_same_index():
+def test_bind_places_scale_cache_on_modules_under_same_index():
     hf = make_hf()
 
     class FakeAttn:
@@ -115,21 +128,21 @@ def test_bind_places_qparams_on_modules_under_same_index():
             return iter(self._attns)
 
     model = FakeModel(28)
-    payload, qparams, score_sum = build_kv_cache(
+    payload, scale_cache, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="int8", device="cpu"
     )
-    bound = bind_kv_cache_to_modules(model, payload, qparams, score_sum)
+    bound = bind_kv_cache_to_modules(model, payload, scale_cache, score_sum)
     assert bound == 28
     for i, attn in enumerate(model._attns):
         assert attn.k_cache.data_ptr() == payload[0, i].data_ptr()
         assert attn.v_cache.data_ptr() == payload[1, i].data_ptr()
-        assert attn.k_qparams.data_ptr() == qparams[0, i].data_ptr()
-        assert attn.v_qparams.data_ptr() == qparams[1, i].data_ptr()
+        assert attn.k_scale_cache.data_ptr() == scale_cache[0, i].data_ptr()
+        assert attn.v_scale_cache.data_ptr() == scale_cache[1, i].data_ptr()
         # 全层共享同一驱逐分数张量
         assert attn.kv_score_sum.data_ptr() == score_sum.data_ptr()
 
 
-def test_bind_fp16_leaves_no_qparams_attr():
+def test_bind_fp16_leaves_scale_cache_empty():
     hf = make_hf()
 
     class FakeAttn:
@@ -145,11 +158,12 @@ def test_bind_fp16_leaves_no_qparams_attr():
             return iter(self._attns)
 
     model = FakeModel(2)
-    payload, qparams, score_sum = build_kv_cache(
+    payload, scale_cache, score_sum = build_kv_cache(
         hf, num_blocks=4, block_size=256, kvcache_dtype="fp16", device="cpu"
     )
-    bind_kv_cache_to_modules(model, payload, qparams, score_sum)
-    assert not hasattr(model._attns[0], "k_qparams")
+    bind_kv_cache_to_modules(model, payload, scale_cache, score_sum)
+    # FP16 路径下 bind 根本不碰这两个属性（stub 模块上因此不会凭空出现）
+    assert not hasattr(model._attns[0], "k_scale_cache")
     assert not hasattr(model._attns[0], "kv_score_sum")
 
 
@@ -163,11 +177,71 @@ def test_config_has_kvcache_dtype_default_fp16():
     assert f["kvcache_dtype"].default == "fp16"
 
 
-def test_attention_declares_empty_qparams_without_legacy_scale():
+def test_attention_declares_empty_scale_cache_without_legacy_scale():
     from myvllm.layers.attention import Attention
 
     attn = Attention(num_heads=32, head_dim=128, scale=0.1, num_kv_heads=8)
-    assert attn.k_qparams.numel() == 0
-    assert attn.v_qparams.numel() == 0
+    assert attn.k_scale_cache.numel() == 0
+    assert attn.v_scale_cache.numel() == 0
     assert not hasattr(attn, "k_scale")
     assert not hasattr(attn, "v_scale")
+
+
+def test_block_bytes_drops_score_when_eviction_disabled():
+    hf = make_hf()
+    bs = 256
+    with_score = kv_block_bytes(hf, bs, "int8", enable_eviction_score=True)
+    without = kv_block_bytes(hf, bs, "int8", enable_eviction_score=False)
+    # 分数是每物理块一个 float32，与 block_size、层数、头数都无关
+    assert with_score - without == 4, f"{with_score} - {without} != 4"
+
+
+def test_build_skips_score_table_when_eviction_disabled():
+    """关驱逐时 score_sum 为 None——写入核据此把 HAS_SCORE 特化成 False。
+
+    payload 与缩放页必须照常分配：INT8 回读不依赖驱逐，两者不是一回事。
+    """
+    hf = make_hf()
+    payload, scale_cache, score_sum = build_kv_cache(
+        hf,
+        num_blocks=4,
+        block_size=16,
+        kvcache_dtype="int8",
+        device="cpu",
+        enable_eviction_score=False,
+    )
+    assert score_sum is None
+    assert payload.shape == (2, 28, 4, 16, 8, 128)
+    assert scale_cache.shape == (2, 28, 4, 16, 8)
+
+
+def test_bind_leaves_score_attribute_empty_when_table_absent():
+    """score_sum=None 时不动模块属性，`Attention` 的 numel() 判空才会给出 None。"""
+    from myvllm.layers.attention import Attention
+
+    hf = make_hf()
+    payload, scale_cache, score_sum = build_kv_cache(
+        hf,
+        num_blocks=4,
+        block_size=16,
+        kvcache_dtype="int8",
+        device="cpu",
+        enable_eviction_score=False,
+    )
+    assert score_sum is None
+
+    class FakeModel:
+        def __init__(self, layers):
+            self._layers = layers
+
+        def modules(self):
+            return iter(self._layers)
+
+    layers = [
+        Attention(num_heads=32, head_dim=128, scale=0.1, num_kv_heads=8)
+        for _ in range(hf.num_hidden_layers)
+    ]
+    bound = bind_kv_cache_to_modules(FakeModel(layers), payload, scale_cache, score_sum)
+    assert bound == hf.num_hidden_layers
+    assert all(layer.kv_score_sum.numel() == 0 for layer in layers)
+    assert all(layer.k_scale_cache.numel() > 0 for layer in layers)

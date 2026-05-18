@@ -479,6 +479,7 @@ def test_write_result_document_emits_payload_and_run_identity(tmp_path):
     assert manifest["config_fingerprint"] == config_fingerprint(config)
     assert manifest["warmup"] == 5 and manifest["repeats"] == 50
     assert manifest["command"] == list(sys.argv)
+    assert RunManifest.from_json(manifest).to_json() == manifest
     # 「哪个 commit / 哪块卡 / 哪个 seed」三问必须有字段承接，缺一就答不上。
     for key in ("git_revision", "gpu_name", "torch_version", "triton_version",
                 "cuda_version", "created_at"):

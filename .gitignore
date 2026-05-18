@@ -202,7 +202,6 @@ ci-requirements.txt
 /cache/
 /logs/
 .claude
-.codex
 .pi
 
 # docs/ 目录已不存在：其唯一内容 superpowers/ 已移到仓库根的 .superpowers/（见下方
@@ -217,7 +216,5 @@ ci-requirements.txt
 # eviction-matrix 结构化结果一并吞掉，是与上方 /cache//logs/ 同类的 bug。
 # 根 data/ 是评测生成物目录（权重快照、中间张量等大文件），不入库。
 /data/
-coding-log.md
-operations-log.md
 CLAUDE.md
 .superpowers

@@ -1,11 +1,20 @@
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from transformers import AutoConfig
 
+from myvllm.engine.kv_quant import (
+    CANONICAL_KVCACHE_DTYPES,
+    KVQuantMode,
+    get_kv_quant_mode,
+    normalize_kvcache_dtype,
+)
 from myvllm.quant.compressed_tensors import inspect_quant_artifact
+
+logger = logging.getLogger("myvllm.config")
 
 if TYPE_CHECKING:
     from myvllm.quant.compressed_tensors import QuantArtifactMetadata
@@ -32,14 +41,17 @@ class Config:
         -1
     )  # "未设置" 哨兵；LLMEngine 用 tokenizer.eos_token_id 覆盖。0 是真实 token id，不能作默认
     kvcache_block_size: int = 16
-    # KV Cache payload 精度："fp16"（模型 dtype，默认）|
-    # "int8"（分页 uint8 + 模型 dtype [scale, zero] 页）
+    # KV Cache payload 精度，规范名见 `myvllm/engine/kv_quant.py`：
+    #   "fp16"                （模型 dtype，默认）
+    #   "int8_per_token_head" （分页 8-bit payload + per-token-per-KV-head 缩放页）
+    #   "fp8_per_token_head"  （同上，payload 为 FP8 E4M3）
+    # "int8" 是 "int8_per_token_head" 的输入别名，__post_init__ 就地规范化。
     kvcache_dtype: str = "fp16"
     num_kvcache_blocks: int = -1
     # attention 后端（全链路 prefill+decode）："triton"（kernel，默认）| "flash_attn"（对比基线，需装库）
     attention_backend: str = "triton"
     # 块级 PagedEviction：每序列绝对保留 token 预算（None=关闭）。
-    # 分数来自 INT8 融合写入核旁挂统计，仅 kvcache_dtype="int8" 可用；
+    # 分数来自 8-bit 融合写入核旁挂统计，per-token-head INT8/FP8 均可用；
     # 与投机解码互斥（被拒 draft 的分数残留会污染排序键）。
     kv_eviction_budget_tokens: int | None = None
     # 近期窗口：保护最近 W 个已封闭块。默认 32（对应 32*16=512 token），延续
@@ -88,13 +100,24 @@ class Config:
         # 2 的幂是 BLOCK_N = min(64, block_size) 动态推导与 warp 对齐的前提。
         # 见 .superpowers/specs/2026-07-28-kvcache-block-size-16-design.md。
         assert self.kvcache_block_size >= 16 and (self.kvcache_block_size & (self.kvcache_block_size - 1)) == 0
-        assert self.kvcache_dtype in ("fp16", "int8")
+        # 别名先规范化再断言：下游一律按规范名或 KVQuantMode 判路径，
+        # 不再有第二处知道 "int8" 这个历史名字。
+        canonical = normalize_kvcache_dtype(self.kvcache_dtype)
+        if canonical != self.kvcache_dtype:
+            logger.info(
+                "kvcache_dtype %r 规范化为 %r", self.kvcache_dtype, canonical
+            )
+            self.kvcache_dtype = canonical
+        assert self.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
         assert self.attention_backend in ("flash_attn", "triton")
         assert self.quantization in (None, "int8", "w4a16", "w8a8")
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.kv_eviction_recent_window >= 0
         if self.kv_eviction_budget_tokens is not None:
-            assert self.kvcache_dtype == "int8", "驱逐分数来自 INT8 融合写入核"
+            assert get_kv_quant_mode(self.kvcache_dtype) in (
+                KVQuantMode.INT8_PER_TOKEN_HEAD,
+                KVQuantMode.FP8_PER_TOKEN_HEAD,
+            ), "驱逐分数只支持 per-token-head 8-bit KV"
             assert not self.speculative, "驱逐与投机解码互斥"
             # 决策读 rank0 的分数分片，tp>1 的跨卡聚合未实现，显式拒绝
             assert self.tensor_parallel_size == 1, "KV 驱逐仅支持 tp=1"

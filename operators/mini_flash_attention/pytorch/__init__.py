@@ -3,7 +3,7 @@
 from .baseline import (
     decode_attention_ref,
     dense_attention_ref,
-    dequantize_uint8_kv,
+    dequantize_symmetric_kv,
     gather_paged_kv,
     paged_attention_ref,
     paged_decode_attention_ref,
@@ -17,5 +17,5 @@ __all__ = [
     "gather_paged_kv",
     "paged_attention_ref",
     "paged_decode_attention_ref",
-    "dequantize_uint8_kv",
+    "dequantize_symmetric_kv",
 ]

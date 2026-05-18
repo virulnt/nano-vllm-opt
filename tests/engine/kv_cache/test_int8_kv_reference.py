@@ -1,4 +1,4 @@
-"""INT8 KV 量化数学与分页 PyTorch oracle 测试。"""
+"""INT8 KV 量化数学与分页 PyTorch oracle 测试（scale-only 对称契约）。"""
 
 import pytest
 import torch
@@ -6,115 +6,149 @@ import torch
 from operators.mini_flash_attention.pytorch import decode_attention_ref
 from operators.mini_flash_attention.pytorch import varlen_attention_ref
 from operators.kv_cache.pytorch import (
-    dequantize_asymmetric_uint8,
+    dequantize_symmetric_int8,
     gather_paged_int8_reference,
     paged_attention_int8_reference,
     paged_prefill_attention_int8_reference,
-    quantize_asymmetric_uint8,
+    quantize_symmetric_int8,
     scatter_int8_reference,
 )
+from operators.kv_cache.triton.store_int8 import KV_SCALE_MIN
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-def test_quantize_asymmetric_uint8_shape_dtype_and_error(dtype, head_dim):
+def test_quantize_symmetric_int8_shape_dtype_and_error(dtype, head_dim):
     torch.manual_seed(head_dim)
     x = torch.randn(5, 3, head_dim, dtype=dtype)
 
-    payload, qparams = quantize_asymmetric_uint8(x)
-    restored = dequantize_asymmetric_uint8(payload, qparams)
+    payload, scales = quantize_symmetric_int8(x)
+    restored = dequantize_symmetric_int8(payload, scales, dtype)
 
     assert payload.shape == x.shape
-    assert payload.dtype == torch.uint8
-    assert qparams.shape == x.shape[:-1] + (2,)
-    assert qparams.dtype == dtype
+    assert payload.dtype == torch.int8
+    assert scales.shape == x.shape[:-1]
+    assert scales.dtype == torch.float32
     assert restored.shape == x.shape
     assert restored.dtype == dtype
-    assert torch.isfinite(qparams).all()
+    assert torch.isfinite(scales).all()
     assert torch.isfinite(restored).all()
-    # qparams 的低精度舍入会引入少量附加误差，使用一个量化步长作为稳健上界。
+    # round-half-up 的量化误差 <= scale/2，再叠加回写模型 dtype 的舍入；
+    # 取一个完整量化步长作为稳健上界（bf16 的 2^-9 相对误差已含在内）。
     error = (restored.float() - x.float()).abs().amax(dim=-1)
-    assert torch.all(error <= qparams[..., 0].float() * 1.05 + 1e-6)
+    assert torch.all(error <= scales * 1.05 + 1e-6)
 
 
-def test_quantize_asymmetric_uint8_known_payload_and_half_up_rounding():
-    x = torch.tensor([[-1.0, -0.5, 0.5, 254.0]], dtype=torch.float16)
+def test_quantize_symmetric_int8_known_payload_and_half_up_rounding():
+    """三个样本都落在 .5 边界上，用来钉死 round-half-up 而非 round-half-even。
 
-    payload, qparams = quantize_asymmetric_uint8(x)
+    absmax=254 ⇒ scale=2.0；5.0/2=2.5、-7.0/2=-3.5、1.0/2=0.5 三处的
+    half-even 结果分别是 2、-4、0，与下面的期望值都不同。"""
+    x = torch.tensor([[5.0, -7.0, 1.0, 254.0]], dtype=torch.float16)
 
-    assert payload.tolist() == [[0, 1, 2, 255]]
-    assert qparams.tolist() == [[1.0, 1.0]]
+    payload, scales = quantize_symmetric_int8(x)
+
+    assert payload.tolist() == [[3, -3, 1, 127]]
+    assert scales.tolist() == [2.0]
 
 
-@pytest.mark.parametrize("value", [0.0, 3.5, -7.0])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_quantize_asymmetric_uint8_constant_vector_uses_exact_fallback(value, dtype):
-    x = torch.full((2, 3, 64), value, dtype=dtype)
+def test_quantize_symmetric_int8_zero_vector_is_the_only_degenerate_case(dtype):
+    """absmax=0 是 scale-only 契约里唯一的退化情形：scale 被下限钳住、payload 全 0。"""
+    x = torch.zeros(2, 3, 64, dtype=dtype)
 
-    payload, qparams = quantize_asymmetric_uint8(x)
+    payload, scales = quantize_symmetric_int8(x)
 
     assert torch.count_nonzero(payload) == 0
-    assert torch.equal(qparams[..., 0], torch.ones_like(qparams[..., 0]))
-    assert torch.equal(qparams[..., 1], torch.full_like(qparams[..., 1], -value))
-    assert torch.equal(dequantize_asymmetric_uint8(payload, qparams), x)
+    assert torch.equal(scales, torch.full_like(scales, KV_SCALE_MIN))
+    assert torch.equal(dequantize_symmetric_int8(payload, scales, dtype), x)
 
 
-def test_quantize_asymmetric_uint8_stored_scale_underflow_uses_fallback():
+@pytest.mark.parametrize("value", [3.5, -7.0])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_quantize_symmetric_int8_constant_vector_saturates_one_end(value, dtype):
+    """常量向量在对称契约下不再退化：全部落到 ±127 这一个格点上。
+
+    这正是 spec §2.2 说的"用精度换契约统一"——旧非对称契约对常量向量是精确的。"""
+    x = torch.full((2, 3, 64), value, dtype=dtype)
+
+    payload, scales = quantize_symmetric_int8(x)
+    restored = dequantize_symmetric_int8(payload, scales, dtype)
+
+    assert torch.all(payload == (127 if value > 0 else -127))
+    torch.testing.assert_close(restored, x, rtol=1e-2, atol=1e-2)
+
+
+def test_quantize_symmetric_int8_tiny_absmax_clamps_to_scale_floor():
+    """absmax 远小于下限时 scale 被钳到 KV_SCALE_MIN，payload 归零而不是放大舍入。"""
     x = torch.tensor(
         [[0.0, torch.finfo(torch.float16).smallest_normal / 1024]],
         dtype=torch.float16,
     )
 
-    payload, qparams = quantize_asymmetric_uint8(x)
+    payload, scales = quantize_symmetric_int8(x)
 
     assert payload.tolist() == [[0, 0]]
-    assert qparams.tolist() == [[1.0, 0.0]]
+    # 逐位比较会栽在 fp32(1e-6) != python float 1e-6 上，这里比的是"钳到了下限"。
+    assert scales.tolist() == pytest.approx([KV_SCALE_MIN])
 
 
-def test_quantize_asymmetric_uint8_stored_zero_overflow_uses_fallback():
+def test_quantize_symmetric_int8_model_dtype_extrema_need_no_fallback():
+    """FP16 极值不再触发退化编码：FP32 缩放页装得下 amax/127（spec §2.5）。"""
     x = torch.tensor([[32768.0, 32800.0]], dtype=torch.float16)
 
-    payload, qparams = quantize_asymmetric_uint8(x)
+    payload, scales = quantize_symmetric_int8(x)
 
-    assert payload.tolist() == [[0, 0]]
-    assert qparams.tolist() == [[1.0, -32768.0]]
-    assert torch.isfinite(qparams).all()
+    assert payload.tolist() == [[127, 127]]
+    assert torch.isfinite(scales).all()
+    assert scales.item() == pytest.approx(32800.0 / 127.0, rel=1e-6)
 
 
-def test_quantize_asymmetric_uint8_bfloat16_opposite_extrema_are_finite():
+def test_quantize_symmetric_int8_bfloat16_opposite_extrema_are_finite():
+    """BF16 上界 3.39e38 除以 127 仍在 FP32 内——半精度缩放页会溢出，FP32 不会。"""
     limit = torch.finfo(torch.bfloat16).max
     x = torch.tensor([[-limit, limit]], dtype=torch.bfloat16)
 
-    payload, qparams = quantize_asymmetric_uint8(x)
+    payload, scales = quantize_symmetric_int8(x)
 
-    assert payload.tolist() == [[0, 255]]
-    assert torch.isfinite(qparams).all()
+    assert payload.tolist() == [[-127, 127]]
+    assert torch.isfinite(scales).all()
+    assert scales.item() > torch.finfo(torch.float16).max
 
 
-def test_quantize_asymmetric_uint8_supports_noncontiguous_input():
+def test_quantize_symmetric_int8_supports_noncontiguous_input():
     base = torch.arange(32, dtype=torch.float16).reshape(2, 16)
     x = base[:, ::2]
     assert not x.is_contiguous()
 
-    payload, qparams = quantize_asymmetric_uint8(x)
+    payload, scales = quantize_symmetric_int8(x)
 
-    assert torch.isfinite(dequantize_asymmetric_uint8(payload, qparams)).all()
+    assert torch.isfinite(
+        dequantize_symmetric_int8(payload, scales, torch.float16)
+    ).all()
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
-def test_quantize_asymmetric_uint8_rejects_nonfinite_input(bad):
+def test_quantize_symmetric_int8_rejects_nonfinite_input(bad):
     x = torch.tensor([[0.0, bad]], dtype=torch.float16)
 
     with pytest.raises(ValueError, match="NaN/Inf"):
-        quantize_asymmetric_uint8(x)
+        quantize_symmetric_int8(x)
 
 
-def test_dequantize_asymmetric_uint8_rejects_mismatched_qparams_shape():
-    payload = torch.zeros(2, 3, 64, dtype=torch.uint8)
-    qparams = torch.ones(2, 3, 1, dtype=torch.float16)
+def test_dequantize_symmetric_int8_rejects_mismatched_scale_shape_and_dtype():
+    payload = torch.zeros(2, 3, 64, dtype=torch.int8)
 
-    with pytest.raises(ValueError, match="qparams"):
-        dequantize_asymmetric_uint8(payload, qparams)
+    with pytest.raises(ValueError, match="scales"):
+        dequantize_symmetric_int8(payload, torch.ones(2, 1), torch.float16)
+    with pytest.raises(TypeError, match="float32"):
+        dequantize_symmetric_int8(
+            payload, torch.ones(2, 3, dtype=torch.float16), torch.float16
+        )
+    with pytest.raises(TypeError, match="int8"):
+        dequantize_symmetric_int8(
+            payload.view(torch.uint8), torch.ones(2, 3), torch.float16
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -123,12 +157,12 @@ def test_scatter_int8_reference_matches_quantization_and_slot_addresses(dtype):
     key = torch.randn(5, 2, 64, dtype=dtype)
     value = torch.randn_like(key)
     slot_mapping = torch.tensor([0, 257, -1, 511, 768], dtype=torch.int32)
-    k_cache = torch.full((4, 256, 2, 64), 13, dtype=torch.uint8)
-    v_cache = torch.full_like(k_cache, 17)
-    k_qparams = torch.full((4, 256, 2, 2), -2, dtype=dtype)
-    v_qparams = torch.full_like(k_qparams, 3)
-    expected_k, expected_kq = quantize_asymmetric_uint8(key)
-    expected_v, expected_vq = quantize_asymmetric_uint8(value)
+    k_cache = torch.full((4, 256, 2, 64), 13, dtype=torch.int8)
+    v_cache = torch.full_like(k_cache, -17)
+    k_scales = torch.full((4, 256, 2), -2.0, dtype=torch.float32)
+    v_scales = torch.full_like(k_scales, 3.0)
+    expected_k, expected_ks = quantize_symmetric_int8(key)
+    expected_v, expected_vs = quantize_symmetric_int8(value)
 
     scatter_int8_reference(
         key,
@@ -136,8 +170,8 @@ def test_scatter_int8_reference_matches_quantization_and_slot_addresses(dtype):
         slot_mapping,
         k_cache,
         v_cache,
-        k_qparams,
-        v_qparams,
+        k_scales,
+        v_scales,
     )
 
     for token, slot in enumerate(slot_mapping.tolist()):
@@ -146,22 +180,22 @@ def test_scatter_int8_reference_matches_quantization_and_slot_addresses(dtype):
         block, offset = divmod(slot, 256)
         assert torch.equal(k_cache[block, offset], expected_k[token])
         assert torch.equal(v_cache[block, offset], expected_v[token])
-        assert torch.equal(k_qparams[block, offset], expected_kq[token])
-        assert torch.equal(v_qparams[block, offset], expected_vq[token])
+        assert torch.equal(k_scales[block, offset], expected_ks[token])
+        assert torch.equal(v_scales[block, offset], expected_vs[token])
     # padding token 不得写入任意 cache slot。
     assert torch.count_nonzero(k_cache == 13) > 0
-    assert torch.count_nonzero(v_cache == 17) > 0
+    assert torch.count_nonzero(v_cache == -17) > 0
 
 
 def test_scatter_int8_reference_validates_all_slots_before_writing():
     key = torch.randn(2, 1, 4, dtype=torch.float16)
     value = torch.randn_like(key)
-    k_cache = torch.full((1, 2, 1, 4), 13, dtype=torch.uint8)
-    v_cache = torch.full_like(k_cache, 17)
-    k_qparams = torch.full((1, 2, 1, 2), -2, dtype=torch.float16)
-    v_qparams = torch.full_like(k_qparams, 3)
+    k_cache = torch.full((1, 2, 1, 4), 13, dtype=torch.int8)
+    v_cache = torch.full_like(k_cache, -17)
+    k_scales = torch.full((1, 2, 1), -2.0, dtype=torch.float32)
+    v_scales = torch.full_like(k_scales, 3.0)
     before = tuple(
-        tensor.clone() for tensor in (k_cache, v_cache, k_qparams, v_qparams)
+        tensor.clone() for tensor in (k_cache, v_cache, k_scales, v_scales)
     )
 
     with pytest.raises(IndexError, match="physical slot"):
@@ -171,11 +205,11 @@ def test_scatter_int8_reference_validates_all_slots_before_writing():
             torch.tensor([0, 2], dtype=torch.int32),
             k_cache,
             v_cache,
-            k_qparams,
-            v_qparams,
+            k_scales,
+            v_scales,
         )
 
-    for actual, expected in zip((k_cache, v_cache, k_qparams, v_qparams), before):
+    for actual, expected in zip((k_cache, v_cache, k_scales, v_scales), before):
         assert torch.equal(actual, expected)
 
 
@@ -193,10 +227,10 @@ def _build_paged_reference_case(dtype, lengths, num_kv_heads=2, head_dim=64):
         [row + [-1] * (max_blocks - len(row)) for row in block_rows],
         dtype=torch.int32,
     )
-    k_cache = torch.zeros(14, block_size, num_kv_heads, head_dim, dtype=torch.uint8)
+    k_cache = torch.zeros(14, block_size, num_kv_heads, head_dim, dtype=torch.int8)
     v_cache = torch.zeros_like(k_cache)
-    k_qparams = torch.zeros(14, block_size, num_kv_heads, 2, dtype=dtype)
-    v_qparams = torch.zeros_like(k_qparams)
+    k_scales = torch.zeros(14, block_size, num_kv_heads, dtype=torch.float32)
+    v_scales = torch.zeros_like(k_scales)
     original = []
     for seq, (length, blocks) in enumerate(zip(lengths, block_rows)):
         torch.manual_seed(100 + seq)
@@ -212,15 +246,15 @@ def _build_paged_reference_case(dtype, lengths, num_kv_heads=2, head_dim=64):
             torch.tensor(slots, dtype=torch.int32),
             k_cache,
             v_cache,
-            k_qparams,
-            v_qparams,
+            k_scales,
+            v_scales,
         )
         original.append((key, value))
     return (
         k_cache,
         v_cache,
-        k_qparams,
-        v_qparams,
+        k_scales,
+        v_scales,
         block_tables,
         original,
     )
@@ -236,7 +270,7 @@ def test_paged_attention_int8_reference_covers_boundaries_gqa_and_sparse_blocks(
 
     out = paged_attention_int8_reference(q, kc, vc, ks, vs, block_tables, context_lens)
     packed_k, packed_v, cu_k = gather_paged_int8_reference(
-        kc, vc, ks, vs, block_tables, context_lens
+        kc, vc, ks, vs, block_tables, context_lens, dtype
     )
     rows = []
     for seq, length in enumerate(lengths):
@@ -274,6 +308,7 @@ def test_paged_prefill_int8_reference_materializes_only_batch_context(dtype):
         vs,
         block_tables,
         torch.tensor(full_lengths, dtype=torch.int32),
+        dtype,
     )
     expected = varlen_attention_ref(q, packed_k, packed_v, cu_q, gathered_cu)
 
@@ -295,6 +330,7 @@ def test_gather_paged_int8_reference_rejects_invalid_block_table():
             vs,
             block_tables,
             torch.tensor([1], dtype=torch.int32),
+            torch.float16,
         )
 
 
@@ -309,4 +345,5 @@ def test_gather_paged_int8_reference_rejects_short_block_table():
             vs,
             torch.tensor([[7]], dtype=torch.int32),
             torch.tensor([257], dtype=torch.int32),
+            torch.float16,
         )

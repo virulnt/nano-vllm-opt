@@ -282,26 +282,34 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+        # 分数表只被 PagedEviction 消费；关驱逐时不分配，写入核随之走 HAS_SCORE=False。
+        # 预算除法与真实分配必须用同一个开关，否则块数会算错 4 字节/块。
+        enable_eviction_score = config.kv_eviction_budget_tokens is not None
         block_bytes = kv_block_bytes(
-            hf_config, self.block_size, config.kvcache_dtype, self.world_size
+            hf_config,
+            self.block_size,
+            config.kvcache_dtype,
+            self.world_size,
+            enable_eviction_score,
         )
         config.num_kvcache_blocks = (
             int(total * config.gpu_memory_utilization - used - peak + current)
             // block_bytes
         )
         assert config.num_kvcache_blocks > 0
-        payload, qparams, score_sum = build_kv_cache(
+        payload, scale_cache, score_sum = build_kv_cache(
             hf_config,
             config.num_kvcache_blocks,
             self.block_size,
             config.kvcache_dtype,
             torch.device("cuda", self.rank),
             self.world_size,
+            enable_eviction_score,
         )
         self.kv_cache = payload
-        self.kv_qparams = qparams
+        self.kv_scale_cache = scale_cache
         self.kv_score_sum = score_sum
-        bind_kv_cache_to_modules(self.model, payload, qparams, score_sum)
+        bind_kv_cache_to_modules(self.model, payload, scale_cache, score_sum)
 
     def _reset_block_scores(self, block_ids: list[int]) -> None:
         """分配后首写块的驱逐分数清零。

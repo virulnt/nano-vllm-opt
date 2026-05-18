@@ -17,15 +17,16 @@ BLOCK_SIZE = 256
 
 
 def _make_cache(dtype, heads=2, head_dim=64):
+    """dtype 只决定 K/V 输入精度；缩放页固定 FP32（scale-only 对称契约）。"""
     k_cache = torch.zeros(
-        (NUM_BLOCKS, BLOCK_SIZE, heads, head_dim), dtype=torch.uint8, device="cuda"
+        (NUM_BLOCKS, BLOCK_SIZE, heads, head_dim), dtype=torch.int8, device="cuda"
     )
     v_cache = torch.zeros_like(k_cache)
-    k_qparams = torch.zeros(
-        (NUM_BLOCKS, BLOCK_SIZE, heads, 2), dtype=dtype, device="cuda"
+    k_scales = torch.zeros(
+        (NUM_BLOCKS, BLOCK_SIZE, heads), dtype=torch.float32, device="cuda"
     )
-    v_qparams = torch.zeros_like(k_qparams)
-    return k_cache, v_cache, k_qparams, v_qparams
+    v_scales = torch.zeros_like(k_scales)
+    return k_cache, v_cache, k_scales, v_scales
 
 
 def _oracle_score(key, value, slots):

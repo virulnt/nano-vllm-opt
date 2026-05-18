@@ -28,8 +28,8 @@ def _storage(dtype=torch.float16):
     return KVCacheStorage(
         k_cache=torch.empty(3, 256, 2, 64, dtype=dtype),
         v_cache=torch.empty(3, 256, 2, 64, dtype=dtype),
-        k_qparams=None,
-        v_qparams=None,
+        k_scale_cache=None,
+        v_scale_cache=None,
     )
 
 
@@ -118,8 +118,8 @@ def test_attention_forward_only_delegates_to_current_backend():
         storage = backend.call[4]
         assert storage.k_cache is attention.k_cache
         assert storage.v_cache is attention.v_cache
-        assert storage.k_qparams is None
-        assert storage.v_qparams is None
+        assert storage.k_scale_cache is None
+        assert storage.v_scale_cache is None
         assert backend.call[5].is_prefill
         assert backend.call[6] == attention.scale
     finally:
@@ -133,15 +133,20 @@ def test_fp16_backend_rejects_unknown_attention_backend():
 
 
 def _int8_storage(dtype, *, device="cpu", blocks=2, heads=2, head_dim=64):
+    """dtype 只决定该用例的 K/V 输入精度；缩放页恒为 FP32。"""
     return KVCacheStorage(
         k_cache=torch.zeros(
-            blocks, 256, heads, head_dim, dtype=torch.uint8, device=device
+            blocks, 256, heads, head_dim, dtype=torch.int8, device=device
         ),
         v_cache=torch.zeros(
-            blocks, 256, heads, head_dim, dtype=torch.uint8, device=device
+            blocks, 256, heads, head_dim, dtype=torch.int8, device=device
         ),
-        k_qparams=torch.ones(blocks, 256, heads, 2, dtype=dtype, device=device),
-        v_qparams=torch.ones(blocks, 256, heads, 2, dtype=dtype, device=device),
+        k_scale_cache=torch.ones(
+            blocks, 256, heads, dtype=torch.float32, device=device
+        ),
+        v_scale_cache=torch.ones(
+            blocks, 256, heads, dtype=torch.float32, device=device
+        ),
     )
 
 
@@ -183,8 +188,8 @@ def test_reference_backend_prefix_prefill_reads_cached_and_new_int8(dtype):
         torch.tensor([0, 1], dtype=torch.int32),
         storage.k_cache,
         storage.v_cache,
-        storage.k_qparams,
-        storage.v_qparams,
+        storage.k_scale_cache,
+        storage.v_scale_cache,
     )
     q = torch.randn(2, 4, 64, dtype=dtype)
     k = torch.randn(2, 2, 64, dtype=dtype)
@@ -202,8 +207,8 @@ def test_reference_backend_prefix_prefill_reads_cached_and_new_int8(dtype):
             for tensor in (
                 storage.k_cache,
                 storage.v_cache,
-                storage.k_qparams,
-                storage.v_qparams,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
             )
         )
     )
@@ -213,15 +218,15 @@ def test_reference_backend_prefix_prefill_reads_cached_and_new_int8(dtype):
         metadata.slot_mapping,
         expected_storage.k_cache,
         expected_storage.v_cache,
-        expected_storage.k_qparams,
-        expected_storage.v_qparams,
+        expected_storage.k_scale_cache,
+        expected_storage.v_scale_cache,
     )
     expected = paged_prefill_attention_int8_reference(
         q,
         expected_storage.k_cache,
         expected_storage.v_cache,
-        expected_storage.k_qparams,
-        expected_storage.v_qparams,
+        expected_storage.k_scale_cache,
+        expected_storage.v_scale_cache,
         metadata.block_tables,
         metadata.cu_seqlens_q,
         metadata.cu_seqlens_k,
@@ -232,7 +237,7 @@ def test_reference_backend_prefix_prefill_reads_cached_and_new_int8(dtype):
 
     assert torch.equal(out, expected)
     assert torch.equal(storage.k_cache, expected_storage.k_cache)
-    assert torch.equal(storage.v_qparams, expected_storage.v_qparams)
+    assert torch.equal(storage.v_scale_cache, expected_storage.v_scale_cache)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -247,8 +252,8 @@ def test_reference_backend_decode_writes_current_token_before_attention(dtype):
         torch.tensor([0, 1], dtype=torch.int32),
         storage.k_cache,
         storage.v_cache,
-        storage.k_qparams,
-        storage.v_qparams,
+        storage.k_scale_cache,
+        storage.v_scale_cache,
     )
     q = torch.randn(1, 4, 64, dtype=dtype)
     current_k = torch.randn(1, 2, 64, dtype=dtype)
@@ -264,8 +269,8 @@ def test_reference_backend_decode_writes_current_token_before_attention(dtype):
             for tensor in (
                 storage.k_cache,
                 storage.v_cache,
-                storage.k_qparams,
-                storage.v_qparams,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
             )
         )
     )
@@ -275,15 +280,15 @@ def test_reference_backend_decode_writes_current_token_before_attention(dtype):
         metadata.slot_mapping,
         expected_storage.k_cache,
         expected_storage.v_cache,
-        expected_storage.k_qparams,
-        expected_storage.v_qparams,
+        expected_storage.k_scale_cache,
+        expected_storage.v_scale_cache,
     )
     expected = paged_attention_int8_reference(
         q,
         expected_storage.k_cache,
         expected_storage.v_cache,
-        expected_storage.k_qparams,
-        expected_storage.v_qparams,
+        expected_storage.k_scale_cache,
+        expected_storage.v_scale_cache,
         metadata.block_tables,
         metadata.context_lens,
         scale=0.125,
@@ -295,7 +300,7 @@ def test_reference_backend_decode_writes_current_token_before_attention(dtype):
 
     assert torch.equal(out, expected)
     assert torch.equal(storage.k_cache[:, 2], expected_storage.k_cache[:, 2])
-    assert torch.equal(storage.v_qparams[:, 2], expected_storage.v_qparams[:, 2])
+    assert torch.equal(storage.v_scale_cache[:, 2], expected_storage.v_scale_cache[:, 2])
 
 
 @pytest.mark.gpu
@@ -309,8 +314,8 @@ def test_cuda_backend_write_and_reference_decode_matches_torch_backend(dtype):
             for tensor in (
                 torch_storage.k_cache,
                 torch_storage.v_cache,
-                torch_storage.k_qparams,
-                torch_storage.v_qparams,
+                torch_storage.k_scale_cache,
+                torch_storage.v_scale_cache,
             )
         )
     )
@@ -328,8 +333,8 @@ def test_cuda_backend_write_and_reference_decode_matches_torch_backend(dtype):
 
     assert torch.equal(cuda_storage.k_cache, torch_storage.k_cache)
     assert torch.equal(cuda_storage.v_cache, torch_storage.v_cache)
-    assert torch.equal(cuda_storage.k_qparams, torch_storage.k_qparams)
-    assert torch.equal(cuda_storage.v_qparams, torch_storage.v_qparams)
+    assert torch.equal(cuda_storage.k_scale_cache, torch_storage.k_scale_cache)
+    assert torch.equal(cuda_storage.v_scale_cache, torch_storage.v_scale_cache)
     assert torch.equal(actual, expected)
 
 
@@ -371,8 +376,8 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
             for tensor in (
                 reference_storage.k_cache,
                 reference_storage.v_cache,
-                reference_storage.k_qparams,
-                reference_storage.v_qparams,
+                reference_storage.k_scale_cache,
+                reference_storage.v_scale_cache,
             )
         )
     )
@@ -385,8 +390,8 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
             torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
             storage.k_cache,
             storage.v_cache,
-            storage.k_qparams,
-            storage.v_qparams,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
         )
     q = torch.randn(2, 4, 64, dtype=dtype, device="cuda")
     k = torch.randn(2, 2, 64, dtype=dtype, device="cuda")
@@ -410,7 +415,7 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
     assert (actual.float() - expected.float()).abs().max().item() < tolerance
     assert torch.isfinite(actual).all()
     assert torch.equal(cuda_storage.k_cache, reference_storage.k_cache)
-    assert torch.equal(cuda_storage.v_qparams, reference_storage.v_qparams)
+    assert torch.equal(cuda_storage.v_scale_cache, reference_storage.v_scale_cache)
 
 
 def test_build_kv_backend_selects_configured_implementation():
@@ -448,6 +453,6 @@ def test_cuda_backend_decode_dispatches_to_fused_kernel(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0][0] is q
     assert calls[0][0][1] is storage.k_cache
-    assert calls[0][0][3] is storage.k_qparams
+    assert calls[0][0][3] is storage.k_scale_cache
     assert calls[0][1]["scale"] == 0.125
     assert calls[0][1]["max_context_len"] == 8192

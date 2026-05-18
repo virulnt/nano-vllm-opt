@@ -28,13 +28,20 @@ class DequantInt8KVBackend:
         # 最近一次物化的临时张量字节数，供字节账对账读取。
         self.last_materialized_bytes = 0
 
-    def _materialize(self, storage: KVCacheStorage, block_tables: torch.Tensor):
+    def _materialize(
+        self,
+        storage: KVCacheStorage,
+        block_tables: torch.Tensor,
+        out_dtype: torch.dtype,
+    ):
+        # 物化精度跟随 q：缩放页是 FP32，模型 dtype 只能由调用方给出。
         fp_k, fp_v, remapped = dequantize_paged_kv(
             storage.k_cache,
             storage.v_cache,
-            storage.k_qparams,
-            storage.v_qparams,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
             block_tables,
+            out_dtype,
         )
         self.last_materialized_bytes = fp_k.numel() * fp_k.element_size() * 2
         return fp_k, fp_v, remapped
@@ -55,7 +62,7 @@ class DequantInt8KVBackend:
                 q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k,
                 metadata.max_seqlen_q, scale=softmax_scale,
             )
-        fp_k, fp_v, remapped = self._materialize(storage, metadata.block_tables)
+        fp_k, fp_v, remapped = self._materialize(storage, metadata.block_tables, q.dtype)
         return paged_prefill_triton(
             q, fp_k, fp_v, remapped, metadata.cu_seqlens_q, metadata.cu_seqlens_k,
             metadata.max_seqlen_q, scale=softmax_scale,
@@ -71,7 +78,7 @@ class DequantInt8KVBackend:
         softmax_scale: float,
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
-        fp_k, fp_v, remapped = self._materialize(storage, metadata.block_tables)
+        fp_k, fp_v, remapped = self._materialize(storage, metadata.block_tables, q.dtype)
         return paged_decode_triton(
             q, fp_k, fp_v, remapped, metadata.context_lens, scale=softmax_scale
         )
