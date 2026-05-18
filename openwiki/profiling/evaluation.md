@@ -1,7 +1,7 @@
 ---
 type: 质量评测
 title: Performance Optimization 的 Quality Gate
-description: 区分 fresh 与真实 INT8 KV 消费路径的 PPL、logits 保真度、lm-eval recovery 与 adapter parity，作为 profiling 结果的有效性护栏。
+description: 区分 fresh 与真实 scale-only INT8/FP8 KV 消费路径的 PPL、logits 保真度、lm-eval recovery 与 adapter parity，作为性能分析结果的有效性护栏。
 tags: [evaluation, profiling, w8a8, fidelity, lm-eval]
 ---
 
@@ -28,7 +28,7 @@ tags: [evaluation, profiling, w8a8, fidelity, lm-eval]
 
 ## 路径区分
 
-质量评测必须区分测到的路径。`LLMEngine.forward_logits()` 整段 fresh prefill 会读取 raw FP K/V，**不测 INT8 KV 读取误差**；`forward_logits_chunked()` 通过分页 block table 让后续块读取已量化 KV，才是 INT8 KV 消费口径。`benchmarks/eval_harness.py` 为两者分别建模，报告中不可混称。
+质量评测必须区分测到的路径。`LLMEngine.forward_logits()` 整段 fresh prefill 会读取 raw FP K/V，**不测 8-bit KV 读取误差**；`forward_logits_chunked()` 通过分页 block table 让后续块读取已量化 KV，才是 INT8/FP8 KV 消费口径。`benchmarks/eval_harness.py` 为两者分别建模，报告中不可混称。当前 INT8 是 signed `torch.int8`、FP8 是 `torch.float8_e4m3fn`，两者均使用逐 token、逐 KV head 的 FP32 scale；旧 asymmetric `uint8` 结果不得冒充当前质量门禁。布局与读取路径见[分页 KV Cache](../architecture/kv-cache.md)。
 
 ## 评测族
 
@@ -43,7 +43,7 @@ tags: [evaluation, profiling, w8a8, fidelity, lm-eval]
 
 ## 结果可回放要求
 
-`benchmarks/protocol.py` 规定正式结果应包含运行身份、命令/环境、数据指纹与清晰的真实路径标记；子进程 stdout 使用协议化输出，结果/manifest 采用原子写入，避免半份结果成为事实源。采样限制、未测项和无 GPU 情形必须在报告中标注；没有 `results/` 实测佐证的数字一律写明“未覆盖”，不得补成结论或按相邻配置外推。尤其 fresh PPL 不能作为 INT8 KV **读取**质量的证明；只有 chunked 路径覆盖这一误差源。
+`benchmarks/protocol.py` 规定正式结果应包含运行身份、命令/环境、数据指纹与清晰的真实路径标记；子进程 stdout 使用协议化输出，结果/manifest 采用原子写入，避免半份结果成为事实源。采样限制、未测项和无 GPU 情形必须在报告中标注；没有 `results/` 实测佐证的数字一律写明“未覆盖”，不得补成结论或按相邻配置外推。尤其 fresh PPL 不能作为 8-bit KV **读取**质量的证明；只有 chunked 路径覆盖这一误差源。`results/kv-cache/scale-only-contract/report.md` 是当前 scale-only INT8/FP8 的实测证据，并明确限制了样本、长度、失败格和不能外推的结论；引用其中数字时必须携带这些边界。
 
 ## 事实源关系
 

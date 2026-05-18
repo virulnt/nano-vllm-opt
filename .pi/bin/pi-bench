@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# benchmark / profiler 证据压缩入口：只读会话，等价于 Claude Code 的 bench-reader 子代理。
+#
+# 只读是这个角色的定义的一部分：它读 results/、logs/ 与 profiler 导出，不重跑实验、
+# 不改写结果文件。要跑实验请用普通会话，入口见 .claude/rules/benchmarks.md。
+#
+# 模型用 PI_BENCH_MODEL 指定。
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+exec env PI_ROLE_MODEL="${PI_BENCH_MODEL:-}" \
+  "$script_dir/_pi-readonly" ".claude/agents/bench-reader.md" "$@"

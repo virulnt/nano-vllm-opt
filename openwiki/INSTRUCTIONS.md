@@ -8,7 +8,7 @@
 
 2. 关键不变式（务必如实反映，不要弱化或省略）
    - 真实 W8A8 引擎路径只吃 compressed-tensors 产物；nano-native 量化实现（rtn.py、smoothquant.py）仅做数学对拍，不是生产血缘
-   - INT8 KV 是在线 per-token-per-KV-head asymmetric uint8，payload 与 scale/zero 按 block 索引绑定，生命周期与物理块一致
+   - INT8 KV 是在线 per-token-per-KV-head symmetric、scale-only：signed int8 payload 与单个 FP32 缩放因子按同层同物理块索引绑定，没有零点，生命周期与物理块一致；缩放因子取 FP32 是硬要求，该布局与退役的非对称 uint8 契约逐字节等大，不得对外叙述成显存收益
    - `kvcache_block_size` 默认 16，合法值必须是 2 的幂且 >= 16，这是 Triton tile 对齐的硬约束，不是可自由调节的调度参数
    - 项目不允许 silent fallback：目标 kernel/量化格式/执行路径不可用时必须显式报错或由 Config 字段明确选择
    - 不要把 nano-vLLM 原有的前缀哈希、引用计数、空闲队列表述为本项目原创

@@ -1,8 +1,16 @@
 ---
 type: 性能实验
 title: Performance Profiling 与 Benchmark 方法
-description: 按 operator → engine → end-to-end 三层组织性能测量、归因与结果解释，避免微基准替代端到端、fresh prefill 替代 INT8 KV 消费等常见口径错误。
+description: 按算子 → 引擎 → 端到端三层组织性能测量、归因与结果解释，并说明 serving 并发阶梯如何区分完成并发、零抢占驻留容量与理论 KV 容量。
 tags: [profiling, benchmarks, performance, kv-cache, attribution]
+openwiki:
+  roles: [testing, workflow, operations]
+  change_kinds: [benchmark, attribution, serving]
+  source_paths: [benchmarks/protocol.py, benchmarks/bench_serving.py, benchmarks/operator_replay.py, benchmarks/kv_cache_memory.py]
+  symbols: [op_serving_cell, _ServingProbe, format_report, max_ok_concurrency]
+  test_paths: [tests/benchmarks/test_protocol.py, tests/benchmarks/test_operator_attribution.py, tests/benchmarks/test_bench_serving.py]
+  invariants: [算子微基准不得直接外推为端到端收益。, 请求完成不等于请求曾同时驻留，容量必须结合抢占与最大 forward 序列数解释。]
+  validation_commands: [uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_protocol.py -q]
 ---
 
 # Performance Profiling 与 Benchmark 方法
@@ -67,9 +75,21 @@ operator 微基准必须用 warm-up、同步、子进程隔离，排除 autotune
 | TPOT / ITL | `benchmarks/steploop.py`、`benchmarks/mixed_batch_trace.py` | 每 token / 每步延迟 |
 | Throughput | `benchmarks/perf_matrix.py` | tok/s，区分 eager / CUDA graph、batch size |
 | Peak GPU memory | `benchmarks/kv_cache_memory.py`、`benchmarks/perf_matrix.py` | 12 GB 卡上的上下文上限 |
-| 长上下文 passkey | `benchmarks/needle_probe.py` | 16K / 更长上下文检索能力 |
+| 长上下文 passkey | `benchmarks/needle_probe.py` | 指定长度和样本内的检索能力，不代表通用长上下文质量 |
 
 端到端结果必须写明硬件、CUDA/Torch/Triton 版本、commit、采样量、是否启用 CUDA graph。
+
+### Serving 并发阶梯
+
+`benchmarks/bench_serving.py` 是当前并发容量与用户指标的 owning 入口。每个并发格在独立子进程中构造 `LLM`，以避免进程级 process group、共享内存、KV 池预算和显存碎片跨格污染；OOM、初始化失败和 warm-up 失败会作为状态保留。`_ServingProbe` 包装 `Scheduler.schedule` 与 `preempt`，记录 `max_forward_seqs`、块使用峰值和 `preemptions`，同时 `op_serving_cell` 记录 TTFT、ITL/TPOT、输出吞吐、峰值显存及 KV 字节账。
+
+解读时必须区分三种数：
+
+1. **最大完成并发**：`status=ok` 的最大提交并发；调度器可通过抢占和重预填充最终完成，因此它不是容量上限。
+2. **零抢占驻留证据**：`preemptions=0` 且 `max_forward_seqs` 覆盖提交请求，才支持这些请求在该次 workload 中无需容量抢占。
+3. **理论容量**：`kv_tokens_capacity` 与 `workload_sequence_capacity` 来自实际 KV block 数和布局公式，用于解释边界，不替代调度观测。
+
+普通 serving 表在重复之间清除空闲块的前缀哈希元数据，避免 prefix reuse 混入容量归因；前缀收益应由专用 `prefix_ttft` 实验说明。当前 `results/system/serving/report.md` 提供了受具体硬件、工作负载和运行状态约束的实测链条；旧报告仍含重构前 qparams 用语时，应以当前 scale-only 报告和代码解释布局，不能把旧术语恢复为运行契约。
 
 ## 5. Attribution
 
@@ -109,6 +129,9 @@ uv run pytest tests/benchmarks/test_protocol.py tests/benchmarks/test_operator_a
 
 # 容量、显存、驱逐
 uv run pytest tests/benchmarks/test_kv_budget.py tests/benchmarks/test_kv_cache_memory.py tests/benchmarks/test_eviction_matrix.py -q
+
+# Serving 并发阶梯的解析、汇总和容量语义
+uv run pytest tests/benchmarks/test_bench_serving.py -q
 
 # 混合批与 trace
 uv run pytest tests/benchmarks/test_mixed_batch_trace.py -q
