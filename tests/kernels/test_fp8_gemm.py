@@ -153,7 +153,7 @@ def test_scaled_mm_matches_oracle_with_bf16_output():
 
 def test_scaled_mm_rejects_fp16_output_instead_of_returning_wrong_numbers():
     """实测发现：逐行/逐列缩放 + fp16 输出在本环境下不报错但数值错误（幅值偏大
-    60~90x，见 operators/quant_fp8/pytorch/scaled_mm.py 模块 docstring）。后端 A
+    60~90x，见 operators/quant_fp8/pytorch/baseline.py 模块 docstring）。后端 A
     必须显式拒绝这个组合，不能让调用方拿到静默错误的结果。"""
     a, b, a_scale, b_scale = _make_operands(32, 64, 256)
     with pytest.raises(ValueError):

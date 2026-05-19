@@ -7,8 +7,8 @@ openwiki:
   roles: [architecture, domain]
   change_kinds: [kv-contract, lifecycle, backend]
   source_paths: [myvllm/engine/kv_quant.py, myvllm/engine/kv_layout.py, myvllm/engine/kv_backend.py, myvllm/engine/block_manager.py, operators/kv_cache/triton/store_per_token_head.py]
-  symbols: [KVQuantMode, normalize_kvcache_dtype, build_kv_cache, KVCacheBackend, CudaQuantizedKVBackend, BlockManager, PagedEvictionRunner]
-  test_paths: [tests/engine/kv_cache/test_kv_quant_mode.py, tests/engine/kv_cache/test_kv_layout.py, tests/engine/kv_cache/test_kv_backend.py, tests/kernels/test_store_kvcache_int8.py]
+  symbols: [KVQuantMode, normalize_kvcache_dtype, build_kv_cache, build_kv_backend, KVCacheBackend, QuantizedKVBackend, BlockManager, PagedEvictionRunner]
+  test_paths: [tests/engine/kv_cache/test_kv_quant_mode.py, tests/engine/kv_cache/test_kv_layout.py, tests/engine/kv_cache/test_kv_backend.py, tests/engine/kv_cache/test_backend_capability_matrix.py, tests/kernels/test_paged_prefill_quantized_cuda.py, tests/kernels/test_paged_decode_quantized_cuda.py]
   invariants: [8-bit payload 与逐 token 逐 KV head 的 FP32 scale 使用同一物理槽并同生共死。, 正式 INT8 是 scale-only 对称 signed int8；旧非对称 uint8 仅为冻结误差对照。, kvcache_block_size 必须是不小于 16 的 2 的幂。]
   validation_commands: [uv run pytest tests/engine/kv_cache/test_kv_quant_mode.py tests/engine/kv_cache/test_kv_layout.py tests/engine/kv_cache/test_kv_backend.py -q]
 ---
@@ -64,11 +64,14 @@ flowchart TD
 图示体现 `KVCacheBackend` 的硬顺序：先将本轮 K/V 写入 storage，再按 metadata 选择原精度 fresh prefill 或分页 consumer。
 
 - `Fp16KVBackend`：以 `store_kvcache()` 写入。Triton 下 fresh prefill 调 `varlen_prefill_triton()`，有块表时调 `paged_prefill_triton()`，decode 调 `paged_decode_triton()`；`attention_backend="flash_attn"` 是显式对照选择。
-- `CudaQuantizedKVBackend`：以 `quantize_and_scatter_per_token_head()` 融合量化并写 payload/scale。fresh prefill 仍读取本轮原精度 K/V；prefix/chunked prefill 调 `paged_prefill_int8_triton()`，decode 调 `paged_decode_int8()`。两个读核通过指针 dtype 特化支持 INT8 与 FP8。
-- `CudaInt8KVBackend` 与 `CudaFp8KVBackend` 只固定 payload dtype；前者保留历史兼容入口，后者使用 `torch.float8_e4m3fn`。
+- `QuantizedKVBackend(mode, attention_backend)` 是 INT8/FP8 共用调度骨架。`attention_backend="triton"` 以 `quantize_and_scatter_per_token_head()` 写入，并调用 `paged_prefill_quantized_triton()`、`paged_decode_quantized()`；指针 dtype 特化区分 signed INT8 与 FP8 E4M3FN。
+- `attention_backend="cuda"` 以原生 `store_int8` 或 `store_fp8` 写入。prefix/chunked prefill 直接调用 `paged_prefill_quantized_cuda()` 读取 payload、FP32 scale 页和 `block_tables`；decode 按模式调用 `paged_decode_quantized_cuda_auto()` 或 `paged_decode_quantized_fp8_cuda_auto()`，长上下文可显式走 split-K 与 LSE 归并。它不物化 dense KV，也不回落 Triton。
+- fresh prefill 是独立语义：K/V 本轮刚产生，量化 backend 统一读取原精度 K/V 并调用 `varlen_prefill_triton()`；即使显式选择 CUDA 量化消费端也如此。这是固定执行图，不是目标 kernel 失败后的 fallback。
 - `TorchReferenceKVBackend` 是 INT8 PyTorch correctness oracle，不进入生产调度。当前 FP8 oracle 位于 `operators/kv_cache/pytorch/`，但引擎参考 backend 没有自动切成 FP8。
 
-8-bit KV 只支持 Triton attention；与 `flash_attn` 组合时 `build_kv_backend()` 显式报错。storage 校验要求 payload dtype 与模式一致、scale shape 为 `payload.shape[:-1]`、scale 为 FP32 且设备匹配。FP8 写侧在转换前钳位到 E4M3FN 可表示范围，避免超界产生 NaN；目标 backend 不可用时不得切换实现。
+8-bit KV 支持显式 Triton 或 CUDA attention；与 `flash_attn` 组合时 `build_kv_backend()` 显式报错。storage 校验要求 payload dtype 与模式一致、scale shape 为 `payload.shape[:-1]`、scale 为 FP32 且设备匹配。FP8 写侧在转换前钳位到 E4M3FN 可表示范围，避免超界产生 NaN；目标 backend 不可用时不得切换实现。
+
+CUDA 量化 KV 当前定位为 **correctness-first**：测试覆盖引擎能力矩阵、独立 PyTorch oracle 对拍、乱序块表、prefix/chunked paged prefill、单核与 split-K decode，以及 standalone kernel 的 CUDA graph capture/replay。仓库没有据此建立端到端 TTFT、TPOT、吞吐或峰值显存结论；任何性能声明仍须按[性能分析](../profiling/benchmarks.md)完成算子、引擎、端到端三层归因。
 
 ## 分配、共享、释放与重用
 
@@ -100,8 +103,8 @@ flowchart TD
 
 1. 在 `myvllm/engine/kv_quant.py` 增加 `KVQuantMode`、规范名、payload dtype 和边界；别名只有兼容证据时才添加。
 2. 更新 `kv_layout.py` 的字节账和张量布局，确保预算计算与真实分配使用相同 `enable_eviction_score`。
-3. 在 `operators/kv_cache/` 增加独立 PyTorch oracle、Triton 写入/反量化；若无 CUDA 后端，应显式拒绝而非回退。
-4. 在 `kv_backend.py` 完成 backend 构造、fresh/paged/decode 接线及 FlashAttention 拒绝语义。
+3. 在 `operators/kv_cache/` 增加独立 PyTorch oracle及所需 Triton/CUDA 写入；在 `operators/mini_flash_attention/` 增加对应 consumer。每个入口必须在算子族 `SPEC` 标注角色；若某后端未实现，应显式拒绝而非回退。
+4. 在 `kv_backend.py` 完成 `(KVQuantMode, attention_backend)` 构造、fresh/paged/decode 接线及 FlashAttention 拒绝语义；保持 fresh prefill 与分页 consumer 的既定分流。
 5. 核对 `Config` 校验、`ModelRunner` 分配/绑定、驱逐支持集合，以及真实消费者使用的 `myvllm` 导入路径。
 6. 先跑模式、布局和 backend CPU 测试，再跑写入、paged prefill/decode GPU 对拍；质量或性能声明还须走[质量门禁](../profiling/evaluation.md)和[性能分析](../profiling/benchmarks.md)。
 
@@ -114,8 +117,9 @@ flowchart TD
 uv run pytest tests/engine/kv_cache/test_kv_quant_mode.py tests/engine/kv_cache/test_kv_layout.py tests/engine/kv_cache/test_kv_backend.py -q
 uv run pytest tests/engine/kv_cache/test_block_manager_prefix.py tests/engine/kv_cache/test_block_manager_evict.py tests/engine/kv_cache/test_eviction_policy.py -q
 
-# 条件性 GPU：修改 payload 数学、写入或 consumer 时
-uv run pytest tests/kernels/test_store_kvcache_int8.py tests/kernels/test_paged_prefill_int8.py tests/kernels/test_paged_decode_int8.py -q
+# 条件性 GPU：修改 CUDA 能力矩阵、payload 数学、写入或 consumer 时
+uv run pytest tests/engine/kv_cache/test_backend_capability_matrix.py tests/kernels/test_store_kvcache_int8.py tests/kernels/test_store_kvcache_fp8.py -q
+uv run pytest tests/kernels/test_paged_prefill_quantized_cuda.py tests/kernels/test_paged_decode_quantized_cuda.py -q
 
 # 条件性质量：改变 dtype、量化边界或反量化时
 uv run pytest tests/evals/test_kv_quality_matrix.py -q

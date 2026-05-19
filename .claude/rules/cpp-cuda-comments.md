@@ -1,6 +1,5 @@
 ---
 paths:
-  - "operators/**/csrc/**"
   - "operators/**/*.cu"
   - "operators/**/*.cuh"
   - "operators/**/*.cpp"

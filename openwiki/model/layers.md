@@ -12,7 +12,7 @@ tags: [models, layers, qwen3, llama]
 ## 共享层约定
 
 - `ColumnParallelLinear` 沿输出维分片；`RowParallelLinear` 沿输入维分片并 `all_reduce`。普通/INT8 权重逻辑布局为 `[out_features,in_features]`。
-- W8A8 Linear 接收 `x_q:int8[M,K]` 与 `x_scale:float32[M]`；W4A16 保留 `[K/8,N] int32` packed 权重和 `[K/group_size,N]` scale。
+- W8A8 Linear 由 `ExecutionPlan` 决定 `x_q` 为 `torch.int8` 或 `torch.float8_e4m3fn [M,K]`，`x_scale` 始终为 `float32[M]`；W4A16 保留 `[K/8,N] int32` packed 权重和 `[K/group_size,N]` scale。
 - `Attention` 接收展平 token-major 的 `q:[T,Hq,D]`、`k/v:[T,Hkv,D]`，只经 `Context` 和全局 KV backend 接触缓存；见[分页 KV Cache](../architecture/kv-cache.md)。
 - `RMSNorm`、RoPE、embedding/LM head 与 `Sampler` 组成共享推理基础。`Sampler` 从 logits 和每序列温度取 token；投机采样语义见[投机解码](../engine/speculative.md)。
 
@@ -26,7 +26,7 @@ Qwen3 的 GQA `Qwen3Attention` 在无 QKV bias 时对 Q/K 使用 RMSNorm，再�
 
 attention 后的 RMSNorm 同样产生 A8/scale/residual，`Qwen3MLP.forward_quantized()` 让 `gate_up_proj` 消费该 A8，`SiluAndMul.forward_quantized()` 再产生 down-projection 的 A8/scale，最后 `down_proj.forward_quantized()` 消费它。不得在这些边界重算或丢弃 scale，不得让 row-parallel all-reduce 绕过 residual 语义，也不得把 `o_proj` 误改为 producer 输入。
 
-`ModelRunner` 仅在 `quantization="w8a8"` 创建 CUDA `int64[2,2]` 的 fused/unfused calls/rows 计数；绑定 dispatch profile 后，兼容或无 profile 才启用 fusion，不兼容非严格 profile 禁用它，严格模式提前失败。warmup/cudagraph 后会清零计数，只有 benchmark/诊断结束才读取回主机。
+`ModelRunner` 在正式 `quantization="w8a8_int8"` 或 `"w8a8_fp8"` 路径创建 CUDA `int64[2,2]` 的 fused/unfused calls/rows 计数。INT8 可绑定 dispatch profile：兼容或无 profile 才启用 fusion，不兼容非严格 profile 禁用它，严格模式提前失败；FP8 当前不接受该 profile，但默认可启用对应的 FP8 producer-fused kernel。warmup/CUDA graph 后会清零计数，只有 benchmark/诊断结束才读取回主机。
 
 Llama 实现同样使用 GQA、RoPE 和共享层，但没有该 Q/K RMSNorm、Qwen3 producer-fused 与 EAGLE feature 语义。两者 `lm_head` 保持非量化以匹配 W8A8 工件 `ignore=["lm_head"]`。
 

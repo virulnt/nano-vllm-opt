@@ -265,7 +265,7 @@ def _measure_and_pick(n: int, k: int, output_dtype: torch.dtype) -> dict[int, st
     device = torch.device("cuda")
     w = torch.randn(n, k, device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
     w_scale = torch.full((n,), 1e-2, device=device, dtype=torch.float32)
-    # scaled_mm 只验证过 bf16 输出（见 operators/quant_fp8/pytorch/scaled_mm.py 的
+    # scaled_mm 只验证过 bf16 输出（见 operators/quant_fp8/pytorch/baseline.py 的
     # 实测缺陷记录）；模型跑在 fp16 时 auto_probe 直接不测它，全走 triton_epilogue。
     # Commit 6 实测新增：cuBLASLt 还要求 K、N 都整除 16，不满足时 scaled_mm 会直接
     # 抛错（同一文件记录），auto_probe 必须提前判掉，不能让测量本身崩溃。

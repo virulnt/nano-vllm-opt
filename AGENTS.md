@@ -30,3 +30,16 @@
 `openwiki/` 是 CI 生成的导航与说明层，不是设计或实验事实源。不要手改生成页面；改源码、
 测试、`results/` 或 `openwiki/INSTRUCTIONS.md`，再让 workflow 生成。代码、测试、已复现实验
 和确认 spec 与 Wiki 冲突时，按 `CLAUDE.md` 的事实源顺序裁决并报告差异。
+
+<!-- OPENWIKI:START -->
+
+## OpenWiki
+
+This repository has a generated `openwiki/` evidence index. It is optional just-in-time context, not required startup reading.
+
+- Treat source code and tests as authoritative. A brief's unknowns and review items are verification gaps, not automatic requirements.
+- Prefer the narrowest quiet validation that proves the changed behavior. Preserve complete failure output.
+
+The scheduled OpenWiki GitHub Actions workflow refreshes the repository wiki. Do not hand-edit generated OpenWiki pages unless explicitly asked; prefer updating source code/docs and letting OpenWiki regenerate.
+
+<!-- OPENWIKI:END -->

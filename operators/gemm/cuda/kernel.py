@@ -18,7 +18,7 @@ import torch
 
 __all__ = ["int8_gemm", "load_extension", "default_version", "KERNEL_LADDER"]
 
-_CSRC_DIR = Path(__file__).resolve().parent / "csrc"
+_NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_gemm_cuda"
 
 # (version, 展示名, 关键手法)。顺序即优化阶梯，与 int8_gemm.cu 的 dispatch_version
@@ -67,11 +67,8 @@ def load_extension(verbose: bool = False):
 
         _ext = load(
             name=_EXTENSION_NAME,
-            sources=[
-                str(_CSRC_DIR / "bindings.cpp"),
-                str(_CSRC_DIR / "int8_gemm.cu"),
-            ],
-            extra_include_paths=[str(_CSRC_DIR)],
+            sources=[str(_NATIVE_DIR / "int8_gemm.cu")],
+            extra_include_paths=[str(_NATIVE_DIR)],
             extra_cflags=["-O3", "-std=c++17"],
             extra_cuda_cflags=[
                 "-O3",

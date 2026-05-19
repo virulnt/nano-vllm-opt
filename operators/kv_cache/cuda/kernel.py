@@ -18,7 +18,7 @@ from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_E
 
 __all__ = ["store_fp16", "store_int8", "store_fp8", "materialize_quantized", "load_extension"]
 
-_CSRC_DIR = Path(__file__).resolve().parent / "csrc"
+_NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_kv_cache_cuda"
 
 _ext_lock = threading.Lock()
@@ -48,13 +48,12 @@ def load_extension(verbose: bool = False):
         _ext = load(
             name=_EXTENSION_NAME,
             sources=[
-                str(_CSRC_DIR / "bindings.cpp"),
-                str(_CSRC_DIR / "store_fp16.cu"),
-                str(_CSRC_DIR / "store_int8.cu"),
-                str(_CSRC_DIR / "store_fp8.cu"),
-                str(_CSRC_DIR / "materialize_quantized.cu"),
+                str(_NATIVE_DIR / "store_fp16.cu"),
+                str(_NATIVE_DIR / "store_int8.cu"),
+                str(_NATIVE_DIR / "store_fp8.cu"),
+                str(_NATIVE_DIR / "materialize_quantized.cu"),
             ],
-            extra_include_paths=[str(_CSRC_DIR)],
+            extra_include_paths=[str(_NATIVE_DIR)],
             extra_cflags=["-O3", "-std=c++17"],
             extra_cuda_cflags=[
                 "-O3",

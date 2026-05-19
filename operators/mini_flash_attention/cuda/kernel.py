@@ -1,6 +1,6 @@
 """native CUDA/CuTe FlashAttention backend 的加载与 Python 包装。
 
-数学核心迁自 mini-flash-attention（见 ``csrc/bindings.cpp`` 顶部的来源说明），本模块只
+数学核心迁自 mini-flash-attention（见 ``kernel.cu`` 顶部的来源说明），本模块只
 负责三件事：定位 CUTLASS、按需编译 extension、把 Python 侧的参数契约固定下来。
 
 设计约束：
@@ -36,7 +36,7 @@ __all__ = [
 ]
 
 _THIS_DIR = Path(__file__).resolve().parent
-_CSRC_DIR = _THIS_DIR / "csrc"
+_NATIVE_DIR = _THIS_DIR
 _REPO_ROOT = _THIS_DIR.parents[2]
 
 _EXTENSION_NAME = "nano_operators_mini_flash_attention_cuda"
@@ -80,7 +80,7 @@ def cutlass_include_dir() -> Path:
 
 def _source_files() -> list[str]:
     names = [
-        "bindings.cpp",
+        "kernel.cu",
         "flash.cu",
         "flash_prefill_fp16.cu",
         "flash_prefill_bf16.cu",
@@ -92,7 +92,7 @@ def _source_files() -> list[str]:
         "paged_decode_quantized_splitk.cu",
         "paged_decode_quantized_merge.cu",
     ]
-    return [str(_CSRC_DIR / name) for name in names]
+    return [str(_NATIVE_DIR / name) for name in names]
 
 
 def load_extension(verbose: bool = False):
@@ -125,7 +125,7 @@ def load_extension(verbose: bool = False):
         _ext = load(
             name=_EXTENSION_NAME,
             sources=_source_files(),
-            extra_include_paths=[str(include), str(_CSRC_DIR)],
+            extra_include_paths=[str(include), str(_NATIVE_DIR)],
             # C++20 是硬要求，不是偏好：CuTe traits 里大量 `using X = Traits::Y;` 依赖
             # C++20 放宽的 typename 规则，用 C++17 编译会在几十处报 "is not a type name"。
             extra_cflags=["-O3", "-std=c++20"],

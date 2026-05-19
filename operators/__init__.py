@@ -18,10 +18,6 @@ W4A16 的唯一 Triton 生产实现固定在 `myvllm/layers/w4a16_triton.py`，�
 见 `.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`；INT8/FP8 的分页
 prefill 均已接入 correctness-first CUDA kernel，尚无性能结论。
 
-每个算子族支持哪些后端、各入口承担什么角色，以 `operators/_registry.py` 与各族
-`SPEC` 为准；`iter_operators()` 一次取全。
+各算子族只暴露其 backend 子包；实现入口与适用边界由对应 backend 的模块 docstring、
+独立测试和 benchmark 说明。
 """
-
-from operators._registry import iter_operators
-
-__all__ = ["iter_operators"]

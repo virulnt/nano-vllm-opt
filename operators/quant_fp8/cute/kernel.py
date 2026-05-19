@@ -18,7 +18,7 @@ import torch
 
 __all__ = ["fp8_gemm", "load_extension"]
 
-_CSRC_DIR = Path(__file__).resolve().parent / "csrc"
+_NATIVE_DIR = Path(__file__).resolve().parent
 _CUTLASS_INCLUDE = Path(__file__).resolve().parents[3] / "third_party" / "cutlass" / "include"
 _EXTENSION_NAME = "nano_operators_quant_fp8_cute"
 
@@ -54,7 +54,7 @@ def load_extension(verbose: bool = False):
         arch = f"{major}{minor}"
         _ext = load(
             name=_EXTENSION_NAME,
-            sources=[str(_CSRC_DIR / "bindings.cpp"), str(_CSRC_DIR / "fp8_gemm_cute.cu")],
+            sources=[str(_NATIVE_DIR / "fp8_gemm_cute.cu")],
             extra_include_paths=[str(_CUTLASS_INCLUDE)],
             extra_cflags=["-O3", "-std=c++20"],
             extra_cuda_cflags=[

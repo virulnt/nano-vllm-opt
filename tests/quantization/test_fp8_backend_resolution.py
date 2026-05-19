@@ -134,7 +134,7 @@ def test_auto_probe_skips_scaled_mm_measurement_for_fp16_output(
 def test_auto_probe_skips_scaled_mm_measurement_for_shape_not_divisible_by_16(
     monkeypatch, isolated_probe_cache
 ):
-    """cuBLASLt 要求 K、N 都整除 16（见 operators/quant_fp8/pytorch/scaled_mm.py 的
+    """cuBLASLt 要求 K、N 都整除 16（见 operators/quant_fp8/pytorch/baseline.py 的
     Commit 6 记录）；K/N 不整除 16 时 auto_probe 必须直接跳过 scaled_mm 测量，不能
     让测量本身因为 cuBLASLt 报错而崩溃。"""
     import myvllm.quant.backend as backend_module
