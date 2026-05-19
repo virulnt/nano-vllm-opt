@@ -13,6 +13,7 @@
 一个进程只能建一个 LLM）。
 """
 
+import json
 import math
 import os
 import subprocess
@@ -1037,6 +1038,36 @@ def build_run_manifest(
         config_fingerprint=config_fingerprint(config),
         **env,
     )
+
+
+def artifact_lineage(model_path: Path | str) -> dict[str, str | None]:
+    """读一份权重目录的量化血缘标识（`config.json` 的 `quantization_config`）。
+
+    一次 benchmark 同时跑多份权重时 `write_result_document(artifact_path=...)` 只能
+    记一份产物身份，此时把本函数的结果写进 `config`，让每一行都说得清自己是哪条
+    血缘——INT8（`int-quantized`）与 FP8（`float-quantized`）是两份不同产物，混读
+    会让「FP8 相对 INT8 差多少」这类结论失去意义。
+
+    Returns:
+        `quant_method` / `format` / `version` 三项；原精度权重没有
+        `quantization_config`，三项均为 None（不是错误，是"这就是原精度"）。
+        文件缺失或不是合法 JSON 同样返回全 None——本函数只用于记录运行身份，
+        执行路径的判定在 `Config.__post_init__` 与 `inspect_quant_artifact`，
+        那里才是该报错的地方。
+    """
+    config_path = Path(os.path.expanduser(str(model_path))) / "config.json"
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            quant = json.load(handle).get("quantization_config")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        quant = None
+    if not isinstance(quant, dict):
+        return {"quant_method": None, "format": None, "version": None}
+    return {
+        "quant_method": quant.get("quant_method"),
+        "format": quant.get("format"),
+        "version": quant.get("version"),
+    }
 
 
 def resolve_model_path(config: Mapping[str, Any], key: str) -> Path:

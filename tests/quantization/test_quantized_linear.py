@@ -109,7 +109,7 @@ def test_forward_quantized_matches_dynamic_forward_without_requantizing(
     from myvllm.layers.quant import quant_per_token
 
     torch.manual_seed(20260722)
-    set_quant_mode("w8a8")
+    set_quant_mode("w8a8_int8")
     old_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)
@@ -155,7 +155,7 @@ def test_forward_quantized_rejects_non_w8a8_modes(mode):
 def test_forward_quantized_validates_input_contract(problem):
     from myvllm.layers.linear import ColumnParallelLinear, set_quant_mode
 
-    set_quant_mode("w8a8")
+    set_quant_mode("w8a8_int8")
     try:
         linear = ColumnParallelLinear(256, 128)
         x_q = torch.zeros(2, 256, dtype=torch.int8)

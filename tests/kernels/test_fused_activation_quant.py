@@ -6,9 +6,23 @@ from torch import nn
 
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.layernorm import RMSNorm
+from myvllm.layers.linear import set_quant_mode
 from myvllm.layers.quant import quant_per_token
 from operators.fused_quant.triton import rmsnorm as rmsnorm_standalone
 from operators.fused_quant.triton import silu_and_mul as silu_and_mul_standalone
+
+
+@pytest.fixture
+def int8_execution_plan():
+    """RMSNorm/SiluAndMul 在 __init__ 时捕获执行方案（与 LinearBase 同一模式，
+    见 layernorm.py/activation.py 的注释），本文件测的是 INT8 融合量化核，需要在
+    构造前显式声明这个方案，不能再依赖旧版"forward_quantized 硬编码 INT8"的隐式
+    假设（该假设随 Commit 5 引入 FP8 分支后不再成立）。"""
+    set_quant_mode("w8a8_int8")
+    try:
+        yield
+    finally:
+        set_quant_mode(None)
 
 
 def _compiled_rmsnorm_reference(norm, x, residual):
@@ -34,7 +48,9 @@ def _compiled_silu_and_mul_reference(x):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("m,k", [(1, 2560), (33, 3584)])
 @pytest.mark.parametrize("with_residual", [False, True])
-def test_rmsnorm_forward_quantized_matches_compiled_chain(dtype, m, k, with_residual):
+def test_rmsnorm_forward_quantized_matches_compiled_chain(
+    dtype, m, k, with_residual, int8_execution_plan
+):
     torch.manual_seed(m + k)
     norm = RMSNorm(k, eps=1e-6).cuda().to(dtype)
     norm.weight.data.uniform_(0.5, 1.5)
@@ -62,7 +78,7 @@ def test_rmsnorm_forward_quantized_matches_compiled_chain(dtype, m, k, with_resi
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_rmsnorm_forward_quantized_zero_rows(dtype):
+def test_rmsnorm_forward_quantized_zero_rows(dtype, int8_execution_plan):
     norm = RMSNorm(256).cuda().to(dtype)
     x = torch.zeros(4, 256, device="cuda", dtype=dtype)
     x_q, scale = norm.forward_quantized(x)
@@ -72,7 +88,9 @@ def test_rmsnorm_forward_quantized_zero_rows(dtype):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_rmsnorm_forward_quantized_supports_strided_residual_rows(dtype):
+def test_rmsnorm_forward_quantized_supports_strided_residual_rows(
+    dtype, int8_execution_plan
+):
     torch.manual_seed(7)
     norm = RMSNorm(256, eps=1e-6).cuda().to(dtype)
     x = torch.randn(5, 256, device="cuda", dtype=dtype)
@@ -93,7 +111,9 @@ def test_rmsnorm_forward_quantized_supports_strided_residual_rows(dtype):
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("m,k", [(1, 2560), (33, 9728)])
-def test_silu_and_mul_forward_quantized_matches_compiled_chain(dtype, m, k):
+def test_silu_and_mul_forward_quantized_matches_compiled_chain(
+    dtype, m, k, int8_execution_plan
+):
     torch.manual_seed(m + k)
     activation = SiluAndMul().cuda()
     x = (torch.randn(m, 2 * k, device="cuda", dtype=dtype) * 0.5).contiguous()
@@ -131,7 +151,7 @@ def test_standalone_triton_producers_match_independent_fp32_reference(dtype):
 
 
 @pytest.mark.gpu
-def test_fused_quantized_producers_are_cuda_graph_capturable():
+def test_fused_quantized_producers_are_cuda_graph_capturable(int8_execution_plan):
     dtype = torch.bfloat16
     norm = RMSNorm(2560).cuda().to(dtype)
     activation = SiluAndMul().cuda()
@@ -305,7 +325,7 @@ def test_qwen3_decoder_w8a8_connects_norm_producers_to_consumers():
 
 @pytest.mark.parametrize(
     ("mode", "expected"),
-    [(None, False), ("int8", False), ("w4a16", False), ("w8a8", True)],
+    [(None, False), ("int8", False), ("w4a16", False), ("w8a8_int8", True)],
 )
 def test_qwen3_decoder_enables_fusion_only_for_formal_w8a8(mode, expected, monkeypatch):
     from transformers import Qwen3Config
@@ -348,7 +368,7 @@ def test_qwen3_decoder_can_disable_formal_w8a8_producer_fusion(monkeypatch):
         head_dim=64,
         attention_bias=False,
     )
-    set_quant_mode("w8a8")
+    set_quant_mode("w8a8_int8")
     set_w8a8_producer_fusion(False)
     try:
         assert not Qwen3DecoderLayer(config).w8a8

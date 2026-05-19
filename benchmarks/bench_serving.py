@@ -379,8 +379,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quantization",
         default="none",
-        choices=("none", "int8", "w8a8", "w4a16"),
-        help="引擎 quantization；none 表示原精度权重",
+        choices=("none", "int8", "w8a8", "w8a8_fp8", "w4a16"),
+        help="引擎 quantization；none 表示原精度权重。w8a8（=w8a8_int8）与 w8a8_fp8 "
+             "是两条不同血缘的 compressed-tensors 产物，--model 必须换成对应那一份",
     )
     parser.add_argument(
         "--kvcache-dtype",
@@ -489,9 +490,14 @@ def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int]) -> list[di
 
 
 def _config_for_manifest(args: argparse.Namespace, concurrencies: Sequence[int]) -> dict[str, Any]:
+    from benchmarks.protocol import artifact_lineage
+
     return {
         "benchmark": "bench_serving",
         "model": args.model,
+        # FP8 产物没有 artifact_manifest.json，仍须把 config.json 的 format/version
+        # 写进本次 manifest，避免只靠路径或 --quantization 名称猜测权重血缘。
+        "lineage": artifact_lineage(args.model),
         "quantization": None if args.quantization == "none" else args.quantization,
         "kvcache_dtype": args.kvcache_dtype,
         "concurrency": list(concurrencies),
@@ -550,6 +556,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for concurrency in concurrencies
             ]
         )
+        # 现有 INT8 产物目录带 artifact_manifest.json（版本三元组），
+        # `export_fp8_probe.py` 导出的 FP8 产物没有；传了会直接报错，
+        # 故 FP8 的产物身份改由 config 里的路径承担。
         artifact_path = args.model if args.quantization == "w8a8" else None
         result, manifest = write_result_document(
             args.json,

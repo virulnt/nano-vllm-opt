@@ -229,3 +229,32 @@ top-1 与 KL 中位数说明主体分布高度一致；该门禁定位为 kernel
 [`results/README.md`](results/README.md) 的口径缺口说明。
 评测脚本：`scripts/eval_recovery.py`（GSM8K 组合列）、`benchmarks/needle_probe.py`（长上下文
 passkey）、`benchmarks/perf_matrix.py`（KV 容量/显存/吞吐）。
+
+## W8A8-FP8 权重路径（compressed-tensors `float-quantized`）
+
+除 `int-quantized`（INT8）外，引擎还直载 llm-compressor `FP8_DYNAMIC` 产物。两者是
+**两份不同的 checkpoint**，由 `config.json` 的 `quantization_config.format` 判路，传错
+`quantization` 直接报错：
+
+```python
+llm = LLM("/home/wangjinxi/huggingface/qwen3-4b-fp8", quantization="w8a8_fp8")
+```
+
+产物导出用 `scripts/export_fp8_probe.py --src ~/huggingface/Qwen3-4B --dst ~/huggingface/qwen3-4b-fp8`
+（`ignore=["lm_head"]`）。FP8 矩阵乘默认 `w8a8_fp8_gemm_backend="auto_probe"`：按
+`(N, K, out_dtype)` × M 区间实测 `torch._scaled_mm` 与自研 Triton 融合尾声两个后端，
+结果按运行时签名缓存到 `~/.cache/nano-vllm-opt/`。
+
+Qwen3-4B、RTX 4070 SUPER、FP16 KV、`block=16`、eager 下的三条权重血缘对照：
+
+| 配置 | KV 池容量@2K 格 | 长 prompt TTFT@8K | 并发 32 输出吞吐 | GSM8K(limit=200) |
+|---|--:|--:|--:|--:|
+| BF16 | 13,280 | 1238.8 ms | 314.9 tok/s | 0.860 |
+| W8A8-INT8 | 36,688 | **769.5 ms** | 817.3 tok/s | 0.890 |
+| W8A8-FP8 | 36,864 | 875.8 ms | **854.4 tok/s** | 0.870 |
+
+**每一列内部同批次可比，列与列之间是不同批次的运行，不可横向拼读。** 结论是：FP8 相对
+INT8 不省显存、GSM8K 差别在抽样噪声内（±2.4 pt），性能按形状分裂——长 prompt 预填充更慢
+（8K 时 +13.8%），解码与短 prompt serving 更快（并发 32 吞吐 +4.5%，稳态 TPOT 低 4~10%）。
+方法、失败格的真实原因、重复性核查与未覆盖项见
+[`results/system/w8a8-fp8/report.md`](results/system/w8a8-fp8/report.md)。

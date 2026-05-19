@@ -1,11 +1,11 @@
-"""四组基线配置表：三条评测链路共用的唯一定义处。"""
+"""基线配置表：三条评测链路共用的唯一定义处。"""
 import pytest
 
-from benchmarks.baselines import ALL_LABELS, LENGTHS, build_configs
+from benchmarks.baselines import ALL_LABELS, FP8_LABELS, LENGTHS, build_configs
 
 
 def test_covers_the_two_by_two_of_weight_and_kv_precision():
-    """权重精度 × KV 精度必须四格齐全——B2 缺列正是本次要补的缺口。"""
+    """权重精度 × KV 精度必须四格齐全——B2 缺列正是当初要补的缺口。"""
     configs = build_configs("/fp", "/w8")
     grid = {(c.quantization, c.kvcache_dtype) for c in configs}
     assert grid == {
@@ -53,4 +53,25 @@ def test_unknown_label_rejected_rather_than_silently_dropped():
 
 def test_length_grid_reaches_native_32k_context():
     assert LENGTHS == [2048, 4096, 8192, 16384, 32768]
-    assert ALL_LABELS == ["fp16", "w8a8_fp16kv", "bf16_int8kv", "w8a8_int8kv"]
+    assert ALL_LABELS == [
+        "fp16", "w8a8_fp16kv", "bf16_int8kv", "w8a8_int8kv", "w8a8_fp8_fp16kv",
+    ]
+    assert FP8_LABELS == ["w8a8_fp8_fp16kv"]
+
+
+def test_fp8_baseline_absent_until_its_artifact_path_is_given():
+    """FP8 是第三条血缘（float-quantized），没有产物路径时不能拿 INT8 顶替。"""
+    assert all(c.label != "w8a8_fp8_fp16kv" for c in build_configs("/fp", "/w8"))
+    configs = build_configs("/fp", "/w8", fp8="/fp8")
+    b4 = [c for c in configs if c.label == "w8a8_fp8_fp16kv"]
+    assert len(b4) == 1
+    assert (b4[0].code, b4[0].model_path, b4[0].quantization, b4[0].kvcache_dtype) == (
+        "B4", "/fp8", "w8a8_fp8", "fp16",
+    )
+    assert not b4[0].int8_kv
+
+
+def test_naming_fp8_baseline_without_path_errors_rather_than_dropping_it():
+    """点名了却拿回四格结果，会把「没跑」读成「跑了但没差别」。"""
+    with pytest.raises(ValueError, match="需要 --fp8"):
+        build_configs("/fp", "/w8", ["fp16", "w8a8_fp8_fp16kv"])

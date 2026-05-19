@@ -13,6 +13,7 @@ from myvllm.engine.kv_quant import (
     normalize_kvcache_dtype,
 )
 from myvllm.quant.compressed_tensors import inspect_quant_artifact
+from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
 
 logger = logging.getLogger("myvllm.config")
 
@@ -64,9 +65,12 @@ class Config:
     # 配合 protect_sink 组成滑动窗口 / StreamingLLM 块级等价两条对照基线）
     kv_eviction_strategy: str = "score"
     # 量化模式（默认 None=fp16）：
-    #   "int8"  在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
-    #   "w8a8"  离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
-    #   "w4a16" 权重 group int4 packed + group scale，激活保持 fp16
+    #   "int8"      在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
+    #   "w8a8_int8" 离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
+    #   "w8a8_fp8"  离线交付路径：直载 compressed-tensors float-quantized（FP8_DYNAMIC）正式产物
+    #   "w4a16"     权重 group int4 packed + group scale，激活保持 fp16
+    # "w8a8" 是 "w8a8_int8" 的输入别名，__post_init__ 就地规范化，写法逐字对齐
+    # kvcache_dtype 的 "int8" → "int8_per_token_head"（见 myvllm/engine/kv_quant.py）。
     quantization: str | None = None
     # 仅正式 W8A8 路径有值；inspect 在模型/CUDA 参数分配前完成。
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(
@@ -79,6 +83,13 @@ class Config:
     w8a8_execution_profile: "W8A8ExecutionProfile | None" = field(
         init=False, default=None, repr=False
     )
+    # FP8 GEMM 后端选择（仅 quantization="w8a8_fp8" 时生效，见 spec §6）：
+    #   "auto_probe"       实测两个后端在本层真实 (N,K) 形状/代表性 M 上的吞吐后选路
+    #   "scaled_mm"        强制走 torch._scaled_mm（后端 A，仅验证过 bf16 输出）
+    #   "triton_epilogue"  强制走自研 Triton 融合尾声（后端 B）
+    # auto_probe 之外无隐式回退：显式选中的后端不可用（如 scaled_mm 撞上 fp16 输出的
+    # 已知数值缺陷）会直接报错，不会静默换路径。
+    w8a8_fp8_gemm_backend: str = "auto_probe"
     # 投机解码。speculative=False 时行为与非投机完全一致。
     speculative: bool = False
     # draft 提案方法。"ngram" 为已实现的 prompt-lookup；"eagle3" 目前只有 Stage A
@@ -110,7 +121,10 @@ class Config:
             self.kvcache_dtype = canonical
         assert self.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
         assert self.attention_backend in ("flash_attn", "triton")
-        assert self.quantization in (None, "int8", "w4a16", "w8a8")
+        if self.quantization == "w8a8":
+            logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
+            self.quantization = "w8a8_int8"
+        assert self.quantization in (None, "int8", "w4a16", "w8a8_int8", "w8a8_fp8")
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.kv_eviction_recent_window >= 0
         if self.kv_eviction_budget_tokens is not None:
@@ -132,30 +146,51 @@ class Config:
             raise TypeError("w8a8_dispatch_strict 必须是 bool")
         if type(self.w8a8_producer_fusion) is not bool:
             raise TypeError("w8a8_producer_fusion 必须是 bool")
-        # 正式 int-quantized 产物只能走严格 W8A8 loader；避免调用方漏传开关后
+        assert self.w8a8_fp8_gemm_backend in ("auto_probe", "scaled_mm", "triton_epilogue")
+        # 正式 compressed-tensors 产物只能走严格 W8A8 loader；避免调用方漏传开关后
         # 按 FP 参数构造模型，直到 copy 时才因 dtype/显存峰值失败。
+        #
+        # 两层判路（spec §3）：这里只用顶层 format 字符串做一次廉价预判——它只描述
+        # 存储契约，不是量化语义的事实源——决定要不要调用较重的
+        # inspect_quant_artifact；量化语义（QuantScheme 匹配）的权威校验在
+        # inspect_quant_artifact 内部完成，与显式传参冲突时两处都会报错。
         config_path = os.path.join(self.model, "config.json")
         try:
             with open(config_path, encoding="utf-8") as handle:
                 raw_quant = json.load(handle).get("quantization_config")
         except (OSError, json.JSONDecodeError, AttributeError):
             raw_quant = None
-        is_int_quantized = (
-            isinstance(raw_quant, dict)
-            and raw_quant.get("quant_method") == "compressed-tensors"
-            and raw_quant.get("format") == "int-quantized"
-        )
-        if is_int_quantized:
+        detected_plan = None
+        if isinstance(raw_quant, dict) and raw_quant.get("quant_method") == "compressed-tensors":
+            detected_plan = FORMAT_TO_EXECUTION_PLAN.get(raw_quant.get("format"))
+        if detected_plan is not None:
+            expected_quantization = detected_plan.value
             if self.quantization is None:
-                self.quantization = "w8a8"
-            elif self.quantization != "w8a8":
+                self.quantization = expected_quantization
+            elif self.quantization != expected_quantization:
                 raise ValueError(
-                    "compressed-tensors int-quantized 产物必须使用 quantization='w8a8'"
+                    f"compressed-tensors {raw_quant.get('format')!r} 产物必须使用 "
+                    f"quantization={expected_quantization!r}，当前传入 {self.quantization!r}"
                 )
-        if self.quantization == "w8a8":
+        if self.w8a8_fp8_gemm_backend != "auto_probe" and self.quantization != "w8a8_fp8":
+            raise ValueError(
+                "w8a8_fp8_gemm_backend 显式指定后端只能与 quantization='w8a8_fp8' 同时使用"
+            )
+        if self.quantization in ("w8a8_int8", "w8a8_fp8"):
             self.quant_artifact_metadata = inspect_quant_artifact(
                 self.model, tensor_parallel_size=self.tensor_parallel_size
             )
+            # QuantScheme 匹配结果必须与 quantization 取值一致；两者不一致说明上面
+            # 的廉价预判和 inspect 内部的权威校验对同一产物给出了不同答案，理论不可达。
+            assert self.quant_artifact_metadata.execution_plan == self.quantization
+            if self.quantization != "w8a8_int8" and (
+                self.w8a8_dispatch_profile is not None or self.w8a8_dispatch_strict
+            ):
+                raise ValueError(
+                    "w8a8_dispatch_profile/w8a8_dispatch_strict 目前只支持 "
+                    "quantization='w8a8_int8'；FP8 的形状分区间派发 profile 是 Commit 6 的范围"
+                    "（见 .superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md）"
+                )
             if self.w8a8_dispatch_profile is not None:
                 from myvllm.quant.dispatch import load_w8a8_execution_profile
 
@@ -172,7 +207,7 @@ class Config:
             or not self.w8a8_producer_fusion
         ):
             raise ValueError(
-                "W8A8 dispatch profile 只能与 quantization='w8a8' 同时使用"
+                "W8A8 dispatch profile 只能与 quantization='w8a8_int8'/'w8a8_fp8' 同时使用"
             )
         self.hf_config = AutoConfig.from_pretrained(self.model)
         # strict benchmark 在创建 process group 和分配模型参数前完成 ABI 预检；

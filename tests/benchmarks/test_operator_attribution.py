@@ -295,7 +295,7 @@ def _fake_qwen3_engine(kv_dtype: str = "int8") -> SimpleNamespace:
         model=model,
         sampler=SimpleNamespace(),
         config=SimpleNamespace(
-            quantization="w8a8",
+            quantization="w8a8_int8",
             kvcache_dtype=kv_dtype,
             attention_backend="triton",
         ),

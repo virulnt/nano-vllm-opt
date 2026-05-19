@@ -1,7 +1,16 @@
 import torch
 from torch import nn
 
-from operators.fused_quant.triton import rmsnorm_quantized
+from operators.fused_quant.triton import rmsnorm_quantized, rmsnorm_quantized_fp8
+from myvllm.layers.linear import get_execution_plan
+from myvllm.quant.scheme import ExecutionPlan
+
+# producer fusion 的量化目标按当前进程级执行方案选择；INT8/FP8 两条融合核共用
+# 同一调用约定 `(x, weight, eps, residual) -> (q, scale[, residual_out])`。
+_RMSNORM_QUANT_BY_PLAN = {
+    ExecutionPlan.W8A8_INT8: rmsnorm_quantized,
+    ExecutionPlan.W8A8_FP8: rmsnorm_quantized_fp8,
+}
 
 
 class RMSNorm(nn.Module):
@@ -19,6 +28,11 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(hidden_size))
+        # 与 LinearBase.execution_plan 同一模式：构造期捕获一次，不在 forward_quantized
+        # 里重读进程级模块状态——调用方（如 ModelRunner）常在 set_quant_mode 的
+        # 上下文里构造完各层后就把开关重置回 None，构造之后再调用 forward_quantized
+        # 时如果去读实时全局状态会读到错误的（已重置的）模式。
+        self.execution_plan = get_execution_plan()
 
     @torch.compile
     def rms_forward(
@@ -64,4 +78,10 @@ class RMSNorm(nn.Module):
         torch.Tensor, torch.Tensor, torch.Tensor
     ]:
         """RMSNorm 直接产生 A8；有 residual 时同时返回更新后的 residual。"""
-        return rmsnorm_quantized(x, self.weight, self.eps, residual)
+        assert self.execution_plan in _RMSNORM_QUANT_BY_PLAN, (
+            f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
+            f"方案 {self.execution_plan!r} 未注册融合量化核"
+        )
+        return _RMSNORM_QUANT_BY_PLAN[self.execution_plan](
+            x, self.weight, self.eps, residual
+        )

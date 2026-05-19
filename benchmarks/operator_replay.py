@@ -126,7 +126,7 @@ class Qwen3ReplayAdapter:
         self._prepared: dict[ReplayCase, _PreparedCase] = {}
         self._active_case: ReplayCase | None = None
         config = getattr(runner, "config")
-        if getattr(config, "quantization", None) != "w8a8":
+        if getattr(config, "quantization", None) not in ("w8a8_int8", "w8a8_fp8"):
             raise ValueError("Qwen3 replay requires compressed-tensors W8A8")
 
     @classmethod
