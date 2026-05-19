@@ -51,7 +51,16 @@ def encode_chat(tokenizer, messages: list[dict]) -> list[int]:
 
 
 def create_app(engine, served_model: str) -> FastAPI:
-    """engine 只需鸭子类型：tokenizer / max_model_len / speculative / is_dead / generate()。"""
+    """创建 OpenAI-compatible completion 与 chat completion 应用。
+
+    Args:
+        engine: 提供 ``tokenizer``、``max_model_len``、``speculative``、``is_dead`` 与
+            异步 ``generate()`` 的引擎。
+        served_model: 对外响应中返回的模型名称。
+
+    Returns:
+        配置好错误处理、流式 SSE 与健康检查路由的 ``FastAPI`` 应用。
+    """
     app = FastAPI(title="myvllm OpenAI-compatible server")
     app_created = int(time.time())
 

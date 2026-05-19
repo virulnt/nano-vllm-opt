@@ -87,13 +87,14 @@ def test_quantize_and_scatter_fp8_has_bounded_payload_and_dequant_error(dtype, h
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_cuda_store_fp8_matches_independent_oracle(dtype):
-    """原生 E4M3FN 写核与 PyTorch oracle 对拍；不复用 Triton 写核。"""
-    torch.manual_seed(211)
-    key = (torch.randn(5, 2, 80, dtype=dtype, device="cuda") * 100).to(dtype)
+@pytest.mark.parametrize("head_dim", [17, 64, 80, 128, 192, 256, 384])
+def test_cuda_store_fp8_matches_independent_oracle(dtype, head_dim):
+    """64/128/256 的 count 是 2 的幂，走 warp 向量核；17/80/192/384 落回标量核。"""
+    torch.manual_seed(211 + head_dim)
+    key = (torch.randn(5, 2, head_dim, dtype=dtype, device="cuda") * 100).to(dtype)
     value = (torch.randn_like(key) * 100).to(dtype)
     slots = torch.tensor([0, 17, -1, 33, 48], dtype=torch.int32, device="cuda")
-    actual = _make_cache(head_dim=80)
+    actual = _make_cache(head_dim=head_dim)
     expected = tuple(tensor.clone() for tensor in actual)
     scatter_fp8_reference(key, value, slots, *expected)
     store_fp8(key, value, slots, *actual)
@@ -103,8 +104,8 @@ def test_cuda_store_fp8_matches_independent_oracle(dtype):
         (actual[0], expected[0], actual[2], expected[2]),
         (actual[1], expected[1], actual[3], expected[3]),
     ):
-        actual_payload = actual_cache.view(-1, 2, 80)[valid]
-        expected_payload = expected_cache.view(-1, 2, 80)[valid]
+        actual_payload = actual_cache.view(-1, 2, head_dim)[valid]
+        expected_payload = expected_cache.view(-1, 2, head_dim)[valid]
         torch.testing.assert_close(
             actual_scales.view(-1, 2)[valid], expected_scales.view(-1, 2)[valid], rtol=1e-5, atol=0.0
         )

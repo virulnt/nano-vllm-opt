@@ -151,6 +151,40 @@ def test_standalone_triton_producers_match_independent_fp32_reference(dtype):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_explicit_cuda_int8_producer_backend_matches_compiled_contract(dtype):
+    """CUDA is opt-in; instances capture it during construction, not in forward()."""
+    from myvllm.layers.linear import set_w8a8_int8_producer_backend
+
+    set_quant_mode("w8a8_int8")
+    set_w8a8_int8_producer_backend("cuda")
+    try:
+        norm = RMSNorm(2560, eps=1e-6).cuda().to(dtype)
+        activation = SiluAndMul().cuda()
+        assert norm.int8_producer_backend == activation.int8_producer_backend == "cuda"
+        norm.weight.data.uniform_(0.5, 1.5)
+        x = torch.randn(33, 2560, device="cuda", dtype=dtype)
+        gate_up = torch.randn(33, 2 * 9728, device="cuda", dtype=dtype)
+
+        expected_norm, _ = _compiled_rmsnorm_reference(norm, x, None)
+        expected_norm_q, expected_norm_s = quant_per_token(expected_norm)
+        actual_norm_q, actual_norm_s = norm.forward_quantized(x)
+        expected_silu_q, expected_silu_s = quant_per_token(_compiled_silu_and_mul_reference(gate_up))
+        actual_silu_q, actual_silu_s = activation.forward_quantized(gate_up)
+
+        for actual_q, actual_s, expected_q, expected_s in (
+            (actual_norm_q, actual_norm_s, expected_norm_q, expected_norm_s),
+            (actual_silu_q, actual_silu_s, expected_silu_q, expected_silu_s),
+        ):
+            assert (actual_q.int() - expected_q.int()).abs().max().item() <= 1
+            assert (actual_q != expected_q).float().mean().item() <= 1e-3
+            torch.testing.assert_close(actual_s, expected_s, rtol=1e-5, atol=0.0)
+    finally:
+        set_w8a8_int8_producer_backend("triton")
+        set_quant_mode(None)
+
+
+@pytest.mark.gpu
 def test_fused_quantized_producers_are_cuda_graph_capturable(int8_execution_plan):
     dtype = torch.bfloat16
     norm = RMSNorm(2560).cuda().to(dtype)

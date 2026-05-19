@@ -1,3 +1,8 @@
+// mini-flash-attention CUDA extension 使用的 CuTe FP16/BF16 prefill 模板。
+// 注意力结构源自上游 mini-flash-attention；本头文件仅含本地模板代码，校验、绑定和
+// cache 所有权仍由 kernel.cu/engine 负责。
+// 它通过 ForwardParams 支持 dense 与原精度 paged KV；量化 paged prefill 有独立原生实现，
+// 只能显式选择，不能回退到本模板。
 #pragma once
 
 #include "flash.h"

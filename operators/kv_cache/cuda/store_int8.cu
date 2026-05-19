@@ -1,18 +1,24 @@
 // Scale-only symmetric INT8 KV cache fused quantize + paged scatter write.
 //
-// 线程映射: 一个 CUDA block 处理一个 (token, kv_head), grid=(tokens, kv_heads).
-// 128 个线程按 grid-stride 覆盖 head_dim; 每线程把 K/V 元素留在最多 8 项的寄存器
-// 数组中, 因此 host 显式拒绝 head_dim > 1024, 不做第二次 HBM 读取的静默降级。
+// 线程映射有两条同数学、逐位等价的路径，grid 都是 (tokens, kv_heads)：
+//   - warp 路径：每 lane 认领 count = head_dim/32 个连续元素，一个 CTA 恰为一个 warp 负责
+//     一个 (token, kv_head)。访问宽度由固定的分块级联决定，host 先按基址、stride 与 count
+//     校验对齐，只有 count 为 2 的幂且地址真正对齐时才走这里（见 lane_vector.cuh）。
+//     absmax 与可选 sumsq 都只用 warp shuffle 归约，不使用 shared scratch 或 __syncthreads。
+//   - 标量路径：128 线程按 grid-stride 覆盖 head_dim。head_dim=17 这类不能均分到 lane 的
+//     形状、head_dim=192 这类 count 非 2 的幂（奇数 lane 只对齐到 4 字节）的形状，以及
+//     行 stride 为奇数的非连续输入，全部走这里。
+// 两条路径都把 K/V 只读一次到寄存器，host 显式拒绝 head_dim > 1024。
 //
 // 布局: key/value=(tokens, kv_heads, head_dim) fp16/bf16, head_dim 连续;
 // k_cache/v_cache=(num_blocks, block_size, kv_heads, head_dim) signed int8, 连续;
 // k_scales/v_scales=payload.shape[:-1] float32; slot_mapping=(tokens,) int32, -1
 // 表示不写入 padding token; score_sum 可选为 (num_blocks,) float32。
 //
-// 访存与同步: K/V 只从 global memory 读一次到寄存器, block_reduce 使用 shared
-// scratch 完成 absmax 和可选 sumsq 归约。每次 block_reduce 内有三次 __syncthreads,
-// 所有线程只在 slot==-1 时于任意归约之前共同退出; 其他路径无分歧地进入归约。
-// tail 元素由 grid-stride 的 d < head_dim 条件排除, local_count 控制每线程写回数。
+// 访存与同步: warp fast path 的 K/V 只从 global memory 读一次到 lane-local
+// 寄存器，纯 shuffle 完成 absmax 和可选 sumsq，整个 kernel 没有 shared memory 或
+// __syncthreads。scalar tail path 保留 block_reduce 的 shared scratch 与同步；所有线程
+// 只在 slot==-1 时于任意归约之前共同退出，d < head_dim 排除尾元素。
 //
 // 数值口径: 与 operators/kv_cache/pytorch/baseline.py::quantize_symmetric_int8
 // 和 operators/kv_cache/triton/store_per_token_head.py 对齐: scale=max(absmax/qmax,
@@ -32,6 +38,7 @@
 // 性能取舍: 每 block 写两个 INT8 payload 向量和两个 FP32 scale, 不物化反量化
 // 临时张量; 性能结论由 operators/kv_cache/benchmark.py 与 Commit 10 结果给出。
 
+#include "lane_vector.cuh"
 #include "reduce.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -46,105 +53,138 @@ namespace nano_kv_cache {
 
 namespace {
 
-constexpr int kThreads = 128;
-constexpr int kMaxPerThread = 8;
+constexpr int kScalarThreads = 128;
+constexpr int kMaxPerScalarThread = 8;
+constexpr int kWarpThreads = 32;
+constexpr int kMaxPerWarpLane = 32;
 
-// 一个 block 负责一个 (token, kv_head); see 文件头 for layout, synchronization,
-// edge handling and numerical contract.
+// warp 路径：一个满 warp 负责一个 (token, kv_head)，归约全部是 warp shuffle，因此既不需要
+// shared memory 也不需要 CTA barrier。max 重排不改变 absmax，payload 与缩放页对标量路径
+// 逐位相等；score_sum 沿用既有的浮点容差判据——它的归约次序与 atomic 次序本就不是逐位契约。
 template <typename scalar_t>
-__global__ void store_int8_kernel(
-    const scalar_t* __restrict__ key,            // (tokens, kv_heads, head_dim) fp16/bf16
-    const scalar_t* __restrict__ value,          // 同 key
-    const int32_t* __restrict__ slot_mapping,    // (tokens,) int32
-    int8_t* __restrict__ k_cache,                // (num_blocks, block_size, kv_heads, head_dim) int8
-    int8_t* __restrict__ v_cache,                // 同 k_cache
-    float* __restrict__ k_scales,                // payload.shape[:-1] fp32
-    float* __restrict__ v_scales,                // 同 k_scales
-    float* __restrict__ score_sum,               // (num_blocks,) fp32, has_score=false 时不解引用
-    int num_kv_heads,
-    int head_dim,
-    int64_t stride_kt,
-    int64_t stride_kh,
-    int64_t stride_vt,
-    int64_t stride_vh,
-    int cache_block,
-    float qmin,
-    float qmax,
-    float scale_min,
-    float score_eps,
-    bool has_score) {
-    __shared__ float scratch[kMaxWarps];
-
+__global__ void store_int8_warp_kernel(
+    const scalar_t* __restrict__ key, const scalar_t* __restrict__ value,
+    const int32_t* __restrict__ slot_mapping, int8_t* __restrict__ k_cache,
+    int8_t* __restrict__ v_cache, float* __restrict__ k_scales, float* __restrict__ v_scales,
+    float* __restrict__ score_sum, int num_kv_heads, int head_dim, int64_t stride_kt,
+    int64_t stride_kh, int64_t stride_vt, int64_t stride_vh, int cache_block, float qmin,
+    float qmax, float scale_min, float score_eps, bool has_score) {
     const int token = blockIdx.x;
     const int kv_head = blockIdx.y;
+    const int lane = threadIdx.x;
     const int32_t slot = slot_mapping[token];
-    if (slot == -1) {
-        return;
-    }
+    if (slot == -1) return;
 
+    const int count = head_dim / kWarpThreads;
     const scalar_t* key_row = key + static_cast<int64_t>(token) * stride_kt +
                               static_cast<int64_t>(kv_head) * stride_kh;
     const scalar_t* value_row = value + static_cast<int64_t>(token) * stride_vt +
                                 static_cast<int64_t>(kv_head) * stride_vh;
+    const int offset = lane * count;
+    alignas(16) scalar_t key_local[kMaxPerWarpLane];    // (count,) 只前 count 项有效
+    alignas(16) scalar_t value_local[kMaxPerWarpLane];   // 同 key_local
+    copy_lane_vector<scalar_t>(key_local, key_row + offset, count);
+    copy_lane_vector<scalar_t>(value_local, value_row + offset, count);
 
-    float key_local[kMaxPerThread];
-    float value_local[kMaxPerThread];
-    int local_count = 0;
-    float key_absmax = 0.0f;
-    float value_absmax = 0.0f;
-    float key_sumsq = 0.0f;
-    float value_sumsq = 0.0f;
-
+    float key_absmax = 0.0f, value_absmax = 0.0f, key_sumsq = 0.0f, value_sumsq = 0.0f;
 #pragma unroll
-    for (int d = threadIdx.x; d < head_dim; d += kThreads) {
-        const float key_value = static_cast<float>(key_row[d]);
-        const float value_value = static_cast<float>(value_row[d]);
-        key_local[local_count] = key_value;
-        value_local[local_count] = value_value;
-        ++local_count;
-        // isfinite 门控: `fmaxf` 对 NaN 是 ignore-NaN 语义, 直接喂 NaN 会被静默
-        // 丢弃而不会让 absmax 变 non-finite; 先把非有限元素转成 +Inf 再参与
-        // fmaxf, Inf 不是 NaN, 后续的 fmaxf/block_reduce 会正确传播它。
-        key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
-        value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
-        key_sumsq += key_value * key_value;
-        value_sumsq += value_value * value_value;
+    for (int i = 0; i < kMaxPerWarpLane; ++i) {
+        if (i < count) {
+            const float key_value = static_cast<float>(key_local[i]);
+            const float value_value = static_cast<float>(value_local[i]);
+            key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
+            value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
+            key_sumsq += key_value * key_value;
+            value_sumsq += value_value * value_value;
+        }
     }
-
-    key_absmax = block_reduce(key_absmax, 0.0f, scratch, MaxOp{});
-    value_absmax = block_reduce(value_absmax, 0.0f, scratch, MaxOp{});
+    key_absmax = warp_reduce(key_absmax, MaxOp{});
+    value_absmax = warp_reduce(value_absmax, MaxOp{});
     const bool key_invalid = !isfinite(key_absmax);
     const bool value_invalid = !isfinite(value_absmax);
     const float key_scale = key_invalid ? 1.0f : fmaxf(__fdiv_rn(key_absmax, qmax), scale_min);
     const float value_scale = value_invalid ? 1.0f : fmaxf(__fdiv_rn(value_absmax, qmax), scale_min);
 
-    // 无效 K/V 向量的 payload/scale 已收敛到 0/1，驱逐分数也必须不贡献；否则
-    // NaN 的 sumsq 会经 atomicAdd 污染整个物理块，令后续 argsort 没有排序语义。
     if (has_score && !key_invalid && !value_invalid) {
-        key_sumsq = block_reduce(key_sumsq, 0.0f, scratch, SumOp{});
-        value_sumsq = block_reduce(value_sumsq, 0.0f, scratch, SumOp{});
-        if (threadIdx.x == 0) {
-            const float key_norm = sqrtf(key_sumsq);
-            const float value_norm = sqrtf(value_sumsq);
-            atomicAdd(&score_sum[slot / cache_block], value_norm / (key_norm + score_eps));
+        key_sumsq = warp_reduce(key_sumsq, SumOp{});
+        value_sumsq = warp_reduce(value_sumsq, SumOp{});
+        if (lane == 0) {
+            atomicAdd(&score_sum[slot / cache_block], sqrtf(value_sumsq) / (sqrtf(key_sumsq) + score_eps));
         }
     }
 
-    const int64_t payload_base =
-        (static_cast<int64_t>(slot) * num_kv_heads + kv_head) * head_dim;
-    const int64_t scale_offset = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
+    alignas(16) int8_t key_quantized[kMaxPerWarpLane];    // (count,) 只前 count 项有效
+    alignas(16) int8_t value_quantized[kMaxPerWarpLane];   // 同 key_quantized
+#pragma unroll
+    for (int i = 0; i < kMaxPerWarpLane; ++i) {
+        if (i < count) {
+            float key_q = key_invalid ? 0.0f : floorf(__fdiv_rn(static_cast<float>(key_local[i]), key_scale) + 0.5f);
+            float value_q = value_invalid ? 0.0f : floorf(__fdiv_rn(static_cast<float>(value_local[i]), value_scale) + 0.5f);
+            key_quantized[i] = static_cast<int8_t>(fminf(fmaxf(key_q, qmin), qmax));
+            value_quantized[i] = static_cast<int8_t>(fminf(fmaxf(value_q, qmin), qmax));
+        }
+    }
+    const int64_t payload_base = (static_cast<int64_t>(slot) * num_kv_heads + kv_head) * head_dim + offset;
+    copy_lane_vector<int8_t>(k_cache + payload_base, key_quantized, count);
+    copy_lane_vector<int8_t>(v_cache + payload_base, value_quantized, count);
+    if (lane == 0) {
+        const int64_t scale_offset = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
+        k_scales[scale_offset] = key_scale;
+        v_scales[scale_offset] = value_scale;
+    }
+}
 
+// 标量/尾部路径：head_dim 不是 32 的倍数时 lane 无法均分（典型是 head_dim=17）。
+// 它逐字保留改造前的 block 级映射与尾部处理。
+template <typename scalar_t>
+__global__ void store_int8_scalar_kernel(
+    const scalar_t* __restrict__ key, const scalar_t* __restrict__ value,
+    const int32_t* __restrict__ slot_mapping, int8_t* __restrict__ k_cache,
+    int8_t* __restrict__ v_cache, float* __restrict__ k_scales, float* __restrict__ v_scales,
+    float* __restrict__ score_sum, int num_kv_heads, int head_dim, int64_t stride_kt,
+    int64_t stride_kh, int64_t stride_vt, int64_t stride_vh, int cache_block, float qmin,
+    float qmax, float scale_min, float score_eps, bool has_score) {
+    __shared__ float scratch[kMaxWarps];
+    const int token = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int32_t slot = slot_mapping[token];
+    if (slot == -1) return;
+    const scalar_t* key_row = key + static_cast<int64_t>(token) * stride_kt + static_cast<int64_t>(kv_head) * stride_kh;
+    const scalar_t* value_row = value + static_cast<int64_t>(token) * stride_vt + static_cast<int64_t>(kv_head) * stride_vh;
+    float key_local[kMaxPerScalarThread], value_local[kMaxPerScalarThread];
+    int local_count = 0;
+    float key_absmax = 0.0f, value_absmax = 0.0f, key_sumsq = 0.0f, value_sumsq = 0.0f;
+#pragma unroll
+    for (int d = threadIdx.x; d < head_dim; d += kScalarThreads) {
+        const float key_value = static_cast<float>(key_row[d]);
+        const float value_value = static_cast<float>(value_row[d]);
+        key_local[local_count] = key_value;
+        value_local[local_count] = value_value;
+        ++local_count;
+        key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
+        value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
+        key_sumsq += key_value * key_value;
+        value_sumsq += value_value * value_value;
+    }
+    key_absmax = block_reduce(key_absmax, 0.0f, scratch, MaxOp{});
+    value_absmax = block_reduce(value_absmax, 0.0f, scratch, MaxOp{});
+    const bool key_invalid = !isfinite(key_absmax), value_invalid = !isfinite(value_absmax);
+    const float key_scale = key_invalid ? 1.0f : fmaxf(__fdiv_rn(key_absmax, qmax), scale_min);
+    const float value_scale = value_invalid ? 1.0f : fmaxf(__fdiv_rn(value_absmax, qmax), scale_min);
+    if (has_score && !key_invalid && !value_invalid) {
+        key_sumsq = block_reduce(key_sumsq, 0.0f, scratch, SumOp{});
+        value_sumsq = block_reduce(value_sumsq, 0.0f, scratch, SumOp{});
+        if (threadIdx.x == 0) atomicAdd(&score_sum[slot / cache_block], sqrtf(value_sumsq) / (sqrtf(key_sumsq) + score_eps));
+    }
+    const int64_t payload_base = (static_cast<int64_t>(slot) * num_kv_heads + kv_head) * head_dim;
+    const int64_t scale_offset = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
     int index = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < head_dim; d += kThreads, ++index) {
-        float quantized_key = key_invalid ? 0.0f :
-            floorf(__fdiv_rn(key_local[index], key_scale) + 0.5f);
-        float quantized_value = value_invalid ? 0.0f :
-            floorf(__fdiv_rn(value_local[index], value_scale) + 0.5f);
-        quantized_key = fminf(fmaxf(quantized_key, qmin), qmax);
-        quantized_value = fminf(fmaxf(quantized_value, qmin), qmax);
-        k_cache[payload_base + d] = static_cast<int8_t>(quantized_key);
-        v_cache[payload_base + d] = static_cast<int8_t>(quantized_value);
+    for (int d = threadIdx.x; d < head_dim; d += kScalarThreads, ++index) {
+        float key_q = key_invalid ? 0.0f : floorf(__fdiv_rn(key_local[index], key_scale) + 0.5f);
+        float value_q = value_invalid ? 0.0f : floorf(__fdiv_rn(value_local[index], value_scale) + 0.5f);
+        k_cache[payload_base + d] = static_cast<int8_t>(fminf(fmaxf(key_q, qmin), qmax));
+        v_cache[payload_base + d] = static_cast<int8_t>(fminf(fmaxf(value_q, qmin), qmax));
     }
     if (threadIdx.x == 0) {
         k_scales[scale_offset] = key_scale;
@@ -233,9 +273,9 @@ void store_int8_cuda(
     const int num_kv_heads = static_cast<int>(key.size(1));
     const int head_dim = static_cast<int>(key.size(2));
     TORCH_CHECK(
-        head_dim <= kThreads * kMaxPerThread,
+        head_dim <= kScalarThreads * kMaxPerScalarThread,
         "head_dim=", head_dim, " 超出 CUDA backend 单线程寄存器缓存上限 ",
-        kThreads * kMaxPerThread);
+        kScalarThreads * kMaxPerScalarThread);
 
     const bool has_score = score_sum.has_value();
     at::Tensor score_sum_tensor;
@@ -253,20 +293,52 @@ void store_int8_cuda(
     }
 
     const dim3 grid(num_tokens, num_kv_heads);
-    const dim3 block(kThreads);
     const auto stream = at::cuda::getCurrentCUDAStream();
     const int cache_block = static_cast<int>(k_cache.size(1));
 
     AT_DISPATCH_SWITCH(
         key.scalar_type(), "store_int8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-            store_int8_kernel<scalar_t><<<grid, block, 0, stream>>>(
-                key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(),
-                slot_mapping.data_ptr<int32_t>(), k_cache.data_ptr<int8_t>(),
-                v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(), v_scales.data_ptr<float>(),
-                has_score ? score_sum_tensor.data_ptr<float>() : nullptr, num_kv_heads, head_dim,
-                key.stride(0), key.stride(1), value.stride(0), value.stride(1), cache_block,
-                static_cast<float>(qmin), static_cast<float>(qmax),
-                static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+            // warp 路径要求 head_dim 能被 32 整除、每 lane 的 count 是 2 的幂（否则分块级联
+            // 会降到更窄的宽度，与下面校验的需求不是同一个数），且读写两侧的实际地址都对齐
+            // 到级联会用到的宽度。非连续输入或形状不满足时整体改走 scalar kernel——两条路径
+            // 逐位等价（见 lane_vector.cuh），不是精度或格式上的降级。
+            const int count = head_dim / kWarpThreads;
+            const auto elem = static_cast<uintptr_t>(sizeof(scalar_t));
+            // lane 读地址是 base + (token*stride_kt + head*stride_kh + l*count) 个元素，
+            // 写地址是 cache + ((slot*heads + head)*head_dim + l*count) 个字节。
+            const int load_bytes = lane_vector_bytes(
+                reinterpret_cast<uintptr_t>(key.data_ptr<scalar_t>()) |
+                reinterpret_cast<uintptr_t>(value.data_ptr<scalar_t>()) |
+                elem * static_cast<uintptr_t>(key.stride(0)) |
+                elem * static_cast<uintptr_t>(key.stride(1)) |
+                elem * static_cast<uintptr_t>(value.stride(0)) |
+                elem * static_cast<uintptr_t>(value.stride(1)) |
+                elem * static_cast<uintptr_t>(count));
+            const int store_bytes = lane_vector_bytes(
+                reinterpret_cast<uintptr_t>(k_cache.data_ptr<int8_t>()) |
+                reinterpret_cast<uintptr_t>(v_cache.data_ptr<int8_t>()) |
+                static_cast<uintptr_t>(head_dim) | static_cast<uintptr_t>(count));
+            const bool use_warp_vector_path =
+                head_dim % kWarpThreads == 0 && count >= 2 && (count & (count - 1)) == 0 &&
+                load_bytes >= lane_vector_required_bytes(count, static_cast<int>(sizeof(scalar_t))) &&
+                store_bytes >= lane_vector_required_bytes(count, 1);
+            if (use_warp_vector_path) {
+                store_int8_warp_kernel<scalar_t><<<grid, kWarpThreads, 0, stream>>>(
+                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
+                    k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
+                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr,
+                    num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
+                    cache_block, static_cast<float>(qmin), static_cast<float>(qmax),
+                    static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+            } else {
+                store_int8_scalar_kernel<scalar_t><<<grid, kScalarThreads, 0, stream>>>(
+                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
+                    k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
+                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr,
+                    num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
+                    cache_block, static_cast<float>(qmin), static_cast<float>(qmax),
+                    static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+            }
         }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

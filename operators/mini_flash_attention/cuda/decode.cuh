@@ -1,3 +1,8 @@
+// mini-flash-attention CUDA extension 使用的 CuTe FP16/BF16 decode 模板。
+// 注意力数学沿用上游 mini-flash-attention 的 CuTe 实现；本头文件仅拥有本地 decode 模板，
+// 不负责 pybind 分派、cache 生命周期或 scheduler 策略。
+// 它通过 ForwardParams 服务 dense 与原精度 paged KV；量化 paged decode 由
+// paged_decode_quantized*.cu 实现，禁止把它回退到这里。
 #pragma once
 
 #include "flash.h"

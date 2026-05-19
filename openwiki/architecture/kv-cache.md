@@ -103,12 +103,12 @@ CUDA 量化 KV 当前定位为 **correctness-first**：测试覆盖引擎能力�
 
 1. 在 `myvllm/engine/kv_quant.py` 增加 `KVQuantMode`、规范名、payload dtype 和边界；别名只有兼容证据时才添加。
 2. 更新 `kv_layout.py` 的字节账和张量布局，确保预算计算与真实分配使用相同 `enable_eviction_score`。
-3. 在 `operators/kv_cache/` 增加独立 PyTorch oracle及所需 Triton/CUDA 写入；在 `operators/mini_flash_attention/` 增加对应 consumer。每个入口必须在算子族 `SPEC` 标注角色；若某后端未实现，应显式拒绝而非回退。
+3. 在 `operators/kv_cache/` 增加独立 PyTorch oracle 及所需 Triton/CUDA 写入；在 `operators/mini_flash_attention/` 增加对应 consumer，并更新算子族 `__init__.py` 的能力说明与本地 `test.py` 直接对拍。当前没有集中式 `SPEC` 注册层；若某后端未实现，应显式拒绝而非回退。
 4. 在 `kv_backend.py` 完成 `(KVQuantMode, attention_backend)` 构造、fresh/paged/decode 接线及 FlashAttention 拒绝语义；保持 fresh prefill 与分页 consumer 的既定分流。
 5. 核对 `Config` 校验、`ModelRunner` 分配/绑定、驱逐支持集合，以及真实消费者使用的 `myvllm` 导入路径。
 6. 先跑模式、布局和 backend CPU 测试，再跑写入、paged prefill/decode GPU 对拍；质量或性能声明还须走[质量门禁](../profiling/evaluation.md)和[性能分析](../profiling/benchmarks.md)。
 
-内部正确性不等于交付面正确：oracle 通过只说明数学；必须验证 `Config -> build_kv_backend -> Attention -> operators` 的实际导入、注册和消费链。
+内部正确性不等于交付面正确：oracle 通过只说明数学；必须验证 `Config -> build_kv_backend -> Attention -> operators` 的实际导入、配置派发和消费链。
 
 ## 聚焦验证
 

@@ -53,14 +53,46 @@ def test_quantize_and_scatter_int8_matches_reference_bitwise(dtype, head_dim):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("head_dim", [80, 128])
+@pytest.mark.parametrize("head_dim", [17, 64, 80, 128, 192, 256, 384])
 def test_cuda_store_int8_matches_reference_bitwise(dtype, head_dim):
-    """原生 CUDA 写核是独立实现，INT8 payload 与 FP32 缩放页仍必须逐位相等。"""
+    """原生 CUDA 写核是独立实现，INT8 payload 与 FP32 缩放页仍必须逐位相等。
+
+    head_dim 同时锁两条访存路径：64/128/256 的 count 是 2 的幂，走 warp 向量核；
+    17/80/192/384 的 count 不是 2 的幂或不能整除，落回 128-thread 标量核。192/384
+    曾让 warp 核以 cudaErrorMisalignedAddress 失败（奇数 lane 只对齐到 4 字节）。
+    """
     from operators.kv_cache.cuda import store_int8 as store_int8_cuda
 
     torch.manual_seed(70 + head_dim)
     key = torch.randn(5, 2, head_dim, dtype=dtype, device="cuda")
     value = torch.randn_like(key)
+    slots = torch.tensor([0, 17, -1, 33, 48], dtype=torch.int32, device="cuda")
+    actual = _make_cache(head_dim=head_dim)
+    expected = tuple(tensor.clone() for tensor in actual)
+
+    scatter_int8_reference(key, value, slots, *expected)
+    store_int8_cuda(key, value, slots, *actual)
+
+    for got, want in zip(actual, expected):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cuda_store_int8_matches_reference_on_misaligned_head_stride(dtype):
+    """head stride 为奇数时行基址只对齐到 2 字节，warp 向量核的宽度前提不成立。
+
+    分派按实际地址而不是形状判定，这一路必须落回标量核并保持逐位相等；判据用
+    head_dim=128（形状本身满足 warp 路径）以确保失败原因只能是 stride。
+    """
+    from operators.kv_cache.cuda import store_int8 as store_int8_cuda
+
+    head_dim = 128
+    torch.manual_seed(1281)
+    # 末维多留一列再切掉，得到 stride(1)=129（奇数）、stride(2)=1 的非连续视图
+    padded = torch.randn(5, 2, head_dim + 1, dtype=dtype, device="cuda")
+    key = padded[..., :head_dim]
+    value = torch.randn_like(padded)[..., :head_dim]
+    assert key.stride(1) % 2 == 1 and key.stride(2) == 1
     slots = torch.tensor([0, 17, -1, 33, 48], dtype=torch.int32, device="cuda")
     actual = _make_cache(head_dim=head_dim)
     expected = tuple(tensor.clone() for tensor in actual)

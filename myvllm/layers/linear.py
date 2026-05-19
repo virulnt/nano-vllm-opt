@@ -23,6 +23,7 @@ _ACTIVATION_QUANT_BY_PLAN = {
 _QUANT_MODE: str | None = None
 _W8A8_PATH_METRICS: torch.Tensor | None = None
 _W8A8_PRODUCER_FUSION = True
+_W8A8_INT8_PRODUCER_BACKEND = "triton"
 _W8A8_FP8_GEMM_BACKEND = "auto_probe"
 
 # quant_mode 字符串 -> 执行方案。"int8" 是在线对照路径，"w8a8_int8"/"w8a8_fp8" 是
@@ -60,6 +61,19 @@ def set_w8a8_producer_fusion(enabled: bool) -> None:
     if type(enabled) is not bool:
         raise TypeError("W8A8 producer fusion 开关必须是 bool")
     _W8A8_PRODUCER_FUSION = enabled
+
+
+def set_w8a8_int8_producer_backend(backend: str) -> None:
+    """设置后续构造 W8A8_INT8 producer-fused 层的显式后端。"""
+    global _W8A8_INT8_PRODUCER_BACKEND
+    if backend not in ("triton", "cuda"):
+        raise ValueError("W8A8 INT8 producer backend 必须是 'triton' 或 'cuda'")
+    _W8A8_INT8_PRODUCER_BACKEND = backend
+
+
+def get_w8a8_int8_producer_backend() -> str:
+    """返回构造期捕获的 W8A8_INT8 producer backend。"""
+    return _W8A8_INT8_PRODUCER_BACKEND
 
 
 def set_w8a8_fp8_gemm_backend(mode: str) -> None:
