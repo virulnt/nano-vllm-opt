@@ -60,6 +60,7 @@ def test_serving_manifest_records_fp8_artifact_lineage(tmp_path):
         model=str(model),
         quantization="w8a8_fp8",
         kvcache_dtype="fp16",
+        attention_backend="triton",
         prompt_tokens=512,
         output_tokens=256,
         warmup_runs=1,

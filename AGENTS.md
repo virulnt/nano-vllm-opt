@@ -10,7 +10,10 @@
    加载，必须显式读取。任何 VCS 操作前先读 `rules/version-control.md`。
 3. L 级任务加载 `ai-infra-workflow` skill（Pi 已通过 `.pi/settings.json` 发现该 skill）；
    S/M 级不要套用重流程。已有有效 spec 或任务清单时直接继续，不重复规划。
-4. 以最小充分验证证明改动；只报告实际运行的命令和结果。性能、质量或兼容性结论必须有
+4. 已确认 spec 的实施默认保留 jj 分层 change；计划完成时只建立一条从该计划基底复制栈顶
+   树的 Git-facing change。精确流程、验证与发布授权边界见 `rules/version-control.md`，
+   不对原栈 `squash`。
+5. 以最小充分验证证明改动；只报告实际运行的命令和结果。性能、质量或兼容性结论必须有
    对应实测证据，不能由代码推断。
 
 ## Harness 边界

@@ -438,6 +438,10 @@ class ModelRunner:
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
+        # 主机侧列表求最大值，再转张量——`max()` 作用于 CUDA 张量会逐元素
+        # 触发设备到主机同步（每个 decode step 同步 batch 次）。与 prefill 的
+        # max_seqlen_k 算法一致（model_runner.py:362-363）。
+        max_seqlen_k = max(context_lens) if context_lens else 0
         slot_mapping = torch.tensor(
             slot_mapping, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
@@ -448,9 +452,7 @@ class ModelRunner:
         self._reset_block_scores(reset_blocks)
         set_context(
             False,
-            # Keep this host-known maximum with the decode metadata so INT8
-            # attention can route split-K without synchronizing context_lens.
-            max_seqlen_k=max(context_lens),
+            max_seqlen_k=max_seqlen_k,
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,

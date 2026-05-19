@@ -15,11 +15,19 @@
 // tail 元素由 grid-stride 的 d < head_dim 条件排除, local_count 控制每线程写回数。
 //
 // 数值口径: 与 operators/kv_cache/pytorch/baseline.py::quantize_symmetric_int8
-// 和 operators/kv_cache/triton/store_per_token_head.py 对齐: scale=max(absmax/127,
-// KV_SCALE_MIN), payload=clamp(floor(x/scale+0.5), -128, 127). __fdiv_rn 强制
-// IEEE FP32 round-to-nearest, 防止编译器倒数近似改变 half-up 边界。Python wrapper
-// 在 launch 前拒绝非有限 K/V, 因此本 kernel 只处理有限输入; 全零 absmax 的 scale
-// 仍由 scale_min 钳位。
+// 和 operators/kv_cache/triton/store_per_token_head.py 对齐: scale=max(absmax/qmax,
+// KV_SCALE_MIN), payload=clamp(floor(x/scale+0.5), qmin, qmax). qmin/qmax 由
+// Python wrapper 按 myvllm.engine.kv_quant.quant_bounds() 传入 (INT8 为
+// (-127, 127)), 不在本文件重复硬编码逻辑区间常量。__fdiv_rn 强制 IEEE FP32
+// round-to-nearest, 防止编译器倒数近似改变 half-up 边界。
+//
+// 非有限输入: key/value 某个 (token, kv_head) 向量内任一元素为 NaN/Inf 时,
+// 该向量整体收敛到 scale=1, payload=0 (与 PyTorch oracle、Triton 写核同一定义)。
+// `fmaxf` 对 NaN 是 ignore-NaN (minNum/maxNum) 语义, 逐元素累加 absmax 时必须先
+// 用 isfinite 把 NaN 转成 +Inf 再参与 fmaxf, 否则 NaN 会被 fmaxf 悄悄丢弃、
+// 只有对应 lane 的 payload 在 clamp 后变成 qmin 而其余 lane 仍按错误的有限
+// scale 计算 (真实发生过的缺陷, 见迁移 spec §1.4/§2.2)。Python wrapper 不再做
+// launch 前的主机同步拒绝, 因而本 backend 可以被 CUDA graph capture。
 //
 // 性能取舍: 每 block 写两个 INT8 payload 向量和两个 FP32 scale, 不物化反量化
 // 临时张量; 性能结论由 operators/kv_cache/benchmark.py 与 Commit 10 结果给出。
@@ -60,6 +68,8 @@ __global__ void store_int8_kernel(
     int64_t stride_vt,
     int64_t stride_vh,
     int cache_block,
+    float qmin,
+    float qmax,
     float scale_min,
     float score_eps,
     bool has_score) {
@@ -92,8 +102,11 @@ __global__ void store_int8_kernel(
         key_local[local_count] = key_value;
         value_local[local_count] = value_value;
         ++local_count;
-        key_absmax = fmaxf(key_absmax, fabsf(key_value));
-        value_absmax = fmaxf(value_absmax, fabsf(value_value));
+        // isfinite 门控: `fmaxf` 对 NaN 是 ignore-NaN 语义, 直接喂 NaN 会被静默
+        // 丢弃而不会让 absmax 变 non-finite; 先把非有限元素转成 +Inf 再参与
+        // fmaxf, Inf 不是 NaN, 后续的 fmaxf/block_reduce 会正确传播它。
+        key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
+        value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
         key_sumsq += key_value * key_value;
         value_sumsq += value_value * value_value;
     }
@@ -102,10 +115,12 @@ __global__ void store_int8_kernel(
     value_absmax = block_reduce(value_absmax, 0.0f, scratch, MaxOp{});
     const bool key_invalid = !isfinite(key_absmax);
     const bool value_invalid = !isfinite(value_absmax);
-    const float key_scale = key_invalid ? 1.0f : fmaxf(__fdiv_rn(key_absmax, 127.0f), scale_min);
-    const float value_scale = value_invalid ? 1.0f : fmaxf(__fdiv_rn(value_absmax, 127.0f), scale_min);
+    const float key_scale = key_invalid ? 1.0f : fmaxf(__fdiv_rn(key_absmax, qmax), scale_min);
+    const float value_scale = value_invalid ? 1.0f : fmaxf(__fdiv_rn(value_absmax, qmax), scale_min);
 
-    if (has_score) {
+    // 无效 K/V 向量的 payload/scale 已收敛到 0/1，驱逐分数也必须不贡献；否则
+    // NaN 的 sumsq 会经 atomicAdd 污染整个物理块，令后续 argsort 没有排序语义。
+    if (has_score && !key_invalid && !value_invalid) {
         key_sumsq = block_reduce(key_sumsq, 0.0f, scratch, SumOp{});
         value_sumsq = block_reduce(value_sumsq, 0.0f, scratch, SumOp{});
         if (threadIdx.x == 0) {
@@ -126,8 +141,8 @@ __global__ void store_int8_kernel(
             floorf(__fdiv_rn(key_local[index], key_scale) + 0.5f);
         float quantized_value = value_invalid ? 0.0f :
             floorf(__fdiv_rn(value_local[index], value_scale) + 0.5f);
-        quantized_key = fminf(fmaxf(quantized_key, -128.0f), 127.0f);
-        quantized_value = fminf(fmaxf(quantized_value, -128.0f), 127.0f);
+        quantized_key = fminf(fmaxf(quantized_key, qmin), qmax);
+        quantized_value = fminf(fmaxf(quantized_value, qmin), qmax);
         k_cache[payload_base + d] = static_cast<int8_t>(quantized_key);
         v_cache[payload_base + d] = static_cast<int8_t>(quantized_value);
     }
@@ -148,11 +163,15 @@ __global__ void store_int8_kernel(
 /// \param k_scales payload.shape[:-1] float32, 连续。
 /// \param v_scales 同 k_scales 的 shape/dtype/连续性要求。
 /// \param score_sum 可选 (num_blocks) float32; 非空时原子累加驱逐分数。
+/// \param qmin 逻辑量化区间下界, 必须与 Triton/PyTorch oracle 同源
+///     (myvllm.engine.kv_quant.quant_bounds)。
+/// \param qmax 逻辑量化区间上界, 同上。
 /// \param score_eps 驱逐分母下限, 必须与 Triton/PyTorch oracle 一致。
 /// \param scale_min 对称量化 scale 下限, 必须与 Triton/PyTorch oracle 一致。
 ///
-/// extension 调用本身在当前 CUDA stream 异步执行; Python wrapper 为与 oracle 对齐会先
-/// 同步拒绝非有限 K/V, 因而 wrapper 不可被 CUDA graph 捕获。
+/// extension 调用本身在当前 CUDA stream 异步执行; kernel 内部已定义非有限
+/// key/value 的行为 (scale=1, payload=0, 见文件头), wrapper 不再做 launch 前的
+/// 主机同步拒绝, 因而可以被 CUDA graph 捕获。
 void store_int8_cuda(
     const at::Tensor& key,
     const at::Tensor& value,
@@ -162,6 +181,8 @@ void store_int8_cuda(
     at::Tensor& k_scales,
     at::Tensor& v_scales,
     const c10::optional<at::Tensor>& score_sum,
+    double qmin,
+    double qmax,
     double score_eps,
     double scale_min) {
     const at::cuda::CUDAGuard guard(key.device());
@@ -170,6 +191,8 @@ void store_int8_cuda(
         key.is_cuda() && value.is_cuda() && slot_mapping.is_cuda() && k_cache.is_cuda() &&
             v_cache.is_cuda() && k_scales.is_cuda() && v_scales.is_cuda(),
         "所有输入必须在 CUDA 上");
+    TORCH_CHECK(std::isfinite(qmin) && std::isfinite(qmax) && qmin < qmax,
+        "qmin/qmax 必须是有限数且 qmin < qmax");
     TORCH_CHECK(
         key.scalar_type() == at::kHalf || key.scalar_type() == at::kBFloat16,
         "key/value 必须同为 FP16 或 BF16");
@@ -242,6 +265,7 @@ void store_int8_cuda(
                 v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(), v_scales.data_ptr<float>(),
                 has_score ? score_sum_tensor.data_ptr<float>() : nullptr, num_kv_heads, head_dim,
                 key.stride(0), key.stride(1), value.stride(0), value.stride(1), cache_block,
+                static_cast<float>(qmin), static_cast<float>(qmax),
                 static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
         }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();

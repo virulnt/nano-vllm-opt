@@ -45,10 +45,10 @@ from operators.mini_flash_attention.pytorch import (  # noqa: E402
     varlen_attention_ref,
 )
 from operators.mini_flash_attention.triton import (  # noqa: E402
-    paged_decode_int8,
+    paged_decode_quantized,
     paged_decode_triton,
     paged_flash_decode_triton,
-    paged_prefill_int8_triton,
+    paged_prefill_quantized_triton,
     paged_prefill_triton,
     triton_decode_attention,
     varlen_prefill_triton,
@@ -341,8 +341,8 @@ def check_triton_int8(report: Report) -> None:
 
             exp = paged_decode_attention_ref(q, kc, vc, bt, ctx, k_scales=kq, v_scales=vq)
             report.add(
-                f"paged_decode_int8 {name}",
-                relative_error(paged_decode_int8(q, kc, vc, kq, vq, bt, ctx), exp),
+                f"paged_decode_quantized {name}",
+                relative_error(paged_decode_quantized(q, kc, vc, kq, vq, bt, ctx), exp),
                 TOL_INT8[dtype],
             )
 
@@ -353,9 +353,9 @@ def check_triton_int8(report: Report) -> None:
                 qp_in, kc, vc, bt, cu_q, cu_k, causal=True, k_scales=kq, v_scales=vq
             )
             report.add(
-                f"paged_prefill_int8_triton {name}",
+                f"paged_prefill_quantized_triton {name}",
                 relative_error(
-                    paged_prefill_int8_triton(qp_in, kc, vc, kq, vq, bt, cu_q, cu_k, max(new)), exp_p
+                    paged_prefill_quantized_triton(qp_in, kc, vc, kq, vq, bt, cu_q, cu_k, max(new)), exp_p
                 ),
                 TOL_INT8[dtype],
             )
@@ -367,10 +367,10 @@ def check_triton_int8(report: Report) -> None:
         q = torch.randn(1, 16, 128, device=DEV, dtype=dtype)
         rejected = False
         try:
-            paged_decode_int8(q, kc.view(torch.uint8), vc, kq, vq, bt, ctx)
+            paged_decode_quantized(q, kc.view(torch.uint8), vc, kq, vq, bt, ctx)
         except (TypeError, ValueError, AssertionError):
             rejected = True
-        report.add("paged_decode_int8 拒绝 unsigned uint8 payload", 0.0 if rejected else 1.0, 0.5)
+        report.add("paged_decode_quantized 拒绝 unsigned uint8 payload", 0.0 if rejected else 1.0, 0.5)
 
 
 def check_triton_cuda_graph(report: Report) -> None:

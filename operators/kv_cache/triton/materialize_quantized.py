@@ -72,7 +72,7 @@ def _dequant_paged_kv_kernel(
     tl.store(v_dst_ptr + dst_off, v_out.to(v_dst_ptr.dtype.element_ty), mask=mask)
 
 
-def dequantize_paged_kv(
+def materialize_paged_quantized_kv(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     k_scales: torch.Tensor,

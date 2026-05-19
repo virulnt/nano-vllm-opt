@@ -7,14 +7,15 @@ import torch
 
 import myvllm.engine.kv_backend as kv_backend
 from myvllm.engine.kv_backend import (
-    CudaInt8KVBackend,
     Fp16KVBackend,
     KVCacheStorage,
+    QuantizedKVBackend,
     TorchReferenceKVBackend,
     build_kv_backend,
     get_kv_backend,
     set_kv_backend,
 )
+from myvllm.engine.kv_quant import KVQuantMode
 from myvllm.layers.attention import Attention
 from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,
@@ -130,6 +131,27 @@ def test_attention_forward_only_delegates_to_current_backend():
 def test_fp16_backend_rejects_unknown_attention_backend():
     with pytest.raises(ValueError, match="attention_backend"):
         Fp16KVBackend("unknown")
+
+
+def test_quantized_backend_rejects_unknown_attention_backend():
+    with pytest.raises(ValueError, match="triton 或 cuda"):
+        QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "flash_attn")
+
+
+def test_quantized_backend_rejects_fp8_with_cuda_attention_backend():
+    """cuda 消费端目前只支持 INT8；原生 CUDA 未实现 FP8 写核（T8）。"""
+    with pytest.raises(ValueError, match="FP8"):
+        QuantizedKVBackend(KVQuantMode.FP8_PER_TOKEN_HEAD, "cuda")
+
+
+def test_quantized_backend_accepts_int8_with_cuda_attention_backend():
+    backend = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda")
+    assert backend.attention_backend == "cuda"
+
+
+def test_quantized_backend_rejects_unsupported_mode():
+    with pytest.raises(ValueError, match="KV 量化模式"):
+        QuantizedKVBackend(KVQuantMode.NONE)
 
 
 def _int8_storage(dtype, *, device="cpu", blocks=2, heads=2, head_dim=64):
@@ -329,7 +351,7 @@ def test_cuda_backend_write_and_reference_decode_matches_torch_backend(dtype):
     )
 
     expected = TorchReferenceKVBackend().decode(q, k, v, torch_storage, metadata, 0.125)
-    actual = CudaInt8KVBackend().decode(q, k, v, cuda_storage, metadata, 0.125)
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).decode(q, k, v, cuda_storage, metadata, 0.125)
 
     assert torch.equal(cuda_storage.k_cache, torch_storage.k_cache)
     assert torch.equal(cuda_storage.v_cache, torch_storage.v_cache)
@@ -355,7 +377,7 @@ def test_cuda_backend_regular_prefill_keeps_attention_on_fresh_kv(dtype):
     )
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
-    actual = CudaInt8KVBackend().prefill(q, k, v, storage, metadata, 0.125)
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, k, v, storage, metadata, 0.125)
     expected = varlen_attention_ref(
         q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k, scale=0.125
     )
@@ -407,7 +429,7 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
     expected = TorchReferenceKVBackend().prefill(
         q, k, v, reference_storage, metadata, 0.125
     )
-    actual = CudaInt8KVBackend().prefill(q, k, v, cuda_storage, metadata, 0.125)
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, k, v, cuda_storage, metadata, 0.125)
 
     # CUDA 路径走融合 int8 prefill（tile 内反量化 + fp16 dot），与 fp32 reference
     # 在容差内一致，而非逐位相等；store 侧仍逐位对齐 reference。
@@ -420,7 +442,7 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
 
 def test_build_kv_backend_selects_configured_implementation():
     assert isinstance(build_kv_backend("fp16", "triton"), Fp16KVBackend)
-    assert isinstance(build_kv_backend("int8", "triton"), CudaInt8KVBackend)
+    assert isinstance(build_kv_backend("int8", "triton"), QuantizedKVBackend)
     with pytest.raises(ValueError, match="flash_attn"):
         build_kv_backend("int8", "flash_attn")
 
@@ -445,9 +467,9 @@ def test_cuda_backend_decode_dispatches_to_fused_kernel(monkeypatch):
         calls.append((args, kwargs))
         return sentinel
 
-    monkeypatch.setattr(kv_backend, "paged_decode_int8", fake_decode, raising=False)
+    monkeypatch.setattr(kv_backend, "paged_decode_quantized", fake_decode, raising=False)
 
-    actual = CudaInt8KVBackend().decode(q, k, v, storage, metadata, 0.125)
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).decode(q, k, v, storage, metadata, 0.125)
 
     assert actual is sentinel
     assert len(calls) == 1
@@ -456,3 +478,176 @@ def test_cuda_backend_decode_dispatches_to_fused_kernel(monkeypatch):
     assert calls[0][0][3] is storage.k_scale_cache
     assert calls[0][1]["scale"] == 0.125
     assert calls[0][1]["max_context_len"] == 8192
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_quantized_backend_cuda_store_matches_triton_store(dtype):
+    """T8：attention_backend='cuda' 的写入必须与 triton 逐位一致（写核生产化）。"""
+    torch.manual_seed(20)
+    triton_storage = _int8_storage(dtype, device="cuda")
+    cuda_storage = KVCacheStorage(
+        *(tensor.clone() for tensor in (
+            triton_storage.k_cache, triton_storage.v_cache,
+            triton_storage.k_scale_cache, triton_storage.v_scale_cache,
+        ))
+    )
+    k = torch.randn(2, 2, 64, dtype=dtype, device="cuda")
+    v = torch.randn_like(k)
+    metadata = SimpleNamespace(slot_mapping=torch.tensor([0, 256], dtype=torch.int32, device="cuda"))
+
+    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton")._store(
+        k, v, triton_storage, metadata
+    )
+    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda")._store(
+        k, v, cuda_storage, metadata
+    )
+
+    assert torch.equal(cuda_storage.k_cache, triton_storage.k_cache)
+    assert torch.equal(cuda_storage.v_cache, triton_storage.v_cache)
+    assert torch.equal(cuda_storage.k_scale_cache, triton_storage.k_scale_cache)
+    assert torch.equal(cuda_storage.v_scale_cache, triton_storage.v_scale_cache)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype):
+    """T8：新鲜 prefill 有意用原精度、与消费端后端无关——两个 backend 走同一条
+    Triton varlen kernel，输出必须逐位相同，不是容差意义上的"接近"。
+    """
+    torch.manual_seed(21)
+    q = torch.randn(5, 4, 64, dtype=dtype, device="cuda")
+    k = torch.randn(5, 2, 64, dtype=dtype, device="cuda")
+    v = torch.randn_like(k)
+    metadata = SimpleNamespace(
+        slot_mapping=torch.arange(5, dtype=torch.int32, device="cuda"),
+        block_tables=None,
+        cu_seqlens_q=torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
+        cu_seqlens_k=torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=5,
+    )
+
+    triton_storage = _int8_storage(dtype, device="cuda")
+    cuda_storage = KVCacheStorage(
+        *(tensor.clone() for tensor in (
+            triton_storage.k_cache, triton_storage.v_cache,
+            triton_storage.k_scale_cache, triton_storage.v_scale_cache,
+        ))
+    )
+    expected = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton").prefill(
+        q, k, v, triton_storage, metadata, 0.125
+    )
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
+        q, k, v, cuda_storage, metadata, 0.125
+    )
+
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.gpu
+def test_quantized_backend_cuda_paged_prefill_raises_not_implemented():
+    """T8：INT8×cuda 的分页（prefix/chunked）prefill 显式不支持，不静默落到 Triton。"""
+    dtype = torch.float16
+    storage = _int8_storage(dtype, device="cuda")
+    q = torch.randn(2, 4, 64, dtype=dtype, device="cuda")
+    k = torch.randn(2, 2, 64, dtype=dtype, device="cuda")
+    v = torch.randn_like(k)
+    metadata = SimpleNamespace(
+        slot_mapping=torch.tensor([2, 3], dtype=torch.int32, device="cuda"),
+        block_tables=torch.tensor([[0]], dtype=torch.int32, device="cuda"),
+        cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32, device="cuda"),
+        cu_seqlens_k=torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=2,
+    )
+
+    with pytest.raises(NotImplementedError, match="分页 prefill"):
+        QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
+            q, k, v, storage, metadata, 0.125
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_quantized_backend_cuda_decode_matches_triton_backend(dtype):
+    """T9：INT8×cuda 的原生 CUDA decode（v1 单核）接线后必须与 triton 消费端容差
+    一致。原生 CUDA decode 内核 v1 冻结 head_dim=128/num_q_heads=32/
+    num_kv_heads=8/block_size=16（Qwen3-4B 的真实形状），本用例按该形状构造。
+    """
+    torch.manual_seed(30)
+    num_q_heads, num_kv_heads, head_dim, block_size = 32, 8, 128, 16
+    blocks, context_len = 4, 17
+
+    def make_storage():
+        return KVCacheStorage(
+            k_cache=torch.zeros(blocks, block_size, num_kv_heads, head_dim, dtype=torch.int8, device="cuda"),
+            v_cache=torch.zeros(blocks, block_size, num_kv_heads, head_dim, dtype=torch.int8, device="cuda"),
+            k_scale_cache=torch.ones(blocks, block_size, num_kv_heads, dtype=torch.float32, device="cuda"),
+            v_scale_cache=torch.ones(blocks, block_size, num_kv_heads, dtype=torch.float32, device="cuda"),
+        )
+
+    triton_storage = make_storage()
+    cuda_storage = KVCacheStorage(
+        *(tensor.clone() for tensor in (
+            triton_storage.k_cache, triton_storage.v_cache,
+            triton_storage.k_scale_cache, triton_storage.v_scale_cache,
+        ))
+    )
+    q = torch.randn(1, num_q_heads, head_dim, dtype=dtype, device="cuda")
+    k = torch.randn(1, num_kv_heads, head_dim, dtype=dtype, device="cuda")
+    v = torch.randn_like(k)
+    metadata = SimpleNamespace(
+        slot_mapping=torch.tensor([context_len - 1], dtype=torch.int32, device="cuda"),
+        block_tables=torch.tensor([[0, 1]], dtype=torch.int32, device="cuda"),
+        context_lens=torch.tensor([context_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_k=context_len,
+    )
+
+    expected = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton").decode(
+        q, k, v, triton_storage, metadata, 0.125
+    )
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").decode(
+        q, k, v, cuda_storage, metadata, 0.125
+    )
+
+    tolerance = 8e-3 if dtype == torch.float16 else 4e-2
+    error = (actual.float() - expected.float()).abs().max().item()
+    assert error < tolerance
+    assert torch.isfinite(actual).all()
+    # 写入侧对两个 backend 必须逐位一致（T3+T7 已验证 CUDA 写核与 Triton 逐位相等）。
+    assert torch.equal(cuda_storage.k_cache, triton_storage.k_cache)
+    assert torch.equal(cuda_storage.v_scale_cache, triton_storage.v_scale_cache)
+
+
+@pytest.mark.gpu
+def test_build_kv_backend_selects_cuda_for_int8():
+    backend = build_kv_backend("int8", "cuda")
+    assert isinstance(backend, QuantizedKVBackend)
+    assert backend.attention_backend == "cuda"
+    assert backend.mode is KVQuantMode.INT8_PER_TOKEN_HEAD
+
+
+def test_build_kv_backend_rejects_fp8_with_cuda():
+    with pytest.raises(ValueError, match="FP8"):
+        build_kv_backend("fp8_per_token_head", "cuda")
+
+
+def test_materialize_symbol_not_referenced_in_production_engine():
+    """`materialize_paged_quantized_kv`（乙档物化基线，见
+    `operators.kv_cache.triton.materialize_quantized`）只服务 benchmark 与正确性
+    对照，不进 `__all__`，生产路径禁止引用（T5，spec §3.2）。静态扫描 `myvllm/`
+    源码，不靠约定；不需要 CUDA，无 marker。
+    """
+    import pathlib
+
+    import operators.kv_cache.triton as triton_kv
+
+    assert "materialize_paged_quantized_kv" not in triton_kv.__all__
+
+    repo_root = pathlib.Path(__file__).resolve().parents[3]
+    myvllm_root = repo_root / "myvllm"
+    offenders = [
+        path
+        for path in myvllm_root.rglob("*.py")
+        if "materialize_paged_quantized_kv" in path.read_text(encoding="utf-8")
+    ]
+    assert not offenders, f"生产路径引用了评测专用符号: {offenders}"

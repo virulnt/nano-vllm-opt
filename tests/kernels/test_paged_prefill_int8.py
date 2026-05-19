@@ -5,7 +5,7 @@ import torch
 
 from operators.mini_flash_attention.triton.prefill import (
     _varlen_prefill_kernel,
-    paged_prefill_int8_triton,
+    paged_prefill_quantized_triton,
 )
 from operators.kv_cache.pytorch import (
     paged_prefill_attention_int8_reference,
@@ -96,7 +96,7 @@ def test_paged_prefill_int8_matches_reference(
         q, kc, vc, ks, vs, block_tables, cu_q, cu_k
     )
 
-    actual = paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+    actual = paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
     error = (actual.float() - expected.float()).abs()
     tolerance = 8e-3 if dtype == torch.float16 else 4e-2
@@ -120,7 +120,7 @@ def test_paged_prefill_int8_non_aligned_prefix_boundaries(dtype, cached_len):
         q, kc, vc, ks, vs, block_tables, cu_q, cu_k
     )
 
-    actual = paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+    actual = paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
     error = (actual.float() - expected.float()).abs()
     tolerance = 8e-3 if dtype == torch.float16 else 4e-2
@@ -145,7 +145,7 @@ def test_paged_prefill_int8_block_size_16(dtype, context_len):
         q, kc, vc, ks, vs, block_tables, cu_q, cu_k
     )
 
-    actual = paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+    actual = paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
     error = (actual.float() - expected.float()).abs()
     tolerance = 8e-3 if dtype == torch.float16 else 4e-2
@@ -178,7 +178,7 @@ def test_paged_prefill_fp8_reuses_quantized_read_path(dtype):
              * v_scales[blocks].reshape(-1, num_kv_heads)[:context_len, :, None]).to(dtype)
     expected = varlen_attention_ref(q, key, value, cu, cu)
 
-    actual = paged_prefill_int8_triton(
+    actual = paged_prefill_quantized_triton(
         q, k_cache, v_cache, k_scales, v_scales, block_tables, cu, cu, context_len
     )
 
@@ -190,10 +190,10 @@ def test_paged_prefill_fp8_reuses_quantized_read_path(dtype):
 def test_paged_prefill_int8_is_cuda_graph_capturable():
     case = _make_case([300, 257], [80, 257], 8, 2, 64, torch.bfloat16)
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
-    paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+    paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = paged_prefill_int8_triton(
+        output = paged_prefill_quantized_triton(
             q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q
         )
 
@@ -230,7 +230,7 @@ def test_paged_prefill_int8_register_pressure():
     for head_dim in (64, 128):
         case = _make_case([512], [128], 16, 8, head_dim, torch.float16)
         q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
-        paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+        paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
     max_spills = 0
     max_regs = 0
@@ -257,7 +257,7 @@ def test_paged_prefill_int8_block_size_16_register_pressure():
     for head_dim in (64, 128):
         case = _make_case([512], [128], 16, 8, head_dim, torch.float16, block_size=16)
         q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
-        paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+        paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
     max_spills = 0
     max_regs = 0
@@ -277,11 +277,11 @@ def test_paged_prefill_int8_rejects_mismatched_scale_layout():
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
 
     with pytest.raises(ValueError, match="缩放页"):
-        paged_prefill_int8_triton(
+        paged_prefill_quantized_triton(
             q, kc, vc, ks[..., :1], vs, block_tables, cu_q, cu_k, max_q
         )
     with pytest.raises(TypeError, match="缩放页"):
-        paged_prefill_int8_triton(
+        paged_prefill_quantized_triton(
             q, kc, vc, ks.half(), vs, block_tables, cu_q, cu_k, max_q
         )
 
@@ -292,6 +292,6 @@ def test_paged_prefill_int8_rejects_unsigned_payload():
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
 
     with pytest.raises(TypeError, match="payload"):
-        paged_prefill_int8_triton(
+        paged_prefill_quantized_triton(
             q, kc.view(torch.uint8), vc, ks, vs, block_tables, cu_q, cu_k, max_q
         )

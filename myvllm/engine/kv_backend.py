@@ -9,9 +9,9 @@ from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
 from myvllm.utils.context import Context
 from operators.mini_flash_attention.pytorch import varlen_attention_ref
 from operators.mini_flash_attention.triton.decode import paged_decode_triton
-from operators.mini_flash_attention.triton.paged_decode_int8 import paged_decode_int8
+from operators.mini_flash_attention.triton.paged_decode_quantized import paged_decode_quantized
 from operators.mini_flash_attention.triton.prefill import (
-    paged_prefill_int8_triton,
+    paged_prefill_quantized_triton,
     paged_prefill_triton,
     varlen_prefill_triton,
 )
@@ -277,11 +277,38 @@ class TorchReferenceKVBackend:
         )
 
 
-class CudaQuantizedKVBackend:
-    """融合写入、普通高精度 prefill 与融合 8-bit decode 的真实路径。"""
+class QuantizedKVBackend:
+    """融合写入、普通高精度 prefill 与融合 8-bit decode 的真实路径。
 
-    def __init__(self, payload_dtype: torch.dtype = torch.int8):
-        self.payload_dtype = payload_dtype
+    格式（``mode``）与消费端实现（``attention_backend``）是两个正交字段：本类是
+    两者的唯一调度骨架，`build_kv_backend` 按 `(mode, attention_backend)` 组合
+    实例化，不可实现的组合在那里显式报错。``attention_backend`` 接受
+    ``"triton"`` 或 ``"cuda"``；``"cuda"`` 目前只支持 INT8（FP8 显式报错，原生
+    CUDA 未实现 FP8 写核）。写入、新鲜 prefill、decode 三条路径的 cuda 消费端
+    均已接线（T8/T9，decode 是 v1 单核，无 split-K）；分页（prefix/chunked 命中）
+    prefill 是刻意的非目标（迁移 spec §3.8，T17 才是否下沉的决策点），显式
+    `NotImplementedError`，不静默落到 Triton（`CLAUDE.md` 核心不变式）。
+    """
+
+    _PAYLOAD_DTYPE = {
+        KVQuantMode.INT8_PER_TOKEN_HEAD: torch.int8,
+        KVQuantMode.FP8_PER_TOKEN_HEAD: torch.float8_e4m3fn,
+    }
+
+    def __init__(self, mode: KVQuantMode, attention_backend: str = "triton"):
+        if mode not in self._PAYLOAD_DTYPE:
+            raise ValueError(f"QuantizedKVBackend 不支持的 KV 量化模式: {mode}")
+        if attention_backend not in ("triton", "cuda"):
+            raise ValueError(
+                f"量化 KV 消费端只支持 triton 或 cuda，收到 {attention_backend!r}"
+            )
+        if attention_backend == "cuda" and mode is not KVQuantMode.INT8_PER_TOKEN_HEAD:
+            raise ValueError(
+                "cuda 消费端目前只支持 INT8_PER_TOKEN_HEAD；原生 CUDA 未实现 FP8 写核"
+            )
+        self.mode = mode
+        self.attention_backend = attention_backend
+        self.payload_dtype = self._PAYLOAD_DTYPE[mode]
 
     def _store(
         self,
@@ -291,8 +318,12 @@ class CudaQuantizedKVBackend:
         metadata: Context,
     ) -> None:
         _require_int8_storage(storage, self.payload_dtype)
-        if _has_storage(storage):
-            quantize_and_scatter_per_token_head(
+        if not _has_storage(storage):
+            return
+        if self.attention_backend == "cuda":
+            from operators.kv_cache.cuda import store_int8 as store_int8_cuda
+
+            store_int8_cuda(
                 k,
                 v,
                 metadata.slot_mapping,
@@ -302,6 +333,17 @@ class CudaQuantizedKVBackend:
                 storage.v_scale_cache,
                 score_sum=storage.score_sum,
             )
+            return
+        quantize_and_scatter_per_token_head(
+            k,
+            v,
+            metadata.slot_mapping,
+            storage.k_cache,
+            storage.v_cache,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
+            score_sum=storage.score_sum,
+        )
 
     def prefill(
         self,
@@ -314,7 +356,9 @@ class CudaQuantizedKVBackend:
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
         if metadata.block_tables is None:
-            # fresh prefill：K/V 全新且未量化，直接用 raw FP16 更准（与 FP16 backend 一致）
+            # fresh prefill：K/V 全新且未量化，有意用原精度、与格式和消费端后端
+            # 无关（不变式）——INT8×cuda 的新鲜 prefill 走的是同一条 Triton
+            # varlen kernel，不是静默回落，是分页/新鲜两条不同路径本就该同源。
             return varlen_prefill_triton(
                 q,
                 k,
@@ -324,8 +368,13 @@ class CudaQuantizedKVBackend:
                 metadata.max_seqlen_q,
                 scale=softmax_scale,
             )
-        # prefix/chunked 命中：全量 KV 已在分页 int8 cache，走 consumer-fused read
-        return paged_prefill_int8_triton(
+        # prefix/chunked 命中：全量 KV 已在分页 int8 cache，走 consumer-fused read。
+        if self.attention_backend == "cuda":
+            raise NotImplementedError(
+                "INT8 × cuda 的分页 prefill 未实现；前缀命中/chunked prefill 请用 "
+                "attention_backend='triton'（迁移 spec §3.7、T17 是否下沉的决策点）"
+            )
+        return paged_prefill_quantized_triton(
             q,
             storage.k_cache,
             storage.v_cache,
@@ -348,7 +397,28 @@ class CudaQuantizedKVBackend:
         softmax_scale: float,
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
-        return paged_decode_int8(
+        if self.attention_backend == "cuda":
+            # v1 单核（T9）+ split-K（T10/T11）：任意 context 长度都能正确算，
+            # 长上下文由 auto 路由自动切到 split-K（与 Triton 侧同一启发式）。
+            # 形状不满足 v1 冻结工作点（head_dim=128/num_q_heads=32/
+            # num_kv_heads=8/block_size=16）时，原生 CUDA 层的 TORCH_CHECK 会
+            # 显式报错，这里不重复校验、不静默降级。
+            from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_cuda_auto
+
+            return paged_decode_quantized_cuda_auto(
+                q,
+                storage.k_cache,
+                storage.v_cache,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
+                metadata.block_tables,
+                metadata.context_lens,
+                softmax_scale=softmax_scale,
+                # Decode scheduler already knows this host integer.  Passing it
+                # avoids a per-layer device→host sync merely to choose split-K.
+                max_context_len=getattr(metadata, "max_seqlen_k", 0) or None,
+            )
+        return paged_decode_quantized(
             q,
             storage.k_cache,
             storage.v_cache,
@@ -363,70 +433,52 @@ class CudaQuantizedKVBackend:
         )
 
 
-class CudaInt8KVBackend(CudaQuantizedKVBackend):
-    """INT8 兼容 backend，保留 benchmark 乙档使用的 static 写入入口。"""
-
-    def __init__(self):
-        super().__init__(torch.int8)
-
-    @staticmethod
-    def _store(
-        k: torch.Tensor,
-        v: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-    ) -> None:
-        _require_int8_storage(storage, torch.int8)
-        if _has_storage(storage):
-            quantize_and_scatter_per_token_head(
-                k,
-                v,
-                metadata.slot_mapping,
-                storage.k_cache,
-                storage.v_cache,
-                storage.k_scale_cache,
-                storage.v_scale_cache,
-                score_sum=storage.score_sum,
-            )
-
-
-class CudaFp8KVBackend(CudaQuantizedKVBackend):
-    """FP8 E4M3FN backend；读侧复用 QUANT_KV 指针 dtype 特化。"""
-
-    def __init__(self):
-        super().__init__(torch.float8_e4m3fn)
-
-
 def build_kv_backend(
     kvcache_dtype: str,
     attention_backend: str = "triton",
 ) -> KVCacheBackend:
-    """根据配置构造无状态 backend。"""
+    """根据配置构造无状态 backend。完整能力矩阵见 `QuantizedKVBackend` 类
+    docstring 与 `.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`
+    §3.7；这里只负责按 `(mode, attention_backend)` 派发，不可实现的组合显式报错，
+    不静默回落到其它组合。
+    """
     mode = get_kv_quant_mode(kvcache_dtype)
     if mode is KVQuantMode.NONE:
         if attention_backend == "triton":
             return _FP16_TRITON_BACKEND
         if attention_backend == "flash_attn":
             return _FP16_FLASH_BACKEND
+        if attention_backend == "cuda":
+            # 原精度 KV 的原生 CUDA 引擎接线是出本轮范围的 T13b（CuTe FP 注意力
+            # 接进引擎），不是"cuda"本身不存在——本轮 "cuda" 只覆盖 8-bit KV。
+            raise NotImplementedError(
+                "attention_backend='cuda' 目前只支持 8-bit KV（int8_per_token_head）；"
+                "原精度 KV 的原生 CUDA 引擎接线未实现（T13b，出本轮范围）"
+            )
         raise ValueError(f"未知 attention_backend: {attention_backend!r}")
     if mode in (
         KVQuantMode.INT8_PER_TOKEN_HEAD,
         KVQuantMode.FP8_PER_TOKEN_HEAD,
     ):
-        if attention_backend != "triton":
-            raise ValueError("8-bit KV Cache 不支持 flash_attn attention backend")
-        return (
-            _CUDA_INT8_BACKEND
-            if mode is KVQuantMode.INT8_PER_TOKEN_HEAD
-            else _CUDA_FP8_BACKEND
-        )
+        if attention_backend == "triton":
+            return _QUANTIZED_TRITON_BACKENDS[mode]
+        if attention_backend == "cuda":
+            if mode is not KVQuantMode.INT8_PER_TOKEN_HEAD:
+                raise ValueError(
+                    "FP8 KV 不支持 cuda attention backend（原生 CUDA 未实现 FP8 写核）"
+                )
+            return _QUANTIZED_CUDA_INT8_BACKEND
+        raise ValueError("8-bit KV Cache 不支持 flash_attn attention backend")
     raise AssertionError(f"未处理的 KV 量化模式: {mode}")
 
 
 _FP16_TRITON_BACKEND = Fp16KVBackend("triton")
 _FP16_FLASH_BACKEND = Fp16KVBackend("flash_attn")
-_CUDA_INT8_BACKEND = CudaInt8KVBackend()
-_CUDA_FP8_BACKEND = CudaFp8KVBackend()
+_QUANTIZED_TRITON_BACKENDS: dict[KVQuantMode, QuantizedKVBackend] = {
+    KVQuantMode.INT8_PER_TOKEN_HEAD: QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton"),
+    KVQuantMode.FP8_PER_TOKEN_HEAD: QuantizedKVBackend(KVQuantMode.FP8_PER_TOKEN_HEAD, "triton"),
+}
+_QUANTIZED_CUDA_INT8_BACKEND = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda")
 _KV_BACKEND: KVCacheBackend = _FP16_TRITON_BACKEND
 
 

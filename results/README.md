@@ -17,6 +17,7 @@ Environment（默认，报告正文标注的口径优先）：
 |---|---|---|---|
 | System / Baseline | W8A8 + INT8 KV 能省多少显存、扩多少容量？ | — | 待 block=16 重跑，历史见 [archive/block256/baseline.md](archive/block256/baseline.md)；其中「BF16 vs W8A8 权重、FP16 KV」那半张表已由 [system/w8a8-fp8/report.md](system/w8a8-fp8/report.md) 在 block=16 下重测，INT8 KV 列仍缺 |
 | System / Serving | 端到端 serving（TTFT/ITL/吞吐/显存）的整体收益？ | [system/serving/report.md](system/serving/report.md) | 已覆盖（capacity + kernel attribution 部分；完整 concurrency ladder 待补） |
+| System / Serving（cuda 消费端） | `attention_backend="cuda"`（INT8 KV，T8-T11/T13a）相对 `"triton"` 的端到端 TTFT/TPOT/吞吐 | [system/serving/attention-backend-cuda.md](system/serving/attention-backend-cuda.md) | concurrency∈{1,4,8}（ctx=512）已覆盖，性能相当；concurrency∈{16,32} 需要分页 prefill（未实现，显式报错）；ctx≥2K 因默认显存预算 OOM 未覆盖 |
 | System / W8A8-FP8 | FP8 权重相对 INT8 权重与 BF16，端到端差在哪、差多少？ | [system/w8a8-fp8/report.md](system/w8a8-fp8/report.md) | 已覆盖（block=16、FP16 KV、eager：单流长上下文矩阵 + 并发 ladder + GSM8K；CUDA graph、长 prompt 并发未覆盖） |
 | System / 调度公平性 | 长 prompt 插队时，在跑请求的停顿代价有多大？ | [system/scheduler-fairness/report.md](system/scheduler-fairness/report.md) | 已覆盖 |
 | KV Cache / Prefix Cache | INT8 KV 下前缀哈希命中的正确性与冷/热 TTFT | — | 待 block=16 重跑，历史见 [archive/block256/prefix-cache.md](archive/block256/prefix-cache.md) |
@@ -24,8 +25,8 @@ Environment（默认，报告正文标注的口径优先）：
 | KV Cache / 量化误差 | 对称 INT8 / FP8 相对现状非对称 uint8 的量化误差有多大？ | [kv-cache/quant-error/report.md](kv-cache/quant-error/report.md) | 已覆盖（契约重构 Commit 0 闸门；只测误差，不含质量与性能） |
 | KV Cache / Scale-only 契约 | 对称 INT8 / FP8 的存储、算子、eager serving 与质量边界是什么？ | [kv-cache/scale-only-contract/report.md](kv-cache/scale-only-contract/report.md) | 已覆盖（Commit 10–11；质量以 FP16 KV 为基线） |
 | Operators / Fused Quant | W8A8 误差谁主导；量化 kernel 相对 PyTorch 链的加速比 | [operators/fused-quant/attribution.md](operators/fused-quant/attribution.md)、[operators/fused-quant/report.md](operators/fused-quant/report.md) | 已覆盖（与 KV block size 无关） |
-| Operators / INT8 Paged Attention | 融合分页注意力相对独立反量化基线的加速比；block=16 后 tile 参数如何重新选型 | [operators/int8-paged-attention/tile-search.md](operators/int8-paged-attention/tile-search.md) | tile 选型已覆盖；端到端加速比待重跑，历史见 [archive/block256/fused-attention.md](archive/block256/fused-attention.md) |
-| Operators / Split-K Decode | 长 context、小 batch 下 split-K 相对单 kernel 的收益 | — | 已有 microbenchmark harness（`benchmarks/bench_serving.py` 等），尚未产出正式报告 |
+| Operators / INT8 Paged Attention | 融合分页注意力相对独立反量化基线的加速比；block=16 后 tile 参数如何重新选型 | [operators/int8-paged-attention/tile-search.md](operators/int8-paged-attention/tile-search.md)（prefill tile 选型）、[operators/int8-paged-attention/decode-native-cuda.md](operators/int8-paged-attention/decode-native-cuda.md)（decode 加速比，block=16）、[operators/int8-paged-attention/decision-prefill-cuda.md](operators/int8-paged-attention/decision-prefill-cuda.md)（是否下沉原生 CUDA 量化 prefill 的决策，结论：本轮不下沉） | tile 选型与 decode 侧加速比（kernel 微基准）已在 block=16 下覆盖；prefill 侧端到端加速比仍待重跑，历史见 [archive/block256/fused-attention.md](archive/block256/fused-attention.md) |
+| Operators / Split-K Decode | 长 context、小 batch 下 split-K 相对单 kernel 的收益；Triton 与原生 CUDA 消费端谁更快 | [operators/int8-paged-attention/decode-native-cuda.md](operators/int8-paged-attention/decode-native-cuda.md) | 已覆盖 block=16 下甲/乙/丙(Triton)/丁(原生 CUDA) 四档 decode 延迟对照；端到端 serving 矩阵未覆盖 |
 | Operators / GEMM | 各 GEMM backend（PyTorch/Triton/CUDA/CUTLASS）对照 | — | 尚未产出正式报告 |
 | Quality | GSM8K、long-context needle 的质量代价 | [kv-cache/scale-only-contract/report.md](kv-cache/scale-only-contract/report.md)（KV 精度轴）、[system/w8a8-fp8/report.md](system/w8a8-fp8/report.md)（权重血缘轴） | 已覆盖 KV 侧 INT8 / FP8 的 FP16-KV 对照，以及权重侧 BF16 / W8A8-INT8 / W8A8-FP8 的 GSM8K；旧非对称质量对照未在本轮补跑 |
 

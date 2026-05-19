@@ -9,7 +9,7 @@
 
 **对照列的口径修正**：早先此表的第三列是纯 PyTorch oracle
 （`paged_prefill_attention_int8_reference`），它把 torch 慢速注意力的开销一并计入，
-会系统性夸大融合核的收益。现已换成乙档（`dequantize_paged_kv` + 既有 FP16 分页核）；
+会系统性夸大融合核的收益。现已换成乙档（`materialize_paged_quantized_kv` + 既有 FP16 分页核）；
 torch oracle 降级为纯数值参考，只在 `tests/kernels/test_paged_prefill_int8.py` 里对拍，
 不再出现在任何性能列。
 
@@ -41,10 +41,10 @@ from benchmarks.bandwidth import (
 )
 from benchmarks.protocol import write_result_document
 from operators.kv_cache.pytorch import quantize_symmetric_int8
-from operators.kv_cache.triton import dequantize_paged_kv
+from operators.kv_cache.triton import materialize_paged_quantized_kv
 from operators.mini_flash_attention.triton.prefill import (
     _varlen_prefill_kernel,
-    paged_prefill_int8_triton,
+    paged_prefill_quantized_triton,
     paged_prefill_triton,
 )
 
@@ -65,7 +65,7 @@ def int8_kernel_regs(head_dim: int, num_kv_heads: int) -> tuple[int, int]:
     q = torch.randn(8, num_kv_heads, head_dim, dtype=DTYPE, device="cuda")
     cu_q = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
     cu_k = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
-    paged_prefill_int8_triton(q, kc, vc, kq, vq, bt, cu_q, cu_k, 8)
+    paged_prefill_quantized_triton(q, kc, vc, kq, vq, bt, cu_q, cu_k, 8)
     regs, spills = 0, 0
     for entry in _varlen_prefill_kernel.device_caches.values():
         cache = entry[0] if isinstance(entry, tuple) else entry
@@ -85,7 +85,7 @@ def setup_case(context_len: int, query_len: int):
     kc, kq = quantize_symmetric_int8(fp_source)
     vc, vq = quantize_symmetric_int8(fp_source.neg())
     bt = torch.arange(num_blocks, dtype=torch.int32, device="cuda").reshape(1, num_blocks)
-    fp_k, fp_v, fp_bt = dequantize_paged_kv(kc, vc, kq, vq, bt, DTYPE)
+    fp_k, fp_v, fp_bt = materialize_paged_quantized_kv(kc, vc, kq, vq, bt, DTYPE)
     q = torch.randn(query_len, NUM_Q_HEADS, HEAD_DIM, dtype=DTYPE, device="cuda")
     cu_q = torch.tensor([0, query_len], dtype=torch.int32, device="cuda")
     cu_k = torch.tensor([0, context_len], dtype=torch.int32, device="cuda")
@@ -98,7 +98,7 @@ def setup_case(context_len: int, query_len: int):
 
 def tier_b_call(case):
     """乙档一次完整调用：物化 + FP16 分页预填充，两段都计时。"""
-    fp_k, fp_v, remapped = dequantize_paged_kv(
+    fp_k, fp_v, remapped = materialize_paged_quantized_kv(
         case["kc"], case["vc"], case["kq"], case["vq"], case["bt"], DTYPE
     )
     return paged_prefill_triton(
@@ -125,7 +125,7 @@ def bench_cell(context_len: int, query_len: int) -> dict:
             dequant_traffic_bytes(materialized, attended, HEAD_DIM, itemsize),
         ),
         "fused_int8": (
-            lambda: paged_prefill_int8_triton(
+            lambda: paged_prefill_quantized_triton(
                 case["q"], case["kc"], case["vc"], case["kq"], case["vq"],
                 case["bt"], case["cu_q"], case["cu_k"], query_len
             ),
