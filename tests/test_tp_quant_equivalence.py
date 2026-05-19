@@ -24,6 +24,11 @@ def _quant_matmul(x, w):
     """单 rank：per-token 量化 x、per-channel 量化 w，int8 gemm 反量化回 x.dtype。"""
     x_q, x_s = quant_per_token(x)
     w_q, w_s = quant_per_channel(w)
+    # 两条 scale 契约不同且不得混用：激活 FP32（运行期动态算）、权重 FP16（落盘 dtype）。
+    # int8_gemm 的 epilogue 把两者都提升到 FP32 再乘，所以这里混错了不会报错、只会
+    # 悄悄掉精度——必须在调用点断言。
+    assert x_s.dtype == torch.float32, "激活 scale 契约是 FP32"
+    assert w_s.dtype == torch.float16, "权重 scale 契约是 FP16"
     return int8_gemm(x_q, w_q, x_s, w_s, out_dtype=x.dtype)
 
 

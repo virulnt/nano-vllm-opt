@@ -4,7 +4,7 @@
 - bench_latency: 端到端生成的 tok/s 与延迟
 - output_equal: 贪心解码逐 token 对齐 oracle（量化前后一致性用）
 
-后续所有 Stage 复用本文件；口径：W4A16/decode-batch=1、W4A8/大 batch·prefill。
+后续所有 Stage 复用本文件；口径：W4A16/decode-batch=1、W8A8/大 batch·prefill。
 运行冒烟：python -m benchmarks.eval_harness  (需 CUDA + 一个本地模型)
 """
 import time

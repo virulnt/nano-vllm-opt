@@ -15,6 +15,9 @@ dependencies = [
     # 2.2.6 而非更新版：GPTQModel 7.x 在 py<3.14 上硬钉 numpy==2.2.6（quant 附加依赖）
     "numpy==2.2.6",
     "huggingface_hub==1.20.1",
+    # 权重加载与量化产物导出都直接 import 它（utils/loader.py、scripts/export_*），
+    # 此前只靠 transformers 的传递依赖带进来——直接依赖必须显式声明。
+    "safetensors==0.8.0",
 ]
 
 [project.optional-dependencies]
