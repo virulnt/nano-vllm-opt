@@ -10,7 +10,7 @@ B 必须列主序**，否则报 ``Expected b.stride(0) == 1``。``b`` 入参是 
 
 已知的性能特征（Commit 0B 实测，见 spec §8.2，不是本文件要修的缺陷）：这条逐行/逐列
 缩放路径在 RTX 4070 SUPER 上比 ``torch._scaled_mm`` 的逐张量缩放路径慢约 2.6×，
-M>=512 时明显不如后端 B（``operators/gemm_fp8/triton/``）与 INT8。`myvllm/quant/backend.py`
+M>=512 时明显不如后端 B（``operators/quant_fp8/triton/``）与 INT8。`myvllm/quant/backend.py`
 的选路逻辑据此优先在大 M 用后端 B，这里只负责把后端 A 的调用约定包成统一签名。
 
 **Commit 4 实测发现的正确性缺陷（不是性能问题，是数值错误）**：``torch._scaled_mm``
@@ -22,7 +22,7 @@ bf16 舍入量级），逐张量缩放（标量 scale）配合 fp16 输出也正
 "逐行/逐列缩放 × fp16 输出"这一个组合。本函数据此**只接受 bf16 输出**，显式拒绝其他
 dtype，不静默传递给 cuBLASLt 产生错误数字。这是本环境（cuBLASLt 版本 + sm_89）的
 限制还是 PyTorch 已知 issue 未查证，调用方需要 fp16 输出时必须走后端 B
-（``operators/gemm_fp8/triton/``，两种输出 dtype 都已验证正确）。
+（``operators/quant_fp8/triton/``，两种输出 dtype 都已验证正确）。
 
 **Commit 6 实测发现的另一处 cuBLASLt 硬约束**：``K``（``a``/``b`` 的规约维）与 ``N``
 （``b`` 的输出维）都必须整除 16，否则 ``torch._scaled_mm`` 直接抛

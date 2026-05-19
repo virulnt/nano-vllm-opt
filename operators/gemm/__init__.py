@@ -20,21 +20,34 @@ W8A8 线性层的矩阵乘核心：``int8 @ int8 -> int32``，反量化融进 ep
 
 from __future__ import annotations
 
-import importlib
 from typing import TYPE_CHECKING
+
+from operators._registry import Entry, OperatorSpec, lazy_submodule_getattr
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
     from . import cuda, cutlass, pytorch, triton
 
-_SUBMODULES = frozenset({"pytorch", "triton", "cuda", "cutlass"})
+SPEC = OperatorSpec(
+    backends={
+        "pytorch": {
+            "reference_int8_gemm": Entry("oracle", "float64 精确整数累加"),
+        },
+        "triton": {
+            "int8_gemm": Entry("production", "myvllm/layers/linear.py 的 W8A8 默认路径"),
+        },
+        "cuda": {
+            "int8_gemm": Entry("study", "12 级手写阶梯，dp4a，无 tensor core；不接引擎"),
+        },
+        "cutlass": {
+            "int8_gemm": Entry("study", "IMMA + EVT；要求 K 整除 16，否则 can_implement 拒绝"),
+        },
+    },
+    unsupported={"cute": "未实现"},
+)
 
-__all__ = ["pytorch", "triton", "cuda", "cutlass"]
+__all__ = ["pytorch", "triton", "cuda", "cutlass", "SPEC"]
 
-
-def __getattr__(name: str):
-    if name in _SUBMODULES:
-        return importlib.import_module(f"{__name__}.{name}")
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_submodule_getattr(__name__, SPEC)
 
 
 def __dir__() -> list[str]:

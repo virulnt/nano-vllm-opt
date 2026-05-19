@@ -36,8 +36,8 @@ from benchmarks.protocol import write_result_document  # noqa: E402
 from operators._harness import environment_manifest, time_op  # noqa: E402
 from operators.fused_quant.triton import fp8_quant_per_token  # noqa: E402
 from operators.gemm.triton import int8_gemm  # noqa: E402
-from operators.gemm_fp8.scaled_mm import fp8_gemm_scaled_mm  # noqa: E402
-from operators.gemm_fp8.triton import fp8_gemm_triton_epilogue  # noqa: E402
+from operators.quant_fp8.pytorch import fp8_gemm_scaled_mm  # noqa: E402
+from operators.quant_fp8.triton import fp8_gemm_triton_epilogue  # noqa: E402
 
 DEV = "cuda"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
