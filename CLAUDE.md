@@ -49,14 +49,14 @@
 （`quantization` / `kvcache_dtype` / `kvcache_block_size` / `attention_backend` /
 `kv_eviction_*` / `speculative*`）。新增开关必须同步在那里加断言，不得靠调用方自觉。
 W4A16 没有 backend 开关：由 `quantization="w4a16"` 选路，实现固定是
-`operators/w4a16/triton/`（`myvllm/layers/linear.py` 硬导入，且断言 `tp=1`）。
+`myvllm/layers/w4a16_triton.py`（`myvllm/layers/linear.py` 硬导入，且断言 `tp=1`）。
 
 ## 3. 仓库地图
 
 | 路径                     | 职责                                                   |
 | ------------------------ | ------------------------------------------------------ |
 | `myvllm/engine/`         | 调度、block manager、KV backend/layout、驱逐、PD、投机 |
-| `operators/`             | 全部算子实现事实源：attention、量化、GEMM、W4A16、KV cache store/dequant（多 backend 对照，见 `operators/__init__.py`） |
+| `operators/`             | attention、量化、GEMM、KV cache store/dequant 算子实现事实源（多 backend 对照，见 `operators/__init__.py`） |
 | `myvllm/quant/`          | compressed-tensors 加载、dispatch、RTN/SmoothQuant     |
 | `myvllm/layers/`         | linear、attention、量化层、sampler 等模型组件          |
 | `tests/`                 | 单元、边界、回归与集成验证                             |

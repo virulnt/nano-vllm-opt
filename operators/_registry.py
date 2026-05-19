@@ -43,7 +43,6 @@ OPERATOR_PACKAGES: tuple[str, ...] = (
     "kv_cache",
     "mini_flash_attention",
     "quant_fp8",
-    "w4a16",
 )
 
 Role = Literal["oracle", "production", "study", "eval"]
@@ -75,8 +74,7 @@ class OperatorSpec:
             （``KERNEL_LADDER``、``M_BUCKET_CAP``），强制穷举会把注册表退化成
             ``__all__`` 的复写，没有信息增量。
         unsupported: backend 名 -> 未实现或不可达的理由。理由本身是交付物：它要能
-            区分"没做"与"这张卡上做不了"（例如 W4A16 的 ``cutlass`` 槽是后者，
-            CUTLASS 的 int4 混合输入主循环只有 Sm90/Sm100）。
+            区分"没做"与"这张卡上做不了"。
     """
 
     backends: dict[str, dict[str, Entry]]

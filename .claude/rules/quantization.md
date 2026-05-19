@@ -40,8 +40,8 @@ benchmark、评测或报告必须分别给出各自的产物路径（如 `--w8a8
 - `lm_head` 不量化，这是现有全部 PPL/Recovery 结果的口径，改动会使历史数字失效。
 - W8A8 dispatch profile 只决定融合与路由建议，**绝不触发运行期权重反量化**
   （`Config.w8a8_dispatch_profile` 的定义处注释）。`w8a8_dispatch_strict` 要求必须提供 profile。
-- W4A16 唯一 backend 是项目内 `triton` 实现（`operators/w4a16/triton/`）；Marlin
-  （HF Kernel Hub 预编译 kernel 的 wrapper）已整体删除，不再是可选后端。
+- W4A16 只有固定的项目内 Triton 生产实现（`myvllm/layers/w4a16_triton.py`）；没有
+  backend 开关或 fallback。Marlin（HF Kernel Hub 预编译 kernel 的 wrapper）已整体删除。
 - `w8a8_dispatch_profile` / `w8a8_dispatch_strict` 只接受 `quantization="w8a8_int8"`；
   FP8 的选路由 `w8a8_fp8_gemm_backend` 承担，两套机制不通用。
 - FP8 后端 A（`torch._scaled_mm`）的两条硬约束写在

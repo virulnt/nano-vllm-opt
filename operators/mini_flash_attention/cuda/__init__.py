@@ -12,18 +12,22 @@ from .kernel import (
     flash_attn_varlen_func_cuda,
     flash_attn_with_kvcache_cuda,
     load_extension,
+    paged_prefill_quantized_cuda,
     paged_decode_quantized_cuda,
     paged_decode_quantized_cuda_auto,
     paged_decode_quantized_fp8_cuda,
+    paged_decode_quantized_fp8_cuda_auto,
 )
 
 __all__ = [
     "flash_attn_func_cuda",
     "flash_attn_varlen_func_cuda",
     "flash_attn_with_kvcache_cuda",
+    "paged_prefill_quantized_cuda",
     "paged_decode_quantized_cuda",
     "paged_decode_quantized_cuda_auto",
     "paged_decode_quantized_fp8_cuda",
+    "paged_decode_quantized_fp8_cuda_auto",
     "cutlass_include_dir",
     "load_extension",
 ]

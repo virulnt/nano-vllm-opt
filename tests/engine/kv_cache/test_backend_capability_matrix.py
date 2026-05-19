@@ -92,10 +92,10 @@ CAPABILITY_MATRIX = [
     ("fp16", "flash_attn", True, True, True),
     ("fp16", "cuda", True, True, True),
     ("int8", "triton", True, True, True),
-    ("int8", "cuda", True, False, True),
+    ("int8", "cuda", True, True, True),
     ("int8", "flash_attn", False, False, False),
     ("fp8_per_token_head", "triton", True, True, True),
-    ("fp8_per_token_head", "cuda", False, False, False),
+    ("fp8_per_token_head", "cuda", True, True, True)
 ]
 
 

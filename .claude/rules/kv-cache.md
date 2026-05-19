@@ -43,12 +43,15 @@ paths:
   `div.rn.f32`；INT8 的 Triton/原生 CUDA 写侧与 PyTorch oracle 必须逐位相等
   （`tests/kernels/test_store_kvcache_int8.py`、`operators/kv_cache/test.py`），FP8 按反量化
   容差、最大 1 ULP 与不一致比例上限三重断言，不能声称逐位相等。原生 CUDA 已接入原精度 FP16/BF16 的 scatter、fresh/paged prefill 与 paged decode，
-  以及 INT8 的写入与 decode（v1 单核 + split-K，T9/T10/T11，迁移 spec §3.6）；FP8 与
-  量化分页（prefix/chunked 命中）prefill 仍显式不支持，请求这些组合时
-  `NotImplementedError`，不静默落到 Triton。`attention_backend="cuda"` 是 `Config` 的
-  显式可选值（`config.py` 的 `__post_init__` 断言），默认仍是 `"triton"`；不因 CUDA
-  不可用/不满足 INT8 v1 冻结工作点（`head_dim=128/num_q_heads=32/num_kv_heads=8/block_size=16`）
-  而静默切换到 Triton，一律显式报错。退役的非对称 uint8 契约只在 `benchmarks/kv_quant_error.py` 里作误差
+  INT8 的写入与 decode（v1 单核 + split-K，T9/T10/T11，迁移 spec §3.6），以及 FP8
+  的写入与 correctness-first decode（单核 + split-K，复用同一有限 `-1e38` LSE merge
+  契约），以及 INT8/FP8 的 correctness-first 量化分页（prefix/chunked 命中）prefill；
+  这些 CUDA 路径均不静默落到 Triton。FP8 路径只有算子/引擎 correctness 与 standalone
+  kernel CUDA graph capture/replay 证据，未做性能或端到端结论。
+  `attention_backend="cuda"` 是 `Config` 的显式可选值（`config.py` 的 `__post_init__`
+  断言），默认仍是 `"triton"`；不因 CUDA 不可用/不满足 INT8 v1 冻结工作点
+  （`head_dim=128/num_q_heads=32/num_kv_heads=8/block_size=16`）而静默切换到 Triton，
+  一律显式报错。退役的非对称 uint8 契约只在 `benchmarks/kv_quant_error.py` 里作误差
   基线保留一份冻结实现，不得再进任何执行路径。
 - scale folding 只落在 decode 与 split-K decode（`BM=1`，K 侧 `BN×D` 次乘降到 `BN` 次）；
   prefill 的 `BM=128` 下折叠与 tile 内反量化打平，**不做**折叠。改这两处 kernel 时
@@ -67,8 +70,9 @@ paths:
   `"int8"` 是 `int8_per_token_head` 的输入别名（历史复现命令要继续可用）。规范化与
   分派的唯一事实源是 `myvllm/engine/kv_quant.py` 的 `KVQuantMode`；**任何地方都不要
   再写 `kvcache_dtype == "int8"` 这类字符串判路径**。FP8 的布局、Triton 写入与分页
-  prefill/decode/split-K 回读均已实现；原生 CUDA 只支持 INT8，FP8 请求 CUDA 必须显式
-  报错，生产 backend 不因 CUDA 路径不可用而静默切换。
+  prefill/decode/split-K 回读均已实现；原生 CUDA 支持 INT8 的写入与 split-K decode，
+  以及 FP8 的写入与 correctness-first 单核/split-K decode；两档量化分页 prefill 同样
+  已接入 correctness-first CUDA kernel，生产 backend 不因 CUDA 路径不完整而静默切换。
 - 新鲜 prefill 有意走原精度 KV；INT8/FP8 回读只覆盖 decode、prefix hit 与 chunked prefill。
 
 ## 改动后必须显式验证

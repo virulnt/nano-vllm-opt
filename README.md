@@ -42,10 +42,10 @@ UV_HTTP_TIMEOUT=600 uv sync --extra quant --extra dev
 
 ## 独立算子（operators/）
 
-全部算子（attention、producer-fused quantization、通用 per-token 量化、W8A8 INT8
-GEMM、W4A16、KV cache store/dequant）的实现事实源在仓库根目录的 `operators/`，
-`myvllm/kernels/` 已整体删除。每个算子按 `pytorch/`（独立 oracle）、`triton/`（生产
-路径）、`cuda/`（native CUDA/CuTe，部分 family 另有 `cutlass/`）分 backend。多个
+attention、producer-fused quantization、通用 per-token 量化、W8A8 INT8 GEMM 与 KV
+cache store/dequant 的实现事实源在仓库根目录的 `operators/`，`myvllm/kernels/` 已整体
+删除。每个算子按 `pytorch/`（独立 oracle）、`triton/`（生产路径）、`cuda/`（native
+CUDA/CuTe，部分 family 另有 `cutlass/`）分 backend。多个
 backend 是平级对照实现，不做自动 dispatch：选错 backend 会报错，不会被悄悄换成
 另一个。
 
@@ -53,15 +53,14 @@ backend 是平级对照实现，不做自动 dispatch：选错 backend 会报错
 uv run python operators/mini_flash_attention/test.py        # 124 项三 backend 对拍
 uv run python operators/fused_quant/test.py      # 448 项，含量化边界与 CUDA graph
 uv run python operators/fused_quant/quant_test.py      # 独立 per-token 量化三 backend 对拍
-uv run python operators/w4a16/test.py            # W4A16 pytorch/triton 对拍
 uv run python operators/mini_flash_attention/benchmark.py   # 微基准（先跑 build.sh 预编译）
 ```
 
-`operators/gemm/`、`operators/w4a16/` 的 CUDA/CUTLASS backend 仍在推进中。
-`operators/kv_cache/` 的 CUDA backend（含 `PagedEviction` 依赖的 `score_sum` 统计）
-与 `operators/mini_flash_attention/cuda/` 的原生 CUDA 融合量化 decode（INT8，
-单核 + split-K + LSE 归并）均已实现，只覆盖 INT8；FP8 与分页 prefill 是记录在案
-的能力边界，不是未实现，见
+`operators/gemm/` 的 CUDA/CUTLASS backend 仍在推进中。
+`operators/kv_cache/` 与 `operators/mini_flash_attention/cuda/` 的显式 CUDA 路径已覆盖
+INT8/FP8 的量化写入、decode 与 prefix/chunked paged prefill。后者直接读取 payload、
+FP32 scale 页和 block table，不物化 dense KV 或回落 Triton；新 prefill 和 FP8 路径仅有
+correctness 与 standalone CUDA graph 证据，尚无性能、质量或端到端结论，见
 [`.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`](.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md)。
 
 CUDA backend 是**可选**能力：默认安装与 CPU CI 都不编译它，extension 在第一次调用
@@ -118,8 +117,8 @@ llm = LLM(
 )
 ```
 
-W4A16 唯一 backend 是项目内 Triton 实现，不再有后端选择开关；此前依赖 HF Kernel Hub
-预编译内核的 Marlin 后端已删除（不是本仓库自研实现，也不体现本项目的算子设计）。
+W4A16 的唯一生产路径是固定在 `myvllm/layers/w4a16_triton.py` 的 Triton kernel，
+不再有后端选择开关；此前依赖 HF Kernel Hub 预编译内核的 Marlin 后端已删除。
 
 ## W8A8 SmoothQuant 精度对比
 
@@ -227,10 +226,7 @@ top-1 与 KL 中位数说明主体分布高度一致；该门禁定位为 kernel
 | W8A8 + INT8 KV | 60,416（**7.6×**）| ≥16K | 330.4 | 0.870（**100.0%**）| **1.00** |
 
 完整显存账、needle 长度×深度扫、eager vs CUDA graph 吞吐口径、kernel 融合说明与已知局限
-见 [`results/archive/block256/baseline.md`](results/archive/block256/baseline.md)、
-[`results/archive/block256/fused-attention.md`](results/archive/block256/fused-attention.md)——
-两份数据均为 `kvcache_block_size=256` 时代，block=16（当前默认）下尚未重跑，见
-[`results/README.md`](results/README.md) 的口径缺口说明。
+见 [`results/README.md`](results/README.md) 的口径缺口说明。
 评测脚本：`scripts/eval_recovery.py`（GSM8K 组合列）、`benchmarks/needle_probe.py`（长上下文
 passkey）、`benchmarks/perf_matrix.py`（KV 容量/显存/吞吐）。
 

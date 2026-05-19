@@ -26,9 +26,11 @@ __all__ = [
     "flash_attn_func_cuda",
     "flash_attn_varlen_func_cuda",
     "flash_attn_with_kvcache_cuda",
+    "paged_prefill_quantized_cuda",
     "paged_decode_quantized_cuda",
     "paged_decode_quantized_cuda_auto",
     "paged_decode_quantized_fp8_cuda",
+    "paged_decode_quantized_fp8_cuda_auto",
     "cutlass_include_dir",
     "load_extension",
 ]
@@ -85,6 +87,7 @@ def _source_files() -> list[str]:
         "flash_decode_fp16.cu",
         "flash_decode_bf16.cu",
         "paged_decode_quantized.cu",
+        "paged_prefill_quantized.cu",
         "paged_decode_quantized_fp8.cu",
         "paged_decode_quantized_splitk.cu",
         "paged_decode_quantized_merge.cu",
@@ -254,6 +257,58 @@ def flash_attn_with_kvcache_cuda(
     )
 
 
+def paged_prefill_quantized_cuda(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """Fused scale-only INT8/FP8 paged prefill CUDA kernel.
+
+    This correctness-first implementation directly dereferences physical block
+    table and FP32 scale pages; it neither materializes dense K/V nor substitutes
+    another backend. The causal mask is right-aligned for cached-prefix/chunked
+    prefill and the call is graph-capturable after the extension is built.
+
+    Args:
+        q: FP16/BF16 ``[total_q, q_heads, head_dim]`` query rows.
+        k_cache: INT8 or E4M3FN ``[blocks, block_size, kv_heads, head_dim]``.
+        v_cache: Matching V payload pages.
+        k_scales: FP32 ``k_cache.shape[:-1]`` scale pages.
+        v_scales: FP32 ``v_cache.shape[:-1]`` scale pages.
+        block_table: int32 ``[batch, max_blocks]`` physical page indices.
+        cu_seqlens_q: int32 ``[batch + 1]`` new-query prefix sums.
+        cu_seqlens_k: int32 ``[batch + 1]`` total-KV prefix sums.
+        softmax_scale: Optional attention scale; defaults to ``1/sqrt(head_dim)``.
+
+    Returns:
+        ``[total_q, q_heads, head_dim]`` in ``q.dtype``.
+
+    Raises:
+        TypeError: K/V payload dtypes do not form a supported matching pair.
+    """
+    if k_cache.dtype not in (torch.int8, torch.float8_e4m3fn) or v_cache.dtype != k_cache.dtype:
+        raise TypeError("quantized CUDA paged prefill requires matching int8 or float8_e4m3fn K/V payload")
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    return load_extension().paged_prefill_quantized(
+        q,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scales,
+        block_table,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        float(softmax_scale),
+    )
+
+
 def paged_decode_quantized_fp8_cuda(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -276,6 +331,65 @@ def paged_decode_quantized_fp8_cuda(
     return load_extension().paged_decode_fp8(
         q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, float(softmax_scale)
     )
+
+
+def paged_decode_quantized_fp8_cuda_auto(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    softmax_scale: float | None = None,
+    *,
+    max_context_len: int | None = None,
+    num_splits: int | None = None,
+) -> torch.Tensor:
+    """FP8 CUDA decode，按显式 host 元数据在单核与 split-K 之间路由。
+
+    单核仍是 correctness-first 实现；split-K 只消除长上下文下的 CTA 并行度不足，
+    不构成性能结论。``max_context_len`` 必须来自 scheduler 的 host-side 元数据，
+    不能从 ``context_lens`` 做 ``.item()`` 或 Python 张量比较。
+
+    Raises:
+        ValueError: 请求 split-K 却未提供 host-side ``max_context_len``。
+    """
+    from operators.mini_flash_attention.triton.paged_decode_quantized_splitk import (
+        auto_quantized_decode_num_splits,
+    )
+
+    if num_splits is None:
+        num_splits = (
+            auto_quantized_decode_num_splits(max_context_len, q.shape[1], q.shape[0])
+            if max_context_len is not None
+            else 1
+        )
+    if num_splits <= 1:
+        return paged_decode_quantized_fp8_cuda(
+            q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, softmax_scale
+        )
+    if max_context_len is None:
+        raise ValueError("FP8 split-K decode 需要调用方提供 max_context_len")
+
+    block_size = k_cache.shape[1]
+    kv_per_split = -(-max_context_len // num_splits // block_size) * block_size
+    num_splits = -(-max_context_len // kv_per_split)
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    partial_out, partial_lse = load_extension().paged_decode_fp8_splitk(
+        q,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scales,
+        block_table,
+        context_lens,
+        kv_per_split,
+        num_splits,
+        float(softmax_scale),
+    )
+    return load_extension().paged_decode_quantized_merge(partial_out, partial_lse)
 
 
 def paged_decode_quantized_cuda(
