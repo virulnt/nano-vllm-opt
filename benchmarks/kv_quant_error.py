@@ -41,7 +41,7 @@ from pathlib import Path
 
 import torch
 
-from benchmarks.activation_quant_analysis import fingerprint_chunks, load_corpus_chunks
+from benchmarks.quality_utils import fingerprint_chunks, load_corpus_chunks
 from benchmarks.protocol import write_result_document
 # 12GB 卡上 BF16 Qwen3-4B 权重约 7.5GB。KV 池只需装下一条 seq_len 序列，利用率不必
 # 拉满；留出的余量给 hook 里的 FP32/FP64 中间量（(T, Hkv, D) 量级，几 MB）。

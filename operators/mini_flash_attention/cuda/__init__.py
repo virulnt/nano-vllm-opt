@@ -14,6 +14,7 @@ from .kernel import (
     load_extension,
     paged_decode_quantized_cuda,
     paged_decode_quantized_cuda_auto,
+    paged_decode_quantized_fp8_cuda,
 )
 
 __all__ = [
@@ -22,6 +23,7 @@ __all__ = [
     "flash_attn_with_kvcache_cuda",
     "paged_decode_quantized_cuda",
     "paged_decode_quantized_cuda_auto",
+    "paged_decode_quantized_fp8_cuda",
     "cutlass_include_dir",
     "load_extension",
 ]

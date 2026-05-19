@@ -90,7 +90,7 @@ def _qkv(storage_dtype, num_tokens):
 CAPABILITY_MATRIX = [
     ("fp16", "triton", True, True, True),
     ("fp16", "flash_attn", True, True, True),
-    ("fp16", "cuda", False, False, False),
+    ("fp16", "cuda", True, True, True),
     ("int8", "triton", True, True, True),
     ("int8", "cuda", True, False, True),
     ("int8", "flash_attn", False, False, False),

@@ -149,13 +149,13 @@ def test_config_accepts_cuda_attention_backend_with_int8_kv():
     assert Config(model).attention_backend == "triton"
 
 
-def test_config_rejects_cuda_attention_backend_with_fp16_kv():
-    """T13a：cuda + fp16 显式报未实现——原精度 KV 的原生 CUDA 引擎接线是 T13b。"""
+def test_config_accepts_cuda_attention_backend_with_fp16_kv():
+    """原精度 CUDA store/prefill/decode 已接线；默认值仍保持 Triton。"""
     from myvllm.config import Config
 
     model = local_model_or_skip()
-    with pytest.raises(AssertionError, match="T13b"):
-        Config(model, kvcache_dtype="fp16", attention_backend="cuda")
+    config = Config(model, kvcache_dtype="fp16", attention_backend="cuda")
+    assert config.attention_backend == "cuda"
 
 
 def test_config_rejects_cuda_attention_backend_with_fp8_kv():

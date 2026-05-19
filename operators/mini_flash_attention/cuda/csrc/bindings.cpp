@@ -27,6 +27,12 @@
 #include <limits>
 #include <tuple>
 
+namespace mfa_fp8 {
+at::Tensor paged_decode_fp8_cuda(
+    const at::Tensor& q, const at::Tensor& kc, const at::Tensor& vc, const at::Tensor& ks,
+    const at::Tensor& vs, const at::Tensor& table, const at::Tensor& lens, double scale);
+}  // namespace mfa_fp8
+
 namespace mfa {
 namespace {
 
@@ -597,6 +603,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("flash_attn_with_kvcache", &mfa::flash_attn_with_kvcache_cuda, py::arg("q"), py::arg("k_cache"),
           py::arg("v_cache"), py::arg("seqlens_k") = std::nullopt, py::arg("block_table") = std::nullopt,
           py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt, py::arg("num_splits") = 0);
+    m.def("paged_decode_fp8", &mfa_fp8::paged_decode_fp8_cuda, py::arg("q"), py::arg("k_cache"),
+          py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"),
+          py::arg("context_lens"), py::arg("softmax_scale"));
     m.def("paged_decode_quantized", &mfa::paged_decode_quantized_cuda, py::arg("q"), py::arg("k_cache"),
           py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"),
           py::arg("context_lens"), py::arg("softmax_scale") = std::nullopt);

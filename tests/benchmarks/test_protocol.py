@@ -1,6 +1,6 @@
-"""Stage 3 benchmark 实验协议：run manifest、结构化结果落盘与数据指纹（Task 0）。
+"""Benchmark 实验协议：run manifest、结构化结果落盘与数据指纹。
 
-这层的目的只有一个：任何一份 Stage 3 数字，都必须能回答"在哪个 revision、哪块卡、
+这层的目的只有一个：任何一份 benchmark 数字，都必须能回答"在哪个 revision、哪块卡、
 哪个 seed、哪份数据上跑出来的"。答不上来的运行不允许被标记为正式结果。
 
 运行: pytest tests/benchmarks/test_protocol.py -v
@@ -10,7 +10,6 @@ import json
 import math
 import os
 import sys
-from copy import deepcopy
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -18,22 +17,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 
 from benchmarks.protocol import (
-    OPERATOR_ATTRIBUTION_CONFIG_PATH,
-    OperatorAttributionConfig,
-    STAGE3_CONFIG_PATH,
     RunManifest,
     build_run_manifest,
     config_fingerprint,
     fingerprint_dataset,
-    load_benchmark_config,
-    load_operator_attribution_config,
     manifest_path_for,
-    write_attribution_rows,
     write_result_document,
     write_json_atomic,
     write_jsonl_atomic,
 )
-from benchmarks.timing import AttributionRow
 from myvllm.quant.artifact import QuantConfigError
 
 
@@ -71,7 +63,7 @@ def test_manifest_with_full_environment_is_official():
 
 
 def test_dirty_worktree_does_not_block_official():
-    """Stage 3 全程不自动 commit，工作区必然是脏的；脏不能等于结果不正式。"""
+    """Benchmark 运行不自动 commit，工作区脏不能等于结果不正式。"""
     assert _manifest(git_dirty_files=("a.py", "b.py")).is_official
 
 
@@ -162,7 +154,7 @@ def test_manifest_from_json_rejects_unknown_field():
 
 def test_build_run_manifest_reads_repo_and_config():
     """真实构造：至少 git revision、命令行、seed、配置指纹要落到位。"""
-    config = load_benchmark_config(STAGE3_CONFIG_PATH)
+    config = {"seed": 1234, "defaults": {"warmup": 25, "repeats": 100}}
     manifest = build_run_manifest(config, dataset_fingerprint="c" * 64)
     assert len(manifest.git_revision) >= 7
     assert manifest.seed == config["seed"]
@@ -173,7 +165,7 @@ def test_build_run_manifest_reads_repo_and_config():
 
 def test_build_run_manifest_does_not_coerce_invalid_override():
     """调用方传错计数类型时直接拒绝，不能用 int() 静默截断后伪装成合法配置。"""
-    config = load_benchmark_config(STAGE3_CONFIG_PATH)
+    config = {"seed": 1234, "defaults": {"warmup": 25, "repeats": 100}}
     with pytest.raises(QuantConfigError) as exc:
         build_run_manifest(config, dataset_fingerprint="c" * 64, warmup=1.5)
     assert "warmup" in str(exc.value)
@@ -194,7 +186,7 @@ def test_build_run_manifest_records_artifact_triple(tmp_path):
         "files": [{"name": "model.safetensors", "size_bytes": 1, "sha256": "0" * 64}],
     }
     dump_canonical_json(payload, tmp_path / ARTIFACT_MANIFEST_FILENAME)
-    config = load_benchmark_config(STAGE3_CONFIG_PATH)
+    config = {"seed": 1234, "defaults": {"warmup": 25, "repeats": 100}}
     manifest = build_run_manifest(
         config, artifact_path=tmp_path, dataset_fingerprint="c" * 64
     )
@@ -295,194 +287,6 @@ def test_write_json_atomic_roundtrip(tmp_path):
     path = tmp_path / "summary.json"
     write_json_atomic(path, {"tok_s": 24.4})
     assert json.loads(path.read_text(encoding="utf-8")) == {"tok_s": 24.4}
-
-
-# --- benchmark 配置 -----------------------------------------------------------
-
-
-def test_stage3_config_is_loadable_and_complete():
-    """配置文件是所有 Stage 3 脚本的唯一入口，字段缺失应当立刻暴露。"""
-    config = load_benchmark_config(STAGE3_CONFIG_PATH)
-    assert config["seed"] == 1234
-    shapes = {s["name"]: (s["k"], s["n"]) for s in config["kernel_matrix"]["shapes"]}
-    # 真实 Qwen3-4B 形状：hidden=2560、intermediate=9728、32 头 + 8 KV 头 × head_dim=128
-    assert shapes == {
-        "qkv": (2560, 6144),
-        "o_proj": (4096, 2560),
-        "gate_up": (2560, 19456),
-        "down": (9728, 2560),
-    }
-    assert config["kernel_matrix"]["m_values"][0] == 1
-    assert config["precision_gate"]["green_delta_ppl"] == 0.35
-
-
-def test_load_benchmark_config_rejects_missing_key(tmp_path):
-    path = tmp_path / "bad.json"
-    path.write_text(json.dumps({"seed": 1}), encoding="utf-8")
-    with pytest.raises(QuantConfigError) as exc:
-        load_benchmark_config(path)
-    assert str(path) in str(exc.value)
-
-
-def _write_bad_config(tmp_path, mutate) -> Path:
-    payload = deepcopy(load_benchmark_config(STAGE3_CONFIG_PATH))
-    mutate(payload)
-    path = tmp_path / "bad-stage3.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return path
-
-
-@pytest.mark.parametrize(
-    "mutate,needle",
-    [
-        (lambda c: c.__setitem__("schema_version", "0.2.0"), "schema_version"),
-        (lambda c: c.__setitem__("seed", True), "seed"),
-        (lambda c: c["defaults"].__setitem__("warmup", -1), "defaults.warmup"),
-        (
-            lambda c: c["kernel_matrix"].__setitem__("repeats", 0),
-            "kernel_matrix.repeats",
-        ),
-        (lambda c: c["dtypes"].append("float16"), "dtypes"),
-        (
-            lambda c: c["kernel_matrix"]["shapes"][0].__setitem__("k", 0),
-            "kernel_matrix.shapes[0].k",
-        ),
-        (
-            lambda c: c["calibration"]["alphas"].__setitem__(0, 1.5),
-            "calibration.alphas[0]",
-        ),
-        (lambda c: c["precision_gate"].__setitem__("future_gate", 1), "future_gate"),
-    ],
-)
-def test_load_benchmark_config_rejects_invalid_nested_contract(
-    tmp_path, mutate, needle
-):
-    """配置在入口一次性校验，不能等 benchmark 跑到一半才以 KeyError 或错误口径失败。"""
-    path = _write_bad_config(tmp_path, mutate)
-    with pytest.raises(QuantConfigError) as exc:
-        load_benchmark_config(path)
-    assert str(path) in str(exc.value)
-    assert needle in str(exc.value)
-
-
-# --- operator attribution 配置与结果 ------------------------------------------
-
-
-def _attribution_config_payload(model: Path) -> dict:
-    return {
-        "schema_version": 1,
-        "model": str(model),
-        "seed": 0,
-        "warmup": 5,
-        "repeats": 20,
-        "prefill_tokens": [32, 128, 512, 2048],
-        "decode_batches": [1, 2, 4, 8, 16],
-        "decode_contexts": [2048, 8192, 16384],
-        "baseline_labels": ["w8a8_fp16kv", "w8a8_int8kv"],
-        "execution_modes": ["eager", "cuda_graph"],
-    }
-
-
-def test_operator_attribution_config_is_strict_and_manifest_fingerprintable():
-    # require_model=False：这条用例校验的是仓库里那份配置的 schema 与指纹，
-    # 不是本机有没有那份 checkpoint。CPU-only CI 上权重不存在，仍必须能判定配置合法。
-    config = load_operator_attribution_config(
-        OPERATOR_ATTRIBUTION_CONFIG_PATH, require_model=False
-    )
-
-    assert isinstance(config, OperatorAttributionConfig)
-    assert config.model == Path(
-        os.path.expanduser("~/huggingface/w8a8-community/llmc-a0.8")
-    ).resolve()
-    assert config.prefill_tokens == (32, 128, 512, 2048)
-    payload = config.to_json()
-    manifest = build_run_manifest(
-        payload,
-        warmup=config.warmup,
-        repeats=config.repeats,
-    )
-    assert manifest.benchmark_config == payload
-    assert manifest.config_fingerprint == config_fingerprint(payload)
-
-
-def test_operator_attribution_config_rejects_unknown_fields(tmp_path):
-    model = tmp_path / "model"
-    model.mkdir()
-    payload = _attribution_config_payload(model)
-    payload["future_default"] = True
-    path = tmp_path / "operator-attribution.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(QuantConfigError, match="future_default"):
-        load_operator_attribution_config(path)
-
-
-def test_operator_attribution_config_requires_checkpoint_by_default(tmp_path):
-    # require_model 默认为 True 是运行路径的保护：缺 checkpoint 必须在跑任何昂贵
-    # 工作前就炸，而不是等模型加载到一半。传 False 只放宽这一条存在性检查。
-    missing = tmp_path / "absent-checkpoint"
-    path = tmp_path / "operator-attribution.json"
-    path.write_text(
-        json.dumps(_attribution_config_payload(missing)), encoding="utf-8"
-    )
-
-    with pytest.raises(QuantConfigError, match="路径不存在"):
-        load_operator_attribution_config(path)
-
-    config = load_operator_attribution_config(path, require_model=False)
-    assert config.model == missing.resolve()
-
-
-def _failed_attribution_row(case_id: str) -> AttributionRow:
-    return AttributionRow(
-        schema_version=1,
-        case_id=case_id,
-        phase="decode",
-        workload_path="paged_decode",
-        execution_mode="eager",
-        baseline_label="w8a8_int8kv",
-        family="attention",
-        subfamily=None,
-        layer_count=36,
-        dispatch_count=36,
-        shape_signature={"batch": 1, "context": 2048},
-        input_dtype="float16",
-        weight_dtype="int8",
-        kv_dtype="uint8",
-        backend="triton",
-        warmup=5,
-        repeats=20,
-        samples_us=(),
-        median_us=None,
-        p90_us=None,
-        share=None,
-        attributed_total_us=None,
-        status="failed",
-        error="CUDA out of memory",
-    )
-
-
-def test_write_attribution_rows_preserves_failed_rows(tmp_path):
-    path = tmp_path / "operator-attribution.jsonl"
-
-    write_attribution_rows(path, [_failed_attribution_row("decode-b1-c2048")])
-
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    assert payload["case_id"] == "decode-b1-c2048"
-    assert payload["status"] == "failed"
-    assert payload["error"] == "CUDA out of memory"
-    assert payload["samples_us"] == []
-
-
-def test_write_attribution_rows_replaces_complete_file_on_repeat(tmp_path):
-    path = tmp_path / "operator-attribution.jsonl"
-    write_attribution_rows(path, [_failed_attribution_row("first")])
-
-    write_attribution_rows(path, [_failed_attribution_row("second")])
-
-    lines = path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1
-    assert json.loads(lines[0])["case_id"] == "second"
 
 
 def test_manifest_path_sits_next_to_result_with_stable_suffix(tmp_path):

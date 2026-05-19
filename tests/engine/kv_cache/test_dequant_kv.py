@@ -2,6 +2,7 @@
 import pytest
 import torch
 
+from operators.kv_cache.cuda import materialize_quantized
 from operators.kv_cache.pytorch import (
     dequantize_symmetric_fp8,
     dequantize_symmetric_int8,
@@ -68,6 +69,32 @@ def test_materializes_both_scale_only_payload_formats(
     torch.testing.assert_close(got_v, expected_v, rtol=0, atol=0)
     assert k_cache.dtype == payload_dtype
     assert remapped.tolist() == [[0, 1]]
+
+
+@pytest.mark.parametrize(
+    ("quantizer", "dequantizer"),
+    [
+        (quantize_symmetric_int8, dequantize_symmetric_int8),
+        (quantize_symmetric_fp8, dequantize_symmetric_fp8),
+    ],
+)
+def test_cuda_materialize_matches_independent_payload_scale_oracle(quantizer, dequantizer):
+    torch.manual_seed(41)
+    fp_k = torch.randn(3, 4, 2, 32, dtype=torch.float16, device="cuda")
+    fp_v = torch.randn_like(fp_k)
+    k_cache, k_scales = quantizer(fp_k)
+    v_cache, v_scales = quantizer(fp_v)
+    block_tables = torch.tensor([[2, -1], [0, 1]], dtype=torch.int32, device="cuda")
+
+    got_k, got_v, remapped = materialize_quantized(
+        k_cache, v_cache, k_scales, v_scales, block_tables, torch.bfloat16
+    )
+    ids = block_tables.clamp_min(0).reshape(-1).long()
+    expected_k = dequantizer(k_cache[ids], k_scales[ids], torch.bfloat16)
+    expected_v = dequantizer(v_cache[ids], v_scales[ids], torch.bfloat16)
+    torch.testing.assert_close(got_k, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(got_v, expected_v, rtol=0, atol=0)
+    assert remapped.tolist() == [[0, 1], [2, 3]]
 
 
 def test_remapped_table_feeds_fp16_paged_decode():

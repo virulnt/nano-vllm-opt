@@ -9,6 +9,7 @@ FP8 的 Triton/PyTorch 中点舍入方向并不完全相同，不能照搬 INT8 
 import pytest
 import torch
 
+from operators.kv_cache.cuda import store_fp8
 from operators.kv_cache.pytorch import (
     dequantize_symmetric_fp8,
     scatter_fp8_reference,
@@ -83,6 +84,68 @@ def test_quantize_and_scatter_fp8_has_bounded_payload_and_dequant_error(dtype, h
             actual_dequant, expected_dequant, rtol=FP8_DEQUANT_RTOL, atol=1e-3
         )
         _assert_fp8_payload_contract(actual_payload, expected_payload)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cuda_store_fp8_matches_independent_oracle(dtype):
+    """原生 E4M3FN 写核与 PyTorch oracle 对拍；不复用 Triton 写核。"""
+    torch.manual_seed(211)
+    key = (torch.randn(5, 2, 80, dtype=dtype, device="cuda") * 100).to(dtype)
+    value = (torch.randn_like(key) * 100).to(dtype)
+    slots = torch.tensor([0, 17, -1, 33, 48], dtype=torch.int32, device="cuda")
+    actual = _make_cache(head_dim=80)
+    expected = tuple(tensor.clone() for tensor in actual)
+    scatter_fp8_reference(key, value, slots, *expected)
+    store_fp8(key, value, slots, *actual)
+
+    valid = slots[slots != -1].long()
+    for actual_cache, expected_cache, actual_scales, expected_scales in (
+        (actual[0], expected[0], actual[2], expected[2]),
+        (actual[1], expected[1], actual[3], expected[3]),
+    ):
+        actual_payload = actual_cache.view(-1, 2, 80)[valid]
+        expected_payload = expected_cache.view(-1, 2, 80)[valid]
+        torch.testing.assert_close(
+            actual_scales.view(-1, 2)[valid], expected_scales.view(-1, 2)[valid], rtol=1e-5, atol=0.0
+        )
+        _assert_fp8_payload_contract(actual_payload, expected_payload)
+
+
+def test_cuda_store_fp8_handles_nonfinite_vectors_and_cudagraph_replay():
+    """FP8 CUDA 写侧不得以主机同步拒绝 NaN/Inf，capture/replay 后仍遵守收敛契约。"""
+    key = torch.randn(2, 1, 64, dtype=torch.float16, device="cuda")
+    value = torch.randn_like(key)
+    key[0, 0, 5] = float("nan")
+    value[1, 0, 11] = float("inf")
+    slots = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    k_cache, v_cache, k_scales, v_scales = _make_cache(num_blocks=1, heads=1)
+    store_fp8(key, value, slots, k_cache, v_cache, k_scales, v_scales)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        store_fp8(key, value, slots, k_cache, v_cache, k_scales, v_scales)
+    graph.replay()
+
+    # scale/payload 按 K、V 向量分别绑定：NaN K 不会抹掉同 token 的有限 V，反之亦然。
+    assert k_scales[0, 0, 0].item() == 1.0
+    assert torch.count_nonzero(k_cache[0, 0]).item() == 0
+    assert v_scales[0, 1, 0].item() == 1.0
+    assert torch.count_nonzero(v_cache[0, 1]).item() == 0
+
+
+def test_cuda_store_fp8_score_sum_matches_independent_oracle():
+    torch.manual_seed(227)
+    key = torch.randn(4, 2, 64, dtype=torch.float16, device="cuda")
+    value = torch.randn_like(key)
+    slots = torch.tensor([0, 1, 16, 17], dtype=torch.int32, device="cuda")
+    actual = _make_cache()
+    expected = tuple(tensor.clone() for tensor in actual)
+    actual_score = torch.zeros(4, dtype=torch.float32, device="cuda")
+    expected_score = torch.zeros_like(actual_score)
+    scatter_fp8_reference(key, value, slots, *expected, score_sum=expected_score)
+    store_fp8(key, value, slots, *actual, score_sum=actual_score)
+    torch.testing.assert_close(actual_score, expected_score, rtol=1e-5, atol=1e-6)
 
 
 def test_quantize_and_scatter_fp8_supports_eviction_score_sidecar():

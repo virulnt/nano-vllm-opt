@@ -215,3 +215,4 @@ ci-requirements.txt
 # 根 data/ 是评测生成物目录（权重快照、中间张量等大文件），不入库。
 /data/
 .superpowers
+.pi/work

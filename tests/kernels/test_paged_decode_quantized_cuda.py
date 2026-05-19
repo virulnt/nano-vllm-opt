@@ -17,6 +17,7 @@ from operators.kv_cache.pytorch import (
     quantize_symmetric_int8,
     quantize_symmetric_fp8,
 )
+from operators.mini_flash_attention.pytorch import decode_attention_ref
 from operators.mini_flash_attention.triton.paged_decode_quantized import (
     paged_decode_quantized as paged_decode_quantized_triton,
 )
@@ -36,6 +37,12 @@ def _cuda_kernel_auto():
     from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_cuda_auto
 
     return paged_decode_quantized_cuda_auto
+
+
+def _cuda_fp8_kernel():
+    from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_fp8_cuda
+
+    return paged_decode_quantized_fp8_cuda
 
 
 def _make_case(lengths, dtype, block_size=BLOCK_SIZE, num_q_heads=NUM_Q_HEADS,
@@ -58,6 +65,36 @@ def _make_case(lengths, dtype, block_size=BLOCK_SIZE, num_q_heads=NUM_Q_HEADS,
 
 
 CONTEXT_LENS = [1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 512, 2048, 4096, 8192]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cuda_fp8_decode_matches_fp32_oracle_on_scrambled_blocks(dtype):
+    """FP8 consumer 直接读 payload/scale 页；oracle 由独立 PyTorch attention 计算。"""
+    q, _, _, _, _, block_tables, context_lens = _make_case([17, 33], dtype, seed=313)
+    blocks, block_size, heads, dim = 7, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM
+    torch.manual_seed(314)
+    fp_k = torch.randn(blocks, block_size, heads, dim, dtype=dtype, device="cuda")
+    fp_v = torch.randn_like(fp_k)
+    kc, ks = quantize_symmetric_fp8(fp_k)
+    vc, vs = quantize_symmetric_fp8(fp_v)
+    # 两行分别覆盖不同乱序物理块；上下文 17/33 需要 2/3 个逻辑 block。
+    block_tables = torch.tensor([[5, 1, -1], [2, 6, 0]], dtype=torch.int32, device="cuda")
+    expected_rows = []
+    for row, length in enumerate(context_lens.cpu().tolist()):
+        physical = block_tables[row, : (length + BLOCK_SIZE - 1) // BLOCK_SIZE].long()
+        key = (kc[physical].reshape(-1, heads, dim)[:length].float()
+               * ks[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
+        value = (vc[physical].reshape(-1, heads, dim)[:length].float()
+                 * vs[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
+        expected_rows.append(
+            decode_attention_ref(q[row : row + 1].unsqueeze(1), key.unsqueeze(0), value.unsqueeze(0)).squeeze(1)
+        )
+    expected = torch.cat(expected_rows)
+    actual = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
+    tolerance = 1.2e-2 if dtype == torch.float16 else 5e-2
+    error = (actual.float() - expected.float()).abs().max().item()
+    assert error < tolerance, f"cuda FP8 vs FP32 oracle: {error}"
+    assert torch.isfinite(actual).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

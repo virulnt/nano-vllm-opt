@@ -18,10 +18,10 @@
 * ``triton``：默认生产实现——``store_fp16``（原精度 scatter）、
   ``store_per_token_head``（融合 INT8/FP8 量化 + scatter，含 `PagedEviction` 依赖的
   ``score_sum`` 旁挂统计）、``materialize_quantized``（"乙档"评测对照，不进生产推理路径）。
-* ``cuda``：``store_int8``（含 ``score_sum``）与原生 INT8 decode 在显式
-  ``attention_backend="cuda"`` 下组成生产路径；FP8 与分页 prefill 仍显式不支持。
-  ``store_fp16``（纯 scatter）与 ``materialize_quantized``（"乙档"评测对照）不提供 CUDA
-  backend。
+* ``cuda``：``store_fp16`` 与原生 FP16/BF16 attention、``store_int8``（含
+  ``score_sum``）与原生 INT8 decode 在显式 ``attention_backend="cuda"`` 下组成生产
+  路径；FP8 与量化分页 prefill 仍显式不支持。``materialize_quantized`` 仅是"乙档"评测
+  对照，不接生产 attention。
 
 惰性导入子模块（PEP 562），理由同 `operators.gemm`：CPU-only 环境下
 ``import operators.kv_cache`` 不应触发 Triton 编译或 CUDA extension 构建。
@@ -60,6 +60,11 @@ SPEC = OperatorSpec(
             ),
         },
         "cuda": {
+            "materialize_quantized": Entry("eval", "量化 KV 乙档物化基线，不接生产 attention"),
+            "store_fp16": Entry(
+                "production", "attention_backend=\"cuda\" 的原精度分页 scatter"
+            ),
+            "store_fp8": Entry("study", "E4M3FN 量化 + scatter；注意力消费端尚未接线"),
             "store_int8": Entry(
                 "production", "attention_backend=\"cuda\" 时经 kv_backend.py 调用；含 score_sum"
             ),

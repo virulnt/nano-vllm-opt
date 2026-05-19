@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from benchmarks.activation_quant_analysis import fingerprint_chunks, load_corpus_chunks
+from benchmarks.quality_utils import fingerprint_chunks, load_corpus_chunks
 from benchmarks.fidelity_gate import compute_fidelity
 from benchmarks.metrics import abs_delta, parse_metric_key, recovery_pct
 from benchmarks.protocol import fingerprint_dataset, write_result_document

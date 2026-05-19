@@ -442,6 +442,8 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
 
 def test_build_kv_backend_selects_configured_implementation():
     assert isinstance(build_kv_backend("fp16", "triton"), Fp16KVBackend)
+    assert isinstance(build_kv_backend("fp16", "cuda"), Fp16KVBackend)
+    assert build_kv_backend("fp16", "cuda").attention_backend == "cuda"
     assert isinstance(build_kv_backend("int8", "triton"), QuantizedKVBackend)
     with pytest.raises(ValueError, match="flash_attn"):
         build_kv_backend("int8", "flash_attn")

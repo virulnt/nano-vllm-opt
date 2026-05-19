@@ -75,16 +75,16 @@ def op_lm_eval(req) -> dict:
 
     from myvllm import LLM
     from benchmarks.lm_eval_adapter import NanoVLLMLM
-    from benchmarks.activation_quant_analysis import (
-        _GPU_MEMORY_UTILIZATION,
-        _MAX_MODEL_LEN,
-        _MAX_NUM_BATCHED_TOKENS,
+    from benchmarks.quality_utils import (
+        QUALITY_GPU_MEMORY_UTILIZATION,
+        QUALITY_MAX_MODEL_LEN,
+        QUALITY_MAX_NUM_BATCHED_TOKENS,
     )
 
     cfg = req.config
     # few-shot（尤其 ARC-C 25-shot）prompt 常超默认 1024，故 max_model_len 可配；
     # 单序列 forward_logits 绕开调度器 token 预算，max_num_batched_tokens 取够即可。
-    max_model_len = cfg.get("max_model_len", _MAX_MODEL_LEN)
+    max_model_len = cfg.get("max_model_len", QUALITY_MAX_MODEL_LEN)
     tokenizer = AutoTokenizer.from_pretrained(req.model_path)
     llm = LLM(
         req.model_path,
@@ -92,9 +92,9 @@ def op_lm_eval(req) -> dict:
         tensor_parallel_size=1,
         quantization=req.quantization,
         kvcache_dtype=req.kvcache_dtype,
-        gpu_memory_utilization=_GPU_MEMORY_UTILIZATION,
+        gpu_memory_utilization=QUALITY_GPU_MEMORY_UTILIZATION,
         max_model_len=max_model_len,
-        max_num_batched_tokens=max(max_model_len, _MAX_NUM_BATCHED_TOKENS),
+        max_num_batched_tokens=max(max_model_len, QUALITY_MAX_NUM_BATCHED_TOKENS),
     )
     adapter = NanoVLLMLM(llm=llm, tokenizer=tokenizer, max_length=max_model_len)
     scores = {}

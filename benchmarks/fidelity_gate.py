@@ -47,10 +47,10 @@ def op_dump_logits(req) -> dict:
     from transformers import AutoTokenizer
 
     from myvllm import LLM
-    from benchmarks.activation_quant_analysis import (
-        _GPU_MEMORY_UTILIZATION,
-        _MAX_MODEL_LEN,
-        _MAX_NUM_BATCHED_TOKENS,
+    from benchmarks.quality_utils import (
+        QUALITY_GPU_MEMORY_UTILIZATION,
+        QUALITY_MAX_MODEL_LEN,
+        QUALITY_MAX_NUM_BATCHED_TOKENS,
         load_corpus_chunks,
     )
 
@@ -66,9 +66,9 @@ def op_dump_logits(req) -> dict:
         quantization=req.quantization,
         # KV 量化轴：固定 quantization、切换 kvcache_dtype 即隔离出 KV 量化净影响
         kvcache_dtype=cfg.get("kvcache_dtype", "fp16"),
-        gpu_memory_utilization=_GPU_MEMORY_UTILIZATION,
-        max_model_len=_MAX_MODEL_LEN,
-        max_num_batched_tokens=_MAX_NUM_BATCHED_TOKENS,
+        gpu_memory_utilization=QUALITY_GPU_MEMORY_UTILIZATION,
+        max_model_len=QUALITY_MAX_MODEL_LEN,
+        max_num_batched_tokens=QUALITY_MAX_NUM_BATCHED_TOKENS,
     )
     # chunk_size>0 走 cache-aware 分块前向，让 INT8 KV 真正参与（KL 才测得到 KV 量化）；
     # =0 保持整段 fresh prefill（W8A8 权重轴对比的既有口径，不读 KV cache）。

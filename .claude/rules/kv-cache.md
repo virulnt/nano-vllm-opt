@@ -42,13 +42,13 @@ paths:
   存储区间重合，不存在 INT8 那种两个概念混淆。除法走
   `div.rn.f32`；INT8 的 Triton/原生 CUDA 写侧与 PyTorch oracle 必须逐位相等
   （`tests/kernels/test_store_kvcache_int8.py`、`operators/kv_cache/test.py`），FP8 按反量化
-  容差、最大 1 ULP 与不一致比例上限三重断言，不能声称逐位相等。原生 CUDA 只实现 INT8
-  的写入与 decode（v1 单核 + split-K，T9/T10/T11，迁移 spec §3.6）；FP8、分页
-  （prefix/chunked 命中）prefill 显式不支持，请求这些组合时 `NotImplementedError`，
-  不静默落到 Triton。`attention_backend="cuda"` 是 `Config` 的显式可选值（`config.py`
-  的 `__post_init__` 断言），默认仍是 `"triton"`；不因 CUDA 不可用/不满足 v1 冻结工作点
-  （`head_dim=128/num_q_heads=32/num_kv_heads=8/block_size=16`）而静默切换到 Triton，
-  一律显式报错。退役的非对称 uint8 契约只在 `benchmarks/kv_quant_error.py` 里作误差
+  容差、最大 1 ULP 与不一致比例上限三重断言，不能声称逐位相等。原生 CUDA 已接入原精度 FP16/BF16 的 scatter、fresh/paged prefill 与 paged decode，
+  以及 INT8 的写入与 decode（v1 单核 + split-K，T9/T10/T11，迁移 spec §3.6）；FP8 与
+  量化分页（prefix/chunked 命中）prefill 仍显式不支持，请求这些组合时
+  `NotImplementedError`，不静默落到 Triton。`attention_backend="cuda"` 是 `Config` 的
+  显式可选值（`config.py` 的 `__post_init__` 断言），默认仍是 `"triton"`；不因 CUDA
+  不可用/不满足 INT8 v1 冻结工作点（`head_dim=128/num_q_heads=32/num_kv_heads=8/block_size=16`）
+  而静默切换到 Triton，一律显式报错。退役的非对称 uint8 契约只在 `benchmarks/kv_quant_error.py` 里作误差
   基线保留一份冻结实现，不得再进任何执行路径。
 - scale folding 只落在 decode 与 split-K decode（`BM=1`，K 侧 `BN×D` 次乘降到 `BN` 次）；
   prefill 的 `BM=128` 下折叠与 tile 内反量化打平，**不做**折叠。改这两处 kernel 时

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from operators._registry import Entry, OperatorSpec, lazy_submodule_getattr
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
-    from . import cuda, cutlass, pytorch, triton
+    from . import cuda, cute, cutlass, pytorch, triton
 
 SPEC = OperatorSpec(
     backends={
@@ -41,11 +41,14 @@ SPEC = OperatorSpec(
         "cutlass": {
             "int8_gemm": Entry("study", "IMMA + EVT；要求 K 整除 16，否则 can_implement 拒绝"),
         },
+        "cute": {
+            "int8_gemm": Entry("study", "直接 CuTe IMMA；v1 仅支持 64x64x64 对齐 tile"),
+        },
     },
-    unsupported={"cute": "未实现"},
+    unsupported={},
 )
 
-__all__ = ["pytorch", "triton", "cuda", "cutlass", "SPEC"]
+__all__ = ["pytorch", "triton", "cuda", "cutlass", "cute", "SPEC"]
 
 __getattr__ = lazy_submodule_getattr(__name__, SPEC)
 
