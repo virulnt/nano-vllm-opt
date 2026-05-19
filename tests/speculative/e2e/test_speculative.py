@@ -10,6 +10,12 @@ from helpers import close_engine
 from myvllm import LLM, SamplingParams
 
 MODEL = os.environ.get("SPEC_TEST_MODEL", "")
+EAGLE3_TARGET_MODEL = os.environ.get(
+    "EAGLE3_TARGET_MODEL", os.path.expanduser("~/huggingface/Qwen3-4B")
+)
+EAGLE3_DRAFT_MODEL = os.environ.get(
+    "EAGLE3_DRAFT_MODEL", os.path.expanduser("~/huggingface/Qwen3-4B_eagle3")
+)
 
 
 @pytest.mark.gpu
@@ -25,3 +31,36 @@ def test_speculative_matches_and_accepts_multi_token():
     # 冒烟：跑通不崩，产出非空
     assert out[0]["token_ids"], "投机路径应产出 token"
     close_engine(llm)  # del 不释放（atexit 持引用），显式退出并销毁进程组
+
+
+@pytest.mark.gpu
+@pytest.mark.optional
+@pytest.mark.skipif(
+    not (os.path.isdir(EAGLE3_TARGET_MODEL) and os.path.isdir(EAGLE3_DRAFT_MODEL)),
+    reason="需要 EAGLE3_TARGET_MODEL / EAGLE3_DRAFT_MODEL 指向本地目标模型与 draft checkpoint",
+)
+def test_eagle3_greedy_output_matches_non_speculative():
+    # 唯一不能砍的护栏：EAGLE-3 接错时输出仍然通顺，肉眼看不出来。temp=0 下
+    # rejection_verify 的贪心分支保证投机输出与非投机贪心逐 token 完全相等
+    # （不接受任何近似），这是能捕获"接通了但接错了"的唯一手段——不是质量
+    # 指标，是正确性探测器。同进程串行建两个引擎，必须显式 close_engine 释放
+    # 前一个的显存，否则第二个的 KV cache 分配会失败。
+    prompt = (
+        "The history of computing hardware spans centuries, from the abacus "
+        "to modern electronic systems."
+    )
+    sp = SamplingParams(temperature=0.0, max_tokens=48, ignore_eos=True)
+
+    baseline = LLM(EAGLE3_TARGET_MODEL, enforce_eager=True, max_model_len=512)
+    baseline_out = baseline.generate([prompt], sp, use_tqdm=False)
+    close_engine(baseline)
+
+    spec = LLM(
+        EAGLE3_TARGET_MODEL, enforce_eager=True, max_model_len=512,
+        speculative=True, speculative_method="eagle3",
+        eagle3_model=EAGLE3_DRAFT_MODEL, num_speculative_tokens=4,
+    )
+    spec_out = spec.generate([prompt], sp, use_tqdm=False)
+    close_engine(spec)
+
+    assert spec_out[0]["token_ids"] == baseline_out[0]["token_ids"]

@@ -16,6 +16,41 @@ def onehot(idx, v):
     return p
 
 
+def greedy_reference(draft, scores):
+    """独立实现贪心投机定义，不能复用 rejection_verify。"""
+    expected = []
+    for token, row in zip(draft, scores):
+        target = int(row.argmax())
+        if token != target:
+            return expected + [target]
+        expected.append(token)
+    return expected + [int(scores[len(draft)].argmax())]
+
+
+def test_greedy_verification_matches_reference_for_first_rejection():
+    scores = torch.tensor([[0.1, 0.6, 0.3], [0.8, 0.1, 0.1], [0.2, 0.3, 0.5]])
+    draft = [0, 2]
+    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(
+        draft, scores
+    )
+
+
+def test_greedy_verification_matches_reference_for_partial_match():
+    scores = torch.tensor([[0.1, 0.8, 0.1], [0.1, 0.2, 0.7], [0.6, 0.2, 0.2]])
+    draft = [1, 0]
+    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(
+        draft, scores
+    )
+
+
+def test_greedy_verification_matches_reference_for_all_matches():
+    scores = torch.tensor([[0.1, 0.8, 0.1], [0.2, 0.1, 0.7], [0.6, 0.2, 0.2]])
+    draft = [1, 2]
+    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(
+        draft, scores
+    )
+
+
 def test_all_accepted_appends_bonus():
     # 每个 draft 在对应分布上概率=1 → 必接受；bonus 从 probs[d] 取
     v = 5
@@ -57,6 +92,6 @@ def test_acceptance_rate_matches_target_prob():
     N = 20000
     for _ in range(N):
         out = rejection_verify([1], torch.stack([p_row, bonus]), S)
-        if out[0] == 1:      # draft 被接受
+        if out[0] == 1:  # draft 被接受
             accepts += 1
     assert abs(accepts / N - 0.3) < 0.02

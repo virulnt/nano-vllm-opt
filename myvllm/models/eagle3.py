@@ -34,6 +34,17 @@ _CHECKPOINT_FIELDS = (
     "draft_vocab_size", "vocab_size", "intermediate_size", "hidden_act",
     "rms_norm_eps", "rope_theta", "max_position_embeddings",
 )
+# AngelSlim 血缘的 EAGLE-3 draft head 用固定 base=10000 的 RoPE，**不读** checkpoint
+# config.json 里的 `rope_theta`：训练侧 `train/models/draft/llama_eagle3.py`
+# 的 `_init_rope` 与推理侧 `inference/.../draft/llama3_eagle3.py` 都调用
+# `LlamaRotaryEmbedding(head_dim, max_position_embeddings=...)` 而不传 `base`，
+# 于是两侧都落在该类 `base=10000` 的默认值上（推理侧另有一层原因：其 `Eagle3Config`
+# 根本不保存 `rope_theta`，`hasattr` 判定为 False）。checkpoint 里那个
+# `rope_theta: 1000000` 是从 target Qwen3-4B 的配置抄下来的惰性字段，AngelSlim
+# 自身从未读取；照它建 RoPE 会让 draft 的注意力与训练分布不一致。
+# 该常量与 `config.rope_theta` 的分歧是有意的，验证见
+# `results/system/speculative/report.md`。
+_ANGELSLIM_DRAFT_ROPE_THETA = 10000.0
 # 与目标模型必须一致的字段：不一致说明 draft head 与 target 不是配对训练的
 # checkpoint，继续跑只会产出无意义的 draft。
 _TARGET_MATCHED_FIELDS = ("hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim")
@@ -128,7 +139,12 @@ class Eagle3DraftModel(nn.Module):
     不得新建或拷贝该权重。
     """
 
-    def __init__(self, config: SimpleNamespace, target_embed_tokens: nn.Embedding) -> None:
+    def __init__(
+        self,
+        config: SimpleNamespace,
+        target_embed_tokens: nn.Embedding,
+        rope_theta: float = _ANGELSLIM_DRAFT_ROPE_THETA,
+    ) -> None:
         super().__init__()
         hidden = config.hidden_size
         self.hidden_size = hidden
@@ -143,7 +159,7 @@ class Eagle3DraftModel(nn.Module):
             head_dim=config.head_dim,
             qkv_input_size=hidden * 2,
             o_proj_out_size=hidden,
-            rope_theta=config.rope_theta,
+            rope_theta=rope_theta,
             max_position=config.max_position_embeddings,
         )
         self.post_attention_layernorm = RMSNorm(hidden, eps=config.rms_norm_eps)

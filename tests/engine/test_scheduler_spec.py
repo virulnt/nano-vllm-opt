@@ -2,13 +2,11 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from myvllm.engine.ngram import NgramProposer
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
+from myvllm.engine.speculative import NgramProposer
 from myvllm.sampling_params import SamplingParams
 
 BS = 256
@@ -114,11 +112,13 @@ def test_default_method_is_ngram():
     assert isinstance(sched.proposer, NgramProposer)
 
 
-def test_eagle3_method_raises_not_implemented():
-    # 尚未实现 draft head / hidden-state 取样，构造时必须显式报错，
-    # 不能静默退化为 ngram 或普通 decode。
-    with pytest.raises(NotImplementedError):
-        make_sched(spec=True, method="eagle3")
+def test_eagle3_method_constructs_without_cpu_proposer():
+    # eagle3 的 draft 只能在 worker 侧算（需要目标前向的融合特征），调度器
+    # 不为它构造任何 CPU 提案器，也没有共享语料——这两者是 ngram 专属的。
+    sched = make_sched(spec=True, method="eagle3")
+    assert sched.proposer is None
+    assert sched.corpus is None
+    assert sched.speculative_method == "eagle3"
 
 
 def test_eagle3_method_without_speculative_is_inert():

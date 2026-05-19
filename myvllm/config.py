@@ -92,10 +92,9 @@ class Config:
     w8a8_fp8_gemm_backend: str = "auto_probe"
     # 投机解码。speculative=False 时行为与非投机完全一致。
     speculative: bool = False
-    # draft 提案方法。"ngram" 为已实现的 prompt-lookup；"eagle3" 目前只有 Stage A
-    # （特征暴露 + 独立 draft 模型 + 离线探测，见
-    # .superpowers/specs/2026-07-30-eagle3-speculative-decoding-design.md）；
-    # scheduler 构造 proposer 时仍显式 NotImplementedError，不做静默回退到 ngram。
+    # draft 提案方法。"ngram" 是纯 CPU 的 prompt-lookup；"eagle3" 是引擎集成版
+    # （scheduler 只预留槽位，真实 draft 在 ModelRunner.run_speculative 里用目标
+    # 前向的融合特征算出，见 .superpowers/specs/2026-08-19-eagle3-stage-b-*.md）。
     speculative_method: str = "ngram"
     # EAGLE-3 draft checkpoint 目录；speculative_method="eagle3" 时必填。
     eagle3_model: str | None = None
@@ -104,6 +103,11 @@ class Config:
     ngram_min: int = 2  # 后缀匹配最小阶
     # 跨序列共享 draft 语料的容量上限（有界 LRU，防止长期运行无限膨胀）
     ngram_corpus_max_entries: int = 65536
+    # 单序列 EAGLE-3 draft KV 的 token 数上限；None 时退化为 max_model_len
+    # （draft KV 不接入 BlockManager，不会比目标序列本身更长）。超限在
+    # Eagle3Proposer.advance 里显式报错，不做静默窗口截断——截断会改变 draft
+    # 看到的上下文，属于 CLAUDE.md 禁止的 silent fallback。
+    eagle3_draft_kv_max_tokens: int | None = None
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -235,6 +239,9 @@ class Config:
             assert self.eagle3_model is not None and os.path.isdir(self.eagle3_model), (
                 "speculative_method='eagle3' 需要提供存在的 eagle3_model 目录"
             )
+            # draft KV 是每序列的普通张量，不接入 BlockManager 也不做跨卡切分；
+            # Stage B 设计明确不做 TP（Global Constraints），跨卡组合未实现。
+            assert self.tensor_parallel_size == 1, "speculative_method='eagle3' 不支持 tensor_parallel_size>1"
             eagle_config_path = os.path.join(self.eagle3_model, "config.json")
             with open(eagle_config_path, encoding="utf-8") as handle:
                 eagle_hf_config = json.load(handle)
@@ -244,3 +251,6 @@ class Config:
                 assert eagle_value == target_value, (
                     f"EAGLE-3 checkpoint {key}={eagle_value!r} 与目标模型 {key}={target_value!r} 不一致"
                 )
+            if self.eagle3_draft_kv_max_tokens is None:
+                self.eagle3_draft_kv_max_tokens = self.max_model_len
+            assert self.eagle3_draft_kv_max_tokens >= 1

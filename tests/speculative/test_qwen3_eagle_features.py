@@ -34,13 +34,14 @@ def test_default_path_returns_single_tensor(monkeypatch):
 
 
 def test_too_few_layers_rejects_before_touching_any_layer(monkeypatch):
-    # assert n>=4 在 for 循环之前，触发时不应调用任何 layer.forward（不需要 GPU）。
+    # 层数检查在 for 循环之前，触发时不应调用任何 layer.forward（不需要 GPU）。
+    # 5 层是 AngelSlim 层号公式下仍会退化（第二、三个 tap 撞在一起）的最大层数。
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(dist, "get_world_size", lambda: 1)
-    model = Qwen3Model(_config(num_hidden_layers=3))
+    model = Qwen3Model(_config(num_hidden_layers=5))
     input_ids = torch.zeros(2, dtype=torch.int64)
     positions = torch.zeros(2, dtype=torch.int64)
-    with pytest.raises(AssertionError, match="至少 4 层"):
+    with pytest.raises(AssertionError, match="至少 6 层"):
         model(input_ids, positions, return_eagle_features=True)
 
 
@@ -49,7 +50,7 @@ def test_w8a8_layer_rejects_before_touching_any_layer(monkeypatch):
     # 断言发生在调用该层 forward 之前，同样不需要真实 GPU attention 计算。
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(dist, "get_world_size", lambda: 1)
-    model = Qwen3Model(_config(num_hidden_layers=4))
+    model = Qwen3Model(_config(num_hidden_layers=6))
     model.layers[0].w8a8 = True
     input_ids = torch.zeros(5, dtype=torch.int64)
     positions = torch.zeros(5, dtype=torch.int64)

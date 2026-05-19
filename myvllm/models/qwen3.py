@@ -216,6 +216,32 @@ class Qwen3DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def eagle3_tap_indices(num_layers: int) -> tuple[int, int, int]:
+    """AngelSlim EAGLE-3 训练侧的 low/mid/high 特征层号（按层**输入**取样）。
+
+    复刻 ``train/models/target/target_model_wrapper.py`` 的默认取法：HF
+    ``output_hidden_states`` 长度为 ``num_layers + 1``，默认
+    ``aux_hidden_states_layer_ids = [1, len // 2 - 1, len - 4]``，再统一加
+    ``embed_offset = 1``。代入 ``len = num_layers + 1`` 即得下面三个下标；HF 的
+    ``hidden_states[k]`` 就是第 ``k`` 层的输入。
+
+    Args:
+        num_layers: target 模型的 decoder layer 数。
+
+    Returns:
+        升序的三个层号，含义是「进入该层前的完整残差流」。
+
+    Raises:
+        AssertionError: 层数太少，三个 tap 会重叠或越界。
+    """
+    assert num_layers >= 6, (
+        f"EAGLE-3 特征暴露要求至少 6 层，当前 {num_layers} 层无法取到三个不重叠的 tap"
+    )
+    indices = (2, (num_layers + 1) // 2, num_layers - 2)
+    assert indices[0] < indices[1] < indices[2], f"tap 层号必须严格递增：{indices}"
+    return indices
+
+
 class Qwen3Model(nn.Module):
     """仅返回最终 hidden states 的 Qwen3 decoder 主干。"""
 
@@ -235,13 +261,24 @@ class Qwen3Model(nn.Module):
         return_eagle_features: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """``return_eagle_features=True`` 额外返回 EAGLE-3 draft head 需要的
-        3 层融合特征：在 idx∈{2, N//2, N-3} 层的**输入**（即前一层完整残差流
+        3 层融合特征：在 idx∈{2, (N+1)//2, N-2} 层的**输入**（即前一层完整残差流
         输出，取 ``hidden_states + residual``，而不是 fused pre-norm 惯例下
         尚未并入 residual 的 delta）处取样，按 idx 升序拼接成
-        ``(seq, 3*hidden_size)``。取样位置与官方 SafeAILab/EAGLE
-        ``modeling_qwen3_kv.py``、sglang ``Qwen3Model``（其 aux hidden states
-        同样显式做 ``hidden_states + residual``）一致。默认 False 时零额外
-        开销，现有调用方（CUDA graph、W8A8 fused/unfused）行为不变。
+        ``(seq, 3*hidden_size)``。
+
+        层号必须复刻**训练该 draft checkpoint 时**的取法，而不是某个通用惯例：
+        本项目用的 AngelSlim ``Qwen3-4B_eagle3`` 由
+        ``train/models/target/target_model_wrapper.py`` 训练，其默认
+        ``aux_hidden_states_layer_ids = [1, len(hidden_states)//2 - 1,
+        len(hidden_states) - 4]`` 再统一加 ``embed_offset=1``，落到 HF
+        ``output_hidden_states`` 的下标 ``[2, (N+1)//2, N-2]``；HF 的
+        ``hidden_states[k]`` 就是第 ``k`` 层的输入，因此与这里的取样点一一对应。
+        sglang ``Qwen3Model`` 用的是 ``{2, N//2, N-3}``，高层 tap 比 AngelSlim
+        早一层，只适用于按 sglang recipe 训练的 head；两者混用会让 draft 读到
+        训练时没见过的特征分布，实测代价见
+        ``results/system/speculative/report.md``。``hidden_states + residual``
+        的写法与 sglang 一致，这一层没有分歧。默认 False 时零额外开销，
+        现有调用方（CUDA graph、W8A8 fused/unfused）行为不变。
 
         W8A8 融合层的中间态是量化前/后混合表示，与 EAGLE checkpoint 训练时
         用的浮点 hidden states 分布不同，两者组合会静默产出错误特征，故显式拒绝。
@@ -251,17 +288,17 @@ class Qwen3Model(nn.Module):
         taps = []
         tap_indices: set[int] = set()
         if return_eagle_features:
-            n = len(self.layers)
-            assert n >= 4, "EAGLE-3 特征暴露要求至少 4 层，layer 数不足以取 low/mid/high 三个不重叠位置"
-            tap_indices = {2, n // 2, n - 3}
+            tap_indices = set(eagle3_tap_indices(len(self.layers)))
         for idx, layer in enumerate(self.layers):
             if idx in tap_indices:
                 # decoder layer 返回的 hidden_states 是尚未并入 residual 的
                 # attn+mlp 融合 delta（fused pre-norm 惯例），真正的"该层输入"
                 # 残差流值需要把它加回 residual 才是训练时看到的浮点特征——
-                # 与 sglang Qwen3Model 对 EAGLE-3 aux hidden states 的取法一致
-                # （`hidden_states + residual if residual is not None else
-                # hidden_states`），不能直接拿 hidden_states 当作该层输入。
+                # 不能直接拿 hidden_states 当作该层输入。用 delta 或
+                # input_layernorm 输出替代完整残差流都实测更差，数字见
+                # results/system/speculative/report.md。取「完整残差流」这一点
+                # 上 sglang Qwen3Model 与 AngelSlim 一致（前者同样显式写
+                # `hidden_states + residual`），有分歧的只是上面 docstring 说的层号。
                 taps.append(hidden_states + residual if residual is not None else hidden_states)
             if return_eagle_features:
                 assert not layer.w8a8, "EAGLE-3 特征暴露与 W8A8 融合路径互斥：量化中间态不是训练时的浮点特征分布"

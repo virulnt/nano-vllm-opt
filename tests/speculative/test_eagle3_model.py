@@ -65,6 +65,29 @@ def test_forward_chain_is_translation_invariant_with_no_prior_history():
     assert drafts_at_0 == drafts_at_100
 
 
+def test_prime_and_forward_chain_are_translation_invariant_with_history():
+    # 对整段真实历史和 seed 同时平移同一绝对位置后，RoPE 的所有 q/k 相对距离
+    # 不变，因此 draft token 不得变化。这个回归覆盖持久 KV，排除"RoPE 起点整体
+    # 偏移"作为 T4b top-1 低于门禁的候选根因；它不排除历史长度或配对本身错误。
+    torch.manual_seed(0)
+    target_embed = nn.Embedding(200, 32)
+    model = Eagle3DraftModel(_tiny_config(), target_embed)
+    history_fused = torch.randn(3, 32 * 3)
+    seed_fused = torch.randn(1, 32 * 3)
+    history_tokens = [11, 22, 33]
+
+    kv_at_0 = model.prime(history_fused, history_tokens, start_position=0, kv_cache=None)
+    drafts_at_3, _ = model.forward_chain(
+        seed_fused, last_token_id=44, k=3, start_position=3, kv_cache=kv_at_0
+    )
+    kv_at_100 = model.prime(history_fused, history_tokens, start_position=100, kv_cache=None)
+    drafts_at_103, _ = model.forward_chain(
+        seed_fused, last_token_id=44, k=3, start_position=103, kv_cache=kv_at_100
+    )
+
+    assert drafts_at_3 == drafts_at_103
+
+
 def test_prime_with_empty_history_is_noop():
     target_embed = nn.Embedding(200, 32)
     model = Eagle3DraftModel(_tiny_config(), target_embed)
@@ -155,3 +178,43 @@ def test_checkpoint_shape_mismatch_rejected_before_reading_weights(tmp_path):
     target_embed = nn.Embedding(200, 32)
     with pytest.raises(AssertionError, match="hidden_size"):
         load_eagle3_checkpoint(str(tmp_path), target_hf_config, target_embed)
+
+
+def test_draft_rope_base_ignores_checkpoint_rope_theta():
+    # AngelSlim 训练与推理两侧都不把 checkpoint 的 rope_theta 传给
+    # LlamaRotaryEmbedding，实际生效的永远是该类默认的 base=10000；checkpoint 里
+    # 的 rope_theta=1000000 是从 target 抄来的惰性字段。这里用与实现无关的解析式
+    # 独立复算 cos 表，确认 draft 用的是 10000 而不是 config 值。
+    config = _tiny_config()
+    config.rope_theta = 1_000_000.0
+    model = Eagle3DraftModel(config, nn.Embedding(200, 32))
+
+    head_dim = config.head_dim
+    position = 3
+    inv_freq = 10_000.0 ** (-torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim)
+    expected_cos = torch.cos(position * inv_freq)             # (head_dim // 2,)
+
+    cache_row = model.self_attn.rotary_emb.cos_sin_cache[position, 0]  # (head_dim,)
+    actual_cos, _ = cache_row.chunk(2, dim=-1)
+    torch.testing.assert_close(actual_cos, expected_cos, rtol=1e-5, atol=1e-6)
+
+    # 反向确认：若真按 config.rope_theta=1e6 建表，同一行会明显不同，
+    # 否则本用例无法区分两种 base。
+    wrong_inv_freq = 1_000_000.0 ** (
+        -torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim
+    )
+    wrong_cos = torch.cos(position * wrong_inv_freq)
+    assert (actual_cos - wrong_cos).abs().max() > 1e-3
+
+
+def test_draft_rope_base_is_explicitly_overridable():
+    # 常量是 AngelSlim 血缘的事实，不是全局真理：按其它 recipe 训练的 head
+    # 必须能显式传入自己的 base，而不是被这里静默改写。
+    config = _tiny_config()
+    model = Eagle3DraftModel(config, nn.Embedding(200, 32), rope_theta=500_000.0)
+
+    head_dim = config.head_dim
+    inv_freq = 500_000.0 ** (-torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim)
+    expected_cos = torch.cos(2 * inv_freq)
+    actual_cos, _ = model.self_attn.rotary_emb.cos_sin_cache[2, 0].chunk(2, dim=-1)
+    torch.testing.assert_close(actual_cos, expected_cos, rtol=1e-5, atol=1e-6)
