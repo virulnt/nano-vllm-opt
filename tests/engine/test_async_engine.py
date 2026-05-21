@@ -125,12 +125,27 @@ def test_shutdown_fails_pending_and_new_requests(engine_factory):
 
 
 @needs_gpu
-def test_speculative_rejects_greedy(engine_factory):
+def test_speculative_accepts_greedy_matches_non_speculative(engine_factory):
+    """贪心（temperature=0）投机解码曾在 add_request 入口被 ValueError 拒绝；
+    EAGLE-3 接入时给 rejection_verify 加了确定性分支使其无损（2026-08-19
+    spec §3.2：贪心投机输出与非投机贪心逐 token 相同），入口拒绝同时解除，
+    对 ngram 同样生效——这里验证的正是默认 ngram drafter 这条路径。
+    """
+    prompt = list(range(100, 148))
+    sp = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
+
     engine = engine_factory(AsyncLLMEngine, MODEL, enforce_eager=True, speculative=True, max_model_len=512)
 
-    async def main():
-        with pytest.raises(ValueError):
-            async for _ in engine.generate([1, 2, 3], SamplingParams(temperature=0.0, max_tokens=4)):
-                pass
+    async def consume():
+        toks: list[int] = []
+        async for d in engine.generate(prompt, sp):
+            toks.extend(d.token_ids)
+        return toks
 
-    asyncio.run(main())
+    spec_toks = asyncio.run(consume())
+    assert len(spec_toks) == 16
+    close_engine(engine)  # 提前释放，给下面的非投机引擎腾显存
+
+    llm = engine_factory(LLM, MODEL, enforce_eager=True, max_model_len=512)
+    baseline_out = llm.generate([prompt], [sp], use_tqdm=False)
+    assert spec_toks == baseline_out[0]["token_ids"]
