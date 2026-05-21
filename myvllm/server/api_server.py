@@ -81,8 +81,6 @@ def create_app(engine, served_model: str) -> FastAPI:
             raise ApiError("echo is not supported")
         if req.temperature < 0:
             raise ApiError("temperature must be non-negative")
-        if req.temperature == 0 and engine.speculative:
-            raise ApiError("temperature=0 (greedy) is not supported with speculative decoding")
         if requested_max_tokens < 1:
             raise ApiError("max_tokens must be >= 1")
         ignored = set(req.model_extra or ()) & IGNORED_PARAMS
