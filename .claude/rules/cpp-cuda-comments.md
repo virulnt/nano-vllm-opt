@@ -42,7 +42,7 @@ paths:
 ## 性能与证据边界
 
 - 注释可以说明 tile、shared-memory padding、bank swizzle、双缓冲或同步的**原因和约束**；
-  实测数字归 `results/`，只链接对应 benchmark 或 spec，不能把一次冒烟结果写成普遍结论。
+  不把一次冒烟结果写成普遍性能结论。
 - 不用“更快”“最佳”“临时优化”这类不可验证表述。保留 workaround 的硬件 / 编译器条件、
   影响范围和删除条件；有上游 issue 时链接稳定 URL。
 - launch 必须使用调用方的当前 CUDA stream；若不能 CUDA graph capture，明确原因并在接口

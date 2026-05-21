@@ -1,12 +1,27 @@
----
-trigger: 任何 VCS 操作前——查看工作状态、准备提交建议、管理 workspace、执行任何 jj/git 命令
----
-
 # 版本控制（Jujutsu）
+
+本规则不带 `paths:`，由 Claude Code 常驻加载；其他 harness 在查看工作状态、准备提交建议、
+管理 workspace 或执行任何 jj/git 命令前必须显式读取。
 
 本检出用 Jujutsu（`jj`）作为主 VCS 接口；Git 只作底层兼容层与 GitHub transport。
 开始工作前先跑 `jj status`、`jj diff --summary` 与必要的 `jj log`，以 `jj` 的
 working-copy change 和 DAG 为准，不以 Git index 判断工作状态。
+
+## 提交说明
+
+所有新建或改写的提交说明均使用“标题、空行、项目符号”的格式：
+
+```text
+<type>(<scope>): <简明中文摘要>
+
+- <已实现的能力或行为变化>
+- <已实现的能力或行为变化>
+- <验证结果或兼容性边界>
+```
+
+- `scope` 仅在能准确说明子系统时使用；正文只陈述已验证的事实。
+- 不得包含 `Co-Authored-By`、`Claude-Session`，以及任何 Claude / AI 协作署名、模型标识或会话链接。
+- 新建或改写描述后，人工确认标题、正文项目符号与禁用署名要求；发布前再检查一次。
 
 - 常用只读与安全写：`jj status`、`jj diff`、`jj log`、`jj new`、`jj describe`。需要明确的
   logical change 边界时用 `jj new` 建自己的 child change，避免把新工作混进用户或其他
@@ -37,8 +52,8 @@ bookmark：
    `jj restore --from <top> --into @`，只复制 `<top>` 的树内容，不改写原栈。
 3. 用 `jj bookmark create <temporary-name> -r @` 为该单提交建立 Git-facing ref。在
    colocated 仓库中，jj bookmark 自动映射到本地 Git ref。
-4. 必须以 `jj diff --from <top> --to @ --summary` 验证无输出，才可发布。新 change 的
-   描述使用标题空行加项目符号的格式，例如：
+4. 必须以 `jj diff --from <top> --to @ --summary` 验证无输出，并人工检查提交说明符合标题、
+   空行与项目符号格式。新 change 的描述例如：
    ```text
    feat: <本计划交付物>
 

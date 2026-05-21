@@ -15,35 +15,19 @@ dependencies = [
     # 固定数值栈，避免量化校准结果随 NumPy 次版本漂移。
     "numpy==2.2.6",
     "huggingface_hub==1.20.1",
-    # 权重加载与量化产物导出都直接 import 它（utils/loader.py、scripts/export_*），
-    # 此前只靠 transformers 的传递依赖带进来——直接依赖必须显式声明。
+    # 权重加载直接 import 它，不能依赖 transformers 的传递依赖。
     "safetensors==0.8.0",
 ]
 
 [project.optional-dependencies]
-# 离线量化统一由 llm-compressor 执行并保存 compressed-tensors 标准产物。
-quant = [
-    "torchvision==0.25.0",
-    "llmcompressor==0.12.0",
-]
 serve = [
     "fastapi>=0.115",
     "uvicorn>=0.32",
-]
-# 下游任务准确率评测：EleutherAI lm-evaluation-harness（进程内适配器驱动真实引擎）。
-eval = [
-    "lm-eval>=0.4.3",
-]
-docs = [
-    "mkdocs-material>=9.6,<10",
 ]
 dev = [
     "black>=23.12",
     "isort>=5.13",
     "pytest>=8.0",
-    # 覆盖率度量（CI 只报告不设阈值：GPU 路径在 CPU runner 上被 marker 跳过，
-    # 阈值会把「这台机器跑不到」误判成「没测」）
-    "pytest-cov>=5.0",
     # 服务层测试依赖（TestClient 的传输层是 httpx）
     "fastapi>=0.115",
     "uvicorn>=0.32",
@@ -52,7 +36,6 @@ dev = [
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
-torchvision = { index = "pytorch-cu128" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

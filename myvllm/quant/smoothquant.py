@@ -19,8 +19,8 @@ SmoothQuant 的做法是把难度搬家而不是压制：在 RMSNorm 与它下�
 `o_proj` 与 `down_proj` 前面没有可直接吸收缩放的 RMSNorm，因此仍做 W8 量化，但不参与
 离线 SmoothQuant fold。这样折叠范围与标准 QKV/fc1 映射一致，也避免同时扰动两个待量化矩阵。
 
-这些纯函数供离线量化脚本（`scripts/quantize_w8a8.py`）调用，把平滑折叠进
-checkpoint 后交给 llm-compressor 做 GPTQ 权重量化，产物为 compressed-tensors 标准格式。
+这些纯函数用于独立数值 oracle 与对拍；运行时正式 W8A8 路径只加载
+compressed-tensors 标准产物。
 """
 
 from datetime import datetime, timezone
@@ -101,6 +101,21 @@ def compute_smooth_scale(
     act = act.clamp(min=eps)
     weight = weight.clamp(min=eps)
     return (act.pow(alpha) / weight.pow(1.0 - alpha)).clamp(min=eps)
+
+
+def recover_reference_scale(
+    source_norm: torch.Tensor, reference_norm: torch.Tensor
+) -> torch.Tensor:
+    """从一对折叠前后的 RMSNorm 权重恢复逐通道 scale。"""
+    if source_norm.ndim != 1 or reference_norm.shape != source_norm.shape:
+        raise ValueError(
+            "源与参考 RMSNorm 权重必须是相同形状的一维张量："
+            f"{tuple(source_norm.shape)} vs {tuple(reference_norm.shape)}"
+        )
+    scale = source_norm.float() / reference_norm.float()
+    if not bool(torch.isfinite(scale).all()) or not bool((scale > 0).all()):
+        raise ValueError("从参考 RMSNorm 恢复出的 scale 必须全部有限且为正")
+    return scale
 
 
 def compute_group_weight_absmax(weights: Iterable[torch.Tensor]) -> torch.Tensor:

@@ -59,7 +59,7 @@ def _seed_context(storage, context_len):
 
 
 def test_decode_matches_fused_backend():
-    from benchmarks.dequant_backend import DequantInt8KVBackend
+    from tests.benchmarks.dequant_backend import DequantInt8KVBackend
 
     torch.manual_seed(0)
     storage = _int8_storage()
@@ -84,7 +84,7 @@ def test_decode_matches_fused_backend():
 
 
 def test_paged_prefill_matches_fused_backend():
-    from benchmarks.dequant_backend import DequantInt8KVBackend
+    from tests.benchmarks.dequant_backend import DequantInt8KVBackend
 
     torch.manual_seed(1)
     storage = _int8_storage()
@@ -109,7 +109,7 @@ def test_paged_prefill_matches_fused_backend():
 
 def test_fresh_prefill_takes_raw_high_precision_path_like_fused():
     """block_tables 为 None 时两档都直接用 raw K/V，不经量化往返。"""
-    from benchmarks.dequant_backend import DequantInt8KVBackend
+    from tests.benchmarks.dequant_backend import DequantInt8KVBackend
 
     torch.manual_seed(2)
     storage = _int8_storage()
@@ -128,7 +128,7 @@ def test_fresh_prefill_takes_raw_high_precision_path_like_fused():
 def test_backend_not_reachable_from_build_kv_backend():
     """乙档不进正式配置面：build_kv_backend 只认 fp16 与 int8（融合）。"""
     from myvllm.engine.kv_backend import build_kv_backend
-    from benchmarks.dequant_backend import DequantInt8KVBackend
+    from tests.benchmarks.dequant_backend import DequantInt8KVBackend
 
     assert not isinstance(build_kv_backend("int8"), DequantInt8KVBackend)
     assert isinstance(build_kv_backend("int8"), QuantizedKVBackend)
@@ -137,7 +137,7 @@ def test_backend_not_reachable_from_build_kv_backend():
 
 
 def test_materialized_bytes_recorded_for_byte_account():
-    from benchmarks.dequant_backend import DequantInt8KVBackend
+    from tests.benchmarks.dequant_backend import DequantInt8KVBackend
 
     torch.manual_seed(3)
     storage = _int8_storage()

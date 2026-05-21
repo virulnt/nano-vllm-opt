@@ -7,7 +7,7 @@ tags: [architecture, inference, w8a8, kv-cache]
 
 # 架构与能力边界
 
-本仓库在 nano-vLLM 的小型推理引擎基础上，面向单张 RTX 4070 SUPER 12GB 的 Qwen3-4B 推理实验，连接三条核心优化：**compressed-tensors W8A8 INT8/FP8 权重与动态 A8 激活**、**在线 scale-only INT8/FP8 分页 KV Cache**、以及从 `operators/` 接线的 Triton 与显式 CUDA 注意力、producer 融合量化和 GEMM 算子。请求的调度、分页块表和模型计算由 `myvllm/` 管理；评测与微基准在 `benchmarks/`、`scripts/` 和 `results/`。
+本仓库在 nano-vLLM 的小型推理引擎基础上，面向单张 RTX 4070 SUPER 12GB 的 Qwen3-4B 推理实验，连接三条核心优化：**compressed-tensors W8A8 INT8/FP8 权重与动态 A8 激活**、**在线 scale-only INT8/FP8 分页 KV Cache**、以及从 `operators/` 接线的 Triton 与显式 CUDA 注意力、producer 融合量化和 GEMM 算子。请求的调度、分页块表和模型计算由 `myvllm/` 管理；历史评测资料保留在 `results/`，不提供当前重跑入口。
 
 ## 事实裁决与能力归属
 

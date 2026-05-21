@@ -1,11 +1,7 @@
 ---
 paths:
-  - "benchmarks/**/*.py"
   - "configs/benchmarks/**"
-  - "bench.py"
-  - "tests/benchmarks/test_protocol.py"
-  - "tests/benchmarks/test_bandwidth_account.py"
-  - "tests/benchmarks/test_eviction_overhead.py"
+  - "tests/benchmarks/**/*.py"
 ---
 
 # Benchmark 规则
@@ -15,19 +11,17 @@ paths:
 ## 常用入口
 
 ```bash
-uv run python -m benchmarks.perf_matrix --fp "$FP" --w8a8 "$W8A8"
-uv run python -m benchmarks.kv_decode_kernel_bench          # decode kernel 微基准
-uv run python -m benchmarks.eviction_overhead               # 驱逐开销
-uv run python scripts/eval_recovery.py --fp "$FP" --w8a8 "$W8A8" --tasks gsm8k --limit 200
+uv run pytest tests/benchmarks -q
 ```
 
-`results/*.md` 里的复现命令用等价的 `.venv/bin/python -m ...` 形式记录，沿用即可。
+benchmark 辅助模块与其测试统一放在 `tests/benchmarks/`，仅经 pytest 运行；不提供仓库根
+的独立 benchmark 或评测命令。`results/*.md` 是不可重跑的历史归档，不得恢复其中的旧命令。
 
 ## 测量纪律
 
 - correctness 与 benchmark 使用独立入口或明确分离的阶段，不要在同一次运行里混算。
 - 记录 GPU、CUDA、PyTorch、Triton、模型、dtype、shape、batch、context、配置与 commit。
-  `benchmarks/protocol.py` 已实现 run manifest、结构化落盘与数据指纹——**复用它，
+  `tests/benchmarks/protocol.py` 已实现 run manifest、结构化落盘与数据指纹——**复用它，
   不要自己另写一套记录格式**。答不上“哪个 revision / 哪块卡 / 哪个 seed / 哪份数据 /
   什么命令”的运行不能标 `is_official`。
 - 区分首次运行、autotune、冷启动与稳态。Triton 新 key 的调优时间不得计入稳态延迟。
@@ -46,7 +40,7 @@ uv run python scripts/eval_recovery.py --fp "$FP" --w8a8 "$W8A8" --tasks gsm8k -
 ## 结果落盘约定
 
 JSONL/CSV 是结果事实源，Markdown 由脚本从中生成。多进程运行沿用
-`benchmarks/protocol.py` 的约定：子进程只往 stdout 打一行带固定前缀的 JSON
+`tests/benchmarks/protocol.py` 的约定：子进程只往 stdout 打一行带固定前缀的 JSON
 （`RESULT_PREFIX`），父进程收齐后一次性原子写。不实现跨进程原子 append。
 
 **写结果文件一律走 `protocol.write_result_document(path, payload, config=...)`**，

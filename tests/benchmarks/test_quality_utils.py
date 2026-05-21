@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from benchmarks.quality_utils import (
+from tests.benchmarks.quality_utils import (
     collect_quant_linears,
     fingerprint_chunks,
     sequence_nll,

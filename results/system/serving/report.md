@@ -1,5 +1,8 @@
 # Qwen3-4B on RTX 4070 SUPER：KV memory pressure performance narrative
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 运行日期：2026-08-17。硬件：NVIDIA GeForce RTX 4070 SUPER 12 GB；驱动
 > 610.57.04；CUDA 12.8；PyTorch 2.10.0+cu128；Triton 3.6.0。
 >
@@ -185,40 +188,4 @@ OOM 原因在 [`needle-4k8k16k.log`](../../../logs/perf_narrative/needle-4k8k16k
 
 ## 复现命令
 
-```bash
-FP=~/huggingface/Qwen3-4B
-W8A8=~/huggingface/w8a8-community/llmc-a0.8
-OUT=data/perf_narrative
-
-# 四组 ordinary serving；每格 1 warmup + 3 repeats，写 JSON + manifest。
-uv run python -m benchmarks.bench_serving --model "$FP" --quantization none \
-  --kvcache-dtype fp16 --concurrency 1,4,8,16,32 --prompt-tokens 512 \
-  --output-tokens 256 --warmup-runs 1 --repeats 3 --json "$OUT/serving-bf16-fp16kv.json"
-uv run python -m benchmarks.bench_serving --model "$FP" --quantization none \
-  --kvcache-dtype int8 --concurrency 1,4,8,16,32 --prompt-tokens 512 \
-  --output-tokens 256 --warmup-runs 1 --repeats 3 --json "$OUT/serving-bf16-int8kv.json"
-uv run python -m benchmarks.bench_serving --model "$W8A8" --quantization w8a8 \
-  --kvcache-dtype fp16 --concurrency 1,4,8,16,32 --prompt-tokens 512 \
-  --output-tokens 256 --warmup-runs 1 --repeats 3 --json "$OUT/serving-w8a8-fp16kv.json"
-uv run python -m benchmarks.bench_serving --model "$W8A8" --quantization w8a8 \
-  --kvcache-dtype int8 --concurrency 1,4,8,16,32 --prompt-tokens 512 \
-  --output-tokens 256 --warmup-runs 1 --repeats 3 --json "$OUT/serving-w8a8-int8kv.json"
-
-# 同一 max_num_seqs=64 的容量压力对照。
-uv run python -m benchmarks.bench_serving --model "$W8A8" --quantization w8a8 \
-  --kvcache-dtype fp16 --concurrency 48,64 --prompt-tokens 512 --output-tokens 256 \
-  --warmup-runs 1 --repeats 3 --json "$OUT/serving-w8a8-fp16kv-capacity.json"
-uv run python -m benchmarks.bench_serving --model "$W8A8" --quantization w8a8 \
-  --kvcache-dtype int8 --concurrency 48,64 --prompt-tokens 512 --output-tokens 256 \
-  --warmup-runs 1 --repeats 3 --json "$OUT/serving-w8a8-int8kv-capacity.json"
-
-# 独立 attribution。
-uv run python -m benchmarks.prefix_ttft --fp "$FP" --w8a8 "$W8A8" \
-  --lengths 4096,8192,16384 --decode-tokens 32
-uv run python -m benchmarks.kv_decode_kernel_bench --contexts 2048,8192,16384 \
-  --batches 1,8 --json "$OUT/kv-decode-kernel.json"
-uv run python -m benchmarks.eviction_matrix --model "$FP" --scenario C --lengths 4096 \
-  --budget 2048 --json "$OUT/eviction-scenario-c-4k.json"
-uv run python -m benchmarks.needle_probe --fp "$FP" --w8a8 "$W8A8" \
-  --lengths 4096,8192,16384 --samples 3
-```
+> 已移除的复现入口。

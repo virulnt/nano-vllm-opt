@@ -3,7 +3,7 @@ from collections import deque
 
 import pytest
 
-from benchmarks.steploop import percentile, run_with_latency
+from tests.benchmarks.steploop import percentile, run_with_latency
 
 
 class FakeSeq:

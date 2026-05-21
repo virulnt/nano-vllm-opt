@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from benchmarks.eviction_matrix import (
+from tests.benchmarks.eviction_matrix import (
     MODES,
     engine_kwargs_for,
     format_perf,

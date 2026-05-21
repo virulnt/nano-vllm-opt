@@ -1,13 +1,15 @@
 # 原生 CUDA 融合 INT8 decode 相对 Triton 与物化基线的延迟对照（block=16）
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 对应 `.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`
 > §3.6（T9/T10/T11）与 §9.1（decode 微基准四档对照）。
 > 环境：RTX 4070 SUPER 12GB，CUDA 12.8，driver 610.57.04，torch 2.10.0+cu128，
 > triton 3.6.0，commit `6bf3afd4`（工作区含未提交改动
-> `benchmarks/kv_decode_kernel_bench.py`，即本次新增的 `--include-cuda` 与
+> `已移除的归档入口`，即本次新增的 `--include-cuda` 与
 > `--block-size` 开关本身）。全程 eager，`kvcache_block_size=16`。
-> 复现命令：
-> `.venv/bin/python -m benchmarks.kv_decode_kernel_bench --include-cuda --block-size 16 --json data/kv_decode_kernel_bench_cuda_block16.json`
+> 原复现入口已移除。
 
 ## 一、结论
 
@@ -60,7 +62,7 @@
   上限），故 batch=16/ctx=32768 与 batch=32/ctx≥16384 未测（非 OOM，是主动
   跳过，避免整轮崩溃）。
 - 每格 `iters` 在 `batch*context ≤ 262144` 时取 50、否则取 20，warmup 5 次；
-  `torch.cuda.Event` 计时。带宽口径见 `benchmarks/bandwidth.py`
+  `torch.cuda.Event` 计时。带宽口径见 `已移除的归档入口`
   （甲读 FP16 payload；丙/丁读 8-bit payload+FP32 缩放页；乙读 8-bit+缩放页、
   写 FP16、再读 FP16，临时张量一写一读全计）。
 - 完整数据在 `data/kv_decode_kernel_bench_cuda_block16.json`，运行环境记在
@@ -118,11 +120,7 @@ delta 交叉点：batch=4 时丁/丙 比值在 1.10～1.82× 之间（仍慢于 
 
 ## 七、复现命令
 
-```bash
-.venv/bin/python -m benchmarks.kv_decode_kernel_bench \
-    --include-cuda --block-size 16 \
-    --json data/kv_decode_kernel_bench_cuda_block16.json
-```
+> 已移除的复现入口。
 
 不带 `--include-cuda` 时保持改动前的默认行为（`block_size=256`，只测甲乙丙
 三档），用于与旧批次的三档结果对照。

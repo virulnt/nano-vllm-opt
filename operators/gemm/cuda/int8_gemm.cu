@@ -32,12 +32,9 @@ namespace nano_gemm {
 
 namespace {
 
-// 默认对外暴露的实现级别。改这个值等于改 `operators.gemm.cuda.int8_gemm` 的行为，
-// 必须有 operators/gemm/benchmark.py 的实测支撑，不能凭代码推断。
-//
-// 默认级别固定为已验证的向量化实现；优化阶梯不保证单调。若要改默认值，必须用
-// operators/gemm/benchmark.py 按 benchmarks/protocol.py 的口径重新覆盖目标形状，
-// 并把测量结论记录到 results/，不能由单点冒烟结果决定。
+// 默认对外暴露的实现级别。改这个值等于改 `operators.gemm.cuda.int8_gemm` 的行为。
+// 默认级别固定为已验证的向量化实现；优化阶梯不保证单调，因此不得由单点冒烟
+// 结果推断其他形状上的行为。
 constexpr int kDefaultVersion = 6;
 constexpr int kMaxVersion = 12;
 
@@ -162,7 +159,7 @@ void dispatch_version(int version, const at::Tensor& a, const at::Tensor& b,
         }
         case 9: {
             // "Autotuned"：v6 模板换一套 tile 参数，不是新机制。
-            // sm_89 手工挑选的起点，非脚本扫参结果；真实收益见 benchmark.py。
+            // sm_89 手工挑选的起点；不预设它对所有形状都更优。
             constexpr int BM = 64, BN = 64, BK = 32, TM = 4, TN = 4;
             constexpr int kThreads = (BM * BN) / (TM * TN);
             const dim3 block(kThreads);

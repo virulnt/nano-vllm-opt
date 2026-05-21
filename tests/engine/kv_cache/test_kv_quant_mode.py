@@ -2,7 +2,7 @@
 
 对应 `.superpowers/specs/2026-08-18-kv-quant-contract-refactor-design.md` §3.1/§3.2
 的 Commit 1 验收：正式名改成 `int8_per_token_head`，`"int8"` 作为输入别名保留，且
-**两种拼写的行为逐位相同**——`results/` 里已发布报告的复现命令都带着旧名字。
+**两种拼写的行为逐位相同**——旧调用方仍可能传入这个别名。
 
 本文件不覆盖量化数学：Commit 1 明确不改任何数学。
 """

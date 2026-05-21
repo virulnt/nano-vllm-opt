@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from benchmarks.timing import measure_cuda_us, summarize_samples_us
+from tests.benchmarks.timing import measure_cuda_us, summarize_samples_us
 
 
 def test_summarize_samples_uses_nearest_rank_percentiles() -> None:

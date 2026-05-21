@@ -1,11 +1,14 @@
 # 真实 K/V 分布上的 KV 量化误差表（契约重构前提闸门）
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 对应 `.superpowers/specs/2026-08-18-kv-quant-contract-refactor-design.md` 的 Commit 0。
 > 该 spec §2.2 / §2.3 的三档误差表跑在合成分布上，只是方向性证据；本次在 Qwen3-4B 真实
 > 写入 KV cache 的张量上复测，用于判定 §11 的停止条件「对称 int8 / 非对称 uint8 > 3×」。
 >
 > 环境：RTX 4070 SUPER 12GB，驱动 610.57.04，CUDA 12.8，torch 2.10.0+cu128，
-> triton 3.6.0，commit `2c95cd1`（脏文件：`benchmarks/kv_quant_error.py` 与本目录）。
+> triton 3.6.0，commit `2c95cd1`（脏文件：`已移除的归档入口` 与本目录）。
 > 执行路径：全程 eager，`kvcache_dtype="fp16"`，attention backend `triton`，tp=1。
 > 数据：wikitext-2-raw-v1 **test** 划分，8 段 × 1024 token，指纹 `dbbe4e1d62dfdc62`。
 
@@ -29,7 +32,7 @@
 | 档 | 契约 | 实现来源 |
 | --- | --- | --- |
 | 甲 非对称 uint8 | 现状生产契约，scale/zero 经模型 dtype 舍入 | `operators/kv_cache/pytorch/baseline.py` 的 oracle，未重写 |
-| 乙 对称 int8 | 提案契约，FP32 scale，`floor(x/scale + 0.5)` | spec §3.4，实现在 `benchmarks/kv_quant_error.py` |
+| 乙 对称 int8 | 提案契约，FP32 scale，`floor(x/scale + 0.5)` | spec §3.4，实现在 `已移除的归档入口` |
 | 丙 FP8 E4M3 | 提案 FP8 档，FP32 scale，转换前钳位到 ±448 | spec §3.4，同上 |
 
 样本取自 `myvllm.layers.attention.Attention` 的 forward pre-hook，即写入核的入参
@@ -174,21 +177,12 @@ V 走 INT8 的混合档由此有了数据支持——但那超出本 spec 的范
 - **只测 Qwen3-4B**，未测其他模型或其他 GQA 配置。
 - 数据只有 wikitext-2 test 的 8 段 × 1024 token；代码、多语言、长文档等其它领域的
   K/V 分布未覆盖。
-- 本次没有为 `benchmarks/kv_quant_error.py` 里的对称/FP8 量化补单测：它们是 Commit 0
+- 本次没有为 `已移除的归档入口` 里的对称/FP8 量化补单测：它们是 Commit 0
   的一次性探针，正式 oracle 由 spec Commit 3 在 `operators/` 落地并带测试。
 
 ## 六、复现
 
-```bash
-.venv/bin/python -m benchmarks.kv_quant_error \
-    --model ~/huggingface/Qwen3-4B --num-samples 8 --seq-len 1024 \
-    --json data/kv-quant-error/kv-quant-error-bf16.json
-
-.venv/bin/python -m benchmarks.kv_quant_error \
-    --model ~/huggingface/w8a8-community/llmc-a0.8 --quantization w8a8 \
-    --num-samples 8 --seq-len 1024 \
-    --json data/kv-quant-error/kv-quant-error-w8a8.json
-```
+> 已移除的复现入口。
 
 原始数据与 manifest 在仓库根 `data/kv-quant-error/`（`.gitignore` 锚定 `/data/`，
 是本地生成物，不入库）。逐层 72 行含 `n_vectors`、`rms`、三档 `rel_fro`、两个比值
@@ -198,6 +192,6 @@ V 走 INT8 的混合档由此有了数据支持——但那超出本 spec 的范
 
 | 文件 | 内容 |
 | --- | --- |
-| `benchmarks/kv_quant_error.py` | 采样、三档量化与误差累积的实现 |
+| `已移除的归档入口` | 采样、三档量化与误差累积的实现 |
 | `data/kv-quant-error/kv-quant-error-bf16.json` + `.manifest.json` | BF16 权重下逐层 72 行 + 运行身份（本地生成物，不入库） |
 | `data/kv-quant-error/kv-quant-error-w8a8.json` + `.manifest.json` | W8A8 产物下逐层 72 行 + 运行身份（含 artifact triple，同上） |

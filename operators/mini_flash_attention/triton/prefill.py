@@ -18,22 +18,21 @@ import triton
 import triton.language as tl
 
 
-# 此配置由 benchmarks/prefill_tile_search.py 筛选。仅当 block_size >= 64 时使用：
-# BN 必须整除物理页，保证 paged tile 不跨页；较小页走下方独立的 _SMALL 配置。
+# 此配置仅当 block_size >= 64 时使用：BN 必须整除物理页，保证 paged tile
+# 不跨页；较小页走下方独立的 _SMALL 配置。
 BLOCK_M = 128
 BLOCK_N = 64
 NUM_WARPS = 8
 NUM_STAGES = 2
 
-# INT8 prefill 的 tile 内含反量化临时值，寄存器约束不同于 FP16，故独立调参。
-# BM、warps 与 stages 必须作为一组由 benchmarks/prefill_tile_search.py 复核；换 warps
-# 会改变 tl.dot 的归约顺序。BN 与 FP16 共用，且只在 block_size >= 64 时使用。
+# INT8 prefill 的 tile 内含反量化临时值，寄存器约束不同于 FP16，故独立配置。
+# BM、warps 与 stages 必须作为一组调整；换 warps 会改变 tl.dot 的归约顺序。BN 与
+# FP16 共用，且只在 block_size >= 64 时使用。
 INT8_BLOCK_M = 64
 INT8_NUM_WARPS = 4
 INT8_NUM_STAGES = 2
 
-# block_size < 64 时 BN 直接取页大小；BN=64 的调参结果不能复用。筛选入口为
-# benchmarks/prefill_tile_search.py；对应测量记录在 results/prefill-tile-search-block16.md。
+# block_size < 64 时 BN 直接取页大小；BN=64 的配置不能直接复用。
 BLOCK_M_SMALL = 128
 NUM_WARPS_SMALL = 4
 NUM_STAGES_SMALL = 4

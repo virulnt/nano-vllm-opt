@@ -1,7 +1,7 @@
 """字节账纯函数：三档流量口径与结果文档里的推导必须一处实现。"""
 import pytest
 
-from benchmarks.bandwidth import (
+from tests.benchmarks.bandwidth import (
     PEAK_GB_S,
     achieved_gb_s,
     dequant_traffic_bytes,
@@ -11,7 +11,7 @@ from benchmarks.bandwidth import (
     num_slots,
     peak_pct,
 )
-from benchmarks.kv_engine_scan import max_concurrency
+from tests.benchmarks.kv_engine_scan import max_concurrency
 
 # Qwen3-4B 单层：8 个 KV 头、head_dim 128、模型 dtype 2 字节
 HEADS, DIM, ITEM = 8, 128, 2

@@ -1,7 +1,7 @@
 """基线矩阵的渲染口径：失败格必须区分真 OOM 与其它失败。"""
 import pytest
 
-from benchmarks.perf_matrix import failure_mark, format_matrix
+from tests.benchmarks.perf_matrix import failure_mark, format_matrix
 
 
 @pytest.mark.parametrize("status", [

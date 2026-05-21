@@ -22,7 +22,7 @@ from operators.quant_fp8.triton.kernel import _fp8_gemm_kernel, M_BUCKET_CAP
 pytestmark = pytest.mark.gpu
 
 # Qwen3-4B 四类线性层：(projection, N 输出通道, K 输入通道)，与
-# operators/gemm/benchmark.py 的 QWEN3_4B_SHAPES 同一事实源。
+# 测试使用的 Qwen3-4B 代表性线性层形状。
 QWEN3_4B_SHAPES = (
     ("qkv_proj", 6144, 2560),
     ("o_proj", 2560, 4096),

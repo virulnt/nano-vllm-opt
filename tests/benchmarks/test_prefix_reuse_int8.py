@@ -79,7 +79,7 @@ def engine():
 def _sample_tokens(engine, n: int) -> list[int]:
     """wikitext 短样本平铺到 n 个 token：内容真实、长度可控。"""
     sample = (
-        Path(__file__).resolve().parents[2] / "benchmarks" / "wikitext_sample.txt"
+        Path(__file__).with_name("wikitext_sample.txt")
     )
     tokens = engine.tokenizer.encode(sample.read_text(encoding="utf-8"))
     assert tokens, "wikitext 样本为空"
@@ -90,7 +90,7 @@ def _sample_tokens(engine, n: int) -> list[int]:
 
 @needs_gpu_and_model
 def test_chunked_int8_readback_matches_fresh_logits(engine):
-    from benchmarks.metrics import kl_divergence, top1_agreement
+    from tests.benchmarks.metrics import kl_divergence, top1_agreement
 
     tokens = _sample_tokens(engine, SEQ_LEN)
     fresh = engine.forward_logits(tokens).cpu()
@@ -125,7 +125,7 @@ def test_chunked_int8_readback_matches_fresh_logits(engine):
 
 @needs_gpu_and_model
 def test_serial_reask_hits_prefix_and_matches_cold(engine):
-    from benchmarks.steploop import _PrefixHitProbe
+    from tests.benchmarks.steploop import _PrefixHitProbe
     from myvllm import SamplingParams
 
     prompt = _sample_tokens(engine, SMOKE_PROMPT_LEN)

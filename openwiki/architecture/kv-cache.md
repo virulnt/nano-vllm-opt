@@ -17,7 +17,7 @@ openwiki:
 
 `kv_quant.py` 是配置名与执行模式的唯一事实源，`kv_layout.py` 只管理物理张量，`BlockManager` 管理宿主块引用和前缀索引，[算子子系统](../operators/overview.md)实现实际写读，`PagedEvictionRunner` 只从序列块表移除完整物理页。这些职责不能互相替代。
 
-> **当前契约说明：** 已确认的 `.superpowers/specs/2026-08-18-kv-quant-contract-refactor-design.md`、当前代码、测试和 `results/kv-cache/scale-only-contract/report.md` 均表明，原来的 per-token-per-KV-head 非对称 `uint8 + [scale,zero]` 已被替换。当前正式 INT8 是 **scale-only 对称 signed `torch.int8` + FP32 scale**；旧非对称 `uint8` 仅保留在 `benchmarks/kv_quant_error.py` 中作为冻结误差基线，不属于引擎执行路径。
+> **当前契约说明：** 已确认的 `.superpowers/specs/2026-08-18-kv-quant-contract-refactor-design.md`、当前代码、测试和 `results/kv-cache/scale-only-contract/report.md` 均表明，原来的 per-token-per-KV-head 非对称 `uint8 + [scale,zero]` 已被替换。当前正式 INT8 是 **scale-only 对称 signed `torch.int8` + FP32 scale**；旧非对称 `uint8` 不属于引擎执行路径。
 
 ## 模式与配置边界
 
@@ -27,7 +27,7 @@ openwiki:
 | `int8` 或 `int8_per_token_head` | `int8_per_token_head` | `INT8_PER_TOKEN_HEAD` | `torch.int8` | 逐 token、逐 KV head 的 `torch.float32` scale |
 | `fp8_per_token_head` | `fp8_per_token_head` | `FP8_PER_TOKEN_HEAD` | `torch.float8_e4m3fn` | 逐 token、逐 KV head 的 `torch.float32` scale |
 
-`Config.__post_init__()` 立即用 `normalize_kvcache_dtype()` 把历史输入别名 `int8` 规范化；此别名用于保持已发布结果的复现命令有效，并不切换执行路径，因此不是 silent fallback。未知名称会由 `normalize_kvcache_dtype()` 抛出 `ValueError`。下游必须经 `get_kv_quant_mode()` 分派，不应新增字符串散点判断。
+`Config.__post_init__()` 立即用 `normalize_kvcache_dtype()` 把历史输入别名 `int8` 规范化；此别名用于兼容既有调用方，并不切换执行路径，因此不是 silent fallback。未知名称会由 `normalize_kvcache_dtype()` 抛出 `ValueError`。下游必须经 `get_kv_quant_mode()` 分派，不应新增字符串散点判断。
 
 ## 物理布局与生命周期绑定
 
@@ -121,8 +121,7 @@ uv run pytest tests/engine/kv_cache/test_block_manager_prefix.py tests/engine/kv
 uv run pytest tests/engine/kv_cache/test_backend_capability_matrix.py tests/kernels/test_store_kvcache_int8.py tests/kernels/test_store_kvcache_fp8.py -q
 uv run pytest tests/kernels/test_paged_prefill_quantized_cuda.py tests/kernels/test_paged_decode_quantized_cuda.py -q
 
-# 条件性质量：改变 dtype、量化边界或反量化时
-uv run pytest tests/evals/test_kv_quality_matrix.py -q
+# 条件性质量入口已归档；当前工作树不提供对应的评测命令。
 ```
 
 无需因普通块管理改动默认运行真实模型矩阵；只有跨越量化数学、consumer 或性能声明边界时，才执行对应 GPU、质量和端到端实验。

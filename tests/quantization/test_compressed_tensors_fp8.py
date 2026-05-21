@@ -1,7 +1,7 @@
 """compressed-tensors FP8_DYNAMIC（float-quantized）产物的预检测试。
 
 Commit 2（见 .superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md §8）：产物结构
-取自 Commit 0A 用 `scripts/export_fp8_probe.py` 对 Qwen3-0.6B 实测的真实结构——
+取自 Qwen3-0.6B compressed-tensors FP8 产物的实际结构——
 `format` 顶层与组级均为 "float-quantized"、权重 dtype 是 F8_E4M3、
 `weight_scale` dtype 是 BF16 shape [N,1]（不是 FP32/[N]，与 INT8 产物不同）。
 夹具字段与 test_w8a8_loader.py 的 INT8 夹具保持同构，方便对照两条路径共享的

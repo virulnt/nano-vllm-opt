@@ -1,5 +1,8 @@
 # PagedEviction 在 block_size=16 下的重测
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 对应 `.superpowers/specs/2026-07-28-kvcache-block-size-16-design.md` §6。
 > 环境：RTX 4070 SUPER 12GB，CUDA 12.8，torch 2.10.0+cu128，triton 3.6.0，
 > commit `8c515c1`（main，工作区另有与本次改动无关的未提交文件，见文末）。
@@ -19,24 +22,12 @@
   未产出数据的格外均有真实数据。
 - **未覆盖**：第二档长度 8192；256 时代 spec 承诺的 `{4096, 8192}` 预算网格本身
   也未测（"已知实验缺口"），本次同样只做单预算点。
-- **场景 C 过程中发现并修复了一个 `benchmarks/steploop.py` 的既有 TPOT 统计口径
+- **场景 C 过程中发现并修复了一个 `已移除的归档入口` 的既有 TPOT 统计口径
   bug**（详见第五节）：固定池分批错开入场时，某条序列自己收尾的最后一步可能与
   新入场序列的预填充共享同一次 model forward，稳态过滤器（仅按时刻）漏判这种
   情况，导致 TPOT 虚高约 9~10 倍。根因不在引擎、不是这次 block_size 迁移引入的
   新问题，是被迁移放大到可见程度的既有缺口，已定位、修复并补了回归测试。
-- 复现命令：
-  ```bash
-  .venv/bin/python -m benchmarks.eviction_overhead --block-size 16
-  .venv/bin/python -m benchmarks.eviction_overhead --block-size 256
-  .venv/bin/python -m benchmarks.eviction_matrix --scenario A --lengths 4096 --budget 2048 \
-      --json results/kv-cache/eviction/data/eviction-matrix-block16-A.json
-  .venv/bin/python -m benchmarks.eviction_matrix --scenario B --lengths 4096 --budget 2048 \
-      --json results/kv-cache/eviction/data/eviction-matrix-block16-B.json
-  .venv/bin/python -m benchmarks.eviction_matrix --scenario C --lengths 4096 --budget 2048 \
-      --json results/kv-cache/eviction/data/eviction-matrix-block16-C.json
-  .venv/bin/python -m benchmarks.eviction_matrix --scenario quality --lengths 4096 --budget 2048 \
-      --json results/kv-cache/eviction/data/eviction-matrix-block16-quality.json
-  ```
+- 原复现入口已移除。
 
 ## 二、决策开销微基准（`eviction_overhead.py`）
 
@@ -109,7 +100,7 @@
 
 第一次跑通场景 C 时，`sliding`/`sink_recent`/`paged` 三档 batch=3 的稳态 TPOT
 全部高达 300ms 量级（相对 full 档 34ms 高约 9 倍），与
-`benchmarks/eviction_matrix.py` 代码注释描述的"新块先开启、封闭后才驱逐，池刚好
+`已移除的归档入口` 代码注释描述的"新块先开启、封闭后才驱逐，池刚好
 装不下瞬时峰值触发抢占重预填充"现象表面吻合，第一反应是把固定 `+2` 块瞬时余量
 改成按 token 等价换算（16 粒度下 `+32` 块）。重跑后 `paged` 恢复正常，但
 `sliding`/`sink_recent` 依然抖动，且 `paged` 变正常只是因为那次恰好分到更小的
@@ -128,7 +119,7 @@
   完成才发生，所以新序列入场瞬间需要接近完整未压缩的块数）。第 3 条序列
   只能排队等前两条之一结束、释放约 129 块后才能开始自己的预填充。
   这本身是正常、预期的行为，**不是 bug**。
-- 用 `benchmarks.steploop.run_with_latency` 直接跑同一配置并打印逐序列
+- 用 `已移除的归档入口` 直接跑同一配置并打印逐序列
   `tpot_steady_mean_s`：seq1/seq2（先跑完的两条）稳态段是 `None`（被现有的
   "稳态起点=最晚出首字时刻"过滤器正确排除），但**后跑的第 3 条序列**的
   稳态均值里混进了一个 0.605 秒的畸高间隔——这条序列自己收尾的最后一步，
@@ -137,7 +128,7 @@
   调度器的正常行为），那一步的墙钟时间里绝大部分是预填充成本，却被整段记成了
   这一个 decode token 的间隔。
 
-`benchmarks/steploop.py` 现有的"稳态起点"过滤（`steady_from = max(首字时刻)`）
+`已移除的归档入口` 现有的"稳态起点"过滤（`steady_from = max(首字时刻)`）
 只能排除"批次内所有序列还没到齐"这一段，排除不了"固定池分批错开入场"场景下
 ——序列已经过了稳态起点很久之后，后一波新入场序列的预填充仍然可能和它自己
 收尾的最后几步共享同一次 forward。这是 `steploop.py` 里预先存在的口径缺口，
@@ -145,14 +136,13 @@
 block_size=16 下 `budget_blocks=128` 很大，池只够放下 2~3 条序列，"分批错开
 入场"从边角场景变成了场景 C 的常态。
 
-### 5.3 修复：`benchmarks/steploop.py` 按"本步是否混有预填充"逐 token 过滤
+### 5.3 修复：`已移除的归档入口` 按"本步是否混有预填充"逐 token 过滤
 
 `llm_engine.step()` 本就返回 `prefill_tokens` 计数，之前 `run_with_latency` 直接
 丢弃（`outputs, _, _ = engine.step()`）。改为：`step_had_prefill = prefill_tokens > 0`
 时，本步产出的所有 token 间隔标记为"污染"，`tpot_steady_mean_s` 额外排除污染
 间隔（在原有的时刻过滤之外，两个条件都满足才计入稳态）。回归测试
-`tests/benchmarks/test_steploop.py::
-test_steady_state_excludes_intervals_polluted_by_same_step_prefill` 复现了这个
+`已移除的归档测试` 复现了这个
 "污染间隔的 token_t 恰好等于 steady_from、仅按时刻过滤会漏判"的边界情况。
 
 ### 5.4 修复后的真实数据
@@ -173,7 +163,7 @@ test_steady_state_excludes_intervals_polluted_by_same_step_prefill` 复现了这
 TPOT/吞吐差异同样很小，和场景 A 一样不足以分辨优劣，需要 quality 侧的证据
 （第六节）。
 
-`benchmarks/eviction_matrix.py` 里之前误加的"按 token 等价缩放容量余量"改动
+`已移除的归档入口` 里之前误加的"按 token 等价缩放容量余量"改动
 已撤销（`per_seq = budget_blocks + 2` 恢复原样，该公式本身没问题，问题始终在
 `steploop.py`）。
 
@@ -206,14 +196,14 @@ TPOT/吞吐差异同样很小，和场景 A 一样不足以分辨优劣，需要
 - 触发频率提高 16 倍在四个场景内**均未**暴露决策开销问题：A/C 三档驱逐策略 TPOT
   互相接近且都快于 `full`；B 观察到 `paged` 比另两档慢约 12%（候选排序开销，
   未定位到具体环节，留作后续排查项，不外推为"paged 全面更慢"——A/C 里三者接近）。
-- 场景 C 最初呈现的"抢占重预填充抖动"经排查确认是 `benchmarks/steploop.py` 的
+- 场景 C 最初呈现的"抢占重预填充抖动"经排查确认是 `已移除的归档入口` 的
   TPOT 统计口径 bug，不是引擎容量问题；修复后场景 C 的并发吞吐数据可信，
   方向上支持"驱逐扩大固定池并发数、提升总吞吐"（256 时代 spec 里"论文 3.1×
   吞吐来自批容量扩大"卖点的初步印证，仍只是单点数据，不等同论文倍数）。
 - Quality 信号（第六节）方向上支持"16 粒度 + paged 应该比粗粒度/无差别驱逐更接近
   论文质量曲线"的核心预期，但基线不全（`full`/`sink_recent` OOM）、样本量小，
   不是充分证据，需要独占 GPU 环境重跑排除环境因素后才能扩大结论范围。
-- `benchmarks/steploop.py` 的修复影响所有使用 `run_with_latency` 的 benchmark
+- `已移除的归档入口` 的修复影响所有使用 `run_with_latency` 的 benchmark
   （`perf_matrix.py`、`prefix_ttft.py`、`kv_engine_scan.py`），本次只验证了它在
   eviction_matrix 场景 C 下的效果，其余 benchmark 若历史上跑过"固定池分批入场"
   类场景，其归档的 `tpot_steady_mean_s` 数字也可能受过同样的污染，未逐一回溯核实。
