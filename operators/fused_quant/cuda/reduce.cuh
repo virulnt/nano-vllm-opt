@@ -1,9 +1,6 @@
 #pragma once
 
-#include <cuda_runtime.h>
-#include <float.h>
 
-#include <cstdint>
 
 namespace nano_fused_quant {
 
@@ -69,7 +66,6 @@ struct MaxOp {
 };
 
 // 对称 per-token INT8 的公共量化尾段，三个 backend 必须完全一致：
-//   scale = absmax == 0 ? 1.0 : absmax / 127
 //   q     = clamp(rint(y * (1/scale)), -127, 127)
 // 全零行取 scale=1.0 而不是某个 epsilon——FP16 下 1e-8 会下溢成 0，之后除法产生 inf。
 // 乘以倒数（而不是做除法）是为了和 Triton 实现同口径，两者最后一位并不总是相等。

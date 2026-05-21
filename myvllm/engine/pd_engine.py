@@ -36,7 +36,6 @@ def kv_bytes(hf_config, seq_len: int, block_size: int, world_size: int = 1) -> i
                        hf_config.hidden_size // hf_config.num_attention_heads)
     nb = blocks_needed(seq_len, block_size)
     return (2 * hf_config.num_hidden_layers * nb * block_size
-            * num_kv_heads * head_dim * hf_config.dtype.itemsize)
 
 
 def extract_kv(kv_cache: torch.Tensor, block_ids: list[int]) -> torch.Tensor:

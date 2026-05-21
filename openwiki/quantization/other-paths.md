@@ -24,7 +24,7 @@ openwiki:
 | `myvllm/quant/rtn.py` | RTN 量化/反量化公式 | 数学 oracle，不进入真实 W8A8 引擎血缘 |
 | `myvllm/quant/smoothquant.py` | 收集激活、计算 scale、fold RMSNorm/Linear | 校准和数学对拍；不是生产 loader 或执行路径 |
 
-W4A16 没有后端选择层：当前 checkout 的 `myvllm/layers/linear.py` 在模块加载时硬导入 `myvllm.layers.w4a16_triton.w4a16_gemm`，且文件树中不存在 `operators/w4a16/`。该固定 Triton 实现不属于 `operators/` 的平级后端目录，也没有独立 PyTorch production/oracle 包。Marlin 已整体删除，`Config` 中不存在 `w4a16_backend`，`pyproject.toml` 也没有 `marlin` extra；因此不得恢复“可选 Marlin”口径，也不得在 Triton 不可用时静默切换。若未来迁入 `operators/w4a16/triton/`，还必须同步修改 `linear.py` 的消费 import、包交付面和两层测试，不能只移动 kernel。算子边界见[算子子系统](../operators/overview.md)。
+W4A16 没有后端选择层：当前 checkout 的 `myvllm/layers/linear.py` 在模块加载时硬导入 `myvllm.layers.w4a16_triton.w4a16_gemm`，且文件树中不存在 `operators/w4a16/`。它在概念上是与 attention、量化、GEMM、KV cache 并列的算子族，但当前固定 Triton kernel 不属于 `operators/` 的平级后端目录，也没有独立 PyTorch production/oracle 包。Marlin 已整体删除，`Config` 中不存在 `w4a16_backend`，`pyproject.toml` 也没有 `marlin` extra；因此不得恢复“可选 Marlin”口径，也不得在 Triton 不可用时静默切换。若未来迁入 `operators/w4a16/triton/`，还必须同步修改 `linear.py` 的消费 import、包交付面和两层测试，不能只移动 kernel。算子边界见[算子子系统](../operators/overview.md)。
 
 RTN/SmoothQuant 的测试应与 W8A8 loader 测试分开解释：前者证明量化公式、fold 范围或数值对齐，后者才证明正式产物能被严格加载并走真实 INT8 GEMM。修改 W4A16 时同时检查 packed `[K/8,N]` 布局、group size 128、Linear loader 接线和 TP=1 失败语义；算子测试通过不等于模型层交付面已通过。
 

@@ -10,7 +10,8 @@ paths:
 
 本规则补充 `comments.md`；它只约束 native extension、CUDA kernel 与其 binding。注释要让
 读者能核对**接口契约、线程映射、内存布局、数值口径和同步安全性**，而不是把 C++ 语法翻译
-成自然语言。
+成自然语言。新增 native 注释统一使用中文和 `//`，中文与代码标识符间留空格并使用半角标点;
+导出接口继续使用 Doxygen `///`。
 
 ## 文件与公开接口
 
@@ -27,15 +28,18 @@ paths:
 
 ## Kernel 必须可审查
 
-每个非平凡 `__global__` kernel 在文件头或定义前写清：
+每个非平凡 `__global__` kernel 在定义上方写 3--8 行教学式短横幅: 变体名、它替换的
+机制或解决的瓶颈、关键映射/布局的一句说明。不要把 grid、tile、mask、dtype、同步逐项列成
+清单; 只写读代码前必须知道的差异。相邻变体共享同一映射、布局和同步不变式时, 后者指向
+首次说明的 kernel, 只补充自身差异。
 
-- grid / block 与数据维度、warp 的映射；
-- 每线程或每 warp 处理的 tile、输入 / 输出的地址公式和尾块 mask；
-- global / shared / register 数据的布局、向量化宽度和对齐前提；
-- 归约的中性值、累加 dtype、舍入、量化范围与溢出 / 非有限值处理；
-- `__syncthreads`、异步拷贝或 stream 依赖为何所有线程都能安全到达。
+函数体内用 `// 阶段 N: ...` 标记真实的 load、layout transform、synchronize、compute、
+reduce-or-quantize 和 store 边界。每个 `__syncthreads()`、`__syncwarp()`、异步拷贝 wait 或
+collective 紧邻写一句它保护的可见性或 producer-consumer 依赖; 不逐行翻译索引计算。
 
-同语义的标量与向量化访存分支可以按对齐条件分派；说明它们为何逐位或按指定容差等价。
+短横幅和阶段注释合起来必须让读者找到以下事实, 但只在它们不显然或不被共享注释覆盖时写:
+线程/warp 映射, 输入输出 layout, 向量化对齐前提, 尾块 mask, FP32 累加和量化/非有限值
+口径。标量与向量化分支应说明其数值等价口径, 不能称任何一路为 fallback。
 这不是“kernel 不可用时的 fallback”。真正改变执行语义、精度或 backend 的替代路径必须由
 `Config` 显式选择或直接失败。
 

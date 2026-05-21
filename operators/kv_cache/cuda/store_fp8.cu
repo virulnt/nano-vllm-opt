@@ -13,16 +13,8 @@
 // scale=1、payload=0，score_sum 贡献为零，避免污染驱逐排序。launch 异步使用调用方当前
 // CUDA stream；extension 构建后支持 CUDA graph capture。
 
-#include "lane_vector.cuh"
-#include "reduce.cuh"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cuda_fp8.h>
-#include <torch/types.h>
 
-#include <cmath>
-#include <cstdint>
 
 namespace nano_kv_cache {
 namespace {

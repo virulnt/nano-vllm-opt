@@ -17,6 +17,7 @@ paths:
 - 中间累加走 FP32；CUDA 比较前同步；不可用路径必须显式报错，不能 silent fallback。
 - 测试必须能说明实际执行路径：dtype、KV 路径、prefill/decode、eager/CUDA graph、fused 或
   独立 oracle。
-- `@triton.jit` 内不放长 docstring；在 wrapper 或模块注释中说明 shape、layout、opmath、
-  程序映射和 mask 的中性值。`tl.constexpr` 必须说明对齐与取值约束。
+- `@triton.jit` 内不放长 docstring；在 wrapper 或模块注释中用阶段叙事说明 shape、layout、
+  opmath、程序映射和 mask 的中性值，并在 kernel 体内仅为 load / transform / reduce / store 等
+  真实边界保留短标题。`tl.constexpr` 必须说明对齐与取值约束。
 - autotune config 注释只说明 shape/硬件约束，不把未验证的性能结论写进代码。

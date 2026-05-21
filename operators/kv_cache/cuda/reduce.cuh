@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cuda_runtime.h>
 
 // 归约实现按 family 各自持有一份（同 operators/fused_quant 的
 // reduce.cuh 头部说明）：跨 family 共享会让任何一边改 tile 策略时都要考虑另一边。

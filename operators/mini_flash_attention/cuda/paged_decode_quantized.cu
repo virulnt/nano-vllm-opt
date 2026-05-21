@@ -1,42 +1,11 @@
-// 原生 CUDA 融合量化（INT8）paged decode attention —— v1（T9，迁移 spec §3.6）。
 //
-// v1 冻结的工作点（其余组合在 host 侧显式 TORCH_CHECK 拒绝，不做静默降级或近似档位）：
-//   payload      int8（FP8 出本轮范围）
-//   Q dtype      FP16 / BF16
-//   head_dim     128
-//   num_q_heads  32
-//   num_kv_heads 8（GQA 4:1）
-//   block_size   16
-//
-// 线程映射（grid=(batch, num_q_heads)，block=128 线程=4 warp）：
-//   每线程持有 head_dim 的 4 个 lane（lane_id*4 .. lane_id*4+3），一次 int32 读入 4 个 int8；
-//   每 warp 覆盖一个 token 的完整 head_dim（32 线程 × 4 元素 = 128）；
-//   4 个 warp 各自沿交错的 token 子集独立跑在线 softmax（warp w 取 token w, w+4, w+8, ...），
-//   循环体内没有 __syncthreads——warp 内的 q·k 归约用 __shfl_xor_sync（5 步 XOR），
-//   PV 累加是 lane 并行、不需要跨 lane 归约。循环结束后做一次 CTA 内四路 LSE 归并
-//   （数学与 paged_decode_quantized_merge.py 的 Triton 归并核一致，见该文件），
-//   只由 warp 0 写出最终结果（其余 warp 只参与 shared memory 同步，避免 4 个 warp
-//   对同一输出地址做冗余写）。
-//
-// 空哨兵与 T6/T3+T7 同款有限值 -1e38（不是 -inf）：某 warp 在其 token 子集为空时
-// （context_len < 该 warp 的起始 token 序号）保持 m=-1e38, l=0, acc=0，归并时对
-// 全空 batch 行正确收敛到输出 0，不产生 NaN。
-//
-// scale folding 沿用已验证的数学（前置 spec §2.6）：
-//   Q·(s_k K_int8) = s_k (Q·K_int8)   —— K 侧折叠到点积之后
-//   P·(s_v V_int8) = (P·s_v)·V_int8   —— V 侧折叠进概率权重
-//
-// v1 不追 Triton 的延迟，只要求数值正确、可 CUDA graph 捕获、访存效率可解释
-// （global load efficiency / L2 命中率 / DRAM 吞吐 / 寄存器数 / 占用率 / warp
-// stall 分布，由 benchmark 侧的 profile 采集，见迁移 spec §3.6.3 结尾）。
+// 固定 FP16/BF16 Q、D=128、GQA 32:8、page=16；其它组合显式拒绝。grid=(batch,q_head)，
+// 四个 warp 交错扫描 token：每 lane 读取 4 个 int8，warp 内完成 QK 归约与 online softmax，
+// 最后由 warp 0 合并四路 LSE。K scale 在 QK 后折叠，V scale 折叠进概率权重；空子序列用
+// 有限 -1e38 哨兵收敛到零输出。该 V1 关注可审查的量化语义和 graph capture，不作延迟承诺。
 
-#include "paged_decode_quantized.cuh"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
-#include <cstdint>
 
 namespace mfa_quant {
 
@@ -99,7 +68,6 @@ __global__ void paged_decode_quantized_kernel(
                               static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
         int32_t k_packed = *reinterpret_cast<const int32_t*>(k_ptr);
         int8_t k_i8[kElemsPerThread];
-        *reinterpret_cast<int32_t*>(k_i8) = k_packed;
 
         float partial = 0.0f;
 #pragma unroll
@@ -136,7 +104,6 @@ __global__ void paged_decode_quantized_kernel(
                               static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
         int32_t v_packed = *reinterpret_cast<const int32_t*>(v_ptr);
         int8_t v_i8[kElemsPerThread];
-        *reinterpret_cast<int32_t*>(v_i8) = v_packed;
 
         float v_scale = 0.0f;
         if (lane_id == 0) {

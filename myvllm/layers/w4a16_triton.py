@@ -14,9 +14,6 @@ import triton.language as tl
 __all__ = ["w4a16_gemm"]
 
 
-# The largest candidate tile has BLOCK_M=64. Above 128 rows the autotuner
-# does not need finer M distinctions, so use the same bounded key policy as
-# the production W8A8 GEMM path.
 _M_BUCKET_CAP = 128
 
 
@@ -24,8 +21,6 @@ def _m_bucket(m: int) -> int:
     return min(1 << max(0, m - 1).bit_length(), _M_BUCKET_CAP) if m > 1 else 1
 
 
-# Backend variants are gone, but this fixed path retains the established tile set;
-# Triton's runtime autotuner selects one configuration for each bounded shape key.
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64}, num_warps=4, num_stages=3),

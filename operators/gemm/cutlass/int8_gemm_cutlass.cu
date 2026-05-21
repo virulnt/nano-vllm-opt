@@ -27,15 +27,7 @@
 // 的规范选择（见 default_gemm_configuration.h 里 Sm75/Sm80 的 int8 特化），与"数值
 // 是否饱和"无关，只是 CUTLASS 用来挑选对应 s8 mma 指令变体的 tag。
 
-#include "cutlass/cutlass.h"
-#include "cutlass/gemm/gemm.h"
-#include "cutlass/gemm/kernel/default_gemm_universal_with_visitor.h"
-#include "cutlass/gemm/device/gemm_universal_adapter.h"
-#include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
 namespace nano_gemm_cutlass {
 
@@ -141,13 +133,7 @@ void run_int8_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a
 
     typename Op::Arguments arguments(
         cutlass::gemm::GemmUniversalMode::kGemm, problem_size,
-        /*batch_count=*/1, callback_args,
         a.data_ptr<int8_t>(), b.data_ptr<int8_t>(),
-        /*ptr_C=*/nullptr, /*ptr_D=*/nullptr,
-        /*batch_stride_A=*/int64_t(M) * K, /*batch_stride_B=*/int64_t(N) * K,
-        /*batch_stride_C=*/0, /*batch_stride_D=*/0,
-        /*stride_a=*/a.stride(0), /*stride_b=*/b.stride(0),
-        /*stride_c=*/0, /*stride_d=*/0);
 
     Op op;
     TORCH_CHECK(Op::can_implement(arguments) == cutlass::Status::kSuccess,
@@ -238,7 +224,6 @@ at::Tensor int8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
 
 // operators.gemm.cutlass 的 PyTorch extension 绑定。
 
-#include <torch/extension.h>
 
 namespace nano_gemm_cutlass {
 

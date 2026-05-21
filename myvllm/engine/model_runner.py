@@ -309,7 +309,6 @@ class ModelRunner:
         )
         config.num_kvcache_blocks = (
             int(total * config.gpu_memory_utilization - used - peak + current)
-            // block_bytes
         )
         assert config.num_kvcache_blocks > 0
         payload, scale_cache, score_sum = build_kv_cache(

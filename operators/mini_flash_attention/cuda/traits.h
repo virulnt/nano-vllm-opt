@@ -1,10 +1,5 @@
 #pragma once
 
-#include <cute/tensor.hpp>
-#include <cute/layout.hpp>
-#include <cute/swizzle.hpp>
-#include <cute/arch/mma_sm80.hpp>
-#include <bit>
 
 namespace mfa {
 
@@ -30,19 +25,18 @@ struct ForwardKernelTraits {
     static constexpr int kBlockN = kBlockN_;
     static constexpr int kHeadDim = kHeadDim_;
     static_assert(kHeadDim % 32 == 0);
-    static_assert(kBlockM == kNWarps * 16); // each warp handles 16 rows
+    static_assert(kBlockM == kNWarps * 16); // 每个 warp 处理 16 行
 
 
-    // Swizzle<BBits, MBase, SShift>
-    // Choose swizzle pattern based on head dimension to optimize shared memory access
-    // and avoid bank conflicts. The swizzle should match the row size in bytes.
+    // Swizzle<BBits, MBase, SShift>. 按 head_dim 对应的行字节数选模式,
+    // 使 shared memory 访问避免 bank conflict.
     using SmemSwizzle = std::conditional_t<
         kHeadDim <= 64,
-        cute::Swizzle<3, 3, 3>,    // For head_dim=32,64: row size = 64-128 bytes
+        cute::Swizzle<3, 3, 3>,    // head_dim=32,64: 行宽 64-128 bytes
         std::conditional_t<
             kHeadDim == 128,
-            cute::Swizzle<3, 3, 4>,  // For head_dim=128: row size = 256 bytes
-            cute::Swizzle<3, 3, 5>   // For head_dim>=256: row size >= 512 bytes
+            cute::Swizzle<3, 3, 4>,  // head_dim=128: 行宽 256 bytes
+            cute::Swizzle<3, 3, 5>   // head_dim>=256: 行宽至少 512 bytes
         >
     >;
 };

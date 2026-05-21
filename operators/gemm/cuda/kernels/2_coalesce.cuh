@@ -13,7 +13,6 @@
 // 我们因为 B 是 [N,K] 而非 [K,N]，B 的读取模式与上游不同（上游读 B 的一行、
 // 我们读 B 的一列），所以本级的收益主要来自 C 的写回与 A 的广播。
 
-#include "../common.cuh"
 
 namespace nano_gemm {
 

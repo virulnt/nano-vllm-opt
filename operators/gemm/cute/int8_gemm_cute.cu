@@ -11,13 +11,7 @@
 // per-token/per-channel scale 后写输出。launch 使用 PyTorch 当前 stream、无 host
 // 同步，因此 extension 构建完成后可 CUDA graph capture。
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
-#include <cute/arch/mma_sm80.hpp>
-#include <cute/atom/mma_traits.hpp>
-#include <cute/tensor.hpp>
 
 namespace nano_gemm_cute {
 namespace {
@@ -29,6 +23,10 @@ constexpr int kTileN = 64;
 constexpr int kTileK = 64;
 constexpr int kThreads = 128;
 
+// CuTe IMMA V1：一个 128-thread CTA 计算一个对齐的 64x64 输出 tile，K 方向每轮消费 64 个 int8。
+// A [M,K] 与 B [N,K] 均按行主序送入 TN MMA；int32 累加器保留在寄存器，避免中间结果落 HBM。
+// 每轮先将 register staging 写入 shared memory，再由所有 MMA 消费；双 barrier 保护该缓冲复用。
+// wrapper 已拒绝尾块，因此 kernel 不做 mask，tile 内全部线程和元素均有效。
 template <typename Output>
 __global__ __launch_bounds__(kThreads) void int8_gemm_cute_kernel(
     const Element* a,             // [M, K], row-major
@@ -44,7 +42,6 @@ __global__ __launch_bounds__(kThreads) void int8_gemm_cute_kernel(
     int64_t stride_cm) {
     using namespace cute;
 
-    // The wrapper enforces exact 64x64x64 tiling, so all local_tile/copy accesses are in-bounds.
     const auto shape_mnk = make_shape(m, n, k);                         // (M,N,K)
     const auto cta_tiler = make_shape(Int<kTileM>{}, Int<kTileN>{}, Int<kTileK>{});
     const auto stride_a = make_stride(stride_am, Int<1>{});             // (M,K), row-major
@@ -62,8 +59,6 @@ __global__ __launch_bounds__(kThreads) void int8_gemm_cute_kernel(
     Tensor mCoord = make_identity_tensor(select<0, 1>(shape_mnk));
     Tensor gCoord = local_tile(mCoord, cta_tiler, cta_coord, Step<_1, _1, X>{});
 
-    // The logical shared layouts preserve K-contiguous rows; CuTe's MMA partition maps them to
-    // the SM89 register layout defined by mma_traits_sm89.hpp.
     const auto sA_layout = make_layout(make_shape(Int<kTileM>{}, Int<kTileK>{}), GenRowMajor{});
     const auto sB_layout = make_layout(make_shape(Int<kTileN>{}, Int<kTileK>{}), GenRowMajor{});
     __shared__ Element smem_a[cosize_v<decltype(sA_layout)>];
@@ -71,8 +66,6 @@ __global__ __launch_bounds__(kThreads) void int8_gemm_cute_kernel(
     Tensor sA = make_tensor(make_smem_ptr(smem_a), sA_layout);
     Tensor sB = make_tensor(make_smem_ptr(smem_b), sB_layout);
 
-    // Scalar CopyAtom is intentional in this correctness/study backend: it accepts any valid
-    // row stride without introducing an additional vector-alignment ABI beyond the CuTe tile.
     const auto copy_a = make_tiled_copy(
         Copy_Atom<UniversalCopy<Element>, Element>{},
         Layout<Shape<_32, _4>>{},
@@ -100,23 +93,26 @@ __global__ __launch_bounds__(kThreads) void int8_gemm_cute_kernel(
     auto tCrC = thr_mma.make_fragment_C(tCgC);                         // int32 accumulator fragment
     clear(tCrC);
 
+    // 阶段 1: 预取首个 K tile 到寄存器 staging。
     copy(copy_a, tAgA(_, _, _, 0), tArA);
     copy(copy_b, tBgB(_, _, _, 0), tBrB);
     const int k_tiles = size<3>(tAgA);
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
+        // 阶段 2: 上一轮 MMA 已结束后才能覆盖 shared-memory tile。
         __syncthreads();
         copy(tArA, tAsA);
         copy(tBrB, tBsB);
+        // 阶段 3: 所有 producer 写完 A/B tile 后，MMA 才能读取完整 shared-memory 操作数。
         __syncthreads();
 
         const int next_tile = k_tile + 1 < k_tiles ? k_tile + 1 : k_tile;
+        // 阶段 4: 在当前 tile 的 MMA 期间预取下一 tile，供下一轮写入 shared memory。
         copy(copy_a, tAgA(_, _, _, next_tile), tArA);
         copy(copy_b, tBgB(_, _, _, next_tile), tBrB);
         gemm(mma, tCsA, tCsB, tCrC);
     }
 
-    // The local identity tile preserves each accumulator element's global (M,N) coordinate;
-    // scale loads are therefore fused at fragment granularity instead of requiring a second kernel.
+    // 阶段 5: 以每个 accumulator fragment 的 (M,N) 坐标取 scale 并完成 FP32 反量化写回。
     auto tCc = thr_mma.partition_C(gCoord);
     CUTE_UNROLL
     for (int idx = 0; idx < size(tCrC); ++idx) {
@@ -149,14 +145,14 @@ void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_
 
 }  // namespace
 
-/// \brief Direct CuTe SM80+ int8 IMMA GEMM with fused FP32 per-row/per-channel dequantization.
-/// \param a [M,K] CUDA int8, K-contiguous and M/K divisible by 64.
-/// \param b [N,K] CUDA int8 linear-weight layout, K-contiguous and N/K divisible by 64.
-/// \param a_scale [M] contiguous CUDA float32 per-token scale.
-/// \param b_scale [N] contiguous CUDA float32 per-output-channel scale.
-/// \param out_dtype fp16 or bf16.
-/// \return [M,N] CUDA output on the caller's current stream.
-/// \throws TORCH_CHECK on invalid device, dtype, layout, or the fixed v1 64x64x64 tile contract.
+/// \brief 在当前 CUDA stream 上运行的 CuTe SM80+ INT8 IMMA GEMM，融合 FP32 逐行/逐列反量化。
+/// \param a [M,K] CUDA int8，K 维连续，M/K 必须是 64 的倍数。
+/// \param b [N,K] CUDA int8 的线性权重布局，K 维连续，N/K 必须是 64 的倍数。
+/// \param a_scale [M] 连续 CUDA float32 per-token scale。
+/// \param b_scale [N] 连续 CUDA float32 per-output-channel scale。
+/// \param out_dtype 输出类型，限 fp16 或 bf16。
+/// \return 新分配的 [M,N] CUDA 输出；不原地修改输入，可被 CUDA graph 捕获。
+/// \throws device、dtype、layout 或固定 64x64x64 tile 契约不合法时由 TORCH_CHECK 报错。
 at::Tensor int8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
                           const at::Tensor& b_scale, at::ScalarType out_dtype) {
     const at::cuda::CUDAGuard guard(a.device());
@@ -193,7 +189,6 @@ at::Tensor int8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Te
 
 // operators.gemm.cute 的 PyTorch extension 绑定。
 
-#include <torch/extension.h>
 
 namespace nano_gemm_cute {
 

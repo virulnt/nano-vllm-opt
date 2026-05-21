@@ -1,15 +1,74 @@
 ---
-title: 性能测试
-status: maintained
+type: 性能分析方法
+title: 算子、引擎与端到端性能分析
+description: 说明 nano-vllm-opt 可执行性能工具的三层测量口径、TTFT/TPOT/吞吐/峰值显存归属、结果清单与从局部算子到端到端结论的归因要求。
+tags: [profiling, benchmark, latency, throughput, memory]
+openwiki:
+  roles: [operations, testing, workflow]
+  change_kinds: [performance, measurement]
+  source_paths: [tests/benchmarks/bench_serving.py, tests/benchmarks/perf_matrix.py, tests/benchmarks/steploop.py, tests/benchmarks/protocol.py]
+  symbols: [run_with_latency, RunLatency, op_serving_cell, op_perf, write_result_document, RunManifest]
+  test_paths: [tests/benchmarks/test_bench_serving.py, tests/benchmarks/test_perf_matrix.py, tests/benchmarks/test_steploop.py, tests/benchmarks/test_protocol.py]
+  invariants: [算子微基准不能直接外推为端到端收益。, 正式结果必须带运行身份和数据指纹并由端到端测量确认。, TTFT 和 TPOT 属于请求或引擎层观测，不是单 kernel 指标。]
+  validation_commands: [uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_perf_matrix.py tests/benchmarks/test_steploop.py tests/benchmarks/test_protocol.py -q]
 ---
 
-# 性能测试
+# 算子、引擎与端到端性能分析
 
-benchmark 辅助模块和对应测试统一位于 `tests/benchmarks/`，只通过 pytest 运行：
+性能分析必须沿 **算子 → 引擎 → 端到端** 三层闭环。算子本地 `operators/*/test.py`（含计时报告）、`tests/benchmarks/` 与 `results/` 的职责不同：前两者生成局部或当前工作树证据，`results/` 保存已完成实验的报告快照。任何“更快”“更省显存”的公开结论都必须指向 `results/` 中具有明确环境和路径边界的实测，不能从微基准、正确性测试或容量公式直接推出。
 
-```bash
-uv run pytest tests/benchmarks -q
+```mermaid
+flowchart LR
+    Op["算子层：kernel 延迟与硬件效率"] --> Attr["引擎层：批次、调度与 KV 归因"]
+    Attr --> E2E["端到端：TTFT、TPOT、吞吐与峰值显存"]
+    E2E --> Gate["质量门禁与结果清单"]
+    Gate --> Claim["可发布的性能结论"]
 ```
 
-仓库根不提供独立 benchmark 入口。历史测量数字见 `results/`；它们是只读快照，不能用
-当前工作树重跑或外推为当前性能结论。
+图示给出性能主张的最短证据链；任一中间层缺失时只能报告探索性观测。
+
+## 三层测量口径
+
+| 层级 | 应测内容 | 主要入口 | 不能回答的问题 |
+|---|---|---|---|
+| 算子 | kernel latency、有效内存带宽、occupancy、launch/autotune overhead；固定 dtype、shape、layout 和 backend | 各算子族 `test.py` 的计时报告、`tests/benchmarks/kv_*_kernel_bench.py`、`int8_gemv_bandwidth.py`、`fp8_gemm_attribution.py` | 不能回答混合批、prefix hit、抢占后的 TTFT/TPOT，也不能证明真实 consumer 采用该 kernel |
+| 引擎 | batch composition、KV 容量、`Scheduler` 行为、cache hit/eviction、抢占次数、实际 backend 接线 | `tests/benchmarks/perf_matrix.py`、`prefix_ttft.py`、`eviction_*`、`kv_engine_scan.py`；结合[引擎执行](../architecture/engine.md)和[分页 KV](../architecture/kv-cache.md) | 不能仅凭单步归因宣称用户端吞吐或服务 SLO 改善 |
+| 端到端 | TTFT、ITL/TPOT、输出吞吐、峰值 GPU 显存、成功并发与失败边界 | `tests/benchmarks/bench_serving.py`；其 `op_serving_cell()` 每格独立进程构建 `LLM` | 不能脱离数据、模型工件、warmup、重复次数和质量门禁跨报告比较 |
+
+`bench_serving.py` 的并发阶梯同时记录 KV bytes/token、池容量、最大 forward 序列数和 preemption，因此“请求完成”不自动等于“同时驻留”。`perf_matrix.py` 按上下文长度和量化组合记录容量、峰值显存、TTFT 与稳态 TPOT；失败状态区分真实 CUDA OOM 与调度容量断言，不能全部渲染成 OOM。
+
+## 延迟与吞吐定义
+
+`tests/benchmarks/steploop.py` 的 `run_with_latency()` 直接驱动 `LLMEngine.add_request()`/`step()`，弥补 `generate()` 只能提供整批墙钟的限制：
+
+- **TTFT**：请求提交到首个输出 token 的时间，属于引擎/端到端指标；受 prefill、排队、批组成和前缀命中影响。
+- **ITL/TPOT**：相邻输出 token 的间隔。一步若由投机解码产生多个 token，当前口径将其均匀分配在该 step 的时间区间；这是测量约定，不是逐 token 设备时间戳。
+- **稳态 TPOT**：只保留全部序列已产出首 token 后、且该 step 未混入其他序列 prefill 的间隔，避免把新请求 prefill 成本误算为 decode 成本。
+- **吞吐**：`output_tok_s = output_tokens / wall_s`，分母包含 prefill；不能和只测 decode kernel 的 tokens/s 混用。
+- **峰值显存**：端到端格在预热后调用 `torch.cuda.reset_peak_memory_stats()` 再测；KV 容量还需同时记录预算分子、环境占用和块数，避免把环境漂移误当量化收益。
+
+W8A8 eager 基准必须先由 `warmup_shapes()` 覆盖实际 prefill M 和 `1..batch` 的 decode M；否则首次 Triton autotune 会污染 TTFT/TPOT。正式部署的 CUDA graph 捕获边界与 eager 不同，二者结果必须标明 `enforce_eager`，不得混算。
+
+## 结果身份与发布门槛
+
+`tests/benchmarks/protocol.py` 的 `write_result_document()` 将结果与同名 `.manifest.json` 成对原子写入。`RunManifest` 要求正式结果能回答 revision、GPU、驱动、Torch/Triton/CUDA 版本、seed、数据指纹、命令、warmup/repeats 和配置；缺字段的运行会降级为探索性结果。Markdown 报告应从结构化结果生成，而不是手工改数字。
+
+历史报告位于 `results/`，每份只在自身声明的模型、硬件、backend、样本和 revision 下成立。当前工作树虽然保留了可执行 benchmark 工具，但历史原始产物未必仍在，因此“工具可运行”不等于“历史数字可原样重现”。性能改动发布前还必须通过[质量评测门禁](evaluation.md)。
+
+## 变更导航与最小验证
+
+- 改延迟记账：从 `SeqRecorder.observe()`、`SeqRecorder.finalize()`、`RunLatency.summary()` 开始；聚焦 `tests/benchmarks/test_steploop.py`。
+- 改端到端 serving 指标或并发格：从 `op_serving_cell()`、`_ServingProbe`、`format_serving_table()` 开始；聚焦 `test_bench_serving.py`。
+- 改上下文/量化矩阵：从 `op_perf()`、`format_matrix()`、`format_budget_audit()` 开始；聚焦 `test_perf_matrix.py` 与 `test_kv_budget.py`。
+- 改结果 schema 或正式身份：从 `write_result_document()`、`RunManifest` 开始；聚焦 `test_protocol.py`。不要手改派生 Markdown。
+
+```bash
+# CPU：指标、表格、失败语义和 manifest 协议
+uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_perf_matrix.py tests/benchmarks/test_steploop.py tests/benchmarks/test_protocol.py -q
+
+# 条件性 GPU/模型：按目标入口的 --help 选择矩阵并显式给出结果路径
+uv run python -m tests.benchmarks.bench_serving --help
+uv run python -m tests.benchmarks.perf_matrix --help
+```
+
+不要默认执行整个 `tests/benchmarks`：其中包含模型、GPU、长上下文和多进程实验。只有当性能声明跨越相应层级时，才运行对应的算子基准、引擎归因格和端到端确认，并把结构化结果及 manifest 纳入 `results/`。

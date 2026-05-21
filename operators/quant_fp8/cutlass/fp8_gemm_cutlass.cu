@@ -10,15 +10,7 @@
 // 全部 launch 使用 PyTorch 当前 stream；workspace 是 stream-ordered tensor，因此在
 // extension 已构建后可用于 CUDA graph capture。
 
-#include "cutlass/cutlass.h"
-#include "cutlass/gemm/gemm.h"
-#include "cutlass/gemm/kernel/default_gemm_universal_with_visitor.h"
-#include "cutlass/gemm/device/gemm_universal_adapter.h"
-#include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
 namespace nano_quant_fp8_cutlass {
 namespace {
@@ -126,10 +118,8 @@ void run_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scal
 
     typename Gemm::Op::Arguments arguments(
         cutlass::gemm::GemmUniversalMode::kGemm, cutlass::gemm::GemmCoord(m, n, k),
-        /*batch_count=*/1, callback_args,
         reinterpret_cast<cutlass::float_e4m3_t*>(a.data_ptr<c10::Float8_e4m3fn>()),
         reinterpret_cast<cutlass::float_e4m3_t*>(b.data_ptr<c10::Float8_e4m3fn>()),
-        /*ptr_C=*/nullptr, /*ptr_D=*/nullptr,
         int64_t(m) * k, int64_t(n) * k, 0, 0,
         a.stride(0), b.stride(0), 0, 0);
 
@@ -189,7 +179,6 @@ at::Tensor fp8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b, const at::
 
 // operators.quant_fp8.cutlass 的 PyTorch extension 绑定。
 
-#include <torch/extension.h>
 
 namespace nano_quant_fp8_cutlass {
 

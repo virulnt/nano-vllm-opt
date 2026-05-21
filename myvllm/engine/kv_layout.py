@@ -86,11 +86,9 @@ def build_kv_cache(
         payload = torch.empty(*payload_shape, dtype=hf_config.dtype, device=device)
         return payload, None, None
     payload = torch.empty(
-        *payload_shape, dtype=payload_dtype(mode, hf_config.dtype), device=device
     )
     assert has_scale_cache(mode)
     scale_cache = torch.empty(
-        *payload_shape[:-1], dtype=torch.float32, device=device
     )
     score_sum = (
         torch.zeros(num_blocks, dtype=torch.float32, device=device)

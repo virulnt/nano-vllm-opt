@@ -70,7 +70,6 @@ def _varlen_prefill_kernel(
     # Q strides: (total_q, num_q_heads, head_dim)
     stride_qt, stride_qh, stride_qd,
     # K strides: PAGED=False → (total_k, num_kv_heads, head_dim)，stride_kb 传 0 不用
-    #            PAGED=True  → cache (num_blocks, block_size, num_kv_heads, head_dim)
     stride_kb, stride_kn, stride_kh, stride_kd,
     stride_vb, stride_vn, stride_vh, stride_vd,
     # Out strides: 同 Q

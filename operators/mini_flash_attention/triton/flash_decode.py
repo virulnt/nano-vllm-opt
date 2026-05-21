@@ -24,9 +24,7 @@ def _flash_decode_split_kernel(
     stride_kb, stride_kn, stride_kh, stride_kd,
     # V strides: same layout as K
     stride_vb, stride_vn, stride_vh, stride_vd,
-    # PartialOut strides: (batch, num_splits, num_q_heads, head_dim)
     stride_pob, stride_pos, stride_poh, stride_pod,
-    # PartialLse strides: (batch, num_splits, num_q_heads)
     stride_plb, stride_pls, stride_plh,
     # 运行时标量
     seq_len,
@@ -225,14 +223,10 @@ def flash_decode_triton(
         k.stride(0), k.stride(1), k.stride(2), k.stride(3),
         # V strides
         v.stride(0), v.stride(1), v.stride(2), v.stride(3),
-        # PartialOut strides
         partial_out.stride(0), partial_out.stride(1),
         partial_out.stride(2), partial_out.stride(3),
-        # PartialLse strides
         partial_lse.stride(0), partial_lse.stride(1), partial_lse.stride(2),
-        # Scalars
         seq_len, kv_per_split, num_kv_heads, num_q_heads, scale,
-        # Constexpr
         BLOCK_N=64,
         HEAD_DIM=head_dim,
     )
@@ -252,12 +246,9 @@ def _paged_flash_decode_split_kernel(
     BlockTable_ptr, ContextLens_ptr,
     # Q strides: (batch, num_q_heads, head_dim)
     stride_qb, stride_qh, stride_qd,
-    # cache strides: (num_blocks, block_size, num_kv_heads, head_dim)
     stride_kb, stride_kn, stride_kh, stride_kd,
     stride_vb, stride_vn, stride_vh, stride_vd,
-    # PartialOut strides: (batch, num_splits, num_q_heads, head_dim)
     stride_pob, stride_pos, stride_poh, stride_pod,
-    # PartialLse strides: (batch, num_splits, num_q_heads)
     stride_plb, stride_pls, stride_plh,
     # block table 行 stride
     stride_btb,

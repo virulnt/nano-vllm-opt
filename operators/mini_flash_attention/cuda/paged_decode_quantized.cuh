@@ -8,8 +8,6 @@
 // CuTe 的 cp.async 通道按 Element（half）类型走，INT8 payload 需要先反量化才能
 // 进管线，会打断它赖以工作的流水线设计。
 
-#include <cstdint>
-#include <cuda_runtime.h>
 
 namespace mfa_quant {
 

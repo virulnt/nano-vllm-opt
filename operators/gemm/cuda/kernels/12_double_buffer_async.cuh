@@ -25,11 +25,7 @@
 // 已知瓶颈：本级的收益是否兑现取决于异步拷贝引擎在具体 SM 架构上的实际吞吐，
 //   README 记录过上游在 A6000 上 v12 反而慢于 v10/v11，因此不预设这一级一定更快。
 
-#include "../common.cuh"
-#include "warptile.cuh"
 
-#include <cooperative_groups.h>
-#include <cuda/barrier>
 
 namespace nano_gemm {
 
@@ -97,7 +93,6 @@ __global__ __launch_bounds__(NUM_THREADS) void int8_gemm_v12_double_buffer_async
             if (r < M && k + 4 <= K && aligned) {
                 cuda::memcpy_async(dst, src, cuda::aligned_size_t<4>(4), bar);
             } else {
-                *dst = (r < M) ? pack_int8x4(A + static_cast<int64_t>(r) * lda, k, K) : 0;
             }
         }
 #pragma unroll
@@ -109,7 +104,6 @@ __global__ __launch_bounds__(NUM_THREADS) void int8_gemm_v12_double_buffer_async
             if (r < N && k + 4 <= K && aligned) {
                 cuda::memcpy_async(dst, src, cuda::aligned_size_t<4>(4), bar);
             } else {
-                *dst = (r < N) ? pack_int8x4(B + static_cast<int64_t>(r) * ldb, k, K) : 0;
             }
         }
     };

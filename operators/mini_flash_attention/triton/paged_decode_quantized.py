@@ -232,8 +232,6 @@ def paged_decode_quantized(
     if scale is None:
         scale = head_dim**-0.5
 
-    # Never derive this from context_lens.max().item(): that would synchronize
-    # every layer and is illegal while CUDA graph capture is active.
     if num_splits is None:
         num_splits = (
             auto_quantized_decode_num_splits(max_context_len, num_q_heads, batch)

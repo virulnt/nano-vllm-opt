@@ -5,11 +5,6 @@
 // 只能显式选择，不能回退到本模板。
 #pragma once
 
-#include "flash.h"
-#include "utils.cuh"
-#include <cute/tensor.hpp>
-#include <cute/arch/copy_sm90.hpp>
-#include <cuda/std/limits>
 
 using namespace cute;
 
@@ -24,13 +19,13 @@ class Context {
 
     __device__ Context(const ForwardParams& params, const int batch_idx, const int head_idx, const int block_m_idx) {
         if constexpr (KernelTraits::is_varlen) {
-            // Variable-length mode
+            // varlen 路径通过 prefix sum 定位当前序列.
             q_row_offset = params.cu_seqlens_q[batch_idx];
             k_row_offset = params.cu_seqlens_k[batch_idx];
             actual_seqlen_q = params.cu_seqlens_q[batch_idx + 1] - q_row_offset;
             actual_seqlen_k = params.cu_seqlens_k[batch_idx + 1] - k_row_offset;
         } else {
-            // Fixed-length mode
+            // 定长路径从 batch 内起点读取.
             q_row_offset = 0;
             k_row_offset = 0;
             actual_seqlen_q = params.seqlen_q;
@@ -41,7 +36,7 @@ class Context {
     __device__ Element* get_q_gmem_ptr(const ForwardParams& params, int batch_idx, int head_idx, int block_m_idx) const {
         size_t offset;
         if constexpr (KernelTraits::is_varlen) {
-            // In varlen mode, data is [total_tokens, heads, dim]
+            // varlen 数据布局为 [total_tokens, heads, dim].
             offset = (q_row_offset + block_m_idx * KernelTraits::kBlockM) * params.q_row_stride
                    + head_idx * params.q_head_stride;
         } else {
@@ -66,7 +61,6 @@ class Context {
                    + kv_head_idx * params.k_head_stride;
             }
         } else {
-            // Standard fixed-length mode
             offset = batch_idx * params.k_batch_stride + kv_head_idx * params.k_head_stride
                     + block_n_idx * KernelTraits::kBlockN * params.k_row_stride;
         }
@@ -84,12 +78,11 @@ class Context {
                 offset = block_table_ptr[block_table_idx] * params.v_cache_block_stride + block_table_offset * params.v_row_stride
                     + kv_head_idx * params.v_head_stride;
             } else {
-                // In varlen mode, data is [total_tokens, kv_heads, dim]
+                // varlen K/V 布局为 [total_tokens, kv_heads, dim].
                 offset = (k_row_offset + block_n_idx * KernelTraits::kBlockN) * params.v_row_stride
                    + kv_head_idx * params.v_head_stride;
             }
         } else {
-            // Standard fixed-length mode
             offset = batch_idx * params.v_batch_stride + kv_head_idx * params.v_head_stride
                     + block_n_idx * KernelTraits::kBlockN * params.v_row_stride;
         }
@@ -150,7 +143,6 @@ class Query {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
-            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -208,7 +200,6 @@ class Key {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
-            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -268,7 +259,6 @@ struct Value {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
-            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -304,21 +294,20 @@ class Score {
  public:
     using ElementAccum = KernelTraits::ElementAccum;
 
-    // the MMA tile size
+    // MMA tile 固定为 16x8x16.
     static constexpr int MMA_m = 16;
     static constexpr int MMA_n = 8;
     static constexpr int MMA_k = 16;
 
-    // tiles in M, N, K dimensions
+    // M/N/K 方向的 tile 数由 kernel trait 固定.
     static constexpr int m_tiles = KernelTraits::kBlockM / MMA_m;
     static constexpr int n_tiles = KernelTraits::kBlockN / MMA_n;
     static constexpr int k_tiles = KernelTraits::kHeadDim / MMA_k;
     static_assert(m_tiles == KernelTraits::kNWarps, "m_tiles must equal to kNWarps");
     static_assert(KernelTraits::kBlockN % MMA_n == 0, "BlockN must be multiple of MMA_n");
 
-    // for every tile in C, each thread has to save 4 float values
-    using ScoreTensorLayout = Layout<Shape<Int<n_tiles>, _4>, Stride<_4, _1>>;
-    using ScoreTensor = decltype(cute::make_tensor<ElementAccum>(ScoreTensorLayout{}));
+    // 每线程为每个 C tile 保留 4 个 FP32 累加值.
+    using ScoreTensorLayout = Layout<Shape<Int<n_tiles>, _4>, Stride<_4, _1>>;    using ScoreTensor = decltype(cute::make_tensor<ElementAccum>(ScoreTensorLayout{}));
 
     __device__ Score(const Query<KernelTraits>& query, const Key<KernelTraits>& key) {
         score_ = cute::make_tensor<ElementAccum>(ScoreTensorLayout{});
@@ -340,19 +329,17 @@ class Score {
                 uint32_t a0, a1, a2, a3;
                 uint32_t b0, b1;
 
-                // the address within 16x16 tile of A matrix
                 const int a_row = m_smem_idx + (lane % 16);
                 const int a_col = k_smem_idx + (lane / 16) * 8;
                 const auto a_addr = reinterpret_cast<const uint128_t*>(&query.smem(a_row, a_col));
                 cute::SM75_U32x4_LDSM_N::copy(*a_addr, a0, a1, a2, a3);
 
-                // the address within 16x8 tile of B matrix
                 const int b_row = n_smem_idx + (lane % 8);
                 const int b_col = k_smem_idx + (lane / 8) * 8;
                 const auto b_addr = reinterpret_cast<const uint128_t*>(&key.smem(b_row, b_col));
                 cute::SM75_U32x2_LDSM_N::copy(*b_addr, b0, b1);
 
-                // Perform MMA operation
+                // 阶段 1: 对当前 Q/K fragment 执行 MMA.
                 // clang-format off
                 KernelTraits::MMA::fma( 
                     c0, c1, c2, c3,
@@ -371,7 +358,7 @@ class Score {
 
     template<typename Tensor0>
     __device__ void compute_row_max(Tensor0& row_max) const {
-        // each thread compute local max for row 0 and row 8 in a 16x8 block
+        // 每线程为 16x8 tile 的第 0/8 行计算局部最大值.
         ElementAccum row_0_max = cuda::std::numeric_limits<ElementAccum>::min();
         ElementAccum row_1_max = cuda::std::numeric_limits<ElementAccum>::min();
         for (int n = 0; n < size<0>(score_); n++) {
@@ -407,25 +394,18 @@ class Score {
         const int warp_idx = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         
-        // Each thread handles 2 rows (row and row+8) in a 16x8 tile
         const int m_base = row_offset + warp_idx * MMA_m;
         
         for (int n = 0; n < n_tiles; n++) {
             const int n_base = col_offset + n * MMA_n;
             
-            // For each of the 4 elements this thread owns in the tile
-            // Elements (0,1) are for row m_base + (lane/4)
-            // Elements (2,3) are for row m_base + (lane/4) + 8
             
             int row_0 = m_base + (lane / 4) + causal_offset;
             int row_1 = m_base + (lane / 4) + 8 + causal_offset;
             
-            // Each element covers 2 columns
             int col_0 = n_base + (lane % 4) * 2;
             int col_1 = col_0 + 1;
             
-            // Apply unified mask
-            // Unified mask: check causal condition OR seqlen condition
             if ((is_causal && col_0 > row_0) || col_0 >= seqlen_k) score_(n, 0) = -INFINITY;
             if ((is_causal && col_1 > row_0) || col_1 >= seqlen_k) score_(n, 1) = -INFINITY;
             if ((is_causal && col_0 > row_1) || col_0 >= seqlen_k) score_(n, 2) = -INFINITY;
@@ -442,11 +422,11 @@ class Softmax {
  public:
     using ElementAccum = typename KernelTraits::ElementAccum;
 
-    // in 16x8 block, each thread handle `row` and `row + 8`
+    // 16x8 tile 中每线程处理 `row` 与 `row + 8`.
     using RowMaxTensorLayout = Layout<Shape<_2>, Stride<_1>>;
     using RowMaxTensor = decltype(cute::make_tensor<ElementAccum>(RowMaxTensorLayout{}));
 
-    // exp(old_max - new_max)
+    // online softmax 的 exp(old_max - new_max) 校正因子.
     using RescaleTensorLayout = RowMaxTensorLayout;
     using RescaleTensor = decltype(cute::make_tensor<ElementAccum>(RescaleTensorLayout{}));
 
@@ -463,11 +443,11 @@ class Softmax {
     }
 
     __device__ void update(Score<KernelTraits>& score, float softmax_scale_log2) {
-        // compute max per row
+        // 阶段 1: 归约当前 tile 的逐行最大值.
         auto new_row_max = cute::make_tensor<ElementAccum>(RowMaxTensorLayout{});
         score.compute_row_max(new_row_max);
 
-        // for subsequent blocks, compute rescale factors
+        // 阶段 2: 对已有累加状态计算重标定系数.
         #pragma unroll
         for (int i = 0; i < size<0>(row_max_); i++) {
             ElementAccum new_max = max(new_row_max(i), row_max_(i));
@@ -475,7 +455,7 @@ class Softmax {
             row_max_(i) = new_max;
         }
 
-        // exponentiate the scores with updated row_max
+        // 阶段 3: 用更新后的 row_max 指数化 score.
         float sum_0 = 0.0f, sum_1 = 0.0f;
         const float max_scaled_0 = row_max_(0) * softmax_scale_log2;
         const float max_scaled_1 = row_max_(1) * softmax_scale_log2;
@@ -490,13 +470,13 @@ class Softmax {
             sum_1 += score(n, 2) + score(n, 3);
         }
 
-        // update exp sum with rescaling
+        // 阶段 4: 合并重标定后的 exp sum.
         expsum_(0) = __fmaf_rn(expsum_(0), rescale_(0), sum_0);
         expsum_(1) = __fmaf_rn(expsum_(1), rescale_(1), sum_1);
     }
 
     __device__ void reduce_sum_expsum() {
-        // final reduction across rows
+        // 收尾: 归约两行的 exp sum.
         expsum_(0) = warp_reduce_sum<ElementAccum, 4>(expsum_(0));
         expsum_(1) = warp_reduce_sum<ElementAccum, 4>(expsum_(1));
     }
@@ -533,7 +513,7 @@ struct Output {
     static constexpr int n_tiles = KernelTraits::kHeadDim / MMA_n;
     static constexpr int k_tiles = KernelTraits::kBlockN / MMA_k;
 
-    // each thread saves 4 elements per tile
+    // 每线程为每个 tile 保留 4 个寄存器元素.
     using RmemLayout = Layout<Shape<Int<n_tiles>, _4>, Stride<_4, _1>>;
     using RmemTensor = decltype(cute::make_tensor<ElementAccum>(RmemLayout{}));
 
@@ -611,7 +591,7 @@ struct Output {
 
     template<typename Tensor>
     __device__ void normalize(const Tensor& expsum) {
-        // normalize with 1 / exp_sum
+        // 用 exp_sum 的倒数完成归一化.
         float sum0 = expsum(0);
         float sum1 = expsum(1);
         auto r0 = (sum0 == 0.0f || sum0 != sum0) ? 1.f : 1.f / sum0;
@@ -633,10 +613,8 @@ struct Output {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
-            // Check boundary: only write if within valid sequence length
             if ((block_row_offset + row) < max_row) {
-                // vectorize
-                *reinterpret_cast<uint4*>(&gmem_(row, col)) = *reinterpret_cast<uint4*>(&smem(row, col));
+                // 以 uint4 向量化写回.
             }
         }
     }
@@ -645,7 +623,7 @@ struct Output {
         int wrap_id = threadIdx.x / 32;
         int lane = threadIdx.x % 32;
 #if __CUDA_ARCH__ >= 900
-    // Use Hopper STSM when available; avoids cutlass guard failure on other archs.
+    // SM90 使用 STSM, 其它架构走下方通用写入路径.
         for (int n = 0; n < n_tiles; n++) {
             int row = wrap_id * MMA_m + lane;
             int col = n * MMA_n + 0;
@@ -655,16 +633,12 @@ struct Output {
             uint32_t a0, a1;
             if constexpr (std::is_same_v<Element, half_t>) {
                 float2 *f2 = reinterpret_cast<float2*>(&rmem_(n, 0));
-                *reinterpret_cast<half2*>(&a0) = __float22half2_rn(*f2);
 
                 f2 = reinterpret_cast<float2*>(&rmem_(n, 2));
-                *reinterpret_cast<half2*>(&a1) = __float22half2_rn(*f2);
             } else {
                 float2 *f2 = reinterpret_cast<float2*>(&rmem_(n, 0));
-                *reinterpret_cast<nv_bfloat162*>(&a0) = __float22bfloat162_rn(*f2);
 
                 f2 = reinterpret_cast<float2*>(&rmem_(n, 2));
-                *reinterpret_cast<nv_bfloat162*>(&a1) = __float22bfloat162_rn(*f2);
             }
             // SM90_U32x2_STSM_N::copy(a0, a1, *addr);
 
@@ -673,14 +647,13 @@ struct Output {
                             :: "r"(smem_int_ptr),
                             "r"(a0), "r"(a1));
         }
-#else
 
         for (int n = 0; n < n_tiles; n++) {
-            // the row and col within 16x8 tile of output matrix
+            // 输出 16x8 tile 内的行列坐标.
             int row = wrap_id * MMA_m + lane / 4;
             int col = n * MMA_n + (lane % 4) * 2;
 
-            // convert float to half/bfloat16 and store to shared memory
+            // 转成 half/bfloat16 后写入 shared memory.
             if constexpr (std::is_same_v<Element, half_t>) {
                 half2 *h2 = reinterpret_cast<half2*>(&smem(row, col));
                 float2 *f2 = reinterpret_cast<float2*>(&rmem_(n, 0));
@@ -699,7 +672,6 @@ struct Output {
                 *b2 = __float22bfloat162_rn(*f2);
             }
         }
-#endif
     }
 
     __forceinline__ __device__ const Element& smem(unsigned int row, unsigned int col) const {
@@ -721,6 +693,10 @@ struct Output {
 
 }
 
+// CuTe prefill 主核：一个 CTA 处理一个 (batch, head, Q tile)，Q tile 宽 kBlockM，K/V tile 宽 kBlockN。
+// Q、K、V 经 cp.async 搬入 shared memory；K/V 双缓冲让当前 tile 的 MMA 与下一次搬运重叠。
+// 在线 softmax 保持跨 K tile 的 (max, exp-sum) 状态，最后复用 Q 的 shared-memory 区写回输出。
+// 尾块由 score mask 处理；因果掩码需加 cached-prefix 的 causal_offset，不能按 Q tile 单独定位。
 template<typename KernelTraits>
 __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constant__ const ForwardParams params) {
     using Element = KernelTraits::Element;
@@ -738,7 +714,6 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         return;
     }
 
-    // init shared memory block tensors
     extern __shared__ char smem_data[];
     Element* smem_ptr = reinterpret_cast<Element*>(smem_data);
 
@@ -751,14 +726,10 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
     
     Output<KernelTraits> O(ctx, params, smem_ptr + 0); // reuse Q's smem
 
-    // softmax keep track of row max and exp sum
     Softmax<KernelTraits> softmax{};
 
-    // blocks in N dimension
     const int n_blocks = cute::ceil_div(ctx.actual_seqlen_k, kBlockN);
     
-    // Determine which K/V blocks to process
-    // For causal: only process blocks where some elements are not masked
     // 已缓存的前缀长度；fresh prefill 时为 0，prefix-hit / chunked prefill 时 > 0。
     const int causal_offset = ctx.actual_seqlen_k - ctx.actual_seqlen_q;
 
@@ -770,25 +741,24 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         : n_blocks;
 
 
+    // 阶段 1: 预取 Q 与首个 K tile，循环首轮等待 K 后即可开始 QK。
     Q.copy_gmem_to_smem(ctx);
     K.copy_gmem_to_smem(ctx, params, n_block_min);
     cute::cp_async_fence();
 
-
     for (int nbidx = n_block_min; nbidx < n_block_max; nbidx++) {
+        // 阶段 2: 等待 K tile 完成；barrier 使全部 warp 都看到完整的 Q/K shared-memory 数据。
         cute::cp_async_wait<0>();
-        __syncthreads();  // Ensure K is fully loaded before computing scores
+        __syncthreads();
 
+        // 阶段 3: QK 与 online softmax 计算期间预取同一 tile 的 V。
         V.copy_gmem_to_smem(ctx, params, nbidx);
         cute::cp_async_fence();
 
         Score<KernelTraits> score(Q, K);
 
-        // Apply unified mask (handles both seqlen and causal masks)
         const int col_offset = nbidx * kBlockN;
         
-        // Skip masking if entire block is within valid range
-        // This is common when seqlen_k is a multiple of kBlockN
         const bool need_mask = params.is_causal || (col_offset + kBlockN > ctx.actual_seqlen_k);
         
         if (need_mask) {
@@ -798,8 +768,9 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         
         softmax.update(score, params.softmax_scale_log2);
 
+        // 阶段 4: V tile 写入完成后才能被所有 warp 的 PV 累加消费。
         cute::cp_async_wait<0>();
-        __syncthreads();  // Ensure V is fully loaded before accumulation
+        __syncthreads();
 
         if (nbidx + 1 < n_block_max) {
             K.copy_gmem_to_smem(ctx, params, nbidx + 1);
@@ -813,11 +784,9 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
 
     O.normalize(softmax.expsum());
     
+    // 阶段 5: 各 warp 的寄存器输出先写入 shared memory，再在 CTA 内汇总并写回。
     O.copy_rmem_to_smem();
-
-    // Ensure all threads have written to shared memory before reading
-    __syncthreads();
-        
+    __syncthreads();  // 防止先完成的 warp 在其他 warp 写完输出前读取 shared-memory 分片。
     O.copy_smem_to_gmem(ctx);
 }
 

@@ -85,3 +85,11 @@ uv run pytest tests -q
 | `rules/tests.md` | 改 `tests/**` |
 | `rules/version-control.md` | 任何 VCS 操作前 |
 | `rules/tools.md` | 选择 MCP 或外部工具前 |
+
+<!-- OPENWIKI:START -->
+
+## OpenWiki
+
+See [AGENTS.md](AGENTS.md) for OpenWiki agent instructions.
+
+<!-- OPENWIKI:END -->

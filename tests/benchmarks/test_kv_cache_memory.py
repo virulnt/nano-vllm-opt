@@ -24,7 +24,6 @@ def test_report_decomposition_and_compression_ratio():
 
     # slots = 2(K/V) * 4 层 * 256 * 8 head = 16384；itemsize=2
     # fp16 = 16384*128*2 / 256 = 16384 B/token
-    # int8 payload = 16384*128 /256 = 8192；scale = 16384*2*2 /256 = 256
     # score = 4 / 256（每物理块 1 个 float32 驱逐分数）
     assert report["fp16_bytes_per_token"] == 16384
     assert report["int8_payload_bytes_per_token"] == 8192
