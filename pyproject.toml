@@ -6,11 +6,11 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 
 dependencies = [
-    "torch==2.8.0",
-    "transformers==5.12.1",
+    "torch==2.10.0",
+    "transformers==5.10.1",
     # 仅用于 benchmark/测试对比（flash_attn 对比后端与对照组），引擎默认 triton 后端不依赖。
-    # 官方针对 Python 3.12 + CUDA 12 + Torch 2.8 预编译的 wheel 包
-    "flash-attn @ https://ghfast.top/https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/flash_attn-2.8.3.post1+cu12torch2.8cxx11abiFalse-cp312-cp312-linux_x86_64.whl",
+    # 官方暂未提供 Torch 2.10 + CUDA 12 的 x86_64 wheel；该社区 wheel 的构建环境与项目一致。
+    "flash-attn @ https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
     "xxhash==3.7.0",
     # 2.2.6 而非更新版：GPTQModel 7.x 在 py<3.14 上硬钉 numpy==2.2.6（quant 附加依赖）
     "numpy==2.2.6",
@@ -25,7 +25,8 @@ dependencies = [
 # torchvision 是 GPTQModel 模型定义里的硬 import（internvl_chat），不装则 import 即崩。
 quant = [
     "gptqmodel==7.3.1",
-    "torchvision==0.23.0",
+    "torchvision==0.25.0",
+    "llmcompressor==0.12.0",
 ]
 serve = [
     "fastapi>=0.115",
