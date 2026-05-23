@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Qwen3-4B GPTQ W4A16 量化脚本（复用 GPTQModel）。
+"""Qwen3-4B GPTQ W4A16 量化脚本（llm-compressor）。
 
-复用 LLM-Quantization/GPTQModel 的量化算法产出 Marlin 友好的 W4A16 checkpoint，
-供 nano-vllm 以 quantization="w4a16" 加载。
+产出 ``compressed-tensors`` 标准 checkpoint，可由 vLLM 直接部署，也可由
+nano-vllm 以 ``quantization="w4a16"`` 加载。
 
-Marlin 友好配置：bits=4, group_size=128, sym=True, desc_act=False。
-（desc_act=False 让每组 scale 与列顺序对齐，Marlin 打包无需 act-order 重排。）
+Marlin 友好配置：bits=4、group_size=128、sym=True、static act-order。
+static act-order 只改变 GPTQ 求解顺序，保存前恢复原列序，因此推理无需运行时 g_idx。
 
 用法：
     python scripts/quantize_qwen3_4b_gptq.py
 
-前置：装好 GPTQModel 7.x（`uv pip install gptqmodel==7.3.1`，内核首次使用时 JIT 编译）。
+前置：`uv sync --extra quant`。
 """
 
 import os
@@ -25,38 +25,37 @@ MODEL_ID = os.path.expanduser("~/huggingface/Qwen3-4B")
 OUTPUT_DIR = os.path.expanduser("~/huggingface/Qwen3-4B-gptq-w4a16")
 
 # 校准配置：wikitext-2 若干条长文本
-N_CALIB_SAMPLES = 256
+N_CALIB_SAMPLES = 512
 CALIB_SEQLEN = 1024
 
 
 def prepare_calibration_dataset(tokenizer, nsamples=N_CALIB_SAMPLES, seqlen=CALIB_SEQLEN):
-    """准备 wikitext-2 校准样本（GPTQModel.quantize 接收 tokenizer 输出的列表）。"""
-    from datasets import load_dataset
+    """把 wikitext-2 train 连续切成定长且互不重叠的校准文本。"""
+    from datasets import Dataset, load_dataset
 
     print("正在准备校准数据集（wikitext-2）...")
     # datasets 5.x 不再支持脚本式 `wikitext` repo，用 parquet 镜像 Salesforce/wikitext
     traindata = load_dataset(
         "Salesforce/wikitext", "wikitext-2-raw-v1", split="train", cache_dir="./cache"
     )
-    # 过滤过短文本，保证每条能凑够 seqlen
-    traindata = traindata.filter(lambda x: len(x["text"]) >= seqlen)
-
-    actual = min(nsamples, len(traindata))
-    if actual < nsamples:
-        print(f"警告：可用样本 {actual} 少于请求的 {nsamples}")
-
-    samples = [
-        tokenizer(example["text"][:seqlen])
-        for example in traindata.select(range(actual))
-    ]
+    ids = tokenizer("\n\n".join(traindata["text"]), add_special_tokens=False).input_ids
+    samples = []
+    for index in range(nsamples):
+        chunk = ids[index * seqlen : (index + 1) * seqlen]
+        if len(chunk) < seqlen:
+            break
+        samples.append(tokenizer.decode(chunk, skip_special_tokens=False))
+    if not samples:
+        raise RuntimeError("wikitext-2 train 无法组成一个完整校准样本")
     print(f"已准备 {len(samples)} 个校准样本")
-    return samples
+    return Dataset.from_dict({"text": samples})
 
 
 def main():
-    import torch  # noqa: F401 — 触发 CUDA 初始化，确保设备可用
-
-    from gptqmodel import GPTQModel, QuantizeConfig
+    import torch
+    from llmcompressor import oneshot
+    from llmcompressor.modifiers.gptq import GPTQModifier
+    from transformers import AutoModelForCausalLM
     from transformers import AutoTokenizer
 
     print(f"===== Qwen3-4B GPTQ W4A16 量化 =====\n输入：{MODEL_ID}\n输出：{OUTPUT_DIR}")
@@ -68,30 +67,33 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
     calibration_dataset = prepare_calibration_dataset(tokenizer)
 
-    # Marlin 友好：对称 4bit、group 128、不做 act-order 重排
-    quant_config = QuantizeConfig(
-        bits=4,
-        group_size=128,
-        sym=True,
-        desc_act=False,
-        true_sequential=True,
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL_ID,
+        dtype="auto",
+        device_map="auto",
     )
-
-    print(
-        f"量化配置：bits={quant_config.bits}, group_size={quant_config.group_size}, "
-        f"sym={quant_config.sym}, desc_act={quant_config.desc_act}"
-    )
-
-    model = GPTQModel.load(MODEL_ID, quant_config)
 
     t0 = time.time()
-    model.quantize(calibration_dataset, batch_size=1)
+    oneshot(
+        model=model,
+        tokenizer=tokenizer,
+        dataset=calibration_dataset,
+        recipe=GPTQModifier(
+            targets="Linear",
+            scheme="W4A16",
+            ignore=["lm_head"],
+            block_size=128,
+            dampening_frac=0.01,
+            actorder="static",
+        ),
+        num_calibration_samples=len(calibration_dataset),
+        max_seq_length=CALIB_SEQLEN,
+        batch_size=1,
+        output_dir=OUTPUT_DIR,
+    )
     print(f"量化完成，耗时：{time.time() - t0:.1f}s")
-
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    model.save(OUTPUT_DIR)
     print(f"已保存量化模型到：{OUTPUT_DIR}")
-    print("输出目录应含量化 safetensors + quantize_config.json")
+    print("输出目录为 compressed-tensors 标准格式")
 
 
 if __name__ == "__main__":

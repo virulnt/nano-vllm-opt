@@ -45,10 +45,15 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
-        self.model_runner.call("exit")
+        # 用户可显式关闭，引擎也会注册 atexit；清理必须允许重复调用。
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is None:
+            return
+        model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
             p.join()
+        self.ps.clear()
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         # 拒绝采样按 temperature>0 设计，除以 0 产生 NaN；离线入口在此拦截

@@ -12,7 +12,7 @@ dependencies = [
     # 官方暂未提供 Torch 2.10 + CUDA 12 的 x86_64 wheel；该社区 wheel 的构建环境与项目一致。
     "flash-attn @ https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
     "xxhash==3.7.0",
-    # 2.2.6 而非更新版：GPTQModel 7.x 在 py<3.14 上硬钉 numpy==2.2.6（quant 附加依赖）
+    # 固定数值栈，避免量化校准结果随 NumPy 次版本漂移。
     "numpy==2.2.6",
     "huggingface_hub==1.20.1",
     # 权重加载与量化产物导出都直接 import 它（utils/loader.py、scripts/export_*），
@@ -21,12 +21,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# W4A16：离线 GPTQ 量化 + 推理期 Marlin 内核（内核首次使用时 JIT 编译并缓存）。
-# torchvision 是 GPTQModel 模型定义里的硬 import（internvl_chat），不装则 import 即崩。
+# 离线量化统一由 llm-compressor 执行并保存 compressed-tensors 标准产物。
 quant = [
-    "gptqmodel==7.3.1",
     "torchvision==0.25.0",
     "llmcompressor==0.12.0",
+]
+# 可选高性能 W4A16 后端；Kernel Hub 自动选择匹配 Torch/CUDA ABI 的预编译产物。
+marlin = [
+    # Transformers 5.10.1 明确要求 kernels>=0.12,<0.13；0.16 会在导入时破坏 LayerRepository。
+    "kernels==0.12.3",
 ]
 serve = [
     "fastapi>=0.115",
@@ -41,6 +44,15 @@ dev = [
     "uvicorn>=0.32",
     "httpx>=0.27",
 ]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [build-system]
 requires = [

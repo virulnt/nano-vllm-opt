@@ -21,8 +21,8 @@
 阶段：
 
     smooth   从源 checkpoint 流式折叠 alpha，写出一份 FP checkpoint
-    gptq     用 GPTQModel(bits=8, group_size=-1, sym=True) 量化那份 checkpoint
-    convert  把 GPTQ 产物转成本项目的 W8A8 artifact 格式
+    gptq     用 llm-compressor GPTQModifier(W8A8) 量化那份 checkpoint
+    convert  compressed-tensors 可由 nano-vllm 直接加载，无需重新量化
     eval     用 fake-quant oracle 测 corpus PPL
 
 用法：
@@ -54,7 +54,7 @@ _ABSMAX = _DATA_DIR / "smoothquant-absmax.safetensors"
 # 社区配方的校准规模。数据集换成本地 wikitext-2 train：ultrachat_200k 在本机拉不下来
 # （HF 流式访问超时），而校准集与评测集（test/validation）不重叠这一条仍然成立。
 CALIB_SAMPLES = 512
-CALIB_SEQLEN = 2048
+CALIB_SEQLEN = 1024
 
 _AUX_FILES = (
     "tokenizer.json",
@@ -162,31 +162,97 @@ def _calibration_rows(tokenizer, num_samples: int, seqlen: int):
 
 
 def stage_gptq(folded: Path, output: Path, num_samples: int, seqlen: int) -> None:
-    """GPTQModel bits=8 / group_size=-1 / sym=True，对齐社区的 W8A8 scheme。
+    """llm-compressor GPTQ W8A8，对齐社区 scheme。
 
     `group_size=-1` 就是 channelwise（每个输出通道一个 scale），与社区 `scheme="W8A8"`
     的 static per-channel 权重 scale 一致；`lm_head` 默认不量化，也与 `ignore=["lm_head"]` 一致。
     """
-    from gptqmodel import GPTQModel
-    from gptqmodel.quantization.config import QuantizeConfig
-    from transformers import AutoTokenizer
+    from datasets import Dataset
+    from llmcompressor import oneshot
+    from llmcompressor.modifiers.gptq import GPTQModifier
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     if output.exists() and any(output.iterdir()):
         raise SystemExit(f"输出目录非空，拒绝覆盖: {output}")
 
     tokenizer = AutoTokenizer.from_pretrained(str(folded))
-    calib = _calibration_rows(tokenizer, num_samples, seqlen)
+    rows = _calibration_rows(tokenizer, num_samples, seqlen)
+    calib = Dataset.from_dict(
+        {"text": [tokenizer.decode(row["input_ids"]) for row in rows]}
+    )
     print(f"[gptq] 校准 {len(calib)} 条 × {seqlen} token", flush=True)
 
-    # act_group_aware 默认为 True，与 group_size=-1（per-channel）互斥，必须显式关掉：
-    # 它是按分组重排激活的启发式，只有在有真实分组时才有意义。
-    cfg = QuantizeConfig(
-        bits=8, group_size=-1, sym=True, desc_act=False, act_group_aware=False
+    model = AutoModelForCausalLM.from_pretrained(
+        str(folded), dtype="auto", device_map="auto"
     )
-    model = GPTQModel.load(str(folded), cfg)
-    model.quantize(calib, batch_size=1)
-    model.save(str(output))
+    oneshot(
+        model=model,
+        tokenizer=tokenizer,
+        dataset=calib,
+        recipe=GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
+        num_calibration_samples=len(calib),
+        max_seq_length=seqlen,
+        batch_size=1,
+        output_dir=str(output),
+    )
     print(f"[gptq] 写出 {output}")
+
+
+def _calibration_dataset(tokenizer, num_samples: int, seqlen: int):
+    """预分词的校准集。
+
+    直接给 `input_ids`，不走「切 token → decode 成文本 → 再分词」那一圈：
+    decode 不是分词的逆运算，绕一圈会让实际喂进模型的 token 与我们记录的不是同一批，
+    校准指纹也就失去意义。
+    """
+    from datasets import Dataset
+
+    rows = _calibration_rows(tokenizer, num_samples, seqlen)
+    return Dataset.from_dict(
+        {
+            "input_ids": [row["input_ids"].tolist() for row in rows],
+            "attention_mask": [row["attention_mask"].tolist() for row in rows],
+        }
+    )
+
+
+def stage_oneshot(source: Path, output: Path, alpha: float,
+                  num_samples: int, seqlen: int) -> None:
+    """社区原样配方：SmoothQuant + GPTQ 一次 oneshot 跑完，直接作用于原始 checkpoint。
+
+    与 `smooth`+`gptq` 两段式的区别：平滑的激活统计由 llm-compressor 自己在校准中采集，
+    平滑点用它的 `DEFAULT_SMOOTHQUANT_MAPPINGS`（q/k/v ← input_layernorm、
+    gate/up ← post_attention_layernorm，不含 down_proj/o_proj）。这条路才是社区配方本身，
+    不掺我们自己的折叠实现。
+    """
+    from llmcompressor import oneshot
+    from llmcompressor.modifiers.quantization import GPTQModifier
+    from llmcompressor.modifiers.transform.smoothquant import SmoothQuantModifier
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if output.exists() and any(output.iterdir()):
+        raise SystemExit(f"输出目录非空，拒绝覆盖: {output}")
+
+    tokenizer = AutoTokenizer.from_pretrained(str(source))
+    calib = _calibration_dataset(tokenizer, num_samples, seqlen)
+    print(f"[oneshot] 校准 {len(calib)} 条 × {seqlen} token，alpha={alpha}", flush=True)
+
+    # 在 CPU 上加载，由 oneshot 的 sequential 流水线逐层搬上 GPU：
+    # 12GB 卡放不下 7.6GB 权重 + GPTQ 的 Hessian（down_proj 的 9728² FP32 就有 0.38GB）
+    model = AutoModelForCausalLM.from_pretrained(str(source), dtype="auto")
+    oneshot(
+        model=model,
+        tokenizer=tokenizer,
+        dataset=calib,
+        recipe=[
+            SmoothQuantModifier(smoothing_strength=alpha),
+            GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
+        ],
+        num_calibration_samples=len(calib),
+        max_seq_length=seqlen,
+        output_dir=str(output),
+    )
+    print(f"[oneshot] 写出 {output}")
 
 
 def stage_inspect(gptq_dir: Path) -> None:
@@ -214,7 +280,7 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path,
                         default=Path("~/huggingface/w8a8-community").expanduser())
     parser.add_argument("--alpha", type=float, default=0.8)
-    parser.add_argument("--stages", default="smooth,gptq,inspect")
+    parser.add_argument("--stages", default="oneshot,inspect")
     parser.add_argument("--calib-samples", type=int, default=CALIB_SAMPLES)
     parser.add_argument("--calib-seqlen", type=int, default=CALIB_SEQLEN)
     args = parser.parse_args()
@@ -222,14 +288,18 @@ def main() -> int:
     work = Path(os.path.expanduser(str(args.work_dir)))
     folded = work / f"folded-a{args.alpha}"
     gptq_dir = work / f"gptq-a{args.alpha}"
+    oneshot_dir = work / f"llmc-a{args.alpha}"
     stages = [s.strip() for s in args.stages.split(",") if s.strip()]
 
+    if "oneshot" in stages:
+        stage_oneshot(Path(os.path.expanduser(str(args.source))), oneshot_dir,
+                      args.alpha, args.calib_samples, args.calib_seqlen)
     if "smooth" in stages:
         stage_smooth(Path(os.path.expanduser(str(args.source))), folded, args.alpha)
     if "gptq" in stages:
         stage_gptq(folded, gptq_dir, args.calib_samples, args.calib_seqlen)
     if "inspect" in stages:
-        stage_inspect(gptq_dir)
+        stage_inspect(oneshot_dir if "oneshot" in stages else gptq_dir)
     return 0
 
 
