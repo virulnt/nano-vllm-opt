@@ -13,16 +13,16 @@
 // splits 数量很小（<= MAX_SPLITS，通常 <=8），每线程独立、冗余地读取全部 split
 // 的 lse 与它自己那个 head_dim 位置的 partial_out，不需要共享内存或跨线程归约。
 
+#include "paged_decode_quantized.cuh"
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/types.h>
 
 namespace mfa_quant {
 
 namespace {
 
-// split-K 第二阶段：一个 CTA 处理一个 (batch, q_head)，每线程固定负责 head_dim 的一个输出元素。
-// 所有线程独立读取全部 split 的 LSE；先取最大 LSE，再以 exp(LSE-max) 重标定 partial_out。
-// split 数量很小，避免 shared-memory 归约可保持每线程访存与数值公式一一对应。
-// 有限空哨兵参与同一公式，全空行的 partial_out 均为零，结果保持零而不产生 NaN。
 template <typename scalar_t>
 __global__ void paged_decode_quantized_merge_kernel(
     const scalar_t* __restrict__ partial_out,
@@ -40,13 +40,11 @@ __global__ void paged_decode_quantized_merge_kernel(
     const int64_t po_base =
         static_cast<int64_t>(batch_idx) * po_batch_stride + static_cast<int64_t>(q_head_idx) * po_head_stride + d;
 
-    // 阶段 1: 先找到跨 split 的稳定指数基准。
     float m = -1e38f;
     for (int s = 0; s < num_splits; ++s) {
         m = fmaxf(m, partial_lse[pl_base + static_cast<int64_t>(s) * pl_split_stride]);
     }
 
-    // 阶段 2: 用公共基准重标定每个 partial，再完成该输出维度的加权归并。
     float numerator = 0.0f;
     float denom = 0.0f;
     for (int s = 0; s < num_splits; ++s) {
@@ -57,7 +55,6 @@ __global__ void paged_decode_quantized_merge_kernel(
         numerator += w * value;
     }
 
-    // 阶段 3: 空输入以 1 钳位分母，保持零输出且避免非法除法。
     const float safe_denom = denom > 0.0f ? denom : 1.0f;
     out[static_cast<int64_t>(batch_idx) * o_batch_stride + static_cast<int64_t>(q_head_idx) * o_head_stride + d] =
         static_cast<scalar_t>(numerator / safe_denom);

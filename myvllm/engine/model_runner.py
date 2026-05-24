@@ -1,5 +1,6 @@
 import json
 import pickle
+from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
 from multiprocessing.synchronize import Event
 from pathlib import Path
@@ -21,8 +22,8 @@ from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.linear import (
     set_quant_mode,
-    set_w8a8_int8_producer_backend,
     set_w8a8_fp8_gemm_backend,
+    set_w8a8_int8_producer_backend,
     set_w8a8_path_metrics,
     set_w8a8_producer_fusion,
 )
@@ -45,6 +46,25 @@ MODEL_REGISTRY = {
     "Qwen3ForCausalLM": Qwen3ForCausalLM,
     "LlamaForCausalLM": LlamaForCausalLM,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class EvictionScoreSpan:
+    """一条序列在 speculative flattened query 中的行区间。"""
+
+    seq_id: int
+    offset: int
+    query_rows: int
+    is_prefill: bool
+
+
+@dataclass(slots=True)
+class PendingEvictionScore:
+    """只允许存活到当前 engine step postprocess 的 query score transaction。"""
+
+    delta: torch.Tensor
+    slot_mapping: torch.Tensor
+    spans: tuple[EvictionScoreSpan, ...]
 
 
 def first_write_blocks(
@@ -134,8 +154,10 @@ class ModelRunner:
                 eagle3_model, config.num_speculative_tokens, config.eagle3_draft_kv_max_tokens
             )
         self.sampler = Sampler()
-        # 驱逐分数张量在 allocate_kv_cache 才存在；warmup 序列无 block_table 不触碰
+        # 驱逐分数张量在 allocate_kv_cache 才存在；warmup 序列无 block_table 不触碰。
+        # speculative transaction 绝不能跨 engine step，所有入口都显式检查/清理。
         self.kv_score_sum = None
+        self._pending_eviction_score: PendingEvictionScore | None = None
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -309,6 +331,7 @@ class ModelRunner:
         )
         config.num_kvcache_blocks = (
             int(total * config.gpu_memory_utilization - used - peak + current)
+            // block_bytes
         )
         assert config.num_kvcache_blocks > 0
         payload, scale_cache, score_sum = build_kv_cache(
@@ -587,79 +610,184 @@ class ModelRunner:
     def run_speculative(
         self, seqs: list[Sequence], dead_seq_ids: list[int] | None = None
     ) -> list[list[int]] | None:
-        """执行一步投机验证；``dead_seq_ids`` 仅 eagle3 模式使用。
-
-        eagle3 模式下 draft 本身也在这里生成（Stage B 设计 §4.1：draft 依赖上一次
-        目标前向的融合特征和一次 GPU 前向，两者只存在于 worker 进程，scheduler 只
-        预留了槽位）；ngram 模式的 draft 已在 ``Scheduler.schedule()`` 里 stage 进
-        ``token_ids``，这里不需要额外处理。
-        """
-        is_eagle3 = self.eagle3_proposer is not None
-        if is_eagle3:
-            if dead_seq_ids:
-                self.eagle3_proposer.release(dead_seq_ids)
-            for seq in seqs:
-                # decode 序列且预留了真实槽位（未被前缀命中禁用、也未因块不足撤销）
-                if not seq.is_prefill and seq.draft_tokens:
-                    assert self.eagle3_proposer.has_state(seq.seq_id), (
-                        f"seq {seq.seq_id} 预留了 draft 槽位但没有 draft 状态，"
-                        f"说明其 prefill 阶段漏了 advance()"
-                    )
-                    seq.fill_draft_slots(self.eagle3_proposer.propose(seq))
-        # 复用变长 prefill 路径；draft（ngram 或刚回填的 eagle3）已在 token_ids 里
-        input_ids, positions = self.prepare_prefill(seqs)
-        # 只保留验证需要的 logits 行：decode 序列全部 query 行、prefill 序列仅末位，
-        # 避免对长 prompt 的每个 token 都算全词表 logits（显存/算力浪费甚至 OOM）。
-        # spans 额外记录每条序列在本批里的完整行区间，eagle3 用它取全量 fused
-        # （advance() 需要 prefill 的每个 query 位置，不止验证用的末位）。
-        logits_indices = []
-        kept = []
-        spans = []
-        offset = 0
-        for seq in seqs:
-            q = seq.num_scheduled_tokens
-            spans.append((offset, q))
-            if seq.is_prefill:
-                logits_indices.append(offset + q - 1)
-                kept.append(1)
-            else:
-                logits_indices.extend(range(offset, offset + q))
-                kept.append(q)
-            offset += q
-        get_context().logits_indices = torch.tensor(
-            logits_indices, dtype=torch.int64, device=input_ids.device
-        )
-        if is_eagle3:
-            logits, fused = self.run_model(
-                input_ids, positions, True, return_eagle_features=True
-            )
-        else:
-            logits = self.run_model(input_ids, positions, True)
-        accepted_lists = None
-        if self.rank == 0:
-            chunks = torch.split(logits, kept, dim=0)
-            accepted_lists = [self.verify_seq(seq, ch) for seq, ch in zip(seqs, chunks)]
+        """执行一步投机验证，并为启用驱逐的组合路径建立 score transaction。"""
+        if self._pending_eviction_score is not None:
+            raise RuntimeError("上一步 speculative score transaction 尚未提交或丢弃")
+        try:
+            is_eagle3 = self.eagle3_proposer is not None
             if is_eagle3:
-                for seq, accepted, (offset, q) in zip(seqs, accepted_lists, spans):
-                    if seq.speculation_disabled:
-                        continue
-                    seq_fused = fused[offset : offset + q]
-                    if seq.is_prefill:
-                        # 未完成的 chunk 同样产出真实 tap，逐块 prime() 增量扩展
-                        # draft KV（Stage B 设计 §4.5），与是否已出 token 无关。
-                        start = seq.num_cached_tokens
-                        tokens = seq.token_ids[start : start + q]
-                        self.eagle3_proposer.advance(seq.seq_id, seq_fused, start, tokens)
-                    else:
-                        # 只有 accepted 覆盖的前缀对应的 tap 是用真实上下文算出的；
-                        # 被拒绝的 draft 位置产生的 KV 一律不入持久状态（§4.4 第 6 步）。
-                        n = len(accepted)
-                        tokens = [seq.last_committed_token()] + accepted[: n - 1]
-                        self.eagle3_proposer.advance(
-                            seq.seq_id, seq_fused[:n], seq.num_cached_tokens, tokens
+                if dead_seq_ids:
+                    self.eagle3_proposer.release(dead_seq_ids)
+                for seq in seqs:
+                    # k=0 的 closure step 没有占位，也不会调用 proposer。
+                    if not seq.is_prefill and seq.draft_tokens:
+                        assert self.eagle3_proposer.has_state(seq.seq_id), (
+                            f"seq {seq.seq_id} 预留了 draft 槽位但没有 draft 状态，"
+                            f"说明其 prefill 阶段漏了 advance()"
                         )
-        reset_context()
-        return accepted_lists
+                        seq.fill_draft_slots(self.eagle3_proposer.propose(seq))
+
+            input_ids, positions = self.prepare_prefill(seqs)
+            logits_indices: list[int] = []
+            kept: list[int] = []
+            spans: list[EvictionScoreSpan] = []
+            offset = 0
+            for seq in seqs:
+                q = seq.num_scheduled_tokens
+                spans.append(EvictionScoreSpan(seq.seq_id, offset, q, seq.is_prefill))
+                if seq.is_prefill:
+                    logits_indices.append(offset + q - 1)
+                    kept.append(1)
+                else:
+                    logits_indices.extend(range(offset, offset + q))
+                    kept.append(q)
+                offset += q
+
+            context = get_context()
+            context.logits_indices = torch.tensor(
+                logits_indices, dtype=torch.int64, device=input_ids.device
+            )
+            if self.kv_score_sum is not None:
+                score_delta = torch.zeros(
+                    offset, dtype=torch.float32, device=input_ids.device
+                )
+                context.kv_score_delta = score_delta
+                self._pending_eviction_score = PendingEvictionScore(
+                    score_delta, context.slot_mapping, tuple(spans)
+                )
+
+            if is_eagle3:
+                logits, fused = self.run_model(
+                    input_ids, positions, True, return_eagle_features=True
+                )
+            else:
+                logits = self.run_model(input_ids, positions, True)
+            accepted_lists = None
+            if self.rank == 0:
+                chunks = torch.split(logits, kept, dim=0)
+                accepted_lists = [
+                    self.verify_seq(seq, chunk) for seq, chunk in zip(seqs, chunks)
+                ]
+                if is_eagle3:
+                    for seq, accepted, span in zip(seqs, accepted_lists, spans):
+                        if seq.speculation_disabled:
+                            continue
+                        seq_fused = fused[
+                            span.offset : span.offset + span.query_rows
+                        ]
+                        if seq.is_prefill:
+                            # prefill query 都是真实 token，与 verify 是否产出 next 无关。
+                            start = seq.num_cached_tokens
+                            tokens = seq.token_ids[start : start + span.query_rows]
+                            self.eagle3_proposer.advance(
+                                seq.seq_id, seq_fused, start, tokens
+                            )
+                        else:
+                            # EAGLE 状态只接收 rejection_verify 接受前缀；最终 stop
+                            # 截断属于 scheduler/score transaction 的独立提交边界。
+                            n = len(accepted)
+                            tokens = [seq.last_committed_token()] + accepted[: n - 1]
+                            self.eagle3_proposer.advance(
+                                seq.seq_id,
+                                seq_fused[:n],
+                                seq.num_cached_tokens,
+                                tokens,
+                            )
+            return accepted_lists
+        except Exception:
+            self._pending_eviction_score = None
+            raise
+        finally:
+            reset_context()
+
+    def commit_speculative_scores(self, commit_rows_by_seq_id: dict[int, int]) -> None:
+        """把 transaction 中每条序列的最终 query 前缀并入正式 block score。"""
+        pending = self._pending_eviction_score
+        if pending is None:
+            raise RuntimeError("没有可提交的 speculative score transaction")
+        try:
+            expected_ids = {span.seq_id for span in pending.spans}
+            if len(expected_ids) != len(pending.spans):
+                raise ValueError("score transaction 含重复 seq_id span")
+            expected_offset = 0
+            for span in pending.spans:
+                if span.offset != expected_offset or span.query_rows < 1:
+                    raise ValueError(
+                        f"seq {span.seq_id} score span 不连续或为空: {span}"
+                    )
+                expected_offset += span.query_rows
+            if (
+                pending.delta.dtype != torch.float32
+                or pending.delta.ndim != 1
+                or not pending.delta.is_contiguous()
+                or pending.slot_mapping.dtype != torch.int32
+                or pending.slot_mapping.ndim != 1
+                or not pending.slot_mapping.is_contiguous()
+                or pending.slot_mapping.numel() != expected_offset
+                or pending.delta.numel() != expected_offset
+                or pending.slot_mapping.device != pending.delta.device
+            ):
+                raise ValueError("score transaction 的 delta/slot_mapping 契约不合法")
+            if self.kv_score_sum is None:
+                raise RuntimeError("正式 block score 表不存在，不能提交 transaction")
+            if (
+                self.kv_score_sum.dtype != torch.float32
+                or self.kv_score_sum.ndim != 1
+                or not self.kv_score_sum.is_contiguous()
+                or self.kv_score_sum.device != pending.delta.device
+            ):
+                raise ValueError("正式 block score 表契约不合法")
+            if set(commit_rows_by_seq_id) != expected_ids:
+                raise ValueError(
+                    "score commit seq_id 集合不匹配："
+                    f"expected={sorted(expected_ids)}, actual={sorted(commit_rows_by_seq_id)}"
+                )
+            index_parts = []
+            for span in pending.spans:
+                rows = commit_rows_by_seq_id[span.seq_id]
+                if type(rows) is not int or not 0 <= rows <= span.query_rows:
+                    raise ValueError(
+                        f"seq {span.seq_id} commit_rows={rows!r} 不在 "
+                        f"[0, {span.query_rows}]"
+                    )
+                if span.is_prefill and rows not in (0, span.query_rows):
+                    raise ValueError(
+                        f"seq {span.seq_id} prefill score 只能全量提交或丢弃，收到 {rows}"
+                    )
+                if rows:
+                    index_parts.append(
+                        torch.arange(
+                            span.offset,
+                            span.offset + rows,
+                            dtype=torch.int64,
+                            device=pending.delta.device,
+                        )
+                    )
+            if index_parts:
+                indices = torch.cat(index_parts)
+                slots = pending.slot_mapping[indices]
+                valid = slots != -1
+                self.kv_score_sum.index_add_(
+                    0,
+                    (slots[valid] // self.block_size).to(torch.int64),
+                    pending.delta[indices][valid],
+                )
+        finally:
+            self._pending_eviction_score = None
+
+    def release_speculative_states(self, seq_ids: list[int]) -> None:
+        """同一步释放 finish 序列的 EAGLE 持久状态；ngram 模式为空操作。"""
+        if self.eagle3_proposer is not None:
+            self.eagle3_proposer.release(seq_ids)
+
+    def discard_speculative_scores(self) -> None:
+        """异常退出当前 engine step 时解除 pending transaction 的 device 引用。"""
+        self._pending_eviction_score = None
+
+    def assert_no_pending_speculative_scores(self) -> None:
+        """驱逐读取正式 score 前验证不存在尚未提交的 query transaction。"""
+        if self._pending_eviction_score is not None:
+            raise RuntimeError("PagedEviction 前仍存在 pending speculative score transaction")
 
     @torch.inference_mode()
     def capture_cudagraph(self):

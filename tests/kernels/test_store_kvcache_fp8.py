@@ -149,6 +149,32 @@ def test_cuda_store_fp8_score_sum_matches_independent_oracle():
     torch.testing.assert_close(actual_score, expected_score, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("backend", ["pytorch", "triton", "cuda"])
+def test_fp8_query_score_target_matches_independent_oracle(backend):
+    torch.manual_seed(229)
+    key = torch.randn(4, 2, 64, dtype=torch.bfloat16, device="cuda")
+    value = torch.randn_like(key)
+    value[2, 1, 0] = float("inf")
+    slots = torch.tensor([0, -1, 16, 17], dtype=torch.int32, device="cuda")
+    cache = _make_cache()
+    actual = torch.zeros(4, dtype=torch.float32, device="cuda")
+    stores = {
+        "pytorch": scatter_fp8_reference,
+        "triton": quantize_and_scatter_per_token_head,
+        "cuda": store_fp8,
+    }
+
+    stores[backend](
+        key, value, slots, *cache, score_target=actual, by_query=True
+    )
+
+    finite = torch.isfinite(key).all(-1) & torch.isfinite(value).all(-1)
+    ratio = value.float().norm(dim=-1) / (key.float().norm(dim=-1) + 1e-6)
+    expected = torch.where(finite, ratio, torch.zeros_like(ratio)).sum(-1)
+    expected[slots == -1] = 0
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_quantize_and_scatter_fp8_supports_eviction_score_sidecar():
     torch.manual_seed(103)
     key = torch.randn(4, 2, 64, dtype=torch.float16, device="cuda")

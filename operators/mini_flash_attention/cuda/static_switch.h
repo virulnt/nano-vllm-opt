@@ -1,5 +1,6 @@
 #pragma once
 
+#define FP16_SWITCH(COND, ...)                                                                                         \
     [&] {                                                                                                              \
         if (COND) {                                                                                                    \
             using elem_type = cutlass::half_t;                                                                         \
@@ -10,6 +11,7 @@
         }                                                                                                              \
     }()
 
+#define BOOL_SWITCH(COND, CONST_NAME, ...)                                                                             \
     [&] {                                                                                                              \
         if (COND) {                                                                                                    \
             constexpr static bool CONST_NAME = true;                                                                   \
@@ -27,6 +29,7 @@
 // 传进来的 TILE_N 必须是 dispatch.h 里 `paged_block_n()` 的返回值，不要直接传
 // page_block_size：host 侧的 split 启发式也按同一个函数算 n_block 数量，两处若各自
 // 编码一遍"page size → tile 宽度"的映射，改其中一个就会静默失配。
+#define PAGED_BLOCK_N_SWITCH(TILE_N, CONST_NAME, ...)                                                                  \
     [&] {                                                                                                              \
         if ((TILE_N) == 64) {                                                                                          \
             constexpr static int CONST_NAME = 64;                                                                      \
@@ -40,6 +43,7 @@
         }                                                                                                              \
     }()
 
+#define HEAD_DIM_SWITCH(HEADDIM, ...)                                                                                  \
     [&] {                                                                                                              \
         if (HEADDIM <= 32) {                                                                                           \
             constexpr static int kHeadDim = 32;                                                                        \

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
+
 
 // warp-per-(token, kv_head) 写核的 lane 局部搬运，store_int8.cu 与 store_fp8.cu 共用：
 // 两边的 lane 认领规则一致，只有 payload 元素类型不同（int8_t / __nv_fp8_e4m3）。
@@ -56,14 +59,22 @@ __device__ __forceinline__ void copy_lane_vector(T* dst, const T* src, int count
 
     int i = 0;
     for (; i + kPerU4 <= count; i += kPerU4) {
+        *reinterpret_cast<uint4*>(out + i * sizeof(T)) =
+            *reinterpret_cast<const uint4*>(in + i * sizeof(T));
     }
     if (i + kPerU2 <= count) {
+        *reinterpret_cast<uint2*>(out + i * sizeof(T)) =
+            *reinterpret_cast<const uint2*>(in + i * sizeof(T));
         i += kPerU2;
     }
     if (i + kPerU32 <= count) {
+        *reinterpret_cast<uint32_t*>(out + i * sizeof(T)) =
+            *reinterpret_cast<const uint32_t*>(in + i * sizeof(T));
         i += kPerU32;
     }
     if (kPerU16 >= 1 && i + kPerU16 <= count) {
+        *reinterpret_cast<uint16_t*>(out + i * sizeof(T)) =
+            *reinterpret_cast<const uint16_t*>(in + i * sizeof(T));
     }
 }
 

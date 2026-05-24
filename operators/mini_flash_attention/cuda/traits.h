@@ -1,5 +1,10 @@
 #pragma once
 
+#include <cute/tensor.hpp>
+#include <cute/layout.hpp>
+#include <cute/swizzle.hpp>
+#include <cute/arch/mma_sm80.hpp>
+#include <bit>
 
 namespace mfa {
 

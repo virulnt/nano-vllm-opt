@@ -19,6 +19,7 @@
 //   而 As[..][dotIdx] 同一 warp 内 TM 行也各自跨 BK 个字节——两边都还是逐字节
 //   标量访问，没有向量化，也没有解决 tile 内的 bank 分布问题。
 
+#include "../common.cuh"
 
 namespace nano_gemm {
 

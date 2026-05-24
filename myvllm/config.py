@@ -53,7 +53,7 @@ class Config:
     attention_backend: str = "triton"
     # 块级 PagedEviction：每序列绝对保留 token 预算（None=关闭）。
     # 分数来自 8-bit 融合写入核旁挂统计，per-token-head INT8/FP8 均可用；
-    # 与投机解码互斥（被拒 draft 的分数残留会污染排序键）。
+    # 与投机共存时先按 query 行暂存分数，scheduler 确认接受前缀后再提交到物理块。
     kv_eviction_budget_tokens: int | None = None
     # 近期窗口：保护最近 W 个已封闭块。默认 32（对应 32*16=512 token），延续
     # block_size=256 时代"保护最近约 512 token"的语义；不是"保护最近 2 个块"这个
@@ -141,7 +141,8 @@ class Config:
                 KVQuantMode.INT8_PER_TOKEN_HEAD,
                 KVQuantMode.FP8_PER_TOKEN_HEAD,
             ), "驱逐分数只支持 per-token-head 8-bit KV"
-            assert not self.speculative, "驱逐与投机解码互斥"
+            # speculative 路径使用 query score transaction；只提交 rejection/stop
+            # 截断后的真实 query 前缀，再由 eviction 读取正式物理块分数。
             # 决策读 rank0 的分数分片，tp>1 的跨卡聚合未实现，显式拒绝
             assert self.tensor_parallel_size == 1, "KV 驱逐仅支持 tp=1"
             assert self.kv_eviction_budget_tokens % self.kvcache_block_size == 0

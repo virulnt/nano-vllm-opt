@@ -17,6 +17,8 @@
 // 已知瓶颈（v11/v12 要解决的）：K 方向仍是"整块搬完再整块算"，global->smem 的
 //   延迟没有被计算掩盖，每次 __syncthreads 之间 SM 有一段时间在等数据到达。
 
+#include "../common.cuh"
+#include "warptile.cuh"
 
 namespace nano_gemm {
 

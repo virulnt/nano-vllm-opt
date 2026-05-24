@@ -5,6 +5,11 @@
 // 只能显式选择，不能回退到本模板。
 #pragma once
 
+#include "flash.h"
+#include "utils.cuh"
+#include <cute/tensor.hpp>
+#include <cute/arch/copy_sm90.hpp>
+#include <cuda/std/limits>
 
 using namespace cute;
 
@@ -61,6 +66,7 @@ class Context {
                    + kv_head_idx * params.k_head_stride;
             }
         } else {
+            // Standard fixed-length mode
             offset = batch_idx * params.k_batch_stride + kv_head_idx * params.k_head_stride
                     + block_n_idx * KernelTraits::kBlockN * params.k_row_stride;
         }
@@ -83,6 +89,7 @@ class Context {
                    + kv_head_idx * params.v_head_stride;
             }
         } else {
+            // Standard fixed-length mode
             offset = batch_idx * params.v_batch_stride + kv_head_idx * params.v_head_stride
                     + block_n_idx * KernelTraits::kBlockN * params.v_row_stride;
         }
@@ -143,6 +150,7 @@ class Query {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
+            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -200,6 +208,7 @@ class Key {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
+            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -259,6 +268,7 @@ struct Value {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
+            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -329,11 +339,13 @@ class Score {
                 uint32_t a0, a1, a2, a3;
                 uint32_t b0, b1;
 
+                // the address within 16x16 tile of A matrix
                 const int a_row = m_smem_idx + (lane % 16);
                 const int a_col = k_smem_idx + (lane / 16) * 8;
                 const auto a_addr = reinterpret_cast<const uint128_t*>(&query.smem(a_row, a_col));
                 cute::SM75_U32x4_LDSM_N::copy(*a_addr, a0, a1, a2, a3);
 
+                // the address within 16x8 tile of B matrix
                 const int b_row = n_smem_idx + (lane % 8);
                 const int b_col = k_smem_idx + (lane / 8) * 8;
                 const auto b_addr = reinterpret_cast<const uint128_t*>(&key.smem(b_row, b_col));
@@ -394,18 +406,25 @@ class Score {
         const int warp_idx = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         
+        // Each thread handles 2 rows (row and row+8) in a 16x8 tile
         const int m_base = row_offset + warp_idx * MMA_m;
         
         for (int n = 0; n < n_tiles; n++) {
             const int n_base = col_offset + n * MMA_n;
             
+            // For each of the 4 elements this thread owns in the tile
+            // Elements (0,1) are for row m_base + (lane/4)
+            // Elements (2,3) are for row m_base + (lane/4) + 8
             
             int row_0 = m_base + (lane / 4) + causal_offset;
             int row_1 = m_base + (lane / 4) + 8 + causal_offset;
             
+            // Each element covers 2 columns
             int col_0 = n_base + (lane % 4) * 2;
             int col_1 = col_0 + 1;
             
+            // Apply unified mask
+            // Unified mask: check causal condition OR seqlen condition
             if ((is_causal && col_0 > row_0) || col_0 >= seqlen_k) score_(n, 0) = -INFINITY;
             if ((is_causal && col_1 > row_0) || col_1 >= seqlen_k) score_(n, 1) = -INFINITY;
             if ((is_causal && col_0 > row_1) || col_0 >= seqlen_k) score_(n, 2) = -INFINITY;
@@ -613,8 +632,10 @@ struct Output {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
+            // Check boundary: only write if within valid sequence length
             if ((block_row_offset + row) < max_row) {
                 // 以 uint4 向量化写回.
+                *reinterpret_cast<uint4*>(&gmem_(row, col)) = *reinterpret_cast<uint4*>(&smem(row, col));
             }
         }
     }
@@ -633,12 +654,16 @@ struct Output {
             uint32_t a0, a1;
             if constexpr (std::is_same_v<Element, half_t>) {
                 float2 *f2 = reinterpret_cast<float2*>(&rmem_(n, 0));
+                *reinterpret_cast<half2*>(&a0) = __float22half2_rn(*f2);
 
                 f2 = reinterpret_cast<float2*>(&rmem_(n, 2));
+                *reinterpret_cast<half2*>(&a1) = __float22half2_rn(*f2);
             } else {
                 float2 *f2 = reinterpret_cast<float2*>(&rmem_(n, 0));
+                *reinterpret_cast<nv_bfloat162*>(&a0) = __float22bfloat162_rn(*f2);
 
                 f2 = reinterpret_cast<float2*>(&rmem_(n, 2));
+                *reinterpret_cast<nv_bfloat162*>(&a1) = __float22bfloat162_rn(*f2);
             }
             // SM90_U32x2_STSM_N::copy(a0, a1, *addr);
 
@@ -647,6 +672,7 @@ struct Output {
                             :: "r"(smem_int_ptr),
                             "r"(a0), "r"(a1));
         }
+#else
 
         for (int n = 0; n < n_tiles; n++) {
             // 输出 16x8 tile 内的行列坐标.
@@ -672,6 +698,7 @@ struct Output {
                 *b2 = __float22bfloat162_rn(*f2);
             }
         }
+#endif
     }
 
     __forceinline__ __device__ const Element& smem(unsigned int row, unsigned int col) const {
@@ -693,10 +720,6 @@ struct Output {
 
 }
 
-// CuTe prefill 主核：一个 CTA 处理一个 (batch, head, Q tile)，Q tile 宽 kBlockM，K/V tile 宽 kBlockN。
-// Q、K、V 经 cp.async 搬入 shared memory；K/V 双缓冲让当前 tile 的 MMA 与下一次搬运重叠。
-// 在线 softmax 保持跨 K tile 的 (max, exp-sum) 状态，最后复用 Q 的 shared-memory 区写回输出。
-// 尾块由 score mask 处理；因果掩码需加 cached-prefix 的 causal_offset，不能按 Q tile 单独定位。
 template<typename KernelTraits>
 __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constant__ const ForwardParams params) {
     using Element = KernelTraits::Element;
@@ -714,6 +737,7 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         return;
     }
 
+    // init shared memory block tensors
     extern __shared__ char smem_data[];
     Element* smem_ptr = reinterpret_cast<Element*>(smem_data);
 
@@ -726,10 +750,14 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
     
     Output<KernelTraits> O(ctx, params, smem_ptr + 0); // reuse Q's smem
 
+    // softmax keep track of row max and exp sum
     Softmax<KernelTraits> softmax{};
 
+    // blocks in N dimension
     const int n_blocks = cute::ceil_div(ctx.actual_seqlen_k, kBlockN);
     
+    // Determine which K/V blocks to process
+    // For causal: only process blocks where some elements are not masked
     // 已缓存的前缀长度；fresh prefill 时为 0，prefix-hit / chunked prefill 时 > 0。
     const int causal_offset = ctx.actual_seqlen_k - ctx.actual_seqlen_q;
 
@@ -741,24 +769,25 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         : n_blocks;
 
 
-    // 阶段 1: 预取 Q 与首个 K tile，循环首轮等待 K 后即可开始 QK。
     Q.copy_gmem_to_smem(ctx);
     K.copy_gmem_to_smem(ctx, params, n_block_min);
     cute::cp_async_fence();
 
-    for (int nbidx = n_block_min; nbidx < n_block_max; nbidx++) {
-        // 阶段 2: 等待 K tile 完成；barrier 使全部 warp 都看到完整的 Q/K shared-memory 数据。
-        cute::cp_async_wait<0>();
-        __syncthreads();
 
-        // 阶段 3: QK 与 online softmax 计算期间预取同一 tile 的 V。
+    for (int nbidx = n_block_min; nbidx < n_block_max; nbidx++) {
+        cute::cp_async_wait<0>();
+        __syncthreads();  // Ensure K is fully loaded before computing scores
+
         V.copy_gmem_to_smem(ctx, params, nbidx);
         cute::cp_async_fence();
 
         Score<KernelTraits> score(Q, K);
 
+        // Apply unified mask (handles both seqlen and causal masks)
         const int col_offset = nbidx * kBlockN;
         
+        // Skip masking if entire block is within valid range
+        // This is common when seqlen_k is a multiple of kBlockN
         const bool need_mask = params.is_causal || (col_offset + kBlockN > ctx.actual_seqlen_k);
         
         if (need_mask) {
@@ -768,9 +797,8 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         
         softmax.update(score, params.softmax_scale_log2);
 
-        // 阶段 4: V tile 写入完成后才能被所有 warp 的 PV 累加消费。
         cute::cp_async_wait<0>();
-        __syncthreads();
+        __syncthreads();  // Ensure V is fully loaded before accumulation
 
         if (nbidx + 1 < n_block_max) {
             K.copy_gmem_to_smem(ctx, params, nbidx + 1);
@@ -783,10 +811,12 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
     softmax.reduce_sum_expsum();
 
     O.normalize(softmax.expsum());
-    
-    // 阶段 5: 各 warp 的寄存器输出先写入 shared memory，再在 CTA 内汇总并写回。
+
     O.copy_rmem_to_smem();
-    __syncthreads();  // 防止先完成的 warp 在其他 warp 写完输出前读取 shared-memory 分片。
+
+    // Ensure all threads have written to shared memory before reading
+    __syncthreads();
+
     O.copy_smem_to_gmem(ctx);
 }
 

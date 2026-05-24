@@ -5,6 +5,10 @@
 // 在 QK/PV 累加前逐元素反量化, 不能复用 decode 的 scale-folding 顺序; 无 host readback,
 // 非法 device metadata 在解引用前 trap, 保留 CUDA graph capture.
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_fp8.h>
+#include <torch/types.h>
 
 namespace mfa_prefill_quant {
 namespace {
@@ -166,6 +170,7 @@ void launch(
 /// \param ks/vs contiguous FP32 [blocks,block,kv_heads] scale pages indexed with the payload.
 /// \param table CUDA int32 [batch,max_blocks] physical block table; its rows may be strided.
 /// \param cuq/cuk contiguous CUDA int32 [batch+1] new-query and total-KV prefix sums; the first
+///        entries must be zero, cuq's final entry total_q, and every active row needs 0 < q_len <= k_len.
 /// \param scale softmax scale; this entry neither synchronizes nor writes any input.
 /// \returns CUDA [total_q,q_heads,head_dim] with q's dtype and a right-aligned causal mask for cached prefixes.
 /// \throws CUDA error asynchronously if device-resident prefix sums or physical block IDs are invalid.

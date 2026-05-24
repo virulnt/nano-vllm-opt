@@ -15,6 +15,7 @@
 // 同步不变式：两次 __syncthreads；越界填 0，全 block 无分支到达。
 // 非整除边界：越界填 0（int32 累加的中性元），写回才判 (m<M && n<N)。
 
+#include "../common.cuh"
 
 namespace nano_gemm {
 

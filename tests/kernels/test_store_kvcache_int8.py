@@ -156,6 +156,34 @@ def test_nonfinite_vector_contributes_zero_eviction_score(target, invalid):
         assert torch.equal(score_sum, torch.zeros_like(score_sum))
 
 
+@pytest.mark.parametrize("backend", ["pytorch", "triton", "cuda"])
+def test_int8_query_score_target_matches_independent_oracle(backend):
+    from operators.kv_cache.cuda import store_int8 as store_int8_cuda
+
+    torch.manual_seed(91)
+    key = torch.randn(4, 2, 64, dtype=torch.float16, device="cuda")
+    value = torch.randn_like(key)
+    key[2, 0, 0] = float("nan")
+    slots = torch.tensor([0, -1, 17, 2], dtype=torch.int32, device="cuda")
+    cache = _make_cache(block_size=16)
+    actual = torch.zeros(4, dtype=torch.float32, device="cuda")
+    stores = {
+        "pytorch": scatter_int8_reference,
+        "triton": quantize_and_scatter_int8,
+        "cuda": store_int8_cuda,
+    }
+
+    stores[backend](
+        key, value, slots, *cache, score_target=actual, by_query=True
+    )
+
+    finite = torch.isfinite(key).all(-1) & torch.isfinite(value).all(-1)
+    ratio = value.float().norm(dim=-1) / (key.float().norm(dim=-1) + 1e-6)
+    expected = torch.where(finite, ratio, torch.zeros_like(ratio)).sum(-1)
+    expected[slots == -1] = 0
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_cuda_store_int8_is_cuda_graph_capturable():
     """写核 wrapper 去掉主机同步后，原生 CUDA backend 必须能被 CUDA graph 捕获（T7）。"""
     from operators.kv_cache.cuda import store_int8 as store_int8_cuda

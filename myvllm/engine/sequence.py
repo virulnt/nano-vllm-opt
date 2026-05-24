@@ -127,7 +127,8 @@ class Sequence:
         递推的种子；且要求调用前没有未决 draft，避免重复预留。
 
         Args:
-            k: 预留槽位数，等于 ``Config.num_speculative_tokens``。
+            k: 本步预留槽位数，不超过 ``Config.num_speculative_tokens``；组合
+                PagedEviction 时可能因下一个 block closure 动态缩短。
 
         Raises:
             AssertionError: ``k < 1``，或本序列已有未提交的 draft。

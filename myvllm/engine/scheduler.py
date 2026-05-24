@@ -2,9 +2,13 @@ import logging
 from collections import deque
 
 from myvllm.config import Config
-from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.block_manager import BlockManager
-from myvllm.engine.speculative import NgramProposer, SharedNgramCorpus
+from myvllm.engine.sequence import Sequence, SequenceStatus
+from myvllm.engine.speculative import (
+    NgramProposer,
+    SharedNgramCorpus,
+    max_speculative_drafts_before_eviction_boundary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,7 @@ class Scheduler:
         self.speculative = getattr(config, "speculative", False)
         self.speculative_method = getattr(config, "speculative_method", "ngram")
         self.num_speculative_tokens = getattr(config, "num_speculative_tokens", 4)
+        self.eviction_enabled = getattr(config, "kv_eviction_budget_tokens", None) is not None
         # eagle3 的 draft 在 worker 侧算（需要目标前向的融合特征和一次 GPU 前向），
         # 调度器只预留槽位，因此这里不构造任何 CPU 提案器，也没有共享语料。
         ngram = self.speculative and self.speculative_method == "ngram"
@@ -46,6 +51,8 @@ class Scheduler:
         # 本步进入 FINISHED / 被 abort / 被 preempt 的 seq_id。worker 侧的 eagle3
         # draft 状态只能由这里显式驱动回收，见 Eagle3Proposer.release 的 docstring。
         self.dead_seq_ids: list[int] = []
+        # 组合 decode step 的 boundary 起点；postprocess 用它证明最终提交未跨 closure。
+        self._eviction_step_starts: dict[int, int] = {}
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -91,16 +98,24 @@ class Scheduler:
             if seq is None:
                 continue
             seq.is_prefill = False
+            draft_limit = self.num_speculative_tokens
+            if self.speculative and self.eviction_enabled:
+                self._eviction_step_starts[seq.seq_id] = seq.retained_tokens
+            if self.speculative and self.eviction_enabled:
+                draft_limit = max_speculative_drafts_before_eviction_boundary(
+                    seq.retained_tokens, self.block_size, self.num_speculative_tokens
+                )
             if self.speculative and self.speculative_method == "eagle3":
                 # 只预留长度；真实 draft 由 ModelRunner 在目标前向前回填。
-                if not seq.speculation_disabled:
-                    seq.reserve_draft_slots(self.num_speculative_tokens)
+                if not seq.speculation_disabled and draft_limit > 0:
+                    seq.reserve_draft_slots(draft_limit)
                     if not self.block_manager.can_append(seq):  # draft 需要的块不够
                         seq.drop_drafts()
-            elif self.speculative:
+            elif self.speculative and draft_limit > 0:
                 draft = self.proposer.propose(seq.token_ids)
                 if not draft:
                     draft = self.corpus.lookup(seq.token_ids)  # 自身无重复，退而找共享语料
+                draft = draft[:draft_limit]
                 if draft:
                     seq.stage_drafts(draft)
                     if not self.block_manager.can_append(seq):   # draft 需要的块不够
@@ -178,30 +193,62 @@ class Scheduler:
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 self._finish(seq)
 
-    def postprocess_speculative(self, seqs: list[Sequence], accepted_lists: list[list[int]]):
-        """提交投机验证结果，只把最终接受的 token 计入缓存进度。"""
+    def postprocess_speculative(
+        self, seqs: list[Sequence], accepted_lists: list[list[int]]
+    ) -> dict[int, int]:
+        """提交投机验证结果并返回每序列可提交的 query score 行数。"""
+        commit_rows: dict[int, int] = {}
         for seq, accepted in zip(seqs, accepted_lists):
+            query_rows = seq.num_scheduled_tokens
             if seq.is_prefill:
-                # prefill 段：accepted 为 [] (未完成) 或 [token] (完成)
+                # prefill 段的 query 都是真实 prompt token，不按 verify 返回长度裁剪。
                 self.block_manager.hash_blocks(seq)
-                seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_cached_tokens += query_rows
                 seq.num_scheduled_tokens = 0
-                if not accepted:
-                    continue
-                seq.append_token(accepted[0])
-                self._check_finish(seq, accepted[0])
-                continue
-            # decode 段：变长接受
-            accepted = self._truncate_on_stop(seq, accepted)
-            seq.commit_verified(accepted)                  # 先定型 token_ids（含被截断的输出）
-            if self.corpus is not None:                    # eagle3 模式没有共享语料
-                self.corpus.record(seq.token_ids)          # 喂给共享语料，供其它序列复用
-            if seq.is_finished:
-                continue                                    # 已 deallocate，无需再记 KV
-            seq.num_scheduled_tokens = len(accepted)       # 本步实际入 cache 的 token 数
-            self.block_manager.hash_blocks(seq)
-            seq.num_cached_tokens += seq.num_scheduled_tokens
-            seq.num_scheduled_tokens = 0
+                if accepted:
+                    seq.append_token(accepted[0])
+                    self._check_finish(seq, accepted[0])
+                commit_rows[seq.seq_id] = 0 if seq.is_finished else query_rows
+            else:
+                # decode 段：EOS/max_tokens 二次截断后才是最终 score 提交前缀。
+                accepted = self._truncate_on_stop(seq, accepted)
+                seq.commit_verified(accepted)
+                if self.corpus is not None:                # eagle3 模式没有共享语料
+                    self.corpus.record(seq.token_ids)      # 喂给共享语料，供其它序列复用
+                if seq.is_finished:
+                    seq.num_scheduled_tokens = 0
+                    commit_rows[seq.seq_id] = 0
+                else:
+                    seq.num_scheduled_tokens = len(accepted)
+                    self.block_manager.hash_blocks(seq)
+                    seq.num_cached_tokens += seq.num_scheduled_tokens
+                    seq.num_scheduled_tokens = 0
+                    commit_rows[seq.seq_id] = len(accepted)
+            rows = commit_rows[seq.seq_id]
+            start_retained = self._eviction_step_starts.pop(seq.seq_id, None)
+            if start_retained is not None and not seq.is_finished:
+                distance = self.block_size - start_retained % self.block_size
+                assert seq.retained_tokens <= start_retained + distance, (
+                    f"seq {seq.seq_id} speculative step 从 retained={start_retained} "
+                    f"跨过 eviction closure 到 {seq.retained_tokens}"
+                )
+            assert 0 <= rows <= query_rows, (
+                f"seq {seq.seq_id} score 提交行数 {rows} 超出 query_rows={query_rows}"
+            )
+            if self.eviction_enabled and not seq.is_finished:
+                # active 序列始终有一个尚未写 KV 的逻辑尾 token；它恰好开启新块时，
+                # scheduler 可等到下一步再分配该块，也可能因本步 staged draft 已提前
+                # 分配。两种都合法，但表不能漏掉已缓存行，也不能保留逻辑尾之外的
+                # speculative-only phantom block。
+                retained_cached = seq.num_cached_tokens - seq.num_evicted_tokens
+                cached_blocks = (
+                    retained_cached + self.block_size - 1
+                ) // self.block_size
+                assert cached_blocks <= len(seq.block_table) <= seq.num_blocks, (
+                    f"seq {seq.seq_id} block_table={len(seq.block_table)} 不在 "
+                    f"cached_blocks={cached_blocks}..num_blocks={seq.num_blocks}"
+                )
+        return commit_rows
 
     def _truncate_on_stop(self, seq: Sequence, accepted: list[int]) -> list[int]:
         # 在接受区间内逐 token 判 EOS / max_tokens，命中即截断并 FINISH。
