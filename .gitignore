@@ -200,3 +200,7 @@ cache
 AGENTS.md
 CLAUDE.md
 tests
+# Task 4 的 strict loader 测试是 Stage 3 可审查交付物。
+!tests/
+tests/*
+!tests/test_w8a8_loader.py

@@ -1,5 +1,9 @@
 import os
+from dataclasses import dataclass
 from glob import glob
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import torch
 from torch import nn
 from safetensors import safe_open
@@ -10,25 +14,110 @@ from myvllm.quant.compressed_tensors import (
     w4_packed_to_internal,
 )
 
+if TYPE_CHECKING:
+    from myvllm.quant.compressed_tensors import QuantArtifactMetadata
+
+
+@dataclass(frozen=True, slots=True)
+class LoadReport:
+    """一次权重加载的集合级结果，名称均指源 checkpoint 张量。"""
+
+    expected: tuple[str, ...]
+    loaded: tuple[str, ...]
+    skipped: tuple[str, ...]
+    unexpected: tuple[str, ...]
+
 
 def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
     param.data.copy_(loaded_weight)
 
 
-def load_model(model: nn.Module, path: str):
+def _expand_model_source_names(model: nn.Module, ignored: tuple[str, ...]) -> set[str]:
+    """把融合参数展开回 checkpoint 的 q/k/v、gate/up 源张量名。"""
+    mapping = getattr(model, "packed_modules_mapping", {})
+    target_to_sources: dict[str, list[str]] = {}
+    for source, (target, _shard_id) in mapping.items():
+        target_to_sources.setdefault(target, []).append(source)
+
+    tensors = list(model.named_parameters()) + [
+        item for item in model.named_buffers() if hasattr(item[1], "weight_loader")
+    ]
+    expected: set[str] = set()
+    for name, tensor in tensors:
+        if not hasattr(tensor, "weight_loader"):
+            continue
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in ignored):
+            continue
+        parts = name.split(".")
+        for index, part in enumerate(parts):
+            if part in target_to_sources:
+                for source in target_to_sources[part]:
+                    expanded = parts.copy()
+                    expanded[index] = source
+                    expected.add(".".join(expanded))
+                break
+        else:
+            expected.add(name)
+    return expected
+
+
+def _strict_files_and_names(
+    path: Path, metadata: "QuantArtifactMetadata"
+) -> tuple[tuple[Path, ...], tuple[str, ...]]:
+    if path.resolve() != Path(metadata.path).resolve():
+        raise ValueError(f"metadata 属于 {metadata.path}，不能用于加载 {path}")
+    files = tuple(path / name for name in metadata.tensor_files)
+    names: list[str] = []
+    seen: set[str] = set()
+    for file in files:
+        with safe_open(file, "pt", "cpu") as handle:
+            for name in handle.keys():
+                if name in seen:
+                    raise ValueError(f"张量 {name} 重复映射")
+                seen.add(name)
+                names.append(name)
+    actual = tuple(sorted(names))
+    if actual != metadata.tensor_names:
+        missing = sorted(set(metadata.tensor_names) - set(actual))
+        extra = sorted(set(actual) - set(metadata.tensor_names))
+        raise ValueError(f"inspect 后产物发生变化；missing={missing[:4]}, unexpected={extra[:4]}")
+    return files, actual
+
+
+def load_model(
+    model: nn.Module,
+    path: str | Path,
+    *,
+    metadata: "QuantArtifactMetadata | None" = None,
+) -> LoadReport:
+    root = Path(path)
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
+    if metadata is None:
+        files = tuple(Path(file) for file in sorted(glob(os.path.join(path, "*.safetensors"))))
+        expected_names: tuple[str, ...] = ()
+    else:
+        files, expected_names = _strict_files_and_names(root, metadata)
+        model_expected = _expand_model_source_names(model, metadata.ignore)
+        missing_model_tensors = sorted(model_expected - set(expected_names))
+        if missing_model_tensors:
+            raise ValueError(f"checkpoint 缺少模型期望张量: {missing_model_tensors[:4]}")
+
     weight_shapes: dict[str, tuple[int, int]] = {}
-    for file in glob(os.path.join(path, "*.safetensors")):
+    for file in files:
         with safe_open(file, "pt", "cpu") as f:
             for name in f.keys():
                 if name.endswith(".weight_shape"):
                     base = name[: -len(".weight_shape")]
                     weight_shapes[base] = tuple(int(v) for v in f.get_tensor(name).tolist())
 
-    for file in glob(os.path.join(path, "*.safetensors")):
+    loaded_names: list[str] = []
+    skipped_names: list[str] = []
+    unexpected_names: list[str] = []
+    for file in files:
         with safe_open(file, "pt", "cpu") as f:
             for weight_name in f.keys():
                 if weight_name.endswith(".weight_shape"):
+                    skipped_names.append(weight_name)
                     continue
                 loaded_weight = f.get_tensor(weight_name)
                 source_base = None
@@ -46,23 +135,62 @@ def load_model(model: nn.Module, path: str):
                 else:
                     param_target = weight_name
                 for k in packed_modules_mapping:
-                    if k in param_target:
+                    if k in param_target.split("."):
                         v, shard_id = packed_modules_mapping[k]
-                        param_name = param_target.replace(k, v)
-                        param = _get_parameter_or_buffer(model, param_name)
+                        parts = param_target.split(".")
+                        parts[parts.index(k)] = v
+                        param_name = ".".join(parts)
+                        try:
+                            param = _get_parameter_or_buffer(model, param_name)
+                        except AttributeError as exc:
+                            unexpected_names.append(weight_name)
+                            if metadata is not None:
+                                raise ValueError(
+                                    f"{weight_name} 映射到不存在的模型张量 {param_name}"
+                                ) from exc
+                            raise
                         loaded = _adapt_compressed_tensor(
                             param, loaded_weight, source_base, weight_shapes
                         )
                         weight_loader = getattr(param, "weight_loader", default_weight_loader)
                         weight_loader(param, loaded, shard_id)
+                        loaded_names.append(weight_name)
                         break
                 else:
-                    param = _get_parameter_or_buffer(model, param_target)
+                    try:
+                        param = _get_parameter_or_buffer(model, param_target)
+                    except AttributeError as exc:
+                        unexpected_names.append(weight_name)
+                        if metadata is not None:
+                            raise ValueError(f"checkpoint 多余张量: {weight_name}") from exc
+                        raise
                     loaded = _adapt_compressed_tensor(
                         param, loaded_weight, source_base, weight_shapes
                     )
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded)
+                    loaded_names.append(weight_name)
+
+    if metadata is None:
+        expected_names = tuple(sorted(loaded_names))
+    loaded_tuple = tuple(sorted(loaded_names))
+    skipped_tuple = tuple(sorted(skipped_names))
+    unexpected_tuple = tuple(sorted(unexpected_names))
+    if metadata is not None and (
+        loaded_tuple != expected_names or skipped_tuple or unexpected_tuple
+    ):
+        missing = sorted(set(expected_names) - set(loaded_tuple))
+        raise ValueError(
+            "权重加载集合不完整："
+            f"missing={missing[:4]}, skipped={list(skipped_tuple[:4])}, "
+            f"unexpected={list(unexpected_tuple[:4])}"
+        )
+    return LoadReport(
+        expected=expected_names,
+        loaded=loaded_tuple,
+        skipped=skipped_tuple,
+        unexpected=unexpected_tuple,
+    )
 
 
 def _get_parameter_or_buffer(model: nn.Module, name: str) -> torch.Tensor:
@@ -81,7 +209,11 @@ def _adapt_compressed_tensor(
     if source_base is None:
         return loaded
     if source_base not in weight_shapes:
-        # scale 可能与未压缩权重同名；这种情况下无需布局适配。
+        # int-quantized 的 scale 与直接 int8 权重同名，不带 weight_shape。
+        # 融合层必须先按源 shard 压平，再交给 weight_loader 沿输出维拼接。
+        if param.ndim == 1:
+            return loaded.reshape(-1).to(param.dtype).contiguous()
+        # 其他 scale 可能与未压缩权重同名；按目标布局适配。
         return scale_to_internal(loaded, tuple(param.shape))
     shape = weight_shapes[source_base]
     if loaded.dtype == torch.int32:

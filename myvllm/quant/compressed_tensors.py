@@ -7,7 +7,278 @@
 
 from __future__ import annotations
 
+import json
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping
+
 import torch
+from safetensors import safe_open
+
+from myvllm.quant.artifact import (
+    ARTIFACT_MANIFEST_FILENAME,
+    QuantArtifactError,
+    load_artifact_manifest,
+    validate_artifact_files,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class QuantArtifactMetadata:
+    """模型构造前完成校验的 compressed-tensors 只读契约。"""
+
+    path: str
+    quant_method: str
+    format: str
+    quantization_status: str
+    targets: tuple[str, ...]
+    ignore: tuple[str, ...]
+    producer_version: str
+    quantized_modules: tuple[str, ...]
+    tensor_names: tuple[str, ...]
+    tensor_files: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TensorHeader:
+    dtype: str
+    shape: tuple[int, ...]
+    file: str
+
+
+_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
+
+
+def _require_equal(config: Mapping, path: str, expected) -> None:
+    cursor = config
+    for part in path.split("."):
+        if not isinstance(cursor, Mapping) or part not in cursor:
+            raise QuantArtifactError(f"quantization_config.{path} 缺失")
+        cursor = cursor[part]
+    if cursor != expected:
+        raise QuantArtifactError(
+            f"quantization_config.{path} 期望 {expected!r}，实际 {cursor!r}"
+        )
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise QuantArtifactError(f"无法读取 {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise QuantArtifactError(f"{path} 顶层必须是 JSON object")
+    return value
+
+
+def _validate_quantization_config(config: Mapping) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """校验当前构造期全局开关能够完整表达的唯一 W8A8 方案。"""
+    _require_equal(config, "quant_method", "compressed-tensors")
+    _require_equal(config, "format", "int-quantized")
+    _require_equal(config, "quantization_status", "compressed")
+    _require_equal(config, "ignore", ["lm_head"])
+
+    groups = config.get("config_groups")
+    if not isinstance(groups, Mapping) or len(groups) != 1:
+        raise QuantArtifactError("quantization_config.config_groups 必须恰好包含一个全局组")
+    group_name, group = next(iter(groups.items()))
+    if not isinstance(group, Mapping):
+        raise QuantArtifactError(f"quantization_config.config_groups.{group_name} 必须是 object")
+    base = f"config_groups.{group_name}"
+    _require_equal(config, f"{base}.format", "int-quantized")
+    _require_equal(config, f"{base}.targets", ["Linear"])
+    for field, expected in {
+        "num_bits": 8,
+        "type": "int",
+        "symmetric": True,
+        "strategy": "channel",
+        "dynamic": False,
+    }.items():
+        _require_equal(config, f"{base}.weights.{field}", expected)
+    for field, expected in {
+        "num_bits": 8,
+        "type": "int",
+        "symmetric": True,
+        "strategy": "token",
+        "dynamic": True,
+    }.items():
+        _require_equal(config, f"{base}.input_activations.{field}", expected)
+    return ("Linear",), ("lm_head",)
+
+
+def _expected_quantized_modules(model_config: Mapping) -> dict[str, tuple[int, int]]:
+    """由受支持架构的 Linear 契约生成模块集合，禁止从 scale 张量反推。"""
+    architectures = model_config.get("architectures")
+    if not isinstance(architectures, list) or len(architectures) != 1:
+        raise QuantArtifactError("config.json.architectures 必须包含一个受支持架构")
+    if architectures[0] not in {"Qwen3ForCausalLM", "LlamaForCausalLM"}:
+        raise QuantArtifactError(f"config.json.architectures 不支持 {architectures!r}")
+    required = (
+        "hidden_size",
+        "intermediate_size",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "num_hidden_layers",
+    )
+    values: dict[str, int] = {}
+    for name in required:
+        value = model_config.get(name)
+        if not isinstance(value, int) or value <= 0:
+            raise QuantArtifactError(f"config.json.{name} 必须是正整数")
+        values[name] = value
+    hidden = values["hidden_size"]
+    head_dim = model_config.get("head_dim", hidden // values["num_attention_heads"])
+    if not isinstance(head_dim, int) or head_dim <= 0:
+        raise QuantArtifactError("config.json.head_dim 必须是正整数")
+    q_size = values["num_attention_heads"] * head_dim
+    kv_size = values["num_key_value_heads"] * head_dim
+    intermediate = values["intermediate_size"]
+
+    expected: dict[str, tuple[int, int]] = {}
+    for layer in range(values["num_hidden_layers"]):
+        prefix = f"model.layers.{layer}."
+        expected.update(
+            {
+                prefix + "self_attn.q_proj": (q_size, hidden),
+                prefix + "self_attn.k_proj": (kv_size, hidden),
+                prefix + "self_attn.v_proj": (kv_size, hidden),
+                prefix + "self_attn.o_proj": (hidden, q_size),
+                prefix + "mlp.gate_proj": (intermediate, hidden),
+                prefix + "mlp.up_proj": (intermediate, hidden),
+                prefix + "mlp.down_proj": (hidden, intermediate),
+            }
+        )
+    return expected
+
+
+def _artifact_files(path: Path) -> tuple[Path, ...]:
+    index_path = path / "model.safetensors.index.json"
+    if index_path.is_file():
+        index = _read_json_object(index_path)
+        weight_map = index.get("weight_map")
+        if not isinstance(weight_map, Mapping) or not weight_map:
+            raise QuantArtifactError(f"{index_path}.weight_map 缺失或为空")
+        names = sorted(set(weight_map.values()))
+        if not all(isinstance(name, str) and name.endswith(".safetensors") for name in names):
+            raise QuantArtifactError(f"{index_path}.weight_map 包含非法分片名")
+        files = tuple(path / name for name in names)
+    else:
+        files = tuple(sorted(path.glob("*.safetensors")))
+    if not files:
+        raise QuantArtifactError(f"{path} 没有 safetensors 权重文件")
+    missing = [str(file) for file in files if not file.is_file()]
+    if missing:
+        raise QuantArtifactError(f"权重分片缺失: {missing}")
+    return files
+
+
+def _read_tensor_headers(files: tuple[Path, ...]) -> dict[str, _TensorHeader]:
+    headers: dict[str, _TensorHeader] = {}
+    for file in files:
+        try:
+            with safe_open(file, framework="pt", device="cpu") as handle:
+                for name in handle.keys():
+                    if name in headers:
+                        raise QuantArtifactError(
+                            f"张量 {name} 在 {headers[name].file} 与 {file.name} 重复映射"
+                        )
+                    tensor = handle.get_slice(name)
+                    headers[name] = _TensorHeader(
+                        dtype=tensor.get_dtype(),
+                        shape=tuple(tensor.get_shape()),
+                        file=file.name,
+                    )
+        except QuantArtifactError:
+            raise
+        except Exception as exc:
+            raise QuantArtifactError(f"无法读取权重头 {file}: {exc}") from exc
+    return headers
+
+
+def _validate_tensor_headers(
+    headers: Mapping[str, _TensorHeader], expected: Mapping[str, tuple[int, int]]
+) -> None:
+    expected_quant_tensors = {
+        name for prefix in expected for name in (prefix + ".weight", prefix + ".weight_scale")
+    }
+    missing = sorted(expected_quant_tensors - headers.keys())
+    if missing:
+        raise QuantArtifactError(f"量化张量缺失: {', '.join(missing[:4])}")
+
+    for prefix, shape in expected.items():
+        weight_name = prefix + ".weight"
+        scale_name = prefix + ".weight_scale"
+        weight = headers[weight_name]
+        scale = headers[scale_name]
+        if weight.dtype != "I8" or weight.shape != shape:
+            raise QuantArtifactError(
+                f"{weight_name} 期望 int8 {shape}，实际 {weight.dtype} {weight.shape}"
+            )
+        if scale.dtype not in _FLOAT_DTYPES or scale.shape not in {(shape[0],), (shape[0], 1)}:
+            raise QuantArtifactError(
+                f"{scale_name} 归一化前应为浮点 [{shape[0]}] 或 [{shape[0]},1]，"
+                f"实际 {scale.dtype} {scale.shape}"
+            )
+
+    unexpected_quant = sorted(
+        name
+        for name, header in headers.items()
+        if name not in expected_quant_tensors
+        and (name.endswith(".weight_scale") or header.dtype == "I8")
+    )
+    if unexpected_quant:
+        raise QuantArtifactError(f"多余的量化张量: {', '.join(unexpected_quant[:4])}")
+    non_float = sorted(
+        name
+        for name, header in headers.items()
+        if name not in expected_quant_tensors and header.dtype not in _FLOAT_DTYPES
+    )
+    if non_float:
+        raise QuantArtifactError(f"norm/embedding/非量化参数必须是浮点: {', '.join(non_float[:4])}")
+
+
+def inspect_quant_artifact(
+    path: str | Path, *, tensor_parallel_size: int = 1
+) -> QuantArtifactMetadata:
+    """只读 JSON 与 safetensors header，在模型构造前校验正式 W8A8 产物。"""
+    if tensor_parallel_size != 1:
+        raise QuantArtifactError("compressed-tensors W8A8 当前仅支持 tp=1")
+    root = Path(path).expanduser().resolve()
+    if not root.is_dir():
+        raise QuantArtifactError(f"量化产物目录不存在: {root}")
+    model_config = _read_json_object(root / "config.json")
+    quant_config = model_config.get("quantization_config")
+    if not isinstance(quant_config, Mapping):
+        raise QuantArtifactError("config.json.quantization_config 缺失")
+    targets, ignore = _validate_quantization_config(quant_config)
+    expected = _expected_quantized_modules(model_config)
+    files = _artifact_files(root)
+    headers = _read_tensor_headers(files)
+    _validate_tensor_headers(headers, expected)
+
+    manifest_path = root / ARTIFACT_MANIFEST_FILENAME
+    if manifest_path.is_file():
+        manifest = load_artifact_manifest(manifest_path)
+        validate_artifact_files(root, manifest)
+    else:
+        warnings.warn(
+            f"{root} 缺少 {ARTIFACT_MANIFEST_FILENAME}；加载契约有效，但本次产物不可完整回放",
+            UserWarning,
+            stacklevel=2,
+        )
+    return QuantArtifactMetadata(
+        path=str(root),
+        quant_method=str(quant_config["quant_method"]),
+        format=str(quant_config["format"]),
+        quantization_status=str(quant_config["quantization_status"]),
+        targets=targets,
+        ignore=ignore,
+        producer_version=str(quant_config.get("version", "")),
+        quantized_modules=tuple(sorted(expected)),
+        tensor_names=tuple(sorted(headers)),
+        tensor_files=tuple(file.name for file in files),
+    )
 
 
 def unpack_weight_packed(

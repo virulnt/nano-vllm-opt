@@ -1,6 +1,14 @@
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
 from transformers import AutoConfig
+
+from myvllm.quant.compressed_tensors import inspect_quant_artifact
+
+if TYPE_CHECKING:
+    from myvllm.quant.compressed_tensors import QuantArtifactMetadata
 
 
 @dataclass(slots=True)
@@ -21,6 +29,10 @@ class Config:
     # 量化: None（fp16，默认）| "int8"（W8A8：权重 per-channel int8、激活 per-token 动态 int8）
     #       | "w4a16"（权重 group int4 packed + group scale，激活 fp16）
     quantization: str | None = None
+    # 仅正式 W8A8 路径有值；inspect 在模型/CUDA 参数分配前完成。
+    quant_artifact_metadata: "QuantArtifactMetadata | None" = field(
+        init=False, default=None, repr=False
+    )
     # W4A16 GEMM：triton 为项目内实现；marlin 为独立高性能可选后端。
     w4a16_backend: str = "marlin"
     # 投机解码（prompt-lookup n-gram）。speculative=False 时行为与非投机完全一致。
@@ -35,11 +47,33 @@ class Config:
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert self.attention_backend in ("flash_attn", "triton")
-        assert self.quantization in (None, "int8", "w4a16")
+        assert self.quantization in (None, "int8", "w4a16", "w8a8")
         assert self.w4a16_backend in ("triton", "marlin")
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
         assert self.ngram_corpus_max_entries >= 1
+        # 正式 int-quantized 产物只能走严格 W8A8 loader；避免调用方漏传开关后
+        # 按 FP 参数构造模型，直到 copy 时才因 dtype/显存峰值失败。
+        config_path = os.path.join(self.model, "config.json")
+        try:
+            with open(config_path, encoding="utf-8") as handle:
+                raw_quant = json.load(handle).get("quantization_config")
+        except (OSError, json.JSONDecodeError, AttributeError):
+            raw_quant = None
+        is_int_quantized = (
+            isinstance(raw_quant, dict)
+            and raw_quant.get("quant_method") == "compressed-tensors"
+            and raw_quant.get("format") == "int-quantized"
+        )
+        if is_int_quantized:
+            if self.quantization is None:
+                self.quantization = "w8a8"
+            elif self.quantization != "w8a8":
+                raise ValueError("compressed-tensors int-quantized 产物必须使用 quantization='w8a8'")
+        if self.quantization == "w8a8":
+            self.quant_artifact_metadata = inspect_quant_artifact(
+                self.model, tensor_parallel_size=self.tensor_parallel_size
+            )
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings) # 训练时确定的最大绝对上下文长度， 由位置编码确认

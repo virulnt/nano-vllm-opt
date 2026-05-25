@@ -13,7 +13,7 @@ _QUANT_MODE: str | None = None
 
 def set_quant_mode(mode: str | None):
     global _QUANT_MODE
-    assert mode in (None, "int8", "w4a16")
+    assert mode in (None, "int8", "w4a16", "w8a8")
     _QUANT_MODE = mode
 
 
@@ -38,11 +38,16 @@ class LinearBase(nn.Module):
         self.tp_rank = dist.get_rank()
         self.tp_size = dist.get_world_size()
         self.quant_mode = _QUANT_MODE if self.quantizable else None
-        self.quantized = self.quant_mode == "int8"    # 兼容既有 int8 forward/loader 分支
+        # int8 是加载 FP 权重后在线量化的对照路径；w8a8 是正式离线产物直载路径。
+        self.quantized = self.quant_mode in ("int8", "w8a8")
+        self.offline_w8a8 = self.quant_mode == "w8a8"
         self.w4a16 = self.quant_mode == "w4a16"
-        if self.quant_mode == "int8":
+        if self.quantized:
+            if self.offline_w8a8:
+                assert self.tp_size == 1, "compressed-tensors W8A8 当前仅支持 tp=1"
             self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=torch.int8), requires_grad=False)
-            self.register_buffer("weight_scale", torch.empty(output_size, dtype=torch.float16))
+            scale_dtype = torch.float32 if self.offline_w8a8 else torch.float16
+            self.register_buffer("weight_scale", torch.empty(output_size, dtype=scale_dtype))
             self.weight_scale.weight_loader = self.weight_loader
         elif self.quant_mode == "w4a16":
             # GPTQ 原生 layout：沿 K（输入维）每 8 个 int4 LSB-first 打包进一个 int32，

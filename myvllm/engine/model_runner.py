@@ -54,7 +54,9 @@ class ModelRunner:
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
         self.model = get_model_class(hf_config)(hf_config)
-        load_model(self.model, config.model)
+        self.load_report = load_model(
+            self.model, config.model, metadata=config.quant_artifact_metadata
+        )
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
@@ -126,8 +128,28 @@ class ModelRunner:
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
-        self.run(seqs, True)
+        if self.config.quantization == "w8a8":
+            self._startup_health_check(seqs)
+        else:
+            self.run(seqs, True)
         torch.cuda.empty_cache()
+
+    @torch.inference_mode()
+    def _startup_health_check(self, seqs: list[Sequence]) -> None:
+        """正式量化 worker ready 前执行一次固定 token 的 eager logits 检查。"""
+        try:
+            input_ids, positions = self.prepare_prefill(seqs)
+            logits = self.run_model(input_ids, positions, True)
+            expected = (len(seqs), self.config.hf_config.vocab_size)
+            if tuple(logits.shape) != expected:
+                raise RuntimeError(f"W8A8 启动检查 logits 形状应为 {expected}，实际 {tuple(logits.shape)}")
+            if not torch.isfinite(logits).all().item():
+                raise RuntimeError("W8A8 启动检查发现非有限 logits")
+            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            if self.rank == 0:
+                self.sampler(logits, temperatures)
+        finally:
+            reset_context()
 
     def allocate_kv_cache(self):
         config = self.config
