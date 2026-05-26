@@ -21,6 +21,7 @@
 阶段：
 
     smooth   从源 checkpoint 流式折叠 alpha，写出一份 FP checkpoint
+    smooth-reference  从 LLMC checkpoint 恢复其实际 scale，再用我们的 fold 写出 FP checkpoint
     gptq     用 llm-compressor GPTQModifier(W8A8) 量化那份 checkpoint
     convert  compressed-tensors 可由 nano-vllm 直接加载，无需重新量化
     eval     用 fake-quant oracle 测 corpus PPL
@@ -122,6 +123,91 @@ def stage_smooth(source: Path, output: Path, alpha: float) -> None:
         if (source / name).is_file():
             shutil.copyfile(source / name, output / name)
     print(f"[smooth] alpha={alpha}，折叠 {folded} 组，写出 {output}")
+
+
+def recover_reference_scale(
+    source_norm: torch.Tensor, reference_norm: torch.Tensor
+) -> torch.Tensor:
+    """由 ``gamma_source / gamma_smoothed`` 恢复 checkpoint 实际使用的 scale。"""
+    if source_norm.ndim != 1 or reference_norm.shape != source_norm.shape:
+        raise ValueError(
+            "源与参考 RMSNorm 权重必须是相同形状的一维张量："
+            f"{tuple(source_norm.shape)} vs {tuple(reference_norm.shape)}"
+        )
+    scale = source_norm.float() / reference_norm.float()
+    if not bool(torch.isfinite(scale).all()) or not bool((scale > 0).all()):
+        raise ValueError("从参考 RMSNorm 恢复出的 scale 必须全部有限且为正")
+    return scale
+
+
+def stage_smooth_reference(source: Path, reference: Path, output: Path) -> None:
+    """使用 LLMC checkpoint 的实际 scale 执行本项目 fold，形成严格单变量对比。"""
+    from safetensors.torch import save_file
+
+    if output.exists() and any(output.iterdir()):
+        raise SystemExit(f"输出目录非空，拒绝覆盖: {output}")
+    output.mkdir(parents=True, exist_ok=True)
+
+    weight_map, handles = _source_readers(source)
+    reference_map, reference_handles = _source_readers(reference)
+
+    def read(name: str) -> torch.Tensor:
+        return handles[weight_map[name]].get_tensor(name)
+
+    def read_reference(name: str) -> torch.Tensor:
+        return reference_handles[reference_map[name]].get_tensor(name)
+
+    layer_ids = sorted(
+        {
+            int(name.split(".")[2])
+            for name in weight_map
+            if name.startswith("model.layers.") and name.split(".")[2].isdigit()
+        }
+    )
+    tensors = {
+        name: read(name) for name in weight_map if not name.startswith("model.layers.")
+    }
+    folded = 0
+    for layer_id in layer_ids:
+        prefix = f"model.layers.{layer_id}."
+        local = {
+            name[len(prefix) :]: read(name)
+            for name in weight_map
+            if name.startswith(prefix)
+        }
+        for _group, (norm_name, linear_names) in SMOOTH_GROUPS.items():
+            norm_key = prefix + norm_name + ".weight"
+            scale = recover_reference_scale(read(norm_key), read_reference(norm_key))
+            fold_rmsnorm_linears(
+                local[norm_name + ".weight"],
+                [local[name + ".weight"] for name in linear_names],
+                scale,
+            )
+            if not torch.equal(
+                local[norm_name + ".weight"], read_reference(norm_key)
+            ):
+                raise RuntimeError(
+                    f"{norm_key} 未逐位复现参考 fold，拒绝进入 GPTQ"
+                )
+            folded += 1
+        for suffix, tensor in local.items():
+            tensors[prefix + suffix] = tensor
+        print(f"  参考 scale 折叠层 {layer_id}", flush=True)
+
+    save_file(tensors, output / "model.safetensors", metadata={"format": "pt"})
+    for name in _AUX_FILES:
+        if (source / name).is_file():
+            shutil.copyfile(source / name, output / name)
+    (output / "smooth-reference.json").write_text(
+        json.dumps(
+            {"reference": str(reference), "folded_groups": folded},
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"[smooth-reference] 折叠 {folded} 组，写出 {output}")
 
 
 def _load_absmax() -> dict:
@@ -280,6 +366,12 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path,
                         default=Path("~/huggingface/w8a8-community").expanduser())
     parser.add_argument("--alpha", type=float, default=0.8)
+    parser.add_argument(
+        "--smooth-reference",
+        type=Path,
+        default=None,
+        help="LLMC 已平滑 checkpoint；smooth-reference 阶段从中恢复实际 scale",
+    )
     parser.add_argument("--stages", default="oneshot,inspect")
     parser.add_argument("--calib-samples", type=int, default=CALIB_SAMPLES)
     parser.add_argument("--calib-seqlen", type=int, default=CALIB_SEQLEN)
@@ -296,6 +388,14 @@ def main() -> int:
                       args.alpha, args.calib_samples, args.calib_seqlen)
     if "smooth" in stages:
         stage_smooth(Path(os.path.expanduser(str(args.source))), folded, args.alpha)
+    if "smooth-reference" in stages:
+        if args.smooth_reference is None:
+            raise SystemExit("smooth-reference 阶段必须传 --smooth-reference")
+        stage_smooth_reference(
+            Path(os.path.expanduser(str(args.source))),
+            Path(os.path.expanduser(str(args.smooth_reference))),
+            folded,
+        )
     if "gptq" in stages:
         stage_gptq(folded, gptq_dir, args.calib_samples, args.calib_seqlen)
     if "inspect" in stages:

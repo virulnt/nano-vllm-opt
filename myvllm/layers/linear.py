@@ -6,15 +6,38 @@ import torch.distributed as dist
 from myvllm.kernels.triton_int8_gemm import int8_gemm
 from myvllm.kernels.w4a16 import w4a16_gemm
 from myvllm.layers.quant import quant_per_token, quant_per_channel
+from myvllm.quant.dispatch import record_w8a8_path
 
 # 量化开关（照搬 attention.py 的模块级后端开关惯例），由 ModelRunner 设置
 _QUANT_MODE: str | None = None
+_W8A8_PATH_METRICS: torch.Tensor | None = None
+_W8A8_PRODUCER_FUSION = True
 
 
 def set_quant_mode(mode: str | None):
     global _QUANT_MODE
     assert mode in (None, "int8", "w4a16", "w8a8")
     _QUANT_MODE = mode
+
+
+def set_w8a8_producer_fusion(enabled: bool) -> None:
+    global _W8A8_PRODUCER_FUSION
+    if type(enabled) is not bool:
+        raise TypeError("W8A8 producer fusion 开关必须是 bool")
+    _W8A8_PRODUCER_FUSION = enabled
+
+
+def set_w8a8_path_metrics(metrics: torch.Tensor | None) -> None:
+    """绑定进程内共享 device 计数器；ModelRunner 生命周期结束时必须清空。"""
+    global _W8A8_PATH_METRICS
+    if metrics is not None and (
+        not metrics.is_cuda
+        or metrics.dtype != torch.int64
+        or tuple(metrics.shape) != (2, 2)
+        or not metrics.is_contiguous()
+    ):
+        raise ValueError("W8A8 path metrics 必须是 CUDA int64 contiguous [2,2]")
+    _W8A8_PATH_METRICS = metrics
 
 
 def divide(numerator, denominator):
@@ -37,10 +60,13 @@ class LinearBase(nn.Module):
         self.tp_dim = tp_dim
         self.tp_rank = dist.get_rank()
         self.tp_size = dist.get_world_size()
+        # 预量化输入不再携带原始 FP 激活，输出 dtype 必须在模型构造期固定。
+        self.output_dtype = torch.get_default_dtype()
         self.quant_mode = _QUANT_MODE if self.quantizable else None
         # int8 是加载 FP 权重后在线量化的对照路径；w8a8 是正式离线产物直载路径。
         self.quantized = self.quant_mode in ("int8", "w8a8")
         self.offline_w8a8 = self.quant_mode == "w8a8"
+        self.producer_fused = self.offline_w8a8 and _W8A8_PRODUCER_FUSION
         self.w4a16 = self.quant_mode == "w4a16"
         if self.quantized:
             if self.offline_w8a8:
@@ -71,6 +97,73 @@ class LinearBase(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
+
+    def _validate_quantized_input(
+        self, x_q: torch.Tensor, x_scale: torch.Tensor
+    ) -> None:
+        if not self.quantized:
+            raise RuntimeError("forward_quantized 仅支持 W8A8 Linear")
+        if x_q.dtype != torch.int8:
+            raise TypeError(f"x_q 必须是 int8，实际为 {x_q.dtype}")
+        if x_scale.dtype != torch.float32:
+            raise TypeError(f"x_scale 必须是 float32，实际为 {x_scale.dtype}")
+        if x_q.ndim != 2:
+            raise ValueError(f"x_q 必须是二维 [M,K]，实际 shape={tuple(x_q.shape)}")
+        if tuple(x_scale.shape) != (x_q.shape[0],):
+            raise ValueError(
+                f"x_scale 必须是逐行 [{x_q.shape[0]}]，实际 shape={tuple(x_scale.shape)}"
+            )
+        if x_q.shape[1] != self.weight.shape[1]:
+            raise ValueError(
+                f"x_q 的 K={x_q.shape[1]} 与权重 K={self.weight.shape[1]} 不一致"
+            )
+        if not x_q.is_cuda or x_q.device != self.weight.device:
+            raise ValueError("x_q 必须与权重位于同一 CUDA device")
+        if x_scale.device != x_q.device:
+            raise ValueError("x_scale 必须与 x_q 位于同一 device")
+        if not x_scale.is_contiguous():
+            raise ValueError("x_scale 必须连续")
+
+    def _forward_int8(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        *,
+        out_dtype: torch.dtype,
+        fused_path: bool,
+    ) -> torch.Tensor:
+        """四类量化 Linear 共用的 GEMM、bias 与 Row-TP 收敛路径。"""
+        self._validate_quantized_input(x_q, x_scale)
+        record_w8a8_path(
+            _W8A8_PATH_METRICS,
+            fused=fused_path,
+            rows=x_q.shape[0],
+        )
+        if x_q.shape[0] == 0:
+            y = torch.empty(
+                (0, self.weight.shape[0]), dtype=out_dtype, device=x_q.device
+            )
+        else:
+            y = int8_gemm(
+                x_q,
+                self.weight,
+                x_scale,
+                self.weight_scale,
+                out_dtype=out_dtype,
+            )
+        if self.bias is not None and (self.tp_dim != 1 or self.tp_rank == 0):
+            y = y + self.bias
+        if self.tp_dim == 1 and self.tp_size > 1:
+            dist.all_reduce(y)
+        return y
+
+    def forward_quantized(
+        self, x_q: torch.Tensor, x_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """消费已量化激活；不得再次调用动态 per-token 量化。"""
+        return self._forward_int8(
+            x_q, x_scale, out_dtype=self.output_dtype, fused_path=True
+        )
 
 
 class ReplicatedLinear(LinearBase):
@@ -133,10 +226,9 @@ class ColumnParallelLinear(LinearBase):
             return y
         if self.quantized:
             x_q, x_scale = quant_per_token(x)
-            y = int8_gemm(x_q, self.weight, x_scale, self.weight_scale, out_dtype=x.dtype)
-            if self.bias is not None:
-                y = y + self.bias
-            return y
+            return self._forward_int8(
+                x_q, x_scale, out_dtype=x.dtype, fused_path=False
+            )
         return F.linear(x, self.weight, self.bias)
 
 
@@ -270,9 +362,9 @@ class RowParallelLinear(LinearBase):
                 y = y + self.bias
         elif self.quantized:
             x_q, x_scale = quant_per_token(x)
-            y = int8_gemm(x_q, self.weight, x_scale, self.weight_scale, out_dtype=x.dtype)
-            if self.bias is not None and self.tp_rank == 0:
-                y = y + self.bias
+            return self._forward_int8(
+                x_q, x_scale, out_dtype=x.dtype, fused_path=False
+            )
         else:
             y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
         if self.tp_size > 1:

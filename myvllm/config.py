@@ -9,6 +9,7 @@ from myvllm.quant.compressed_tensors import inspect_quant_artifact
 
 if TYPE_CHECKING:
     from myvllm.quant.compressed_tensors import QuantArtifactMetadata
+    from myvllm.quant.dispatch import W8A8ExecutionProfile
 
 
 @dataclass(slots=True)
@@ -33,6 +34,13 @@ class Config:
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(
         init=False, default=None, repr=False
     )
+    # Task 7 profile 只决定融合/未融合与服务路由建议，绝不触发运行期权重反量化。
+    w8a8_dispatch_profile: str | None = None
+    w8a8_dispatch_strict: bool = False
+    w8a8_producer_fusion: bool = True
+    w8a8_execution_profile: "W8A8ExecutionProfile | None" = field(
+        init=False, default=None, repr=False
+    )
     # W4A16 GEMM：triton 为项目内实现；marlin 为独立高性能可选后端。
     w4a16_backend: str = "marlin"
     # 投机解码（prompt-lookup n-gram）。speculative=False 时行为与非投机完全一致。
@@ -53,6 +61,10 @@ class Config:
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
         assert self.ngram_corpus_max_entries >= 1
+        if type(self.w8a8_dispatch_strict) is not bool:
+            raise TypeError("w8a8_dispatch_strict 必须是 bool")
+        if type(self.w8a8_producer_fusion) is not bool:
+            raise TypeError("w8a8_producer_fusion 必须是 bool")
         # 正式 int-quantized 产物只能走严格 W8A8 loader；避免调用方漏传开关后
         # 按 FP 参数构造模型，直到 copy 时才因 dtype/显存峰值失败。
         config_path = os.path.join(self.model, "config.json")
@@ -75,5 +87,34 @@ class Config:
             self.quant_artifact_metadata = inspect_quant_artifact(
                 self.model, tensor_parallel_size=self.tensor_parallel_size
             )
+            if self.w8a8_dispatch_profile is not None:
+                from myvllm.quant.dispatch import load_w8a8_execution_profile
+
+                profile_path = os.path.abspath(
+                    os.path.expanduser(self.w8a8_dispatch_profile)
+                )
+                self.w8a8_execution_profile = load_w8a8_execution_profile(
+                    profile_path
+                )
+                self.w8a8_dispatch_profile = profile_path
+            elif self.w8a8_dispatch_strict:
+                raise ValueError("strict W8A8 benchmark 必须提供 w8a8_dispatch_profile")
+        elif (
+            self.w8a8_dispatch_profile is not None
+            or self.w8a8_dispatch_strict
+            or not self.w8a8_producer_fusion
+        ):
+            raise ValueError("W8A8 dispatch profile 只能与 quantization='w8a8' 同时使用")
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        # strict benchmark 在创建 process group 和分配模型参数前完成 ABI 预检；
+        # ModelRunner 仍会在 rank device 上再次绑定，防止进程环境发生变化。
+        if self.w8a8_execution_profile is not None and self.w8a8_dispatch_strict:
+            from myvllm.quant.dispatch import bind_runtime, current_runtime_signature
+
+            self.w8a8_execution_profile = bind_runtime(
+                self.w8a8_execution_profile,
+                current_runtime_signature(0),
+                input_dtype=str(self.hf_config.dtype).removeprefix("torch."),
+                strict=True,
+            )
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings) # 训练时确定的最大绝对上下文长度， 由位置编码确认

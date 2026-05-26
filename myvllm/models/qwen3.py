@@ -75,6 +75,23 @@ class Qwen3Attention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden_states)
+        return self._forward_qkv(positions, qkv)
+
+    def forward_quantized(
+        self,
+        positions: torch.Tensor,
+        hidden_states_q: torch.Tensor,
+        hidden_states_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        """消费 RMSNorm 直接产生的 A8；o_proj 暂保留通用动态 A8。"""
+        qkv = self.qkv_proj.forward_quantized(
+            hidden_states_q, hidden_states_scale
+        )
+        return self._forward_qkv(positions, qkv)
+
+    def _forward_qkv(
+        self, positions: torch.Tensor, qkv: torch.Tensor
+    ) -> torch.Tensor:
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
@@ -116,6 +133,14 @@ class Qwen3MLP(nn.Module):
         x = self.down_proj(x)
         return x
 
+    def forward_quantized(
+        self, x_q: torch.Tensor, x_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """消费 post-attention RMSNorm 的 A8，并融合 MLP producer。"""
+        gate_up = self.gate_up_proj.forward_quantized(x_q, x_scale)
+        down_q, down_scale = self.act_fn.forward_quantized(gate_up)
+        return self.down_proj.forward_quantized(down_q, down_scale)
+
 
 class Qwen3DecoderLayer(nn.Module):
 
@@ -142,6 +167,7 @@ class Qwen3DecoderLayer(nn.Module):
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.w8a8 = self.self_attn.qkv_proj.producer_fused
 
     def forward(
         self,
@@ -149,6 +175,26 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.w8a8:
+            if residual is None:
+                hidden_q, hidden_scale = self.input_layernorm.forward_quantized(
+                    hidden_states
+                )
+                residual = hidden_states
+            else:
+                hidden_q, hidden_scale, residual = (
+                    self.input_layernorm.forward_quantized(hidden_states, residual)
+                )
+            hidden_states = self.self_attn.forward_quantized(
+                positions, hidden_q, hidden_scale
+            )
+            hidden_q, hidden_scale, residual = (
+                self.post_attention_layernorm.forward_quantized(
+                    hidden_states, residual
+                )
+            )
+            hidden_states = self.mlp.forward_quantized(hidden_q, hidden_scale)
+            return hidden_states, residual
         if residual is None:
             hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
         else:
