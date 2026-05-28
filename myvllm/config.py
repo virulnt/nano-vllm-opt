@@ -27,8 +27,10 @@ class Config:
     num_kvcache_blocks: int = -1
     # attention 后端（全链路 prefill+decode）："triton"（kernel，默认）| "flash_attn"（对比基线，需装库）
     attention_backend: str = "triton"
-    # 量化: None（fp16，默认）| "int8"（W8A8：权重 per-channel int8、激活 per-token 动态 int8）
-    #       | "w4a16"（权重 group int4 packed + group scale，激活 fp16）
+    # 量化模式（默认 None=fp16）：
+    #   "int8"  在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
+    #   "w8a8"  离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
+    #   "w4a16" 权重 group int4 packed + group scale，激活保持 fp16
     quantization: str | None = None
     # 仅正式 W8A8 路径有值；inspect 在模型/CUDA 参数分配前完成。
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(

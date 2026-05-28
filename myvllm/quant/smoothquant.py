@@ -1,4 +1,4 @@
-"""SmoothQuant 的等价变换、W8 量化与 W8A8 产物导出。
+"""SmoothQuant 的等价变换与 W8 量化纯函数。
 
 要解决的问题来自 Task 1 的归因：激活误差是权重误差的约 3 倍，且 144 个可量化模块里
 94 个呈现"固定通道离群"——少数几列跨 token 持续很大。per-token 的激活 scale 挂在外维 M，
@@ -19,28 +19,19 @@ SmoothQuant 的做法是把难度搬家而不是压制：在 RMSNorm 与它下�
 `o_proj` 与 `down_proj` 前面没有可直接吸收缩放的 RMSNorm，因此仍做 W8 量化，但不参与
 离线 SmoothQuant fold。这样折叠范围与标准 QKV/fc1 映射一致，也避免同时扰动两个待量化矩阵。
 
-产物格式见 `docs/quantization/w8a8-artifact-format.md`，schema 实现见 `artifact.py`。
+这些纯函数供离线量化脚本（`scripts/quantize_w8a8.py`）调用，把平滑折叠进
+checkpoint 后交给 llm-compressor 做 GPTQ 权重量化，产物为 compressed-tensors 标准格式。
 """
 
-import json
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Iterable, Sequence
 
 import torch
 
 from myvllm.layers.quant import quant_per_channel
 from myvllm.quant.artifact import (
-    ARTIFACT_MANIFEST_FILENAME,
-    CALIBRATION_MANIFEST_FILENAME,
-    QUANT_CONFIG_FILENAME,
-    ArtifactManifest,
     CalibrationManifest,
-    QuantArtifactError,
     QuantConfigError,
-    W8A8QuantConfig,
-    build_artifact_files,
-    dump_canonical_json,
 )
 
 # scale 与 absmax 的下界。LLMC 用的也是 1e-5：低于它的通道本来就没有信息量，
@@ -66,9 +57,6 @@ SMOOTH_GROUPS = {
     ),
     "mlp": ("post_attention_layernorm", ("mlp.gate_proj", "mlp.up_proj")),
 }
-
-# 默认分片大小：safetensors 单文件太大不利于校验与断点，太小则 index 冗长
-DEFAULT_SHARD_BYTES = 2 << 30
 
 
 # --- 纯函数 --------------------------------------------------------------------
@@ -220,295 +208,4 @@ def build_calibration_manifest(
         source_revision=source_revision,
         created_at=created_at
         or datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    )
-
-
-# --- 导出 ----------------------------------------------------------------------
-
-
-def layer_ids_from_index(weight_map: Mapping[str, str]) -> list[int]:
-    """从 index 的 weight_map 推出层号集合，按路径组件精确匹配。"""
-    ids = set()
-    for name in weight_map:
-        parts = name.split(".")
-        if len(parts) > 3 and parts[0] == "model" and parts[1] == "layers":
-            if parts[2].isascii() and parts[2].isdigit():
-                ids.add(int(parts[2]))
-    return sorted(ids)
-
-
-class _ShardWriter:
-    """按累计字节切分 safetensors 分片，并记录 tensor→分片映射。
-
-    边攒边写而不是一次性 save：Qwen3-4B 的产物约 4.4GB，本机可用内存只有十几 GB，
-    把整份 state dict 攒在内存里既没必要也不稳。
-    """
-
-    def __init__(self, output_dir: Path, shard_bytes: int = DEFAULT_SHARD_BYTES):
-        self.output_dir = Path(output_dir)
-        self.shard_bytes = shard_bytes
-        self._buffer: dict[str, torch.Tensor] = {}
-        self._buffered_bytes = 0
-        # 已落盘分片的 (临时文件名, tensor 名列表)。分片攒满就写盘，内存里只留当前这一份。
-        self._written: list[tuple[Path, list[str]]] = []
-        self.weight_map: dict[str, str] = {}
-        self.total_bytes = 0
-
-    def add(self, name: str, tensor: torch.Tensor) -> None:
-        if name in self.weight_map or name in self._buffer:
-            raise QuantArtifactError(f"重复写入同名 tensor: {name}")
-        tensor = tensor.detach().contiguous().cpu()
-        nbytes = tensor.numel() * tensor.element_size()
-        self._buffer[name] = tensor
-        self._buffered_bytes += nbytes
-        self.total_bytes += nbytes
-        if self._buffered_bytes >= self.shard_bytes:
-            self._flush()
-
-    def _flush(self) -> None:
-        """把当前缓冲写成一个临时分片并立刻释放内存。
-
-        最终文件名要带 `-of-{总数}`，而总数在全部写完之前不知道；所以先写临时名，
-        finalize 时再重命名。这样内存峰值是一个分片而不是整份产物——Qwen3-4B 的产物
-        约 4.4GB，本机可用内存十几 GB，攒完再写虽然能跑，但没有任何理由这么做。
-        """
-        from safetensors.torch import save_file
-
-        if not self._buffer:
-            return
-        path = self.output_dir / f".shard-{len(self._written):05d}.tmp"
-        save_file(self._buffer, path, metadata={"format": "pt"})
-        self._written.append((path, list(self._buffer)))
-        self._buffer = {}
-        self._buffered_bytes = 0
-
-    def finalize(self) -> list[str]:
-        """把临时分片改成正式名字并写 index。返回登记用的文件名（含 index）。"""
-        self._flush()
-        total = len(self._written)
-        names = []
-        for position, (path, tensor_names) in enumerate(self._written, start=1):
-            filename = f"model-{position:05d}-of-{total:05d}.safetensors"
-            path.rename(self.output_dir / filename)
-            for tensor_name in tensor_names:
-                self.weight_map[tensor_name] = filename
-            names.append(filename)
-        dump_canonical_json(
-            {
-                "metadata": {"total_size": self.total_bytes},
-                "weight_map": dict(sorted(self.weight_map.items())),
-            },
-            self.output_dir / "model.safetensors.index.json",
-        )
-        return names + ["model.safetensors.index.json"]
-
-
-def _source_readers(source_dir: Path):
-    """打开源 checkpoint 的全部分片，返回 (weight_map, 文件名 -> safetensors 句柄)。
-
-    同时支持两种布局：分片 checkpoint 带 `model.safetensors.index.json`（Qwen3-4B），
-    小模型则只有单个 `model.safetensors` 而没有 index（Qwen3-0.6B）。后者不是异常情况，
-    冒烟验证正好要走这条路，因此在这里就地补全 weight_map，而不是让调用方分叉。
-    """
-    from safetensors import safe_open
-
-    index_path = source_dir / "model.safetensors.index.json"
-    if index_path.is_file():
-        weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
-    else:
-        single = source_dir / "model.safetensors"
-        if not single.is_file():
-            raise QuantArtifactError(
-                f"源 checkpoint 既没有 {index_path.name} 也没有 {single.name}: {source_dir}"
-            )
-        with safe_open(single, framework="pt") as handle:
-            weight_map = {name: single.name for name in handle.keys()}
-    handles = {
-        filename: safe_open(source_dir / filename, framework="pt")
-        for filename in sorted(set(weight_map.values()))
-    }
-    return weight_map, handles
-
-
-def export_w8a8_artifact(
-    source_dir: Path | str,
-    output_dir: Path | str,
-    *,
-    smooth_scales: Mapping[int, Mapping[str, torch.Tensor]],
-    quant_config: W8A8QuantConfig,
-    calibration: CalibrationManifest,
-    model_version: str,
-    quant_version: str,
-    kernel_version: str,
-    alpha: float,
-    smooth_groups: Sequence[str] = tuple(SMOOTH_GROUPS),
-    group_alphas: Mapping[str, float] | None = None,
-    shard_bytes: int = DEFAULT_SHARD_BYTES,
-) -> Path:
-    """把源 FP checkpoint 折叠 + W8 量化后导出为完整 W8A8 artifact，返回输出目录。
-
-    与手册 §8.2 列出的 `export_w8a8_artifact(model, tokenizer, config, output_dir)` 相比，
-    这里接的是**源目录而不是加载好的模型**：Qwen3-4B 的 FP 权重有 7.5GB，本机可用内存
-    十几 GB，先把整个 HF 模型读进来再导出会让内存成为无谓的瓶颈。改为逐层从 safetensors
-    流式读取后，峰值只有一层权重（约 200MB）。
-
-    `smooth_scales` 形如 `{layer_id: {"attn": s, "mlp": s}}`，由校准阶段产出。
-    """
-    source_dir, output_dir = Path(source_dir), Path(output_dir)
-    smooth_groups = tuple(smooth_groups)
-    supported_groups = set(SMOOTH_GROUPS)
-    unknown_groups = sorted(set(smooth_groups) - supported_groups)
-    if unknown_groups:
-        raise QuantArtifactError(
-            f"未知 smooth group: {', '.join(unknown_groups)}；"
-            f"支持 {', '.join(sorted(supported_groups))}"
-        )
-    if len(set(smooth_groups)) != len(smooth_groups):
-        raise QuantArtifactError("smooth_groups 不得重复")
-    group_alphas = dict(
-        group_alphas or {group: float(alpha) for group in smooth_groups}
-    )
-    if set(group_alphas) != set(smooth_groups):
-        raise QuantArtifactError(
-            "group_alphas 的键必须与 smooth_groups 完全一致："
-            f"{sorted(group_alphas)} vs {sorted(smooth_groups)}"
-        )
-    for group, value in group_alphas.items():
-        if (
-            not isinstance(value, (int, float))
-            or isinstance(value, bool)
-            or not 0.0 <= float(value) <= 1.0
-        ):
-            raise QuantArtifactError(
-                f"group_alphas[{group!r}] 必须落在 [0, 1]，实际是 {value!r}"
-            )
-    if output_dir.exists() and any(output_dir.iterdir()):
-        # 产物目录不可原地修改：换权重必须换目录
-        raise QuantArtifactError(f"输出目录已存在且非空，拒绝覆盖: {output_dir}")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    weight_map, handles = _source_readers(source_dir)
-    layer_ids = layer_ids_from_index(weight_map)
-    if not layer_ids:
-        raise QuantArtifactError(f"源 checkpoint 里没有 model.layers.*: {source_dir}")
-    missing = sorted(set(layer_ids) - set(smooth_scales))
-    if missing:
-        raise QuantArtifactError(f"缺少这些层的 smooth scale: {missing}")
-
-    def read(name: str) -> torch.Tensor:
-        return handles[weight_map[name]].get_tensor(name)
-
-    writer = _ShardWriter(output_dir, shard_bytes)
-    quantized_names: list[str] = []
-
-    # 非层级张量原样保留（embed_tokens 与最后的 model.norm）
-    for name in sorted(n for n in weight_map if not n.startswith("model.layers.")):
-        writer.add(name, read(name))
-
-    for layer_id in layer_ids:
-        prefix = f"model.layers.{layer_id}."
-        tensors = {
-            suffix: read(prefix + suffix)
-            for suffix in sorted(
-                n[len(prefix) :] for n in weight_map if n.startswith(prefix)
-            )
-        }
-        scales = smooth_scales[layer_id]
-        for group, (norm_name, linear_names) in SMOOTH_GROUPS.items():
-            if group not in smooth_groups:
-                continue
-            if group not in scales:
-                raise QuantArtifactError(
-                    f"层 {layer_id} 缺少 {group} 组的 smooth scale"
-                )
-            fold_rmsnorm_linears(
-                tensors[norm_name + ".weight"],
-                [tensors[n + ".weight"] for n in linear_names],
-                scales[group],
-            )
-        for suffix, tensor in tensors.items():
-            name = prefix + suffix
-            linear = suffix[: -len(".weight")] if suffix.endswith(".weight") else None
-            if linear in QUANTIZED_LINEARS:
-                q, scale = quantize_weight_per_channel(tensor)
-                writer.add(f"{prefix}{linear}.qweight", q)
-                writer.add(f"{prefix}{linear}.weight_scale", scale)
-                quantized_names.append(f"{prefix}{linear}")
-            else:
-                writer.add(name, tensor)
-
-    shard_files = writer.finalize()
-
-    config_payload = json.loads(
-        (source_dir / "config.json").read_text(encoding="utf-8")
-    )
-    config_payload["quantization_config"] = {
-        "quant_method": quant_config.quant_method,
-        "format_version": quant_config.format_version,
-        "alpha": float(alpha),
-        "group_alphas": {key: float(group_alphas[key]) for key in sorted(group_alphas)},
-        "smooth_groups": list(smooth_groups),
-        "calibration": calibration.dataset_name,
-    }
-    dump_canonical_json(config_payload, output_dir / "config.json")
-    dump_canonical_json(quant_config.to_json(), output_dir / QUANT_CONFIG_FILENAME)
-    dump_canonical_json(
-        calibration.to_json(), output_dir / CALIBRATION_MANIFEST_FILENAME
-    )
-
-    # tokenizer 等辅助文件原样复制：artifact 必须能被新进程独立加载
-    copied = _copy_auxiliary_files(source_dir, output_dir)
-
-    registered = sorted(
-        shard_files
-        + ["config.json", QUANT_CONFIG_FILENAME, CALIBRATION_MANIFEST_FILENAME]
-        + copied
-    )
-    manifest = ArtifactManifest(
-        model_version=model_version,
-        quant_version=quant_version,
-        kernel_version=kernel_version,
-        source_model=calibration.source_model,
-        source_revision=calibration.source_revision,
-        created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        files=build_artifact_files(output_dir, registered),
-    )
-    dump_canonical_json(manifest.to_json(), output_dir / ARTIFACT_MANIFEST_FILENAME)
-    return output_dir
-
-
-_AUXILIARY_FILES = (
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "vocab.json",
-    "merges.txt",
-    "generation_config.json",
-    "special_tokens_map.json",
-)
-
-
-def _copy_auxiliary_files(source_dir: Path, output_dir: Path) -> list[str]:
-    """复制 tokenizer 等文件，让 artifact 目录可被独立加载。"""
-    import shutil
-
-    copied = []
-    for name in _AUXILIARY_FILES:
-        source = source_dir / name
-        if source.is_file():
-            shutil.copyfile(source, output_dir / name)
-            copied.append(name)
-    return copied
-
-
-def dequantize_weight(
-    qweight: torch.Tensor, weight_scale: torch.Tensor, dtype: torch.dtype
-) -> torch.Tensor:
-    """`qweight × weight_scale` 还原成 FP 权重，供 oracle 与 round-trip 校验使用。
-
-    这不是推理路径——推理走 INT8 GEMM，不会把权重反量化回 FP。它的用途是在 Task 4 的
-    loader 就位之前，用 FP GEMM 复现 artifact 应有的数值，从而把"导出对不对"与
-    "loader 对不对"分成两个可以各自失败的问题。
-    """
-    return (qweight.to(torch.float32) * weight_scale.to(torch.float32)[:, None]).to(
-        dtype
     )

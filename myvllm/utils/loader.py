@@ -129,9 +129,6 @@ def load_model(
                 elif weight_name.endswith(".weight_scale"):
                     source_base = weight_name[: -len(".weight_scale")]
                     param_target = source_base + ".weight_scale"
-                # nano-vllm 自有 W8A8 artifact 的 qweight 仍归一化为层权重。
-                elif weight_name.endswith(".qweight"):
-                    param_target = weight_name[: -len(".qweight")] + ".weight"
                 else:
                     param_target = weight_name
                 for k in packed_modules_mapping:

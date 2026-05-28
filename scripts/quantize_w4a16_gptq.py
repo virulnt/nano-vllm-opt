@@ -9,7 +9,7 @@ Marlin 友好配置：bits=4、group_size=128、sym=True、static act-order。
 static act-order 只改变 GPTQ 求解顺序，保存前恢复原列序，因此推理无需运行时 g_idx。
 
 用法：
-    python scripts/quantize_qwen3_4b_gptq.py
+    python scripts/quantize_w4a16_gptq.py
 
 前置：`uv sync --extra quant`。
 """

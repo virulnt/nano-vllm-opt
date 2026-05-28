@@ -1,7 +1,7 @@
 """用 llm-compressor RTN 生成标准 W4A16 compressed-tensors checkpoint。
 
 RTN 不需要校准集，用作 GPTQ 的速度/精度基线。生产 GPTQ 请使用
-``scripts/quantize_qwen3_4b_gptq.py``。
+``scripts/quantize_w4a16_gptq.py``。
 """
 
 import argparse
