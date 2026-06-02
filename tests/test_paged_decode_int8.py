@@ -1,0 +1,120 @@
+"""fused INT8 paged decode 与 PyTorch oracle 的数值测试。"""
+
+import pytest
+import torch
+
+from myvllm.kernels.int8_kv_reference import (
+    paged_attention_int8_reference,
+    quantize_asymmetric_uint8,
+)
+from myvllm.kernels.paged_decode_int8 import paged_decode_int8
+
+
+def _make_case(lengths, num_q_heads, num_kv_heads, head_dim, dtype):
+    block_size = 256
+    max_blocks = max((length + block_size - 1) // block_size for length in lengths)
+    total_blocks = len(lengths) * max_blocks + 5
+    torch.manual_seed(sum(lengths) + head_dim)
+    fp_k = torch.randn(
+        total_blocks,
+        block_size,
+        num_kv_heads,
+        head_dim,
+        dtype=dtype,
+        device="cuda",
+    )
+    fp_v = torch.randn_like(fp_k)
+    k_cache, k_qparams = quantize_asymmetric_uint8(fp_k)
+    v_cache, v_qparams = quantize_asymmetric_uint8(fp_v)
+    permutation = torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
+    block_tables = (
+        permutation[: len(lengths) * max_blocks]
+        .reshape(len(lengths), max_blocks)
+        .contiguous()
+    )
+    q = torch.randn(
+        len(lengths),
+        num_q_heads,
+        head_dim,
+        dtype=dtype,
+        device="cuda",
+    )
+    context_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    return q, k_cache, v_cache, k_qparams, v_qparams, block_tables, context_lens
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("lengths", "num_q_heads", "num_kv_heads", "head_dim"),
+    [
+        ([1, 255, 256, 257], 8, 2, 64),
+        ([513, 64], 16, 4, 128),
+        ([257], 8, 8, 128),
+    ],
+)
+def test_paged_decode_int8_matches_reference(
+    dtype, lengths, num_q_heads, num_kv_heads, head_dim
+):
+    case = _make_case(lengths, num_q_heads, num_kv_heads, head_dim, dtype)
+    q, kc, vc, ks, vs, block_tables, context_lens = case
+    expected = paged_attention_int8_reference(
+        q, kc, vc, ks, vs, block_tables, context_lens
+    )
+
+    actual = paged_decode_int8(q, kc, vc, ks, vs, block_tables, context_lens)
+
+    error = (actual.float() - expected.float()).abs()
+    tolerance = 8e-3 if dtype == torch.float16 else 4e-2
+    assert error.max().item() < tolerance
+    assert torch.isfinite(actual).all()
+
+
+def test_paged_decode_int8_is_cuda_graph_capturable():
+    case = _make_case([257, 513], 8, 2, 64, torch.bfloat16)
+    q, kc, vc, ks, vs, block_tables, context_lens = case
+    paged_decode_int8(q, kc, vc, ks, vs, block_tables, context_lens)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = paged_decode_int8(q, kc, vc, ks, vs, block_tables, context_lens)
+
+    for seed in range(3):
+        torch.manual_seed(seed)
+        q.copy_(torch.randn_like(q))
+        graph.replay()
+        expected = paged_attention_int8_reference(
+            q, kc, vc, ks, vs, block_tables, context_lens
+        )
+        error = (output.float() - expected.float()).abs().max().item()
+        assert error < 4e-2
+
+
+def test_paged_decode_int8_rejects_mismatched_qparams_layout():
+    case = _make_case([1], 8, 2, 64, torch.float16)
+    q, kc, vc, ks, vs, block_tables, context_lens = case
+
+    with pytest.raises(ValueError, match="qparams"):
+        paged_decode_int8(
+            q,
+            kc,
+            vc,
+            ks[..., :1],
+            vs,
+            block_tables,
+            context_lens,
+        )
+
+
+def test_paged_decode_int8_rejects_signed_payload():
+    case = _make_case([1], 8, 2, 64, torch.float16)
+    q, kc, vc, kq, vq, block_tables, context_lens = case
+
+    with pytest.raises(TypeError, match="payload"):
+        paged_decode_int8(
+            q,
+            kc.to(torch.int8),
+            vc,
+            kq,
+            vq,
+            block_tables,
+            context_lens,
+        )
