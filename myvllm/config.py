@@ -15,15 +15,20 @@ if TYPE_CHECKING:
 @dataclass(slots=True)
 class Config:
     model: str
-    max_num_batched_tokens: int = 16384 # 单次迭代的吞吐边界
+    max_num_batched_tokens: int = 16384  # 单次迭代的吞吐边界
     max_num_seqs: int = 512
     max_model_len: int = 4096  # 模型的上下文极限
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
     enforce_eager: bool = False
     hf_config: AutoConfig | None = None
-    eos: int = -1  # "未设置" 哨兵；LLMEngine 用 tokenizer.eos_token_id 覆盖。0 是真实 token id，不能作默认
+    eos: int = (
+        -1
+    )  # "未设置" 哨兵；LLMEngine 用 tokenizer.eos_token_id 覆盖。0 是真实 token id，不能作默认
     kvcache_block_size: int = 256
+    # KV Cache payload 精度："fp16"（模型 dtype，默认）|
+    # "int8"（分页 uint8 + 模型 dtype [scale, zero] 页）
+    kvcache_dtype: str = "fp16"
     num_kvcache_blocks: int = -1
     # attention 后端（全链路 prefill+decode）："triton"（kernel，默认）| "flash_attn"（对比基线，需装库）
     attention_backend: str = "triton"
@@ -47,15 +52,16 @@ class Config:
     w4a16_backend: str = "marlin"
     # 投机解码（prompt-lookup n-gram）。speculative=False 时行为与非投机完全一致。
     speculative: bool = False
-    num_speculative_tokens: int = 4     # 每步最多提案的 draft token 数 K
-    ngram_max: int = 3                  # 后缀匹配最大阶
-    ngram_min: int = 2                  # 后缀匹配最小阶
+    num_speculative_tokens: int = 4  # 每步最多提案的 draft token 数 K
+    ngram_max: int = 3  # 后缀匹配最大阶
+    ngram_min: int = 2  # 后缀匹配最小阶
     # 跨序列共享 draft 语料的容量上限（有界 LRU，防止长期运行无限膨胀）
     ngram_corpus_max_entries: int = 65536
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
+        assert self.kvcache_dtype in ("fp16", "int8")
         assert self.attention_backend in ("flash_attn", "triton")
         assert self.quantization in (None, "int8", "w4a16", "w8a8")
         assert self.w4a16_backend in ("triton", "marlin")
@@ -84,7 +90,9 @@ class Config:
             if self.quantization is None:
                 self.quantization = "w8a8"
             elif self.quantization != "w8a8":
-                raise ValueError("compressed-tensors int-quantized 产物必须使用 quantization='w8a8'")
+                raise ValueError(
+                    "compressed-tensors int-quantized 产物必须使用 quantization='w8a8'"
+                )
         if self.quantization == "w8a8":
             self.quant_artifact_metadata = inspect_quant_artifact(
                 self.model, tensor_parallel_size=self.tensor_parallel_size
@@ -95,9 +103,7 @@ class Config:
                 profile_path = os.path.abspath(
                     os.path.expanduser(self.w8a8_dispatch_profile)
                 )
-                self.w8a8_execution_profile = load_w8a8_execution_profile(
-                    profile_path
-                )
+                self.w8a8_execution_profile = load_w8a8_execution_profile(profile_path)
                 self.w8a8_dispatch_profile = profile_path
             elif self.w8a8_dispatch_strict:
                 raise ValueError("strict W8A8 benchmark 必须提供 w8a8_dispatch_profile")
@@ -106,7 +112,9 @@ class Config:
             or self.w8a8_dispatch_strict
             or not self.w8a8_producer_fusion
         ):
-            raise ValueError("W8A8 dispatch profile 只能与 quantization='w8a8' 同时使用")
+            raise ValueError(
+                "W8A8 dispatch profile 只能与 quantization='w8a8' 同时使用"
+            )
         self.hf_config = AutoConfig.from_pretrained(self.model)
         # strict benchmark 在创建 process group 和分配模型参数前完成 ABI 预检；
         # ModelRunner 仍会在 rank device 上再次绑定，防止进程环境发生变化。
@@ -119,4 +127,6 @@ class Config:
                 input_dtype=str(self.hf_config.dtype).removeprefix("torch."),
                 strict=True,
             )
-        self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings) # 训练时确定的最大绝对上下文长度， 由位置编码确认
+        self.max_model_len = min(
+            self.max_model_len, self.hf_config.max_position_embeddings
+        )  # 训练时确定的最大绝对上下文长度， 由位置编码确认
