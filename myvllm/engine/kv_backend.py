@@ -15,6 +15,7 @@ from myvllm.kernels.store_kvcache import store_kvcache
 from myvllm.kernels.store_kvcache_int8 import quantize_and_scatter_int8
 from myvllm.kernels.triton_attn import paged_decode_triton
 from myvllm.kernels.triton_prefill import (
+    paged_prefill_int8_triton,
     paged_prefill_triton,
     reference_prefill_attention,
     varlen_prefill_triton,
@@ -299,6 +300,7 @@ class CudaInt8KVBackend:
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
         if metadata.block_tables is None:
+            # fresh prefill：K/V 全新且未量化，直接用 raw FP16 更准（与 FP16 backend 一致）
             return varlen_prefill_triton(
                 q,
                 k,
@@ -308,7 +310,8 @@ class CudaInt8KVBackend:
                 metadata.max_seqlen_q,
                 scale=softmax_scale,
             )
-        return paged_prefill_attention_int8_reference(
+        # prefix/chunked 命中：全量 KV 已在分页 uint8 cache，走 consumer-fused read
+        return paged_prefill_int8_triton(
             q,
             storage.k_cache,
             storage.v_cache,
@@ -317,6 +320,7 @@ class CudaInt8KVBackend:
             metadata.block_tables,
             metadata.cu_seqlens_q,
             metadata.cu_seqlens_k,
+            metadata.max_seqlen_q,
             scale=softmax_scale,
         )
 

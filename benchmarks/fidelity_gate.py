@@ -64,13 +64,21 @@ def op_dump_logits(req) -> dict:
         enforce_eager=True,
         tensor_parallel_size=1,
         quantization=req.quantization,
+        # KV 量化轴：固定 quantization、切换 kvcache_dtype 即隔离出 KV 量化净影响
+        kvcache_dtype=cfg.get("kvcache_dtype", "fp16"),
         gpu_memory_utilization=_GPU_MEMORY_UTILIZATION,
         max_model_len=_MAX_MODEL_LEN,
         max_num_batched_tokens=_MAX_NUM_BATCHED_TOKENS,
     )
+    # chunk_size>0 走 cache-aware 分块前向，让 INT8 KV 真正参与（KL 才测得到 KV 量化）；
+    # =0 保持整段 fresh prefill（W8A8 权重轴对比的既有口径，不读 KV cache）。
+    chunk_size = int(cfg.get("chunk_size", 0))
     rows = []
     for ids in chunks:
-        logits = llm.forward_logits(ids)                     # [len, vocab]（cuda）
+        if chunk_size > 0:
+            logits = llm.forward_logits_chunked(ids, chunk_size)  # [len, vocab]（cuda）
+        else:
+            logits = llm.forward_logits(ids)                 # [len, vocab]（cuda）
         rows.append(logits[:-1].to(torch.float16).cpu())     # 末位无 target，丢弃
     out = torch.cat(rows, dim=0)
     os.makedirs(os.path.dirname(cfg["out_path"]), exist_ok=True)

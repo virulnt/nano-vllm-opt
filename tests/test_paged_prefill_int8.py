@@ -1,0 +1,188 @@
+"""fused INT8 paged prefill 与 PyTorch oracle 的数值测试。"""
+
+import pytest
+import torch
+
+from myvllm.kernels.int8_kv_reference import (
+    paged_prefill_attention_int8_reference,
+    quantize_asymmetric_uint8,
+)
+from myvllm.kernels.triton_prefill import (
+    _varlen_prefill_kernel,
+    paged_prefill_int8_triton,
+)
+
+
+def _cumulative(lengths):
+    """构造 [0, l0, l0+l1, ...] 前缀和。"""
+    running = 0
+    prefix = [0]
+    for length in lengths:
+        running += length
+        prefix.append(running)
+    return prefix
+
+
+def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype):
+    """构造分页 INT8 KV、block table 与 varlen q。
+
+    context_lens 为每序列 cached+new 的全量长度，query_lens 仅新 token；
+    cached_len = context_len - query_len，覆盖 fresh(=0) 与 prefix 命中(>0)。
+    """
+    assert len(context_lens) == len(query_lens)
+    assert all(0 < q <= c for q, c in zip(query_lens, context_lens))
+    block_size = 256
+    max_blocks = max((c + block_size - 1) // block_size for c in context_lens)
+    total_blocks = len(context_lens) * max_blocks + 5
+    torch.manual_seed(sum(context_lens) + sum(query_lens) + head_dim)
+    fp_k = torch.randn(
+        total_blocks, block_size, num_kv_heads, head_dim, dtype=dtype, device="cuda"
+    )
+    fp_v = torch.randn_like(fp_k)
+    k_cache, k_qparams = quantize_asymmetric_uint8(fp_k)
+    v_cache, v_qparams = quantize_asymmetric_uint8(fp_v)
+    permutation = torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
+    block_tables = (
+        permutation[: len(context_lens) * max_blocks]
+        .reshape(len(context_lens), max_blocks)
+        .contiguous()
+    )
+    q = torch.randn(
+        sum(query_lens), num_q_heads, head_dim, dtype=dtype, device="cuda"
+    )
+    cu_seqlens_q = torch.tensor(
+        _cumulative(query_lens), dtype=torch.int32, device="cuda"
+    )
+    cu_seqlens_k = torch.tensor(
+        _cumulative(context_lens), dtype=torch.int32, device="cuda"
+    )
+    max_seqlen_q = max(query_lens)
+    return (
+        q,
+        k_cache,
+        v_cache,
+        k_qparams,
+        v_qparams,
+        block_tables,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("context_lens", "query_lens", "num_q_heads", "num_kv_heads", "head_dim"),
+    [
+        ([300], [300], 8, 8, 128),  # fresh 全量在页、跨块、MHA
+        ([300], [60], 8, 2, 128),  # prefix 命中 cached=240、GQA
+        ([255, 256, 257], [255, 256, 257], 8, 2, 64),  # 块边界、多序列 fresh
+        ([513, 64], [200, 64], 16, 4, 128),  # 多序列混合 cached
+        ([700], [1], 8, 2, 64),  # 单新 token 的 chunked 尾段
+    ],
+)
+def test_paged_prefill_int8_matches_reference(
+    dtype, context_lens, query_lens, num_q_heads, num_kv_heads, head_dim
+):
+    case = _make_case(
+        context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype
+    )
+    q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+    expected = paged_prefill_attention_int8_reference(
+        q, kc, vc, ks, vs, block_tables, cu_q, cu_k
+    )
+
+    actual = paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+
+    error = (actual.float() - expected.float()).abs()
+    tolerance = 8e-3 if dtype == torch.float16 else 4e-2
+    assert error.max().item() < tolerance
+    assert torch.isfinite(actual).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("cached_len", [1, 63, 64, 65, 127, 255, 256, 257])
+def test_paged_prefill_int8_non_aligned_prefix_boundaries(dtype, cached_len):
+    """prefix 长度落在 tile(BLOCK_N=64)/page(256) 边界内外时 causal 遮罩仍正确。
+
+    绝对位置 causal：query_abs = cached_len + local，key 逻辑位置 = offs_n；
+    非对齐 cached_len 最易在尾 tile 发生错误遮罩，专项覆盖。
+    """
+    query_len = 8
+    context_len = cached_len + query_len
+    case = _make_case([context_len], [query_len], 8, 2, 64, dtype)
+    q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+    expected = paged_prefill_attention_int8_reference(
+        q, kc, vc, ks, vs, block_tables, cu_q, cu_k
+    )
+
+    actual = paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+
+    error = (actual.float() - expected.float()).abs()
+    tolerance = 8e-3 if dtype == torch.float16 else 4e-2
+    assert error.max().item() < tolerance
+    assert torch.isfinite(actual).all()
+
+
+def test_paged_prefill_int8_is_cuda_graph_capturable():
+    case = _make_case([300, 257], [80, 257], 8, 2, 64, torch.bfloat16)
+    q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+    paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = paged_prefill_int8_triton(
+            q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q
+        )
+
+    for seed in range(3):
+        torch.manual_seed(seed)
+        q.copy_(torch.randn_like(q))
+        graph.replay()
+        expected = paged_prefill_attention_int8_reference(
+            q, kc, vc, ks, vs, block_tables, cu_q, cu_k
+        )
+        error = (output.float() - expected.float()).abs().max().item()
+        assert error < 4e-2
+
+
+def test_paged_prefill_int8_no_register_spill():
+    """INT8 融合 prefill 不得寄存器溢出（评审 §3 性能门禁）。
+
+    head_dim=128 沿用 FP16 的 BM=128 会 spill（255 regs/4 spills），故 INT8 路径
+    用 BM=64（206 regs/0 spills）。清空编译缓存后只编译 INT8 变体再自省，避免与
+    同进程其它测试编译的 FP16 变体混淆（两者同名不可按 name 区分）。
+    """
+    _varlen_prefill_kernel.device_caches.clear()
+    for head_dim in (64, 128):
+        case = _make_case([512], [128], 16, 8, head_dim, torch.float16)
+        q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+        paged_prefill_int8_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
+
+    max_spills = 0
+    max_regs = 0
+    for entry in _varlen_prefill_kernel.device_caches.values():
+        cache = entry[0] if isinstance(entry, tuple) else entry
+        for compiled in cache.values():
+            max_spills = max(max_spills, compiled.n_spills)
+            max_regs = max(max_regs, compiled.n_regs)
+    assert max_spills == 0, f"INT8 prefill 寄存器溢出 n_spills={max_spills} n_regs={max_regs}"
+
+
+def test_paged_prefill_int8_rejects_mismatched_qparams_layout():
+    case = _make_case([256], [256], 8, 2, 64, torch.float16)
+    q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+
+    with pytest.raises(ValueError, match="qparams"):
+        paged_prefill_int8_triton(
+            q, kc, vc, ks[..., :1], vs, block_tables, cu_q, cu_k, max_q
+        )
+
+
+def test_paged_prefill_int8_rejects_signed_payload():
+    case = _make_case([256], [256], 8, 2, 64, torch.float16)
+    q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
+
+    with pytest.raises(TypeError, match="payload"):
+        paged_prefill_int8_triton(
+            q, kc.to(torch.int8), vc, ks, vs, block_tables, cu_q, cu_k, max_q
+        )

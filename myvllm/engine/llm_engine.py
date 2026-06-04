@@ -78,6 +78,24 @@ class LLMEngine:
         finally:
             bm.deallocate(seq)
 
+    def forward_logits_chunked(
+        self, token_ids: list[int], chunk_size: int
+    ) -> torch.Tensor:
+        """cache-aware 分块版 forward_logits：后块经 block table 读取前块写入的
+        （量化）KV，使 INT8 KV 真正参与前向。整段 fresh 分配 block，逐块推进
+        num_cached_tokens。仅 tp=1 直接可用。"""
+        bm = self.scheduler.block_manager
+        seq = Sequence(list(token_ids))
+        if len(bm.free_block_ids) < seq.num_blocks:
+            raise RuntimeError(
+                f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}"
+            )
+        bm.allocate(seq, 0)
+        try:
+            return self.model_runner.call("_prefill_logits_chunked", seq, chunk_size)
+        finally:
+            bm.deallocate(seq)
+
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
         # 增量基线：schedule 已把 draft 暂存进 token_ids（stage_drafts），须扣回
