@@ -85,6 +85,20 @@ def test_compare_scores_exceeds_tolerance():
     assert compare_scores(hf, nano, tasks, tol=0.02)["passed"] is False
 
 
+def test_build_kv_column_computes_recovery():
+    """GSM8K INT8KV 列对齐 FP16 基线算 Recovery% 与 Δ。"""
+    from scripts.eval_recovery import build_kv_column
+
+    task = {"name": "gsm8k", "num_fewshot": 5, "metric": "exact_match,flexible-extract"}
+    fp = {"gsm8k": {"exact_match,flexible-extract": 0.86}}
+    w8 = {"gsm8k": {"exact_match,flexible-extract": 0.84}}
+    col = build_kv_column(fp["gsm8k"], w8["gsm8k"], task)
+    assert col["fp16"] == 0.86
+    assert col["w8a8_int8kv"] == 0.84
+    assert abs(col["delta"] - (-0.02)) < 1e-9
+    assert abs(col["recovery"] - (0.84 / 0.86 * 100)) < 1e-6
+
+
 def test_render_summary_contains_real_path_disclaimer_and_table():
     from scripts.eval_report import render_summary_md
 
