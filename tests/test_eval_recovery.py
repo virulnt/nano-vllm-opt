@@ -92,9 +92,10 @@ def test_build_kv_column_computes_recovery():
     task = {"name": "gsm8k", "num_fewshot": 5, "metric": "exact_match,flexible-extract"}
     fp = {"gsm8k": {"exact_match,flexible-extract": 0.86}}
     w8 = {"gsm8k": {"exact_match,flexible-extract": 0.84}}
-    col = build_kv_column(fp["gsm8k"], w8["gsm8k"], task)
+    col = build_kv_column(fp["gsm8k"], w8["gsm8k"], task, "w8a8_int8kv")
     assert col["fp16"] == 0.86
-    assert col["w8a8_int8kv"] == 0.84
+    assert col["label"] == "w8a8_int8kv"
+    assert col["score"] == 0.84
     assert abs(col["delta"] - (-0.02)) < 1e-9
     assert abs(col["recovery"] - (0.84 / 0.86 * 100)) < 1e-6
 
