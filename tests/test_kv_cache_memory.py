@@ -25,13 +25,17 @@ def test_report_decomposition_and_compression_ratio():
     # slots = 2(K/V) * 4 层 * 256 * 8 head = 16384；itemsize=2
     # fp16 = 16384*128*2 / 256 = 16384 B/token
     # int8 payload = 16384*128 /256 = 8192；scale = 16384*2*2 /256 = 256
+    # score = 4 / 256（每物理块 1 个 float32 驱逐分数）
     assert report["fp16_bytes_per_token"] == 16384
     assert report["int8_payload_bytes_per_token"] == 8192
     assert report["int8_scale_bytes_per_token"] == 256
-    assert report["int8_bytes_per_token"] == 8448
-    # payload + scale 必须等于总量
+    assert report["int8_score_bytes_per_token"] == 4 / 256
+    assert report["int8_bytes_per_token"] == 8448 + 4 / 256
+    # payload + scale + score 必须等于总量
     assert (
-        report["int8_payload_bytes_per_token"] + report["int8_scale_bytes_per_token"]
+        report["int8_payload_bytes_per_token"]
+        + report["int8_scale_bytes_per_token"]
+        + report["int8_score_bytes_per_token"]
         == report["int8_bytes_per_token"]
     )
 
@@ -41,7 +45,7 @@ def test_compression_ratio_below_theoretical_two():
     ratio = report["compression_ratio"]
     # scale 元数据使实际压缩比严格小于 2.0，但仍应接近
     assert 1.9 < ratio < 2.0
-    assert abs(ratio - 16384 / 8448) < 1e-9
+    assert abs(ratio - 16384 / (8448 + 4 / 256)) < 1e-9
 
 
 def test_bf16_scale_overhead_doubles():

@@ -25,12 +25,13 @@ from myvllm.utils.context import Context
 
 @dataclass(slots=True)
 class KVCacheStorage:
-    """单层 K/V payload 与可选 INT8 qparams 页的轻量视图。"""
+    """单层 K/V payload、可选 INT8 qparams 页与可选跨层驱逐分数的轻量视图。"""
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
     k_qparams: torch.Tensor | None
     v_qparams: torch.Tensor | None
+    score_sum: torch.Tensor | None = None
 
 
 class KVCacheBackend(Protocol):
@@ -212,6 +213,7 @@ class TorchReferenceKVBackend:
                 storage.v_cache,
                 storage.k_qparams,
                 storage.v_qparams,
+                score_sum=storage.score_sum,
             )
 
     def prefill(
@@ -287,6 +289,7 @@ class CudaInt8KVBackend:
                 storage.v_cache,
                 storage.k_qparams,
                 storage.v_qparams,
+                score_sum=storage.score_sum,
             )
 
     def prefill(

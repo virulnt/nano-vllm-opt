@@ -22,6 +22,8 @@ class Attention(nn.Module):
         self.k_cache = self.v_cache = torch.tensor([])
         # INT8 KV 的 per-token-per-kv-head [scale, zero]；FP16 路径保持空张量。
         self.k_qparams = self.v_qparams = torch.tensor([])
+        # 块级驱逐分数 float32[num_blocks]，全层共享同一张量；FP16 路径保持空张量。
+        self.kv_score_sum = torch.tensor([])
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
@@ -30,6 +32,7 @@ class Attention(nn.Module):
             self.v_cache,
             self.k_qparams if self.k_qparams.numel() else None,
             self.v_qparams if self.v_qparams.numel() else None,
+            self.kv_score_sum if self.kv_score_sum.numel() else None,
         )
         backend = get_kv_backend()
         if context.is_prefill:

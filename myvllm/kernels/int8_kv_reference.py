@@ -2,6 +2,7 @@
 
 import torch
 
+from myvllm.kernels.store_kvcache_int8 import SCORE_EPS
 from myvllm.kernels.triton_attn import reference_decode_attention
 from myvllm.kernels.triton_prefill import reference_prefill_attention
 
@@ -101,8 +102,12 @@ def scatter_int8_reference(
     v_cache: torch.Tensor,
     k_qparams: torch.Tensor,
     v_qparams: torch.Tensor,
+    score_sum: torch.Tensor | None = None,
 ) -> None:
-    """参考量化并按扁平 slot 同步写入 payload/qparams 页。"""
+    """参考量化并按扁平 slot 同步写入 payload/qparams 页。
+
+    score_sum 非 None 时与融合核同语义：把量化前的 ‖V‖₂/(‖K‖₂+ε)
+    按 (token, kv_head) 累加到 slot 所在物理块。"""
     _validate_storage(k_cache, v_cache, k_qparams, v_qparams)
     if key.shape != value.shape or key.ndim != 3:
         raise ValueError("key/value 必须同 shape 且为 [tokens, heads, dim]")
@@ -120,6 +125,13 @@ def scatter_int8_reference(
         raise ValueError("slot_mapping 必须为长度等于 token 数的一维 int32 tensor")
     if slot_mapping.device != k_cache.device:
         raise ValueError("slot_mapping 必须与 storage 位于同一 device")
+    if score_sum is not None:
+        if score_sum.dtype != torch.float32:
+            raise TypeError("score_sum 必须为 float32")
+        if score_sum.ndim != 1 or score_sum.numel() != k_cache.shape[0]:
+            raise ValueError("score_sum 必须为长度等于物理块数的一维 tensor")
+        if score_sum.device != k_cache.device:
+            raise ValueError("score_sum 必须与 storage 位于同一 device")
 
     flat_k = k_cache.view(-1, *k_cache.shape[2:])
     flat_v = v_cache.view(-1, *v_cache.shape[2:])
@@ -139,6 +151,15 @@ def scatter_int8_reference(
     flat_v[valid_slots] = quantized_v[valid]
     flat_kq[valid_slots] = key_qparams[valid]
     flat_vq[valid_slots] = value_qparams[valid]
+
+    if score_sum is not None and valid_slots.numel():
+        block_size = k_cache.shape[1]
+        key_norm = key.float().norm(dim=-1)  # [tokens, heads]
+        value_norm = value.float().norm(dim=-1)
+        ratio = value_norm / (key_norm + SCORE_EPS)
+        num_heads = key.shape[1]
+        block_ids = (valid_slots // block_size).repeat_interleave(num_heads)
+        score_sum.index_add_(0, block_ids, ratio[valid].reshape(-1))
 
 
 def gather_paged_int8_reference(

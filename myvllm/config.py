@@ -32,6 +32,15 @@ class Config:
     num_kvcache_blocks: int = -1
     # attention 后端（全链路 prefill+decode）："triton"（kernel，默认）| "flash_attn"（对比基线，需装库）
     attention_backend: str = "triton"
+    # 块级 PagedEviction：每序列绝对保留 token 预算（None=关闭）。
+    # 分数来自 INT8 融合写入核旁挂统计，仅 kvcache_dtype="int8" 可用；
+    # 与投机解码互斥（被拒 draft 的分数残留会污染排序键）。
+    kv_eviction_budget_tokens: int | None = None
+    kv_eviction_recent_window: int = 2  # 近期窗口：保护最近 W 个已封闭块
+    kv_eviction_protect_sink: bool = True  # 沉没块保护（消融开关，论文无此项）
+    # 受害者选择："score"（范数比最低，本设计）| "oldest"（最旧候选，
+    # 配合 protect_sink 组成滑动窗口 / StreamingLLM 块级等价两条对照基线）
+    kv_eviction_strategy: str = "score"
     # 量化模式（默认 None=fp16）：
     #   "int8"  在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
     #   "w8a8"  离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
@@ -66,6 +75,15 @@ class Config:
         assert self.quantization in (None, "int8", "w4a16", "w8a8")
         assert self.w4a16_backend in ("triton", "marlin")
         assert 1 <= self.tensor_parallel_size <= 8
+        assert self.kv_eviction_recent_window >= 0
+        if self.kv_eviction_budget_tokens is not None:
+            assert self.kvcache_dtype == "int8", "驱逐分数来自 INT8 融合写入核"
+            assert not self.speculative, "驱逐与投机解码互斥"
+            # 决策读 rank0 的分数分片，tp>1 的跨卡聚合未实现，显式拒绝
+            assert self.tensor_parallel_size == 1, "KV 驱逐仅支持 tp=1"
+            assert self.kv_eviction_budget_tokens % self.kvcache_block_size == 0
+            assert self.kv_eviction_budget_tokens >= self.kvcache_block_size
+            assert self.kv_eviction_strategy in ("score", "oldest")
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
         assert self.ngram_corpus_max_entries >= 1

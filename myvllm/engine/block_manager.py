@@ -98,21 +98,50 @@ class BlockManager:
             if block.ref_count == 0:
                 self._deallocate_block(block_id)
         seq.num_cached_tokens = 0
+        # 抢占后整段重新 prefill，保留长度回到全长；eviction_dirty 保守不复位
+        seq.num_evicted_tokens = 0
         seq.block_table.clear()
+
+    def evict(self, seq: Sequence, table_indices: list[int]) -> int:
+        """按块表下标整页驱逐，返回真实回收（引用归零）的块数。
+
+        统一驱逐语义（stage4 设计 3.3）：驱逐 = 从本序列块表移除 + 引用计数
+        减一；减到 0 才进空闲队列回收显存。共享块（ref_count>1）只解引用，
+        缩小本序列注意力读取范围，显存仍由其余引用者持有——回收数与驱逐数
+        必须分列统计，调用方据此区分「显存回收」与「带宽削减」两种收益。
+        驱逐后哈希链前缀断裂，置 eviction_dirty 让 hash_blocks 整体跳过。
+        """
+        num_freed = 0
+        for i in sorted(table_indices, reverse=True):
+            block_id = seq.block_table.pop(i)
+            block = self.blocks[block_id]
+            block.ref_count -= 1
+            if block.ref_count == 0:
+                self._deallocate_block(block_id)
+                num_freed += 1
+        if table_indices:
+            seq.eviction_dirty = True
+            # 候选恒为 256 满块（保护规则排除未封闭尾块），驱逐即蒸发整块 token
+            seq.num_evicted_tokens += self.block_size * len(table_indices)
+        return num_freed
 
     def _blocks_for(self, num_tokens: int) -> int:
         return (num_tokens + self.block_size - 1) // self.block_size
 
     def can_append(self, seq: Sequence) -> bool:
-        need = self._blocks_for(seq.num_tokens) - len(seq.block_table)
+        # 以保留长度推导块需求：驱逐后块表紧凑化，真实长度会高估需求
+        need = self._blocks_for(seq.retained_tokens) - len(seq.block_table)
         return len(self.free_block_ids) >= max(0, need)
 
     def may_append(self, seq: Sequence):
-        target = self._blocks_for(seq.num_tokens)
+        target = self._blocks_for(seq.retained_tokens)
         while len(seq.block_table) < target:
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):
+        # 驱逐删中间块后哈希链前缀断裂，任何后续注册都会污染前缀缓存。
+        if seq.eviction_dirty:
+            return
         start = seq.num_cached_tokens // self.block_size
         end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
         if start == end: return

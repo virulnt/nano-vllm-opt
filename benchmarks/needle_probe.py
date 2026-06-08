@@ -96,6 +96,8 @@ def op_needle(req) -> dict:
             quantization=req.quantization, kvcache_dtype=req.kvcache_dtype,
             gpu_memory_utilization=0.9, max_model_len=max_len,
             max_num_batched_tokens=max_len,
+            # 阶段四驱逐评测经此注入 kv_eviction_* 旋钮；默认空不改变旧行为
+            **cfg.get("engine_kwargs", {}),
         )
     except oom_errors as e:
         # 构建即失败（权重 + 本长度 warmup 峰值后 KV 池 ≤0 块）：本长度全 depth 记 oom。

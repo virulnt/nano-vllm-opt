@@ -46,6 +46,24 @@ MODEL_REGISTRY = {
 }
 
 
+def first_write_blocks(
+    block_table: list[int], start: int, end: int, block_size: int
+) -> list[int]:
+    """写入区间 [start, end) 内从块内偏移 0 开始写的块号。
+
+    「块首写入」与「_allocate_block 后的首次使用」等价：前缀命中块的槽位
+    不在写入区间，chunked prefill 续写块从中途偏移开始，都不会被误选。
+    驱逐分数的清零据此在 worker 侧推导，避免跨进程传分配事件。
+    """
+    start_block = start // block_size
+    end_block = (end + block_size - 1) // block_size
+    return [
+        block_table[i]
+        for i in range(start_block, end_block)
+        if i * block_size >= start
+    ]
+
+
 def get_model_class(hf_config):
     for arch in getattr(hf_config, "architectures", None) or []:
         if arch in MODEL_REGISTRY:
@@ -97,6 +115,8 @@ class ModelRunner:
             self.model, config.model, metadata=config.quant_artifact_metadata
         )
         self.sampler = Sampler()
+        # 驱逐分数张量在 allocate_kv_cache 才存在；warmup 序列无 block_table 不触碰
+        self.kv_score_sum = None
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -266,7 +286,7 @@ class ModelRunner:
             // block_bytes
         )
         assert config.num_kvcache_blocks > 0
-        payload, qparams = build_kv_cache(
+        payload, qparams, score_sum = build_kv_cache(
             hf_config,
             config.num_kvcache_blocks,
             self.block_size,
@@ -276,7 +296,22 @@ class ModelRunner:
         )
         self.kv_cache = payload
         self.kv_qparams = qparams
-        bind_kv_cache_to_modules(self.model, payload, qparams)
+        self.kv_score_sum = score_sum
+        bind_kv_cache_to_modules(self.model, payload, qparams, score_sum)
+
+    def _reset_block_scores(self, block_ids: list[int]) -> None:
+        """分配后首写块的驱逐分数清零。
+
+        语义等价于设计中的「_allocate_block 时清零」：分配事件发生在调度进程，
+        GPU 张量在 worker 进程，改在首写前的 eager 段清零（同 stream 先于写入核，
+        不进 CUDA graph）。前缀命中的共享块不在写入区间，保留首次写入分数。
+        """
+        if self.kv_score_sum is None or not block_ids:
+            return
+        idx = torch.tensor(block_ids, dtype=torch.int64, pin_memory=True).cuda(
+            non_blocking=True
+        )
+        self.kv_score_sum[idx] = 0.0
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -297,11 +332,15 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
+        reset_blocks = []
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
-            seqlen_k = end
+            # token 内容与 RoPE 位置按真实序号；KV 可见长度与物理寻址按保留
+            # 口径——混合批里被驱逐的 decode 序列块表已紧凑化，真实下标会越界。
+            # prefill 序列驱逐恒为 0，两条口径自然重合。
+            seqlen_k = end - seq.num_evicted_tokens
             input_ids.extend(seq[start:end])
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
@@ -310,17 +349,26 @@ class ModelRunner:
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
             if not seq.block_table:  # warmup
                 continue
-            start_block = start // self.block_size
-            end_block = (end + self.block_size - 1) // self.block_size
+            write_start = start - seq.num_evicted_tokens
+            write_end = end - seq.num_evicted_tokens
+            reset_blocks.extend(
+                first_write_blocks(
+                    seq.block_table, write_start, write_end, self.block_size
+                )
+            )
+            start_block = write_start // self.block_size
+            end_block = (write_end + self.block_size - 1) // self.block_size
             for i in range(start_block, end_block):
                 slot_start = seq.block_table[i] * self.block_size
                 if i == start_block:
-                    slot_start += start % self.block_size
+                    slot_start += write_start % self.block_size
                 if i != end_block - 1:
                     slot_end = seq.block_table[i] * self.block_size + self.block_size
                 else:
                     slot_end = (
-                        seq.block_table[i] * self.block_size + end - i * self.block_size
+                        seq.block_table[i] * self.block_size
+                        + write_end
+                        - i * self.block_size
                     )
                 slot_mapping.extend(range(slot_start, slot_end))
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
@@ -340,6 +388,7 @@ class ModelRunner:
         slot_mapping = torch.tensor(
             slot_mapping, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
+        self._reset_block_scores(reset_blocks)
         set_context(
             True,
             cu_seqlens_q,
@@ -357,13 +406,18 @@ class ModelRunner:
         positions = []
         slot_mapping = []
         context_lens = []
+        reset_blocks = []
         for seq in seqs:
             input_ids.append(seq.last_token)
+            # RoPE 位置按真实 token 序号增长；物理寻址（槽位、上下文长度）
+            # 一律由保留长度驱动——绝对位置与保留长度分离（stage4 设计 3.6）。
             positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
+            context_lens.append(seq.retained_tokens)
             slot_mapping.append(
                 seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
             )
+            if seq.last_block_num_tokens == 1:  # 新块首写
+                reset_blocks.append(seq.block_table[-1])
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
@@ -377,6 +431,7 @@ class ModelRunner:
             context_lens, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
+        self._reset_block_scores(reset_blocks)
         set_context(
             False,
             slot_mapping=slot_mapping,
