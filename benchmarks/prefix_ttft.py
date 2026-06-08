@@ -46,6 +46,7 @@ def op_prefix_ttft(req) -> dict:
     import torch
 
     from myvllm import LLM, SamplingParams
+    from benchmarks.kv_budget import budget_cell, probe_kv_budget
     from benchmarks.steploop import run_with_latency, warmup_shapes
 
     cfg = req.config
@@ -55,6 +56,7 @@ def op_prefix_ttft(req) -> dict:
     max_len = length + PROMPT_MARGIN
     oom_errors = (torch.cuda.OutOfMemoryError,) + _OOM_ERRORS
 
+    budget_probe = probe_kv_budget()
     try:
         llm = LLM(
             req.model_path, enforce_eager=enforce_eager, tensor_parallel_size=1,
@@ -103,6 +105,7 @@ def op_prefix_ttft(req) -> dict:
         "doc_len": doc_len,
         "block_size": block_size,
         "kv_blocks": llm.config.num_kvcache_blocks,
+        **budget_cell(llm, budget_probe),
         "ttft_cold_s": cold_seq.ttft_s,
         "ttft_hot_s": hot_seq.ttft_s,
         "cached_tokens_cold": cold_seq.num_cached_tokens,

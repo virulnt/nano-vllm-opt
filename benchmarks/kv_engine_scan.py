@@ -59,6 +59,7 @@ def op_kv_tier_scan(req) -> dict:
 
     from myvllm import LLM, SamplingParams
     from myvllm.engine.kv_backend import set_kv_backend
+    from benchmarks.kv_budget import budget_cell, probe_kv_budget
     from benchmarks.steploop import run_with_latency, warmup_shapes
 
     cfg = req.config
@@ -69,6 +70,9 @@ def op_kv_tier_scan(req) -> dict:
     oom_errors = (torch.cuda.OutOfMemoryError,) + _OOM_ERRORS
 
     torch.cuda.reset_peak_memory_stats()
+    # 甲档是 fp16 KV、乙丙是 int8 KV，块数天然不同；预算分子却与 dtype 无关，
+    # 记下来才能判断档间容量差是量化带来的还是环境漂移带来的。
+    budget_probe = probe_kv_budget()
     try:
         llm = LLM(
             req.model_path, enforce_eager=True, tensor_parallel_size=1,
@@ -95,6 +99,7 @@ def op_kv_tier_scan(req) -> dict:
         "kv_blocks": kv_blocks,
         "kv_tokens_capacity": kv_blocks * block_size,
         "max_concurrency": fit,
+        **budget_cell(llm, budget_probe),
     }
     # 并发模式：batch 由该档自己的池容量决定，正是要对比的量。
     if cfg.get("mode") == "concurrency":
