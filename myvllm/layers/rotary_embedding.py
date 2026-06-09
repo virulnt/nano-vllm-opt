@@ -8,6 +8,7 @@ def apply_rotary_emb(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> torch.Tensor:
+    """对最后一维的两个半区应用成对旋转，保持输入 shape 与 dtype。"""
     x1, x2 = torch.chunk(x.float(), 2, dim=-1)
     y1 = x1 * cos - x2 * sin
     y2 = x2 * cos + x1 * sin
@@ -38,6 +39,7 @@ def _apply_llama3_scaling(inv_freq: torch.Tensor, rope_scaling: dict) -> torch.T
 
 
 class RotaryEmbedding(nn.Module):
+    """预计算并按绝对 position 索引 RoPE cos/sin cache。"""
 
     def __init__(
         self,
@@ -88,6 +90,7 @@ def get_rope(
     base: float,
     rope_scaling: dict | None = None,
 ):
+    """按完整 RoPE 配置复用实例，使同构模型层共享 cos/sin cache。"""
     key = (
         head_size,
         rotary_dim,

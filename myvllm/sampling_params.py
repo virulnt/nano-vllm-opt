@@ -3,6 +3,12 @@ from dataclasses import dataclass
 
 @dataclass(slots=True)
 class SamplingParams:
+    """单条生成请求的采样与停止参数。
+
+    ``temperature=0`` 表示贪心解码；``max_tokens`` 只限制新增 token，不包含
+    prompt 长度。
+    """
+
     temperature: float = 1.0
     max_tokens: int = 64
     ignore_eos: bool = False

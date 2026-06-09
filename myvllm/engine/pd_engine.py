@@ -14,16 +14,18 @@ import torch.multiprocessing as mp
 from transformers import AutoTokenizer
 
 from myvllm.config import Config
-from myvllm.sampling_params import SamplingParams
+from myvllm.engine.kv_backend import set_attention_backend
+from myvllm.engine.model_runner import ModelRunner, get_model_class
 from myvllm.engine.sequence import Sequence
-from myvllm.engine.model_runner import (
-    ModelRunner, get_model_class, load_model, Sampler,
-    set_attention_backend, set_quant_mode,
-)
+from myvllm.layers.linear import set_quant_mode
+from myvllm.layers.sampler import Sampler
+from myvllm.sampling_params import SamplingParams
 from myvllm.utils.context import reset_context
+from myvllm.utils.loader import load_model
 
 
 def blocks_needed(num_tokens: int, block_size: int) -> int:
+    """返回覆盖给定 token 数所需的整页 block 数。"""
     return (num_tokens + block_size - 1) // block_size
 
 
@@ -72,6 +74,8 @@ class FreeListAllocator:
 
 @dataclass
 class KVMeta:
+    """随 prefill KV payload 传给 decode worker 的请求控制元数据。"""
+
     req_id: int
     seq_len: int
     first_token: int
@@ -107,6 +111,9 @@ class _PDWorkerBase(ModelRunner):
             self.model, config.model, metadata=config.quant_artifact_metadata
         )
         self.sampler = Sampler()
+        # PD 原型只分配 FP16 KV，不启用主引擎的 INT8 驱逐分数页；但复用的
+        # prepare_prefill() 会统一检查该属性，必须在 warmup 前显式声明边界。
+        self.kv_score_sum = None
         self.warmup_model()
         self.allocate_kv_cache()
         torch.set_default_device("cpu")
@@ -133,6 +140,7 @@ class _PDWorkerBase(ModelRunner):
 
 
 class PrefillWorker(_PDWorkerBase):
+    """执行完整 prompt prefill，并导出独立生命周期的 paged KV payload。"""
 
     @torch.inference_mode()
     def prefill(self, token_ids, temperature, max_tokens, ignore_eos):
@@ -149,6 +157,7 @@ class PrefillWorker(_PDWorkerBase):
 
 
 class DecodeWorker(_PDWorkerBase):
+    """接收 prefill payload、重建本地 block table 并持续 decode。"""
 
     def _stop(self, seq, meta) -> bool:
         last = seq.last_token
@@ -252,6 +261,11 @@ def _decode_main(config, dist_url, kv_queue, result_out, ack_q, ready_ev, use_ip
 
 
 class PDEngine:
+    """prefill/decode 双进程原型的协调器。
+
+    两个 worker 各自拥有模型与 KV allocator；跨进程只传复制后的 paged payload
+    或显式 CUDA IPC handle，不共享主引擎的 prefix cache 与 block manager。
+    """
 
     def __init__(self, model, use_ipc=False, worker_gpu_util=0.35, pd_num_blocks=64, **kwargs):
         _assert_ipc_compatible()

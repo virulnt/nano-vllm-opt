@@ -55,8 +55,8 @@ from myvllm.layers.quant import quant_per_channel, quant_per_token_reference
 from myvllm.quant.artifact import QuantConfigError, load_json_object
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_RESULT_DIR = _REPO_ROOT / "docs" / "superpowers" / "results"
-_DATA_DIR = _RESULT_DIR / "data" / "stage3"
+_RESULT_DIR = _REPO_ROOT / "results"
+_DATA_DIR = _REPO_ROOT / "data"
 _SAMPLE_TEXT_PATH = Path(__file__).resolve().parent / "wikitext_sample.txt"
 _DATASET_CACHE_DIR = _REPO_ROOT / "cache"
 
@@ -954,8 +954,8 @@ def _write_doc(
         f"- 语料：wikitext-2 **test**，{section['num_samples']}×{section['seq_len']} token；"
         f"数据指纹 `{manifest.dataset_fingerprint[:16]}…`",
         f"- 正式结果: {'是' if manifest.is_official else '否（缺 ' + ', '.join(manifest.missing_for_official()) + '）'}",
-        "- 原始数据：`docs/superpowers/results/data/stage3/activation-attribution-cases.jsonl`、",
-        "  `docs/superpowers/results/data/stage3/activation-attribution-layers.jsonl`",
+        "- 原始数据：`data/activation-attribution-cases.jsonl`、",
+        "  `data/activation-attribution-layers.jsonl`",
         "- 四路全部使用 FP GEMM 的 fake-quant，排除真实 INT8 kernel 的数值差异。",
         "",
         "## 1. 四配置 PPL",
@@ -1083,7 +1083,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=STAGE3_CONFIG_PATH)
     parser.add_argument(
-        "--output", type=Path, default=_RESULT_DIR / "stage3-activation-attribution.md"
+        "--output", type=Path, default=_RESULT_DIR / "w8a8-activation-attribution.md"
     )
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(

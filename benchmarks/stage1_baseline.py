@@ -1,7 +1,10 @@
-"""Stage 1 baseline：fp16 vs int8 vs w4a16 的 PPL + batch=1 decode 延迟/吞吐 + 权重显存。
+"""早期探索：fp16 vs int8 vs w4a16 的 PPL + batch=1 decode 延迟/吞吐 + 权重显存。
+
+w4a16 支线不在主线报告范围内（见 docs/project-design-report.md 风险清单），
+本脚本的产出不再落盘到 results/。
 
 nano-vllm 每进程只能建一个 LLM（全局 process group / 固定 shm 名），故本脚本
-以"每配置一个子进程"的方式跑，父进程汇总并写 docs/superpowers/results/stage1-baseline.md。
+以"每配置一个子进程"的方式跑。
 
 用法：python -m benchmarks.stage1_baseline
 """
@@ -20,10 +23,6 @@ CONFIGS = [
 ]
 
 RESULT_PREFIX = "RESULT_JSON "
-RESULTS_DOC = os.path.join(
-    os.path.dirname(os.path.dirname(__file__)),
-    "docs", "superpowers", "results", "stage1-baseline.md",
-)
 
 
 def _weight_bytes(model) -> int:
@@ -102,20 +101,12 @@ def run_parent():
               f"weight={r['weight_gb']:.2f}GB peak={r['peak_gb']:.2f}GB")
 
     if rows:
-        _write_doc(rows)
-        print(f"\n已写结果：{RESULTS_DOC}")
+        _print_table(rows)
 
 
-def _write_doc(rows):
+def _print_table(rows):
     fp16 = next((r for r in rows if r["quant"] == "fp16"), None)
     lines = [
-        "# Stage 1 baseline：fp16 vs int8 vs w4a16",
-        "",
-        "- 硬件：RTX 4070 SUPER (Ada sm_89, 12GB)；base=Qwen3-4B；`enforce_eager=True`, tp=1。",
-        "- PPL 口径：`benchmarks/wikitext_sample.txt`（短样本，绝对值仅供三配置相对比较）。",
-        "- 延迟/吞吐口径：batch=1，`max_tokens=128` 贪心，取 3 次最快。",
-        "- 权重显存：模型参数 + buffer 字节（不含 KV cache）；峰值含 KV cache。",
-        "- w4a16：GPTQ(Marlin) checkpoint；int8：在线 W8A8。",
         "",
         "| 配置 | PPL | PPL 掉点 | decode tok/s | 权重显存 | 峰值显存 |",
         "|---|---|---|---|---|---|",
@@ -130,10 +121,7 @@ def _write_doc(rows):
             f"| {r['quant']} | {r['ppl']:.4f} | {dppl} | {r['tok_s']:.1f} | "
             f"{r['weight_gb']:.2f} GB | {r['peak_gb']:.2f} GB |"
         )
-    lines.append("")
-    os.makedirs(os.path.dirname(RESULTS_DOC), exist_ok=True)
-    with open(RESULTS_DOC, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    print("\n".join(lines))
 
 
 if __name__ == "__main__":

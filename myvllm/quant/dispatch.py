@@ -203,6 +203,7 @@ def execution_profile_from_json(payload) -> W8A8ExecutionProfile:
 
 
 def load_w8a8_execution_profile(path: str | Path) -> W8A8ExecutionProfile:
+    """加载只决定 kernel 路由、不改变权重格式的 W8A8 execution profile。"""
     return execution_profile_from_json(load_json_object(path, QuantConfigError))
 
 

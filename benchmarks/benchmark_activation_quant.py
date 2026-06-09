@@ -24,8 +24,9 @@ from benchmarks.protocol import (
 )
 from myvllm.kernels.triton_quant import quant_per_token_triton
 
-_RESULT_DIR = Path(__file__).resolve().parent.parent / "docs" / "superpowers" / "results"
-_DATA_DIR = _RESULT_DIR / "data" / "stage3"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_RESULT_DIR = _REPO_ROOT / "results"
+_DATA_DIR = _REPO_ROOT / "data"
 
 _DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16}
 
@@ -144,7 +145,7 @@ def _write_doc(path: Path, rows: list[dict], failures: list[dict], manifest) -> 
         f"- eager 列 warmup {manifest.warmup} / repeats {manifest.repeats}；kernel 列由 do_bench 自行定 warmup。",
         f"- 正式结果: {'是' if manifest.is_official else '否（缺 ' + ', '.join(manifest.missing_for_official()) + '）'}",
         "- 门禁：M≥32 逐点快于 PyTorch 算子链。M=1/8 只报告，decode 瓶颈在 INT8 GEMV 而非量化。",
-        "- 原始数据：`docs/superpowers/results/data/stage3/activation-quant-latency.jsonl`",
+        "- 原始数据：`data/activation-quant-latency.jsonl`",
         "",
         f"**门禁结论：{'通过' if not failures else f'未通过（{len(failures)}/{len(gated)} 个受门点变慢）'}**",
         "",
@@ -170,7 +171,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=STAGE3_CONFIG_PATH)
     parser.add_argument("--output", type=Path,
-                        default=_RESULT_DIR / "stage3-activation-quant-kernel.md")
+                        default=_RESULT_DIR / "w8a8-activation-quant-kernel.md")
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
     config = load_benchmark_config(args.config)

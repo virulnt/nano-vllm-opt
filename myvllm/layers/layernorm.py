@@ -5,6 +5,11 @@ from myvllm.kernels.triton_fused_quant import rmsnorm_quantized
 
 
 class RMSNorm(nn.Module):
+    """支持 residual-add 融合与 W8A8 producer 融合的 RMSNorm。
+
+    传入 residual 时先做 FP32 加法并返回更新后的 residual；量化入口在同一
+    opmath 结果上直接产生 per-token INT8，保证通用路径与融合路径舍入口径一致。
+    """
 
     def __init__(
         self,

@@ -1,4 +1,3 @@
-import re
 from benchmarks.needle_probe import (
     build_passkey_prompt, extract_passkey, score_retrieval, QUESTION, aggregate_grid,
 )

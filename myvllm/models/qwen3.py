@@ -12,6 +12,11 @@ from myvllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 
 
 class Qwen3Attention(nn.Module):
+    """Tensor-parallel Qwen3 GQA block over flattened token-major activations.
+
+    无 QKV bias 的模型在 RoPE 前应用 Q/K RMSNorm；W8A8 路径可直接消费上游
+    RMSNorm 产生的 A8，输出投影仍复用通用 row-parallel 收敛路径。
+    """
 
     def __init__(
         self,
@@ -106,6 +111,7 @@ class Qwen3Attention(nn.Module):
 
 
 class Qwen3MLP(nn.Module):
+    """支持 FP 与 producer-fused W8A8 两条路径的 SwiGLU MLP。"""
 
     def __init__(
         self,
@@ -143,6 +149,11 @@ class Qwen3MLP(nn.Module):
 
 
 class Qwen3DecoderLayer(nn.Module):
+    """在 FP 与 W8A8 producer-fused 数据流间显式分派的 decoder layer。
+
+    两条路径共享同一 residual 语义；融合路径只消除中间 FP 激活的写回与再次量化，
+    不改变层的数学结构。
+    """
 
     def __init__(
         self,
@@ -206,6 +217,7 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(nn.Module):
+    """仅返回最终 hidden states 的 Qwen3 decoder 主干。"""
 
     def __init__(
         self,
@@ -230,6 +242,12 @@ class Qwen3Model(nn.Module):
 
 
 class Qwen3ForCausalLM(nn.Module):
+    """Qwen3 主干与词表并行 LM head 的推理封装。
+
+    checkpoint 中独立的 q/k/v 与 gate/up 参数通过 ``packed_modules_mapping``
+    加载到融合层；``lm_head`` 保持非量化，以维持既有质量评测口径。
+    """
+
     packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),

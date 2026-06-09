@@ -22,6 +22,12 @@ def _finish_reason(seq: Sequence, eos: int) -> str:
 
 
 class LLMEngine:
+    """串联调度器、rank-0 runner 与 tensor-parallel workers 的同步引擎。
+
+    引擎拥有请求状态与 worker 生命周期；每次 ``step`` 先调度一个批次，再提交
+    模型结果和可选驱逐决策。多进程 worker 只执行 rank-local 模型计算，不修改
+    scheduler 的主机侧状态。
+    """
 
     def __init__(self, model, **kwargs):
         config_fields = {field.name for field in fields(Config)}

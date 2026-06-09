@@ -14,6 +14,12 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class Config:
+    """引擎启动配置及执行路径不变量的集中校验入口。
+
+    模型产物、量化模式、KV dtype、attention backend 与实验特性必须在这里形成
+    自洽组合；下游 runner 和 layer 可以据此拒绝 silent fallback。
+    """
+
     model: str
     max_num_batched_tokens: int = 16384  # 单次迭代的吞吐边界
     max_num_seqs: int = 512

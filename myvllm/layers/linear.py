@@ -15,12 +15,14 @@ _W8A8_PRODUCER_FUSION = True
 
 
 def set_quant_mode(mode: str | None):
+    """设置后续构造 Linear 层使用的进程级量化模式。"""
     global _QUANT_MODE
     assert mode in (None, "int8", "w4a16", "w8a8")
     _QUANT_MODE = mode
 
 
 def set_w8a8_producer_fusion(enabled: bool) -> None:
+    """控制 W8A8 层是否消费上游直接产生的 per-token A8。"""
     global _W8A8_PRODUCER_FUSION
     if type(enabled) is not bool:
         raise TypeError("W8A8 producer fusion 开关必须是 bool")
@@ -41,11 +43,18 @@ def set_w8a8_path_metrics(metrics: torch.Tensor | None) -> None:
 
 
 def divide(numerator, denominator):
+    """执行要求整除的维度划分，避免 TP shard 被静默截断。"""
     assert numerator % denominator == 0
     return numerator // denominator
 
 
 class LinearBase(nn.Module):
+    """FP、W8A8、在线 INT8 与 W4A16 线性层的公共存储和执行入口。
+
+    FP/INT8 权重遵循 ``[out_features, in_features]``；W4A16 保持
+    ``[K // 8, N]`` 的 GPTQ packed 布局。具体子类决定 TP 分片维与 collective。
+    ``forward_quantized`` 只接受上游已经生成的 per-token A8，不允许再次动态量化。
+    """
 
     quantizable = False
 
@@ -167,6 +176,7 @@ class LinearBase(nn.Module):
 
 
 class ReplicatedLinear(LinearBase):
+    """每个 TP rank 都保存完整权重、不执行 collective 的线性层。"""
 
     def __init__(
         self,
@@ -184,6 +194,7 @@ class ReplicatedLinear(LinearBase):
 
 
 class ColumnParallelLinear(LinearBase):
+    """沿输出维切分权重；每个 rank 返回自己的输出 shard。"""
 
     quantizable = True
 
@@ -233,6 +244,7 @@ class ColumnParallelLinear(LinearBase):
 
 
 class MergedColumnParallelLinear(ColumnParallelLinear):
+    """把 gate/up 等多个 column-parallel 投影合并到一个连续权重。"""
 
     def __init__(
         self,
@@ -269,6 +281,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
 
 
 class QKVParallelLinear(ColumnParallelLinear):
+    """按本 rank 的 query heads 与 KV heads 打包 Q/K/V 投影。"""
 
     def __init__(
         self,
@@ -318,6 +331,7 @@ class QKVParallelLinear(ColumnParallelLinear):
 
 
 class RowParallelLinear(LinearBase):
+    """沿输入维切分权重，并用 all-reduce 汇总各 rank 的部分输出。"""
 
     quantizable = True
 

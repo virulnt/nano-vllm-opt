@@ -12,6 +12,7 @@ _SKIP_FIELDS = {"model", "hf_config", "eos", "num_kvcache_blocks"}
 
 
 def main():
+    """解析 Config 对应的 CLI 参数并启动 OpenAI-compatible API server。"""
     parser = argparse.ArgumentParser("python -m myvllm.server", description="myvllm OpenAI 兼容 API 服务")
     parser.add_argument("--model", required=True, help="本地模型目录")
     parser.add_argument("--host", default="127.0.0.1")

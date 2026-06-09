@@ -29,6 +29,7 @@ class LoadReport:
 
 
 def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
+    """把未分片、无需布局适配的 checkpoint 张量复制到目标参数。"""
     param.data.copy_(loaded_weight)
 
 
@@ -90,6 +91,11 @@ def load_model(
     *,
     metadata: "QuantArtifactMetadata | None" = None,
 ) -> LoadReport:
+    """加载 safetensors 权重，并按模型映射完成融合分片与量化布局适配。
+
+    传入 artifact metadata 时启用严格集合校验：缺失、多余、重复或加载期间发生
+    变化的张量都会显式报错；未传入时保留兼容普通 checkpoint 的宽松路径。
+    """
     root = Path(path)
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
     if metadata is None:

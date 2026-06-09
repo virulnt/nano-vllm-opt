@@ -1,6 +1,15 @@
-# 基于 nano-vLLM 的优化
+# nano-vllm-opt
 
-## 实现了完整的continuous-batching
+在 RTX 4070 SUPER 12 GB 上面向 Qwen3-4B 的三项核心优化：
+
+1. W8A8 + INT8 KV 与融合 Triton kernel；
+2. INT8 KV 对 nano-vLLM prefix cache 的适配；
+3. page 级 KV cache 驱逐。
+
+PD 解耦、OpenAI API、N-gram 投机解码、W4A16/Marlin 与 mixed-batch 作为补充能力保留，
+不计入三项核心优化。完整边界、架构、实测证据与未覆盖项见
+[`docs/project-design-report.md`](docs/project-design-report.md)；三项核心优化的独立设计契约见
+[`docs/rfcs/`](docs/rfcs/README.md)。
 
 ## 环境同步
 
@@ -151,6 +160,7 @@ top-1 与 KL 中位数说明主体分布高度一致；该门禁定位为 kernel
 | W8A8 + INT8 KV | 60,416（**7.6×**）| ≥16K | 330.4 | 0.870（**100.0%**）| **1.00** |
 
 完整显存账、needle 长度×深度扫、eager vs CUDA graph 吞吐口径、kernel 融合说明与已知局限
-见 [`docs/superpowers/results/2026-07-24-w8a8-kvint8-benchmark.md`](docs/superpowers/results/2026-07-24-w8a8-kvint8-benchmark.md)。
+见 [`results/stage1-baseline.md`](results/stage1-baseline.md)、
+[`results/stage2-fused-attention.md`](results/stage2-fused-attention.md)。
 评测脚本：`scripts/eval_recovery.py`（GSM8K 组合列）、`benchmarks/needle_probe.py`（长上下文
 passkey）、`benchmarks/perf_matrix.py`（KV 容量/显存/吞吐）。

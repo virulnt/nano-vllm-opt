@@ -10,7 +10,6 @@ import torch.distributed as dist
 from myvllm.config import Config
 from myvllm.engine.kv_backend import (
     build_kv_backend,
-    set_attention_backend,
     set_kv_backend,
 )
 from myvllm.engine.kv_layout import (
@@ -65,6 +64,7 @@ def first_write_blocks(
 
 
 def get_model_class(hf_config):
+    """按 checkpoint 声明的 architecture 选择本项目已注册的模型实现。"""
     for arch in getattr(hf_config, "architectures", None) or []:
         if arch in MODEL_REGISTRY:
             return MODEL_REGISTRY[arch]
@@ -75,6 +75,12 @@ def get_model_class(hf_config):
 
 
 class ModelRunner:
+    """一个 tensor-parallel rank 的模型、KV cache 与 CUDA graph 执行器。
+
+    rank 0 既可被 ``LLMEngine`` 直接调用，也负责通过共享内存向其余 ranks 广播
+    同一方法调用。prepare 阶段把 ``Sequence`` 的主机状态转换为 device metadata；
+    layer 侧只通过全局 ``Context`` 读取本轮不可变视图。
+    """
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
         self.config = config
@@ -137,7 +143,7 @@ class ModelRunner:
                 self.loop()
 
     def _init_distributed(self):
-        self.dist_url = "tcp://localhost:2333"
+        self.dist_url = getattr(self, "dist_url", "tcp://localhost:2333")
         dist.init_process_group(
             "nccl", self.dist_url, world_size=self.world_size, rank=self.rank
         )

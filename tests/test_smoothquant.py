@@ -7,7 +7,6 @@
 运行: pytest tests/test_smoothquant.py -v
 """
 
-import math
 import sys
 from pathlib import Path
 

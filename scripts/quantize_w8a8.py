@@ -73,7 +73,7 @@ def _source_readers(source_dir: Path):
     }
     return weight_map, handles
 
-_DATA_DIR = _REPO_ROOT / "docs" / "superpowers" / "results" / "data" / "stage3"
+_DATA_DIR = _REPO_ROOT / "data"
 _ABSMAX = _DATA_DIR / "smoothquant-absmax.safetensors"
 
 # 社区配方的校准规模。数据集换成本地 wikitext-2 train：ultrachat_200k 在本机拉不下来
