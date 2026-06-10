@@ -14,7 +14,8 @@ from flash_attn import flash_attn_varlen_func
 from myvllm.kernels.triton_prefill import paged_prefill_triton, varlen_prefill_triton
 
 BLOCK_SIZE = 256
-# Qwen3-0.6B 的注意力形状，与 benchmark_tps.py 用的模型一致
+# Qwen3-0.6B 的注意力形状。主线是 Qwen3-4B（nq=32/nkv=8），此处保留 0.6B 形状是为了
+# 与 docs/attention-triton-integration.md §6 的历史对照表同口径，换形状会让那张表失参照。
 NUM_Q_HEADS, NUM_KV_HEADS, HEAD_DIM = 16, 8, 128
 DTYPE = torch.float16
 

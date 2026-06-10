@@ -71,6 +71,11 @@ include = ["myvllm*"]
 namespaces = true
 
 [tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
+pythonpath = [".", "tests"]
 markers = [
-    "gpu: 需要 GPU 的测试（PD 解耦一致性等）",
+    "gpu: 需要 CUDA GPU 的测试",
+    "slow: 不进入默认快速回归的长耗时测试",
+    "optional: 需要模型、数据或可选依赖的测试",
+    "distributed(num_gpus): 需要指定 GPU 数量的分布式测试",
 ]

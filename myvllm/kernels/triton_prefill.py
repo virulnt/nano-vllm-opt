@@ -33,7 +33,7 @@ NUM_STAGES = 2
 #     BM=64 w=4 s=2（新）: 最差 1.25×，逐格 0.98 0.91 1.13 0.98 0.86 1.25 1.00 1.16
 # 新配置 n_regs=255 / n_spills=8：溢出不为零但实测全面更快（同网格里溢出为零的最优
 # 解 BM=32/w=4 最差 1.47×），故寄存器溢出是记录项而非门禁，
-# 见 tests/test_paged_prefill_int8.py::test_paged_prefill_int8_register_pressure。
+# 见 tests/kernels/test_paged_prefill_int8.py::test_paged_prefill_int8_register_pressure。
 # 换 warps 会改变 tl.dot 的归约顺序，输出与旧配置有约 1 个 fp16 ULP 的差异。
 # BN 与 FP16 共用。
 INT8_BLOCK_M = 64

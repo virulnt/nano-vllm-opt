@@ -10,7 +10,7 @@
 **对照列的口径修正**：早先此表的第三列是纯 PyTorch oracle
 （`paged_prefill_attention_int8_reference`），它把 torch 慢速注意力的开销一并计入，
 会系统性夸大融合核的收益。现已换成乙档（`dequantize_paged_kv` + 既有 FP16 分页核）；
-torch oracle 降级为纯数值参考，只在 `tests/test_paged_prefill_int8.py` 里对拍，
+torch oracle 降级为纯数值参考，只在 `tests/kernels/test_paged_prefill_int8.py` 里对拍，
 不再出现在任何性能列。
 
 **带宽列口径**：预填充的 query 长度大于 kernel 的 BLOCK_M 时，KV 会被逐 query tile
@@ -19,7 +19,7 @@ torch oracle 降级为纯数值参考，只在 `tests/test_paged_prefill_int8.py
 不能当作带宽利用率。query_len=1 的行退化为解码形态，此时该值是紧的。
 
 运行：python -m benchmarks.kv_cache_kernel_bench  （需 CUDA）
-不是 pytest 用例；spill 硬门禁另见 tests/test_paged_prefill_int8.py。
+不是 pytest 用例；spill 硬门禁另见 tests/kernels/test_paged_prefill_int8.py。
 """
 
 import argparse

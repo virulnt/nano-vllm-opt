@@ -15,6 +15,8 @@
 
 import torch
 
+from benchmarks.timing import measure_cuda_us, summarize_samples_us
+
 PEAK_GB_S = 504.0
 GPU_NAME = "RTX 4070 SUPER"
 
@@ -72,17 +74,7 @@ def peak_pct(gb_s: float) -> float:
 
 def bench_ms(fn, warmup: int = 5, iters: int = 20) -> float:
     """CUDA event 计时的单次调用耗时（ms）。"""
-    for _ in range(warmup):
-        fn()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    torch.cuda.synchronize()
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) / iters
+    return measure_cuda_us(fn, warmup=warmup, repeats=iters).median_us / 1_000.0
 
 
 def bench_ms_repeats(fn, repeats: int = 5, warmup: int = 5, iters: int = 20) -> list[float]:
@@ -105,8 +97,7 @@ def spread_pct(samples: list[float]) -> float:
 
 
 def median(samples: list[float]) -> float:
-    ordered = sorted(samples)
-    return ordered[len(ordered) // 2]
+    return summarize_samples_us(samples).median_us
 
 
 def peak_mib(fn) -> float:
