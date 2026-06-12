@@ -27,7 +27,6 @@ def _reference(prompts, sp):
     return out
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 GPU")
 def test_pd_matches_llmengine_greedy_cpu_baseline():
     from myvllm.sampling_params import SamplingParams
     from myvllm.engine.pd_engine import PDEngine
@@ -45,7 +44,6 @@ def test_pd_matches_llmengine_greedy_cpu_baseline():
         assert r["token_ids"] == p["token_ids"]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 GPU")
 def test_pd_ipc_matches_llmengine_greedy():
     from myvllm.sampling_params import SamplingParams
     from myvllm.engine.pd_engine import PDEngine

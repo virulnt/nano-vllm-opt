@@ -9,6 +9,10 @@ from myvllm.kernels.int8_kv_reference import (
 )
 from myvllm.kernels.paged_decode_int8 import paged_decode_int8
 
+# 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
+# 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
+pytestmark = pytest.mark.gpu
+
 
 def _make_case(lengths, num_q_heads, num_kv_heads, head_dim, dtype):
     block_size = 256

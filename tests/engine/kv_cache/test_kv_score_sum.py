@@ -40,6 +40,7 @@ def _oracle_score(key, value, slots):
     return score.float()
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("head_dim", [64, 80, 128])
 def test_fused_score_matches_float64_oracle(dtype, head_dim):
@@ -61,6 +62,7 @@ def test_fused_score_matches_float64_oracle(dtype, head_dim):
     )
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_fused_score_accumulates_across_layers(dtype):
     """多层写入向同一 score_sum 累加：L 次调用 = 单层的 L 倍。"""
@@ -83,6 +85,7 @@ def test_fused_score_accumulates_across_layers(dtype):
     )
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_reference_scatter_score_matches_fused(dtype):
     torch.manual_seed(1)
@@ -103,6 +106,7 @@ def test_reference_scatter_score_matches_fused(dtype):
     torch.testing.assert_close(fused_score, reference_score, rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.gpu
 def test_score_sum_validation():
     key = torch.randn(1, 2, 64, dtype=torch.float16, device="cuda")
     value = torch.randn_like(key)
@@ -127,6 +131,7 @@ def test_score_sum_validation():
         )
 
 
+@pytest.mark.gpu
 def test_fused_score_is_cuda_graph_capturable():
     dtype = torch.bfloat16
     key = torch.randn(4, 2, 64, dtype=dtype, device="cuda")

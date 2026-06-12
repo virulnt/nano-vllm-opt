@@ -28,6 +28,7 @@ def _compiled_silu_and_mul_reference(x):
     )
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("m,k", [(1, 2560), (33, 3584)])
 @pytest.mark.parametrize("with_residual", [False, True])
@@ -57,6 +58,7 @@ def test_rmsnorm_forward_quantized_matches_compiled_chain(dtype, m, k, with_resi
     assert torch.equal(actual_scale, expected_scale)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_rmsnorm_forward_quantized_zero_rows(dtype):
     norm = RMSNorm(256).cuda().to(dtype)
@@ -66,6 +68,7 @@ def test_rmsnorm_forward_quantized_zero_rows(dtype):
     assert torch.equal(scale, torch.ones_like(scale))
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_rmsnorm_forward_quantized_supports_strided_residual_rows(dtype):
     torch.manual_seed(7)
@@ -85,6 +88,7 @@ def test_rmsnorm_forward_quantized_supports_strided_residual_rows(dtype):
     assert torch.equal(actual_residual, reference_residual)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("m,k", [(1, 2560), (33, 9728)])
 def test_silu_and_mul_forward_quantized_matches_compiled_chain(dtype, m, k):
@@ -101,6 +105,7 @@ def test_silu_and_mul_forward_quantized_matches_compiled_chain(dtype, m, k):
     assert torch.equal(actual_scale, expected_scale)
 
 
+@pytest.mark.gpu
 def test_fused_quantized_producers_are_cuda_graph_capturable():
     dtype = torch.bfloat16
     norm = RMSNorm(2560).cuda().to(dtype)

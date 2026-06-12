@@ -100,7 +100,7 @@ def test_serialization_carries_num_evicted_tokens():
     assert restored.block_table == seq.block_table
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+@pytest.mark.gpu
 def test_prepare_prefill_mixed_batch_with_evicted_decode_seq():
     """混合批（prefill + 驱逐后的 decode 序列）走 prepare_prefill 的寻址。
 
@@ -143,7 +143,7 @@ def test_prepare_prefill_mixed_batch_with_evicted_decode_seq():
     reset_context()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+@pytest.mark.gpu
 def test_prepare_decode_uses_retained_addressing():
     from myvllm.engine.model_runner import ModelRunner
     from myvllm.utils.context import get_context, reset_context

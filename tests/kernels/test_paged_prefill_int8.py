@@ -12,6 +12,10 @@ from myvllm.kernels.triton_prefill import (
     paged_prefill_int8_triton,
 )
 
+# 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
+# 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
+pytestmark = pytest.mark.gpu
+
 
 def _cumulative(lengths):
     """构造 [0, l0, l0+l1, ...] 前缀和。"""

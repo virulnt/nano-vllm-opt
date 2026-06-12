@@ -6,17 +6,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
-import torch
-from conftest import close_engine
+from helpers import close_engine
 
 from myvllm import LLM, SamplingParams
 from myvllm.engine.async_llm_engine import AsyncLLMEngine
 
 MODEL = os.environ.get("MYVLLM_TEST_MODEL", os.path.expanduser("~/huggingface/Qwen3-0.6B"))
 
+# CUDA 由 gpu marker 的 conftest 钩子裁决；模型是否在本机只能就地判断，
+# 故 optional 只作声明（供 -m 过滤），实际跳过仍靠 skipif。
+pytestmark = [pytest.mark.gpu, pytest.mark.optional]
+
 needs_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or not os.path.isdir(MODEL),
-    reason="需要 CUDA 且本地存在测试模型（MYVLLM_TEST_MODEL 可覆盖路径）",
+    not os.path.isdir(MODEL),
+    reason="需要本地测试模型（MYVLLM_TEST_MODEL 可覆盖路径）",
 )
 
 

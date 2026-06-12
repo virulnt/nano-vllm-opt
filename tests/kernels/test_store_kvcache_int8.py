@@ -6,6 +6,10 @@ import torch
 from myvllm.kernels.int8_kv_reference import scatter_int8_reference
 from myvllm.kernels.store_kvcache_int8 import quantize_and_scatter_int8
 
+# 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
+# 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
+pytestmark = pytest.mark.gpu
+
 
 def _make_cache(dtype, num_blocks=4, block_size=256, heads=2, head_dim=64):
     k_cache = torch.full(

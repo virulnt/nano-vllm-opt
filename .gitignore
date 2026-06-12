@@ -184,6 +184,9 @@ cython_debug/
 # Ruff stuff:
 .ruff_cache/
 
+# CI 安装清单：由 scripts/ci_requirements.py 在 runner 上现生成，不入库
+ci-requirements.txt
+
 # PyPI configuration file
 .pypirc
 
@@ -199,3 +202,4 @@ cache
 logs
 data
 .claude
+.codex

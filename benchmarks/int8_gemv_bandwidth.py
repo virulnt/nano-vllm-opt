@@ -14,7 +14,6 @@ FP16 对照列同形状调 `torch.nn.functional.linear`，用于回答「权重�
 """
 
 import argparse
-import json
 
 import torch
 
@@ -27,6 +26,7 @@ from benchmarks.bandwidth import (
     peak_pct,
     spread_pct,
 )
+from benchmarks.protocol import write_result_document
 from myvllm.kernels.triton_int8_gemm import int8_gemm
 
 # Qwen3-4B（hidden 2560，32 个 q 头 / 8 个 kv 头 / head_dim 128，MLP 中间层 9728）
@@ -162,8 +162,18 @@ def main() -> int:
             print(f"# 已排除轮间极差超过一成的形状：{'、'.join(noisy)}"
                   f"——这些格的权重接近 L2 容量，驻留比例波动主导测量")
     if args.json:
-        with open(args.json, "w", encoding="utf-8") as f:
-            json.dump(rows, f, ensure_ascii=False, indent=2)
+        result, manifest = write_result_document(
+            args.json,
+            rows,
+            config={
+                "benchmark": "int8_gemv_bandwidth",
+                "batches": batches,
+                "shapes": [list(s) for s in QWEN3_4B_SHAPES],
+                "peak_gb_s": PEAK_GB_S,
+            },
+        )
+        print(f"# 结果 {result}")
+        print(f"# manifest {manifest}")
     return 0
 
 

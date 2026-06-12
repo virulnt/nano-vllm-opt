@@ -298,6 +298,7 @@ def test_reference_backend_decode_writes_current_token_before_attention(dtype):
     assert torch.equal(storage.v_qparams[:, 2], expected_storage.v_qparams[:, 2])
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cuda_backend_write_and_reference_decode_matches_torch_backend(dtype):
     torch.manual_seed(14)
@@ -332,6 +333,7 @@ def test_cuda_backend_write_and_reference_decode_matches_torch_backend(dtype):
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cuda_backend_regular_prefill_keeps_attention_on_fresh_kv(dtype):
     torch.manual_seed(15)
@@ -358,6 +360,7 @@ def test_cuda_backend_regular_prefill_keeps_attention_on_fresh_kv(dtype):
     assert torch.count_nonzero(storage.k_cache) > 0
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
     torch.manual_seed(16)
@@ -417,6 +420,7 @@ def test_build_kv_backend_selects_configured_implementation():
         build_kv_backend("int8", "flash_attn")
 
 
+@pytest.mark.gpu
 def test_cuda_backend_decode_dispatches_to_fused_kernel(monkeypatch):
     dtype = torch.float16
     storage = _int8_storage(dtype, device="cuda")

@@ -209,6 +209,7 @@ def test_ignore_eos_extension_passthrough():
     assert sp.ignore_eos is True
 
 
+@pytest.mark.optional
 @needs_model
 def test_encode_chat_returns_plain_ints_with_real_tokenizer():
     # transformers 5.x 的 apply_chat_template(tokenize=True) 返回 BatchEncoding，

@@ -19,6 +19,10 @@ import pytest
 from myvllm.kernels.triton_int8_gemm import int8_gemm
 from myvllm.layers.quant import quant_per_token, quant_per_channel
 
+# 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
+# 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
+pytestmark = pytest.mark.gpu
+
 
 def _quant_matmul(x, w):
     """单 rank：per-token 量化 x、per-channel 量化 w，int8 gemm 反量化回 x.dtype。"""

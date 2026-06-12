@@ -10,6 +10,10 @@ import torch
 import torch.distributed as dist
 import pytest
 
+# 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
+# 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
+pytestmark = pytest.mark.gpu
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _dist():

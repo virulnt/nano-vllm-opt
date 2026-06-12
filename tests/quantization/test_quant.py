@@ -22,6 +22,10 @@ from myvllm.layers.quant import (
     quant_per_token_reference,
 )
 
+# 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
+# 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
+pytestmark = pytest.mark.gpu
+
 # 真实 Qwen3-4B 会遇到的形状：hidden=2560、o_proj 输入 4096、down_proj 输入 9728；
 # M 覆盖 decode(1)、小批(8)、非 2 次幂(33/257) 与 prefill 量级(128)
 SHAPES = [(1, 2560), (8, 2560), (33, 4096), (128, 9728), (257, 9728)]

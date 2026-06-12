@@ -39,6 +39,7 @@ def _make_pipeline(k=256, n=384):
         set_quant_mode(None)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("batch_size", [1, 8, 16])
 def test_w8a8_graph_replays_ten_inputs_without_allocation_growth(batch_size):
     torch.manual_seed(batch_size)
@@ -84,6 +85,7 @@ def test_w8a8_graph_replays_ten_inputs_without_allocation_growth(batch_size):
     set_w8a8_path_metrics(None)
 
 
+@pytest.mark.gpu
 def test_linear_path_metrics_distinguish_dynamic_and_prequantized_calls():
     from myvllm.layers.quant import quant_per_token
 
@@ -104,6 +106,7 @@ def test_linear_path_metrics_distinguish_dynamic_and_prequantized_calls():
     set_w8a8_path_metrics(None)
 
 
+@pytest.mark.gpu
 def test_mixed_prefill_keeps_model_runner_on_eager_path():
     from myvllm.engine.model_runner import ModelRunner
 
