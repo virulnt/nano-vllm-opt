@@ -6,7 +6,9 @@
 生成全程存活并产出完整 token 数。
 
 配置沿用阶段三 e2e 的显存口径（12 GB 卡、BF16 权重 ≈8 GB：util 0.9、
-配额 2K）；预算取 1024 token = 4 块。
+配额 2K）；预算取 1024 token，对应块数随引擎实际 kvcache_block_size 变化
+（本文件不写死块数，全部在测试内用 `engine.config.kvcache_block_size` 换算，
+避免像早期版本那样把块数硬编码成 block_size=256 时代的具体数字）。
 """
 import os
 import sys
@@ -27,10 +29,9 @@ needs_gpu_and_model = pytest.mark.skipif(
 )
 
 BUDGET_TOKENS = 1024
-BUDGET_BLOCKS = BUDGET_TOKENS // 256
-PROMPT_A = 1000  # 4 块（3 整块可注册前缀），收口时不超预算
-PROMPT_B = 1400  # 6 块，收口时超预算 2，且命中 A 的 3 个前缀块
-MAX_TOKENS_A = 300  # 足以跨过 1280 封闭点，触发解码期驱逐
+PROMPT_A = 1000  # 收口时不超预算（< BUDGET_TOKENS，语义与 block_size 无关）
+PROMPT_B = 1400  # 收口时超预算，且命中 A 已注册的整块前缀
+MAX_TOKENS_A = 300  # 生成后总长远超 BUDGET_TOKENS + 一个块，保证触发解码期驱逐
 MAX_TOKENS_B = 64
 
 
@@ -61,6 +62,8 @@ def test_fixed_budget_caps_retained_blocks_end_to_end(engine_factory):
         max_model_len=2048,
         max_num_batched_tokens=2048,
     )
+    block_size = engine.config.kvcache_block_size
+    budget_blocks = BUDGET_TOKENS // block_size
     tokens = _sample_tokens(engine, PROMPT_B)
 
     engine.add_request(
@@ -72,7 +75,7 @@ def test_fixed_budget_caps_retained_blocks_end_to_end(engine_factory):
     for seq_id, delta, _ in first_outputs:
         completions[seq_id] = completions.get(seq_id, 0) + len(delta)
     seq_a = next(iter(engine.scheduler.running))
-    assert len(seq_a.block_table) == 4
+    assert len(seq_a.block_table) == -(-PROMPT_A // block_size)  # ceil(PROMPT_A / block_size)
     assert engine.eviction.stats.evicted_blocks == 0
 
     # B 在 A 运行中加入：命中 A 的 3 个共享前缀块，收口驱逐走解引用
@@ -88,14 +91,16 @@ def test_fixed_budget_caps_retained_blocks_end_to_end(engine_factory):
         # 封顶不变式：收口后块表最多超预算 1 块（尾块开启到下次封闭之间）
         for seq in engine.scheduler.running:
             if seq.num_completion_tokens >= 1:
-                assert len(seq.block_table) <= BUDGET_BLOCKS + 1, (
+                assert len(seq.block_table) <= budget_blocks + 1, (
                     f"seq {seq.seq_id} 块表 {len(seq.block_table)} 超过封顶 "
-                    f"{BUDGET_BLOCKS + 1}"
+                    f"{budget_blocks + 1}"
                 )
 
     stats = engine.eviction.stats
-    # B 真命中共享前缀并在收口驱逐 2 块；A 在 1280 封闭点触发解码期驱逐
-    assert seq_b.num_cached_tokens >= 3 * 256 or stats.prefill_evictions >= 1
+    # B 真命中共享前缀（A 已注册的整块）并在收口驱逐；A 生成期跨越预算之外的
+    # 块封闭点触发解码期驱逐
+    a_registered_tokens = (PROMPT_A // block_size) * block_size
+    assert seq_b.num_cached_tokens >= a_registered_tokens or stats.prefill_evictions >= 1
     assert stats.prefill_evictions >= 1
     assert stats.decode_evictions >= 1
     # 共享块解引用不回收：总回收数必须小于总驱逐数

@@ -8,6 +8,7 @@
 
 import json
 import math
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -352,10 +353,16 @@ def _attribution_config_payload(model: Path) -> dict:
 
 
 def test_operator_attribution_config_is_strict_and_manifest_fingerprintable():
-    config = load_operator_attribution_config(OPERATOR_ATTRIBUTION_CONFIG_PATH)
+    # require_model=False：这条用例校验的是仓库里那份配置的 schema 与指纹，
+    # 不是本机有没有那份 checkpoint。CPU-only CI 上权重不存在，仍必须能判定配置合法。
+    config = load_operator_attribution_config(
+        OPERATOR_ATTRIBUTION_CONFIG_PATH, require_model=False
+    )
 
     assert isinstance(config, OperatorAttributionConfig)
-    assert config.model == Path("/home/wangjinxi/huggingface/w8a8-community/llmc-a0.8")
+    assert config.model == Path(
+        os.path.expanduser("~/huggingface/w8a8-community/llmc-a0.8")
+    ).resolve()
     assert config.prefill_tokens == (32, 128, 512, 2048)
     payload = config.to_json()
     manifest = build_run_manifest(
@@ -377,6 +384,22 @@ def test_operator_attribution_config_rejects_unknown_fields(tmp_path):
 
     with pytest.raises(QuantConfigError, match="future_default"):
         load_operator_attribution_config(path)
+
+
+def test_operator_attribution_config_requires_checkpoint_by_default(tmp_path):
+    # require_model 默认为 True 是运行路径的保护：缺 checkpoint 必须在跑任何昂贵
+    # 工作前就炸，而不是等模型加载到一半。传 False 只放宽这一条存在性检查。
+    missing = tmp_path / "absent-checkpoint"
+    path = tmp_path / "operator-attribution.json"
+    path.write_text(
+        json.dumps(_attribution_config_payload(missing)), encoding="utf-8"
+    )
+
+    with pytest.raises(QuantConfigError, match="路径不存在"):
+        load_operator_attribution_config(path)
+
+    config = load_operator_attribution_config(path, require_model=False)
+    assert config.model == missing.resolve()
 
 
 def _failed_attribution_row(case_id: str) -> AttributionRow:

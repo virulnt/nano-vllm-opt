@@ -15,7 +15,7 @@ import sys
 class WorkerRequest:
     operation: str            # "dump_logits" | "lm_eval" | "hf_lm_eval"
                               # | "needle" | "perf" | "kv_tier_scan" | "prefix_ttft"
-                              # | "eviction_matrix"
+                              # | "eviction_matrix" | "mixed_batch_trace"
     model_path: str
     quantization: str | None
     config: dict
@@ -76,6 +76,9 @@ def worker_main(req_path: str, res_path: str) -> None:
     elif req.operation == "eviction_matrix":
         from benchmarks.eviction_matrix import op_eviction_matrix
         result = op_eviction_matrix(req)
+    elif req.operation == "mixed_batch_trace":
+        from benchmarks.mixed_batch_trace import op_mixed_batch_trace
+        result = op_mixed_batch_trace(req)
     else:
         raise ValueError(f"未知 operation：{req.operation}")
     with open(res_path, "w", encoding="utf-8") as f:

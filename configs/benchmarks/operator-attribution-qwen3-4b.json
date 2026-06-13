@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model": "/home/wangjinxi/huggingface/w8a8-community/llmc-a0.8",
+  "model": "~/huggingface/w8a8-community/llmc-a0.8",
   "seed": 0,
   "warmup": 5,
   "repeats": 20,

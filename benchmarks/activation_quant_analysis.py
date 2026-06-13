@@ -19,7 +19,7 @@
 权重副本，跨进程对照层输出更是无从谈起；探针只需要一份临时的 fake 权重，用完即弃。
 
 用法：
-    python -m benchmarks.activation_quant_analysis --config configs/benchmarks/stage3-w8a8.json
+    python -m benchmarks.activation_quant_analysis --config configs/benchmarks/w8a8.json
 
 结果事实源是 JSONL；Markdown 由本脚本从同一份 JSONL 生成，不手写。
 退出码 0 表示"A 误差主导、Task 3 解锁"，1 表示决策门判定应当暂停算法实施。

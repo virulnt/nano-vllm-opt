@@ -17,7 +17,8 @@ import triton.language as tl
 # tile 尺寸：网格搜索（BM∈{32,64,128}×BN∈{32,64,128}×num_warps∈{2,4,8}×
 # num_stages∈{2,3,4}，Qwen3-0.6B 形状 nq=16/nkv=8/hd=128）选出的最优组合，
 # 较之前的 64×64/w4/s2 在各 batch/seqlen 下一致提速 35-40%；
-# BLOCK_N 仍整除 kvcache_block_size(256)，保证分页路径一个 tile 不跨物理页
+# 仅当 kvcache_block_size >= 64 时使用（BN 整除 block_size，保证分页路径一个 tile
+# 不跨物理页）。block_size < 64（新默认 16）走下方 _SMALL 配置，见 _prefill_tile_config。
 BLOCK_M = 128
 BLOCK_N = 64
 NUM_WARPS = 8
@@ -35,10 +36,46 @@ NUM_STAGES = 2
 # 解 BM=32/w=4 最差 1.47×），故寄存器溢出是记录项而非门禁，
 # 见 tests/kernels/test_paged_prefill_int8.py::test_paged_prefill_int8_register_pressure。
 # 换 warps 会改变 tl.dot 的归约顺序，输出与旧配置有约 1 个 fp16 ULP 的差异。
-# BN 与 FP16 共用。
+# BN 与 FP16 共用，同样仅当 block_size >= 64 时使用。
 INT8_BLOCK_M = 64
 INT8_NUM_WARPS = 4
 INT8_NUM_STAGES = 2
+
+# block_size < 64（新默认 16）的 tile 配置：BN 直接取 block_size，上面为 BN=64 搜索的
+# warps/stages 组合形状不同不能复用。网格搜索（BM∈{32,64,128}×num_warps∈{2,4,8}×
+# num_stages∈{2,3,4}，BN=16 固定，Qwen3-4B 形状 nq=32/nkv=8/hd=128，
+# 4 个 (num_seqs, ctx_len, query_len) 形状，见 benchmarks/prefill_tile_search.py，
+# 实测数据见 results/prefill-tile-search-block16.md）：
+#   FP16 最优 BM=128 w=4 s=4：4 形状总延迟 1.823ms，次优 BM=128 w=4 s=2/s=3 在噪声
+#   范围内（1.85/1.86ms）；BM=128 w=2 反而比 w=4 慢 3 倍以上（tile 内循环步数
+#   随 BN 变小而增加，warps 太少无法掩盖）。
+#   INT8 最优 BM=128 w=4 s=2：4 形状总延迟 2.343ms，第二名 BM=64 w=2 s=4 为 2.864ms，
+#   差距明显不是噪声；BN=64 时代的 INT8_BLOCK_M=64 在 BN=16 下不再是最优选择。
+BLOCK_M_SMALL = 128
+NUM_WARPS_SMALL = 4
+NUM_STAGES_SMALL = 4
+INT8_BLOCK_M_SMALL = 128
+INT8_NUM_WARPS_SMALL = 4
+INT8_NUM_STAGES_SMALL = 2
+
+
+def _prefill_tile_config(block_size: int, int8: bool) -> tuple[int, int, int, int]:
+    """按 KV cache block_size 选择 paged prefill 的 (BM, BN, num_warps, num_stages)。
+
+    BN 必须整除 block_size，保证一个 tile 落在同一物理块内（_varlen_prefill_kernel
+    的 PAGED 分支假设）。block_size >= 64 时复用原始 BN=64 网格搜索结果；更小的
+    block_size（当前唯一取值 16）用 BN=block_size 的独立搜索结果，tile 形状变了，
+    warps/stages 不能沿用 BN=64 的结论。
+    """
+    if block_size >= 64:
+        bn = 64
+        if int8:
+            return INT8_BLOCK_M, bn, INT8_NUM_WARPS, INT8_NUM_STAGES
+        return BLOCK_M, bn, NUM_WARPS, NUM_STAGES
+    bn = block_size
+    if int8:
+        return INT8_BLOCK_M_SMALL, bn, INT8_NUM_WARPS_SMALL, INT8_NUM_STAGES_SMALL
+    return BLOCK_M_SMALL, bn, NUM_WARPS_SMALL, NUM_STAGES_SMALL
 
 
 @triton.jit
@@ -263,14 +300,15 @@ def paged_prefill_triton(
     num_blocks, block_size, num_kv_heads, _ = k_cache.shape
     _check_prefill_args(q, num_kv_heads)
     assert block_tables.stride(1) == 1, "block_tables 需按行连续"
-    assert block_size % BLOCK_N == 0, \
-        f"block_size({block_size}) 必须是 BLOCK_N({BLOCK_N}) 的整数倍"
+    bm, bn, num_warps, num_stages = _prefill_tile_config(block_size, int8=False)
+    assert block_size % bn == 0, \
+        f"block_size({block_size}) 必须是 BN({bn}) 的整数倍"
     if scale is None:
         scale = head_dim ** -0.5
 
     num_seqs = cu_seqlens_q.numel() - 1
     out  = torch.empty_like(q)
-    grid = (triton.cdiv(max_seqlen_q, BLOCK_M), num_seqs, num_q_heads)
+    grid = (triton.cdiv(max_seqlen_q, bm), num_seqs, num_q_heads)
 
     _varlen_prefill_kernel[grid](
         q, k_cache, v_cache, out,
@@ -285,11 +323,11 @@ def paged_prefill_triton(
         0, 0, 0, 0, 0, 0, 0, 0,       # qparams strides 占位
         num_kv_heads, num_q_heads, scale,
         BLOCK_SIZE=block_size,
-        BM=BLOCK_M, BN=BLOCK_N,
+        BM=bm, BN=bn,
         HEAD_DIM=head_dim,
         PAGED=True,
         INT8=False,
-        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+        num_warps=num_warps, num_stages=num_stages,
     )
     return out
 
@@ -342,14 +380,15 @@ def paged_prefill_int8_triton(
             or not k_qparams.is_contiguous() or not v_qparams.is_contiguous()):
         raise ValueError("K/V payload 与 qparams 必须连续")
     assert block_tables.stride(1) == 1, "block_tables 需按行连续"
-    assert block_size % BLOCK_N == 0, \
-        f"block_size({block_size}) 必须是 BLOCK_N({BLOCK_N}) 的整数倍"
+    bm, bn, num_warps, num_stages = _prefill_tile_config(block_size, int8=True)
+    assert block_size % bn == 0, \
+        f"block_size({block_size}) 必须是 BN({bn}) 的整数倍"
     if scale is None:
         scale = head_dim ** -0.5
 
     num_seqs = cu_seqlens_q.numel() - 1
     out  = torch.empty_like(q)
-    grid = (triton.cdiv(max_seqlen_q, INT8_BLOCK_M), num_seqs, num_q_heads)
+    grid = (triton.cdiv(max_seqlen_q, bm), num_seqs, num_q_heads)
 
     _varlen_prefill_kernel[grid](
         q, k_cache, v_cache, out,
@@ -365,11 +404,11 @@ def paged_prefill_int8_triton(
         v_qparams.stride(0), v_qparams.stride(1), v_qparams.stride(2), v_qparams.stride(3),
         num_kv_heads, num_q_heads, scale,
         BLOCK_SIZE=block_size,
-        BM=INT8_BLOCK_M, BN=BLOCK_N,
+        BM=bm, BN=bn,
         HEAD_DIM=head_dim,
         PAGED=True,
         INT8=True,
-        num_warps=INT8_NUM_WARPS, num_stages=INT8_NUM_STAGES,
+        num_warps=num_warps, num_stages=num_stages,
     )
     return out
 

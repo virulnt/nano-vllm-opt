@@ -22,7 +22,11 @@ class Sequence:
     ``retained_tokens``，RoPE 与停止条件仍使用逻辑总长度。
     """
 
-    block_size = 256
+    # 与 Config.kvcache_block_size 默认值同步；真实引擎启动时被
+    # llm_engine.py / pd_engine.py 用 `Sequence.block_size = config.kvcache_block_size`
+    # 覆盖。只有绕过引擎初始化直接构造 Sequence 的场景（测试、工具脚本）会用到这个默认值，
+    # 必须与 Config 默认值保持一致，否则物理寻址会静默按错误的块大小计算。
+    block_size = 16
     counter = count()
 
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):

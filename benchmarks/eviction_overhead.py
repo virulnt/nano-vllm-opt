@@ -111,11 +111,13 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--candidates", default="4,12,28")
     p.add_argument("--layers", type=int, default=36)
+    p.add_argument("--block-size", type=int, default=256,
+                    help="KV cache 物理块大小，需与被测引擎的 kvcache_block_size 一致")
     args = p.parse_args()
     rows = []
     for c in (int(x) for x in args.candidates.split(",")):
         row = run_bench(num_layers=args.layers, num_candidates=c,
-                        num_blocks=max(48, c + 4))
+                        num_blocks=max(48, c + 4), block_size=args.block_size)
         rows.append(row)
         print(
             f"# candidates={c}: fused {row['fused_decision_us']:.0f}us / "

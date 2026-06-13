@@ -110,11 +110,17 @@ def op_eviction_matrix(req) -> dict:
     kv_blocks = llm.config.num_kvcache_blocks
     budget_blocks = budget_tokens // block_size
     if scenario == "C":
-        # 固定池最大并发：驱逐档单序列瞬时需要「预算 + 2」块——新块先开启、
-        # 封闭后才驱逐，稳态 9 块的序列会瞬时摸到 10 块。按稳态 +1 算会让
+        # 固定池最大并发：驱逐档单序列瞬时需要「预算 + 余量」块——新块先开启、
+        # 封闭后才驱逐，稳态序列会瞬时摸到预算之上的块数。按稳态 +1 算会让
         # 池刚好装不下瞬时峰值，触发抢占重预填充抖动（实测 TPOT 抬高十倍）。
+        # 余量按 block_size=256 时代实测有效的 2 块（512 token）换算成等价 token
+        # 量，而不是固定 2 块——block_size 变小后固定块数余量线性缩水
+        # （2*16=32 token 对同样的瞬时峰值远远不够，2026-07-28 block_size=16
+        # 迁移时在 4096ctx/128budget_blocks 场景下实测复现过一次十倍 TPOT 抖动，
+        # 换算成 token 余量后消失，见 results/stage4-paged-eviction-block16.md）。
+        headroom_blocks = max(2, -(-512 // block_size))
         per_seq = (
-            budget_blocks + 2 if mode != "full"
+            budget_blocks + headroom_blocks if mode != "full"
             else -(-(length + decode_tokens) // block_size)
         )
         batch = max(1, min(kv_blocks // per_seq, llm.config.max_num_seqs))

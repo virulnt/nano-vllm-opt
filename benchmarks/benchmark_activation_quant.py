@@ -4,7 +4,7 @@
 ——decode 的瓶颈在 INT8 GEMV，不在量化 kernel，拿小 M 的数字当结论会误导优化方向。
 
 用法：
-    python -m benchmarks.benchmark_activation_quant --config configs/benchmarks/stage3-w8a8.json
+    python -m benchmarks.benchmark_activation_quant --config configs/benchmarks/w8a8.json
 
 结果事实源是 JSONL；Markdown 表格由本脚本从同一份 JSONL 生成，不手写。
 """

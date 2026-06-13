@@ -143,9 +143,11 @@ def test_serial_reask_hits_prefix_and_matches_cold(engine):
     print(f"\nPREFIX_SMOKE cold_hit={cold_hit} hot_hit={hot_hit} "
           f"cold={cold} hot={hot}")
 
-    # 真命中：整块粒度，理论值 floor(1000/256)=3 块 = 768 token
+    # 真命中：整块粒度，理论值按引擎实际 kvcache_block_size 取整
+    # （曾硬编码 256，block_size 默认改为 16 后需要跟随实际配置，不能再固定 256）
+    block_size = engine.config.kvcache_block_size
     assert hot_hit > 0, "第二问未命中前缀，热路径未被覆盖"
-    assert hot_hit == (SMOKE_PROMPT_LEN // 256) * 256
+    assert hot_hit == (SMOKE_PROMPT_LEN // block_size) * block_size
 
     if hot != cold:
         # 降级判据：短答案经验上应全等；若不等但对拍一致率达标，
