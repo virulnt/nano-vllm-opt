@@ -214,3 +214,7 @@ ci-requirements.txt
 data/
 results
 docs
+coding-log.md
+mkdocs.yml
+operations-log.md
+CLAUDE.md
