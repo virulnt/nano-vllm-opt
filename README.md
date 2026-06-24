@@ -33,12 +33,41 @@ UV_HTTP_TIMEOUT=600 uv sync --extra quant --extra marlin --extra dev
 
 `uv lock` 只解析并更新锁文件；`uv sync` 才按锁文件创建或更新 `.venv`。
 
+## 独立算子（operators/）
+
+attention 与 producer-fused quantization 的实现事实源在仓库根目录的 `operators/`，
+每个算子按 `pytorch/`（独立 oracle）、`triton/`（生产路径）、`cuda/`（native CUDA/CuTe）
+分 backend。三者是平级对照实现，不做自动 dispatch：选错 backend 会报错，不会被悄悄
+换成另一个。
+
+```bash
+uv run python operators/attention/test.py        # 124 项三 backend 对拍
+uv run python operators/fused_quant/test.py      # 448 项，含量化边界与 CUDA graph
+uv run python operators/attention/benchmark.py   # 微基准（先跑 build.sh 预编译）
+```
+
+CUDA backend 是**可选**能力：默认安装与 CPU CI 都不编译它，extension 在第一次调用
+kernel 时才构建。attention 的 CuTe 核需要 CUTLASS——用 `CUTLASS_DIR` 指向本地 CUTLASS，
+或把它 clone 到 `third_party/cutlass`；缺失时显式报错而不是静默跳过：
+
+```bash
+export CUTLASS_DIR=/path/to/cutlass
+./operators/attention/cuda/build.sh              # 显式预编译，避免把 nvcc 计入基准
+uv run python operators/attention/test.py --backends pytorch,triton   # 无 CUTLASS 时
+```
+
+设计与迁移边界见
+[`docs/superpowers/specs/2026-08-12-operators-extraction-design.md`](docs/superpowers/specs/2026-08-12-operators-extraction-design.md)。
+
 ## 测试与 CI
 
 ```bash
-uv run pytest tests -q -m "not gpu"    # CPU 快回归，516 条，约 10s
-uv run pytest tests -q                 # 全量 746 条，需要 CUDA
+uv run pytest tests -q -m "not gpu"    # CPU 快回归，579 条，约 10s
+uv run pytest tests -q                 # 全量 821 条，需要 CUDA
 ```
+
+`tests/` 验证的是引擎接线；单个算子的三 backend 对拍与微基准在
+[`operators/`](#独立算子-operators) 下有各自的入口。
 
 `gpu` marker 由 `tests/conftest.py` 的收集钩子兑现：无 CUDA 时自动跳过，因此同一条
 `pytest tests -q` 在有卡和无卡机器上都不会失败，只是覆盖面不同。

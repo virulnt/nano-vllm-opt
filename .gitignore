@@ -203,9 +203,11 @@ ci-requirements.txt
 /logs/
 .claude
 .codex
+.pi
 
-# docs/ 有意入库：CLAUDE.md §11 把 project-design-report / architecture / rfcs /
-# decisions / benchmarks 定义为项目设计的事实源，忽略它们等于事实源不可追溯。
+# docs/ 有意入库：.claude/rules/docs-results.md 把 project-design-report /
+# architecture / rfcs / decisions / benchmarks 定义为项目设计的事实源，忽略它们等于
+# 事实源不可追溯。
 # mkdocs 的构建产物是仓库根的 site/，已由上方「mkdocs documentation」一节排除。
 
 # data/ 是评测生成物目录：权重快照、中间张量等大文件不入库，但 benchmark 的结构化
