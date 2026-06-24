@@ -7,7 +7,7 @@ from myvllm.kernels.int8_kv_reference import (
     paged_attention_int8_reference,
     quantize_asymmetric_uint8,
 )
-from myvllm.kernels.paged_decode_int8 import paged_decode_int8
+from operators.attention.triton.paged_decode_int8 import paged_decode_int8
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
 # 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。

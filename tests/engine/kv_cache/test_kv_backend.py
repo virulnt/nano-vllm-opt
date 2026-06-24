@@ -159,10 +159,10 @@ def test_reference_backend_regular_prefill_uses_fresh_high_precision_kv(dtype):
         cu_seqlens_k=torch.tensor([0, 3], dtype=torch.int32),
         max_seqlen_q=3,
     )
-    from myvllm.kernels.triton_prefill import reference_prefill_attention
+    from operators.attention.pytorch import varlen_attention_ref
 
     out = TorchReferenceKVBackend().prefill(q, k, v, storage, metadata, 0.125)
-    expected = reference_prefill_attention(
+    expected = varlen_attention_ref(
         q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k, scale=0.125
     )
 
@@ -348,10 +348,10 @@ def test_cuda_backend_regular_prefill_keeps_attention_on_fresh_kv(dtype):
         cu_seqlens_k=torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
         max_seqlen_q=5,
     )
-    from myvllm.kernels.triton_prefill import reference_prefill_attention
+    from operators.attention.pytorch import varlen_attention_ref
 
     actual = CudaInt8KVBackend().prefill(q, k, v, storage, metadata, 0.125)
-    expected = reference_prefill_attention(
+    expected = varlen_attention_ref(
         q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k, scale=0.125
     )
 

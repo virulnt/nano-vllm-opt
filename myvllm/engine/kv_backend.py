@@ -10,17 +10,17 @@ from myvllm.kernels.int8_kv_reference import (
     paged_prefill_attention_int8_reference,
     scatter_int8_reference,
 )
-from myvllm.kernels.paged_decode_int8 import paged_decode_int8
 from myvllm.kernels.store_kvcache import store_kvcache
 from myvllm.kernels.store_kvcache_int8 import quantize_and_scatter_int8
-from myvllm.kernels.triton_attn import paged_decode_triton
-from myvllm.kernels.triton_prefill import (
+from myvllm.utils.context import Context
+from operators.attention.pytorch import varlen_attention_ref
+from operators.attention.triton.decode import paged_decode_triton
+from operators.attention.triton.paged_decode_int8 import paged_decode_int8
+from operators.attention.triton.prefill import (
     paged_prefill_int8_triton,
     paged_prefill_triton,
-    reference_prefill_attention,
     varlen_prefill_triton,
 )
-from myvllm.utils.context import Context
 
 
 @dataclass(slots=True)
@@ -233,7 +233,7 @@ class TorchReferenceKVBackend:
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
         if metadata.block_tables is None:
-            return reference_prefill_attention(
+            return varlen_attention_ref(
                 q,
                 k,
                 v,

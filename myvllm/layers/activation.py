@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from myvllm.kernels.triton_fused_quant import silu_and_mul_quantized
+from operators.fused_quant.triton import silu_and_mul_quantized
 
 
 class SiluAndMul(nn.Module):

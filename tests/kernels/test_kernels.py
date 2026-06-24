@@ -22,12 +22,12 @@ try:
 except ImportError:
     HAS_FLASH_ATTN = False
 
-from myvllm.kernels.triton_attn import (
+from operators.attention.pytorch import decode_attention_ref
+from operators.attention.triton.decode import (
     paged_decode_triton,
-    reference_decode_attention,
     triton_decode_attention,
 )
-from myvllm.kernels.triton_flash_decode import (
+from operators.attention.triton.flash_decode import (
     flash_decode_triton,
     paged_flash_decode_triton,
 )
@@ -74,7 +74,7 @@ def test_dense_kernels():
             q = torch.randn(2, 1, 32, head_dim, dtype=dtype, device="cuda")
             k = torch.randn(2, 1000, 8, head_dim, dtype=dtype, device="cuda")
             v = torch.randn_like(k)
-            ref = reference_decode_attention(q, k, v)
+            ref = decode_attention_ref(q, k, v)
             tag = f"{str(dtype).split('.')[-1]}/hd{head_dim}"
             tol = 8e-3 if dtype == torch.float16 else 4e-2
             ok &= _check(f"triton_decode [{tag}]", triton_decode_attention(q, k, v), ref, tol)
@@ -113,7 +113,7 @@ def test_paged_kernels():
             ref_rows = []
             for i, (k_seq, v_seq) in enumerate(
                     _gather_paged_kv(k_cache, v_cache, bt, lens)):
-                ref_rows.append(reference_decode_attention(
+                ref_rows.append(decode_attention_ref(
                     q[i:i + 1].unsqueeze(1), k_seq[None], v_seq[None]).squeeze(1))
             ref = torch.cat(ref_rows)
             if HAS_FLASH_ATTN:
@@ -136,9 +136,9 @@ def test_paged_kernels():
 def test_reference_prefill():
     """参考实现自检：无缓存时与 SDPA causal 等价；带 cached prefix 时与显式 mask 等价。"""
     import torch.nn.functional as F
-    from myvllm.kernels.triton_prefill import reference_prefill_attention
+    from operators.attention.pytorch import varlen_attention_ref
 
-    print("== reference_prefill_attention vs SDPA ==")
+    print("== varlen_attention_ref vs SDPA ==")
     ok = True
     nq, nkv, hd = 16, 8, 128
     groups = nq // nkv
@@ -150,7 +150,7 @@ def test_reference_prefill():
     k = torch.randn(total, nkv, hd, dtype=torch.float16, device="cuda")
     v = torch.randn_like(k)
     cu = torch.tensor([0, 5, 38], dtype=torch.int32, device="cuda")
-    out = reference_prefill_attention(q, k, v, cu, cu)
+    out = varlen_attention_ref(q, k, v, cu, cu)
     for s, e in ((0, 5), (5, 38)):
         q_i = q[s:e].permute(1, 0, 2)[None].float()                                # (1, nq, sq, hd)
         k_i = k[s:e].repeat_interleave(groups, dim=1).permute(1, 0, 2)[None].float()
@@ -166,7 +166,7 @@ def test_reference_prefill():
     v1 = torch.randn_like(k1)
     cu_q1 = torch.tensor([0, new], dtype=torch.int32, device="cuda")
     cu_k1 = torch.tensor([0, cached + new], dtype=torch.int32, device="cuda")
-    out1 = reference_prefill_attention(q1, k1, v1, cu_q1, cu_k1)
+    out1 = varlen_attention_ref(q1, k1, v1, cu_q1, cu_k1)
     pos_q = torch.arange(new, device="cuda")[:, None] + cached
     pos_k = torch.arange(cached + new, device="cuda")[None, :]
     attn_mask = pos_k <= pos_q                                                     # (new, cached+new) bool
@@ -191,10 +191,8 @@ def _make_varlen_case(lens, num_q_heads, num_kv_heads, head_dim, dtype):
 
 def test_prefill_varlen():
     print("== varlen prefill kernel vs PyTorch 参考 ==")
-    from myvllm.kernels.triton_prefill import (
-        reference_prefill_attention,
-        varlen_prefill_triton,
-    )
+    from operators.attention.pytorch import varlen_attention_ref
+    from operators.attention.triton.prefill import varlen_prefill_triton
     ok = True
     cases = [
         # (lens, nq, nkv, head_dim) — 覆盖 len=1、跨 BLOCK_M(64) 边界、GQA、MHA、长序列
@@ -206,7 +204,7 @@ def test_prefill_varlen():
     for dtype in (torch.float16, torch.bfloat16):
         for lens, nq, nkv, hd in cases:
             q, k, v, cu = _make_varlen_case(lens, nq, nkv, hd, dtype)
-            ref = reference_prefill_attention(q, k, v, cu, cu)
+            ref = varlen_attention_ref(q, k, v, cu, cu)
             out = varlen_prefill_triton(q, k, v, cu, cu, max(lens))
             tag = f"{str(dtype).split('.')[-1]}/lens={lens}/hd{hd}"
             tol = 1e-2 if dtype == torch.float16 else 5e-2
@@ -270,10 +268,8 @@ def test_prefill_varlen_fused_qkv():
     曾有 bug：kernel 用 K 的 token stride 同时寻址 V。同 stride 的构造数据
     测不出来，引擎里 v.stride(0) = qkv 总宽导致 V 读错内存、输出乱码。
     """
-    from myvllm.kernels.triton_prefill import (
-        reference_prefill_attention,
-        varlen_prefill_triton,
-    )
+    from operators.attention.pytorch import varlen_attention_ref
+    from operators.attention.triton.prefill import varlen_prefill_triton
     print("== varlen prefill（fused qkv 切片，k/v stride 不同）==")
     ok = True
     nq, nkv, hd = 16, 8, 128
@@ -288,7 +284,7 @@ def test_prefill_varlen_fused_qkv():
         v = fused[:, (nq + nkv) * hd :].view(total, nkv, hd)
         assert k.stride(0) != v.stride(0), "测试前提：k/v token stride 必须不同"
         cu = torch.tensor([0, lens[0], total], dtype=torch.int32, device="cuda")
-        ref = reference_prefill_attention(
+        ref = varlen_attention_ref(
             q.contiguous(), k.contiguous(), v.contiguous(), cu, cu)
         out = varlen_prefill_triton(q, k, v, cu, cu, max(lens))
         tag = str(dtype).split(".")[-1]
@@ -299,10 +295,8 @@ def test_prefill_varlen_fused_qkv():
 
 def test_prefill_paged():
     print("== paged prefill kernel vs PyTorch 参考 ==")
-    from myvllm.kernels.triton_prefill import (
-        paged_prefill_triton,
-        reference_prefill_attention,
-    )
+    from operators.attention.pytorch import varlen_attention_ref
+    from operators.attention.triton.prefill import paged_prefill_triton
     ok = True
     cases = [
         # [(cached, new)] — 覆盖无缓存序列混入、单 token 增量、跨块边界、长上下文
@@ -316,7 +310,7 @@ def test_prefill_paged():
             q, kp, vp, kc, vc, bt, cu_q, cu_k = _make_prefill_paged_case(
                 specs, nq, nkv, hd, dtype)
             max_q = max(n for _, n in specs)
-            ref = reference_prefill_attention(q, kp, vp, cu_q, cu_k)
+            ref = varlen_attention_ref(q, kp, vp, cu_q, cu_k)
             out = paged_prefill_triton(q, kc, vc, bt, cu_q, cu_k, max_q)
             tag = f"{str(dtype).split('.')[-1]}/specs={specs}/hd{hd}"
             tol = 1e-2 if dtype == torch.float16 else 5e-2
@@ -339,10 +333,8 @@ def test_prefill_paged_block_size_16():
     的分页 cache，不复用模块级 BLOCK_SIZE 常量，避免牵动其余按 256 假设写的用例。
     覆盖非整除边界：context_len 相对 16 分别是不满一块 / 恰好一块 / 跨块。
     """
-    from myvllm.kernels.triton_prefill import (
-        paged_prefill_triton,
-        reference_prefill_attention,
-    )
+    from operators.attention.pytorch import varlen_attention_ref
+    from operators.attention.triton.prefill import paged_prefill_triton
     print("== paged prefill kernel（block_size=16）vs PyTorch 参考 ==")
     block_size = 16
     ok = True
@@ -391,7 +383,7 @@ def test_prefill_paged_block_size_16():
                                 dtype=torch.int32, device="cuda")
             max_q = max(new_lens)
 
-            ref = reference_prefill_attention(q, k_packed, v_packed, cu_q, cu_k)
+            ref = varlen_attention_ref(q, k_packed, v_packed, cu_q, cu_k)
             out = paged_prefill_triton(q, k_cache, v_cache, bt, cu_q, cu_k, max_q)
             tag = f"{str(dtype).split('.')[-1]}/specs={specs}/hd{hd}"
             tol = 1e-2 if dtype == torch.float16 else 5e-2
