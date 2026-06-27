@@ -19,7 +19,7 @@ draft 生命周期是严格三段：`stage_drafts()` 把候选附到临时逻辑
 
 ## EAGLE-3：明确未接入
 
-`models/eagle3.py` 提供独立 draft model、`prime()` 持久历史 KV 与 `forward_chain()` 的局部未来 KV 链，且 checkpoint 会校验 hidden/head 配置和 state dict。Qwen3 可暴露 `[seq,3*hidden_size]` 特征，但该特征与 W8A8 fusion 互斥。
+`myvllm/models/eagle3.py` 提供独立 draft model、`prime()` 持久历史 KV 与 `forward_chain()` 的局部未来 KV 链，且 checkpoint 会校验 hidden/head 配置和 state dict。Qwen3 可暴露 `[seq,3*hidden_size]` 特征，但该特征与 W8A8 fusion 互斥。
 
 这不是可服务投机方法：当 `speculative_method="eagle3"` 且 `speculative=True` 时，`Scheduler` 立即抛 `NotImplementedError`，不会退回 N-gram。不要把 Stage A 模型探针、EAGLE/SGLang 的参考行为或配置校验描述为引擎已经支持 EAGLE-3。
 

@@ -18,7 +18,7 @@ tags: [evaluation, w8a8, fidelity, lm-eval]
 
 `benchmarks/lm_eval_adapter.py` 的 `loglikelihood` 将 context 与 continuation 联合分词，确保 continuation 不被 tokenizer 边界吞掉；按模型最大长度从左截断 context，并取每个 continuation 对应的正确 logits 预测行评分。`generate_until` 先按 generation 参数分组批量生成，在多个 stop 字符串中按最早出现位置截断，再将结果恢复为原请求顺序。它们是适配器语义，修改时应由 `tests/evals/test_lm_eval_adapter.py` 验证。
 
-`benchmarks/protocol.py` 规定正式结果应包含运行身份、命令/环境、数据指纹与清晰的真实路径标记；子进程 stdout 使用协议化输出，结果/manifest 采用原子写入，避免半份结果成为事实源。采样限制、未测项和无 GPU 情形必须在报告中标注，不能把 `docs/project-design-report.md` 中注明未实测的占位数当成验证结论。尤其 fresh PPL 不能作为 INT8 KV **读取**质量的证明；只有 chunked 路径覆盖这一误差源。
+`benchmarks/protocol.py` 规定正式结果应包含运行身份、命令/环境、数据指纹与清晰的真实路径标记；子进程 stdout 使用协议化输出，结果/manifest 采用原子写入，避免半份结果成为事实源。采样限制、未测项和无 GPU 情形必须在报告中标注；没有 `results/` 实测佐证的数字一律写明“未覆盖”，不得补成结论或按相邻配置外推。尤其 fresh PPL 不能作为 INT8 KV **读取**质量的证明；只有 chunked 路径覆盖这一误差源。
 
 结果目录是支持性实测证据，优先于 README 描述，但不高于确认 spec 或本次任务要求。上游 HF、FlashAttention 或 llm-eval 是基线/适配目标，不是本仓库实现的能力归属。
 

@@ -9,6 +9,8 @@ tags: [overview, navigation, qwen3]
 
 本仓库在 RTX 4070 SUPER 12GB 目标上实现 Qwen3 推理优化链路：正式 W8A8、INT8 分页 KV、Triton attention、缓存管理与评测。入口是 `myvllm.LLM`（同步离线生成）、`AsyncLLMEngine`（异步流）和 `python -m myvllm.server`（HTTP）。从[架构总览](architecture/overview.md)开始可获得能力归属和跨系统不变式。
 
+本 wiki 只说明代码结构、执行路径与约束。W8A8 与 INT8 KV 的实测数字（PPL 对比、下游 Recovery、KV 容量与吞吐矩阵）在仓库根 `README.md` 和 `results/`，不在本 wiki 内重复；两者对数值结论不一致时以 `results/` 为准。
+
 ## 章节地图
 
 - [引擎执行](architecture/engine.md)：`LLMEngine`、调度、混合批、TP、CUDA graph、block size。

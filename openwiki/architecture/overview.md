@@ -11,7 +11,7 @@ tags: [architecture, inference, w8a8, kv-cache]
 
 ## 事实裁决与能力归属
 
-发生冲突时，本文档采用如下顺序：当前任务要求 > `docs/superpowers/specs/` 中已确认的 feature spec > `docs/project-design-report.md` > `results/` 实测 > 当前代码、测试和配置 > README。`data/`、`logs/`、`.codegraph/` 是生成物或索引，不作为事实源；`docs/superpowers/plans/` 是历史计划。报告中标为未实测的数字不构成已验证结论。
+发生冲突时，本文档采用如下顺序：当前任务要求 > `docs/superpowers/specs/` 中已确认的 feature spec（本地保留、未随仓库公开）> `results/` 实测 > 当前代码、测试和配置 > README 与本 wiki。`data/`、`logs/`、`.codegraph/` 是生成物或索引，不作为事实源；`docs/superpowers/plans/` 是历史计划。项目范围与架构导航原先由 `docs/project-design-report.md` 和 `docs/architecture.md` 承担，两者已从仓库移除，改由本页和 [导航与任务路由](../quickstart.md) 承担。未实测的数字不构成已验证结论。
 
 | 类别 | 本仓库实际接线/实现 | 不能据此声称的能力 |
 |---|---|---|
