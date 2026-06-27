@@ -34,10 +34,10 @@ from benchmarks.bandwidth import (
     peak_pct,
 )
 from benchmarks.protocol import write_result_document
-from myvllm.kernels.dequant_kv import dequantize_paged_kv
-from myvllm.kernels.int8_kv_reference import quantize_asymmetric_uint8
-from operators.attention.triton.paged_decode_int8 import paged_decode_int8
-from operators.attention.triton.decode import paged_decode_triton
+from operators.mini_flash_attention.triton.paged_decode_int8 import paged_decode_int8
+from operators.mini_flash_attention.triton.decode import paged_decode_triton
+from operators.kv_cache.pytorch import quantize_asymmetric_uint8
+from operators.kv_cache.triton import dequantize_paged_kv
 
 BLOCK_SIZE = 256
 # Qwen3-4B 的注意力形状（GQA 32/8，head_dim 128）

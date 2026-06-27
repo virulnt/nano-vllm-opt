@@ -8,8 +8,14 @@
 全局内存再读一遍做量化，融合核省掉的正是这一趟往返。所以每组 shape 都同时给出
 `producer FP 输出 + 独立 per-token A8` 的非融合基线。
 
-这里只打印结果，不写 `results/`；也不从 kernel 延迟推断端到端收益——那需要完整模型的
-端到端测量，属于 `benchmarks/` 的职责。
+``--plot`` 按算子（RMSNorm / SiLU-and-Mul）分面画延迟折线图，渲染逻辑在
+`operators._harness.plot_benchmark`（全部 operator 的 benchmark.py 共用一份）。两个
+算子的 K、访存/计算量都不同，y 轴统一用原始延迟（ms）而不是带宽/TFLOPs——这里每个
+算子的字节数模型不一样，硬凑一个共同的吞吐单位反而会掩盖"融合 vs 不融合"这个真正
+要看的对比。
+
+这里只打印结果、按需出图，不写 `results/`；也不从 kernel 延迟推断端到端收益——那需要
+完整模型的端到端测量，属于 `benchmarks/` 的职责。
 """
 
 from __future__ import annotations
@@ -22,7 +28,9 @@ sys.path[0] = str(Path(__file__).resolve().parents[2])
 
 import torch  # noqa: E402
 
-from operators._harness import make_arg_parser, print_manifest, selected, time_op  # noqa: E402
+from operators._harness import (  # noqa: E402
+    add_plot_arg, make_arg_parser, plot_benchmark, print_manifest, selected, time_op,
+)
 from operators.fused_quant.triton import (  # noqa: E402
     rmsnorm_quantized as rmsnorm_triton,
     silu_and_mul_quantized as silu_triton,
@@ -30,6 +38,7 @@ from operators.fused_quant.triton import (  # noqa: E402
 
 DEV = "cuda"
 DTYPE = torch.float16
+PNG_PATH = Path(__file__).resolve().parent / "benchmark_results.png"
 
 # Qwen3-4B：hidden=2560，intermediate=9728。
 RMSNORM_K = 2560
@@ -37,17 +46,18 @@ SILU_K = 9728
 BATCH_SIZES = (1, 8, 32, 128, 512)
 
 
-def _row(label: str, stats: dict[str, float]) -> None:
+def _row(records: list[dict], op: str, backend: str, m: int, stats: dict[str, float]) -> None:
     print(
-        f"  {label:<52s} median={stats['median_ms']:8.4f} ms  "
+        f"  {op:<8s} {backend:<12s} M={m:<5d}      median={stats['median_ms']:8.4f} ms  "
         f"P90={stats['p90_ms']:8.4f} ms  n={int(stats['samples'])}"
     )
+    records.append({"op": op, "backend": backend, "M": m, "ms": stats["median_ms"]})
 
 
 def _unfused_quant(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """非融合基线的量化段：对已经落在全局内存里的 FP 激活做 per-token A8。
 
-    刻意用朴素的 PyTorch 实现而不是 `myvllm.kernels.triton_quant`：这里要衡量的是
+    刻意用朴素的 PyTorch 实现而不是独立 `quant_per_token` 版本：这里要衡量的是
     "多一趟全局内存往返"的代价，换成另一个高度优化的 kernel 会把这笔开销掩掉，
     对照就失去意义。
     """
@@ -71,7 +81,7 @@ def _unfused_silu(x: torch.Tensor):
     return _unfused_quant(y)
 
 
-def bench_rmsnorm(backends: set[str], warmup: int, repeat: int) -> None:
+def bench_rmsnorm(records: list[dict], backends: set[str], warmup: int, repeat: int) -> None:
     print(f"--- RMSNorm(+residual) + A8    K={RMSNORM_K} ---")
     for m in BATCH_SIZES:
         x = torch.randn(m, RMSNORM_K, device=DEV, dtype=DTYPE)
@@ -79,36 +89,42 @@ def bench_rmsnorm(backends: set[str], warmup: int, repeat: int) -> None:
         res = torch.randn(m, RMSNORM_K, device=DEV, dtype=DTYPE)
 
         if "triton" in backends:
-            _row(f"triton      M={m}", time_op(lambda: rmsnorm_triton(x, w, 1e-6), warmup, repeat))
-            _row(f"triton +res M={m}", time_op(lambda: rmsnorm_triton(x, w, 1e-6, res), warmup, repeat))
+            _row(records, "rmsnorm", "triton", m,
+                time_op(lambda: rmsnorm_triton(x, w, 1e-6), warmup, repeat))
+            _row(records, "rmsnorm", "triton+res", m,
+                time_op(lambda: rmsnorm_triton(x, w, 1e-6, res), warmup, repeat))
         if "cuda" in backends:
             from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_cuda
 
-            _row(f"cuda        M={m}", time_op(lambda: rmsnorm_cuda(x, w, 1e-6), warmup, repeat))
-            _row(f"cuda   +res M={m}", time_op(lambda: rmsnorm_cuda(x, w, 1e-6, res), warmup, repeat))
+            _row(records, "rmsnorm", "cuda", m,
+                time_op(lambda: rmsnorm_cuda(x, w, 1e-6), warmup, repeat))
+            _row(records, "rmsnorm", "cuda+res", m,
+                time_op(lambda: rmsnorm_cuda(x, w, 1e-6, res), warmup, repeat))
         if "pytorch" in backends:
-            _row(f"非融合链    M={m}", time_op(lambda: _unfused_rmsnorm(x, w, 1e-6), warmup, repeat))
+            _row(records, "rmsnorm", "unfused", m,
+                time_op(lambda: _unfused_rmsnorm(x, w, 1e-6), warmup, repeat))
 
 
-def bench_silu(backends: set[str], warmup: int, repeat: int) -> None:
+def bench_silu(records: list[dict], backends: set[str], warmup: int, repeat: int) -> None:
     print(f"\n--- SiLU-and-Mul + A8    K={SILU_K} ---")
     for m in BATCH_SIZES:
         x = torch.randn(m, 2 * SILU_K, device=DEV, dtype=DTYPE)
 
         if "triton" in backends:
-            _row(f"triton      M={m}", time_op(lambda: silu_triton(x), warmup, repeat))
+            _row(records, "silu", "triton", m, time_op(lambda: silu_triton(x), warmup, repeat))
         if "cuda" in backends:
             from operators.fused_quant.cuda import silu_and_mul_quantized as silu_cuda
 
-            _row(f"cuda        M={m}", time_op(lambda: silu_cuda(x), warmup, repeat))
+            _row(records, "silu", "cuda", m, time_op(lambda: silu_cuda(x), warmup, repeat))
         if "pytorch" in backends:
-            _row(f"非融合链    M={m}", time_op(lambda: _unfused_silu(x), warmup, repeat))
+            _row(records, "silu", "unfused", m, time_op(lambda: _unfused_silu(x), warmup, repeat))
 
 
 def main() -> int:
     parser = make_arg_parser("operators.fused_quant 微基准")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--repeat", type=int, default=200)
+    add_plot_arg(parser)
     args = parser.parse_args()
     backends = selected(args)
 
@@ -124,10 +140,21 @@ def main() -> int:
     torch.manual_seed(0)
     print_manifest("operators.fused_quant benchmark", args.warmup, args.repeat)
 
-    bench_rmsnorm(backends, args.warmup, args.repeat)
-    bench_silu(backends, args.warmup, args.repeat)
+    records: list[dict] = []
+    bench_rmsnorm(records, backends, args.warmup, args.repeat)
+    bench_silu(records, backends, args.warmup, args.repeat)
 
     print("\n这些是 kernel 级延迟，不能直接换算成端到端吞吐收益。")
+
+    if args.plot:
+        gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
+        plot_benchmark(
+            records, x="M", y="ms", hue="backend", facet="op",
+            png_path=PNG_PATH,
+            title=f"operators.fused_quant latency  ({gpu})",
+            xlabel="M", ylabel="latency (ms)",
+        )
+
     return 0
 
 

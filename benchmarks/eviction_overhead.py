@@ -20,7 +20,7 @@ import time
 
 import torch
 
-from myvllm.kernels.store_kvcache_int8 import SCORE_EPS
+from operators.kv_cache.triton.store_int8 import SCORE_EPS
 
 
 def rescan_block_scores(

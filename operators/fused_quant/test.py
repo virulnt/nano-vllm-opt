@@ -19,7 +19,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# 与 operators/attention/test.py 同样的理由：脚本目录里有名为 `triton` 的子包，
+# 与 operators/mini_flash_attention/test.py 同样的理由：脚本目录里有名为 `triton` 的子包，
 # 留在 sys.path[0] 会遮蔽真正的 Triton。
 sys.path[0] = str(Path(__file__).resolve().parents[2])
 

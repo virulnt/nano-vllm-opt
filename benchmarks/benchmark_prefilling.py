@@ -11,7 +11,7 @@
 import torch
 from flash_attn import flash_attn_varlen_func
 
-from operators.attention.triton.prefill import paged_prefill_triton, varlen_prefill_triton
+from operators.mini_flash_attention.triton.prefill import paged_prefill_triton, varlen_prefill_triton
 
 BLOCK_SIZE = 256
 # Qwen3-0.6B 的注意力形状。主线是 Qwen3-4B（nq=32/nkv=8），此处保留 0.6B 形状是为了

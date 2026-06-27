@@ -11,30 +11,28 @@ NaN/Inf。`int8_gemm()` 的 epilogue 本来就把 a_scale 提升到 FP32 再用�
 """
 import torch
 
-# 对称 INT8 的正半幅只在 triton_quant 里定义一次，这里直接复用，避免两处各写一个 127
-from myvllm.kernels.triton_quant import SYM_MAX as _SYM_MAX, quant_per_token_triton
+# 算子实现的唯一事实源在 operators/；这里只做生产入口的选择与转发。
+# 对称 INT8 的正半幅同样只在那边定义一次，避免两处各写一个 127。
+from operators.fused_quant import SYM_MAX as _SYM_MAX
+from operators.fused_quant.pytorch import quant_per_token_reference as _quant_per_token_reference
+from operators.fused_quant.triton import quant_per_token as _quant_per_token_triton
 
 
 def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """激活 per-token(每行) 动态量化 -> (int8[..., K], fp32 scale[...])。
 
     热路径入口：走单 Triton kernel，不再是 PyTorch 算子链。
+    `operators.fused_quant` 下的 cuda backend 是平级对照实现，不参与生产 dispatch。
     """
-    return quant_per_token_triton(x)
+    return _quant_per_token_triton(x)
 
 
 def quant_per_token_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """PyTorch 参考实现，仅作数值 oracle 用，不进热路径。
 
-    先 `.float()` 再算 absmax/scale：在 FP16 上直接算，小激活的 absmax/127 会下溢，
-    参考实现自己就先坏掉了，拿它对照 Triton 只会得出错误结论。
+    转发到 `operators.fused_quant.pytorch`，保留这个名字是为了不改既有调用方。
     """
-    x_f32 = x.float()
-    absmax = x_f32.abs().amax(dim=-1)
-    # 全零行取 scale=1.0（而非某个 epsilon），让整行退化成无害的恒等映射
-    scale = torch.where(absmax == 0, torch.ones_like(absmax), absmax / _SYM_MAX)
-    x_q = (x_f32 / scale[..., None]).round().clamp(-_SYM_MAX, _SYM_MAX).to(torch.int8)
-    return x_q, scale
+    return _quant_per_token_reference(x)
 
 
 def quant_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 import pytest
 
-from myvllm.kernels.triton_int8_gemm import int8_gemm
+from operators.gemm.triton import int8_gemm
 from myvllm.layers.quant import quant_per_token, quant_per_channel
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），

@@ -1,0 +1,369 @@
+// operators.mini_flash_attention.cuda 的 PyTorch extension 绑定。
+//
+// 数学核心迁自 https://github.com/w4096/mini-flash-attention（csrc/mfa，CUTLASS/CuTe
+// 实现的 FlashAttention-v2 prefill/decode）。本文件不是上游 api.cpp 的拷贝：参数校验、
+// 错误处理、自定义 softmax scale、paged page-size 契约与 split 启发式都按本仓库的约束
+// 重写，见下方各处说明。
+//
+// 张量 layout（与 mini API 一致，wrapper 不按维度猜语义）：
+//   dense    : q/k/v [B, S, H, D]，最后一维连续
+//   varlen   : q [total_q, H, D]，k/v [total_k, H_kv, D]
+//   paged    : k/v [num_blocks, page_block_size, H_kv, D]，block_table [B, max_blocks] int32
+//   decode   : q [B, 1, H, D]
+//
+// 所有 kernel 都在 PyTorch 当前 stream 上 launch，且不做任何 host 同步，因此可被
+// CUDA graph 捕获。
+
+#include "dispatch.h"
+#include "flash.h"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/extension.h>
+#include <torch/types.h>
+
+#include <cmath>
+#include <limits>
+
+namespace mfa {
+namespace {
+
+#define CHECK_DEVICE(x) TORCH_CHECK((x).is_cuda(), #x " must be on CUDA")
+#define CHECK_SHAPE(x, ...)                                                                                            \
+    TORCH_CHECK((x).sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
+#define CHECK_LAST_DIM_CONTIG(x) TORCH_CHECK((x).stride(-1) == 1, #x " must have a contiguous last dimension")
+
+// 只支持 FP16/BF16。INT8 paged KV 由 Triton backend 负责，这里必须显式报错而不是转换或
+// 回退——静默 fallback 会让"CUDA backend 通过 INT8 用例"的结论变成假的。
+void check_fp_dtype(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v) {
+    const auto dtype = q.scalar_type();
+    TORCH_CHECK(dtype == torch::kFloat16 || dtype == torch::kBFloat16,
+                "operators.mini_flash_attention.cuda only supports fp16/bf16; got ", dtype,
+                ". INT8 paged KV is served by operators.mini_flash_attention.triton, not this backend.");
+    TORCH_CHECK(k.scalar_type() == dtype, "k must have the same dtype as q");
+    TORCH_CHECK(v.scalar_type() == dtype, "v must have the same dtype as q");
+}
+
+// paged 路径的 tile 宽度由 paged_block_n() 从 page_block_size 推出，只有当它整除
+// page_block_size 时 K/V tile 才不会跨物理 block。nano-vLLM 的 kvcache_block_size 合法值
+// 是 >=16 的 2 的幂，这里按同一契约校验，不满足就报错。
+void check_page_block_size(int page_block_size) {
+    TORCH_CHECK(page_block_size >= 16, "page_block_size must be >= 16, got ", page_block_size);
+    TORCH_CHECK((page_block_size & (page_block_size - 1)) == 0, "page_block_size must be a power of two, got ",
+                page_block_size);
+    const int block_n = paged_block_n(page_block_size);
+    TORCH_CHECK(page_block_size % block_n == 0, "internal: tile width ", block_n, " does not divide page_block_size ",
+                page_block_size);
+}
+
+float resolve_softmax_scale(std::optional<double> softmax_scale, int head_dim) {
+    if (softmax_scale.has_value()) {
+        return static_cast<float>(softmax_scale.value());
+    }
+    return 1.0f / std::sqrt(static_cast<float>(head_dim));
+}
+
+void init_common(ForwardParams& params, const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                 const torch::Tensor& o, int batch, int seqlen_q, int seqlen_k, int heads, int head_dim, int kv_heads,
+                 const int* cu_seqlens_q, const int* cu_seqlens_k, bool is_causal, float softmax_scale) {
+    params.is_bf16 = q.scalar_type() == torch::kBFloat16;
+
+    params.q_ptr = q.data_ptr();
+    params.k_ptr = k.data_ptr();
+    params.v_ptr = v.data_ptr();
+    params.o_ptr = o.data_ptr();
+
+    params.q_row_stride = q.stride(-3);
+    params.k_row_stride = k.stride(-3);
+    params.v_row_stride = v.stride(-3);
+    params.o_row_stride = o.stride(-3);
+
+    params.q_head_stride = q.stride(-2);
+    params.k_head_stride = k.stride(-2);
+    params.v_head_stride = v.stride(-2);
+    params.o_head_stride = o.stride(-2);
+
+    // varlen 用 cu_seqlens 定位序列起点，batch stride 无意义并保持 0；dense 才读 stride(0)。
+    if (cu_seqlens_q == nullptr) {
+        params.q_batch_stride = q.stride(0);
+        params.o_batch_stride = o.stride(0);
+    }
+    if (cu_seqlens_k == nullptr) {
+        params.k_batch_stride = k.stride(0);
+        params.v_batch_stride = v.stride(0);
+    }
+
+    params.cu_seqlens_q = const_cast<int*>(cu_seqlens_q);
+    params.cu_seqlens_k = const_cast<int*>(cu_seqlens_k);
+
+    params.batch = batch;
+    params.head_dim = head_dim;
+    params.heads = heads;
+    params.kv_heads = kv_heads;
+    params.kv_group_size = heads / kv_heads;
+    params.seqlen_q = seqlen_q;
+    params.seqlen_k = seqlen_k;
+    params.max_seqlen_q = seqlen_q;
+    params.max_seqlen_k = seqlen_k;
+
+    // 本 backend 只暴露 full / causal 两种掩码，不暴露上游的滑动窗口参数：nano-vLLM 的
+    // 生产路径不使用它，暴露一个未被 correctness 矩阵覆盖的开关只会制造无证据的能力声明。
+    params.is_causal = is_causal;
+    params.window_size_left = is_causal ? seqlen_k : seqlen_k;
+    params.window_size_right = is_causal ? 0 : seqlen_k;
+
+    params.softmax_scale = softmax_scale;
+    params.softmax_scale_log2 = softmax_scale * static_cast<float>(M_LOG2E);
+}
+
+// 上游用 cudaGetDevice + cudaDeviceGetAttribute，失败时 exit(1)。这里改用 ATen 缓存的
+// device properties：没有额外的 driver 调用，也不会把整个进程杀掉。
+int num_splits_heuristic(int batch_nheads, int num_n_blocks, int max_splits) {
+    const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount * 2;
+
+    if (batch_nheads * 100 > num_sms * 80) {
+        return 1;
+    }
+
+    auto ceildiv = [](int a, int b) { return (a + b - 1) / b; };
+    max_splits = std::min({max_splits, num_sms, num_n_blocks});
+
+    float max_efficiency = 0.0f;
+    int max_efficiency_splits = 1;
+    for (int splits = 1; splits <= max_splits; splits++) {
+        if (splits > 1 && ceildiv(num_n_blocks, splits) == ceildiv(num_n_blocks, splits - 1)) {
+            continue;
+        }
+        const float n_waves = static_cast<float>(batch_nheads * splits) / num_sms;
+        const float efficiency = n_waves / std::ceil(n_waves);
+        if (efficiency > 0.9f) {
+            return splits;
+        }
+        if (efficiency > max_efficiency) {
+            max_efficiency = efficiency;
+            max_efficiency_splits = splits;
+        }
+    }
+    return max_efficiency_splits;
+}
+
+} // namespace
+
+at::Tensor flash_attn_func_cuda(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, bool is_causal,
+                                std::optional<double> softmax_scale) {
+    const at::cuda::CUDAGuard guard(q.device());
+    check_fp_dtype(q, k, v);
+    CHECK_DEVICE(q);
+    CHECK_DEVICE(k);
+    CHECK_DEVICE(v);
+    CHECK_LAST_DIM_CONTIG(q);
+    CHECK_LAST_DIM_CONTIG(k);
+    CHECK_LAST_DIM_CONTIG(v);
+    TORCH_CHECK(q.dim() == 4, "dense q must be [batch, seqlen_q, heads, head_dim]");
+
+    const int batch = q.size(0);
+    const int seqlen_q = q.size(1);
+    const int heads = q.size(2);
+    const int head_dim = q.size(3);
+    const int seqlen_k = k.size(1);
+    const int kv_heads = k.size(2);
+
+    TORCH_CHECK(heads % kv_heads == 0, "heads must be divisible by kv_heads");
+    CHECK_SHAPE(q, batch, seqlen_q, heads, head_dim);
+    CHECK_SHAPE(k, batch, seqlen_k, kv_heads, head_dim);
+    CHECK_SHAPE(v, batch, seqlen_k, kv_heads, head_dim);
+
+    auto out = torch::empty_like(q);
+
+    ForwardParams params{};
+    init_common(params, q, k, v, out, batch, seqlen_q, seqlen_k, heads, head_dim, kv_heads, nullptr, nullptr, is_causal,
+                resolve_softmax_scale(softmax_scale, head_dim));
+
+    run_flash_attention_forward(params, at::cuda::getCurrentCUDAStream());
+    return out;
+}
+
+at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                                       const torch::Tensor& cu_seqlens_q, const torch::Tensor& cu_seqlens_k,
+                                       int64_t max_seqlen_q, int64_t max_seqlen_k, bool is_causal,
+                                       std::optional<double> softmax_scale,
+                                       const std::optional<torch::Tensor>& block_table_) {
+    const at::cuda::CUDAGuard guard(q.device());
+    check_fp_dtype(q, k, v);
+    CHECK_DEVICE(q);
+    CHECK_DEVICE(k);
+    CHECK_DEVICE(v);
+    CHECK_DEVICE(cu_seqlens_q);
+    CHECK_DEVICE(cu_seqlens_k);
+    CHECK_LAST_DIM_CONTIG(q);
+    CHECK_LAST_DIM_CONTIG(k);
+    CHECK_LAST_DIM_CONTIG(v);
+    TORCH_CHECK(cu_seqlens_q.scalar_type() == torch::kInt32, "cu_seqlens_q must be int32");
+    TORCH_CHECK(cu_seqlens_k.scalar_type() == torch::kInt32, "cu_seqlens_k must be int32");
+    TORCH_CHECK(q.dim() == 3, "varlen q must be [total_q, heads, head_dim]");
+
+    const int total_q = q.size(0);
+    const int heads = q.size(1);
+    const int head_dim = q.size(2);
+    const int batch = cu_seqlens_q.numel() - 1;
+    const int kv_heads = k.size(-2);
+
+    TORCH_CHECK(cu_seqlens_k.numel() == batch + 1, "cu_seqlens_k must have batch+1 elements");
+    TORCH_CHECK(heads % kv_heads == 0, "heads must be divisible by kv_heads");
+    CHECK_SHAPE(q, total_q, heads, head_dim);
+
+    auto out = torch::empty_like(q);
+
+    ForwardParams params{};
+    init_common(params, q, k, v, out, batch, static_cast<int>(max_seqlen_q), static_cast<int>(max_seqlen_k), heads,
+                head_dim, kv_heads, cu_seqlens_q.data_ptr<int>(), cu_seqlens_k.data_ptr<int>(), is_causal,
+                resolve_softmax_scale(softmax_scale, head_dim));
+
+    if (block_table_.has_value()) {
+        const auto& block_table = block_table_.value();
+        CHECK_DEVICE(block_table);
+        TORCH_CHECK(block_table.scalar_type() == torch::kInt32, "block_table must be int32");
+        TORCH_CHECK(block_table.dim() == 2, "block_table must be [batch, max_blocks_per_seq]");
+        TORCH_CHECK(block_table.size(0) == batch, "block_table batch must match cu_seqlens_q");
+        TORCH_CHECK(k.dim() == 4, "paged k must be [num_blocks, page_block_size, kv_heads, head_dim]");
+
+        const int num_blocks = k.size(0);
+        const int page_block_size = k.size(1);
+        check_page_block_size(page_block_size);
+        CHECK_SHAPE(k, num_blocks, page_block_size, kv_heads, head_dim);
+        CHECK_SHAPE(v, num_blocks, page_block_size, kv_heads, head_dim);
+
+        params.block_table = block_table.data_ptr<int>();
+        params.block_table_batch_stride = block_table.stride(0);
+        params.page_block_size = page_block_size;
+        params.k_cache_block_stride = k.stride(0);
+        params.v_cache_block_stride = v.stride(0);
+    } else {
+        // 上游此处按 total_q 校验 K/V 行数，Q 与 K 长度不同的 varlen（带 cached prefix 的
+        // chunked prefill）会被误拒。K/V 的真实长度是 cu_seqlens_k[-1]，与 total_q 无关。
+        const int total_k = k.size(0);
+        TORCH_CHECK(k.dim() == 3, "varlen k must be [total_k, kv_heads, head_dim]");
+        CHECK_SHAPE(k, total_k, kv_heads, head_dim);
+        CHECK_SHAPE(v, total_k, kv_heads, head_dim);
+    }
+
+    run_flash_attention_forward(params, at::cuda::getCurrentCUDAStream());
+    return out;
+}
+
+at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Tensor& k_cache,
+                                        const torch::Tensor& v_cache, const std::optional<torch::Tensor>& seqlens_k_,
+                                        const std::optional<torch::Tensor>& block_table_, bool is_causal,
+                                        std::optional<double> softmax_scale, int64_t num_splits) {
+    const at::cuda::CUDAGuard guard(q.device());
+    check_fp_dtype(q, k_cache, v_cache);
+    CHECK_DEVICE(q);
+    CHECK_DEVICE(k_cache);
+    CHECK_DEVICE(v_cache);
+    CHECK_LAST_DIM_CONTIG(q);
+    CHECK_LAST_DIM_CONTIG(k_cache);
+    CHECK_LAST_DIM_CONTIG(v_cache);
+    TORCH_CHECK(q.dim() == 4, "decode q must be [batch, 1, heads, head_dim]");
+
+    const int batch = q.size(0);
+    const int seqlen_q = q.size(1);
+    const int heads = q.size(2);
+    const int head_dim = q.size(3);
+    const int kv_heads = k_cache.size(-2);
+
+    TORCH_CHECK(seqlen_q == 1, "flash decoding expects seqlen_q == 1, got ", seqlen_q);
+    TORCH_CHECK(heads % kv_heads == 0, "heads must be divisible by kv_heads");
+    CHECK_SHAPE(q, batch, seqlen_q, heads, head_dim);
+
+    const bool paged_kv = block_table_.has_value();
+    int seqlen_k;
+    int page_block_size = 0;
+    if (paged_kv) {
+        const auto& block_table = block_table_.value();
+        CHECK_DEVICE(block_table);
+        TORCH_CHECK(block_table.scalar_type() == torch::kInt32, "block_table must be int32");
+        TORCH_CHECK(block_table.dim() == 2, "block_table must be [batch, max_blocks_per_seq]");
+        TORCH_CHECK(block_table.size(0) == batch, "block_table batch must match q");
+
+        const int num_blocks = k_cache.size(0);
+        page_block_size = k_cache.size(1);
+        check_page_block_size(page_block_size);
+        seqlen_k = static_cast<int>(block_table.size(1)) * page_block_size;
+        CHECK_SHAPE(k_cache, num_blocks, page_block_size, kv_heads, head_dim);
+        CHECK_SHAPE(v_cache, num_blocks, page_block_size, kv_heads, head_dim);
+    } else {
+        seqlen_k = k_cache.size(1);
+        CHECK_SHAPE(k_cache, batch, seqlen_k, kv_heads, head_dim);
+        CHECK_SHAPE(v_cache, batch, seqlen_k, kv_heads, head_dim);
+    }
+
+    auto out = torch::empty_like(q);
+
+    ForwardParams params{};
+    init_common(params, q, k_cache, v_cache, out, batch, seqlen_q, seqlen_k, heads, head_dim, kv_heads, nullptr, nullptr,
+                is_causal, resolve_softmax_scale(softmax_scale, head_dim));
+
+    if (paged_kv) {
+        const auto& block_table = block_table_.value();
+        params.block_table = block_table.data_ptr<int>();
+        params.block_table_batch_stride = block_table.stride(0);
+        params.page_block_size = page_block_size;
+        params.k_cache_block_stride = k_cache.stride(0);
+        params.v_cache_block_stride = v_cache.stride(0);
+    }
+
+    if (seqlens_k_.has_value()) {
+        const auto& seqlens_k = seqlens_k_.value();
+        CHECK_DEVICE(seqlens_k);
+        TORCH_CHECK(seqlens_k.scalar_type() == torch::kInt32, "seqlens_k must be int32");
+        TORCH_CHECK(seqlens_k.numel() == batch, "seqlens_k must have batch elements");
+        params.seqlens_k = seqlens_k.data_ptr<int>();
+    }
+
+    const auto opts = q.options();
+    auto softmax_lse = torch::empty({batch, heads}, opts.dtype(at::kFloat));
+    params.softmax_lse_ptr = softmax_lse.data_ptr();
+
+    // split 数必须按 kernel 实际实例化的 tile 宽度计算：paged 且 page=16 时 tile 是 16 而
+    // 不是 64，用 64 算出的 n_block 数会偏小并让 split 覆盖不到全部 KV。
+    const int block_n = paged_kv ? paged_block_n(page_block_size) : 64;
+    const int num_n_blocks = (seqlen_k + block_n - 1) / block_n;
+
+    params.num_splits = static_cast<int>(num_splits);
+    if (params.num_splits < 1) {
+        params.num_splits = num_splits_heuristic(batch * heads, num_n_blocks, 128);
+    }
+    if (params.num_splits > num_n_blocks) {
+        params.num_splits = num_n_blocks;
+    }
+
+    // 这两个 accum buffer 只在 split>1 时被 kernel 读写；用局部 Tensor 持有所有权，函数
+    // 返回前 kernel 已在同一 stream 上排队，stream-ordered 释放不会提前回收。
+    at::Tensor softmax_lse_accum;
+    at::Tensor out_accum;
+    if (params.num_splits > 1) {
+        softmax_lse_accum = torch::full({params.num_splits, batch, heads}, -std::numeric_limits<float>::infinity(),
+                                        opts.dtype(at::kFloat));
+        out_accum = torch::empty({params.num_splits, batch, heads, head_dim}, opts.dtype(at::kFloat));
+        params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
+        params.oaccum_ptr = out_accum.data_ptr();
+    }
+
+    run_flash_attention_with_kv_cache(params, at::cuda::getCurrentCUDAStream());
+    return out;
+}
+
+} // namespace mfa
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.doc() = "nano-vllm-opt operators.mini_flash_attention CUDA/CuTe backend";
+    m.def("flash_attn_func", &mfa::flash_attn_func_cuda, py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt);
+    m.def("flash_attn_varlen_func", &mfa::flash_attn_varlen_func_cuda, py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("max_seqlen_q"), py::arg("max_seqlen_k"),
+          py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt,
+          py::arg("block_table") = std::nullopt);
+    m.def("flash_attn_with_kvcache", &mfa::flash_attn_with_kvcache_cuda, py::arg("q"), py::arg("k_cache"),
+          py::arg("v_cache"), py::arg("seqlens_k") = std::nullopt, py::arg("block_table") = std::nullopt,
+          py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt, py::arg("num_splits") = 0);
+}

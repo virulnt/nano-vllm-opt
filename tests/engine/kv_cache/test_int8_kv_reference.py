@@ -3,7 +3,9 @@
 import pytest
 import torch
 
-from myvllm.kernels.int8_kv_reference import (
+from operators.mini_flash_attention.pytorch import decode_attention_ref
+from operators.mini_flash_attention.pytorch import varlen_attention_ref
+from operators.kv_cache.pytorch import (
     dequantize_asymmetric_uint8,
     gather_paged_int8_reference,
     paged_attention_int8_reference,
@@ -11,8 +13,6 @@ from myvllm.kernels.int8_kv_reference import (
     quantize_asymmetric_uint8,
     scatter_int8_reference,
 )
-from operators.attention.pytorch import decode_attention_ref
-from operators.attention.pytorch import varlen_attention_ref
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

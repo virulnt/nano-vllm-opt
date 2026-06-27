@@ -67,8 +67,6 @@ class Config:
     w8a8_execution_profile: "W8A8ExecutionProfile | None" = field(
         init=False, default=None, repr=False
     )
-    # W4A16 GEMM：triton 为项目内实现；marlin 为独立高性能可选后端。
-    w4a16_backend: str = "marlin"
     # 投机解码。speculative=False 时行为与非投机完全一致。
     speculative: bool = False
     # draft 提案方法。"ngram" 为已实现的 prompt-lookup；"eagle3" 目前只有 Stage A
@@ -93,7 +91,6 @@ class Config:
         assert self.kvcache_dtype in ("fp16", "int8")
         assert self.attention_backend in ("flash_attn", "triton")
         assert self.quantization in (None, "int8", "w4a16", "w8a8")
-        assert self.w4a16_backend in ("triton", "marlin")
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.kv_eviction_recent_window >= 0
         if self.kv_eviction_budget_tokens is not None:

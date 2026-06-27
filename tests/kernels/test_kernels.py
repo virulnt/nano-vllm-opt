@@ -22,12 +22,12 @@ try:
 except ImportError:
     HAS_FLASH_ATTN = False
 
-from operators.attention.pytorch import decode_attention_ref
-from operators.attention.triton.decode import (
+from operators.mini_flash_attention.pytorch import decode_attention_ref
+from operators.mini_flash_attention.triton.decode import (
     paged_decode_triton,
     triton_decode_attention,
 )
-from operators.attention.triton.flash_decode import (
+from operators.mini_flash_attention.triton.flash_decode import (
     flash_decode_triton,
     paged_flash_decode_triton,
 )
@@ -136,7 +136,7 @@ def test_paged_kernels():
 def test_reference_prefill():
     """参考实现自检：无缓存时与 SDPA causal 等价；带 cached prefix 时与显式 mask 等价。"""
     import torch.nn.functional as F
-    from operators.attention.pytorch import varlen_attention_ref
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
     print("== varlen_attention_ref vs SDPA ==")
     ok = True
@@ -191,8 +191,8 @@ def _make_varlen_case(lens, num_q_heads, num_kv_heads, head_dim, dtype):
 
 def test_prefill_varlen():
     print("== varlen prefill kernel vs PyTorch 参考 ==")
-    from operators.attention.pytorch import varlen_attention_ref
-    from operators.attention.triton.prefill import varlen_prefill_triton
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
+    from operators.mini_flash_attention.triton.prefill import varlen_prefill_triton
     ok = True
     cases = [
         # (lens, nq, nkv, head_dim) — 覆盖 len=1、跨 BLOCK_M(64) 边界、GQA、MHA、长序列
@@ -268,8 +268,8 @@ def test_prefill_varlen_fused_qkv():
     曾有 bug：kernel 用 K 的 token stride 同时寻址 V。同 stride 的构造数据
     测不出来，引擎里 v.stride(0) = qkv 总宽导致 V 读错内存、输出乱码。
     """
-    from operators.attention.pytorch import varlen_attention_ref
-    from operators.attention.triton.prefill import varlen_prefill_triton
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
+    from operators.mini_flash_attention.triton.prefill import varlen_prefill_triton
     print("== varlen prefill（fused qkv 切片，k/v stride 不同）==")
     ok = True
     nq, nkv, hd = 16, 8, 128
@@ -295,8 +295,8 @@ def test_prefill_varlen_fused_qkv():
 
 def test_prefill_paged():
     print("== paged prefill kernel vs PyTorch 参考 ==")
-    from operators.attention.pytorch import varlen_attention_ref
-    from operators.attention.triton.prefill import paged_prefill_triton
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
+    from operators.mini_flash_attention.triton.prefill import paged_prefill_triton
     ok = True
     cases = [
         # [(cached, new)] — 覆盖无缓存序列混入、单 token 增量、跨块边界、长上下文
@@ -333,8 +333,8 @@ def test_prefill_paged_block_size_16():
     的分页 cache，不复用模块级 BLOCK_SIZE 常量，避免牵动其余按 256 假设写的用例。
     覆盖非整除边界：context_len 相对 16 分别是不满一块 / 恰好一块 / 跨块。
     """
-    from operators.attention.pytorch import varlen_attention_ref
-    from operators.attention.triton.prefill import paged_prefill_triton
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
+    from operators.mini_flash_attention.triton.prefill import paged_prefill_triton
     print("== paged prefill kernel（block_size=16）vs PyTorch 参考 ==")
     block_size = 16
     ok = True

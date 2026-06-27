@@ -11,8 +11,9 @@ cu128 索引，还带一个 flash-attn 的 CUDA wheel 直链，装完是数 GB �
 - ``rest``：其余运行期依赖 + dev/eval extra + triton，走默认 PyPI。
 
 triton 的 pin 不在 pyproject 里——它是 torch 的传递依赖，只有 cu128 wheel 才自带。
-CPU wheel 不带，而 ``myvllm/kernels/*`` 在模块级 import triton，收集期就会失败，
-所以必须显式装，版本取自 ``uv.lock`` 里已解析的那个，与开发环境保持一致。
+CPU wheel 不带，而 ``operators/*/triton/`` 下的 kernel 模块在模块级 import triton，
+收集期就会失败，所以必须显式装，版本取自 ``uv.lock`` 里已解析的那个，与开发环境保持
+一致。
 
 用法::
 
@@ -31,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # CI 装哪些 extra：dev 提供 pytest 与服务层测试依赖，eval 让 lm-eval adapter 的
 # 纯逻辑用例也能进 CI（否则它们被 importorskip 整文件跳过）。
-# 不装 quant/marlin：llmcompressor 与 torchvision 都绑 CUDA 轮子，CPU runner 用不上。
+# 不装 quant：llmcompressor 与 torchvision 都绑 CUDA 轮子，CPU runner 用不上。
 CI_EXTRAS = ("dev", "eval")
 
 # CPU runner 上装不了也用不着的依赖。flash-attn 只是 benchmark 对照后端，
