@@ -1,18 +1,12 @@
 """producer fusion 的 FP8 版本：RMSNorm / SiluAndMul 直接产出动态 per-token FP8 E4M3。
 
-结构与 `kernel.py` 的 INT8 版本逐条对齐：单 block 整行加载（不做两遍分块归约）、
-第二遍（这里退化为单遍）乘 scale 倒数而非除法、全零行 scale 取 1.0。量化网格与
-边界策略换成 `per_token_fp8.py` 已经用真实 GPU 探针钉死的那一套（448 上限无 inf
-编码、cast 本身不自动饱和、`tl.clamp` 对 NaN 会错误折成下界、`tl.max` 天然忽略
-NaN 但正确传播 Inf），不重新推导，直接复用同一策略。
+RMSNorm / SiluAndMul 融合核：单 block 整行加载（不做两遍分块归约，
+`BLOCK_K = triton.next_power_of_2(k)`），第二遍（这里退化为单遍）乘 scale 倒数
+而非除法，全零行 scale 取 1.0。量化网格用 448 上限、无 inf 编码、cast 本身不
+自动饱和、`tl.clamp` 对 NaN 会错误折成下界、`tl.max` 天然忽略 NaN 但正确传播
+Inf 这套已用真实 GPU 探针钉死的口径（见 per_token_fp8.py 模块 docstring）。
 
-与 `per_token_fp8.py` 的一处有意差异：这里不做两遍分块归约，沿用 INT8 融合核
-既有的单 block 整行加载（`BLOCK_K = triton.next_power_of_2(k)`）——RMSNorm/SiLU
-融合路径已经用这个结构量产 INT8 W8A8，这里只把量化目标从 INT8 网格换成
-FP8 网格，不改变这个已验证的执行结构。
-
-**RMSNorm 与 SiLU 两个融合核在 NaN/Inf 传播上并不对称，用真实 GPU 探针钉死**（不是
-从 `per_token_fp8.py` 的结论照搬）：
+**RMSNorm 与 SiLU 两个融合核在 NaN/Inf 传播上并不对称，用真实 GPU 探针钉死**：
 
 * SiLU 是逐元素运算，与 `per_token_fp8.py` 的隔离策略完全一致：单个 NaN/Inf 只污染
   它自己那个输出位置，同行其它元素与 scale 不受影响（Inf 正确饱和到 ±448）。
@@ -77,11 +71,11 @@ def _rmsnorm_quant_fp8_kernel(
     variance = tl.sum(x * x, axis=0) / k
     normalized = x * tl.extra.cuda.libdevice.rsqrt(variance + eps)
     weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    # 先舍回模型 dtype 再参与量化——这次舍入属于生产 opmath 契约，与 INT8 版一致。
+    # 先舍回模型 dtype 再参与量化——这次舍入属于生产 opmath 契约。
     output = (normalized * weight).to(x_ptr.dtype.element_ty)
     output_f32 = output.to(tl.float32)
 
-    # tl.max 天然忽略 NaN（等价 nanmax）、正确传播 Inf，策略与 per_token_fp8.py 一致。
+    # tl.max 天然忽略 NaN（等价 nanmax）、正确传播 Inf。
     absmax = tl.max(tl.abs(output_f32), axis=0)
     scale = tl.where(absmax == 0.0, 1.0, absmax / _FP8_MAX_TL)
     tl.store(scale_ptr + row, scale)

@@ -1,12 +1,10 @@
 """producer-fused FP8 quantization 的独立 PyTorch oracle。
 
-数值步骤与 `baseline.py`（INT8 版）逐条对齐，只把量化网格换成 FP8 E4M3 契约
-（`per_token_fp8.py` 模块 docstring 记录的 448 上限、cast 不自动饱和、NaN/Inf 策略）。
-这里独立重写量化公式，不 import `per_token_fp8.py` 的 oracle 或 kernel 侧任何符号——
-`per_token.py` 与 `baseline.py` 的 `quantize_per_token_ref` 本来就是两份独立实现，
-这里延续同一条 oracle 独立性纪律（`.claude/rules/kernels.md`）。
+量化网格用 FP8 E4M3 契约（`per_token_fp8.py` 模块 docstring 记录的 448 上限、
+cast 不自动饱和、NaN/Inf 策略）。独立重写量化公式，不 import `per_token_fp8.py`
+的 oracle 或 kernel 侧任何符号，延续 oracle 独立性纪律（`.claude/rules/kernels.md`）。
 
-必须逐字复刻的数值步骤（顺序会改变最后一位，前四条与 INT8 版共享）：
+必须逐字复刻的数值步骤（顺序会改变最后一位）：
 
 1. residual add 与 RMSNorm 全在 FP32 下算；
 2. ``(normalized * weight)`` 先转回模型 dtype再参与量化——这次舍入属于生产 opmath

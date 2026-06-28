@@ -98,39 +98,23 @@ class Config:
     num_kvcache_blocks: int = -1
     # attention 后端（全链路 prefill+decode）："triton"（默认）| "cuda"（原生）|
     # "flash_attn"（仅原精度对比基线，需装库）。
-    # 算子后端主开关：为下面各子字段提供默认值，子字段显式传入时优先。
+    # 算子后端主开关：为下面各子字段提供默认值，子字段显式传入时优先，解析在
+    # __post_init__ 完成并记入日志（声明式默认值来源，不是运行期 fallback）。
     #   "triton"            全部走 Triton（历史默认，可显式传入以复现旧行为）
-    #   "cuda" / "cutlass"  性能优先：逐算子族在手写 CUDA 与 CUTLASS 之间取实测更快
-    #                       的那一个（"cutlass" 是当前默认）
-    # 主开关表达的是"要哪种性能取向"，不是"要哪个实现来源"：某个算子族只有一种实现
-    # 时就取那一种，两种都有时按实测选。当前 "cuda" 与 "cutlass" 解析结果相同，
-    # 理由见 _OPERATOR_BACKEND_DEFAULTS。要强制某个算子族走特定实现（数值对拍、
-    # 复现历史路径）请显式传对应子字段，子字段一律压过主开关。
-    # 这是**声明式的默认值来源**，解析在 __post_init__ 完成并记入日志，不是运行期
-    # fallback：解析后每个子字段都是具体值，执行路径仍由子字段唯一决定。
-    #
-    # 默认不再依赖 Triton 是用户在 CUTLASS/CUDA 迁移完成后的明确决定。已知代价
-    # （RTX 4070 SUPER 冷 L2 实测；热 L2 会因权重驻留测出超过 DRAM 峰值的假带宽，
-    # 不能用来排序 backend）：
-    #   - INT8/FP8 GEMM 在 decode 小 M 下曾因固定 128 宽 tile 只发 20 个 CTA 而比
-    #     triton 慢 22%（INT8 四投影合计）/ 16%（FP8）。按 M 分档选 tile 后已收敛：
-    #     M=1 四投影合计 cutlass/triton 为 INT8 1.012、FP8 1.015，M=512 不受影响
-    #     （档位表与实测见两个 kernel 里的 kTileTable 注释）。分档的净收益在 CUDA
-    #     graph decode 上可见：conc=1 TPOT 12.03 -> 11.03 ms、conc=8 13.79 ->
-    #     12.77 ms；eager 解码被 CPU launch 挡在约 14.4 ms，测不出这段差异。
-    #   - 小算子（per-token 量化、producer 融合、KV 写入）实测 cuda 快 2~3 倍。
-    #   - attention decode 在 batch=1 时 triton 快约 8%，batch=8 时 cuda 快 1.42 倍。
-    # 不是"处处更快"，是显式接受的权衡。需要旧复现路径时显式传
-    # operator_backend="triton"。
+    #   "cuda" / "cutlass"  性能优先：逐算子族在手写 CUDA 与 CUTLASS 间取实测更快的
+    #                       一个（当前默认）；两键当前解析结果相同，理由见
+    #                       _OPERATOR_BACKEND_DEFAULTS
+    # 默认脱离 Triton 是 CUTLASS/CUDA 迁移完成后的明确决定，分档取舍与实测数据见
+    # results/operators/int8-paged-attention/tile-search.md。要强制某个算子族走
+    # 特定实现（数值对拍、复现旧路径）请显式传对应子字段，子字段一律压过主开关。
     operator_backend: str = "cutlass"
     attention_backend: str | None = None
     # Qwen3 decode Q/K Norm + RoPE + 量化 KV 写侧。默认 "auto" 在下方静态冻结
     # 矩阵内解析为 "cuda"，其他配置解析为 "unfused"；这是调用方明确选定的默认
     # 策略，而非运行时 fallback。显式 "cuda" 不支持时一律报错。
     decode_qkv_preprocess_backend: str = "auto"
-    # 块级 PagedEviction：每序列绝对保留 token 预算（None=关闭）。
-    # 分数旁挂在独立 FP32 页：原精度 KV 与 per-token-head INT8/FP8 都可用；
-    # 每个物理 slot/head 由 layer 0 覆盖、后续层累加，投机开放尾块不进入驱逐候选。
+    # 块级 PagedEviction：每序列绝对保留 token 预算（None=关闭）；驱逐语义见
+    # __post_init__ 对应校验处的注释。
     kv_eviction_budget_tokens: int | None = None
     # 近期窗口：保护最近 W 个已封闭块。默认 32（对应 32*16=512 token），保护的是
     # "最近约 512 token"这个 token 数语义；不是"保护最近 2 个块"这个块数语义——
@@ -151,7 +135,7 @@ class Config:
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(
         init=False, default=None, repr=False
     )
-    # Task 7 profile 只决定融合/未融合与服务路由建议，绝不触发运行期权重反量化。
+    # 形状分区间派发 profile；只决定融合/未融合与服务路由建议，绝不触发运行期权重反量化。
     w8a8_dispatch_profile: str | None = None
     w8a8_dispatch_strict: bool = False
     w8a8_producer_fusion: bool = True
@@ -200,7 +184,6 @@ class Config:
     # 看到的上下文，属于 CLAUDE.md 禁止的 silent fallback。
     eagle3_draft_kv_max_tokens: int | None = None
 
-
     # operator_backend -> 各子字段默认值。GEMM 与 producer 字段只在对应 quantization
     # 下才被主开关填成非 triton 值：它们的既有断言要求非默认值必须搭配对应的
     # quantization，否则 `operator_backend="cutlass"` 在未量化模型上会直接报错。
@@ -212,17 +195,12 @@ class Config:
             "w8a8_int8_gemm_backend": "triton",
             "w8a8_fp8_gemm_backend": "auto_probe",
         },
-        # "cuda" 与 "cutlass" 都是"性能优先"取向，当前逐字段解析结果相同：GEMM 两种
-        # 实现都有而 CUTLASS 的 tensor core (IMMA) 路线更快，其余算子族只有手写 CUDA
-        # 实现。两个键分开写而不是共用一份 dict，是因为这种相同来自实测而非设计不变式
-        # ——某个算子族的手写 CUDA 一旦反超，只改这里对应的一行。
-        #
-        # GEMM 不指向 operators/gemm/cuda 与 operators/quant_fp8/cuda 的理由是结构性的：
-        # 前者的 dp4a 走 CUDA core（本卡峰值约 71 TOPS，对比 tensor core 标称 283 TOPS），
-        # 实测比 cutlass 慢 3~6 倍；后者是每线程一个输出元素的 correctness-first V1，
-        # 实测恒定约 265 GMAC/s，gate_up_proj 在 M=512 单次 98.3 ms（cutlass 0.41 ms）。
-        # 两者都是数值对拍基线，要用它们请显式传 w8a8_int8_gemm_backend="cuda" /
-        # w8a8_fp8_gemm_backend="cuda"，不经主开关。
+        # "cuda"/"cutlass" 当前逐字段解析结果相同（两键分开写因为相同来自实测而非
+        # 设计不变式，某算子族反超时只改一行）。GEMM 均指向 cutlass 而非手写 CUDA
+        # GEMM（operators/gemm/cuda、operators/quant_fp8/cuda）：后者结构性慢于
+        # tensor core 路线，是数值对拍用的 correctness-first 基线，实测数据见
+        # results/operators/int8-paged-attention/tile-search.md。要用手写 CUDA GEMM
+        # 请显式传 w8a8_int8_gemm_backend="cuda" / w8a8_fp8_gemm_backend="cuda"。
         "cuda": {
             "attention_backend": "cuda",
             "w8a8_int8_producer_backend": "cuda",
@@ -453,7 +431,7 @@ class Config:
             )
         self.max_model_len = min(
             self.max_model_len, self.hf_config.max_position_embeddings
-        )  # 训练时确定的最大绝对上下文长度， 由位置编码确认
+        )  # 训练时确定的最大绝对上下文长度，由位置编码确认
         if self.speculative_method == "eagle3":
             # 只做"配置是否自洽"检查，不加载权重（真正加载在
             # myvllm/models/eagle3.py 的加载函数里，两处重复校验服务不同调用路径：

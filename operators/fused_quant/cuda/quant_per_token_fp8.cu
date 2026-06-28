@@ -1,14 +1,8 @@
 // per-token 动态对称 FP8 E4M3 激活量化（native CUDA）。
 //
-// 与同目录 quant_per_token.cu（INT8 版）共享全部结构决策：线程映射、两遍访存、
-// 向量化条件、同步不变式和非整除边界处理都一致，此处不重复说明，只记差异。
-//
-// 与 INT8 版的唯一差异是量化网格：整数 [-127,127] 换成 FP8 E4M3 的浮点网格
-// [-448,448]，且非有限输入有各自的口径（Inf 饱和、NaN 透传）。这套口径由
-// per_token_reduce.cuh 的 quantize_fp8 集中定义，与 Triton backend 逐条对齐。
-//
-// 输出向量化宽度是 INT8 版的一半：FP8 与 INT8 同为 1 字节，故 8 个元素仍是 8 字节，
-// 与 INT8 版的 uint2 写宽度相同。
+// 一个 block 处理一行，两遍访存整行 x（第一遍求 absmax，第二遍量化写回），
+// host 侧按对齐静态选向量化路径。量化网格为 FP8 E4M3 的 [-448,448]，非有限
+// 输入按 Inf 饱和、NaN 透传处理，口径集中在 per_token_reduce.cuh 的 quantize_fp8。
 //
 // 数值口径与 oracle：operators/fused_quant/pytorch/per_token.py 的 FP8 参考实现。
 
@@ -31,8 +25,8 @@ constexpr int kVecFp8 = 8;
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 reinterpret_cast 会错位");
 
-// per-token FP8 量化：与 INT8 版同一 block-per-row 映射和两遍访存，
-// 差异只在第二遍的量化网格与非有限值口径（见 quantize_fp8）。
+// per-token FP8 量化：一个 block 处理一行，第二遍按 quantize_fp8 的
+// 量化网格与非有限值口径写回。
 template <typename scalar_t, bool kVectorized>
 __global__ void per_token_quant_fp8_kernel(const scalar_t* __restrict__ x,
                                            __nv_fp8_e4m3* __restrict__ q,

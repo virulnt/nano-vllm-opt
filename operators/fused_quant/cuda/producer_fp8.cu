@@ -1,21 +1,11 @@
 // 融合 RMSNorm(+residual add) / SiLU-and-Mul 与 per-token 对称 FP8 E4M3 量化。
 //
-// 与同目录 rmsnorm_quant.cu / silu_mul_quant.cu（INT8 版）逐条共享结构决策：
-// block-per-row 映射、行数据在 shared memory 里周转、三遍（RMSNorm）或两遍（SiLU）
-// 访存、host 侧按对齐静态选向量化路径。那两个文件的文件头已完整说明这些不变式与
-// 其数值口径边界，此处不重复，只记 FP8 特有的差异：
+// 一个 block 处理一行，行数据在 shared memory 里周转，host 侧按对齐静态选
+// 向量化/标量路径。量化网格为 FP8 E4M3 的 [-448,448]，Inf 饱和、NaN 透传，
+// 实现见 reduce.cuh 的 quantize_fp8。
 //
-//   1. 量化网格从整数 [-127,127] 换成 FP8 E4M3 的浮点网格 [-448,448]；
-//   2. 非有限值有各自口径（Inf 饱和到 ±448、NaN 原样透传、cast 前必须显式 clamp），
-//      集中在 reduce.cuh 的 quantize_fp8；
-//   3. absmax 归约用 MaxOp（fmaxf），其跳过 NaN 的语义是第 2 条 "NaN 只污染自己"
-//      成立的前提，与 Triton 的 tl.max 一致。
-//
-// 与 INT8 版共有的关键顺序约束在 FP8 下同样不可省：(normalized * weight) 与
-// (silu(gate) * up) 都必须**先舍回模型 dtype**，再由它决定 absmax 与量化结果。
-// 省掉那次舍入会让量化结果在网格边界上系统性偏移。
-//
-// 输出宽度与 INT8 版相同：FP8 与 INT8 同为 1 字节，8 个元素仍写一个 uint2。
+// (normalized * weight) 与 (silu(gate) * up) 必须先舍回模型 dtype 再决定
+// absmax 与量化结果，否则网格边界上系统性偏移。
 //
 // oracle：operators/fused_quant/pytorch/producer_fp8.py。
 
@@ -35,8 +25,8 @@ constexpr int kThreadsFp8 = 256;
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 reinterpret_cast 会错位");
 
-// RMSNorm(+residual) + FP8 量化。映射、smem 布局与同步不变式同 rmsnorm_quant.cu，
-// 差异只在量化尾段（fp8_scale / quantize_fp8）与输出 payload 类型。
+// RMSNorm(+residual) 融合 FP8 量化：一个 block 处理一行，行数据顺 shared memory
+// 周转；量化尾段调用 fp8_scale / quantize_fp8，输出 payload 为 __nv_fp8_e4m3。
 template <typename scalar_t, bool kVectorized>
 __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
                                          const scalar_t* __restrict__ weight,
@@ -175,8 +165,8 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
     }
 }
 
-// SiLU-and-Mul + FP8 量化。映射与 smem 布局同 silu_mul_quant.cu；y 以模型 dtype
-// 缓存进 shared memory（量化契约本来就要求先舍回 dtype 再取 absmax，故无精度损失）。
+// SiLU-and-Mul 融合 FP8 量化：一个 block 处理一行；y 以模型 dtype 缓存进
+// shared memory——量化本就要求先舍回 dtype 再取 absmax，缓存不引入精度损失。
 template <typename scalar_t, bool kVectorized>
 __global__ void silu_mul_quant_fp8_kernel(const scalar_t* __restrict__ x,
                                           __nv_fp8_e4m3* __restrict__ q,

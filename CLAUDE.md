@@ -8,6 +8,8 @@ scale-only INT8/FP8 分页 KV Cache、融合 attention 与缓存管理。
 冲突时按此顺序裁决：用户当前任务 → 已确认 feature spec（`.superpowers/specs/`）→
 `results/` 的既有实测记录 → 当前代码、测试与配置 → README、`openwiki/` 与外部文档。
 历史 spec 是设计记录，不替代当前实现；`openwiki/` 为保留的只读生成资料，不手改页面。
+`openwiki/` 是按需查阅的补充索引，不是启动必读；其中的 unknowns 与 review 项是待验证缺口，
+不自动构成需求。
 
 ## 2. 核心不变式
 
@@ -85,6 +87,10 @@ uv run pytest tests -q
 | `rules/tests.md` | 改 `tests/**` |
 | `rules/version-control.md` | 任何 VCS 操作前 |
 | `rules/tools.md` | 选择 MCP 或外部工具前 |
+
+带 `paths:` 的规则由 Claude Code 在读写匹配文件时自动注入；`tools.md` 与
+`version-control.md` 无 `paths:`，常驻加载。pi 没有 rules 机制，需按 `AGENTS.md` 显式读取。
+`AGENTS.md` 是 pi / Codex 的入口，Claude Code 不会自动加载它；两者的共同事实源是本文件。
 
 <!-- OPENWIKI:START -->
 

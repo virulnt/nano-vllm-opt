@@ -53,7 +53,7 @@ def _fp8_gemm_kernel(
     offs_k = tl.arange(0, BLOCK_K)
 
     a_ptrs = A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
-    # b 视作 [K, N]：行 offs_k、列 offs_n（"隐式转置"，同 INT8 版）
+    # b 视作 [K, N]：行 offs_k、列 offs_n（"隐式转置"）
     b_ptrs = B_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
