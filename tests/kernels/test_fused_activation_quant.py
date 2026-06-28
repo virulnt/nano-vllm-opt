@@ -7,7 +7,7 @@ from torch import nn
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.layernorm import RMSNorm
 from myvllm.layers.linear import set_quant_mode
-from myvllm.layers.quant import quant_per_token
+from myvllm.layers.quant import quant_per_token, quant_per_token_reference
 from operators.fused_quant.triton import rmsnorm as rmsnorm_standalone
 from operators.fused_quant.triton import silu_and_mul as silu_and_mul_standalone
 
@@ -407,3 +407,58 @@ def test_qwen3_decoder_can_disable_formal_w8a8_producer_fusion(monkeypatch):
     finally:
         set_w8a8_producer_fusion(True)
         set_quant_mode(None)
+
+
+# --- 生产入口 quant_per_token 的后端选择（P3） --------------------------------
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1, 2560), (7, 2560), (512, 9728)])
+def test_quant_per_token_backends_each_match_independent_oracle(dtype, shape):
+    """两个后端各自对齐 float64 oracle，互相不当 oracle。
+
+    刻意**不**断言两者逐位相同：它们的 row absmax 归约顺序不同，FP32 scale 会差最后
+    一个 ULP，足以把落在舍入分界上的元素推到相邻整数。实测（512x9728、bf16）payload
+    差异 1184/4.98M ≈ 0.024%、幅度恒为 1。判据沿用本文件
+    `test_explicit_cuda_int8_producer_backend_matches_compiled_contract` 已确立的同
+    一套阈值，而不是为新测试另立一套。
+    """
+    from myvllm.layers import quant as quant_module
+
+    torch.manual_seed(3)
+    x = torch.randn(shape, device="cuda", dtype=dtype) * 3.0
+    expected_q, expected_s = quant_per_token_reference(x)
+
+    quant_module.set_int8_quant_backend("triton")
+    try:
+        q_triton, s_triton = quant_module.quant_per_token(x)
+        quant_module.set_int8_quant_backend("cuda")
+        q_cuda, s_cuda = quant_module.quant_per_token(x)
+    finally:
+        quant_module.set_int8_quant_backend("triton")
+
+    for name, q, s in (("triton", q_triton, s_triton), ("cuda", q_cuda, s_cuda)):
+        assert q.dtype == torch.int8, f"{name} payload dtype {q.dtype}"
+        assert s.dtype == torch.float32, f"{name} scale dtype {s.dtype}"
+        max_ulp = (q.int() - expected_q.int()).abs().max().item()
+        diff_frac = (q != expected_q).float().mean().item()
+        assert max_ulp <= 1, f"{name} payload 偏离 oracle {max_ulp} ULP"
+        assert diff_frac <= 1e-3, f"{name} payload 差异比例 {diff_frac:.2e} 超过 1e-3"
+        torch.testing.assert_close(s, expected_s, rtol=1e-5, atol=0.0)
+
+
+@pytest.mark.gpu
+def test_quant_per_token_backend_switch_is_observable():
+    """setter/getter 成对生效，且未知取值显式报错而不是静默留在旧后端。"""
+    from myvllm.layers import quant as quant_module
+
+    assert quant_module.get_int8_quant_backend() == "triton"
+    try:
+        quant_module.set_int8_quant_backend("cuda")
+        assert quant_module.get_int8_quant_backend() == "cuda"
+        with pytest.raises(ValueError, match="必须是"):
+            quant_module.set_int8_quant_backend("cutlass")
+        assert quant_module.get_int8_quant_backend() == "cuda", "报错后不得改变状态"
+    finally:
+        quant_module.set_int8_quant_backend("triton")

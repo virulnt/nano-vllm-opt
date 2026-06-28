@@ -372,3 +372,106 @@ def test_linear_base_accepts_fp8_producer_fusion_at_construction(monkeypatch):
         set_w8a8_producer_fusion(True)
         set_w8a8_fp8_gemm_backend("auto_probe")
         set_quant_mode(None)
+
+
+# --- INT8 GEMM 后端解析 -------------------------------------------------------
+
+
+def test_int8_plan_defaults_to_triton():
+    """默认值不变：不传 int8_gemm_backend 时仍解析到 Triton 实现。"""
+    from operators.gemm.triton import int8_gemm
+
+    assert resolve_linear_backend(ExecutionPlan.W8A8_INT8) is int8_gemm
+
+
+def test_int8_plan_explicit_cuda():
+    from operators.gemm.cuda import int8_gemm as int8_gemm_cuda
+
+    fn = resolve_linear_backend(ExecutionPlan.W8A8_INT8, int8_gemm_backend="cuda")
+    assert fn is int8_gemm_cuda
+
+
+def test_int8_plan_explicit_cutlass():
+    from operators.gemm.cutlass import int8_gemm as int8_gemm_cutlass
+
+    fn = resolve_linear_backend(ExecutionPlan.W8A8_INT8, int8_gemm_backend="cutlass")
+    assert fn is int8_gemm_cutlass
+
+
+def test_int8_plan_rejects_unknown_backend_name():
+    """未知后端名必须显式报错，不得回落到默认 Triton。"""
+    with pytest.raises(ValueError, match="w8a8_int8_gemm_backend"):
+        resolve_linear_backend(ExecutionPlan.W8A8_INT8, int8_gemm_backend="cute")
+
+
+def test_int8_backend_choice_does_not_leak_into_fp8_plan():
+    """两条执行方案的后端字段互不影响：FP8 解析忽略 int8_gemm_backend。"""
+    from operators.quant_fp8.triton import fp8_gemm_triton_epilogue
+
+    fn = resolve_linear_backend(
+        ExecutionPlan.W8A8_FP8,
+        fp8_gemm_backend="triton_epilogue",
+        int8_gemm_backend="cutlass",
+    )
+    assert fn is fp8_gemm_triton_epilogue
+
+
+# --- FP8 GEMM 的 native 后端（显式选择，不参与 auto_probe） ---------------------
+
+
+def test_fp8_plan_explicit_cutlass():
+    from operators.quant_fp8.cutlass import fp8_gemm
+
+    fn = resolve_linear_backend(ExecutionPlan.W8A8_FP8, fp8_gemm_backend="cutlass")
+    assert fn is fp8_gemm
+
+
+def test_fp8_plan_explicit_cuda():
+    from operators.quant_fp8.cuda import fp8_gemm
+
+    fn = resolve_linear_backend(ExecutionPlan.W8A8_FP8, fp8_gemm_backend="cuda")
+    assert fn is fp8_gemm
+
+
+def test_native_fp8_backends_need_no_shape_hints():
+    """显式后端不做实测选路，因此不像 auto_probe 那样要求 n/k/output_dtype。"""
+    for name in ("cutlass", "cuda"):
+        assert resolve_linear_backend(
+            ExecutionPlan.W8A8_FP8, fp8_gemm_backend=name
+        ) is not None
+
+
+def test_auto_probe_candidates_exclude_native_backends():
+    """cutlass/cuda 是合法配置值，但不得混进 auto_probe 的探测候选。
+
+    探测候选一旦扩大，磁盘缓存里 decisions 的取值域随之改变，必须同步升
+    FP8_AUTO_PROBE_VERSION；这条断言让"扩了候选却忘了升版本"直接失败。
+    """
+    import myvllm.quant.backend as backend_module
+
+    assert backend_module._FP8_AUTO_PROBE_CANDIDATES == ("scaled_mm", "triton_epilogue")
+    assert set(backend_module._FP8_AUTO_PROBE_CANDIDATES) < set(
+        backend_module._FP8_GEMM_BACKENDS
+    )
+
+
+def test_probe_cache_rejects_decisions_naming_non_probe_backend(
+    tmp_path, isolated_probe_cache
+):
+    """手改或损坏的缓存把 cutlass 写进 decisions 时必须判为 miss，不能直接采信。"""
+    import myvllm.quant.backend as backend_module
+
+    path = Path(tmp_path / "fp8_gemm_auto_probe.json")
+    entry = {
+        "signature": backend_module._probe_signature(),
+        "n": 64,
+        "k": 128,
+        "out_dtype": str(torch.bfloat16),
+        "decisions": {str(m): "cutlass" for m in backend_module._AUTO_PROBE_M_POINTS},
+    }
+    path.write_text(
+        json.dumps({"schema_version": 1, "entries": [entry]}), encoding="utf-8"
+    )
+    assert (
+        backend_module._load_cached_decisions(64, 128, torch.bfloat16) is None
+    ), "含非探测后端的 decisions 必须被判为 cache miss"

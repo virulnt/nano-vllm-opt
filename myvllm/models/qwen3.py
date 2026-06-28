@@ -9,6 +9,30 @@ from myvllm.layers.layernorm import RMSNorm
 from myvllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from myvllm.layers.rotary_embedding import get_rope
 from myvllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from myvllm.utils.context import get_context
+
+
+_DECODE_QKV_PREPROCESS_BACKEND = "unfused"
+
+
+def fused_qk_norm_rope_quant_store(*args, **kwargs):
+    """延迟导入 native wrapper，避免 operator → myvllm → model 的初始化环。"""
+    from operators.kv_cache.cuda import fused_qk_norm_rope_quant_store as impl
+
+    return impl(*args, **kwargs)
+
+
+def set_decode_qkv_preprocess_backend(backend: str) -> None:
+    """设置后续构造 Qwen3Attention 时捕获的 decode 前处理 backend。"""
+    if backend not in ("unfused", "cuda"):
+        raise ValueError(f"未知 decode QKV preprocess backend: {backend!r}")
+    global _DECODE_QKV_PREPROCESS_BACKEND
+    _DECODE_QKV_PREPROCESS_BACKEND = backend
+
+
+def get_decode_qkv_preprocess_backend() -> str:
+    """返回后续 Qwen3Attention 构造期使用的 backend。"""
+    return _DECODE_QKV_PREPROCESS_BACKEND
 
 
 class Qwen3Attention(nn.Module):
@@ -43,6 +67,7 @@ class Qwen3Attention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim ** -0.5
         self.qkv_bias = qkv_bias
+        self.decode_qkv_preprocess_backend = get_decode_qkv_preprocess_backend()
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -97,6 +122,32 @@ class Qwen3Attention(nn.Module):
     def _forward_qkv(
         self, positions: torch.Tensor, qkv: torch.Tensor
     ) -> torch.Tensor:
+        context = get_context()
+        if (
+            getattr(self, "decode_qkv_preprocess_backend", "unfused") == "cuda"
+            and not context.is_prefill
+        ):
+            storage = self.attn._storage()
+            if storage.k_scale_cache is None or storage.v_scale_cache is None:
+                raise RuntimeError("CUDA decode QK preprocess 要求量化 KV scale cache")
+            q = fused_qk_norm_rope_quant_store(
+                qkv,
+                positions,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.q_norm.eps,
+                self.rotary_emb.cos_sin_cache,
+                context.slot_mapping,
+                storage.k_cache,
+                storage.v_cache,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
+                score_sum=storage.score_sum,
+                layer_id=storage.layer_id,
+            )
+            o = self.attn.decode_cached(q)
+            return self.o_proj(o.flatten(1, -1))
+
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
@@ -275,8 +326,7 @@ class Qwen3Model(nn.Module):
         ``hidden_states[k]`` 就是第 ``k`` 层的输入，因此与这里的取样点一一对应。
         sglang ``Qwen3Model`` 用的是 ``{2, N//2, N-3}``，高层 tap 比 AngelSlim
         早一层，只适用于按 sglang recipe 训练的 head；两者混用会让 draft 读到
-        训练时没见过的特征分布，实测代价见
-        ``results/system/speculative/report.md``。``hidden_states + residual``
+        训练时没见过的特征分布，实测会明显拖累接受率。``hidden_states + residual``
         的写法与 sglang 一致，这一层没有分歧。默认 False 时零额外开销，
         现有调用方（CUDA graph、W8A8 fused/unfused）行为不变。
 
@@ -295,8 +345,7 @@ class Qwen3Model(nn.Module):
                 # attn+mlp 融合 delta（fused pre-norm 惯例），真正的"该层输入"
                 # 残差流值需要把它加回 residual 才是训练时看到的浮点特征——
                 # 不能直接拿 hidden_states 当作该层输入。用 delta 或
-                # input_layernorm 输出替代完整残差流都实测更差，数字见
-                # results/system/speculative/report.md。取「完整残差流」这一点
+                # input_layernorm 输出替代完整残差流都实测更差。取「完整残差流」这一点
                 # 上 sglang Qwen3Model 与 AngelSlim 一致（前者同样显式写
                 # `hidden_states + residual`），有分歧的只是上面 docstring 说的层号。
                 taps.append(hidden_states + residual if residual is not None else hidden_states)

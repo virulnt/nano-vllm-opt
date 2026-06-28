@@ -47,7 +47,6 @@ from operators.mini_flash_attention.pytorch import (  # noqa: E402
 from operators.mini_flash_attention.triton import (  # noqa: E402
     paged_decode_quantized,
     paged_decode_triton,
-    paged_flash_decode_triton,
     paged_prefill_quantized_triton,
     paged_prefill_triton,
     triton_decode_attention,
@@ -204,11 +203,6 @@ def check_triton_paged_decode(report: Report) -> None:
                     relative_error(paged_decode_triton(q, kc, vc, bt, ctx), exp),
                     TOL[dtype],
                 )
-                report.add(
-                    f"paged_flash_decode_triton {dtype_tag(dtype)} page={page}",
-                    relative_error(paged_flash_decode_triton(q, kc, vc, bt, ctx), exp),
-                    TOL[dtype],
-                )
 
         # context_len == 0：softmax 无定义，契约是输出全零而不是 NaN。
         page = 16
@@ -291,7 +285,7 @@ def check_triton_prefill(report: Report) -> None:
 def check_triton_int8(report: Report) -> None:
     """int8 paged KV 的融合读取（scale-only 对称契约）。
 
-    这条路径 CUDA backend 明确不支持（spec §4），所以只在 Triton 与 oracle 之间对拍。
+    这条路径 CUDA backend 明确不支持，所以只在 Triton 与 oracle 之间对拍。
     """
     from operators.kv_cache.pytorch import quantize_symmetric_int8
 

@@ -378,7 +378,7 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Ten
     return out;
 }
 
-// paged_decode_quantized 系列（T9/T10/T11）共用的 v1 冻结工作点校验：
+// paged_decode_quantized 系列共用的 v1 冻结工作点校验：
 // payload=int8、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16；
 // 其余组合（含 FP8）在此显式拒绝，不做静默降级或近似档位替代。
 struct DecodeQuantizedShape {
@@ -411,7 +411,7 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, co
     const int head_dim = q.size(2);
 
     TORCH_CHECK(head_dim == 128, op_name, " v1 only supports head_dim=128, got ", head_dim,
-                " (v1 冻结工作点，见迁移 spec §3.6.2；其余 head_dim 不静默降级)");
+                " (v1 冻结工作点；其余 head_dim 不静默降级)");
     TORCH_CHECK(num_q_heads == 32, op_name, " v1 only supports num_q_heads=32, got ", num_q_heads);
 
     TORCH_CHECK(k_cache.scalar_type() == torch::kChar && v_cache.scalar_type() == torch::kChar, op_name,
@@ -506,7 +506,7 @@ at::Tensor paged_decode_quantized_cuda(const torch::Tensor& q, const torch::Tens
 /// \param kv_per_split 是正且按 block size 对齐的 token span；num_splits 是独立区间数。
 /// \return {partial_out [B,S,H,D], partial_lse [B,S,H] FP32}；不修改输入，可被 CUDA graph 捕获。
 /// \throws decode 输入或 split 几何不合法时由 TORCH_CHECK 报错。
-// split-K 第一阶段（T10）：kv_per_split 由调用方（Python）按 block_size 对齐好，
+// split-K 第一阶段：kv_per_split 由调用方（Python）按 block_size 对齐好，
 // 这里只按它切 grid.z 并按 [split*kv_per_split, min(...)) 跑，见
 // paged_decode_quantized_splitk.cu 文件头。返回 (partial_out, partial_lse)，
 // 第二阶段用 paged_decode_quantized_merge_cuda 归并。
@@ -576,7 +576,7 @@ std::tuple<at::Tensor, at::Tensor> paged_decode_quantized_splitk_cuda(
 /// \param partial_out 是连续的 [B,S,H,D] FP16/BF16，partial_lse 是连续的 [B,S,H] FP32 CUDA tensor。
 /// \return 新分配的 [B,H,D] tensor，不修改 partial 输入，可被 CUDA graph 捕获。
 /// \throws device、dtype、rank、shape 或 layout 不合法时由 TORCH_CHECK 报错。
-// LSE 归并第二阶段（T11）。
+// LSE 归并第二阶段。
 at::Tensor paged_decode_quantized_merge_cuda(const torch::Tensor& partial_out, const torch::Tensor& partial_lse) {
     const at::cuda::CUDAGuard guard(partial_out.device());
     CHECK_DEVICE(partial_out);

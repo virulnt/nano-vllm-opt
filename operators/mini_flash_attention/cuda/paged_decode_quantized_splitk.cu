@@ -1,4 +1,4 @@
-// 原生 CUDA 融合量化（INT8）paged decode 的 split-K 第一阶段（T10，迁移 spec §3.6.4）。
+// 原生 CUDA 融合量化（INT8）paged decode 的 split-K 第一阶段。
 //
 // 与 paged_decode_quantized.cu 的单核路径共用同一线程映射（4 warp、交错 token
 // 子集、warp 内 __shfl_xor_sync 归约、CTA 内四路 LSE 合并，见该文件文件头），

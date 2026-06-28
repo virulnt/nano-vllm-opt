@@ -35,8 +35,15 @@ MAX_GRID_STEPS = 1
 SQNR_MIN_DB = 20.0
 
 
-def _assert_matches_oracle(x: torch.Tensor, *, sqnr_min: float = SQNR_MIN_DB) -> None:
-    q, scale = fp8_quant_per_token(x)
+def _assert_matches_oracle(
+    x: torch.Tensor, *, sqnr_min: float = SQNR_MIN_DB, quant_fn=None
+) -> None:
+    """把 `quant_fn` 的输出与独立 oracle 比对；默认测 Triton 生产入口。
+
+    `quant_fn` 存在是为了让 CUDA backend 复用同一套三层判据，而不是另立一套阈值——
+    两个 backend 面对的是同一份数值契约。
+    """
+    q, scale = (quant_fn or fp8_quant_per_token)(x)
     q_ref, scale_ref = fp8_quant_per_token_reference(x)
 
     assert q.shape == q_ref.shape and q.dtype == torch.float8_e4m3fn
@@ -215,3 +222,90 @@ def test_cuda_graph_capture_and_replay_matches_eager():
         eager_q, eager_s = fp8_quant_per_token(new_in)
         assert torch.equal(graph_q.float(), eager_q.float())
         assert torch.equal(graph_s, eager_s)
+
+
+# --- CUDA backend（P4：与 Triton 平级的第二个生产实现） -----------------------
+
+
+def _cuda_fp8_quant_per_token(x: torch.Tensor):
+    from operators.fused_quant.cuda import fp8_quant_per_token as fn
+
+    return fn(x)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m", [1, 8, 33])
+@pytest.mark.parametrize("k", [2560, 4096, 9728, 999, 1023])
+def test_cuda_matches_oracle_across_shapes_and_dtypes(dtype, m, k):
+    """CUDA backend 独立对齐同一 oracle，判据与 Triton 完全相同。
+
+    K 同时覆盖 8 的倍数（走 16 字节向量化路径）与 999/1023（走标量路径）——两条路径
+    是同语义的访存实现，不是 fallback，数值判据不放宽。
+    """
+    torch.manual_seed(0)
+    x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
+    _assert_matches_oracle(x, quant_fn=_cuda_fp8_quant_per_token)
+
+
+def test_cuda_zero_row_scale_is_one_not_epsilon():
+    x = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
+    x[1] = 0.0
+    q, scale = _cuda_fp8_quant_per_token(x)
+    assert float(q[1].float().abs().max()) == 0.0
+    assert float(scale[1]) == 1.0
+    assert bool(torch.isfinite(scale).all() and (scale > 0).all())
+
+
+def test_cuda_nan_element_only_poisons_itself_not_row_scale():
+    """fmaxf 的 NaN 语义（返回非 NaN 操作数）必须与 tl.max 一致，否则整行 scale 被污染。"""
+    x = torch.randn(2, 256, device="cuda", dtype=torch.bfloat16)
+    x[0, 7] = float("nan")
+    q, scale = _cuda_fp8_quant_per_token(x)
+    assert torch.isnan(q[0, 7].float()), "NaN 必须原样透传，不得被 clamp 折成 -448"
+    assert bool(torch.isfinite(scale).all()), "单个 NaN 不得污染该行 scale"
+    others = q[0].float()
+    others[7] = 0.0
+    assert bool(torch.isfinite(others).all()), "同行其它元素不得被 NaN 波及"
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_cuda_inf_element_saturates_instead_of_producing_nan(sign):
+    """absmax=Inf 时 inv_scale=0，若不显式绕开会产生 IEEE inf*0=NaN 的伪 NaN。"""
+    x = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+    x[1, 3] = sign * float("inf")
+    q, _ = _cuda_fp8_quant_per_token(x)
+    assert not torch.isnan(q[1, 3].float()), "Inf 输入不得退化成 NaN"
+    assert float(q[1, 3].float()) == sign * FP8_MAX
+
+
+def test_cuda_and_triton_agree_within_one_grid_step():
+    """两个 backend 之间的差异有界，但**不要求逐位相同**。
+
+    实测根因：Triton 把 `absmax / 448` 降级成倒数乘（相对精确值误差 3.99e-10），
+    CUDA 用 __fdiv_rn 是正确舍入（误差 6.65e-11）。CUDA 更准，因此不能为了逐位一致
+    去复现 Triton 的低精度舍入；两者各自对齐 oracle，彼此只保证有界。
+    """
+    torch.manual_seed(5)
+    x = torch.randn(64, 2560, device="cuda", dtype=torch.bfloat16) * 3.0
+    q_c, s_c = _cuda_fp8_quant_per_token(x)
+    q_t, s_t = fp8_quant_per_token(x)
+
+    scale_rel = ((s_c - s_t).abs() / s_t.abs().clamp_min(1e-30)).max().item()
+    assert scale_rel <= SCALE_REL_TOL, f"两 backend scale 相对差 {scale_rel}"
+    steps = _grid_steps(q_c.float(), q_t.float())
+    assert int(steps.max()) <= MAX_GRID_STEPS
+
+
+def test_cuda_graph_capture_and_replay_matches_eager():
+    x = torch.randn(8, 2560, device="cuda", dtype=torch.bfloat16)
+    eager_q, eager_s = _cuda_fp8_quant_per_token(x)  # 构建 extension 不进 capture
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_q, captured_s = _cuda_fp8_quant_per_token(x)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(captured_q.view(torch.uint8), eager_q.view(torch.uint8))
+    assert torch.equal(captured_s, eager_s)

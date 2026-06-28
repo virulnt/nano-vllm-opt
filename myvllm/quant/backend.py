@@ -2,7 +2,7 @@
 
 ``scheme.py`` 只判断"这份产物对应哪个执行方案"，纯语义、不碰 kernel；本模块负责
 "这个执行方案该调哪个 ``operators`` 实现"，两层解耦后换算子实现不用碰 scheme.py，
-scheme.py 新增匹配规则也不用碰这里的 dispatch 细节以外的东西（spec §7）。
+scheme.py 新增匹配规则也不用碰这里的 dispatch 细节以外的东西。
 
 返回的 callable 统一是 ``(a_q, b_q, a_scale, b_scale, out_dtype) -> Tensor`` 签名，
 与 ``operators.gemm.triton.int8_gemm`` 对齐，供 ``linear.py`` 的 ``_forward_w8a8``
@@ -26,7 +26,14 @@ from myvllm.quant.scheme import ExecutionPlan
 
 logger = logging.getLogger("myvllm.quant.backend")
 
-_FP8_GEMM_BACKENDS = ("auto_probe", "scaled_mm", "triton_epilogue")
+_FP8_GEMM_BACKENDS = ("auto_probe", "scaled_mm", "triton_epilogue", "cutlass", "cuda")
+# auto_probe 实际参与实测选路的候选，是 `_FP8_GEMM_BACKENDS` 的真子集：cutlass/cuda
+# 只作为显式选择开放，不进探测集合。两个理由——探测成本随候选数线性上升（15 个 M 点 ×
+# 每层四类形状），且扩探测集合会改变默认路径的选路结果，属于独立决策。
+# 这也是本次扩展**不需要**升 `FP8_AUTO_PROBE_VERSION` 的原因：探测的候选与测量方法
+# 都没变，旧磁盘缓存条目仍然与当前分区逻辑一致，不存在被错误消费的风险。
+_FP8_AUTO_PROBE_CANDIDATES = ("scaled_mm", "triton_epilogue")
+_INT8_GEMM_BACKENDS = ("triton", "cuda", "cutlass")
 
 
 class LinearGemm(Protocol):
@@ -53,14 +60,31 @@ def resolve_linear_backend(
     k: int | None = None,
     output_dtype: torch.dtype | None = None,
     fp8_gemm_backend: str = "auto_probe",
+    int8_gemm_backend: str = "triton",
 ) -> Callable[..., torch.Tensor]:
     """按执行方案解析 GEMM 后端；不可用的方案或组合显式报错，不做静默回退。
 
     ``n``/``k``/``output_dtype`` 只有 ``plan is W8A8_FP8`` 且
     ``fp8_gemm_backend="auto_probe"`` 时才用得上（探测吞吐需要真实形状与目标 dtype），
     INT8 分支忽略这些参数。
+
+    ``int8_gemm_backend`` 的三个实现共享同一数学契约，选择完全由调用方决定：extension
+    构建失败或形状不满足 kernel 约束时由各 backend 自己抛错，这里不代为兜底。
     """
     if plan is ExecutionPlan.W8A8_INT8:
+        if int8_gemm_backend not in _INT8_GEMM_BACKENDS:
+            raise ValueError(
+                f"w8a8_int8_gemm_backend 必须是 {_INT8_GEMM_BACKENDS} 之一，"
+                f"实际 {int8_gemm_backend!r}"
+            )
+        if int8_gemm_backend == "cuda":
+            from operators.gemm.cuda import int8_gemm
+
+            return int8_gemm
+        if int8_gemm_backend == "cutlass":
+            from operators.gemm.cutlass import int8_gemm
+
+            return int8_gemm
         from operators.gemm.triton import int8_gemm
 
         return int8_gemm
@@ -74,6 +98,10 @@ def resolve_linear_backend(
             return _scaled_mm_backend()
         if fp8_gemm_backend == "triton_epilogue":
             return _triton_epilogue_backend()
+        if fp8_gemm_backend == "cutlass":
+            return _fp8_cutlass_backend()
+        if fp8_gemm_backend == "cuda":
+            return _fp8_cuda_backend()
         # auto_probe 按 (N, K, output_dtype) 的真实测量选路，而非仅探测可用性；
         # 测量协议与结论由 benchmark 和 results 维护。
         if n is None or k is None or output_dtype is None:
@@ -94,18 +122,26 @@ def _triton_epilogue_backend() -> Callable[..., torch.Tensor]:
     return fp8_gemm_triton_epilogue
 
 
+def _fp8_cutlass_backend() -> Callable[..., torch.Tensor]:
+    from operators.quant_fp8.cutlass import fp8_gemm
+
+    return fp8_gemm
+
+
+def _fp8_cuda_backend() -> Callable[..., torch.Tensor]:
+    from operators.quant_fp8.cuda import fp8_gemm
+
+    return fp8_gemm
+
+
 # ---------------------------------------------------------------------------
-# auto_probe：按 (N, K, out_dtype) 缓存的一次性实测选路，Commit 6 起跨进程持久化。
+# auto_probe：按 (N, K, out_dtype) 缓存的一次性实测选路，跨进程持久化。
 #
-# M 分区点用真实 GPU 实测钉死（RTX 4070 SUPER，见
-# `.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §8 Commit 6）：Commit 4
-# 遗留的 3 点方案（1/64/512）会把 [2,64] 与 [65,512] 各当成一个整体分派，但真实
-# per-M 吞吐扫描显示 Qwen3-4B 四类投影里 3 个存在真实交叉点，且都落在这两个区间
-# 内部——`qkv_proj` 在 M≈48 从 scaled_mm 翻到 triton_epilogue（3 点方案把 [2,64]
-# 整体分给 triton_epilogue，对 M∈[2,47] 是错误决策）；`o_proj`/`down_proj` 在
-# M≈96 从 scaled_mm 翻到 triton_epilogue（3 点方案把 (64,512] 整体分给
-# triton_epilogue，对 M∈(64,95] 同样错误）；`gate_up_proj` 全程 triton_epilogue
-# 更快，3 点与细粒度结论一致。细粒度点集直接取自实测扫描用的档位，不是猜的。
+# M 分区点是按 RTX 4070 SUPER 上真实 per-M 吞吐扫描钉死的，不是猜的：Qwen3-4B
+# 四类投影里 3 个存在真实交叉点——`qkv_proj` 在 M≈48 从 scaled_mm 翻到
+# triton_epilogue，`o_proj`/`down_proj` 在 M≈96 从 scaled_mm 翻到
+# triton_epilogue，`gate_up_proj` 全程 triton_epilogue 更快。点集必须覆盖到这些
+# 交叉点两侧，稀疏点集（比如只取 1/64/512）会把交叉点前后的 M 整体分给错误的后端。
 _AUTO_PROBE_M_POINTS: tuple[int, ...] = (
     1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096,
 )
@@ -188,8 +224,14 @@ def _load_cached_decisions(n: int, k: int, output_dtype: torch.dtype) -> dict[in
                 decisions = {int(m): name for m, name in raw_decisions.items()}
                 if set(decisions) != expected_points:
                     raise ValueError("decisions 未完整覆盖当前 M 点集")
-                if any(name not in _FP8_GEMM_BACKENDS[1:] for name in decisions.values()):
-                    raise ValueError("decisions 包含未知 GEMM 后端")
+                # 只接受 auto_probe 自己能产出的后端名。这里刻意不用
+                # `_FP8_GEMM_BACKENDS`——那是 Config 的合法取值集合，含 cutlass/cuda
+                # 这些只能显式选择的后端；用它校验会让手改或损坏的缓存把 probe 从未
+                # 测过的后端名带进选路表。
+                if any(
+                    name not in _FP8_AUTO_PROBE_CANDIDATES for name in decisions.values()
+                ):
+                    raise ValueError("decisions 包含 auto_probe 不会产出的 GEMM 后端")
                 return decisions
             except (KeyError, ValueError, TypeError) as exc:
                 logger.info(
@@ -270,10 +312,10 @@ def _measure_and_pick(n: int, k: int, output_dtype: torch.dtype) -> dict[int, st
     device = torch.device("cuda")
     w = torch.randn(n, k, device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
     w_scale = torch.full((n,), 1e-2, device=device, dtype=torch.float32)
-    # scaled_mm 只验证过 bf16 输出（见 operators/quant_fp8/pytorch/baseline.py 的
-    # 实测缺陷记录）；模型跑在 fp16 时 auto_probe 直接不测它，全走 triton_epilogue。
-    # Commit 6 实测新增：cuBLASLt 还要求 K、N 都整除 16，不满足时 scaled_mm 会直接
-    # 抛错（同一文件记录），auto_probe 必须提前判掉，不能让测量本身崩溃。
+    # scaled_mm 只验证过 bf16 输出（见 operators/quant_fp8/pytorch/baseline.py）；
+    # 模型跑在 fp16 时 auto_probe 直接不测它，全走 triton_epilogue。cuBLASLt 还
+    # 要求 K、N 都整除 16，不满足时 scaled_mm 会直接抛错（同一文件记录），
+    # auto_probe 必须提前判掉，不能让测量本身崩溃。
     scaled_mm_eligible = (
         output_dtype is torch.bfloat16 and k % 16 == 0 and n % 16 == 0
     )
@@ -312,7 +354,7 @@ def _auto_probe_backend(n: int, k: int, output_dtype: torch.dtype) -> Callable[.
     with _auto_probe_lock:
         decisions = _auto_probe_cache.get(key)
         if decisions is None:
-            # 进程内缓存未命中：先查跨进程磁盘缓存（Commit 6），只有磁盘也未命中
+            # 进程内缓存未命中：先查跨进程磁盘缓存，只有磁盘也未命中
             # 才真正重新测量并把结果落盘，避免每次进程启动都重新支付测量成本。
             decisions = _load_cached_decisions(n, k, output_dtype)
             if decisions is not None:

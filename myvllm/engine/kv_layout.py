@@ -4,18 +4,19 @@
 构造 payload 与缩放页物理张量、把两者按同一 (layer, block) 索引绑定到
 attention 模块。block table、slot mapping、allocate/free 与本层无关。
 
-布局约定（scale-only 对称契约，spec §3.3）：
+布局约定（scale-only 对称契约）：
     payload:     [2, L, num_blocks, block_size, num_kv_heads, head_dim]  int8 / fp8
     scale_cache: [2, L, num_blocks, block_size, num_kv_heads]            float32
-    score_sum:   [num_blocks]                                            float32
+    score_sum:   [num_blocks, block_size, num_kv_heads]                   float32
     第 0 维 2 = K/V 两路；缩放页每 (token, kv_head) 一个 FP32 scale，没有零点。
-    缩放因子取 FP32 而非模型 dtype：FP8 档下 BF16 的 amax/qmax 会溢出半精度
-    （spec §2.5）。FP32 scale 与旧契约的 [scale, zero] 两个 BF16 恰好同为 4 B，
+    缩放因子取 FP32 而非模型 dtype：FP8 档下 BF16 的 amax/qmax 会溢出半精度。
+    FP32 scale 与旧契约的 [scale, zero] 两个 BF16 恰好同为 4 B，
     因此 block_bytes 与非对称基线逐字节相同——本次重构没有显存收益。
     payload 与缩放页共用 phys_block、块内偏移、kv_head 索引，保证同生共死。
-    score_sum 按物理块号旁挂驱逐分数，跨层、K/V 两路共用同一条目
-    （单块表跨层共享决定驱逐必须全层同步，见 stage4 设计 3.2）。
-    缩放页只在 8-bit 档分配；score_sum 只在开启驱逐时分配。
+    score_sum 按 (物理块, 块内 offset, KV head) 旁挂驱逐分数；layer 0
+    覆盖最近写入，后续层向同一条目累加本轮贡献。单块表跨层共享决定驱逐
+    仍须全层同步，但 token/head 条目独立使物理槽重写不再依赖整块清零。
+    缩放页只在 8-bit 档分配；score_sum 独立于 payload dtype，只在 score 驱逐时分配。
 """
 
 import torch
@@ -54,12 +55,12 @@ def kv_block_bytes(
     # 2 = K/V 两路；每层每 block 有 block_size*num_kv_heads 个 token-head 向量
     slots = 2 * num_layers * block_size * num_kv_heads
     mode = get_kv_quant_mode(kvcache_dtype)
+    # 每物理槽、每 KV head 一个 float32 驱逐分数；它独立于 payload dtype。
+    score = block_size * num_kv_heads * torch.float32.itemsize if enable_eviction_score else 0
     if mode is KVQuantMode.NONE:
-        return slots * head_dim * hf_config.dtype.itemsize  # 模型 dtype payload，无缩放页
+        return slots * head_dim * hf_config.dtype.itemsize + score
     payload = slots * head_dim * payload_dtype(mode, hf_config.dtype).itemsize
     scales = slots * torch.float32.itemsize
-    # 每物理块 1 个 float32 驱逐分数，跨层共用；未开驱逐时整张表不分配
-    score = torch.float32.itemsize if enable_eviction_score else 0
     return payload + scales + score
 
 
@@ -72,19 +73,29 @@ def build_kv_cache(
     world_size: int = 1,
     enable_eviction_score: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """构造 payload、可选缩放页与可选驱逐分数张量。FP16 时后两者为 None。
+    """构造 payload、可选缩放页与可选驱逐分数张量。
 
-    `enable_eviction_score=False` 时 `score_sum` 为 None，写入核据此把
-    `HAS_SCORE` 特化成 False，省掉每个 (token, kv_head) 的两次范数归约与一次
-    `atomic_add`。分数只被 PagedEviction 消费，关驱逐时算了也没人读，留着还会
-    让写入核微基准与真实引擎路径的口径对不上。
+    原精度与 8-bit KV 共用独立的 ``score_sum`` 生命周期；只有 scale 页随量化
+    payload 缺席。`enable_eviction_score=False` 时分数表为 None，写入核据此跳过
+    每个 (token, kv_head) 的范数归约与写回。
     """
     num_layers, num_kv_heads, head_dim = _kv_dims(hf_config, world_size)
     payload_shape = (2, num_layers, num_blocks, block_size, num_kv_heads, head_dim)
     mode = get_kv_quant_mode(kvcache_dtype)
+    score_sum = (
+        torch.zeros(
+            num_blocks,
+            block_size,
+            num_kv_heads,
+            dtype=torch.float32,
+            device=device,
+        )
+        if enable_eviction_score
+        else None
+    )
     if mode is KVQuantMode.NONE:
         payload = torch.empty(*payload_shape, dtype=hf_config.dtype, device=device)
-        return payload, None, None
+        return payload, None, score_sum
     payload = torch.empty(
         *payload_shape,
         dtype=payload_dtype(mode, hf_config.dtype),
@@ -100,11 +111,6 @@ def build_kv_cache(
         dtype=torch.float32,
         device=device,
     )
-    score_sum = (
-        torch.zeros(num_blocks, dtype=torch.float32, device=device)
-        if enable_eviction_score
-        else None
-    )
     return payload, scale_cache, score_sum
 
 
@@ -118,11 +124,13 @@ def bind_kv_cache_to_modules(
 
     识别条件与既有逻辑一致：模块同时有 k_cache/v_cache 属性即视为 attention 层。
     缩放页存在时同步绑定 K/V 缩放页，索引与 payload 完全一致。
-    score_sum 存在时各层绑定同一张量：各层写入向同一物理块条目累加。
+    各 attention 模块同时绑定稳定的执行层号；score_sum 存在时各层共享同一
+    token-head 表，layer 0 覆盖、后续层累加。
     """
     layer_id = 0
     for module in model.modules():
         if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
+            module.layer_id = layer_id
             module.k_cache = payload[0, layer_id]
             module.v_cache = payload[1, layer_id]
             if scale_cache is not None:

@@ -27,10 +27,6 @@ from operators.mini_flash_attention.triton.decode import (
     paged_decode_triton,
     triton_decode_attention,
 )
-from operators.mini_flash_attention.triton.flash_decode import (
-    flash_decode_triton,
-    paged_flash_decode_triton,
-)
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
 # 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。
@@ -78,7 +74,6 @@ def test_dense_kernels():
             tag = f"{str(dtype).split('.')[-1]}/hd{head_dim}"
             tol = 8e-3 if dtype == torch.float16 else 4e-2
             ok &= _check(f"triton_decode [{tag}]", triton_decode_attention(q, k, v), ref, tol)
-            ok &= _check(f"flash_decode  [{tag}]", flash_decode_triton(q, k, v), ref, tol)
     assert ok
 
 
@@ -124,12 +119,6 @@ def test_paged_kernels():
                 ok &= _check(f"flash 自身 vs torch [{tag}]", fa_ref, ref, tol)
             ok &= _check(f"paged_decode       [{tag}]",
                          paged_decode_triton(q, k_cache, v_cache, bt, ctx_lens), ref, tol)
-            ok &= _check(f"paged_flash_decode [{tag}]",
-                         paged_flash_decode_triton(q, k_cache, v_cache, bt, ctx_lens), ref, tol)
-            # 强制多 split,触发短序列的空 split 归约路径
-            ok &= _check(f"paged_flash(s=8)   [{tag}]",
-                         paged_flash_decode_triton(q, k_cache, v_cache, bt, ctx_lens,
-                                                   num_splits=8), ref, tol)
     assert ok
 
 

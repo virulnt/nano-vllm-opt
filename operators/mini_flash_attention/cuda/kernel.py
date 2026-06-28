@@ -402,9 +402,9 @@ def paged_decode_quantized_cuda(
     context_lens: torch.Tensor,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """原生 CUDA 融合量化（INT8）paged decode（T9，v1 单核，无 split-K）。
+    """原生 CUDA 融合量化（INT8）paged decode（v1 单核，无 split-K）。
 
-    v1 冻结工作点，其余组合显式报错，不静默降级或走近似档位（迁移 spec §3.6.2）：
+    v1 冻结工作点，其余组合显式报错，不静默降级或走近似档位：
     payload=int8、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16。
 
     Args:
@@ -447,7 +447,7 @@ def paged_decode_quantized_cuda_auto(
     max_context_len: int | None = None,
     num_splits: int | None = None,
 ) -> torch.Tensor:
-    """原生 CUDA 量化 decode，自动在单核（T9）与 split-K（T10/T11）之间路由。
+    """原生 CUDA 量化 decode，自动在单核与 split-K 之间路由。
 
     路由启发式复用 Triton 版同一个函数（``auto_quantized_decode_num_splits``），
     因为它与 payload 格式和消费端实现都无关，只依赖 host 侧已知的 batch 元数据

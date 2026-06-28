@@ -5,11 +5,6 @@
 """
 
 from .decode import paged_decode_triton, triton_decode_attention
-from .flash_decode import (
-    auto_num_splits,
-    flash_decode_triton,
-    paged_flash_decode_triton,
-)
 from .paged_decode_quantized import auto_quantized_decode_num_splits, paged_decode_quantized
 from .prefill import (
     paged_prefill_quantized_triton,
@@ -20,9 +15,6 @@ from .prefill import (
 __all__ = [
     "triton_decode_attention",
     "paged_decode_triton",
-    "flash_decode_triton",
-    "paged_flash_decode_triton",
-    "auto_num_splits",
     "paged_decode_quantized",
     "auto_quantized_decode_num_splits",
     "varlen_prefill_triton",

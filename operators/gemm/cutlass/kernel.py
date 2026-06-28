@@ -3,7 +3,7 @@
 与 `operators.gemm.cuda` 同一套约束：import 不编译、缺 CUDA 显式报错、不静默 fallback
 到其他 backend、走当前 CUDA stream。数学契约与 `operators.gemm.pytorch`/`.triton`/`.cuda`
 完全一致（见各自模块 docstring），这里只是换一条 CUTLASS EVT（epilogue visitor tree）
-+ tensor core (IMMA) 路线，与 `operators.gemm.cuda` 的手写 dp4a 阶梯是平级对照，不是
++ tensor core (IMMA) 路线，与 `operators.gemm.cuda` 的手写 dp4a blocktiling 是平级对照，不是
 它的优化版本。
 
 依赖仓库自带的 `third_party/cutlass` submodule（头文件库，不需要预编译）：
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import torch
 
-__all__ = ["int8_gemm", "load_extension"]
+__all__ = ["int8_gemm", "select_tile", "load_extension"]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
 _CUTLASS_INCLUDE = Path(__file__).resolve().parents[3] / "third_party" / "cutlass" / "include"
@@ -82,6 +82,7 @@ def int8_gemm(
     a_scale: torch.Tensor,
     b_scale: torch.Tensor,
     out_dtype: torch.dtype = torch.float16,
+    tile: str | None = None,
 ) -> torch.Tensor:
     """``a[int8,(M,K)] @ b[int8,(N,K)].T -> out_dtype (M,N)``，CUTLASS EVT 融合反量化。
 
@@ -91,12 +92,20 @@ def int8_gemm(
         a_scale: ``[M]`` float32，per-token 激活 scale。
         b_scale: ``[N]`` float32，per-channel 权重 scale。
         out_dtype: 输出浮点类型，须与调用方激活 dtype 一致（fp16 或 bf16）。
+        tile: 显式 threadblock tile id（``"m16"``/``"m32"``/``"m64"``/``"wide"``）。
+            ``None`` 表示按 M 自动分档，是生产路径。四个配置数值口径完全一致
+            （int32 累加精确、与顺序无关），只影响性能。
 
     Returns:
         ``[M, N]`` 的 ``out_dtype`` 张量。
 
     Raises:
-        RuntimeError: 形状不满足 CUTLASS kernel 的 tile/对齐约束时（``can_implement``
-            失败），不做静默 fallback 到其他 tile 配置或其他 backend。
+        RuntimeError: tile id 非法，或形状不满足 CUTLASS kernel 的 tile/对齐约束
+            （``can_implement`` 失败），不做静默 fallback 到其他 tile 或 backend。
     """
-    return load_extension().int8_gemm(a, b, a_scale, b_scale, out_dtype)
+    return load_extension().int8_gemm(a, b, a_scale, b_scale, out_dtype, tile or "")
+
+
+def select_tile(m: int) -> str:
+    """返回 M 在自动分档下选中的 tile id；与 kernel 内部分派同源。"""
+    return load_extension().select_tile(int(m))

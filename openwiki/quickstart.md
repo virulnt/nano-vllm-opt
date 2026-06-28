@@ -35,8 +35,8 @@ tags: [overview, navigation, qwen3]
 | HTTP/流式取消 | [HTTP 服务](interfaces/server.md)、[异步引擎](engine/async.md) | `create_app`、`AsyncLLMEngine.generate` | `test_server_protocol.py`、`test_async_engine.py` | `uv run pytest tests/entrypoints/test_server_protocol.py -q` |
 | N-gram/EAGLE-3 投机或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `NgramProposer`、`Eagle3Proposer`、`ModelRunner.run_speculative`、`rejection_verify`、`PDEngine` | `test_rejection_verify.py`、`test_eagle3_proposer.py`、`test_scheduler_spec.py`、`tests/distributed/pd/` | `uv run pytest tests/speculative/test_rejection_verify.py tests/speculative/test_eagle3_proposer.py tests/engine/test_scheduler_spec.py -q` |
 | W4A16 权重布局或 GEMM | [其他量化路径](quantization/other-paths.md)、[算子](operators/overview.md) | `LinearBase`、`myvllm.layers.w4a16_triton.w4a16_gemm` | `test_w4a16_linear.py`、`test_w4a16.py` | `uv run pytest tests/quantization/test_w4a16_linear.py tests/kernels/test_w4a16.py -q` |
-| 性能测量、TTFT/TPOT、容量或归因 | [三层性能分析](profiling/benchmarks.md) | `run_with_latency`、`op_serving_cell`、`op_perf`、`write_result_document` | `test_bench_serving.py`、`test_perf_matrix.py`、`test_steploop.py`、`test_protocol.py` | `uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_perf_matrix.py tests/benchmarks/test_steploop.py tests/benchmarks/test_protocol.py -q` |
-| PPL、logits fidelity、Recovery 或 adapter | [质量门禁](profiling/evaluation.md) | `compute_ppl_chunked`、`compute_fidelity`、`recovery_pct`、`NanoVLLMLM` | `test_fidelity_gate.py`、`test_quality_utils.py`、`test_baselines.py` | `uv run pytest tests/benchmarks/test_fidelity_gate.py tests/benchmarks/test_quality_utils.py tests/benchmarks/test_baselines.py -q` |
+| 性能测量、TTFT/TPOT、容量或归因 | [三层性能分析](profiling/benchmarks.md) | `run_with_latency`、`op_serving_cell`、`op_kv_tier_scan`、`op_eviction_matrix`、`write_result_document` | benchmark 已精简为运行入口，无独立 `test_*.py` | `uv run pytest tests -q`；性能结论再条件性运行相应旗舰入口 |
+| PPL、logits fidelity、Recovery 或 adapter | [质量门禁](profiling/evaluation.md) | `LLMEngine.forward_logits`、`LLMEngine.forward_logits_chunked` | 旧质量执行器与独立测试已移除 | `uv run pytest tests -q`；当前工作树未覆盖可复现质量门禁执行器 |
 
 ## 先检查的硬约束
 
@@ -47,6 +47,7 @@ tags: [overview, navigation, qwen3]
 5. 前缀哈希、引用计数、空闲队列是 nano-vLLM 基础机制的继承/适配，不应归功为本项目原创。
 6. W4A16 只调用项目内 `myvllm/layers/w4a16_triton.py`，packed 权重当前断言 TP=1；Marlin、`w4a16_backend` 和 `marlin` extra 均不存在。
 7. `attention_backend="cuda"` 是显式完整接线：FP16/BF16 以及 scale-only INT8/FP8 的写入、分页 prefill 和 decode 均走 CUDA；量化路径只有正确性与独立 kernel CUDA graph 证据，不能写成端到端性能收益。
+8. 投机请求允许 `temperature=0`；N-gram/EAGLE-3 的贪心验证必须与非投机逐 token 一致。EAGLE-3 的 finish、abort、preempt 仍必须通过 `dead_seq_ids` 显式释放 worker 侧 draft 状态。
 
 ## 常用验证
 
@@ -59,4 +60,5 @@ uv run pytest tests -q
 
 ## Backlog
 
-无已知因证据不足而延后的重大系统。EAGLE-3 已接入 scheduler 槽位预留与 worker 侧提案，但接受长度、W8A8/INT8 KV 组合和端到端性能仍无当前 `results/` 证据；这是明确的验证边界而非未记录系统，详见[投机解码](engine/speculative.md)。
+- `tests/benchmarks/` 中旧 PPL、logits fidelity、Recovery 与 lm-eval adapter 执行器已移除；当前只有[质量门禁](profiling/evaluation.md)的方法论与历史结果判读口径，缺少可复现的现行质量测量入口，因此这类结论在当前工作树中未覆盖。
+- EAGLE-3 已接入 scheduler 槽位预留与 worker 侧提案，但接受长度、W8A8/INT8 KV 组合和端到端性能仍无当前 `results/` 证据；这是明确的验证边界而非未记录系统，详见[投机解码](engine/speculative.md)。

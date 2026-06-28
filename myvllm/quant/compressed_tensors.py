@@ -48,7 +48,7 @@ class QuantArtifactMetadata:
     tensor_names: tuple[str, ...]
     tensor_files: tuple[str, ...]
     # QuantScheme 匹配结果（"w8a8_int8" | "w8a8_fp8"）；下游 Config/linear.py 据此选路，
-    # 不重新解析 config_groups（见 spec §3）。
+    # 不重新解析 config_groups。
     execution_plan: str
 
 
@@ -98,11 +98,11 @@ def _require_mapping(config: Mapping, path: str) -> Mapping:
 def _validate_quantization_config(
     config: Mapping,
 ) -> tuple[tuple[str, ...], tuple[str, ...], ExecutionPlan]:
-    """两层校验（spec §3）：`format` 只判存储契约，量化语义交给 QuantScheme 匹配器。
+    """两层校验：`format` 只判存储契约，量化语义交给 QuantScheme 匹配器。
 
     `format` 描述产物怎么编码（`int-quantized` / `float-quantized`），不能反推量化
     语义；`config_groups` 才是语义事实源。两者独立校验、再要求彼此一致，避免"以
-    format 猜方案"这种历史上被明确否决的映射（spec §3 首段）。
+    format 猜方案"这种不可靠的映射。
     """
     _require_equal(config, "quant_method", "compressed-tensors")
     _require_equal(config, "quantization_status", "compressed")
@@ -243,7 +243,7 @@ def _validate_tensor_headers(
     """按 `weight_dtype_tag`（QuantScheme 匹配出的执行方案对应的物理 dtype）校验张量头。
 
     INT8/FP8 共用同一套结构性规则（缺失/多余/形状/scale 浮点性），只有权重张量的
-    期望 dtype 记号随方案变化——这就是 spec §3 "两层校验"在张量层的体现。
+    期望 dtype 记号随方案变化——这就是"两层校验"在张量层的体现。
     """
     expected_quant_tensors = {
         name for prefix in expected for name in (prefix + ".weight", prefix + ".weight_scale")

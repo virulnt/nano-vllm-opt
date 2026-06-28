@@ -1,6 +1,5 @@
 import json
 import pickle
-from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
 from multiprocessing.synchronize import Event
 from pathlib import Path
@@ -20,9 +19,12 @@ from myvllm.engine.kv_layout import (
 )
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
+from myvllm.layers.quant import set_fp8_quant_backend, set_int8_quant_backend
 from myvllm.layers.linear import (
     set_quant_mode,
     set_w8a8_fp8_gemm_backend,
+    set_w8a8_fp8_producer_backend,
+    set_w8a8_int8_gemm_backend,
     set_w8a8_int8_producer_backend,
     set_w8a8_path_metrics,
     set_w8a8_producer_fusion,
@@ -30,7 +32,7 @@ from myvllm.layers.linear import (
 from myvllm.layers.sampler import Sampler
 from myvllm.models.eagle3 import load_eagle3_checkpoint
 from myvllm.models.llama import LlamaForCausalLM
-from myvllm.models.qwen3 import Qwen3ForCausalLM
+from myvllm.models.qwen3 import Qwen3ForCausalLM, set_decode_qkv_preprocess_backend
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 from myvllm.quant.dispatch import (
     bind_runtime,
@@ -48,41 +50,6 @@ MODEL_REGISTRY = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class EvictionScoreSpan:
-    """一条序列在 speculative flattened query 中的行区间。"""
-
-    seq_id: int
-    offset: int
-    query_rows: int
-    is_prefill: bool
-
-
-@dataclass(slots=True)
-class PendingEvictionScore:
-    """只允许存活到当前 engine step postprocess 的 query score transaction。"""
-
-    delta: torch.Tensor
-    slot_mapping: torch.Tensor
-    spans: tuple[EvictionScoreSpan, ...]
-
-
-def first_write_blocks(
-    block_table: list[int], start: int, end: int, block_size: int
-) -> list[int]:
-    """写入区间 [start, end) 内从块内偏移 0 开始写的块号。
-
-    「块首写入」与「_allocate_block 后的首次使用」等价：前缀命中块的槽位
-    不在写入区间，chunked prefill 续写块从中途偏移开始，都不会被误选。
-    驱逐分数的清零据此在 worker 侧推导，避免跨进程传分配事件。
-    """
-    start_block = start // block_size
-    end_block = (end + block_size - 1) // block_size
-    return [
-        block_table[i] for i in range(start_block, end_block) if i * block_size >= start
-    ]
-
-
 def get_model_class(hf_config):
     """按 checkpoint 声明的 architecture 选择本项目已注册的模型实现。"""
     for arch in getattr(hf_config, "architectures", None) or []:
@@ -92,6 +59,33 @@ def get_model_class(hf_config):
         f"暂不支持的模型架构 {getattr(hf_config, 'architectures', None)}，"
         f"已支持：{list(MODEL_REGISTRY)}"
     )
+
+
+def _preload_native_gemm_extension(
+    quantization: str | None, int8_backend: str, fp8_backend: str
+) -> None:
+    """按执行方案预构建被显式选中的 native GEMM extension。
+
+    只构建本次真正会走到的那一个：INT8 与 FP8 是互斥的执行方案，`Config` 已保证
+    非默认后端只能与对应的 `quantization` 组合，这里不重复校验，也不预防性地把
+    两条都编译一遍。
+    """
+    if quantization == "w8a8_int8":
+        if int8_backend == "cuda":
+            from operators.gemm.cuda import load_extension
+        elif int8_backend == "cutlass":
+            from operators.gemm.cutlass import load_extension
+        else:
+            return
+        load_extension()
+    elif quantization == "w8a8_fp8":
+        if fp8_backend == "cuda":
+            from operators.quant_fp8.cuda import load_extension
+        elif fp8_backend == "cutlass":
+            from operators.quant_fp8.cutlass import load_extension
+        else:
+            return
+        load_extension()
 
 
 class ModelRunner:
@@ -111,10 +105,34 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self._init_distributed()
+        set_decode_qkv_preprocess_backend(config.decode_qkv_preprocess_backend)
+        if config.decode_qkv_preprocess_backend == "cuda":
+            capability = torch.cuda.get_device_capability(rank)
+            if capability != (8, 9):
+                raise RuntimeError(
+                    "CUDA decode QK preprocess v1 只支持 sm_89，"
+                    f"当前 sm_{capability[0]}{capability[1]}"
+                )
+            # 显式模式在模型 warmup 与 graph capture 前完成 extension 构建；import 本身不编译。
+            from operators.kv_cache.cuda import load_extension as load_kv_extension
+
+            load_kv_extension()
         set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
         set_quant_mode(config.quantization)
         set_w8a8_int8_producer_backend(config.w8a8_int8_producer_backend)
+        # 未融合路径的激活量化与 producer 融合核共用同一个后端选择：两者是同一段
+        # per-token 量化数学，分开配置只会让"这次跑的到底是哪套 kernel"更难说清。
+        set_int8_quant_backend(config.w8a8_int8_producer_backend)
+        set_w8a8_fp8_producer_backend(config.w8a8_fp8_producer_backend)
+        set_fp8_quant_backend(config.w8a8_fp8_producer_backend)
+        set_w8a8_int8_gemm_backend(config.w8a8_int8_gemm_backend)
         set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
+        # 与 decode QK 前处理同理：显式选中的 native backend 在模型构造与 graph capture
+        # 前完成 extension 构建，避免首次 forward 把编译（CUTLASS 模板展开尤其慢）
+        # 计入请求延迟。构建失败在这里直接抛出，不留到首次 forward 才失败。
+        _preload_native_gemm_extension(
+            config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend
+        )
         self.w8a8_path_metrics = (
             new_w8a8_path_metrics(torch.device("cuda", rank))
             if config.quantization in ("w8a8_int8", "w8a8_fp8")
@@ -155,9 +173,7 @@ class ModelRunner:
             )
         self.sampler = Sampler()
         # 驱逐分数张量在 allocate_kv_cache 才存在；warmup 序列无 block_table 不触碰。
-        # speculative transaction 绝不能跨 engine step，所有入口都显式检查/清理。
         self.kv_score_sum = None
-        self._pending_eviction_score: PendingEvictionScore | None = None
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -319,9 +335,12 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        # 分数表只被 PagedEviction 消费；关驱逐时不分配，写入核随之走 HAS_SCORE=False。
-        # 预算除法与真实分配必须用同一个开关，否则块数会算错 4 字节/块。
-        enable_eviction_score = config.kv_eviction_budget_tokens is not None
+        # 只有 score 策略消费旁挂表；关闭驱逐或运行 oldest 对照时不分配，写入核
+        # 随之走 HAS_SCORE=False。预算除法与真实分配必须使用同一个开关。
+        enable_eviction_score = (
+            config.kv_eviction_budget_tokens is not None
+            and config.kv_eviction_strategy == "score"
+        )
         block_bytes = kv_block_bytes(
             hf_config,
             self.block_size,
@@ -348,20 +367,6 @@ class ModelRunner:
         self.kv_score_sum = score_sum
         bind_kv_cache_to_modules(self.model, payload, scale_cache, score_sum)
 
-    def _reset_block_scores(self, block_ids: list[int]) -> None:
-        """分配后首写块的驱逐分数清零。
-
-        语义等价于设计中的「_allocate_block 时清零」：分配事件发生在调度进程，
-        GPU 张量在 worker 进程，改在首写前的 eager 段清零（同 stream 先于写入核，
-        不进 CUDA graph）。前缀命中的共享块不在写入区间，保留首次写入分数。
-        """
-        if self.kv_score_sum is None or not block_ids:
-            return
-        idx = torch.tensor(block_ids, dtype=torch.int64, pin_memory=True).cuda(
-            non_blocking=True
-        )
-        self.kv_score_sum[idx] = 0.0
-
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [
@@ -381,7 +386,6 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
-        reset_blocks = []
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
@@ -400,11 +404,6 @@ class ModelRunner:
                 continue
             write_start = start - seq.num_evicted_tokens
             write_end = end - seq.num_evicted_tokens
-            reset_blocks.extend(
-                first_write_blocks(
-                    seq.block_table, write_start, write_end, self.block_size
-                )
-            )
             start_block = write_start // self.block_size
             end_block = (write_end + self.block_size - 1) // self.block_size
             for i in range(start_block, end_block):
@@ -437,7 +436,6 @@ class ModelRunner:
         slot_mapping = torch.tensor(
             slot_mapping, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
-        self._reset_block_scores(reset_blocks)
         set_context(
             True,
             cu_seqlens_q,
@@ -455,7 +453,6 @@ class ModelRunner:
         positions = []
         slot_mapping = []
         context_lens = []
-        reset_blocks = []
         for seq in seqs:
             input_ids.append(seq.last_token)
             # RoPE 位置按真实 token 序号增长；物理寻址（槽位、上下文长度）
@@ -465,8 +462,6 @@ class ModelRunner:
             slot_mapping.append(
                 seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
             )
-            if seq.last_block_num_tokens == 1:  # 新块首写
-                reset_blocks.append(seq.block_table[-1])
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
@@ -484,7 +479,6 @@ class ModelRunner:
             context_lens, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        self._reset_block_scores(reset_blocks)
         set_context(
             False,
             max_seqlen_k=max_seqlen_k,
@@ -610,9 +604,7 @@ class ModelRunner:
     def run_speculative(
         self, seqs: list[Sequence], dead_seq_ids: list[int] | None = None
     ) -> list[list[int]] | None:
-        """执行一步投机验证，并为启用驱逐的组合路径建立 score transaction。"""
-        if self._pending_eviction_score is not None:
-            raise RuntimeError("上一步 speculative score transaction 尚未提交或丢弃")
+        """执行一步投机验证；静态驱逐分数由每层 KV store 直接幂等写入。"""
         try:
             is_eagle3 = self.eagle3_proposer is not None
             if is_eagle3:
@@ -630,11 +622,11 @@ class ModelRunner:
             input_ids, positions = self.prepare_prefill(seqs)
             logits_indices: list[int] = []
             kept: list[int] = []
-            spans: list[EvictionScoreSpan] = []
+            spans: list[tuple[int, int]] = []
             offset = 0
             for seq in seqs:
                 q = seq.num_scheduled_tokens
-                spans.append(EvictionScoreSpan(seq.seq_id, offset, q, seq.is_prefill))
+                spans.append((offset, q))
                 if seq.is_prefill:
                     logits_indices.append(offset + q - 1)
                     kept.append(1)
@@ -647,15 +639,6 @@ class ModelRunner:
             context.logits_indices = torch.tensor(
                 logits_indices, dtype=torch.int64, device=input_ids.device
             )
-            if self.kv_score_sum is not None:
-                score_delta = torch.zeros(
-                    offset, dtype=torch.float32, device=input_ids.device
-                )
-                context.kv_score_delta = score_delta
-                self._pending_eviction_score = PendingEvictionScore(
-                    score_delta, context.slot_mapping, tuple(spans)
-                )
-
             if is_eagle3:
                 logits, fused = self.run_model(
                     input_ids, positions, True, return_eagle_features=True
@@ -672,19 +655,18 @@ class ModelRunner:
                     for seq, accepted, span in zip(seqs, accepted_lists, spans):
                         if seq.speculation_disabled:
                             continue
-                        seq_fused = fused[
-                            span.offset : span.offset + span.query_rows
-                        ]
+                        span_offset, query_rows = span
+                        seq_fused = fused[span_offset : span_offset + query_rows]
                         if seq.is_prefill:
                             # prefill query 都是真实 token，与 verify 是否产出 next 无关。
                             start = seq.num_cached_tokens
-                            tokens = seq.token_ids[start : start + span.query_rows]
+                            tokens = seq.token_ids[start : start + query_rows]
                             self.eagle3_proposer.advance(
                                 seq.seq_id, seq_fused, start, tokens
                             )
                         else:
                             # EAGLE 状态只接收 rejection_verify 接受前缀；最终 stop
-                            # 截断属于 scheduler/score transaction 的独立提交边界。
+                            # 截断仍由 scheduler 处理，不影响物理尾槽的幂等静态分数。
                             n = len(accepted)
                             tokens = [seq.last_committed_token()] + accepted[: n - 1]
                             self.eagle3_proposer.advance(
@@ -694,100 +676,13 @@ class ModelRunner:
                                 tokens,
                             )
             return accepted_lists
-        except Exception:
-            self._pending_eviction_score = None
-            raise
         finally:
             reset_context()
-
-    def commit_speculative_scores(self, commit_rows_by_seq_id: dict[int, int]) -> None:
-        """把 transaction 中每条序列的最终 query 前缀并入正式 block score。"""
-        pending = self._pending_eviction_score
-        if pending is None:
-            raise RuntimeError("没有可提交的 speculative score transaction")
-        try:
-            expected_ids = {span.seq_id for span in pending.spans}
-            if len(expected_ids) != len(pending.spans):
-                raise ValueError("score transaction 含重复 seq_id span")
-            expected_offset = 0
-            for span in pending.spans:
-                if span.offset != expected_offset or span.query_rows < 1:
-                    raise ValueError(
-                        f"seq {span.seq_id} score span 不连续或为空: {span}"
-                    )
-                expected_offset += span.query_rows
-            if (
-                pending.delta.dtype != torch.float32
-                or pending.delta.ndim != 1
-                or not pending.delta.is_contiguous()
-                or pending.slot_mapping.dtype != torch.int32
-                or pending.slot_mapping.ndim != 1
-                or not pending.slot_mapping.is_contiguous()
-                or pending.slot_mapping.numel() != expected_offset
-                or pending.delta.numel() != expected_offset
-                or pending.slot_mapping.device != pending.delta.device
-            ):
-                raise ValueError("score transaction 的 delta/slot_mapping 契约不合法")
-            if self.kv_score_sum is None:
-                raise RuntimeError("正式 block score 表不存在，不能提交 transaction")
-            if (
-                self.kv_score_sum.dtype != torch.float32
-                or self.kv_score_sum.ndim != 1
-                or not self.kv_score_sum.is_contiguous()
-                or self.kv_score_sum.device != pending.delta.device
-            ):
-                raise ValueError("正式 block score 表契约不合法")
-            if set(commit_rows_by_seq_id) != expected_ids:
-                raise ValueError(
-                    "score commit seq_id 集合不匹配："
-                    f"expected={sorted(expected_ids)}, actual={sorted(commit_rows_by_seq_id)}"
-                )
-            index_parts = []
-            for span in pending.spans:
-                rows = commit_rows_by_seq_id[span.seq_id]
-                if type(rows) is not int or not 0 <= rows <= span.query_rows:
-                    raise ValueError(
-                        f"seq {span.seq_id} commit_rows={rows!r} 不在 "
-                        f"[0, {span.query_rows}]"
-                    )
-                if span.is_prefill and rows not in (0, span.query_rows):
-                    raise ValueError(
-                        f"seq {span.seq_id} prefill score 只能全量提交或丢弃，收到 {rows}"
-                    )
-                if rows:
-                    index_parts.append(
-                        torch.arange(
-                            span.offset,
-                            span.offset + rows,
-                            dtype=torch.int64,
-                            device=pending.delta.device,
-                        )
-                    )
-            if index_parts:
-                indices = torch.cat(index_parts)
-                slots = pending.slot_mapping[indices]
-                valid = slots != -1
-                self.kv_score_sum.index_add_(
-                    0,
-                    (slots[valid] // self.block_size).to(torch.int64),
-                    pending.delta[indices][valid],
-                )
-        finally:
-            self._pending_eviction_score = None
 
     def release_speculative_states(self, seq_ids: list[int]) -> None:
         """同一步释放 finish 序列的 EAGLE 持久状态；ngram 模式为空操作。"""
         if self.eagle3_proposer is not None:
             self.eagle3_proposer.release(seq_ids)
-
-    def discard_speculative_scores(self) -> None:
-        """异常退出当前 engine step 时解除 pending transaction 的 device 引用。"""
-        self._pending_eviction_score = None
-
-    def assert_no_pending_speculative_scores(self) -> None:
-        """驱逐读取正式 score 前验证不存在尚未提交的 query transaction。"""
-        if self._pending_eviction_score is not None:
-            raise RuntimeError("PagedEviction 前仍存在 pending speculative score transaction")
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -839,13 +734,24 @@ class ModelRunner:
         self.cudagraph_signature = self._current_cudagraph_signature()
         self.cudagraph_generation = getattr(self, "cudagraph_generation", 0) + 1
 
-    def _current_cudagraph_signature(self) -> tuple[str, str | None, str]:
-        """graph 只属于当前 artifact/profile/kernel 三元组，禁止跨配置复用。"""
+    def _current_cudagraph_signature(
+        self,
+    ) -> tuple[str, str | None, str, str, str, str, str, str]:
+        """graph 绑定 artifact、profile、KV/preprocess/GEMM/量化 backend 与 kernel 版本。
+
+        全部 backend 选择都必须入签名：它们在图里捕获的是不同 kernel，切后端后复用
+        旧图会静默执行上一个后端的 kernel——正是不变式禁止的那类静默路径切换。
+        """
         profile = self.w8a8_execution_profile
         return (
             str(Path(self.config.model).resolve()),
             profile.profile_id if profile is not None else None,
-            "triton-w8a8-v1",
+            getattr(self.config, "kvcache_dtype", "fp16"),
+            getattr(self.config, "decode_qkv_preprocess_backend", "unfused"),
+            getattr(self.config, "w8a8_int8_gemm_backend", "triton"),
+            getattr(self.config, "w8a8_int8_producer_backend", "triton"),
+            getattr(self.config, "w8a8_fp8_producer_backend", "triton"),
+            "qwen3-decode-qkv-preprocess-v1",
         )
 
     def destroy_cudagraph(self) -> None:

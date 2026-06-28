@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
+
+#include <cmath>
 
 // 独立 per-token 版本只需要 block 级 max 归约，故本文件比 producer-fused 版本的
 // reduce.cuh 精简：不带算子模板，也不做 sum。两个版本各自持有归约实现，避免任一方
@@ -71,6 +74,42 @@ __device__ __forceinline__ float symmetric_scale(float absmax) {
 __device__ __forceinline__ int8_t quantize_symmetric(float x, float inv_scale) {
     const float q = fminf(fmaxf(rintf(x * inv_scale), -kSymMax), kSymMax);
     return static_cast<int8_t>(q);
+}
+
+// 对称 per-token FP8 E4M3 的量化口径，必须与 Triton backend 逐条一致
+// （见 operators/fused_quant/triton/per_token_fp8.py 的模块 docstring，那里记录了
+// 定这套规则所依据的标量探针实测）：
+//   scale = absmax == 0 ? 1.0 : absmax / 448
+//   +-Inf 输入   -> 饱和到 +-448。不能任由 x * inv_scale 算：absmax=Inf 时
+//                   inv_scale=0，IEEE inf*0=NaN 会产出一个与真 NaN 无法区分的假 NaN。
+//   NaN  输入   -> 原样透传 NaN（E4M3FN 有 NaN 编码）。必须绕开 clamp：
+//                   fminf/fmaxf 遇 NaN 返回另一个操作数，会把 NaN 静默折成 -448。
+//   其余        -> clamp 到 [-448, 448] 再 cast。cast 本身不饱和，只在网格内舍入，
+//                   超出网格上界会变成 NaN，所以 clamp 不能省。
+//
+// absmax 归约用 fmaxf，其 NaN 语义（返回非 NaN 操作数）与 Triton 的 tl.max 一致：
+// 单个 NaN 元素不污染同行 scale。这是上面 "NaN 只污染自己" 策略成立的前提。
+constexpr float kFp8Max = 448.0f;
+
+__device__ __forceinline__ float fp8_scale(float absmax) {
+    // 必须用 __fdiv_rn 而不是 `absmax / kFp8Max`：nvcc 在 -O3 下会把常量除数的除法
+    // 换成倒数乘，结果比正确舍入低 1 ULP，实测（randn 4x256 fp16）与 Triton backend
+    // 的 scale 逐行不等，并进一步把落在舍入分界的 payload 推到相邻 FP8 网格点。
+    // __fdiv_rn 是 store_fp8.cu 已有的同类先例。
+    return absmax == 0.0f ? 1.0f : __fdiv_rn(absmax, kFp8Max);
+}
+
+__device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float x, float inv_scale) {
+    if (x != x) {
+        return __nv_fp8_e4m3(x); // NaN 透传，不进 clamp
+    }
+    if (x == INFINITY) {
+        return __nv_fp8_e4m3(kFp8Max);
+    }
+    if (x == -INFINITY) {
+        return __nv_fp8_e4m3(-kFp8Max);
+    }
+    return __nv_fp8_e4m3(fminf(fmaxf(x * inv_scale, -kFp8Max), kFp8Max));
 }
 
 } // namespace nano_quant

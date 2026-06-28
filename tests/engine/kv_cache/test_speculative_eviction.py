@@ -1,102 +1,152 @@
-"""PagedEviction + speculative 的 query score transaction 生命周期测试。"""
+"""PagedEviction + speculative 的幂等 score 与开放尾块边界测试。"""
 
-import pytest
+from types import SimpleNamespace
+
 import torch
 
+from myvllm.engine.eviction import PagedEvictionRunner
 from myvllm.engine.llm_engine import LLMEngine
-from myvllm.engine.model_runner import (
-    EvictionScoreSpan,
-    ModelRunner,
-    PendingEvictionScore,
-)
-from myvllm.engine.sequence import Sequence
+from myvllm.engine.scheduler import Scheduler
+from myvllm.engine.sequence import Sequence, SequenceStatus
+from myvllm.sampling_params import SamplingParams
 from myvllm.utils.context import get_context, reset_context, set_context
+from operators.kv_cache.pytorch import scatter_int8_reference
 
 
-def _runner_with_pending(delta, slots, spans, *, blocks=4, block_size=16):
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.block_size = block_size
-    runner.kv_score_sum = torch.zeros(blocks, dtype=torch.float32)
-    runner._pending_eviction_score = PendingEvictionScore(
-        torch.tensor(delta, dtype=torch.float32),
-        torch.tensor(slots, dtype=torch.int32),
-        tuple(spans),
+def _cache(*, blocks=2, block_size=16, heads=2, head_dim=8):
+    k = torch.zeros(blocks, block_size, heads, head_dim, dtype=torch.int8)
+    v = torch.zeros_like(k)
+    ks = torch.zeros(blocks, block_size, heads, dtype=torch.float32)
+    vs = torch.zeros_like(ks)
+    return k, v, ks, vs
+
+
+def test_context_has_no_speculative_score_transaction_state():
+    set_context(True, slot_mapping=torch.tensor([0], dtype=torch.int32))
+    try:
+        assert not hasattr(get_context(), "kv_score_delta")
+    finally:
+        reset_context()
+
+
+def test_rejected_physical_tail_score_is_overwritten_by_later_write():
+    torch.manual_seed(2)
+    slots = torch.tensor([4, 5, 6], dtype=torch.int32)
+    draft_key = torch.randn(3, 2, 8, dtype=torch.float16)
+    draft_value = torch.randn_like(draft_key)
+    real_key = torch.randn_like(draft_key)
+    real_value = torch.randn_like(draft_key)
+    rewritten_cache = _cache()
+    direct_cache = _cache()
+    rewritten_score = torch.full((2, 16, 2), -7.0)
+    direct_score = rewritten_score.clone()
+
+    scatter_int8_reference(
+        draft_key,
+        draft_value,
+        slots,
+        *rewritten_cache,
+        score_sum=rewritten_score,
+        layer_id=0,
     )
-    return runner
-
-
-def test_reset_context_clears_query_score_delta():
-    delta = torch.ones(3, dtype=torch.float32)
-    set_context(True, kv_score_delta=delta)
-    assert get_context().kv_score_delta is delta
-
-    reset_context()
-
-    assert get_context().kv_score_delta is None
-
-
-def test_all_accepted_transaction_matches_direct_block_aggregation():
-    spans = (
-        EvictionScoreSpan(1, 0, 3, False),
-        EvictionScoreSpan(2, 3, 2, True),
+    scatter_int8_reference(
+        real_key,
+        real_value,
+        slots,
+        *rewritten_cache,
+        score_sum=rewritten_score,
+        layer_id=0,
     )
-    runner = _runner_with_pending(
-        [1.0, 2.0, 3.0, 4.0, 5.0], [0, 1, 17, 18, 33], spans
+    scatter_int8_reference(
+        real_key,
+        real_value,
+        slots,
+        *direct_cache,
+        score_sum=direct_score,
+        layer_id=0,
     )
 
-    runner.commit_speculative_scores({1: 3, 2: 2})
-
-    expected = torch.tensor([3.0, 7.0, 5.0, 0.0])
-    assert torch.equal(runner.kv_score_sum, expected)
-    assert runner._pending_eviction_score is None
+    for rewritten, direct in zip(rewritten_cache, direct_cache):
+        assert torch.equal(rewritten, direct)
+    assert torch.equal(rewritten_score, direct_score)
 
 
-def test_partial_rejection_and_invalid_slot_only_commit_selected_prefix():
-    spans = (
-        EvictionScoreSpan(10, 0, 4, False),
-        EvictionScoreSpan(20, 4, 2, True),
+def test_open_tail_is_not_an_eviction_candidate():
+    seq = Sequence([1] * 33)
+    seq.block_table = [4, 5, 6]
+    seq.num_cached_tokens = 33
+    runner = PagedEvictionRunner(
+        block_manager=object(),
+        block_size=16,
+        budget_tokens=16,
+        recent_window=0,
+        score_provider=lambda: torch.zeros(8, 16, 2),
     )
-    runner = _runner_with_pending(
-        [1.0, 2.0, 100.0, 200.0, 3.0, 4.0],
-        [0, -1, 16, 17, 18, 19],
-        spans,
+
+    assert runner.candidates(seq) == [0, 1]
+
+
+def test_partial_rejection_tail_is_unhashed_until_closure_then_prefix_shareable():
+    Sequence.block_size = 16
+    config = SimpleNamespace(
+        max_num_seqs=4,
+        max_num_batched_tokens=128,
+        eos=-1,
+        kvcache_block_size=16,
+        num_kvcache_blocks=16,
+        speculative=True,
+        speculative_method="eagle3",
+        num_speculative_tokens=4,
+        ngram_max=3,
+        ngram_min=2,
+        ngram_corpus_max_entries=128,
+        kv_eviction_budget_tokens=64,
     )
+    scheduler = Scheduler(config)
+    params = SamplingParams(temperature=1.0, max_tokens=100, ignore_eos=True)
+    seq = Sequence(([5, 6, 7] * 4) + [5, 6], params)
+    seq.status = SequenceStatus.RUNNING
+    seq.is_prefill = False
+    scheduler.block_manager.allocate(seq, 0)
+    seq.num_cached_tokens = 13
+    scheduler.running.append(seq)
 
-    runner.commit_speculative_scores({10: 2, 20: 2})
+    scheduled, _ = scheduler.schedule()
+    assert len(seq.draft_tokens) == 1
+    scheduler.postprocess_speculative(scheduled, [[900]])
+    first_block = scheduler.block_manager.blocks[seq.block_table[0]]
+    assert first_block.hash == -1
 
-    # decode 的 rejected 尾行未提交，slot=-1 也不进入正式表；prefill 两行全提交。
-    assert torch.equal(runner.kv_score_sum, torch.tensor([1.0, 7.0, 0.0, 0.0]))
+    scheduled, _ = scheduler.schedule()
+    assert seq.draft_tokens == []  # 距 closure 只剩一个 query 行，不能再预留 draft。
+    scheduler.postprocess_speculative(scheduled, [[901]])
+    assert first_block.hash == -1
+
+    scheduled, _ = scheduler.schedule()
+    assert seq.draft_tokens  # block 0 本步封闭；更远 draft 只落在开放 block 1。
+    scheduler.postprocess_speculative(scheduled, [[902]])
+    assert first_block.hash != -1
+    assert scheduler.block_manager.hash_to_block_id[first_block.hash] == first_block.block_id
+    assert scheduler.block_manager.blocks[seq.block_table[1]].hash == -1
+
+    runner = PagedEvictionRunner(
+        scheduler.block_manager,
+        16,
+        16,
+        0,
+        lambda: torch.zeros(16, 16, 1),
+    )
+    assert runner.candidates(seq) == [0]
+
+    prefix = Sequence(seq.token_ids[:16] + [777], params)
+    cached_blocks = scheduler.block_manager.can_allocate(prefix)
+    assert cached_blocks == 1
+    scheduler.block_manager.allocate(prefix, cached_blocks)
+    assert prefix.block_table[0] == first_block.block_id
+    assert first_block.ref_count == 2
 
 
-@pytest.mark.parametrize(
-    "commit_rows",
-    [
-        {1: 1},
-        {1: -1, 2: 0},
-        {1: 3, 2: 0},
-        {1: True, 2: 0},
-    ],
-)
-def test_invalid_commit_metadata_raises_and_clears_pending(commit_rows):
-    spans = (EvictionScoreSpan(1, 0, 2, False), EvictionScoreSpan(2, 2, 1, True))
-    runner = _runner_with_pending([1.0, 2.0, 3.0], [0, 1, 2], spans)
-
-    with pytest.raises(ValueError):
-        runner.commit_speculative_scores(commit_rows)
-
-    assert runner._pending_eviction_score is None
-
-
-def test_missing_or_repeated_transaction_is_explicit_error():
-    runner = ModelRunner.__new__(ModelRunner)
-    runner._pending_eviction_score = None
-
-    with pytest.raises(RuntimeError, match="没有可提交"):
-        runner.commit_speculative_scores({})
-    runner.assert_no_pending_speculative_scores()
-
-
-def test_engine_orders_scheduler_commit_before_score_commit_and_eviction():
+def test_engine_runs_scheduler_commit_then_eviction_without_score_transaction():
     events = []
     seq = Sequence([1])
     seq.is_prefill = False
@@ -116,7 +166,6 @@ def test_engine_orders_scheduler_commit_before_score_commit_and_eviction():
         @staticmethod
         def postprocess_speculative(seqs, accepted):
             events.append("scheduler_commit")
-            return {seq.seq_id: 1}
 
     class FakeRunner:
         @staticmethod
@@ -139,20 +188,4 @@ def test_engine_orders_scheduler_commit_before_score_commit_and_eviction():
 
     engine.step()
 
-    assert events == [
-        "run_speculative",
-        "scheduler_commit",
-        "commit_speculative_scores",
-        "assert_no_pending_speculative_scores",
-        "eviction",
-    ]
-
-
-def test_eviction_guard_rejects_pending_transaction_and_discard_recovers():
-    spans = (EvictionScoreSpan(1, 0, 1, False),)
-    runner = _runner_with_pending([1.0], [0], spans)
-
-    with pytest.raises(RuntimeError, match="PagedEviction"):
-        runner.assert_no_pending_speculative_scores()
-    runner.discard_speculative_scores()
-    runner.assert_no_pending_speculative_scores()
+    assert events == ["run_speculative", "scheduler_commit", "eviction"]

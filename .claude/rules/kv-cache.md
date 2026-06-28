@@ -27,9 +27,12 @@ paths:
   `Config.__post_init__` 的断言。
 - 新鲜 prefill 使用原精度 KV；8-bit 回读只覆盖 decode、prefix hit 和 chunked prefill。
 - 不可用 backend、格式或冻结工作点必须显式报错，不能静默切换到另一实现。
-- 驱逐只支持 INT8/FP8 KV 与 `tp=1`，可与 ngram/EAGLE-3 投机解码组合。组合路径必须
-  保持 block-boundary draft 限长，并在 rejection/stop 截断后提交 query-score transaction；
-  eviction 读取正式 block score 前不得存在 pending transaction。`tp>1` 聚合仍未实现。
+- 驱逐分数页独立于 payload dtype：原精度与 INT8/FP8 KV 都按同一 `(physical_slot,
+  kv_head)` 生命周期统计，只有 scale 页随量化 payload 缺席。驱逐只要求 `tp=1`，可与
+  ngram/EAGLE-3 投机解码组合。组合路径必须
+  保持 block-boundary draft 限长。驱逐分数按 `(physical_slot, kv_head)` 幂等覆盖：layer 0
+  覆盖最近写入，后续层只累加本轮贡献；含 rejected/uncommitted draft 的开放尾块在逻辑封闭前
+  不得被 hash、共享或作为驱逐候选，因此不需要 query-score transaction。`tp>1` 聚合仍未实现。
 - `"int8"` 只是 `int8_per_token_head` 的输入别名；所有分派经 `KVQuantMode`，不得散落
   字符串判断。
 

@@ -14,8 +14,8 @@
 dense prefill                oracle    经 varlen                  支持
 varlen causal prefill        oracle    支持                       支持
 paged FP16/BF16 prefill      oracle    支持                       支持（page 16/32/64/256）
-dense decode                 oracle    单核 + split-K             支持
-paged FP16/BF16 decode       oracle    单核 + split-K             支持
+dense decode                 oracle    单核                       支持
+paged FP16/BF16 decode       oracle    单核                       支持
 paged INT8/FP8 KV            oracle    支持                       INT8/FP8 prefill + decode（decode 含 split-K）
 MHA / GQA                    支持      支持                       支持
 自定义 softmax scale         支持      支持                       支持

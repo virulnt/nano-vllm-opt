@@ -1,42 +1,40 @@
 #pragma once
 
-// 7 Bank Conflicts (Padding)：给 Bs 的行加一列 padding，错开 bank。
+// INT8 GEMM 主 kernel：2D blocktiling + A/B 双向 k-major 转置 + dp4a 向量化内积。
 //
-// 与上游的对应关系说明：上游 v7"Linearize"操作的是被 float4 拆开的 4 个标量分量，
-// 把它们重排到不同的 bank 分组里。我们在 v6 已经把 4 个 k 打包成一个 dp4a 整词，
-// 计算时按整词读取，没有"标量分量"可拆——所以这里不套用上游 v7 的具体手法，
-// 而是复刻同一类问题的另一种经典解法：padding。
+// 只用标量整数指令（__dp4a，sm_61+），不含 tensor core mma；tensor core 路线由
+// operators/gemm/cutlass 承担。转置的载体是 int32（4 个 int8 x 8bit）而不是 float4：
+// INT8 的"向量化单位"本来就是 dp4a 能吃的 4 元素打包，一条 dp4a 同时完成 4 次乘加。
+// A 与 B 都是行主序、沿 K 连续（B 是 [N,K]，算 A @ B^T），所以两边都要转成 k-major
+// 才能让 fragment 读连续——这一点与上游 siboehm/SGEMM_CUDA 只转置 A 不同，那里的
+// B 是 [K,N]，天然 k-major。
 //
-// 问题（承接 v6 的注释）：`Bs[k4][thread_col*TN+j]` 里，warp 内 kColThreads 个
-// 不同 thread_col 之间地址间隔 TN 个 int32，当 TN 与 32（bank 数）不互质时
-// （TN=8 时是 4 路重复），会形成周期性的 bank 冲突。
-// 修复：把 Bs 的行宽度从 BN padding 到 BN+1，让「跨行」引入的偏移量与 32 不再
-// 有公约数，从而打乱周期性——这正是 upstream v8（Bank Conflicts Offset）的手法，
-// 我们把它前移到这一级，因为它比 Linearize 更容易在 int32 粒度上保持正确。
+// 线程映射：NUM_THREADS 线性化；thread_col = tid % (BN/TN)、thread_row = tid / (BN/TN)。
+// 布局假设：As[BK/4][BM]、Bs[BK/4][BN]，元素类型是 int32（每个装 4 个连续 k）。
+//   转置后 As[k4][m] 沿 m 连续，取 TM 个连续 m 的 fragment 是一次合并读；Bs[k4][n] 同理。
+// 访存策略：加载时按 4 字节 pack 后转置写入；计算时每个 k4 迭代读 TM+TN 个 int32
+//   fragment，做 TM*TN 次 dp4a。算术强度由 TM*TN 对 TM+TN 决定，向量化带来的是访存
+//   合并，不是访存次数减少。
+// 同步不变式：两次 __syncthreads；越界填 0（pack_int8x4 逐字节判断），全 block 无分支。
+// 非整除边界：K 不是 4 的倍数、M/N 不是 tile 整数倍都由 pack_int8x4 的逐字节 mask 处理。
 //
-// 已知瓶颈（v8 要对比的）：padding 是否值得，取决于它有没有破坏合并访存——
-// 这里只 pad 了 Bs 的"跨行"维度，不影响单次 dp4a 读取的连续性，所以预期比
-// upstream 的 v7/v8（会破坏 float4 向量化）风险更低，但仍需 benchmark 验证，
-// 不能假设它一定赢：README 记录过 upstream 在 A6000 上 k7/k8 反而比 k6 慢。
+// tile 形状由 int8_gemm.cu 按 M 实例化两组模板参数，见该文件的选择依据。
 
 #include "../common.cuh"
 
 namespace nano_gemm {
 
-// pack_int8x4 定义在 common.cuh。
-
 template <typename scalar_t, int BM, int BN, int BK, int TM, int TN, int NUM_THREADS>
-__global__ __launch_bounds__(NUM_THREADS) void int8_gemm_v7_bank_padding(
+__global__ __launch_bounds__(NUM_THREADS) void int8_gemm_dp4a(
     const int8_t* __restrict__ A, const int8_t* __restrict__ B, const float* __restrict__ a_scale,
     const float* __restrict__ b_scale, scalar_t* __restrict__ C, int M, int N, int K, int64_t lda,
     int64_t ldb, int64_t ldc) {
     static_assert(NUM_THREADS == (BM * BN) / (TM * TN), "线程数必须等于 block tile 的子块数");
     static_assert(BK % 4 == 0, "BK 必须是 4 的倍数才能整数个 int32 打包");
     constexpr int kBK4 = BK / 4;
-    constexpr int kPad = 1; // 打破 TN 与 32 的公约数周期
 
-    __shared__ int32_t As[kBK4][BM];
-    __shared__ int32_t Bs[kBK4][BN + kPad];
+    __shared__ int32_t As[kBK4][BM]; // (BK/4, BM)：转置后的 [k4][m]
+    __shared__ int32_t Bs[kBK4][BN]; // (BK/4, BN)：转置后的 [k4][n]
 
     const int tid = threadIdx.x;
     constexpr int kColThreads = BN / TN;
@@ -45,6 +43,7 @@ __global__ __launch_bounds__(NUM_THREADS) void int8_gemm_v7_bank_padding(
     const int m0 = blockIdx.y * BM;
     const int n0 = blockIdx.x * BN;
 
+    // 加载：每线程搬一个 int32（4 个 k），沿 k4 连续，转置写入 smem。
     const int inner_k4 = tid % kBK4;
     const int inner_row = tid / kBK4;
     constexpr int kRowStride = NUM_THREADS / kBK4;

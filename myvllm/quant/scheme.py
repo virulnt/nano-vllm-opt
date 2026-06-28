@@ -2,8 +2,7 @@
 
 只回答"这份 ``config_groups`` 语义对应哪个已支持的执行方案"，不涉及张量、kernel 或任何
 具体后端实现——那些是 ``backend.py`` 与 ``operators/`` 的职责。**不得 import 任何
-``operators`` 下的符号**，这是保证"方案匹配"与"后端执行"两层正交、可独立单测的边界
-（见 ``.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md`` §3 §7）。
+``operators`` 下的符号**，这是保证"方案匹配"与"后端执行"两层正交、可独立单测的边界。
 
 设计前提：``format``（``int-quantized`` / ``float-quantized``）只描述产物**怎么编码**，
 量化语义完全由 ``config_groups`` 决定；两者正交，不允许按 ``format`` 反推方案。
@@ -47,7 +46,7 @@ class QuantScheme:
 
 
 class ExecutionPlan(Enum):
-    """QuantScheme 命中的执行方案；一一对应 spec §3 匹配表的一行。"""
+    """QuantScheme 命中的执行方案。"""
 
     W8A8_INT8 = "w8a8_int8"
     W8A8_FP8 = "w8a8_fp8"
@@ -64,7 +63,7 @@ TORCH_WEIGHT_DTYPE: dict[ExecutionPlan, torch.dtype] = {
     ExecutionPlan.W8A8_FP8: torch.float8_e4m3fn,
 }
 # config.json 顶层 `quantization_config.format` 字符串到执行方案的映射。`format`
-# 只描述存储契约（spec §3），这里只用它做一次廉价的产物类型判路（Config 在决定要不要
+# 只描述存储契约，这里只用它做一次廉价的产物类型判路（Config 在决定要不要
 # 调用较重的 inspect_quant_artifact 之前用得上）；真正的语义权威校验仍是
 # compressed_tensors.py 里基于 config_groups 的 QuantScheme 匹配。
 FORMAT_TO_EXECUTION_PLAN: dict[str, ExecutionPlan] = {
@@ -128,7 +127,7 @@ def _matches(operand: OperandScheme, *, dtype: str, strategy: str, dynamic: bool
 def match_execution_plan(scheme: QuantScheme) -> ExecutionPlan:
     """把 QuantScheme 判定为已支持的执行方案；未命中一律显式报错，不回退。
 
-    对应 spec §3 匹配表：
+    匹配表：
 
         int8/channel/静态   x  int8/token/动态   -> W8A8_INT8
         fp8_e4m3/channel/静态 x fp8_e4m3/token/动态 -> W8A8_FP8
@@ -145,8 +144,8 @@ def match_execution_plan(scheme: QuantScheme) -> ExecutionPlan:
         return ExecutionPlan.W8A8_FP8
     if weights.dtype == "fp8_e4m3" and weights.strategy == "block":
         raise UnsupportedQuantScheme(
-            "FP8_BLOCK（权重块粒度 + 激活 group 粒度）是本阶段显式非目标"
-            "（见 spec §1 非目标），不接受、不回退到其他方案"
+            "FP8_BLOCK（权重块粒度 + 激活 group 粒度）是本阶段显式非目标，"
+            "不接受、不回退到其他方案"
         )
     raise UnsupportedQuantScheme(
         f"QuantScheme 未命中任何已支持执行方案：weights={weights!r} activations={activations!r}"

@@ -103,7 +103,7 @@ def _varlen_prefill_kernel(
     在 tile 内按 x * scale 反量化到 model dtype 后立刻参与 QK/PV，绝不物化完整
     FP16 KV；缩放页每 tile 一次查表，softmax/累加仍走 FP32。
     这里**不做 scale folding**：BM=128、BN=16、D=128 下折叠后的乘法数与 tile 内
-    反量化打平（spec §2.6），折叠只在 BM=1 的 decode 上是净收益。
+    反量化打平，折叠只在 BM=1 的 decode 上是净收益。
     """
     block_m_idx = tl.program_id(0)
     seq_idx     = tl.program_id(1)

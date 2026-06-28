@@ -128,29 +128,32 @@ def test_config_rejects_unknown_kvcache_dtype():
         Config(model, kvcache_dtype="fp8")
 
 
-def test_eviction_budget_accepts_all_per_token_head_8bit_modes():
+def test_eviction_budget_accepts_all_supported_kv_payload_modes():
     from myvllm.config import Config
 
     model = local_model_or_skip()
-    for name, canonical in (("int8", INT8), (INT8, INT8), (FP8, FP8)):
+    for name, canonical in (("fp16", "fp16"), ("int8", INT8), (INT8, INT8), (FP8, FP8)):
         config = Config(model, kvcache_dtype=name, kv_eviction_budget_tokens=2048)
         assert config.kvcache_dtype == canonical
-    with pytest.raises(AssertionError, match="8-bit"):
-        Config(model, kvcache_dtype="fp16", kv_eviction_budget_tokens=2048)
 
 
 def test_config_accepts_cuda_attention_backend_with_int8_kv():
-    """T13a：attention_backend 允许 "cuda"，默认仍是 "triton"。"""
+    """T13a：attention_backend 允许显式 "cuda"，也允许显式 "triton"。
+
+    默认值不在这里断言：`operator_backend` 默认 "cutlass" 时
+    `attention_backend` 解析为 "cuda"，见
+    `tests/quantization/test_quant_dispatch.py` 的 operator_backend 系列用例。
+    """
     from myvllm.config import Config
 
     model = local_model_or_skip()
     config = Config(model, kvcache_dtype="int8", attention_backend="cuda")
     assert config.attention_backend == "cuda"
-    assert Config(model).attention_backend == "triton"
+    assert Config(model, attention_backend="triton").attention_backend == "triton"
 
 
 def test_config_accepts_cuda_attention_backend_with_fp16_kv():
-    """原精度 CUDA store/prefill/decode 已接线；默认值仍保持 Triton。"""
+    """原精度 CUDA store/prefill/decode 已接线，可显式选择。"""
     from myvllm.config import Config
 
     model = local_model_or_skip()

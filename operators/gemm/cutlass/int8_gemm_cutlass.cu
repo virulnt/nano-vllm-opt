@@ -1,5 +1,5 @@
 // W8A8 INT8 GEMM 的 CUTLASS backend：tensor core (IMMA) mma + epilogue visitor tree (EVT)
-// 融合两侧反量化。与 operators/gemm/cuda（手写 PTX/dp4a 阶梯）是同一数学契约的平级
+// 融合两侧反量化。与 operators/gemm/cuda（手写 dp4a blocktiling）是同一数学契约的平级
 // 对照，不是彼此的优化版本。
 //
 // 数据契约与 operators/gemm/pytorch/baseline.py 的 oracle 同口径：
@@ -12,7 +12,7 @@
 //
 // B 的 [N, K] 行主序存储与「K x N 列主序」逐字节等价（offset(n,k) = n*K + k =
 // offset(k,n)），所以喂给 CUTLASS 的 LayoutB 直接是 ColumnMajor，不需要任何转置或
-// 预重排——这与 cuda/ 阶梯"隐式转置"的动机一致，只是这里由 CUTLASS 的 GEMM 类型系统
+// 预重排——这与 cuda/ backend "隐式转置"的动机一致，只是这里由 CUTLASS 的 GEMM 类型系统
 // 表达，不是手写指针算术。
 //
 // Epilogue 用 CUTLASS 2.x 的 EVT（Sm80EVT，epilogue/threadblock/fusion/visitors.hpp）
@@ -37,17 +37,25 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/types.h>
 
+#include <iterator>
+#include <limits>
+#include <string>
+
 namespace nano_gemm_cutlass {
 
 using namespace cute;
 
-/// \brief 某个输出 dtype 的完整 CUTLASS EVT GEMM 类型组装。
+/// \brief 某个输出 dtype + tile 形状的完整 CUTLASS EVT GEMM 类型组装。
 /// \tparam ElementOutput_ 输出浮点类型，cutlass::half_t 或 cutlass::bfloat16_t。
+/// \tparam TileShape_ threadblock tile (BM, BN, BK)。
+/// \tparam WarpShape_ warp tile，必须整除 TileShape_。
+/// \tparam kStages_ 主循环软件流水级数。
 ///
-/// Threadblock/Warp/Instruction tile 取自 CUTLASS 自带的 sm80 s8 tensorop 单测配置
-/// （test/unit/gemm/device/gemm_s8t_s8n_f16t_tensor_op_s32_sm80.cu），未针对 Ada
-/// 重新调参不属于本实现；此版本只承诺数学正确性。
-template <typename ElementOutput_>
+/// 合法的 (TileShape, WarpShape, kStages) 组合由 dispatch_tile 的四个 tile id 枚举，
+/// 其中参与自动分档的两档见 kTileTable 及其上方的实测依据。
+/// Instruction tile 与 EVT 组装取自 CUTLASS 自带的 sm80 s8 tensorop 单测配置
+/// （test/unit/gemm/device/gemm_s8t_s8n_f16t_tensor_op_s32_sm80.cu）。
+template <typename ElementOutput_, typename TileShape_, typename WarpShape_, int kStages_>
 struct Int8GemmEvt {
     using ElementA = int8_t;
     using LayoutA = cutlass::layout::RowMajor;
@@ -60,11 +68,16 @@ struct Int8GemmEvt {
 
     using ArchTag = cutlass::arch::Sm80;
     using OperatorClass = cutlass::arch::OpClassTensorOp;
-    using ThreadblockShape = cutlass::gemm::GemmShape<128, 128, 64>;
-    using WarpShape = cutlass::gemm::GemmShape<64, 64, 64>;
+    using ThreadblockShape = TileShape_;
+    using WarpShape = WarpShape_;
     using InstructionShape = cutlass::gemm::GemmShape<16, 8, 32>;
 
-    static constexpr int kStages = 3;
+    static constexpr int kStages = kStages_;
+    // 本机 sm_89 每 block 可选用共享内存上限 101376 字节；超限时 CUTLASS 的
+    // initialize() 会返回非 kSuccess，由 run_int8_gemm 的 TORCH_CHECK 显式报错，
+    // 不做静默降级。这里的静态断言把该错误提前到编译期。
+    static_assert(kStages * (TileShape_::kM + TileShape_::kN) * TileShape_::kK <= 101376,
+                  "threadblock tile 的共享内存需求超过 sm_89 每 block 上限");
     static constexpr int kAlignmentA = 128 / cutlass::sizeof_bits<ElementA>::value;
     static constexpr int kAlignmentB = 128 / cutlass::sizeof_bits<ElementB>::value;
     static constexpr int kAlignmentC = 128 / cutlass::sizeof_bits<ElementOutput>::value;
@@ -113,11 +126,11 @@ struct Int8GemmEvt {
     using Op = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 };
 
-template <typename ElementOutput>
+template <typename ElementOutput, typename TileShape, typename WarpShape, int kStages>
 void run_int8_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
                    const at::Tensor& b_scale, at::Tensor& c, int M, int N, int K,
                    cudaStream_t stream) {
-    using G = Int8GemmEvt<ElementOutput>;
+    using G = Int8GemmEvt<ElementOutput, TileShape, WarpShape, kStages>;
     using Op = typename G::Op;
 
     cutlass::gemm::GemmCoord problem_size(M, N, K);
@@ -171,6 +184,82 @@ void run_int8_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a
                 "operators.gemm.cutlass: run 失败, status=", cutlass::cutlassGetStatusString(status));
 }
 
+// tile 分档。四组配置都是同一 EVT kernel 的不同模板实例，数值口径完全一致
+// （int32 累加精确、与顺序无关），不是精度或语义不同的路径。
+//
+// 分档解决的是 CTA 数不足：wide 的 BN=128 让 N=2560 的层只发 20 个 CTA，
+// 56 个 SM 里 36 个空转。实测固定 K=4096、M=1、冷 L2 扫 N，有效带宽随 CTA 数
+// 从 157 GB/s（20 CTA）单调升到 319 GB/s（112 CTA），CTA >= 56 后与 Triton
+// 收敛到 5% 以内。小 M 档把 BN 降到 64 使 CTA 翻倍，并用 5 级流水提高单 CTA 的
+// 访存并行度。
+//
+// 表里只有两档，是 data/gemm_backend_cold_tiles.json 的实测结论，不是 BM 边界的
+// 推断（Qwen3-4B 四个 Linear 形状、冷 L2、中位数 / 50 次重复、四层合计 us）：
+//
+//   M      m16     m32     m64    wide    triton
+//     1  317.6   320.4   320.5   388.7     315.9
+//    17  331.2   320.8   321.5   385.1     319.1
+//    33  365.3   340.7   323.5   388.0     321.5
+//   128  553.8   405.8   357.0   401.1     358.2
+//   512 1752.5  1111.5   759.3   517.0     823.1
+//
+// - m32 全程不优于 m64 超过 0.3%（M=17 时 320.8 vs 321.5），按 5% 合并判据去表；
+// - m16 只在 M <= 16 领先 m64 约 1~2%（M=1 时 317.6 vs 320.5），同样低于 5%，
+//   也去表 —— 收益来自 BN=64 与 5 级流水，不是更小的 BM；
+// - m64 与 wide 的交叉点在 M=128 与 129 之间：M=128 时 m64 领先 10%（357.0 vs
+//   401.1），M=129 起 N=6144/19456 两层转而偏好 wide（qkv 65.5 vs 58.1 us），
+//   四层合计两者进入 ±5% 的平局区，M>=352 后 wide 明显更优。故 max_m 取 128。
+// 两个被合并的 tile 仍作为显式 tile id 保留，供 tests/benchmarks/gemm_backend.py
+// 复现上表与回归 tile 间的逐位等价，只是不再参与自动分档。
+//
+// 这是 RTX 4070 SUPER（sm_89, 56 SM, 48 MB L2, 504 GB/s）上 Qwen3-4B 四个
+// Linear 形状的测量结果，换硬件或换形状族需要重测。
+// split-K 不在候选内：Sm80 EVT 同时拒绝 SplitKParallel 与 SplitKSerial
+// （见 cutlass/gemm/kernel/gemm_universal_with_visitor.h 的两条 assert）。
+struct TileEntry {
+    const char* id;
+    int max_m;  // 含；wide 用 INT_MAX 兜底
+};
+
+constexpr TileEntry kTileTable[] = {
+    {"m64", 128},
+    {"wide", std::numeric_limits<int>::max()},
+};
+
+/// \brief 返回 M 在自动分档下选中的 tile id；Python 侧 select_tile 与 kernel 分派同源。
+const char* select_tile_for_m(int m) {
+    for (const auto& entry : kTileTable) {
+        if (m <= entry.max_m) {
+            return entry.id;
+        }
+    }
+    return kTileTable[std::size(kTileTable) - 1].id;  // 理论不可达，M <= INT_MAX
+}
+
+/// \brief 按 tile id 展开到对应的 run_int8_gemm 模板实例，非法 id 显式报错。
+template <typename ElementOutput>
+void dispatch_tile(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
+                   const at::Tensor& b_scale, at::Tensor& c, int M, int N, int K,
+                   const std::string& tile, cudaStream_t stream) {
+    using cutlass::gemm::GemmShape;
+    if (tile == "m16") {
+        run_int8_gemm<ElementOutput, GemmShape<16, 64, 128>, GemmShape<16, 64, 64>, 5>(
+            a, b, a_scale, b_scale, c, M, N, K, stream);
+    } else if (tile == "m32") {
+        run_int8_gemm<ElementOutput, GemmShape<32, 64, 128>, GemmShape<32, 64, 64>, 5>(
+            a, b, a_scale, b_scale, c, M, N, K, stream);
+    } else if (tile == "m64") {
+        run_int8_gemm<ElementOutput, GemmShape<64, 64, 128>, GemmShape<32, 64, 64>, 5>(
+            a, b, a_scale, b_scale, c, M, N, K, stream);
+    } else if (tile == "wide") {
+        run_int8_gemm<ElementOutput, GemmShape<128, 128, 64>, GemmShape<64, 64, 64>, 3>(
+            a, b, a_scale, b_scale, c, M, N, K, stream);
+    } else {
+        TORCH_CHECK(false, "operators.gemm.cutlass: 未知的 tile id ", tile,
+                    "，合法值为 m16/m32/m64/wide 或空串（按 M 自动分档）");
+    }
+}
+
 void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
                   const at::Tensor& b_scale) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda(), "a/b must be on CUDA");
@@ -202,14 +291,17 @@ void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_
 /// \param a_scale [M] float32，per-token 激活 scale。
 /// \param b_scale [N] float32，per-channel 权重 scale。
 /// \param out_dtype 输出浮点类型，须为 fp16 或 bf16。
+/// \param tile 显式 threadblock tile id（"m16"/"m32"/"m64"/"wide"），空串表示按 M
+///        自动分档。四档数值口径完全一致，只影响性能。
 /// \return [M, N] 的 out_dtype 张量。
 ///
-/// 全程在当前 CUDA stream 上执行，无 host 同步，可被 CUDA graph 捕获。K 非 16 字节
-/// 对齐（int8 下即非 16 元素对齐）或 M/N/K 过小以至排不满一个 threadblock tile 时，
-/// `can_implement` 会失败并转成 `TORCH_CHECK` 报错，不做静默 fallback。
+/// 全程在当前 CUDA stream 上执行，无 host 同步，可被 CUDA graph 捕获（tile 选择是
+/// host 侧 M 的确定性函数，capture 期间 M 固定）。K 非 16 字节对齐（int8 下即非 16
+/// 元素对齐）或 M/N/K 过小以至排不满一个 threadblock tile 时，`can_implement` 会失败
+/// 并转成 `TORCH_CHECK` 报错，不做静默 fallback。
 at::Tensor int8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
                              const at::Tensor& a_scale, const at::Tensor& b_scale,
-                             at::ScalarType out_dtype) {
+                             at::ScalarType out_dtype, const std::string& tile) {
     const at::cuda::CUDAGuard guard(a.device());
     check_inputs(a, b, a_scale, b_scale);
     TORCH_CHECK(out_dtype == at::kHalf || out_dtype == at::kBFloat16,
@@ -224,11 +316,12 @@ at::Tensor int8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
         return c;
     }
 
+    const std::string resolved = tile.empty() ? select_tile_for_m(M) : tile;
     auto stream = at::cuda::getCurrentCUDAStream();
     if (out_dtype == at::kHalf) {
-        run_int8_gemm<cutlass::half_t>(a, b, a_scale, b_scale, c, M, N, K, stream);
+        dispatch_tile<cutlass::half_t>(a, b, a_scale, b_scale, c, M, N, K, resolved, stream);
     } else {
-        run_int8_gemm<cutlass::bfloat16_t>(a, b, a_scale, b_scale, c, M, N, K, stream);
+        dispatch_tile<cutlass::bfloat16_t>(a, b, a_scale, b_scale, c, M, N, K, resolved, stream);
     }
     return c;
 }
@@ -244,12 +337,17 @@ namespace nano_gemm_cutlass {
 
 at::Tensor int8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
                              const at::Tensor& a_scale, const at::Tensor& b_scale,
-                             at::ScalarType out_dtype);
+                             at::ScalarType out_dtype, const std::string& tile);
+
+const char* select_tile_for_m(int m);
 
 }  // namespace nano_gemm_cutlass
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.gemm CUTLASS backend (INT8 W8A8, EVT epilogue)";
     m.def("int8_gemm", &nano_gemm_cutlass::int8_gemm_cutlass, py::arg("a"), py::arg("b"),
-          py::arg("a_scale"), py::arg("b_scale"), py::arg("out_dtype"));
+          py::arg("a_scale"), py::arg("b_scale"), py::arg("out_dtype"),
+          py::arg("tile") = std::string());
+    m.def("select_tile", [](int m) { return std::string(nano_gemm_cutlass::select_tile_for_m(m)); },
+          py::arg("m"));
 }

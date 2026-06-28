@@ -24,6 +24,8 @@ _QUANT_MODE: str | None = None
 _W8A8_PATH_METRICS: torch.Tensor | None = None
 _W8A8_PRODUCER_FUSION = True
 _W8A8_INT8_PRODUCER_BACKEND = "triton"
+_W8A8_FP8_PRODUCER_BACKEND = "triton"
+_W8A8_INT8_GEMM_BACKEND = "triton"
 _W8A8_FP8_GEMM_BACKEND = "auto_probe"
 
 # quant_mode 字符串 -> 执行方案。"int8" 是在线对照路径，"w8a8_int8"/"w8a8_fp8" 是
@@ -76,10 +78,38 @@ def get_w8a8_int8_producer_backend() -> str:
     return _W8A8_INT8_PRODUCER_BACKEND
 
 
+def set_w8a8_fp8_producer_backend(backend: str) -> None:
+    """设置后续构造 W8A8_FP8 producer-fused 层的显式后端。"""
+    global _W8A8_FP8_PRODUCER_BACKEND
+    if backend not in ("triton", "cuda"):
+        raise ValueError("W8A8 FP8 producer backend 必须是 'triton' 或 'cuda'")
+    _W8A8_FP8_PRODUCER_BACKEND = backend
+
+
+def get_w8a8_fp8_producer_backend() -> str:
+    """返回构造期捕获的 W8A8_FP8 producer backend。"""
+    return _W8A8_FP8_PRODUCER_BACKEND
+
+
+def set_w8a8_int8_gemm_backend(backend: str) -> None:
+    """设置后续构造 W8A8_INT8 层使用的 GEMM 后端（见 myvllm/quant/backend.py）。"""
+    global _W8A8_INT8_GEMM_BACKEND
+    if backend not in ("triton", "cuda", "cutlass"):
+        raise ValueError(
+            "W8A8 INT8 GEMM backend 必须是 'triton'、'cuda' 或 'cutlass'"
+        )
+    _W8A8_INT8_GEMM_BACKEND = backend
+
+
+def get_w8a8_int8_gemm_backend() -> str:
+    """返回构造期捕获的 W8A8_INT8 GEMM backend。"""
+    return _W8A8_INT8_GEMM_BACKEND
+
+
 def set_w8a8_fp8_gemm_backend(mode: str) -> None:
     """设置后续构造 W8A8_FP8 层使用的 GEMM 后端（见 myvllm/quant/backend.py）。"""
     global _W8A8_FP8_GEMM_BACKEND
-    assert mode in ("auto_probe", "scaled_mm", "triton_epilogue")
+    assert mode in ("auto_probe", "scaled_mm", "triton_epilogue", "cutlass", "cuda")
     _W8A8_FP8_GEMM_BACKEND = mode
 
 
@@ -136,7 +166,7 @@ class LinearBase(nn.Module):
         if self.quantized:
             if self.offline_w8a8:
                 assert self.tp_size == 1, "compressed-tensors W8A8 当前仅支持 tp=1"
-            # 按后端解析，不在模块 import 期硬绑定 kernel（spec §7）：只有真正构造
+            # 按后端解析，不在模块 import 期硬绑定 kernel：只有真正构造
             # 量化层时才 import 对应 operators 实现；GEMM 后端本身不可用（如显式指定
             # 了未实现的方案组合，见 backend.py）会在这里立即显式报错，不做静默回退。
             self._gemm = resolve_linear_backend(
@@ -145,6 +175,7 @@ class LinearBase(nn.Module):
                 k=input_size,
                 output_dtype=self.output_dtype,
                 fp8_gemm_backend=_W8A8_FP8_GEMM_BACKEND,
+                int8_gemm_backend=_W8A8_INT8_GEMM_BACKEND,
             )
             weight_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
             self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=weight_dtype), requires_grad=False)
@@ -182,8 +213,8 @@ class LinearBase(nn.Module):
         expected_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
         if x_q.dtype != expected_dtype:
             raise TypeError(f"x_q 必须是 {expected_dtype}，实际为 {x_q.dtype}")
-        # 激活 scale 的运行时 ABI 恒为 FP32，与执行方案无关（spec §4：产物侧 scale
-        # dtype 可以是任意浮点，但运行时统一归一化到 FP32，这是我们守的边界）。
+        # 激活 scale 的运行时 ABI 恒为 FP32，与执行方案无关：产物侧 scale dtype
+        # 可以是任意浮点，但运行时统一归一化到 FP32，这是我们守的边界。
         if x_scale.dtype != torch.float32:
             raise TypeError(f"x_scale 必须是 float32，实际为 {x_scale.dtype}")
         if x_q.ndim != 2:

@@ -2,7 +2,7 @@
 
 payload 是 signed int8，缩放页是每个 (token, kv_head) 一个 float32，没有零点。
 per-token 缩放对 head_dim 是标量，所以这里把它**折叠到点积之后**而不是逐元素乘进
-K/V tile：BM=1、BN=16、D=128 下，K 侧从 BN×D 次乘降到 BN 次乘（spec §2.6）。
+K/V tile：BM=1、BN=16、D=128 下，K 侧从 BN×D 次乘降到 BN 次乘。
 折叠省掉的是乘法，**省不掉** int8→fp32 的逐元素类型转换。
 prefill 侧 BM=128，折叠与逐元素反量化打平，因此不折叠。
 """

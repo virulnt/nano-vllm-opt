@@ -46,16 +46,17 @@ def add_decode_seq(sched, tokens, next_token, max_tokens=1000):
     return seq
 
 
-def test_prefill_commit_rows_cover_all_query_rows_not_verify_output():
+def test_prefill_commits_all_query_rows_independent_of_verify_output():
     sched = make_sched(spec=True, k=3)
     seq = Sequence([1, 2, 3, 4, 5])
     sched.add(seq)
     seqs, _ = sched.schedule()
     query_rows = seq.num_scheduled_tokens
 
-    commit_rows = sched.postprocess_speculative(seqs, [[]])
+    result = sched.postprocess_speculative(seqs, [[]])
 
-    assert commit_rows == {seq.seq_id: query_rows}
+    assert result is None
+    assert seq.num_cached_tokens == query_rows
 
 
 def test_schedule_stages_draft_when_repetition():
@@ -77,8 +78,7 @@ def test_postprocess_partial_accept_kv_invariant():
     assert d >= 1
     # 接受 1 个 draft + 1 纠正（a=1）
     accepted = [seq.draft_tokens[0], 999]
-    commit_rows = sched.postprocess_speculative(seqs, [accepted])
-    assert commit_rows == {seq.seq_id: len(accepted)}
+    assert sched.postprocess_speculative(seqs, [accepted]) is None
     assert seq.num_tokens == seq.num_cached_tokens + 1          # 不变量
     assert seq.num_cached_tokens == L + len(accepted)           # +2
     assert seq.draft_tokens == []
@@ -106,10 +106,10 @@ def test_max_tokens_truncates_accepted():
     seqs, _ = sched.schedule()                          # decode，stage draft
     d = len(seq.draft_tokens)
     assert d >= 1
-    commit_rows = sched.postprocess_speculative(
+    result = sched.postprocess_speculative(
         seqs, [[9, 8, 7, 6][:d + 1]]
     )  # 想接受多个 → 截断到 max
-    assert commit_rows == {seq.seq_id: 0}               # finished blocks 已释放
+    assert result is None
     assert seq.num_completion_tokens == 2               # 被 max_tokens 截断
     assert seq.token_ids[-1] == 9
     assert seq.is_finished
@@ -174,9 +174,8 @@ def test_eviction_closure_without_draft_may_defer_uncached_tail_block():
     assert seq.draft_tokens == []
     assert len(seq.block_table) == 1
 
-    commit_rows = sched.postprocess_speculative(scheduled, [[17]])
+    assert sched.postprocess_speculative(scheduled, [[17]]) is None
 
-    assert commit_rows == {seq.seq_id: 1}
     assert seq.retained_tokens == 17
     assert seq.num_cached_tokens == 16
     assert len(seq.block_table) == 1

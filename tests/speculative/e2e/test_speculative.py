@@ -93,7 +93,6 @@ def test_speculative_eviction_greedy_matches_tokenwise_eviction(
         "kvcache_dtype": kvcache_dtype,
         "kv_eviction_budget_tokens": 64,
         "kv_eviction_recent_window": 0,
-        "kv_eviction_protect_sink": False,
         "kv_eviction_strategy": strategy,
         "gpu_memory_utilization": 0.9,
         "max_model_len": 256,

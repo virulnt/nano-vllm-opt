@@ -6,11 +6,11 @@ tags: [profiling, benchmark, latency, throughput, memory]
 openwiki:
   roles: [operations, testing, workflow]
   change_kinds: [performance, measurement]
-  source_paths: [tests/benchmarks/bench_serving.py, tests/benchmarks/perf_matrix.py, tests/benchmarks/steploop.py, tests/benchmarks/protocol.py]
-  symbols: [run_with_latency, RunLatency, op_serving_cell, op_perf, write_result_document, RunManifest]
-  test_paths: [tests/benchmarks/test_bench_serving.py, tests/benchmarks/test_perf_matrix.py, tests/benchmarks/test_steploop.py, tests/benchmarks/test_protocol.py]
+  source_paths: [tests/benchmarks/bench_serving.py, tests/benchmarks/kv_engine_scan.py, tests/benchmarks/eviction_matrix.py, tests/benchmarks/decode_qkv_fusion.py, tests/benchmarks/steploop.py, tests/benchmarks/protocol.py, tests/benchmarks/subprocess_quant.py]
+  symbols: [run_with_latency, RunLatency, op_serving_cell, op_kv_tier_scan, op_eviction_matrix, write_result_document, RunManifest, WorkerRequest]
+  test_paths: [tests/benchmarks/bench_serving.py, tests/benchmarks/kv_engine_scan.py, tests/benchmarks/eviction_matrix.py, tests/benchmarks/decode_qkv_fusion.py, tests/benchmarks/protocol.py, tests/benchmarks/steploop.py]
   invariants: [算子微基准不能直接外推为端到端收益。, 正式结果必须带运行身份和数据指纹并由端到端测量确认。, TTFT 和 TPOT 属于请求或引擎层观测，不是单 kernel 指标。]
-  validation_commands: [uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_perf_matrix.py tests/benchmarks/test_steploop.py tests/benchmarks/test_protocol.py -q]
+  validation_commands: [uv run pytest tests -q]
 ---
 
 # 算子、引擎与端到端性能分析
@@ -31,11 +31,11 @@ flowchart LR
 
 | 层级 | 应测内容 | 主要入口 | 不能回答的问题 |
 |---|---|---|---|
-| 算子 | kernel latency、有效内存带宽、occupancy、launch/autotune overhead；固定 dtype、shape、layout 和 backend | 各算子族 `test.py` 的计时报告、`tests/benchmarks/kv_*_kernel_bench.py`、`int8_gemv_bandwidth.py`、`fp8_gemm_attribution.py` | 不能回答混合批、prefix hit、抢占后的 TTFT/TPOT，也不能证明真实 consumer 采用该 kernel |
-| 引擎 | batch composition、KV 容量、`Scheduler` 行为、cache hit/eviction、抢占次数、实际 backend 接线 | `tests/benchmarks/perf_matrix.py`、`prefix_ttft.py`、`eviction_*`、`kv_engine_scan.py`；结合[引擎执行](../architecture/engine.md)和[分页 KV](../architecture/kv-cache.md) | 不能仅凭单步归因宣称用户端吞吐或服务 SLO 改善 |
+| 算子 | kernel latency、有效内存带宽、occupancy、launch/autotune overhead；固定 dtype、shape、layout 和 backend | 各算子族 `test.py` 的计时报告；`tests/benchmarks/decode_qkv_fusion.py` 为 Qwen3 decode Q/K 前处理、RoPE 与 KV store 的生产基线/融合路径基准 | 不能回答混合批、prefix hit、抢占后的 TTFT/TPOT，也不能证明真实 consumer 采用该 kernel |
+| 引擎 | batch composition、KV 容量、`Scheduler` 行为、cache hit/eviction、抢占次数、实际 backend 接线 | `tests/benchmarks/kv_engine_scan.py`（KV 三档读写扫描）与 `eviction_matrix.py`（驱逐策略矩阵）；结合[引擎执行](../architecture/engine.md)和[分页 KV](../architecture/kv-cache.md) | 不能仅凭单步归因宣称用户端吞吐或服务 SLO 改善 |
 | 端到端 | TTFT、ITL/TPOT、输出吞吐、峰值 GPU 显存、成功并发与失败边界 | `tests/benchmarks/bench_serving.py`；其 `op_serving_cell()` 每格独立进程构建 `LLM` | 不能脱离数据、模型工件、warmup、重复次数和质量门禁跨报告比较 |
 
-`bench_serving.py` 的并发阶梯同时记录 KV bytes/token、池容量、最大 forward 序列数和 preemption，因此“请求完成”不自动等于“同时驻留”。`perf_matrix.py` 按上下文长度和量化组合记录容量、峰值显存、TTFT 与稳态 TPOT；失败状态区分真实 CUDA OOM 与调度容量断言，不能全部渲染成 OOM。
+`bench_serving.py` 的并发阶梯同时记录 KV bytes/token、池容量、最大 forward 序列数和 preemption，因此“请求完成”不自动等于“同时驻留”。`kv_engine_scan.py` 在固定 W8A8 权重下比较 FP16、物化临时 FP16 的 dequant 对照和融合 INT8 KV 三档；`eviction_matrix.py` 用子进程分别运行 full、sliding、sink_recent、paged 四种策略。二者均保留 CUDA OOM 与调度容量断言的区别，不能全部渲染成 OOM。
 
 ## 延迟与吞吐定义
 
@@ -57,18 +57,21 @@ W8A8 eager 基准必须先由 `warmup_shapes()` 覆盖实际 prefill M 和 `1..b
 
 ## 变更导航与最小验证
 
-- 改延迟记账：从 `SeqRecorder.observe()`、`SeqRecorder.finalize()`、`RunLatency.summary()` 开始；聚焦 `tests/benchmarks/test_steploop.py`。
-- 改端到端 serving 指标或并发格：从 `op_serving_cell()`、`_ServingProbe`、`format_serving_table()` 开始；聚焦 `test_bench_serving.py`。
-- 改上下文/量化矩阵：从 `op_perf()`、`format_matrix()`、`format_budget_audit()` 开始；聚焦 `test_perf_matrix.py` 与 `test_kv_budget.py`。
-- 改结果 schema 或正式身份：从 `write_result_document()`、`RunManifest` 开始；聚焦 `test_protocol.py`。不要手改派生 Markdown。
+- 改延迟记账：从 `SeqRecorder.observe()`、`SeqRecorder.finalize()`、`RunLatency.summary()` 开始；实现位于 `tests/benchmarks/steploop.py`。
+- 改端到端 serving 指标或并发格：从 `op_serving_cell()`、`_ServingProbe`、`format_serving_table()` 开始；实现位于 `bench_serving.py`。
+- 改 KV 引擎归因：三档 KV 读写扫描从 `op_kv_tier_scan()`、`TIERS` 与 `warmup_shapes()` 开始；驱逐比较从 `op_eviction_matrix()`、`MODES` 与 `_BlockUsageProbe` 开始。两者通过 `subprocess_quant.WorkerRequest` 显式分派，原因是一个进程只能构建一个引擎实例。
+- 改 Q/K 融合基准：从 `decode_qkv_fusion.make_baseline_case()` 与其生产 baseline/融合路径开始；其固定 Qwen3-4B 几何和量化误差阈值只适用于该基准。
+- 改结果 schema 或正式身份：从 `write_result_document()`、`RunManifest` 开始；不要手改派生 Markdown。
 
 ```bash
-# CPU：指标、表格、失败语义和 manifest 协议
-uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_perf_matrix.py tests/benchmarks/test_steploop.py tests/benchmarks/test_protocol.py -q
+# 静态/CPU 回归：本次精简后 benchmarks 没有独立 test_*.py；运行全套测试以覆盖现存测试资产
+uv run pytest tests -q
 
-# 条件性 GPU/模型：按目标入口的 --help 选择矩阵并显式给出结果路径
+# 条件性 GPU/模型：先查看保留旗舰入口的参数，再显式给出结果路径
 uv run python -m tests.benchmarks.bench_serving --help
-uv run python -m tests.benchmarks.perf_matrix --help
+uv run python -m tests.benchmarks.kv_engine_scan --help
+uv run python -m tests.benchmarks.eviction_matrix --help
+uv run python -m tests.benchmarks.decode_qkv_fusion --help
 ```
 
-不要默认执行整个 `tests/benchmarks`：其中包含模型、GPU、长上下文和多进程实验。只有当性能声明跨越相应层级时，才运行对应的算子基准、引擎归因格和端到端确认，并把结构化结果及 manifest 纳入 `results/`。
+不要默认执行模型、GPU、长上下文或多进程实验：这些旗舰入口不是普通单元测试。只有当性能声明跨越相应层级时，才运行对应的算子基准、引擎归因格和端到端确认，并把结构化结果及 manifest 纳入 `results/`。

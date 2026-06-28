@@ -112,6 +112,28 @@ def test_cuda_store_fp8_matches_independent_oracle(dtype, head_dim):
         _assert_fp8_payload_contract(actual_payload, expected_payload)
 
 
+@pytest.mark.parametrize("backend", ["pytorch", "triton", "cuda"])
+@pytest.mark.parametrize("layer_id", [0, 1])
+def test_fp8_score_saturates_when_finite_ratio_exceeds_fp32(backend, layer_id):
+    key = torch.zeros(1, 1, 128, dtype=torch.bfloat16, device="cuda")
+    value = torch.full_like(key, torch.finfo(torch.bfloat16).max)
+    slots = torch.tensor([3], dtype=torch.int32, device="cuda")
+    cache = _make_cache(block_size=16, heads=1, head_dim=128)
+    maximum = torch.finfo(torch.float32).max
+    initial = maximum * 0.75 if layer_id else -3.0
+    score = torch.full(cache[0].shape[:-1], initial, dtype=torch.float32, device="cuda")
+    stores = {
+        "pytorch": scatter_fp8_reference,
+        "triton": quantize_and_scatter_per_token_head,
+        "cuda": store_fp8,
+    }
+
+    stores[backend](key, value, slots, *cache, score_sum=score, layer_id=layer_id)
+
+    assert torch.isfinite(score).all()
+    assert score.view(-1, 1)[3, 0].item() == maximum
+
+
 def test_cuda_store_fp8_handles_nonfinite_vectors_and_cudagraph_replay():
     """FP8 CUDA 写侧不得以主机同步拒绝 NaN/Inf，capture/replay 后仍遵守收敛契约。"""
     key = torch.randn(2, 1, 64, dtype=torch.float16, device="cuda")
@@ -142,7 +164,7 @@ def test_cuda_store_fp8_score_sum_matches_independent_oracle():
     slots = torch.tensor([0, 1, 16, 17], dtype=torch.int32, device="cuda")
     actual = _make_cache()
     expected = tuple(tensor.clone() for tensor in actual)
-    actual_score = torch.zeros(4, dtype=torch.float32, device="cuda")
+    actual_score = torch.zeros(actual[0].shape[:-1], dtype=torch.float32, device="cuda")
     expected_score = torch.zeros_like(actual_score)
     scatter_fp8_reference(key, value, slots, *expected, score_sum=expected_score)
     store_fp8(key, value, slots, *actual, score_sum=actual_score)
@@ -150,29 +172,115 @@ def test_cuda_store_fp8_score_sum_matches_independent_oracle():
 
 
 @pytest.mark.parametrize("backend", ["pytorch", "triton", "cuda"])
-def test_fp8_query_score_target_matches_independent_oracle(backend):
+def test_fp8_token_head_score_overwrite_matches_independent_oracle(backend):
     torch.manual_seed(229)
     key = torch.randn(4, 2, 64, dtype=torch.bfloat16, device="cuda")
     value = torch.randn_like(key)
     value[2, 1, 0] = float("inf")
     slots = torch.tensor([0, -1, 16, 17], dtype=torch.int32, device="cuda")
     cache = _make_cache()
-    actual = torch.zeros(4, dtype=torch.float32, device="cuda")
+    actual = torch.full(cache[0].shape[:-1], -3.0, dtype=torch.float32, device="cuda")
     stores = {
         "pytorch": scatter_fp8_reference,
         "triton": quantize_and_scatter_per_token_head,
         "cuda": store_fp8,
     }
 
-    stores[backend](
-        key, value, slots, *cache, score_target=actual, by_query=True
-    )
+    stores[backend](key, value, slots, *cache, score_sum=actual, layer_id=0)
 
     finite = torch.isfinite(key).all(-1) & torch.isfinite(value).all(-1)
     ratio = value.float().norm(dim=-1) / (key.float().norm(dim=-1) + 1e-6)
-    expected = torch.where(finite, ratio, torch.zeros_like(ratio)).sum(-1)
-    expected[slots == -1] = 0
+    ratio = torch.where(finite, ratio, torch.zeros_like(ratio))
+    expected = torch.full_like(actual, -3.0)
+    valid = slots != -1
+    expected.view(-1, 2)[slots[valid].long()] = ratio[valid]
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("backend", ["pytorch", "triton", "cuda"])
+def test_fp8_different_layers_accumulate_against_float64_oracle(backend):
+    torch.manual_seed(303)
+    slots = torch.tensor([2, 19, 7], dtype=torch.int32, device="cuda")
+    layers = [
+        (
+            torch.randn(3, 2, 64, dtype=torch.bfloat16, device="cuda"),
+            torch.randn(3, 2, 64, dtype=torch.bfloat16, device="cuda"),
+        )
+        for _ in range(2)
+    ]
+    cache = _make_cache(block_size=16)
+    actual = torch.full(cache[0].shape[:-1], -5.0, dtype=torch.float32, device="cuda")
+    stores = {
+        "pytorch": scatter_fp8_reference,
+        "triton": quantize_and_scatter_per_token_head,
+        "cuda": store_fp8,
+    }
+    for layer_id, (key, value) in enumerate(layers):
+        stores[backend](
+            key, value, slots, *cache, score_sum=actual, layer_id=layer_id
+        )
+
+    expected = torch.full_like(actual, -5.0)
+    contribution = sum(
+        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
+        for key, value in layers
+    ).float()
+    expected.view(-1, 2)[slots.long()] = contribution
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("backend", ["pytorch", "triton", "cuda"])
+@pytest.mark.parametrize("layer_id", [0, 1])
+def test_fp8_finite_bf16_extrema_produce_finite_stable_score(backend, layer_id):
+    limit = torch.finfo(torch.bfloat16).max
+    key = torch.full((1, 1, 128), limit, dtype=torch.bfloat16, device="cuda")
+    value = key.clone()
+    slots = torch.tensor([3], dtype=torch.int32, device="cuda")
+    cache = _make_cache(block_size=16, heads=1, head_dim=128)
+    initial = 0.0 if layer_id == 0 else 2.0
+    score = torch.full(cache[0].shape[:-1], initial, dtype=torch.float32, device="cuda")
+    stores = {
+        "pytorch": scatter_fp8_reference,
+        "triton": quantize_and_scatter_per_token_head,
+        "cuda": store_fp8,
+    }
+
+    stores[backend](key, value, slots, *cache, score_sum=score, layer_id=layer_id)
+
+    assert torch.isfinite(score).all()
+    assert score.view(-1, 1)[3, 0].item() == pytest.approx(initial + 1.0)
+
+
+@pytest.mark.parametrize("backend", ["pytorch", "triton", "cuda"])
+@pytest.mark.parametrize(
+    ("key_val", "value_val"),
+    [(1e-38, 1.0), (1e-20, 1e20), (0.0, 1.0)],
+    ids=["tiny_key_normal_value", "tiny_key_huge_value", "zero_key"],
+)
+def test_fp8_small_key_absmax_produces_finite_stable_score(backend, key_val, value_val):
+    """极小 key_absmax 不得让分数溢出成 inf（对照 test_int8 同名用例，见其 docstring）。
+
+    分数计算发生在 FP8 量化之前的原精度 K/V 上，与 payload 精度无关，因此
+    直接复用 float64 norm 比值作为独立 oracle，不牵涉 FP8 舍入容差。
+    """
+    key = torch.full((1, 1, 128), key_val, dtype=torch.bfloat16, device="cuda")
+    value = torch.full((1, 1, 128), value_val, dtype=torch.bfloat16, device="cuda")
+    slots = torch.tensor([3], dtype=torch.int32, device="cuda")
+    cache = _make_cache(block_size=16, heads=1, head_dim=128)
+    score = torch.zeros(cache[0].shape[:-1], dtype=torch.float32, device="cuda")
+    stores = {
+        "pytorch": scatter_fp8_reference,
+        "triton": quantize_and_scatter_per_token_head,
+        "cuda": store_fp8,
+    }
+
+    stores[backend](key, value, slots, *cache, score_sum=score, layer_id=0)
+
+    expected = (
+        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
+    ).item()
+    assert torch.isfinite(score).all()
+    assert score.view(-1, 1)[3, 0].item() == pytest.approx(expected, rel=1e-4)
 
 
 def test_quantize_and_scatter_fp8_supports_eviction_score_sidecar():
@@ -182,7 +290,7 @@ def test_quantize_and_scatter_fp8_supports_eviction_score_sidecar():
     slots = torch.tensor([0, 1, 16, 17], dtype=torch.int32, device="cuda")
     actual = _make_cache()
     expected = tuple(tensor.clone() for tensor in actual)
-    actual_score = torch.zeros(4, dtype=torch.float32, device="cuda")
+    actual_score = torch.zeros(actual[0].shape[:-1], dtype=torch.float32, device="cuda")
     expected_score = torch.zeros_like(actual_score)
 
     scatter_fp8_reference(key, value, slots, *expected, score_sum=expected_score)

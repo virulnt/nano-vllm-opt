@@ -1,8 +1,8 @@
 {
-  "updatedAt": "2026-08-21T11:53:49.538Z",
+  "updatedAt": "2026-08-27T03:43:27.075Z",
   "command": "update",
-  "gitHead": "7bdb0303e5d8cc79a8f9772869530fb527c99653",
-  "model": "gpt-5.6-sol",
+  "gitHead": "71264cae1f3a248af57ec910ba30cd86ed6ae597",
+  "model": "gpt-5.6-terra",
   "status": "complete",
   "language": "zh-CN"
 }

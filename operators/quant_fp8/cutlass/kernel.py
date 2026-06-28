@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-__all__ = ["fp8_gemm", "load_extension"]
+__all__ = ["fp8_gemm", "select_tile", "load_extension"]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
 _CUTLASS_INCLUDE = Path(__file__).resolve().parents[3] / "third_party" / "cutlass" / "include"
@@ -72,6 +72,7 @@ def fp8_gemm(
     a_scale: torch.Tensor,
     b_scale: torch.Tensor,
     out_dtype: torch.dtype = torch.bfloat16,
+    tile: str | None = None,
 ) -> torch.Tensor:
     """计算 ``(a @ b.T) * a_scale[:, None] * b_scale[None, :]``。
 
@@ -81,11 +82,20 @@ def fp8_gemm(
         a_scale: ``[M]`` CUDA FP32 per-token scale。
         b_scale: ``[N]`` CUDA FP32 per-output-channel scale。
         out_dtype: ``torch.float16`` 或 ``torch.bfloat16``。
+        tile: 显式 threadblock tile id（``"m16"``/``"m32"``/``"wide"``）。``None``
+            表示按 M 自动分档，是生产路径。三档共用同一 FP32 累加与 EVT epilogue，
+            只有分块不同；FP32 累加不满足结合律，换 tile 会改变最低位。
 
     Returns:
         ``[M, N]`` 的 CUDA 输出。
 
     Raises:
-        RuntimeError: 输入、设备或 CUTLASS SM89 tile 对齐约束不满足。
+        RuntimeError: tile id 非法，或输入、设备、CUTLASS SM89 tile 对齐约束不满足；
+            不做静默 fallback 到其他 tile 或其他 backend。
     """
-    return load_extension().fp8_gemm(a, b, a_scale, b_scale, out_dtype)
+    return load_extension().fp8_gemm(a, b, a_scale, b_scale, out_dtype, tile or "")
+
+
+def select_tile(m: int) -> str:
+    """返回 M 在自动分档下选中的 tile id；与 kernel 内部分派同源。"""
+    return load_extension().select_tile(int(m))
