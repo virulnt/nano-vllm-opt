@@ -18,10 +18,10 @@ tags: [overview, navigation, qwen3]
 - [正式 W8A8](quantization/w8a8.md)：唯一 compressed-tensors 工件、loader、Linear、fusion/profile。
 - [其他量化路径](quantization/other-paths.md)：在线 INT8、W4A16 与 RTN/SmoothQuant oracle 边界。
 - [模型与层](model/layers.md)：Qwen3/Llama registry、TP Linear、attention、模型扩展。
-- [算子](kernels/operators.md)：Triton attention/fused quant、KV、INT8 GEMM 与 W4A16。
+- [算子](operators/overview.md)：Triton attention/fused quant、KV、INT8 GEMM 与 W4A16。
 - [异步引擎](engine/async.md)、[投机解码](engine/speculative.md)、[PD 原型](engine/pd.md)：三种独立状态所有权和支持面。
 - [HTTP 服务](interfaces/server.md)：OpenAI 风格 endpoint、SSE、错误契约。
-- [质量评测](operations/evaluation.md) 与 [性能实验](operations/benchmarks.md)：口径、复现和结果解释。
+- [质量评测](profiling/evaluation.md) 与 [性能实验](profiling/benchmarks.md)：口径、复现和结果解释。
 
 ## 任务路由
 
@@ -30,11 +30,11 @@ tags: [overview, navigation, qwen3]
 | 调度或 mixed batch | [引擎执行](architecture/engine.md) | `Scheduler.schedule`、`postprocess` | `tests/engine/test_scheduler.py`、`test_mixed_prefill.py` | `uv run pytest tests/engine/test_scheduler.py tests/engine/test_mixed_prefill.py -q` |
 | KV layout、INT8 写读或驱逐 | [分页 KV Cache](architecture/kv-cache.md) | `build_kv_cache`、`CudaInt8KVBackend`、`BlockManager.evict` | `tests/engine/kv_cache/`、`tests/kernels/test_store_kvcache_int8.py` | `uv run pytest tests/engine/kv_cache tests/kernels/test_store_kvcache_int8.py -q` |
 | W8A8 loader/fusion | [正式 W8A8](quantization/w8a8.md) | `inspect_quant_artifact`、`load_model`、`LinearBase` | `test_w8a8_loader.py`、`test_quant_dispatch.py` | `uv run pytest tests/quantization/test_w8a8_loader.py tests/quantization/test_quant_dispatch.py -q` |
-| attention 或 fused quant kernel | [算子](kernels/operators.md) | `operators.attention.triton`、`operators.fused_quant.triton` | `tests/kernels/test_paged_prefill_int8.py`、`test_fused_activation_quant.py` | `uv run python operators/attention/test.py --backends pytorch,triton` |
+| attention 或 fused quant kernel | [算子](operators/overview.md) | `operators.mini_flash_attention.triton`、`operators.fused_quant.triton` | `tests/kernels/test_paged_prefill_int8.py`、`test_fused_activation_quant.py` | `uv run python operators/mini_flash_attention/test.py --backends pytorch,triton` |
 | 模型结构或新增 architecture | [模型与层](model/layers.md) | `MODEL_REGISTRY`、模型类、`packed_modules_mapping` | `test_model_runner_spec.py` | `uv run pytest tests/engine/test_model_runner_spec.py -q` |
 | HTTP/流式取消 | [HTTP 服务](interfaces/server.md)、[异步引擎](engine/async.md) | `create_app`、`AsyncLLMEngine.generate` | `test_server_protocol.py`、`test_async_engine.py` | `uv run pytest tests/entrypoints/test_server_protocol.py -q` |
 | 投机或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `NgramProposer`、`rejection_verify`、`PDEngine` | `tests/speculative/`、`tests/distributed/pd/` | `uv run pytest tests/speculative/test_ngram_proposer.py tests/speculative/test_rejection_verify.py -q` |
-| 数值/性能结论 | [质量评测](operations/evaluation.md)、[性能实验](operations/benchmarks.md) | `benchmarks/protocol.py`、`scripts/eval_*` | `tests/evals/`、`tests/benchmarks/` | `uv run pytest tests/evals tests/benchmarks/test_protocol.py -q` |
+| 数值/性能结论 | [质量评测](profiling/evaluation.md)、[性能实验](profiling/benchmarks.md) | `benchmarks/protocol.py`、`scripts/eval_*` | `tests/evals/`、`tests/benchmarks/` | `uv run pytest tests/evals tests/benchmarks/test_protocol.py -q` |
 
 ## 先检查的硬约束
 
