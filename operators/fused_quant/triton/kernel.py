@@ -97,6 +97,55 @@ def _silu_and_mul_quant_kernel(
     )
 
 
+@triton.jit
+def _rmsnorm_kernel(
+    x_ptr,
+    weight_ptr,
+    residual_ptr,
+    residual_out_ptr,
+    out_ptr,
+    k: tl.constexpr,
+    eps: tl.constexpr,
+    stride_xm: tl.constexpr,
+    stride_rm: tl.constexpr,
+    stride_rom: tl.constexpr,
+    stride_om: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_K)
+    mask = offsets < k
+    x = tl.load(x_ptr + row * stride_xm + offsets, mask=mask, other=0.0).to(tl.float32)
+    if HAS_RESIDUAL:
+        residual = tl.load(residual_ptr + row * stride_rm + offsets, mask=mask, other=0.0).to(tl.float32)
+        x += residual
+        tl.store(residual_out_ptr + row * stride_rom + offsets, x, mask=mask)
+    variance = tl.sum(x * x, axis=0) / k
+    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    out = (x * tl.extra.cuda.libdevice.rsqrt(variance + eps) * weight).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * stride_om + offsets, out, mask=mask)
+
+
+@triton.jit
+def _silu_and_mul_kernel(
+    x_ptr,
+    out_ptr,
+    k: tl.constexpr,
+    stride_xm: tl.constexpr,
+    stride_om: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_K)
+    mask = offsets < k
+    row_ptr = x_ptr + row * stride_xm
+    gate = tl.load(row_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(row_ptr + k + offsets, mask=mask, other=0.0).to(tl.float32)
+    out = (gate / (1.0 + tl.extra.cuda.libdevice.exp(-gate)) * up).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * stride_om + offsets, out, mask=mask)
+
+
 def _validate_fp_input(x: torch.Tensor, name: str) -> None:
     if not x.is_cuda:
         raise ValueError(f"{name} 必须位于 CUDA device")
@@ -104,6 +153,59 @@ def _validate_fp_input(x: torch.Tensor, name: str) -> None:
         raise TypeError(f"{name} 只支持 FP16/BF16，实际为 {x.dtype}")
     if x.ndim < 2 or x.stride(-1) != 1:
         raise ValueError(f"{name} 必须至少二维且最后一维连续")
+
+
+def rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Standalone optimized RMSNorm for the fair two-kernel fusion baseline."""
+    _validate_fp_input(x, "x")
+    k = x.shape[-1]
+    if weight.device != x.device or weight.dtype != x.dtype or tuple(weight.shape) != (k,):
+        raise ValueError("RMSNorm weight 必须与 x 同 device/dtype 且 shape=[K]")
+    if residual is not None and (
+        residual.device != x.device
+        or residual.dtype != x.dtype
+        or residual.shape != x.shape
+        or residual.stride(-1) != 1
+    ):
+        raise ValueError("residual 必须与 x 的 device/dtype/shape 一致且最后一维连续")
+    x_2d = x.reshape(-1, k)
+    m = x_2d.shape[0]
+    out = torch.empty_like(x_2d)
+    residual_out = torch.empty_like(x_2d) if residual is not None else None
+    if m:
+        residual_2d = residual.reshape(-1, k) if residual is not None else x_2d
+        _rmsnorm_kernel[(m,)](
+            x_2d, weight, residual_2d,
+            residual_out if residual_out is not None else x_2d, out,
+            k=k, eps=eps,
+            stride_xm=x_2d.stride(0), stride_rm=residual_2d.stride(0),
+            stride_rom=residual_out.stride(0) if residual_out is not None else x_2d.stride(0),
+            stride_om=out.stride(0), HAS_RESIDUAL=residual is not None,
+            BLOCK_K=triton.next_power_of_2(k), num_warps=8,
+        )
+    out = out.reshape(x.shape)
+    return (out, residual_out.reshape(x.shape)) if residual_out is not None else out
+
+
+def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
+    """Standalone optimized SiLU-and-Mul for the fair two-kernel baseline."""
+    _validate_fp_input(x, "x")
+    if x.shape[-1] % 2:
+        raise ValueError("SiluAndMul 输入最后一维必须是偶数")
+    k = x.shape[-1] // 2
+    x_2d = x.reshape(-1, 2 * k)
+    out = torch.empty((x_2d.shape[0], k), dtype=x.dtype, device=x.device)
+    if x_2d.shape[0]:
+        _silu_and_mul_kernel[(x_2d.shape[0],)](
+            x_2d, out, k=k, stride_xm=x_2d.stride(0), stride_om=out.stride(0),
+            BLOCK_K=triton.next_power_of_2(k), num_warps=8,
+        )
+    return out.reshape(*x.shape[:-1], k)
 
 
 def rmsnorm_quantized(

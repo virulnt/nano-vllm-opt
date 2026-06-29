@@ -1,11 +1,13 @@
 """解码侧 KV 注意力三档核基准：甲 FP16 / 乙 物化再解码 / 丙 融合 INT8。
 
-三档的定义（与预填充微基准 `kv_cache_kernel_bench.py` 完全同构）：
+三档的定义（与预填充微基准 `kv_cache_kernel_bench.py` 完全同构）；丙额外拆出
+single-kernel 与显式 split-K auto route，避免把 dispatch crossover 藏在一个数字里：
     甲 `paged_decode_triton`      —— FP16 分页 KV，量化前的原始成本，收益的分母；
     乙 `dequantize_paged_kv` + 甲 —— 先把 INT8 物化成 FP16 再解码，
                                      「不写融合核时任何人都会写的实现」；
     丙 `paged_decode_int8`        —— 消费端融合，tile 内反量化直接参与 QK/PV。
 
+丙单∶丙auto 回答 split-K 的 workspace/reduce 成本是否被长上下文欠占用收益覆盖。
 甲∶丙 回答「INT8 KV 省显存是否以解码变慢为代价」；乙∶丙 回答「融合本身值多少」。
 两问分开，避免把 torch 参考实现的慢速注意力开销算进融合核的功劳。
 
@@ -137,10 +139,19 @@ def bench_cell(batch: int, seq_len: int, iters: int) -> dict:
             lambda: tier_b_call(case),
             dequant_traffic_bytes(materialized, attended, HEAD_DIM, itemsize),
         ),
-        "fused_int8": (
+        "fused_int8_single": (
             lambda: paged_decode_int8(
                 case["q"], case["k_cache"], case["v_cache"], case["k_qparams"],
-                case["v_qparams"], case["block_tables"], case["lens"]
+                case["v_qparams"], case["block_tables"], case["lens"],
+                max_context_len=seq_len, num_splits=1,
+            ),
+            int8_read_bytes(attended, HEAD_DIM, itemsize),
+        ),
+        "fused_int8_auto": (
+            lambda: paged_decode_int8(
+                case["q"], case["k_cache"], case["v_cache"], case["k_qparams"],
+                case["v_qparams"], case["block_tables"], case["lens"],
+                max_context_len=seq_len,
             ),
             int8_read_bytes(attended, HEAD_DIM, itemsize),
         ),
@@ -170,9 +181,9 @@ def bench_cell(batch: int, seq_len: int, iters: int) -> dict:
 
 def format_table(rows: list[dict]) -> str:
     header = (
-        f"{'batch':>5} {'ctx':>6} | {'甲_ms':>8} {'乙_ms':>8} {'丙_ms':>8} "
-        f"| {'甲GB/s':>7} {'乙GB/s':>7} {'丙GB/s':>7} "
-        f"| {'甲%':>5} {'乙%':>5} {'丙%':>5} | {'乙_MiB':>8} {'丙_MiB':>7} {'丙/甲':>6}"
+        f"{'batch':>5} {'ctx':>6} | {'甲_ms':>8} {'乙_ms':>8} {'丙单_ms':>8} {'丙auto_ms':>9} "
+        f"| {'甲GB/s':>7} {'乙GB/s':>7} {'丙单GB/s':>8} {'丙autoGB/s':>9} "
+        f"| {'乙_MiB':>8} {'丙单_MiB':>9} {'丙auto_MiB':>10} {'auto/单':>7}"
     )
     lines = [header, "-" * len(header)]
     for row in rows:
@@ -183,27 +194,25 @@ def format_table(rows: list[dict]) -> str:
             if entry.get("status") != "ok":
                 return "OOM" if entry else "—"
             text = format(entry[key], fmt)
-            # 工作集小于 L2 两倍的格子：测到的是缓存带宽，标 * 提示不可当带宽利用率。
-            if key in ("gb_s", "peak_pct") and entry.get("l2_resident"):
-                text = text[1:] + "*" if text.startswith(" ") else text + "*"
+            if key == "gb_s" and entry.get("l2_resident"):
+                return text[1:] + "*" if text.startswith(" ") else text + "*"
             return text
 
-        fp16, fused = tiers.get("fp16", {}), tiers.get("fused_int8", {})
+        single, auto = tiers.get("fused_int8_single", {}), tiers.get("fused_int8_auto", {})
         ratio = (
-            f"{fused['ms'] / fp16['ms']:.2f}x"
-            if fp16.get("status") == "ok" and fused.get("status") == "ok"
+            f"{auto['ms'] / single['ms']:.2f}x"
+            if single.get("status") == "ok" and auto.get("status") == "ok"
             else "—"
         )
         lines.append(
             f"{row['batch']:>5} {row['seq_len']:>6} | "
             f"{cell('fp16', 'ms', '>8.3f')} {cell('dequant', 'ms', '>8.3f')} "
-            f"{cell('fused_int8', 'ms', '>8.3f')} | "
+            f"{cell('fused_int8_single', 'ms', '>8.3f')} {cell('fused_int8_auto', 'ms', '>9.3f')} | "
             f"{cell('fp16', 'gb_s', '>7.0f')} {cell('dequant', 'gb_s', '>7.0f')} "
-            f"{cell('fused_int8', 'gb_s', '>7.0f')} | "
-            f"{cell('fp16', 'peak_pct', '>5.0f')} {cell('dequant', 'peak_pct', '>5.0f')} "
-            f"{cell('fused_int8', 'peak_pct', '>5.0f')} | "
+            f"{cell('fused_int8_single', 'gb_s', '>8.0f')} {cell('fused_int8_auto', 'gb_s', '>9.0f')} | "
             f"{cell('dequant', 'peak_mib', '>8.1f')} "
-            f"{cell('fused_int8', 'peak_mib', '>7.1f')} {ratio:>6}"
+            f"{cell('fused_int8_single', 'peak_mib', '>9.1f')} "
+            f"{cell('fused_int8_auto', 'peak_mib', '>10.1f')} {ratio:>7}"
         )
     return "\n".join(lines)
 
@@ -220,7 +229,7 @@ def main() -> int:
 
     print(f"# {GPU_NAME} 峰值 {PEAK_GB_S} GB/s；GQA nq={NUM_Q_HEADS} nkv={NUM_KV_HEADS} "
           f"head_dim={HEAD_DIM} block={BLOCK_SIZE} dtype={DTYPE}")
-    print("# 甲=FP16 分页解码核；乙=物化 FP16 后解码；丙=融合 INT8 解码核")
+    print("# 甲=FP16 分页解码核；乙=物化 FP16 后解码；丙单/丙auto=融合 INT8 单核/自动 split-K")
     print(f"# 流量口径：甲读 FP16 payload；丙读 uint8 payload+qparams；"
           f"乙读 uint8+qparams、写 FP16、再读 FP16（临时张量一写一读全计）")
     rows = []
@@ -247,6 +256,7 @@ def main() -> int:
                 "dtype": str(DTYPE),
                 "max_kv_tokens": MAX_KV_TOKENS,
                 "peak_gb_s": PEAK_GB_S,
+                "int8_decode_routes": ["single", "auto_split_k"],
             },
             # 每格的 iters 随 KV token 数在 50/20 之间切换（见上方循环），
             # 故 manifest 记 warmup 与较大的那档，逐格实际值在结果行里。

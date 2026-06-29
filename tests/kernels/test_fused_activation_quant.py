@@ -7,6 +7,8 @@ from torch import nn
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.layernorm import RMSNorm
 from myvllm.layers.quant import quant_per_token
+from operators.fused_quant.triton import rmsnorm as rmsnorm_standalone
+from operators.fused_quant.triton import silu_and_mul as silu_and_mul_standalone
 
 
 def _compiled_rmsnorm_reference(norm, x, residual):
@@ -103,6 +105,29 @@ def test_silu_and_mul_forward_quantized_matches_compiled_chain(dtype, m, k):
 
     assert torch.equal(actual_q, expected_q)
     assert torch.equal(actual_scale, expected_scale)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_standalone_triton_producers_match_independent_fp32_reference(dtype):
+    torch.manual_seed(29)
+    m, k = 7, 256
+    x = torch.randn(m, k, device="cuda", dtype=dtype)
+    residual = torch.randn_like(x)
+    weight = torch.randn(k, device="cuda", dtype=dtype)
+    expected_rms, expected_residual = _compiled_rmsnorm_reference(
+        type("Norm", (), {"eps": 1e-6, "weight": weight})(), x, residual
+    )
+    actual_rms, actual_residual = rmsnorm_standalone(x, weight, 1e-6, residual)
+    torch.testing.assert_close(actual_rms, expected_rms, rtol=0, atol=0)
+    torch.testing.assert_close(actual_residual, expected_residual, rtol=0, atol=0)
+
+    gate_up = torch.randn(m, 2 * k, device="cuda", dtype=dtype)
+    actual_silu = silu_and_mul_standalone(gate_up)
+    expected_silu = _compiled_silu_and_mul_reference(gate_up)
+    # exp instruction lowering can differ by one FP16 ulp from torch.compile's
+    # reference even though both use FP32 opmath before the final cast.
+    torch.testing.assert_close(actual_silu, expected_silu, rtol=1e-3, atol=5e-5)
 
 
 @pytest.mark.gpu

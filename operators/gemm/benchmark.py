@@ -7,9 +7,10 @@
     uv run python operators/gemm/benchmark.py --backends triton,cuda,cutlass
     uv run python operators/gemm/benchmark.py --plot          # 额外画图（需要 matplotlib/pandas/seaborn）
 
-INT8 GEMM 是**计算密集型**算子（乘加次数 2*M*N*K，随 K 线性增长，不是像 quant 那样访存
-主导），所以这里报 TFLOPs/s 而不是带宽——用来判断某个 backend 离 tensor core / dp4a
-的理论峰值还有多远。
+同一个 GEMM 在 decode 与 prefill 是不同 regime：`M<=8` 近似 GEMV、每次都搬完整权重，
+报告 latency 和 effective weight GB/s；`M>=32` 才报告 TFLOPs/s，用来判断 prefill 的
+矩阵计算离 tensor-core / dp4a 理论峰值还有多远。weight GB/s 只按 packed int8 权重
+`N*K` 计，不把它误称为全部 kernel 的实测 DRAM 流量。
 
 ``cuda`` 列默认跑 C++ 侧当前默认级别（见 `operators.gemm.cuda.KERNEL_LADDER`），
 不逐级扫描；对比阶梯内部数字用 `operators/gemm/cuda/csrc` 里的版本号改
@@ -18,11 +19,8 @@ INT8 GEMM 是**计算密集型**算子（乘加次数 2*M*N*K，随 K 线性增�
 ``cutlass`` 要求 K 是 16 元素的整数倍（tensor core int8 mma 的对齐约束，见 test.py
 docstring）；Qwen3-4B 的三档真实 K 都满足，这里不做该约束以外的形状扫描。
 
-``--plot`` 按 K 分面（3 张子图）画多 backend 折线图，渲染逻辑在
-`operators._harness.plot_benchmark`（全部 operator 的 benchmark.py 共用一份，样式
-参考 `gpu-kernel-cookbook/operators/sgemm/benchmark.py`，纯风格参考，无代码/数据
-依赖）。按 K 分面而不是单图叠画：M 相同时 K 越大 TFLOPs/s 也越高（计算密度不同），
-叠在一张图里会误导成"这个 backend 更快"而不是"这个 K 算得更满"。
+``--plot`` 分别画 decode 的 effective weight GB/s 与 prefill 的 TFLOPs/s，并按真实
+projection shape 分面，避免把两个 regime 或不同 N/K 的计算密度混成一条曲线。
 
 这里只打印结果、按需出图，不写 `results/`——写 `results/` 前必须先跑通完整
 correctness 矩阵（`test.py`），并遵守 `.claude/rules/docs-results.md` 的复现要求。
@@ -30,6 +28,7 @@ correctness 矩阵（`test.py`），并遵守 `.claude/rules/docs-results.md` �
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -47,29 +46,57 @@ from operators.gemm.triton import int8_gemm as int8_gemm_triton  # noqa: E402
 DEV = "cuda"
 PNG_PATH = Path(__file__).resolve().parent / "benchmark_results.png"
 
-# Qwen3-4B 的三档真实 K：hidden(qkv/o_proj 输出侧)=2560、o_proj 输入=4096、
-# down_proj 输入=9728。N 固定取一个代表性输出维度（这里用 hidden），扫描重点是 M/K。
-SHAPE_K = (2560, 4096, 9728)
-SHAPE_N = 2560
-# M 覆盖 decode(1)、小批、prefill 量级。
-BATCH_SIZES = (1, 8, 32, 128, 512, 2048)
+# Qwen3-4B 的四类线性层：(projection, N 输出通道, K 输入通道)。N 会直接改变
+# tile/grid、weight working set 和 occupancy，不能固定成代表值。
+QWEN3_4B_SHAPES = (
+    ("qkv_proj", 6144, 2560),
+    ("o_proj", 2560, 4096),
+    ("gate_up_proj", 19456, 2560),
+    ("down_proj", 2560, 9728),
+)
+DECODE_BATCH_SIZES = (1, 8)
+PREFILL_BATCH_SIZES = (32, 128, 512, 2048)
 
 
 def _tflops(m: int, n: int, k: int, ms: float) -> float:
     return (2.0 * m * n * k) / (ms * 1e-3) / 1e12
 
 
-def _row(records: list[dict], backend: str, stats: dict[str, float], m: int, n: int,
-         k: int) -> None:
-    tflops = _tflops(m, n, k, stats["median_ms"])
-    print(
-        f"  {backend:<8s} M={m:<5d}                        median={stats['median_ms']:8.4f} ms  "
-        f"P90={stats['p90_ms']:8.4f} ms  {tflops:7.2f} TFLOPs/s"
-    )
-    records.append({
-        "backend": backend, "M": m, "N": n, "K": k,
-        "ms": stats["median_ms"], "tflops": tflops,
-    })
+def _rotating_weight_call(fn, a, weights, a_scale, scales, dtype):
+    """Return a call that cycles weights beyond L2 rather than benchmarking cache hits."""
+    index = 0
+
+    def call():
+        nonlocal index
+        out = fn(a, weights[index], a_scale, scales[index], dtype)
+        index = (index + 1) % len(weights)
+        return out
+
+    return call
+
+
+def _row(
+    records: list[dict], projection: str, backend: str, stats: dict[str, float], m: int, n: int, k: int
+) -> None:
+    ms = stats["median_ms"]
+    row = {"projection": projection, "backend": backend, "M": m, "N": n, "K": k, "ms": ms}
+    if m <= 8:
+        # Packed int8 weight bytes only; this named effective metric is not a
+        # profiler-derived account of every cache, scale, activation, or output byte.
+        weight_gb_s = (n * k) / (ms * 1e-3) / 1e9
+        row.update(regime="decode", weight_gb_s=weight_gb_s)
+        print(
+            f"  {backend:<8s} M={m:<5d} median={ms:8.4f} ms  P90={stats['p90_ms']:8.4f} ms  "
+            f"{weight_gb_s:7.1f} effective weight GB/s"
+        )
+    else:
+        tflops = _tflops(m, n, k, ms)
+        row.update(regime="prefill", tflops=tflops)
+        print(
+            f"  {backend:<8s} M={m:<5d} median={ms:8.4f} ms  P90={stats['p90_ms']:8.4f} ms  "
+            f"{tflops:7.2f} TFLOPs/s"
+        )
+    records.append(row)
 
 
 def main() -> int:
@@ -106,55 +133,68 @@ def main() -> int:
     torch.manual_seed(0)
     print_manifest("operators.gemm benchmark", args.warmup, args.repeat)
     print(f"  dtype   : {args.dtype}")
-    print(f"  N       : {SHAPE_N}（固定，扫描重点是 M/K）")
-    print("  TFLOPs/s: 按 2*M*N*K / 时间算，非实测 profiler 计数器\n")
+    print("  shape   : Qwen3-4B qkv/o/gate_up/down 四个真实线性层")
+    print("  decode  : M<=8 报 latency + effective packed-weight GB/s")
+    print("  prefill : M>=32 报 2*M*N*K / 时间得到的 TFLOPs/s\n")
 
     records: list[dict] = []
-    n = SHAPE_N
-    for k in SHAPE_K:
-        print(f"--- INT8 GEMM    N={n} K={k} ---")
-        for m in BATCH_SIZES:
+    for projection, n, k in QWEN3_4B_SHAPES:
+        print(f"--- INT8 GEMM    {projection}  N={n} K={k} ---")
+        for m in (*DECODE_BATCH_SIZES, *PREFILL_BATCH_SIZES):
             a = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEV)
-            b = torch.randint(-127, 128, (n, k), dtype=torch.int8, device=DEV)
             a_scale = (torch.rand(m, device=DEV) * 0.02 + 1e-3).float()
-            b_scale = (torch.rand(n, device=DEV) * 0.02 + 1e-3).float()
+            # Repeating a Qwen projection that fits in L2 can report an
+            # impossible "memory bandwidth".  Rotate enough independently
+            # allocated packed weights to exceed 2×L2, per benchmark rule.
+            weight_bytes = n * k
+            copies = max(2, math.ceil(2 * torch.cuda.get_device_properties(0).L2_cache_size / weight_bytes) + 1)
+            weights = [
+                torch.randint(-127, 128, (n, k), dtype=torch.int8, device=DEV)
+                for _ in range(copies)
+            ]
+            b_scales = [
+                (torch.rand(n, device=DEV) * 0.02 + 1e-3).float()
+                for _ in range(copies)
+            ]
 
             if "triton" in backends:
-                _row(records, "triton",
-                    time_op(lambda: int8_gemm_triton(a, b, a_scale, b_scale, dtype),
-                            args.warmup, args.repeat),
-                    m, n, k,
-                )
+                _row(records, projection, "triton",
+                    time_op(_rotating_weight_call(int8_gemm_triton, a, weights, a_scale, b_scales, dtype),
+                            args.warmup, args.repeat), m, n, k)
             if int8_gemm_cuda is not None:
-                _row(records, "cuda",
-                    time_op(lambda: int8_gemm_cuda(a, b, a_scale, b_scale, dtype),
-                            args.warmup, args.repeat),
-                    m, n, k,
-                )
+                _row(records, projection, "cuda",
+                    time_op(_rotating_weight_call(int8_gemm_cuda, a, weights, a_scale, b_scales, dtype),
+                            args.warmup, args.repeat), m, n, k)
             if int8_gemm_cutlass is not None:
-                _row(records, "cutlass",
-                    time_op(lambda: int8_gemm_cutlass(a, b, a_scale, b_scale, dtype),
-                            args.warmup, args.repeat),
-                    m, n, k,
-                )
+                _row(records, projection, "cutlass",
+                    time_op(_rotating_weight_call(int8_gemm_cutlass, a, weights, a_scale, b_scales, dtype),
+                            args.warmup, args.repeat), m, n, k)
             if "pytorch" in backends:
-                _row(records, "pytorch",
-                    time_op(lambda: reference_int8_gemm(a, b, a_scale, b_scale, dtype),
-                            args.warmup, args.repeat),
-                    m, n, k,
-                )
+                _row(records, projection, "pytorch",
+                    time_op(_rotating_weight_call(reference_int8_gemm, a, weights, a_scale, b_scales, dtype),
+                            args.warmup, args.repeat), m, n, k)
         print()
 
     print("这些是 kernel 级延迟，不能直接换算成端到端吞吐收益。")
 
     if args.plot:
         gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
-        plot_benchmark(
-            records, x="M", y="tflops", hue="backend", facet="K",
-            png_path=PNG_PATH,
-            title=f"operators.gemm INT8 GEMM performance  ({gpu})  N={SHAPE_N}",
-            xlabel="M", ylabel="TFLOPs/s",
-        )
+        decode_records = [row for row in records if row["regime"] == "decode"]
+        prefill_records = [row for row in records if row["regime"] == "prefill"]
+        if decode_records:
+            plot_benchmark(
+                decode_records, x="M", y="weight_gb_s", hue="backend", facet="projection",
+                png_path=PNG_PATH.with_stem("benchmark_decode_weight_bandwidth"),
+                title=f"operators.gemm decode effective weight bandwidth  ({gpu})",
+                xlabel="M", ylabel="effective packed-weight GB/s",
+            )
+        if prefill_records:
+            plot_benchmark(
+                prefill_records, x="M", y="tflops", hue="backend", facet="projection",
+                png_path=PNG_PATH.with_stem("benchmark_prefill_tflops"),
+                title=f"operators.gemm prefill INT8 GEMM  ({gpu})",
+                xlabel="M", ylabel="TFLOPs/s",
+            )
 
     return 0
 

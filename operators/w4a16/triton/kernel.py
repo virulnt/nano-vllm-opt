@@ -9,7 +9,18 @@ import torch
 import triton
 import triton.language as tl
 
-__all__ = ["w4a16_gemm"]
+__all__ = ["w4a16_gemm", "m_bucket", "M_BUCKET_CAP"]
+
+
+# The largest candidate tile has BLOCK_M=64.  Above 128 rows the autotuner
+# does not need finer M distinctions, so use the same bounded key policy as
+# the production W8A8 GEMM path.
+M_BUCKET_CAP = 128
+
+
+def m_bucket(m: int) -> int:
+    """Map a continuous token count to a bounded W4A16 autotune key."""
+    return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 
 
 @triton.autotune(
@@ -19,7 +30,7 @@ __all__ = ["w4a16_gemm"]
         triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64}, num_warps=8, num_stages=3),
     ],
-    key=["M", "N", "K"],
+    key=["M_BUCKET", "N", "K"],
 )
 @triton.jit
 def _w4a16_kernel(
@@ -27,10 +38,11 @@ def _w4a16_kernel(
     q_ptr,
     scale_ptr,
     out_ptr,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    M_BUCKET,
     stride_xm: tl.constexpr,
     stride_xk: tl.constexpr,
     stride_qk: tl.constexpr,
@@ -93,6 +105,10 @@ def w4a16_gemm(
         raise ValueError("W4A16 权重必须为 int32 packed，scale 必须为 fp16/bf16")
     k = qweight.shape[0] * 8
     n = qweight.shape[1]
+    if group_size <= 0:
+        raise ValueError(f"W4A16 group_size 必须为正整数，实际为 {group_size}")
+    if k % group_size:
+        raise ValueError(f"W4A16 group_size={group_size} 必须整除 K={k}")
     if x.shape[-1] != k or tuple(scales.shape) != (k // group_size, n):
         raise ValueError(
             f"W4A16 形状不匹配：x={tuple(x.shape)}, q={tuple(qweight.shape)}, "
@@ -113,6 +129,7 @@ def w4a16_gemm(
         n,
         k,
         group_size,
+        m_bucket(flat.shape[0]),
         flat.stride(0),
         flat.stride(1),
         qweight.stride(0),
