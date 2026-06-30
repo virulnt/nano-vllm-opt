@@ -3,7 +3,6 @@ from torch import nn
 
 from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_quantized_cuda
 from operators.fused_quant.cuda import rmsnorm_quantized_fp8 as rmsnorm_quantized_fp8_cuda
-from operators.fused_quant.triton import rmsnorm_quantized, rmsnorm_quantized_fp8
 from myvllm.layers.linear import (
     get_execution_plan,
     get_w8a8_fp8_producer_backend,
@@ -11,20 +10,26 @@ from myvllm.layers.linear import (
 )
 from myvllm.quant.scheme import ExecutionPlan
 
-# producer fusion 的量化目标按当前进程级执行方案选择；INT8/FP8 两条融合核共用
-# 同一调用约定 `(x, weight, eps, residual) -> (q, scale[, residual_out])`。
-# 每条方案内再按 Config 的 producer backend 选实现，两层选择互相正交。
-_RMSNORM_INT8_BY_BACKEND = {
-    "triton": rmsnorm_quantized,
-    "cuda": rmsnorm_quantized_cuda,
-}
-_RMSNORM_FP8_BY_BACKEND = {
-    "triton": rmsnorm_quantized_fp8,
-    "cuda": rmsnorm_quantized_fp8_cuda,
-}
-_RMSNORM_QUANT_BY_PLAN = {
-    ExecutionPlan.W8A8_FP8: _RMSNORM_FP8_BY_BACKEND,
-}
+def _rmsnorm_quantized_impl(plan: ExecutionPlan, backend: str):
+    """只导入显式选择的 producer backend，CUDA 主线不加载 Triton 模块。"""
+    if backend == "cuda":
+        return (
+            rmsnorm_quantized_cuda
+            if plan is ExecutionPlan.W8A8_INT8
+            else rmsnorm_quantized_fp8_cuda
+        )
+    if backend != "triton":
+        raise ValueError(f"未知 fused RMSNorm producer backend: {backend!r}")
+    from operators.fused_quant.triton import (
+        rmsnorm_quantized,
+        rmsnorm_quantized_fp8,
+    )
+
+    return (
+        rmsnorm_quantized
+        if plan is ExecutionPlan.W8A8_INT8
+        else rmsnorm_quantized_fp8
+    )
 
 
 class RMSNorm(nn.Module):
@@ -102,14 +107,18 @@ class RMSNorm(nn.Module):
         torch.Tensor, torch.Tensor, torch.Tensor
     ]:
         """RMSNorm 直接产生 A8；有 residual 时同时返回更新后的 residual。"""
-        if self.execution_plan is ExecutionPlan.W8A8_INT8:
-            return _RMSNORM_INT8_BY_BACKEND[self.int8_producer_backend](
-                x, self.weight, self.eps, residual
-            )
-        assert self.execution_plan in _RMSNORM_QUANT_BY_PLAN, (
+        assert self.execution_plan in (
+            ExecutionPlan.W8A8_INT8,
+            ExecutionPlan.W8A8_FP8,
+        ), (
             f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
             f"方案 {self.execution_plan!r} 未注册融合量化核"
         )
-        return _RMSNORM_QUANT_BY_PLAN[self.execution_plan][self.fp8_producer_backend](
+        backend = (
+            self.int8_producer_backend
+            if self.execution_plan is ExecutionPlan.W8A8_INT8
+            else self.fp8_producer_backend
+        )
+        return _rmsnorm_quantized_impl(self.execution_plan, backend)(
             x, self.weight, self.eps, residual
         )

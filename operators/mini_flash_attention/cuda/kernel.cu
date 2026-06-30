@@ -18,16 +18,6 @@
 #include <limits>
 #include <tuple>
 
-namespace mfa_fp8 {
-at::Tensor paged_decode_fp8_cuda(
-    const at::Tensor& q, const at::Tensor& kc, const at::Tensor& vc, const at::Tensor& ks,
-    const at::Tensor& vs, const at::Tensor& table, const at::Tensor& lens, double scale);
-std::tuple<at::Tensor, at::Tensor> paged_decode_fp8_splitk_cuda(
-    const at::Tensor& q, const at::Tensor& kc, const at::Tensor& vc, const at::Tensor& ks,
-    const at::Tensor& vs, const at::Tensor& table, const at::Tensor& lens, int64_t kv_per_split,
-    int64_t num_splits, double scale);
-}  // namespace mfa_fp8
-
 namespace mfa_prefill_quant {
 at::Tensor paged_prefill_quantized_cuda(
     const at::Tensor& q, const at::Tensor& kc, const at::Tensor& vc, const at::Tensor& ks,
@@ -43,13 +33,13 @@ namespace {
     TORCH_CHECK((x).sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 #define CHECK_LAST_DIM_CONTIG(x) TORCH_CHECK((x).stride(-1) == 1, #x " must have a contiguous last dimension")
 
-// 只支持 FP16/BF16。INT8 paged KV 由 Triton backend 负责，这里必须显式报错而不是转换或
-// 回退——静默 fallback 会让"CUDA backend 通过 INT8 用例"的结论变成假的。
+// 此入口只支持 FP16/BF16；量化 paged KV 有独立 CUDA 入口。dtype 不匹配必须显式报错，
+// 不能转换后偷走另一条执行路径。
 void check_fp_dtype(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v) {
     const auto dtype = q.scalar_type();
     TORCH_CHECK(dtype == torch::kFloat16 || dtype == torch::kBFloat16,
                 "operators.mini_flash_attention.cuda only supports fp16/bf16; got ", dtype,
-                ". INT8 paged KV is served by operators.mini_flash_attention.triton, not this backend.");
+                ". Quantized paged KV must use the dedicated CUDA quantized entrypoints.");
     TORCH_CHECK(k.scalar_type() == dtype, "k must have the same dtype as q");
     TORCH_CHECK(v.scalar_type() == dtype, "v must have the same dtype as q");
 }
@@ -378,14 +368,15 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Ten
     return out;
 }
 
-// paged_decode_quantized 系列共用的 v1 冻结工作点校验：
-// payload=int8、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16；
-// 其余组合（含 FP8）在此显式拒绝，不做静默降级或近似档位替代。
+// paged_decode_quantized 系列共用的冻结工作点校验：
+// payload=int8/E4M3FN、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16；
+// 两种 1-byte payload 共用 warp 映射，其余 shape 显式拒绝，不做静默降级。
 struct DecodeQuantizedShape {
     int batch;
     int num_q_heads;
     int head_dim;
     int num_kv_heads;
+    bool is_fp8;
 };
 
 DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, const torch::Tensor& q,
@@ -414,12 +405,14 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, co
                 " (v1 冻结工作点；其余 head_dim 不静默降级)");
     TORCH_CHECK(num_q_heads == 32, op_name, " v1 only supports num_q_heads=32, got ", num_q_heads);
 
-    TORCH_CHECK(k_cache.scalar_type() == torch::kChar && v_cache.scalar_type() == torch::kChar, op_name,
-                ": K/V payload must be signed torch.int8 (FP8 is out of v1 scope)");
+    const auto payload_dtype = k_cache.scalar_type();
+    TORCH_CHECK(payload_dtype == torch::kChar || payload_dtype == c10::ScalarType::Float8_e4m3fn, op_name,
+                ": K/V payload must be signed torch.int8 or torch.float8_e4m3fn");
+    TORCH_CHECK(v_cache.scalar_type() == payload_dtype, op_name, ": K/V payload dtype must match");
     TORCH_CHECK(k_cache.sizes() == v_cache.sizes() && k_cache.dim() == 4, op_name,
                 ": K/V payload must share shape and be [num_blocks, block_size, num_kv_heads, head_dim]");
     TORCH_CHECK(k_cache.is_contiguous() && v_cache.is_contiguous(), op_name,
-                " v1 requires contiguous K/V payload (int32-vectorized load needs 4-byte alignment)");
+                " requires contiguous K/V payload (32-bit vectorized load needs 4-byte alignment)");
 
     const int block_size = k_cache.size(1);
     const int num_kv_heads = k_cache.size(2);
@@ -438,16 +431,19 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, co
     expect_scale_shape(v_scales, "v_scales");
 
     TORCH_CHECK(block_table.scalar_type() == torch::kInt32, op_name, ": block_table must be int32");
-    TORCH_CHECK(block_table.dim() == 2 && block_table.size(0) == batch, op_name,
-                ": block_table must be [batch, max_blocks]");
+    TORCH_CHECK(block_table.dim() == 2 && block_table.size(0) == batch && block_table.stride(1) == 1, op_name,
+                ": block_table must be row-contiguous [batch, max_blocks]");
     TORCH_CHECK(context_lens.scalar_type() == torch::kInt32, op_name, ": context_lens must be int32");
-    TORCH_CHECK(context_lens.dim() == 1 && context_lens.numel() == batch, op_name, ": context_lens must be [batch]");
+    TORCH_CHECK(context_lens.dim() == 1 && context_lens.numel() == batch && context_lens.is_contiguous(), op_name,
+                ": context_lens must be contiguous [batch]");
 
-    return DecodeQuantizedShape{batch, num_q_heads, head_dim, num_kv_heads};
+    return DecodeQuantizedShape{
+        batch, num_q_heads, head_dim, num_kv_heads,
+        payload_dtype == c10::ScalarType::Float8_e4m3fn};
 }
 
-/// \brief 在调用方当前 CUDA stream 上 decode scale-only INT8 paged KV。
-/// \param q 为 [B,H,D] FP16/BF16；k_cache/v_cache 为 [blocks,page,Hkv,D] int8；scale 是匹配的 FP32 页。
+/// \brief 在调用方当前 CUDA stream 上 decode scale-only INT8/FP8 paged KV。
+/// \param q 为 [B,H,D] FP16/BF16；k_cache/v_cache 为 [blocks,page,Hkv,D] int8/E4M3FN；scale 是匹配的 FP32 页。
 /// \param block_table 是 CUDA int32 [B,max_blocks]，context_lens 是 CUDA int32 [B]，共同选择物理 token。
 /// \return 新分配的 q 同 shape tensor；不修改输入或 cache，可被 CUDA graph 捕获。
 /// \throws device、dtype、layout、冻结 shape 或 block table 契约不合法时由 TORCH_CHECK 报错。
@@ -465,8 +461,8 @@ at::Tensor paged_decode_quantized_cuda(const torch::Tensor& q, const torch::Tens
 
     mfa_quant::PagedDecodeQuantizedParams params{};
     params.q_ptr = q.data_ptr();
-    params.k_cache_ptr = k_cache.data_ptr<int8_t>();
-    params.v_cache_ptr = v_cache.data_ptr<int8_t>();
+    params.k_cache_ptr = k_cache.data_ptr();
+    params.v_cache_ptr = v_cache.data_ptr();
     params.k_scales_ptr = k_scales.data_ptr<float>();
     params.v_scales_ptr = v_scales.data_ptr<float>();
     params.out_ptr = out.data_ptr();
@@ -496,12 +492,13 @@ at::Tensor paged_decode_quantized_cuda(const torch::Tensor& q, const torch::Tens
     params.num_kv_heads = num_kv_heads;
     params.softmax_scale = resolve_softmax_scale(softmax_scale, head_dim);
     params.is_bf16 = q.scalar_type() == torch::kBFloat16;
+    params.is_fp8 = shape.is_fp8;
 
     mfa_quant::run_paged_decode_quantized(params, at::cuda::getCurrentCUDAStream());
     return out;
 }
 
-/// \brief 在当前 CUDA stream 上执行 scale-only INT8 paged decode 的 split-K 第一阶段。
+/// \brief 在当前 CUDA stream 上执行 scale-only INT8/FP8 paged decode 的 split-K 第一阶段。
 /// \param q/cache/scales/block_table/context_lens 与 paged_decode_quantized_cuda 的 layout 和 device 契约相同。
 /// \param kv_per_split 是正且按 block size 对齐的 token span；num_splits 是独立区间数。
 /// \return {partial_out [B,S,H,D], partial_lse [B,S,H] FP32}；不修改输入，可被 CUDA graph 捕获。
@@ -530,8 +527,8 @@ std::tuple<at::Tensor, at::Tensor> paged_decode_quantized_splitk_cuda(
 
     mfa_quant::PagedDecodeQuantizedSplitKParams params{};
     params.q_ptr = q.data_ptr();
-    params.k_cache_ptr = k_cache.data_ptr<int8_t>();
-    params.v_cache_ptr = v_cache.data_ptr<int8_t>();
+    params.k_cache_ptr = k_cache.data_ptr();
+    params.v_cache_ptr = v_cache.data_ptr();
     params.k_scales_ptr = k_scales.data_ptr<float>();
     params.v_scales_ptr = v_scales.data_ptr<float>();
     params.partial_out_ptr = partial_out.data_ptr();
@@ -567,6 +564,7 @@ std::tuple<at::Tensor, at::Tensor> paged_decode_quantized_splitk_cuda(
     params.kv_per_split = static_cast<int>(kv_per_split);
     params.softmax_scale = resolve_softmax_scale(softmax_scale, head_dim);
     params.is_bf16 = q.scalar_type() == torch::kBFloat16;
+    params.is_fp8 = shape.is_fp8;
 
     mfa_quant::run_paged_decode_quantized_splitk(params, at::cuda::getCurrentCUDAStream());
     return {partial_out, partial_lse};
@@ -638,13 +636,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("k_cache"), py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"),
           py::arg("block_table"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"),
           py::arg("softmax_scale"));
-    m.def("paged_decode_fp8", &mfa_fp8::paged_decode_fp8_cuda, py::arg("q"), py::arg("k_cache"),
-          py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"),
-          py::arg("context_lens"), py::arg("softmax_scale"));
-    m.def("paged_decode_fp8_splitk", &mfa_fp8::paged_decode_fp8_splitk_cuda, py::arg("q"),
-          py::arg("k_cache"), py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"),
-          py::arg("block_table"), py::arg("context_lens"), py::arg("kv_per_split"),
-          py::arg("num_splits"), py::arg("softmax_scale"));
     m.def("paged_decode_quantized", &mfa::paged_decode_quantized_cuda, py::arg("q"), py::arg("k_cache"),
           py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"),
           py::arg("context_lens"), py::arg("softmax_scale") = std::nullopt);

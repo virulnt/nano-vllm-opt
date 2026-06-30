@@ -9,46 +9,20 @@ split count before launch; in particular, it must not synchronize on
 
 from __future__ import annotations
 
-import functools
 import math
 
 import torch
 import triton
 import triton.language as tl
 
-from .paged_decode_quantized import DECODE_NUM_WARPS, MAX_SPLITS
+from operators.mini_flash_attention.quantized_decode import (
+    MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
+    SPLIT_K_MIN_CONTEXT,
+    auto_quantized_decode_num_splits,
+)
+
+from .paged_decode_quantized import DECODE_NUM_WARPS
 from .paged_decode_quantized_merge import merge_paged_decode_quantized_splits
-
-# A second launch plus workspace is not worthwhile below this context length.
-SPLIT_K_MIN_CONTEXT = 2048
-
-
-@functools.lru_cache(maxsize=None)
-def _sm_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
-def auto_quantized_decode_num_splits(
-    max_context_len: int,
-    num_q_heads: int,
-    batch: int,
-    *,
-    sm_count: int | None = None,
-) -> int:
-    """Return a bounded, inspectable split count for an eager decode batch.
-
-    The target is one CTA per SM for under-filled long-context decode.  It is
-    deliberately based only on host-side scheduling metadata, never a device
-    ``.item()`` read; CUDA graph callers therefore pass an explicit split count
-    or retain the single-kernel route captured with their graph.
-    """
-    if max_context_len < SPLIT_K_MIN_CONTEXT or batch <= 0 or num_q_heads <= 0:
-        return 1
-    if sm_count is None:
-        sm_count = _sm_count(torch.cuda.current_device())
-    target = math.ceil(sm_count / (batch * num_q_heads))
-    max_by_context = max(1, max_context_len // 256)
-    return max(1, min(target, max_by_context, MAX_SPLITS))
 
 
 @triton.jit

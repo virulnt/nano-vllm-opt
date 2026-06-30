@@ -9,7 +9,7 @@ import functools
 
 import torch
 
-from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_EPS
+from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS
 
 # attention 公式的唯一事实源在 operators；这里只负责 INT8 KV 的量化/gather 语义，
 # 不复制一份 softmax 实现。

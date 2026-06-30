@@ -4,6 +4,24 @@ import torch
 
 
 @dataclass(slots=True)
+class PrefillGroup:
+    """同一 model forward 内连续且共享 KV 读取语义的一段 query 行。
+
+    ``query_start:query_end`` 覆盖展平 token 维；fresh 组的 ``block_tables`` 为
+    ``None``，cache-backed 组携带仅属于本组序列的分页表。组内 cumulative lengths
+    从 0 重新起算，可直接传给 varlen/paged prefill kernel。
+    """
+
+    query_start: int
+    query_end: int
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    max_seqlen_q: int
+    max_seqlen_k: int
+    block_tables: torch.Tensor | None
+
+
+@dataclass(slots=True)
 class Context:
     """一次 model step 共享的 attention、分页寻址与 logits 归约元数据。
 
@@ -22,12 +40,18 @@ class Context:
     # 投机验证：需要保留 logits 的行下标（进入 F.linear 的 query 行）。
     # None 时走默认 LMHead 归约（prefill 仅每序列末位）。
     logits_indices: torch.Tensor | None = None
+    # mixed batch 同时含 fresh 与 cache-backed 序列时按连续 run 分组。None 表示
+    # 全批共享现有 block_tables 语义，不增加普通 prefill/decode 的派发开销。
+    prefill_groups: tuple[PrefillGroup, ...] | None = None
+
 
 _CONTEXT = Context()
+
 
 def get_context():
     """返回当前 model step 的只读上下文视图。"""
     return _CONTEXT
+
 
 def set_context(
     is_prefill,
@@ -39,20 +63,23 @@ def set_context(
     context_lens=None,
     block_tables=None,
     logits_indices=None,
+    prefill_groups=None,
 ):
     """用 runner 准备好的批次元数据替换当前上下文。"""
     global _CONTEXT
     _CONTEXT = Context(
-        is_prefill,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        slot_mapping,
-        context_lens,
-        block_tables,
-        logits_indices,
+        is_prefill=is_prefill,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        slot_mapping=slot_mapping,
+        context_lens=context_lens,
+        block_tables=block_tables,
+        logits_indices=logits_indices,
+        prefill_groups=prefill_groups,
     )
+
 
 def reset_context():
     """清空批次元数据，阻止跨 step 复用陈旧 device 张量。"""

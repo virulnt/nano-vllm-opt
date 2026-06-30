@@ -11,8 +11,8 @@ W4A16 的唯一 Triton 生产实现固定在 `myvllm/layers/w4a16_triton.py`，�
 
 `operators/kv_cache/` 的 CUDA backend（含 `PagedEviction` 依赖的 `score_sum` 统计）与
 `operators/mini_flash_attention/cuda/` 的原生 CUDA 融合量化 decode（INT8 的
-`paged_decode_quantized*` 与 FP8 的 `paged_decode_fp8*` 均有单核 + split-K + LSE
-归并；FP8 仍为 correctness-first）都已实现；INT8/FP8 的分页 prefill 均已接入
+`paged_decode_quantized*` 与 FP8 的 `paged_decode_fp8*` 均派发到共享 warp 协作实现，
+含单核 + split-K + LSE 归并）都已实现；INT8/FP8 的分页 prefill 均已接入
 correctness-first CUDA kernel，尚无性能结论。
 
 各算子族只暴露其 backend 子包；实现入口与适用边界由对应 backend 的模块 docstring、

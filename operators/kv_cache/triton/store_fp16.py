@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from operators.kv_cache.triton.store_per_token_head import SCORE_EPS
+from operators.kv_cache.contracts import SCORE_EPS
 
 _SCORE_EPS = tl.constexpr(SCORE_EPS)
 _FP32_MAX = tl.constexpr(torch.finfo(torch.float32).max)

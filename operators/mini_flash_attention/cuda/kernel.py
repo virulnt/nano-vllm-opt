@@ -22,6 +22,11 @@ from pathlib import Path
 
 import torch
 
+from operators.mini_flash_attention.quantized_decode import (
+    MAX_QUANTIZED_DECODE_SPLITS,
+    auto_quantized_decode_num_splits,
+)
+
 __all__ = [
     "flash_attn_func_cuda",
     "flash_attn_varlen_func_cuda",
@@ -40,6 +45,11 @@ _NATIVE_DIR = _THIS_DIR
 _REPO_ROOT = _THIS_DIR.parents[2]
 
 _EXTENSION_NAME = "nano_operators_mini_flash_attention_cuda"
+
+# FP8 warp kernel 的单 CTA critical path 随 context 线性增长；默认以 32 token 为
+# split 目标（末段可更短），并用公共上限约束 partial workspace 与 merge 成本。
+_FP8_CUDA_TOKENS_PER_SPLIT = 32
+_FP8_CUDA_MAX_SPLITS = MAX_QUANTIZED_DECODE_SPLITS
 
 # extension 是进程级单例：torch.utils.cpp_extension.load 自带磁盘缓存，但并发首次调用仍
 # 可能重复进入编译，用锁把它收敛成一次。
@@ -88,7 +98,6 @@ def _source_files() -> list[str]:
         "flash_decode_bf16.cu",
         "paged_decode_quantized.cu",
         "paged_prefill_quantized.cu",
-        "paged_decode_quantized_fp8.cu",
         "paged_decode_quantized_splitk.cu",
         "paged_decode_quantized_merge.cu",
     ]
@@ -319,17 +328,17 @@ def paged_decode_quantized_fp8_cuda(
     context_lens: torch.Tensor,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """FP8 E4M3FN scale-only paged decode 的原生 CUDA correctness backend。
+    """FP8 E4M3FN scale-only paged decode 的原生 CUDA warp 协作入口。
 
-    这是逐输出元素的 study kernel：不物化 KV、遵守分页与缩放页寻址，但不参与
-    ``attention_backend=\"cuda\"`` 的生产自动路由。
+    FP8 与 INT8 共享分页寻址、online softmax 和四 warp 协作映射，仅 payload widening
+    不同；保留独立入口用于在调用边界锁定 FP8 dtype。
     """
     if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
         raise TypeError("FP8 CUDA decode requires float8_e4m3fn K/V payload")
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** -0.5
-    return load_extension().paged_decode_fp8(
-        q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, float(softmax_scale)
+    return paged_decode_quantized_cuda(
+        q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, softmax_scale
     )
 
 
@@ -348,36 +357,18 @@ def paged_decode_quantized_fp8_cuda_auto(
 ) -> torch.Tensor:
     """FP8 CUDA decode，按显式 host 元数据在单核与 split-K 之间路由。
 
-    单核仍是 correctness-first 实现；split-K 只消除长上下文下的 CTA 并行度不足，
-    不构成性能结论。``max_context_len`` 必须来自 scheduler 的 host-side 元数据，
-    不能从 ``context_lens`` 做 ``.item()`` 或 Python 张量比较。
+    默认按 host-side ``max_context_len`` 给每个 split 至少 32 token，并把 split 数限制在
+    8 以内；原生 CUDA split-K/merge 与 INT8 共用，不读取 device ``context_lens`` 做同步。
 
     Raises:
+        TypeError: K/V 不是匹配的 E4M3FN payload。
         ValueError: 请求 split-K 却未提供 host-side ``max_context_len``。
     """
-    from operators.mini_flash_attention.triton.paged_decode_quantized_splitk import (
-        auto_quantized_decode_num_splits,
-    )
-
-    if num_splits is None:
-        num_splits = (
-            auto_quantized_decode_num_splits(max_context_len, q.shape[1], q.shape[0])
-            if max_context_len is not None
-            else 1
-        )
-    if num_splits <= 1:
-        return paged_decode_quantized_fp8_cuda(
-            q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, softmax_scale
-        )
-    if max_context_len is None:
-        raise ValueError("FP8 split-K decode 需要调用方提供 max_context_len")
-
-    block_size = k_cache.shape[1]
-    kv_per_split = -(-max_context_len // num_splits // block_size) * block_size
-    num_splits = -(-max_context_len // kv_per_split)
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** -0.5
-    partial_out, partial_lse = load_extension().paged_decode_fp8_splitk(
+    if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
+        raise TypeError("FP8 CUDA decode requires float8_e4m3fn K/V payload")
+    if num_splits is None and max_context_len is not None:
+        num_splits = _fp8_cuda_decode_num_splits(max_context_len)
+    return paged_decode_quantized_cuda_auto(
         q,
         k_cache,
         v_cache,
@@ -385,11 +376,21 @@ def paged_decode_quantized_fp8_cuda_auto(
         v_scales,
         block_table,
         context_lens,
-        kv_per_split,
-        num_splits,
-        float(softmax_scale),
+        softmax_scale,
+        max_context_len=max_context_len,
+        num_splits=num_splits,
     )
-    return load_extension().paged_decode_quantized_merge(partial_out, partial_lse)
+
+
+def _fp8_cuda_decode_num_splits(max_context_len: int) -> int:
+    """按 FP8 CUDA 单 CTA 的 token critical path 选择有界 split 数。"""
+    return max(
+        1,
+        min(
+            _FP8_CUDA_MAX_SPLITS,
+            -(-max_context_len // _FP8_CUDA_TOKENS_PER_SPLIT),
+        ),
+    )
 
 
 def paged_decode_quantized_cuda(
@@ -402,15 +403,15 @@ def paged_decode_quantized_cuda(
     context_lens: torch.Tensor,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """原生 CUDA 融合量化（INT8）paged decode（v1 单核，无 split-K）。
+    """原生 CUDA 融合量化（INT8/FP8）paged decode（单核，无 split-K）。
 
-    v1 冻结工作点，其余组合显式报错，不静默降级或走近似档位：
-    payload=int8、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16。
+    冻结工作点之外显式报错，不静默降级或走近似档位：payload 为 signed INT8 或
+    E4M3FN、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16。
 
     Args:
         q: ``[batch, num_q_heads, head_dim]``，fp16/bf16，最后一维连续。
         k_cache/v_cache: ``[num_blocks, block_size, num_kv_heads, head_dim]``，
-            signed ``torch.int8``，必须连续（int32 向量化读取要求 4 字节对齐）。
+            signed ``torch.int8`` 或 ``torch.float8_e4m3fn``，必须连续（32-bit 向量读取）。
         k_scales/v_scales: ``payload.shape[:-1]``，``float32``，必须连续。
         block_table: ``[batch, max_blocks]``，int32。
         context_lens: ``[batch]``，int32。
@@ -447,10 +448,10 @@ def paged_decode_quantized_cuda_auto(
     max_context_len: int | None = None,
     num_splits: int | None = None,
 ) -> torch.Tensor:
-    """原生 CUDA 量化 decode，自动在单核与 split-K 之间路由。
+    """原生 CUDA INT8/FP8 量化 decode，自动在单核与 split-K 之间路由。
 
-    路由启发式复用 Triton 版同一个函数（``auto_quantized_decode_num_splits``），
-    因为它与 payload 格式和消费端实现都无关，只依赖 host 侧已知的 batch 元数据
+    路由启发式来自 backend-neutral 的 ``auto_quantized_decode_num_splits``，
+    只依赖 host 侧已知的 batch 元数据
     （见该函数 docstring）。``max_context_len`` 语义与 Triton 版一致：runner 已知
     的 host-side 整数，提供它才会在长上下文启用 split-K；不提供则固定单核，
     避免为设备 ``context_lens`` 做 host 同步。``num_splits`` 显式给出时跳过
@@ -460,10 +461,6 @@ def paged_decode_quantized_cuda_auto(
         ValueError: ``num_splits > 1`` 但未提供 ``max_context_len``。
         RuntimeError: shape/dtype 不满足 v1 冻结工作点，或 CUDA 不可用。
     """
-    from operators.mini_flash_attention.triton.paged_decode_quantized_splitk import (
-        auto_quantized_decode_num_splits,
-    )
-
     if num_splits is None:
         num_splits = (
             auto_quantized_decode_num_splits(max_context_len, q.shape[1], q.shape[0])

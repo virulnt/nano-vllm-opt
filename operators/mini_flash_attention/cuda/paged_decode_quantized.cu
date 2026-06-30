@@ -1,9 +1,9 @@
-// INT8 scale-only paged decode — correctness-first V1.
+// INT8/FP8 scale-only paged decode 的 warp 协作实现。
 //
 // 固定 FP16/BF16 Q、D=128、GQA 32:8、page=16；其它组合显式拒绝。grid=(batch,q_head)，
-// 四个 warp 交错扫描 token：每 lane 读取 4 个 int8，warp 内完成 QK 归约与 online softmax，
-// 最后由 warp 0 合并四路 LSE。K scale 在 QK 后折叠，V scale 折叠进概率权重；空子序列用
-// 有限 -1e38 哨兵收敛到零输出。该 V1 关注可审查的量化语义和 graph capture，不作延迟承诺。
+// 四个 warp 交错扫描 token：每 lane 读取 4-byte payload，warp 内只做一次 QK 归约，
+// 最后由 warp 0 合并四路 LSE。INT8/FP8 只在 widening 时分化，分页寻址、scale folding、
+// online softmax 与 PV 累加完全共用，避免逐输出元素版本重复 128 次 QK。
 
 #include "paged_decode_quantized.cuh"
 
@@ -18,11 +18,11 @@ namespace mfa_quant {
 namespace {
 
 // 一个 block 处理一个 (batch, q_head)；每 warp 处理交错的 token 子集，见文件头。
-template <typename scalar_t>
+template <typename scalar_t, typename payload_t>
 __global__ void paged_decode_quantized_kernel(
     const scalar_t* __restrict__ q,
-    const int8_t* __restrict__ k_cache,
-    const int8_t* __restrict__ v_cache,
+    const payload_t* __restrict__ k_cache,
+    const payload_t* __restrict__ v_cache,
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     scalar_t* __restrict__ out,
@@ -67,20 +67,15 @@ __global__ void paged_decode_quantized_kernel(
         const int pos_in_block = token % 16;
         const int64_t physical_block = static_cast<int64_t>(table_row[logical_block]);
 
-        // 4 个连续 int8 一次 int32 读入；k_cache 在 host 侧已校验连续，
-        // physical_block/pos_in_block/kv_head_idx 的 stride 组合恒为 4 的倍数字节，对齐安全。
-        const int8_t* k_ptr = k_cache + physical_block * k_block_stride +
-                              static_cast<int64_t>(pos_in_block) * k_token_stride +
-                              static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
-        int32_t k_packed = *reinterpret_cast<const int32_t*>(k_ptr);
-        int8_t k_i8[kElemsPerThread];
-        *reinterpret_cast<int32_t*>(k_i8) = k_packed;
+        // 连续 4-byte payload 由定长 memcpy 读入；生产 cache 天然对齐，测试构造的
+        // 非零 storage_offset view 也保持定义良好，不依赖类型重解释或未对齐解引用。
+        const payload_t* k_ptr = k_cache + physical_block * k_block_stride +
+                                 static_cast<int64_t>(pos_in_block) * k_token_stride +
+                                 static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
+        const float4 k_values = load_payload4(k_ptr);
 
-        float partial = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            partial += q_reg[i] * static_cast<float>(k_i8[i]);
-        }
+        float partial = q_reg[0] * k_values.x + q_reg[1] * k_values.y +
+                        q_reg[2] * k_values.z + q_reg[3] * k_values.w;
         // warp 内 XOR-shuffle 归约：5 步覆盖 32 个 lane，归约后全部 lane 持有同一个和。
 #pragma unroll
         for (int offset = kThreadsPerWarp / 2; offset > 0; offset >>= 1) {
@@ -106,12 +101,10 @@ __global__ void paged_decode_quantized_kernel(
 #pragma unroll
         for (int i = 0; i < kElemsPerThread; ++i) acc[i] *= correction;
 
-        const int8_t* v_ptr = v_cache + physical_block * v_block_stride +
-                              static_cast<int64_t>(pos_in_block) * v_token_stride +
-                              static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
-        int32_t v_packed = *reinterpret_cast<const int32_t*>(v_ptr);
-        int8_t v_i8[kElemsPerThread];
-        *reinterpret_cast<int32_t*>(v_i8) = v_packed;
+        const payload_t* v_ptr = v_cache + physical_block * v_block_stride +
+                                 static_cast<int64_t>(pos_in_block) * v_token_stride +
+                                 static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
+        const float4 v_values = load_payload4(v_ptr);
 
         float v_scale = 0.0f;
         if (lane_id == 0) {
@@ -124,10 +117,10 @@ __global__ void paged_decode_quantized_kernel(
 
         // V 侧 scale folding：P·(s_v V) = (P·s_v)·V，折叠进概率权重。
         const float weight = p * v_scale;
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            acc[i] += weight * static_cast<float>(v_i8[i]);
-        }
+        acc[0] += weight * v_values.x;
+        acc[1] += weight * v_values.y;
+        acc[2] += weight * v_values.z;
+        acc[3] += weight * v_values.w;
 
         m = new_m;
     }
@@ -182,12 +175,13 @@ __global__ void paged_decode_quantized_kernel(
     }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename payload_t>
 void launch_paged_decode_quantized(PagedDecodeQuantizedParams& params, cudaStream_t stream) {
     const dim3 grid(params.batch, params.num_q_heads);
     const dim3 block(kThreadsPerBlock);
-    paged_decode_quantized_kernel<scalar_t><<<grid, block, 0, stream>>>(
-        static_cast<const scalar_t*>(params.q_ptr), params.k_cache_ptr, params.v_cache_ptr, params.k_scales_ptr,
+    paged_decode_quantized_kernel<scalar_t, payload_t><<<grid, block, 0, stream>>>(
+        static_cast<const scalar_t*>(params.q_ptr), static_cast<const payload_t*>(params.k_cache_ptr),
+        static_cast<const payload_t*>(params.v_cache_ptr), params.k_scales_ptr,
         params.v_scales_ptr, static_cast<scalar_t*>(params.out_ptr), params.block_table_ptr, params.context_lens_ptr,
         params.q_batch_stride, params.q_head_stride, params.k_block_stride, params.k_token_stride,
         params.k_head_stride, params.v_block_stride, params.v_token_stride, params.v_head_stride,
@@ -201,9 +195,15 @@ void launch_paged_decode_quantized(PagedDecodeQuantizedParams& params, cudaStrea
 
 void run_paged_decode_quantized(PagedDecodeQuantizedParams& params, cudaStream_t stream) {
     if (params.is_bf16) {
-        launch_paged_decode_quantized<at::BFloat16>(params, stream);
+        if (params.is_fp8) {
+            launch_paged_decode_quantized<at::BFloat16, __nv_fp8_e4m3>(params, stream);
+        } else {
+            launch_paged_decode_quantized<at::BFloat16, int8_t>(params, stream);
+        }
+    } else if (params.is_fp8) {
+        launch_paged_decode_quantized<at::Half, __nv_fp8_e4m3>(params, stream);
     } else {
-        launch_paged_decode_quantized<at::Half>(params, stream);
+        launch_paged_decode_quantized<at::Half, int8_t>(params, stream);
     }
 }
 

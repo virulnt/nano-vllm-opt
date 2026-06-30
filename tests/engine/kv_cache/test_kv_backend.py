@@ -17,12 +17,12 @@ from myvllm.engine.kv_backend import (
 )
 from myvllm.engine.kv_quant import KVQuantMode
 from myvllm.layers.attention import Attention
+from myvllm.utils.context import PrefillGroup, reset_context, set_context
 from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,
     paged_prefill_attention_int8_reference,
     scatter_int8_reference,
 )
-from myvllm.utils.context import reset_context, set_context
 
 
 def _storage(dtype=torch.float16):
@@ -255,7 +255,7 @@ def test_quantized_backend_rejects_unknown_attention_backend():
 
 
 def test_quantized_backend_accepts_fp8_with_cuda_attention_backend():
-    """FP8 CUDA 的 store + correctness-first decode 是显式可选路径。"""
+    """FP8 CUDA 的 store + warp 协作 decode 是显式可选路径。"""
     backend = QuantizedKVBackend(KVQuantMode.FP8_PER_TOKEN_HEAD, "cuda")
     assert backend.attention_backend == "cuda"
 
@@ -725,6 +725,102 @@ def test_quantized_backend_cuda_paged_prefill_matches_triton_backend(
 
 
 @pytest.mark.gpu
+def test_quantized_backend_cuda_mixed_prefill_matches_independent_oracles():
+    """cache-backed 与 fresh 行在同一 forward 分组，分别对拍分页与 raw oracle。"""
+    torch.manual_seed(29)
+    dtype = torch.float16
+    storage = _int8_storage(dtype, device="cuda", blocks=2, heads=2, head_dim=64)
+    past_k = torch.randn(2, 2, 64, dtype=dtype, device="cuda")
+    past_v = torch.randn_like(past_k)
+    scatter_int8_reference(
+        past_k,
+        past_v,
+        torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+        storage.k_cache,
+        storage.v_cache,
+        storage.k_scale_cache,
+        storage.v_scale_cache,
+    )
+    expected_storage = KVCacheStorage(
+        *(tensor.clone() for tensor in (
+            storage.k_cache,
+            storage.v_cache,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
+        ))
+    )
+    q = torch.randn(4, 4, 64, dtype=dtype, device="cuda")
+    k = torch.randn(4, 2, 64, dtype=dtype, device="cuda")
+    v = torch.randn_like(k)
+    slot_mapping = torch.tensor([2, 256, 257, 258], dtype=torch.int32, device="cuda")
+    scatter_int8_reference(
+        k,
+        v,
+        slot_mapping,
+        expected_storage.k_cache,
+        expected_storage.v_cache,
+        expected_storage.k_scale_cache,
+        expected_storage.v_scale_cache,
+    )
+    cached_group = PrefillGroup(
+        0,
+        1,
+        torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+        torch.tensor([0, 3], dtype=torch.int32, device="cuda"),
+        1,
+        3,
+        torch.tensor([[0]], dtype=torch.int32, device="cuda"),
+    )
+    fresh_group = PrefillGroup(
+        1,
+        4,
+        torch.tensor([0, 3], dtype=torch.int32, device="cuda"),
+        torch.tensor([0, 3], dtype=torch.int32, device="cuda"),
+        3,
+        3,
+        None,
+    )
+    metadata = SimpleNamespace(
+        slot_mapping=slot_mapping,
+        prefill_groups=(cached_group, fresh_group),
+    )
+
+    expected_cached = paged_prefill_attention_int8_reference(
+        q[:1],
+        expected_storage.k_cache,
+        expected_storage.v_cache,
+        expected_storage.k_scale_cache,
+        expected_storage.v_scale_cache,
+        cached_group.block_tables,
+        cached_group.cu_seqlens_q,
+        cached_group.cu_seqlens_k,
+        scale=0.125,
+    )
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
+
+    expected_fresh = varlen_attention_ref(
+        q[1:],
+        k[1:],
+        v[1:],
+        fresh_group.cu_seqlens_q,
+        fresh_group.cu_seqlens_k,
+        scale=0.125,
+    )
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
+        q, k, v, storage, metadata, 0.125
+    )
+
+    torch.testing.assert_close(
+        actual.float(),
+        torch.cat((expected_cached, expected_fresh), dim=0).float(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    assert torch.equal(storage.k_cache, expected_storage.k_cache)
+    assert torch.equal(storage.v_scale_cache, expected_storage.v_scale_cache)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_quantized_backend_cuda_decode_matches_triton_backend(dtype):
     """T9：INT8×cuda 的原生 CUDA decode（v1 单核）接线后必须与 triton 消费端容差
@@ -827,6 +923,97 @@ def _fresh_prefill_metadata(num_new=2):
         block_tables=None,
         is_prefill=True,
     )
+
+
+def test_quantized_mixed_prefill_splits_fresh_from_cache_backed(monkeypatch):
+    """mixed forward 只写一次 cache，并按组选择 paged/fresh consumer。"""
+    storage = _int8_storage(torch.float16, heads=2, head_dim=64)
+    groups = (
+        PrefillGroup(
+            0,
+            2,
+            torch.tensor([0, 1, 2], dtype=torch.int32),
+            torch.tensor([0, 4, 9], dtype=torch.int32),
+            1,
+            5,
+            torch.tensor([[0], [1]], dtype=torch.int32),
+        ),
+        PrefillGroup(
+            2,
+            5,
+            torch.tensor([0, 3], dtype=torch.int32),
+            torch.tensor([0, 3], dtype=torch.int32),
+            3,
+            3,
+            None,
+        ),
+    )
+    metadata = SimpleNamespace(
+        slot_mapping=torch.arange(5, dtype=torch.int32),
+        prefill_groups=groups,
+    )
+    q = torch.randn(5, 2, 64, dtype=torch.float16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    calls = []
+
+    monkeypatch.setattr(
+        kv_backend,
+        "quantize_and_scatter_per_token_head",
+        lambda *args, **kwargs: calls.append(("store", args[0].shape[0])),
+    )
+    monkeypatch.setattr(
+        kv_backend,
+        "paged_prefill_quantized_triton",
+        lambda query, *args, **kwargs: (
+            calls.append(("paged", query.shape[0])),
+            torch.full_like(query, 1),
+        )[1],
+    )
+    monkeypatch.setattr(
+        kv_backend,
+        "varlen_prefill_triton",
+        lambda query, key, value, *args, **kwargs: (
+            calls.append(("fresh", query.shape[0], key.shape[0], value.shape[0])),
+            torch.full_like(query, 2),
+        )[1],
+    )
+
+    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(
+        q, k, v, storage, metadata, 0.125
+    )
+
+    assert calls == [("store", 5), ("paged", 2), ("fresh", 3, 3, 3)]
+    assert torch.equal(out[:2], torch.ones_like(out[:2]))
+    assert torch.equal(out[2:], torch.full_like(out[2:], 2))
+
+
+def test_quantized_mixed_prefill_rejects_incomplete_groups(monkeypatch):
+    storage = _int8_storage(torch.float16, heads=2, head_dim=64)
+    metadata = SimpleNamespace(
+        prefill_groups=(
+            PrefillGroup(
+                0,
+                1,
+                torch.tensor([0, 1], dtype=torch.int32),
+                torch.tensor([0, 1], dtype=torch.int32),
+                1,
+                1,
+                None,
+            ),
+        )
+    )
+    monkeypatch.setattr(
+        kv_backend,
+        "quantize_and_scatter_per_token_head",
+        lambda *args, **kwargs: pytest.fail("metadata 非法时不应先写 cache"),
+    )
+    q = torch.randn(2, 2, 64, dtype=torch.float16)
+
+    with pytest.raises(ValueError, match="只覆盖 1/2"):
+        QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(
+            q, q, q, storage, metadata, 0.125
+        )
 
 
 def test_quantized_fresh_prefill_uses_triton_varlen_by_default(monkeypatch):

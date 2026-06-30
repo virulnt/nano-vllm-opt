@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 
 from myvllm.engine.kv_quant import KVQuantMode, quant_bounds
-from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_EPS
+from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS
 
 __all__ = [
     "fused_qk_norm_rope_quant_store",

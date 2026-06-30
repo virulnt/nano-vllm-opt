@@ -138,6 +138,18 @@ def test_prepare_prefill_mixed_batch_with_evicted_decode_seq():
         decode_seq.block_table[-1] * BS + decode_seq.last_block_num_tokens - 1
     )
     assert context.slot_mapping[0].item() == expected_slot
+    # mixed batch 必须保留一次 model forward，但 attention metadata 分成
+    # cache-backed decode 与 fresh prefill；后者不能继承整批 block table。
+    assert context.prefill_groups is not None
+    assert [(group.query_start, group.query_end) for group in context.prefill_groups] == [
+        (0, 1),
+        (1, 301),
+    ]
+    assert context.prefill_groups[0].block_tables is not None
+    assert context.prefill_groups[0].block_tables[0].tolist() == decode_seq.block_table
+    assert context.prefill_groups[1].block_tables is None
+    assert context.prefill_groups[1].cu_seqlens_q.tolist() == [0, 300]
+    assert context.prefill_groups[1].cu_seqlens_k.tolist() == [0, 300]
     # 位置保持真实序号
     assert positions[0].item() == decode_seq.num_tokens - 1
     reset_context()

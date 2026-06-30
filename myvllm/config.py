@@ -20,7 +20,6 @@ logger = logging.getLogger("myvllm.config")
 
 if TYPE_CHECKING:
     from myvllm.quant.compressed_tensors import QuantArtifactMetadata
-    from myvllm.quant.dispatch import W8A8ExecutionProfile
 
 
 def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
@@ -135,9 +134,6 @@ class Config:
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(
         init=False, default=None, repr=False
     )
-    # 形状分区间派发 profile；只决定融合/未融合与服务路由建议，绝不触发运行期权重反量化。
-    w8a8_dispatch_profile: str | None = None
-    w8a8_dispatch_strict: bool = False
     w8a8_producer_fusion: bool = True
     w8a8_int8_producer_backend: str | None = None
     # FP8 producer 融合核（RMSNorm/SiLU + per-token FP8 量化）与未融合路径的激活量化
@@ -152,9 +148,6 @@ class Config:
     # 三者数学契约相同（见 operators/gemm/__init__.py），各自独立对齐 float64 oracle。
     # 无隐式回退：cutlass 要求 K 为 16 元素倍数，不满足时在 can_implement 阶段显式报错。
     w8a8_int8_gemm_backend: str | None = None
-    w8a8_execution_profile: "W8A8ExecutionProfile | None" = field(
-        init=False, default=None, repr=False
-    )
     # FP8 GEMM 后端选择（仅 quantization="w8a8_fp8" 时生效）：
     #   "auto_probe"       实测 scaled_mm/triton_epilogue 在本层真实 (N,K) 形状/代表性 M
     #                      上的吞吐后选路；cutlass/cuda 不参与探测，只能显式选择
@@ -282,8 +275,8 @@ class Config:
         assert self.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
         # "cuda" 的 FP16/BF16、INT8 与 FP8 KV 写入/decode 都经原生实现接进引擎；
         # INT8/FP8 的 prefix/chunked paged prefill 也直接读 payload、FP32 scale 页和 block table。
-        # FP8 与量化 paged-prefill 均为 correctness-first，默认仍是 "triton"，不能因可选
-        # backend 的存在改变既有复现路径。
+        # 量化 paged-prefill 仍为 correctness-first；INT8/FP8 decode 已接入原生 CUDA
+        # warp 协作实现。backend 只按显式解析结果派发，不做运行时 fallback。
         if self.decode_qkv_preprocess_backend not in ("auto", "unfused", "cuda"):
             raise ValueError(
                 "decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'"
@@ -315,8 +308,6 @@ class Config:
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
         assert self.ngram_corpus_max_entries >= 1
-        if type(self.w8a8_dispatch_strict) is not bool:
-            raise TypeError("w8a8_dispatch_strict 必须是 bool")
         if type(self.w8a8_producer_fusion) is not bool:
             raise TypeError("w8a8_producer_fusion 必须是 bool")
         if self.w8a8_int8_producer_backend not in ("triton", "cuda"):
@@ -378,30 +369,9 @@ class Config:
             # QuantScheme 匹配结果必须与 quantization 取值一致；两者不一致说明上面
             # 的廉价预判和 inspect 内部的权威校验对同一产物给出了不同答案，理论不可达。
             assert self.quant_artifact_metadata.execution_plan == self.quantization
-            if self.quantization != "w8a8_int8" and (
-                self.w8a8_dispatch_profile is not None or self.w8a8_dispatch_strict
-            ):
-                raise ValueError(
-                    "w8a8_dispatch_profile/w8a8_dispatch_strict 目前只支持 "
-                    "quantization='w8a8_int8'；FP8 的形状分区间派发 profile 尚未实现"
-                )
-            if self.w8a8_dispatch_profile is not None:
-                from myvllm.quant.dispatch import load_w8a8_execution_profile
-
-                profile_path = os.path.abspath(
-                    os.path.expanduser(self.w8a8_dispatch_profile)
-                )
-                self.w8a8_execution_profile = load_w8a8_execution_profile(profile_path)
-                self.w8a8_dispatch_profile = profile_path
-            elif self.w8a8_dispatch_strict:
-                raise ValueError("strict W8A8 benchmark 必须提供 w8a8_dispatch_profile")
-        elif (
-            self.w8a8_dispatch_profile is not None
-            or self.w8a8_dispatch_strict
-            or not self.w8a8_producer_fusion
-        ):
+        elif not self.w8a8_producer_fusion:
             raise ValueError(
-                "W8A8 dispatch profile 只能与 quantization='w8a8_int8'/'w8a8_fp8' 同时使用"
+                "w8a8_producer_fusion 只能与 quantization='w8a8_int8'/'w8a8_fp8' 同时使用"
             )
         self.hf_config = AutoConfig.from_pretrained(self.model)
         cuda_preprocess_error = _cuda_decode_qkv_preprocess_error(self)
@@ -418,17 +388,6 @@ class Config:
             )
         elif self.decode_qkv_preprocess_backend == "cuda" and cuda_preprocess_error:
             raise ValueError(cuda_preprocess_error)
-        # strict benchmark 在创建 process group 和分配模型参数前完成 ABI 预检；
-        # ModelRunner 仍会在 rank device 上再次绑定，防止进程环境发生变化。
-        if self.w8a8_execution_profile is not None and self.w8a8_dispatch_strict:
-            from myvllm.quant.dispatch import bind_runtime, current_runtime_signature
-
-            self.w8a8_execution_profile = bind_runtime(
-                self.w8a8_execution_profile,
-                current_runtime_signature(0),
-                input_dtype=str(self.hf_config.dtype).removeprefix("torch."),
-                strict=True,
-            )
         self.max_model_len = min(
             self.max_model_len, self.hf_config.max_position_embeddings
         )  # 训练时确定的最大绝对上下文长度，由位置编码确认

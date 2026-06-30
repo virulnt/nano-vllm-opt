@@ -1,8 +1,8 @@
 """mini_flash_attention operator family：同一语义的三个独立实现。
 
 三个 backend 是**平级实现**，不是主实现加降级链。`attention_backend="cuda"` 显式
-选择原生 FP16/BF16 路径或量化 decode；其中 FP8 decode 是 correctness-first 单核/split-K，
-不暗示性能结论。本模块只暴露 backend 命名空间，不提供"自动选最快后端"的入口：调用方
+选择原生 FP16/BF16 路径或量化 decode；INT8/FP8 decode 共享 warp 协作单核/split-K，
+两种 payload 只在 4-byte widening 阶段分化。本模块只暴露 backend 命名空间，不提供"自动选最快后端"的入口：调用方
 显式选择，选错时在对应 wrapper 处报错。生产引擎默认接 `triton`，`attention_backend="cuda"`
 时改走 `cuda`（见 `myvllm/engine/kv_backend.py`）。
 
@@ -23,8 +23,8 @@ head_dim                     任意      2 的幂                     仅 64 / 1
 ===========================  ========  =========================  ===================
 
 CUDA backend 的量化能力：INT8 走 `paged_decode_quantized_cuda_auto`，FP8 走
-`paged_decode_quantized_fp8_cuda_auto`；两档都有 split-K + 同一 LSE merge 数学，但 FP8
-实现仍是 correctness-first，未作性能结论。两档量化分页 prefill 也是 correctness-first
+`paged_decode_quantized_fp8_cuda_auto`；两档共用 warp 映射、split-K 与 LSE merge 数学。
+两档量化分页 prefill 仍是 correctness-first
 CUDA 实现，未作性能结论。传入 uint8 等 dtype 不匹配的 payload 会在 dtype 检查处显式
 报错，不会静默退回 Triton。
 
