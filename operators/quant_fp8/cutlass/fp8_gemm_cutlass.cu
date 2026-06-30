@@ -4,14 +4,15 @@
 // 输出前的 EVT 以 FP32 执行 ``acc * a_scale[row] * b_scale[column]``。B 的这个列主
 // 视图与调用约定的 [N,K] 行主序逐字节等价，故不需要转置或权重重排。
 //
-// Grid/block 由 CUTLASS Universal GEMM 根据按 M 分档选出的 threadblock tile 分派；M/N
-// 尾块由 CUTLASS predication 处理。档位表见 kTileTable 上方注释：小 M 下 BM=128 的
-// wide tile 只发 ceil(N/64) 个 CTA 且浪费 127 行，分档把 BM 降到 16/32 换取更多有效
-// 工作。三档一律沿用 arch::OpMultiplyAdd —— 换 tile 只改分块，不改累加语义，
-// 不引入 vLLM 小 M 档使用的 OpMultiplyAddFastAccum。A/B 的 K 维需 16-byte（16 FP8 元素）对齐，这是
-// SM89 FP8 tensor-op 的 ABI，can_implement 失败时向 Python 显式报错而非换 backend。
-// 全部 launch 使用 PyTorch 当前 stream；workspace 是 stream-ordered tensor，因此在
-// extension 已构建后可用于 CUDA graph capture。
+// Grid/block 由 CUTLASS Universal GEMM 根据 (M,N,K) 分档：M<=512 保留低浪费的小 M
+// tile；大 M 使用 vLLM SM89 W8A8 的 128x128/256x128 tile，长 K、窄 N 的 down projection
+// 使用同一 EVT 的 Stream-K 调度。M/N 尾块由 CUTLASS predication 处理。大 M tile 的模板
+// 取自 vLLM commit 163e091b 的 scaled_mm_c2x_sm89_dispatch.cuh；本实现只复用 tile、
+// FastAccum tag 与 Stream-K 调度，scale-only per-token/per-channel ABI 仍由本文件的 EVT 定义。
+// A/B 的 K 维需 16-byte（16 FP8 元素）对齐，这是 SM89 FP8 tensor-op 的 ABI，
+// can_implement 失败时向 Python 显式报错而非换 backend。
+// 全部 launch 使用 PyTorch 当前 stream。生产 CUDA graph 只覆盖 M<=64 的 identity
+// swizzle decode 档；大 M Stream-K 仅用于 eager prefill，不把未验证的 graph 能力外推到该档。
 
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/gemm.h"
@@ -39,7 +40,10 @@ static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(cutlass::float_e4m3_t),
 /// \tparam TileShape_ threadblock tile (BM, BN, BK)。
 /// \tparam WarpShape_ warp tile，必须整除 TileShape_。
 /// \tparam kStages_ 主循环软件流水级数。
-template <typename ElementOutput_, typename TileShape_, typename WarpShape_, int kStages_>
+template <typename ElementOutput_, typename TileShape_, typename WarpShape_, int kStages_,
+          typename MathOperator_ = cutlass::arch::OpMultiplyAdd,
+          typename ThreadblockSwizzle_ =
+              cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>
 struct Fp8GemmEvt {
     using ElementA = cutlass::float_e4m3_t;
     using LayoutA = cutlass::layout::RowMajor;
@@ -93,9 +97,9 @@ struct Fp8GemmEvt {
         OperatorClass, ArchTag,
         ThreadblockShape, WarpShape, InstructionShape,
         Evtd,
-        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+        ThreadblockSwizzle_,
         kStages,
-        cutlass::arch::OpMultiplyAdd,
+        MathOperator_,
         kEpilogueStages>::GemmKernel;
     using Op = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 };
@@ -121,11 +125,16 @@ void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_
                 "operators.quant_fp8.cutlass expects contiguous float32 scales [M] and [N]");
 }
 
-template <typename ElementOutput, typename TileShape, typename WarpShape, int kStages>
+template <typename ElementOutput, typename TileShape, typename WarpShape, int kStages,
+          typename MathOperator = cutlass::arch::OpMultiplyAdd,
+          typename ThreadblockSwizzle =
+              cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+          cutlass::gemm::GemmUniversalMode Mode = cutlass::gemm::GemmUniversalMode::kGemm>
 void run_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
               const at::Tensor& b_scale, at::Tensor& c, int m, int n, int k,
               cudaStream_t stream) {
-    using Gemm = Fp8GemmEvt<ElementOutput, TileShape, WarpShape, kStages>;
+    using Gemm = Fp8GemmEvt<ElementOutput, TileShape, WarpShape, kStages, MathOperator,
+                            ThreadblockSwizzle>;
     typename Gemm::Evtd::Arguments callback_args{
         {
             {
@@ -141,7 +150,7 @@ void run_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scal
     };
 
     typename Gemm::Op::Arguments arguments(
-        cutlass::gemm::GemmUniversalMode::kGemm, cutlass::gemm::GemmCoord(m, n, k),
+        Mode, cutlass::gemm::GemmCoord(m, n, k),
         /*batch_count=*/1, callback_args,
         reinterpret_cast<cutlass::float_e4m3_t*>(a.data_ptr<c10::Float8_e4m3fn>()),
         reinterpret_cast<cutlass::float_e4m3_t*>(b.data_ptr<c10::Float8_e4m3fn>()),
@@ -171,12 +180,12 @@ void run_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scal
 
 }  // namespace
 
-// tile 分档。三组配置是同一 EVT kernel 的不同模板实例，累加语义（FP32 + OpMultiplyAdd）
-// 与 epilogue 完全一致，只有分块不同；FP32 累加不满足结合律，所以换 tile 会改变最低位，
-// 判据是各自与 float64 oracle 的容差，不是 tile 之间逐位相同（这一点与 INT8 版相反）。
+// tile 分档。所有配置共用 FP32 accumulator 与同一 EVT；FastAccum 是 CUTLASS 的 SM89
+// 主循环调度 tag，不改变 mma.sync 的 FP32 累加 ABI。FP32 不满足结合律，因此分块或
+// Stream-K 会改变最低位，判据是各自与 float64 oracle 的容差，而非 tile 间逐位相同。
 //
-// 档位阈值由实测钉死（RTX 4070 SUPER / sm_89、Qwen3-4B 四个 Linear 形状、冷 L2、
-// 中位数 / 50 次重复、四层合计 us，原始数据 data/gemm_backend_fp8_cold_tiles.json）：
+// M<=512 的阈值由 RTX 4070 SUPER / Qwen3-4B 四类 Linear 冷 L2 实测钉死（原始数据
+// data/gemm_backend_fp8_cold_tiles.json）：
 //
 //   M      m16     m32    wide   triton_epilogue
 //     1  319.5   320.5   365.6   315.6
@@ -190,8 +199,8 @@ void run_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scal
 // - m32 与 wide 的交叉点在 M=64 与 65 之间：M=64 时 m32 领先 7.9%，M=65 起 wide 反超
 //   2.7%。故 max_m 取 64，而不是设计初值假设的 32。
 //
-// 换硬件或换形状族需要重测。split-K 不在候选内：Sm80 EVT 同时拒绝 SplitKParallel 与
-// SplitKSerial（见 cutlass/gemm/kernel/gemm_universal_with_visitor.h 的两条 assert）。
+// 换硬件或换形状族需要重测。M>512 的 shape 分档来自同卡端到端与四类投影微基准；
+// Stream-K 只用于 K>=8192、N<=4096 的长规约形状，其他形状继续用 identity swizzle。
 struct TileEntry {
     const char* id;
     int max_m;  // 含；wide 用 INT_MAX 兜底
@@ -202,14 +211,20 @@ constexpr TileEntry kTileTable[] = {
     {"wide", std::numeric_limits<int>::max()},
 };
 
-/// \brief 返回 M 在自动分档下选中的 tile id；Python 侧 select_tile 与 kernel 分派同源。
-const char* select_tile_for_m(int m) {
-    for (const auto& entry : kTileTable) {
-        if (m <= entry.max_m) {
-            return entry.id;
+/// \brief 返回 (M,N,K) 在自动分档下选中的 tile id；Python 与生产分派同源。
+const char* select_tile_for_shape(int m, int n, int k) {
+    if (m <= 512) {
+        for (const auto& entry : kTileTable) {
+            if (m <= entry.max_m) {
+                return entry.id;
+            }
         }
     }
-    return kTileTable[std::size(kTileTable) - 1].id;  // 理论不可达，M <= INT_MAX
+    // 大 M 分档只改变 threadblock/调度，不改变 FP32 累加和 EVT scale 语义。
+    if (n <= 4096) {
+        return k >= 8192 ? "vllm_n4k_streamk" : "vllm_n4k";
+    }
+    return n <= 8192 ? "vllm_n8k" : "vllm_big";
 }
 
 /// \brief 按 tile id 展开到对应的 run_gemm 模板实例，非法 id 显式报错。
@@ -227,9 +242,24 @@ void dispatch_tile(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a
     } else if (tile == "wide") {
         run_gemm<ElementOutput, GemmShape<128, 64, 128>, GemmShape<64, 32, 128>, 3>(
             a, b, a_scale, b_scale, c, m, n, k, stream);
+    } else if (tile == "vllm_n4k" || tile == "vllm_big") {
+        run_gemm<ElementOutput, GemmShape<128, 128, 64>, GemmShape<64, 64, 64>, 5,
+                 cutlass::arch::OpMultiplyAddFastAccum>(
+            a, b, a_scale, b_scale, c, m, n, k, stream);
+    } else if (tile == "vllm_n8k") {
+        run_gemm<ElementOutput, GemmShape<256, 128, 64>, GemmShape<64, 64, 64>, 3,
+                 cutlass::arch::OpMultiplyAddFastAccum>(
+            a, b, a_scale, b_scale, c, m, n, k, stream);
+    } else if (tile == "vllm_n4k_streamk") {
+        run_gemm<ElementOutput, GemmShape<128, 128, 64>, GemmShape<64, 64, 64>, 5,
+                 cutlass::arch::OpMultiplyAddFastAccum,
+                 cutlass::gemm::threadblock::ThreadblockSwizzleStreamK,
+                 cutlass::gemm::GemmUniversalMode::kGemmSplitKParallel>(
+            a, b, a_scale, b_scale, c, m, n, k, stream);
     } else {
         TORCH_CHECK(false, "operators.quant_fp8.cutlass: 未知的 tile id ", tile,
-                    "，合法值为 m16/m32/wide 或空串（按 M 自动分档）");
+                    "，合法值为 m16/m32/wide/vllm_n4k/vllm_n8k/vllm_big/"
+                    "vllm_n4k_streamk 或空串（按 M/N/K 自动分档）");
     }
 }
 
@@ -239,8 +269,8 @@ void dispatch_tile(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a
 /// \param a_scale [M] contiguous CUDA float32.
 /// \param b_scale [N] contiguous CUDA float32.
 /// \param out_dtype fp16 or bf16.
-/// \param tile 显式 threadblock tile id（"m16"/"m32"/"wide"），空串表示按 M 自动分档。
-///        三档只影响性能与最低位舍入，不改变数值口径。
+/// \param tile 显式 threadblock tile id，空串表示按 (M,N,K) 自动分档。各档只影响
+///        分块/调度与 FP32 累加顺序，不改变 scale-only 数学契约。
 /// \return [M,N] CUDA output on the caller's current stream.
 at::Tensor fp8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
                             const at::Tensor& b_scale, at::ScalarType out_dtype,
@@ -256,7 +286,7 @@ at::Tensor fp8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b, const at::
     if (m == 0 || n == 0) {
         return c;
     }
-    const std::string resolved = tile.empty() ? select_tile_for_m(m) : tile;
+    const std::string resolved = tile.empty() ? select_tile_for_shape(m, n, k) : tile;
     const auto stream = at::cuda::getCurrentCUDAStream();
     if (out_dtype == at::kHalf) {
         dispatch_tile<cutlass::half_t>(a, b, a_scale, b_scale, c, m, n, k, resolved, stream);
@@ -279,7 +309,7 @@ at::Tensor fp8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
                             const at::Tensor& a_scale, const at::Tensor& b_scale,
                             at::ScalarType out_dtype, const std::string& tile);
 
-const char* select_tile_for_m(int m);
+const char* select_tile_for_shape(int m, int n, int k);
 
 }  // namespace nano_quant_fp8_cutlass
 
@@ -289,6 +319,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("a_scale"), py::arg("b_scale"), py::arg("out_dtype"),
           py::arg("tile") = std::string());
     m.def("select_tile",
-          [](int m) { return std::string(nano_quant_fp8_cutlass::select_tile_for_m(m)); },
-          py::arg("m"));
+          [](int m, int n, int k) {
+              return std::string(nano_quant_fp8_cutlass::select_tile_for_shape(m, n, k));
+          },
+          py::arg("m"), py::arg("n"), py::arg("k"));
 }

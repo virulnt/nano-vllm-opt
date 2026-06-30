@@ -158,6 +158,21 @@ def test_scaled_mm_matches_oracle_with_bf16_output():
     _assert_matches_oracle(fp8_gemm_scaled_mm, 64, 256, 512, out_dtype=torch.bfloat16)
 
 
+def test_scaled_mm_enables_fast_accum(monkeypatch):
+    """漏传该开关会让 sm_89 大 M 路径退回已实测慢约 2.5x 的主循环。"""
+    a, b, a_scale, b_scale = _make_operands(4, 32, 64)
+    called = {}
+
+    def fake_scaled_mm(a_arg, b_arg, **kwargs):
+        called.update(kwargs)
+        return torch.empty((a_arg.shape[0], b_arg.shape[1]), device=a_arg.device,
+                           dtype=kwargs["out_dtype"])
+
+    monkeypatch.setattr(torch, "_scaled_mm", fake_scaled_mm)
+    fp8_gemm_scaled_mm(a, b, a_scale, b_scale, out_dtype=torch.bfloat16)
+    assert called["use_fast_accum"] is True
+
+
 def test_scaled_mm_rejects_fp16_output_instead_of_returning_wrong_numbers():
     """实测发现：逐行/逐列缩放 + fp16 输出在本环境下不报错但数值错误（幅值偏大
     60~90x，见 operators/quant_fp8/pytorch/baseline.py 模块 docstring）。后端 A
@@ -273,6 +288,12 @@ def test_both_backends_agree_within_sqnr():
 # 与 float64 oracle 的容差（SQNR + 逐元素上界），不能像 INT8 那样要求逐位相同。
 
 FP8_CUTLASS_TILE_IDS = ("m16", "m32", "wide")
+FP8_CUTLASS_LARGE_M_TILE_CASES = (
+    ("vllm_n4k", 512, 2560, 4096),
+    ("vllm_n8k", 512, 6144, 2560),
+    ("vllm_big", 512, 19456, 2560),
+    ("vllm_n4k_streamk", 512, 2560, 9728),
+)
 
 
 @pytest.mark.parametrize("tile", FP8_CUTLASS_TILE_IDS)
@@ -289,17 +310,36 @@ def test_fp8_cutlass_tiles_match_oracle(tile, m):
 
 
 @pytest.mark.parametrize(
-    ("m", "expected"),
-    [(1, "m32"), (16, "m32"), (32, "m32"), (64, "m32"), (65, "wide"), (512, "wide")],
+    ("tile", "m", "n", "k"), FP8_CUTLASS_LARGE_M_TILE_CASES
 )
-def test_fp8_cutlass_m_ladder_boundaries(m, expected):
-    """自动分档只有 m32/wide 两档，边界 64 由实测定（见 kTileTable 上方的表）。
+def test_fp8_cutlass_large_m_tiles_match_oracle(tile, m, n, k):
+    """大 M 身份/Stream-K 变体分别对齐独立 oracle，dispatch 不能掩盖数值缺陷。"""
+    _assert_matches_oracle(
+        lambda *args, out_dtype: fp8_gemm_cutlass(
+            *args, out_dtype=out_dtype, tile=tile
+        ),
+        m, n, k,
+    )
 
-    m16 仍是合法的显式 tile id，但按 5% 合并判据不参与自动分档。
-    """
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "expected"),
+    [
+        (1, 6144, 2560, "m32"),
+        (64, 6144, 2560, "m32"),
+        (65, 6144, 2560, "wide"),
+        (512, 6144, 2560, "wide"),
+        (513, 2560, 4096, "vllm_n4k"),
+        (513, 6144, 2560, "vllm_n8k"),
+        (513, 19456, 2560, "vllm_big"),
+        (513, 2560, 9728, "vllm_n4k_streamk"),
+    ],
+)
+def test_fp8_cutlass_dispatch_boundaries(m, n, k, expected):
+    """M<=512 保留 decode/小 prefill 分档，大 M 再按 Qwen 投影 shape 选路。"""
     from operators.quant_fp8.cutlass import select_tile
 
-    assert select_tile(m) == expected
+    assert select_tile(m, n, k) == expected
 
 
 def test_fp8_cutlass_rejects_unknown_tile():

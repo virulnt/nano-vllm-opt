@@ -29,8 +29,8 @@ _FP8_GEMM_BACKENDS = ("auto_probe", "scaled_mm", "triton_epilogue", "cutlass", "
 # auto_probe 实际参与实测选路的候选，是 `_FP8_GEMM_BACKENDS` 的真子集：cutlass/cuda
 # 只作为显式选择开放，不进探测集合。两个理由——探测成本随候选数线性上升（15 个 M 点 ×
 # 每层四类形状），且扩探测集合会改变默认路径的选路结果，属于独立决策。
-# 这也是本次扩展**不需要**升 `FP8_AUTO_PROBE_VERSION` 的原因：探测的候选与测量方法
-# 都没变，旧磁盘缓存条目仍然与当前分区逻辑一致，不存在被错误消费的风险。
+# native backend 不加入 auto_probe；候选集合或任一候选的测量执行策略变化时必须升级
+# `FP8_AUTO_PROBE_VERSION`，防止旧磁盘决策被新实现误用。
 _FP8_AUTO_PROBE_CANDIDATES = ("scaled_mm", "triton_epilogue")
 _INT8_GEMM_BACKENDS = ("triton", "cuda", "cutlass")
 
@@ -149,7 +149,7 @@ _AUTO_PROBE_REPEAT = 20
 # M 点集或测量方法变了必须在这里体现，否则磁盘缓存里旧点集的 decisions 会被新
 # `_bucket_for_m` 用错误的 key 结构消费（`_auto_probe_backend` 靠这个版本号让
 # 陈旧缓存条目自然失效为 cache miss，不是静默复用不匹配的分区）。
-FP8_AUTO_PROBE_VERSION = "fp8-gemm-auto-probe-v2-15pt"
+FP8_AUTO_PROBE_VERSION = "fp8-gemm-auto-probe-v3-fast-accum-15pt"
 
 _auto_probe_cache: dict[tuple[int, int, str], dict[int, str]] = {}
 _auto_probe_lock = threading.Lock()
