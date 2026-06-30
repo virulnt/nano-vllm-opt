@@ -5,6 +5,7 @@ from typing import Protocol
 
 import torch
 
+from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
 from myvllm.utils.context import Context
 from operators.mini_flash_attention.pytorch import varlen_attention_ref
 from operators.mini_flash_attention.triton.decode import paged_decode_triton
@@ -19,17 +20,17 @@ from operators.kv_cache.pytorch import (
     paged_prefill_attention_int8_reference,
     scatter_int8_reference,
 )
-from operators.kv_cache.triton import quantize_and_scatter_int8, store_kvcache
+from operators.kv_cache.triton import quantize_and_scatter_per_token_head, store_kvcache
 
 
 @dataclass(slots=True)
 class KVCacheStorage:
-    """单层 K/V payload、可选 INT8 qparams 页与可选跨层驱逐分数的轻量视图。"""
+    """单层 K/V payload、可选 8-bit 缩放页与可选跨层驱逐分数的轻量视图。"""
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
-    k_qparams: torch.Tensor | None
-    v_qparams: torch.Tensor | None
+    k_scale_cache: torch.Tensor | None
+    v_scale_cache: torch.Tensor | None
     score_sum: torch.Tensor | None = None
 
 
@@ -178,24 +179,26 @@ def _has_storage(storage: KVCacheStorage) -> bool:
     return bool(storage.k_cache.numel() and storage.v_cache.numel())
 
 
-def _require_int8_storage(storage: KVCacheStorage) -> None:
+def _require_int8_storage(
+    storage: KVCacheStorage, payload_dtype: torch.dtype = torch.int8
+) -> None:
     if not _has_storage(storage):
         return
-    if storage.k_cache.dtype != torch.uint8 or storage.v_cache.dtype != torch.uint8:
-        raise TypeError("INT8 backend 要求 K/V payload 为 torch.uint8")
-    if storage.k_qparams is None or storage.v_qparams is None:
-        raise ValueError("INT8 backend 要求 K/V qparams 页")
-    expected_shape = storage.k_cache.shape[:-1] + (2,)
+    if storage.k_cache.dtype != payload_dtype or storage.v_cache.dtype != payload_dtype:
+        raise TypeError(f"8-bit backend 要求 K/V payload 为 {payload_dtype}")
+    if storage.k_scale_cache is None or storage.v_scale_cache is None:
+        raise ValueError("8-bit backend 要求 K/V 缩放页")
+    expected_shape = tuple(storage.k_cache.shape[:-1])
     if (
-        tuple(storage.k_qparams.shape) != expected_shape
-        or tuple(storage.v_qparams.shape) != expected_shape
+        tuple(storage.k_scale_cache.shape) != expected_shape
+        or tuple(storage.v_scale_cache.shape) != expected_shape
     ):
-        raise ValueError("INT8 backend 要求 qparams shape 为 payload.shape[:-1] + (2,)")
+        raise ValueError("8-bit backend 要求缩放页 shape 为 payload.shape[:-1]")
     if (
-        storage.k_qparams.dtype != storage.v_qparams.dtype
-        or storage.k_qparams.dtype not in (torch.float16, torch.bfloat16)
+        storage.k_scale_cache.dtype != torch.float32
+        or storage.v_scale_cache.dtype != torch.float32
     ):
-        raise TypeError("INT8 backend 要求 K/V qparams 同为模型 FP16/BF16 dtype")
+        raise TypeError("8-bit backend 要求 K/V 缩放页为 float32")
 
 
 class TorchReferenceKVBackend:
@@ -216,8 +219,8 @@ class TorchReferenceKVBackend:
                 metadata.slot_mapping,
                 storage.k_cache,
                 storage.v_cache,
-                storage.k_qparams,
-                storage.v_qparams,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
                 score_sum=storage.score_sum,
             )
 
@@ -244,8 +247,8 @@ class TorchReferenceKVBackend:
             q,
             storage.k_cache,
             storage.v_cache,
-            storage.k_qparams,
-            storage.v_qparams,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
             metadata.block_tables,
             metadata.cu_seqlens_q,
             metadata.cu_seqlens_k,
@@ -266,34 +269,37 @@ class TorchReferenceKVBackend:
             q,
             storage.k_cache,
             storage.v_cache,
-            storage.k_qparams,
-            storage.v_qparams,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
             metadata.block_tables,
             metadata.context_lens,
             scale=softmax_scale,
         )
 
 
-class CudaInt8KVBackend:
-    """融合写入、普通高精度 prefill 与融合 INT8 decode 的真实路径。"""
+class CudaQuantizedKVBackend:
+    """融合写入、普通高精度 prefill 与融合 8-bit decode 的真实路径。"""
 
-    @staticmethod
+    def __init__(self, payload_dtype: torch.dtype = torch.int8):
+        self.payload_dtype = payload_dtype
+
     def _store(
+        self,
         k: torch.Tensor,
         v: torch.Tensor,
         storage: KVCacheStorage,
         metadata: Context,
     ) -> None:
-        _require_int8_storage(storage)
+        _require_int8_storage(storage, self.payload_dtype)
         if _has_storage(storage):
-            quantize_and_scatter_int8(
+            quantize_and_scatter_per_token_head(
                 k,
                 v,
                 metadata.slot_mapping,
                 storage.k_cache,
                 storage.v_cache,
-                storage.k_qparams,
-                storage.v_qparams,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
                 score_sum=storage.score_sum,
             )
 
@@ -318,13 +324,13 @@ class CudaInt8KVBackend:
                 metadata.max_seqlen_q,
                 scale=softmax_scale,
             )
-        # prefix/chunked 命中：全量 KV 已在分页 uint8 cache，走 consumer-fused read
+        # prefix/chunked 命中：全量 KV 已在分页 int8 cache，走 consumer-fused read
         return paged_prefill_int8_triton(
             q,
             storage.k_cache,
             storage.v_cache,
-            storage.k_qparams,
-            storage.v_qparams,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
             metadata.block_tables,
             metadata.cu_seqlens_q,
             metadata.cu_seqlens_k,
@@ -346,8 +352,8 @@ class CudaInt8KVBackend:
             q,
             storage.k_cache,
             storage.v_cache,
-            storage.k_qparams,
-            storage.v_qparams,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
             metadata.block_tables,
             metadata.context_lens,
             scale=softmax_scale,
@@ -357,27 +363,70 @@ class CudaInt8KVBackend:
         )
 
 
+class CudaInt8KVBackend(CudaQuantizedKVBackend):
+    """INT8 兼容 backend，保留 benchmark 乙档使用的 static 写入入口。"""
+
+    def __init__(self):
+        super().__init__(torch.int8)
+
+    @staticmethod
+    def _store(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+    ) -> None:
+        _require_int8_storage(storage, torch.int8)
+        if _has_storage(storage):
+            quantize_and_scatter_per_token_head(
+                k,
+                v,
+                metadata.slot_mapping,
+                storage.k_cache,
+                storage.v_cache,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
+                score_sum=storage.score_sum,
+            )
+
+
+class CudaFp8KVBackend(CudaQuantizedKVBackend):
+    """FP8 E4M3FN backend；读侧复用 QUANT_KV 指针 dtype 特化。"""
+
+    def __init__(self):
+        super().__init__(torch.float8_e4m3fn)
+
+
 def build_kv_backend(
     kvcache_dtype: str,
     attention_backend: str = "triton",
 ) -> KVCacheBackend:
     """根据配置构造无状态 backend。"""
-    if kvcache_dtype == "fp16":
+    mode = get_kv_quant_mode(kvcache_dtype)
+    if mode is KVQuantMode.NONE:
         if attention_backend == "triton":
             return _FP16_TRITON_BACKEND
         if attention_backend == "flash_attn":
             return _FP16_FLASH_BACKEND
         raise ValueError(f"未知 attention_backend: {attention_backend!r}")
-    if kvcache_dtype == "int8":
+    if mode in (
+        KVQuantMode.INT8_PER_TOKEN_HEAD,
+        KVQuantMode.FP8_PER_TOKEN_HEAD,
+    ):
         if attention_backend != "triton":
-            raise ValueError("INT8 KV Cache 不支持 flash_attn attention backend")
-        return _CUDA_INT8_BACKEND
-    raise ValueError(f"未知 kvcache_dtype: {kvcache_dtype!r}")
+            raise ValueError("8-bit KV Cache 不支持 flash_attn attention backend")
+        return (
+            _CUDA_INT8_BACKEND
+            if mode is KVQuantMode.INT8_PER_TOKEN_HEAD
+            else _CUDA_FP8_BACKEND
+        )
+    raise AssertionError(f"未处理的 KV 量化模式: {mode}")
 
 
 _FP16_TRITON_BACKEND = Fp16KVBackend("triton")
 _FP16_FLASH_BACKEND = Fp16KVBackend("flash_attn")
 _CUDA_INT8_BACKEND = CudaInt8KVBackend()
+_CUDA_FP8_BACKEND = CudaFp8KVBackend()
 _KV_BACKEND: KVCacheBackend = _FP16_TRITON_BACKEND
 
 

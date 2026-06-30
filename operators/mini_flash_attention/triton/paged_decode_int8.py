@@ -1,4 +1,11 @@
-"""融合 asymmetric-uint8 paged decode attention，含显式 split-K 路由。"""
+"""融合对称 INT8 paged decode attention，含显式 split-K 路由与 scale folding。
+
+payload 是 signed int8，缩放页是每个 (token, kv_head) 一个 float32，没有零点。
+per-token 缩放对 head_dim 是标量，所以这里把它**折叠到点积之后**而不是逐元素乘进
+K/V tile：BM=1、BN=16、D=128 下，K 侧从 BN×D 次乘降到 BN 次乘（spec §2.6）。
+折叠省掉的是乘法，**省不掉** int8→fp32 的逐元素类型转换。
+prefill 侧 BM=128，折叠与逐元素反量化打平，因此不折叠。
+"""
 
 import torch
 import triton
@@ -22,8 +29,8 @@ def _paged_decode_int8_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
-    k_qparams_ptr,
-    v_qparams_ptr,
+    k_scales_ptr,
+    v_scales_ptr,
     out_ptr,
     block_table_ptr,
     context_lens_ptr,
@@ -38,14 +45,12 @@ def _paged_decode_int8_kernel(
     stride_vn,
     stride_vh,
     stride_vd,
-    stride_kqb,
-    stride_kqn,
-    stride_kqh,
-    stride_kqp,
-    stride_vqb,
-    stride_vqn,
-    stride_vqh,
-    stride_vqp,
+    stride_ksb,
+    stride_ksn,
+    stride_ksh,
+    stride_vsb,
+    stride_vsn,
+    stride_vsh,
     stride_ob,
     stride_oh,
     stride_od,
@@ -84,26 +89,18 @@ def _paged_decode_int8_kernel(
             + kv_head_idx * stride_kh
             + offsets_d[None, :] * stride_kd
         )
-        key_qparams = (
-            k_qparams_ptr
-            + physical_block * stride_kqb
-            + in_block_offsets * stride_kqn
-            + kv_head_idx * stride_kqh
+        key_scale_ptrs = (
+            k_scales_ptr
+            + physical_block * stride_ksb
+            + in_block_offsets * stride_ksn
+            + kv_head_idx * stride_ksh
         )
-        key_scales = tl.load(
-            key_qparams,
-            mask=mask_n,
-            other=0.0,
-        ).to(tl.float32)
-        key_zeros = tl.load(
-            key_qparams + stride_kqp,
-            mask=mask_n,
-            other=0.0,
-        ).to(tl.float32)
-        key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0).to(tl.float32)
-        key_block = (key_block - key_zeros[:, None]) * key_scales[:, None]
+        # other=0.0：尾部无效行的 score 随后被 mask_n 换成 -1e38，不进 softmax。
+        key_scales = tl.load(key_scale_ptrs, mask=mask_n, other=0.0)
+        key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        scores = tl.sum(q[None, :] * key_block, axis=1) * softmax_scale
+        # folded：先在整数格点上做点积，再乘 per-token 缩放（BN 次而非 BN×D 次）
+        scores = tl.sum(q[None, :] * key_block, axis=1) * key_scales * softmax_scale
         scores = tl.where(mask_n, scores, -1e38)
         block_max = tl.max(scores[None, :], axis=1)
         new_max = tl.maximum(running_max, block_max)
@@ -119,25 +116,18 @@ def _paged_decode_int8_kernel(
             + kv_head_idx * stride_vh
             + offsets_d[None, :] * stride_vd
         )
-        value_qparams = (
-            v_qparams_ptr
-            + physical_block * stride_vqb
-            + in_block_offsets * stride_vqn
-            + kv_head_idx * stride_vqh
+        value_scale_ptrs = (
+            v_scales_ptr
+            + physical_block * stride_vsb
+            + in_block_offsets * stride_vsn
+            + kv_head_idx * stride_vsh
         )
-        value_scales = tl.load(
-            value_qparams,
-            mask=mask_n,
-            other=0.0,
-        ).to(tl.float32)
-        value_zeros = tl.load(
-            value_qparams + stride_vqp,
-            mask=mask_n,
-            other=0.0,
-        ).to(tl.float32)
-        value_block = tl.load(value_ptrs, mask=mask_n[:, None], other=0).to(tl.float32)
-        value_block = (value_block - value_zeros[:, None]) * value_scales[:, None]
-        accumulator += tl.sum(probabilities[:, None] * value_block, axis=0)
+        # other=0.0：无效行的权重归零，等价于不参与 PV 累加。
+        value_scales = tl.load(value_scale_ptrs, mask=mask_n, other=0.0)
+        value_block = tl.load(value_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
+        # folded：缩放并进概率权重，PV 仍在整数格点的 fp32 值上累加
+        weights = probabilities * value_scales
+        accumulator += tl.sum(weights[:, None] * value_block, axis=0)
         running_max = new_max
         running_sum = new_sum
 
@@ -153,8 +143,8 @@ def paged_decode_int8(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    k_qparams: torch.Tensor,
-    v_qparams: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
     block_tables: torch.Tensor,
     context_lens: torch.Tensor,
     scale: float | None = None,
@@ -162,7 +152,7 @@ def paged_decode_int8(
     max_context_len: int | None = None,
     num_splits: int | None = None,
 ) -> torch.Tensor:
-    """在 tile 内反量化 INT8 K/V 并完成 paged decode。
+    """把 per-token 缩放折叠进 QK/PV 并完成对称 INT8 paged decode。
 
     ``max_context_len`` 是 runner 已知的 host-side batch 元数据。提供它时，默认
     路由会在长上下文、CTA 数不足的 eager decode 上选择 split-K；不提供时固定
@@ -172,8 +162,8 @@ def paged_decode_int8(
     tensors = (
         k_cache,
         v_cache,
-        k_qparams,
-        v_qparams,
+        k_scales,
+        v_scales,
         block_tables,
         context_lens,
     )
@@ -181,25 +171,28 @@ def paged_decode_int8(
         raise ValueError("paged INT8 decode 的全部输入必须位于同一 CUDA device")
     if q.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError("q 只支持 FP16/BF16")
-    if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
-        raise TypeError("K/V payload 必须为 torch.uint8，拒绝 signed torch.int8")
+    if k_cache.dtype != v_cache.dtype or k_cache.dtype not in (
+        torch.int8,
+        torch.float8_e4m3fn,
+    ):
+        raise TypeError("K/V payload 必须同为 signed torch.int8 或 torch.float8_e4m3fn")
     if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
         raise ValueError("K/V payload 必须同 shape 且为四维")
-    expected_qparams_shape = tuple(k_cache.shape[:-1]) + (2,)
+    expected_scale_shape = tuple(k_cache.shape[:-1])
     if (
-        tuple(k_qparams.shape) != expected_qparams_shape
-        or tuple(v_qparams.shape) != expected_qparams_shape
+        tuple(k_scales.shape) != expected_scale_shape
+        or tuple(v_scales.shape) != expected_scale_shape
     ):
-        raise ValueError("K/V qparams shape 必须等于 payload.shape[:-1] + (2,)")
-    if k_qparams.dtype != q.dtype or v_qparams.dtype != q.dtype:
-        raise TypeError("K/V qparams dtype 必须跟随 q")
+        raise ValueError("K/V 缩放页 shape 必须等于 payload.shape[:-1]")
+    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
+        raise TypeError("K/V 缩放页必须为 float32")
     if (
         not k_cache.is_contiguous()
         or not v_cache.is_contiguous()
-        or not k_qparams.is_contiguous()
-        or not v_qparams.is_contiguous()
+        or not k_scales.is_contiguous()
+        or not v_scales.is_contiguous()
     ):
-        raise ValueError("K/V payload 与 qparams 必须连续")
+        raise ValueError("K/V payload 与缩放页必须连续")
     if q.ndim != 3 or q.shape[-1] != k_cache.shape[-1]:
         raise ValueError("q 必须为 [batch, q_heads, head_dim] 并匹配 cache")
 
@@ -248,8 +241,8 @@ def paged_decode_int8(
             q,
             k_cache,
             v_cache,
-            k_qparams,
-            v_qparams,
+            k_scales,
+            v_scales,
             block_tables,
             context_lens,
             max_context_len=max_context_len,
@@ -262,8 +255,8 @@ def paged_decode_int8(
         q,
         k_cache,
         v_cache,
-        k_qparams,
-        v_qparams,
+        k_scales,
+        v_scales,
         output,
         block_tables,
         context_lens,
@@ -278,14 +271,12 @@ def paged_decode_int8(
         v_cache.stride(1),
         v_cache.stride(2),
         v_cache.stride(3),
-        k_qparams.stride(0),
-        k_qparams.stride(1),
-        k_qparams.stride(2),
-        k_qparams.stride(3),
-        v_qparams.stride(0),
-        v_qparams.stride(1),
-        v_qparams.stride(2),
-        v_qparams.stride(3),
+        k_scales.stride(0),
+        k_scales.stride(1),
+        k_scales.stride(2),
+        v_scales.stride(0),
+        v_scales.stride(1),
+        v_scales.stride(2),
         output.stride(0),
         output.stride(1),
         output.stride(2),

@@ -4,8 +4,7 @@
 
 // 归约实现按 family 各自持有一份（同 operators/fused_quant 的
 // reduce.cuh 头部说明）：跨 family 共享会让任何一边改 tile 策略时都要考虑另一边。
-// 本文件比另外两份多一个 MinOp——store_int8 的 asymmetric 量化需要同时归约
-// min/max，另两个 family 只用到 max 或 sum。
+// 对称 INT8 store 只需 absmax 与 sumsq, 因此本文件仅保留 MaxOp / SumOp。
 
 namespace nano_kv_cache {
 
@@ -30,7 +29,7 @@ __device__ __forceinline__ float warp_reduce(float value, Op op) {
 }
 
 /// \brief block 级归约：先 warp 内 shuffle，再由 warp 0 归约各 warp 结果并广播回全 block。
-/// \tparam Op 二元归约算子，须满足结合律；本文件只用 SumOp / MinOp / MaxOp。
+/// \tparam Op 二元归约算子，须满足结合律；本文件只用 SumOp / MaxOp。
 /// \param value 本线程的局部值。
 /// \param identity warp 0 归约阶段填充空槽用的中性元。
 /// \param scratch 调用方提供的 shared memory，长度至少 kMaxWarps。
@@ -70,9 +69,6 @@ struct SumOp {
     __device__ __forceinline__ float operator()(float a, float b) const { return a + b; }
 };
 
-struct MinOp {
-    __device__ __forceinline__ float operator()(float a, float b) const { return fminf(a, b); }
-};
 
 struct MaxOp {
     __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); }

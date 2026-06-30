@@ -9,7 +9,7 @@ from operators.mini_flash_attention.triton.prefill import (
 )
 from operators.kv_cache.pytorch import (
     paged_prefill_attention_int8_reference,
-    quantize_asymmetric_uint8,
+    quantize_symmetric_int8,
 )
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
@@ -43,8 +43,8 @@ def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dt
         total_blocks, block_size, num_kv_heads, head_dim, dtype=dtype, device="cuda"
     )
     fp_v = torch.randn_like(fp_k)
-    k_cache, k_qparams = quantize_asymmetric_uint8(fp_k)
-    v_cache, v_qparams = quantize_asymmetric_uint8(fp_v)
+    k_cache, k_scales = quantize_symmetric_int8(fp_k)
+    v_cache, v_scales = quantize_symmetric_int8(fp_v)
     permutation = torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
     block_tables = (
         permutation[: len(context_lens) * max_blocks]
@@ -65,8 +65,8 @@ def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dt
         q,
         k_cache,
         v_cache,
-        k_qparams,
-        v_qparams,
+        k_scales,
+        v_scales,
         block_tables,
         cu_seqlens_q,
         cu_seqlens_k,
@@ -150,6 +150,40 @@ def test_paged_prefill_int8_block_size_16(dtype, context_len):
     error = (actual.float() - expected.float()).abs()
     tolerance = 8e-3 if dtype == torch.float16 else 4e-2
     assert error.max().item() < tolerance
+    assert torch.isfinite(actual).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_paged_prefill_fp8_reuses_quantized_read_path(dtype):
+    """FP8 只换 payload pointer dtype，仍走既有 QUANT_KV tile 内反量化。"""
+    from operators.kv_cache.pytorch import quantize_symmetric_fp8
+    from operators.mini_flash_attention.pytorch import varlen_attention_ref
+
+    block_size, context_len, num_kv_heads, head_dim = 16, 33, 2, 64
+    num_blocks = 6
+    torch.manual_seed(92)
+    fp_k = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_dim, dtype=dtype, device="cuda"
+    )
+    fp_v = torch.randn_like(fp_k)
+    k_cache, k_scales = quantize_symmetric_fp8(fp_k)
+    v_cache, v_scales = quantize_symmetric_fp8(fp_v)
+    block_tables = torch.tensor([[4, 1, 3]], dtype=torch.int32, device="cuda")
+    q = torch.randn(context_len, 8, head_dim, dtype=dtype, device="cuda")
+    cu = torch.tensor([0, context_len], dtype=torch.int32, device="cuda")
+    blocks = block_tables[0].long()
+    key = (k_cache[blocks].reshape(-1, num_kv_heads, head_dim)[:context_len].float()
+           * k_scales[blocks].reshape(-1, num_kv_heads)[:context_len, :, None]).to(dtype)
+    value = (v_cache[blocks].reshape(-1, num_kv_heads, head_dim)[:context_len].float()
+             * v_scales[blocks].reshape(-1, num_kv_heads)[:context_len, :, None]).to(dtype)
+    expected = varlen_attention_ref(q, key, value, cu, cu)
+
+    actual = paged_prefill_int8_triton(
+        q, k_cache, v_cache, k_scales, v_scales, block_tables, cu, cu, context_len
+    )
+
+    tolerance = 1e-2 if dtype == torch.float16 else 5e-2
+    assert (actual.float() - expected.float()).abs().max().item() < tolerance
     assert torch.isfinite(actual).all()
 
 
@@ -238,21 +272,26 @@ def test_paged_prefill_int8_block_size_16_register_pressure():
     )
 
 
-def test_paged_prefill_int8_rejects_mismatched_qparams_layout():
+def test_paged_prefill_int8_rejects_mismatched_scale_layout():
     case = _make_case([256], [256], 8, 2, 64, torch.float16)
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
 
-    with pytest.raises(ValueError, match="qparams"):
+    with pytest.raises(ValueError, match="缩放页"):
         paged_prefill_int8_triton(
             q, kc, vc, ks[..., :1], vs, block_tables, cu_q, cu_k, max_q
         )
+    with pytest.raises(TypeError, match="缩放页"):
+        paged_prefill_int8_triton(
+            q, kc, vc, ks.half(), vs, block_tables, cu_q, cu_k, max_q
+        )
 
 
-def test_paged_prefill_int8_rejects_signed_payload():
+def test_paged_prefill_int8_rejects_unsigned_payload():
+    """旧非对称契约的 uint8 payload 必须被拒绝，而不是按 int8 重新解释位模式。"""
     case = _make_case([256], [256], 8, 2, 64, torch.float16)
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
 
     with pytest.raises(TypeError, match="payload"):
         paged_prefill_int8_triton(
-            q, kc.to(torch.int8), vc, ks, vs, block_tables, cu_q, cu_k, max_q
+            q, kc.view(torch.uint8), vc, ks, vs, block_tables, cu_q, cu_k, max_q
         )

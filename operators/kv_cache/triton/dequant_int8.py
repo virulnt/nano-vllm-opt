@@ -1,12 +1,11 @@
-"""把分页 uint8 KV 物化为分页 FP16 KV 的 gather+反量化核。
+"""把分页 8-bit KV 物化为分页 FP16/BF16 KV 的 gather+反量化核。
 
-用途只有一个：给融合 INT8 注意力核提供**公平的对照实现**（评测口径里的「乙档」）。
+用途只有一个：给融合 INT8/FP8 注意力核提供**公平的对照实现**（评测口径里的「乙档」）。
 此前微基准的对照列是纯 PyTorch oracle，它把 torch 慢速注意力的开销一并算进去，
 会系统性夸大融合核的收益。乙档只做「先反量化成 FP16、再调既有 FP16 分页核」这一件
 事——这正是不写融合核时任何人都会写出的实现，也就是融合核真正要打败的对象。
 
-不进推理主路径：正式配置面只有 fp16 与 int8（融合）两档，本模块不接入
-`build_kv_backend`，避免在主路径上留下逃生开关。
+不进推理主路径：本模块不接入 `build_kv_backend`，避免在主路径上留下逃生开关。
 
 物化粒度：**按块表整表物化**，不做按块流式。流式物化会把峰值临时显存摊薄，
 弱化乙档的显存劣势，偏离「独立反量化」的真实语义（见完善 spec 第五节）。
@@ -21,7 +20,7 @@ import triton.language as tl
 
 @triton.jit
 def _dequant_paged_kv_kernel(
-    k_src_ptr, v_src_ptr, kq_ptr, vq_ptr,
+    k_src_ptr, v_src_ptr, ks_ptr, vs_ptr,
     k_dst_ptr, v_dst_ptr,
     block_table_ptr,
     HEAD_DIM: tl.constexpr,
@@ -49,10 +48,10 @@ def _dequant_paged_kv_kernel(
         + t_off[:, None].to(tl.int64) * HD
         + e_off[None, :]
     )
-    qparam_off = (
-        src_block * (BLOCK_SIZE * NUM_KV_HEADS * 2)
-        + t_off[:, None].to(tl.int64) * (NUM_KV_HEADS * 2)
-        + head[None, :] * 2
+    scale_off = (
+        src_block * (BLOCK_SIZE * NUM_KV_HEADS)
+        + t_off[:, None].to(tl.int64) * NUM_KV_HEADS
+        + head[None, :]
     )
     dst_off = (
         row.to(tl.int64) * (BLOCK_SIZE * HD)
@@ -61,70 +60,69 @@ def _dequant_paged_kv_kernel(
     )
 
     # K/V 两路手写展开（Triton 不对张量指针元组做静态循环展开）。
-    k_payload = tl.load(k_src_ptr + payload_off, mask=mask, other=0).to(tl.float32)
-    k_scale = tl.load(kq_ptr + qparam_off, mask=mask, other=0.0).to(tl.float32)
-    k_zero = tl.load(kq_ptr + qparam_off + 1, mask=mask, other=0.0).to(tl.float32)
-    k_out = (k_payload - k_zero) * k_scale
+    # other=0.0 同时能表示 INT8/FP8 的无效位，乘任意缩放后仍为零。
+    k_payload = tl.load(k_src_ptr + payload_off, mask=mask, other=0.0).to(tl.float32)
+    k_scale = tl.load(ks_ptr + scale_off, mask=mask, other=0.0)
+    k_out = k_payload * k_scale
     tl.store(k_dst_ptr + dst_off, k_out.to(k_dst_ptr.dtype.element_ty), mask=mask)
 
-    v_payload = tl.load(v_src_ptr + payload_off, mask=mask, other=0).to(tl.float32)
-    v_scale = tl.load(vq_ptr + qparam_off, mask=mask, other=0.0).to(tl.float32)
-    v_zero = tl.load(vq_ptr + qparam_off + 1, mask=mask, other=0.0).to(tl.float32)
-    v_out = (v_payload - v_zero) * v_scale
+    v_payload = tl.load(v_src_ptr + payload_off, mask=mask, other=0.0).to(tl.float32)
+    v_scale = tl.load(vs_ptr + scale_off, mask=mask, other=0.0)
+    v_out = v_payload * v_scale
     tl.store(v_dst_ptr + dst_off, v_out.to(v_dst_ptr.dtype.element_ty), mask=mask)
 
 
 def dequantize_paged_kv(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    k_qparams: torch.Tensor,
-    v_qparams: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
     block_tables: torch.Tensor,
-    out_dtype: torch.dtype | None = None,
+    out_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """把 block_tables 引用到的全部块物化为紧凑的 FP16 分页 KV。
 
     Args:
-        k_cache/v_cache: (num_blocks, block_size, num_kv_heads, head_dim) uint8
-        k_qparams/v_qparams: (num_blocks, block_size, num_kv_heads, 2) 模型 dtype
+        k_cache/v_cache: ``(num_blocks, block_size, num_kv_heads, head_dim)`` signed int8
+            或 FP8 E4M3FN。
+        k_scales/v_scales: (num_blocks, block_size, num_kv_heads) float32 缩放页
         block_tables: (num_seqs, max_blocks) int32，-1 为 padding
-        out_dtype: 输出精度，默认跟随 qparams
+        out_dtype: 输出精度。缩放页是 FP32，模型 dtype 无法从它推出来，必须显式给出
 
     Returns:
         (fp_k, fp_v, remapped_block_tables)：前两者形状为
         (num_seqs*max_blocks, block_size, num_kv_heads, head_dim)；
         重映射块表为 arange 的同形 int32，可直接喂给既有 FP16 分页核。
     """
-    if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
-        raise TypeError("K/V payload 必须为 torch.uint8")
+    if k_cache.dtype != v_cache.dtype or k_cache.dtype not in (
+        torch.int8,
+        torch.float8_e4m3fn,
+    ):
+        raise TypeError("K/V payload 必须同为 signed torch.int8 或 torch.float8_e4m3fn")
     if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
         raise ValueError("K/V payload 必须同 shape 且为 [blocks, block, heads, dim]")
-    expected = tuple(k_cache.shape[:-1]) + (2,)
-    if tuple(k_qparams.shape) != expected or tuple(v_qparams.shape) != expected:
-        raise ValueError("K/V qparams shape 必须等于 payload.shape[:-1] + (2,)")
-    if k_qparams.dtype != v_qparams.dtype or k_qparams.dtype not in (
-        torch.float16, torch.bfloat16
-    ):
-        raise TypeError("K/V qparams 必须同为模型 FP16/BF16 dtype")
+    expected = tuple(k_cache.shape[:-1])
+    if tuple(k_scales.shape) != expected or tuple(v_scales.shape) != expected:
+        raise ValueError("K/V 缩放页 shape 必须等于 payload.shape[:-1]")
+    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
+        raise TypeError("K/V 缩放页必须为 float32")
     if block_tables.dtype != torch.int32 or block_tables.ndim != 2:
         raise ValueError("block_tables 必须为二维 int32")
-    tensors = (v_cache, k_qparams, v_qparams, block_tables)
+    tensors = (v_cache, k_scales, v_scales, block_tables)
     if not k_cache.is_cuda or any(t.device != k_cache.device for t in tensors):
         raise ValueError("全部输入必须位于同一 CUDA device")
-    for tensor in (k_cache, v_cache, k_qparams, v_qparams):
+    for tensor in (k_cache, v_cache, k_scales, v_scales):
         if not tensor.is_contiguous():
-            raise ValueError("payload 与 qparams 必须连续")
+            raise ValueError("payload 与缩放页必须连续")
 
     _, block_size, num_kv_heads, head_dim = k_cache.shape
     if head_dim & (head_dim - 1):
         raise ValueError("head_dim 必须是 2 的幂")
     num_seqs, max_blocks = block_tables.shape
     num_rows = num_seqs * max_blocks
-    dtype = out_dtype or k_qparams.dtype
-
     fp_k = torch.empty(
         num_rows, block_size, num_kv_heads, head_dim,
-        dtype=dtype, device=k_cache.device,
+        dtype=out_dtype, device=k_cache.device,
     )
     fp_v = torch.empty_like(fp_k)
     remapped = torch.arange(
@@ -136,7 +134,7 @@ def dequantize_paged_kv(
     hd = num_kv_heads * head_dim
     block_t = min(8, block_size)
     _dequant_paged_kv_kernel[(num_rows, triton.cdiv(block_size, block_t))](
-        k_cache, v_cache, k_qparams, v_qparams,
+        k_cache, v_cache, k_scales, v_scales,
         fp_k, fp_v,
         block_tables.contiguous().reshape(-1),
         HEAD_DIM=head_dim,
@@ -152,8 +150,12 @@ def dequantize_paged_kv(
 def dequantized_bytes(
     num_rows: int, block_size: int, num_kv_heads: int, head_dim: int, itemsize: int
 ) -> int:
-    """乙档一次物化的显存流量（读 uint8 payload + qparams，写 FP16 KV）。"""
+    """乙档一次物化的显存流量（读 8-bit payload + FP32 缩放页，写 FP16 KV）。
+
+    ``itemsize`` 只作用于写出的 FP16/BF16 KV；缩放页固定 4 B/(token, head, K或V)，
+    与模型 dtype 无关。
+    """
     slots = 2 * num_rows * block_size * num_kv_heads      # 2 = K/V 两路
-    read = slots * (head_dim + 2 * itemsize)
+    read = slots * (head_dim + 4)
     write = slots * head_dim * itemsize
     return read + write

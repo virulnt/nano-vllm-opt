@@ -290,11 +290,11 @@ def check_triton_prefill(report: Report) -> None:
 
 
 def check_triton_int8(report: Report) -> None:
-    """uint8 paged KV 的融合读取。
+    """int8 paged KV 的融合读取（scale-only 对称契约）。
 
     这条路径 CUDA backend 明确不支持（spec §4），所以只在 Triton 与 oracle 之间对拍。
     """
-    from operators.kv_cache.pytorch import quantize_asymmetric_uint8
+    from operators.kv_cache.pytorch import quantize_symmetric_int8
 
     with report.guard("triton INT8 paged KV"):
         torch.manual_seed(4)
@@ -304,10 +304,10 @@ def check_triton_int8(report: Report) -> None:
 
         def build(payload_source: torch.Tensor, lengths: list[int]):
             bt = _shuffled_block_table(lengths, page, num_blocks)
-            q8, qp = quantize_asymmetric_uint8(payload_source)
-            kc = torch.zeros(num_blocks, page, 4, 128, device=DEV, dtype=torch.uint8)
+            q8, qp = quantize_symmetric_int8(payload_source)
+            kc = torch.zeros(num_blocks, page, 4, 128, device=DEV, dtype=torch.int8)
             vc = torch.zeros_like(kc)
-            kq = torch.zeros(num_blocks, page, 4, 2, device=DEV, dtype=dtype)
+            kq = torch.zeros(num_blocks, page, 4, device=DEV, dtype=torch.float32)
             vq = torch.zeros_like(kq)
             offset = 0
             for seq, length in enumerate(lengths):
@@ -339,7 +339,7 @@ def check_triton_int8(report: Report) -> None:
             ctx = torch.tensor(lengths, dtype=torch.int32, device=DEV)
             q = torch.randn(len(lengths), 16, 128, device=DEV, dtype=dtype)
 
-            exp = paged_decode_attention_ref(q, kc, vc, bt, ctx, k_qparams=kq, v_qparams=vq)
+            exp = paged_decode_attention_ref(q, kc, vc, bt, ctx, k_scales=kq, v_scales=vq)
             report.add(
                 f"paged_decode_int8 {name}",
                 relative_error(paged_decode_int8(q, kc, vc, kq, vq, bt, ctx), exp),
@@ -350,7 +350,7 @@ def check_triton_int8(report: Report) -> None:
             cu_q, cu_k = _cu(new), _cu(lengths)
             qp_in = torch.randn(sum(new), 16, 128, device=DEV, dtype=dtype)
             exp_p = paged_attention_ref(
-                qp_in, kc, vc, bt, cu_q, cu_k, causal=True, k_qparams=kq, v_qparams=vq
+                qp_in, kc, vc, bt, cu_q, cu_k, causal=True, k_scales=kq, v_scales=vq
             )
             report.add(
                 f"paged_prefill_int8_triton {name}",
@@ -360,17 +360,17 @@ def check_triton_int8(report: Report) -> None:
                 TOL_INT8[dtype],
             )
 
-        # signed int8 payload 必须被拒绝，而不是当成 uint8 悄悄算出错的结果。
+        # unsigned uint8 payload 必须被拒绝，而不是按 int8 重新解释位模式悄悄算错。
         lengths = [page]
         bt, kc, vc, kq, vq = build(torch.randn(page, 4, 128, device=DEV, dtype=dtype), lengths)
         ctx = torch.tensor(lengths, dtype=torch.int32, device=DEV)
         q = torch.randn(1, 16, 128, device=DEV, dtype=dtype)
         rejected = False
         try:
-            paged_decode_int8(q, kc.view(torch.int8), vc, kq, vq, bt, ctx)
+            paged_decode_int8(q, kc.view(torch.uint8), vc, kq, vq, bt, ctx)
         except (TypeError, ValueError, AssertionError):
             rejected = True
-        report.add("paged_decode_int8 拒绝 signed int8 payload", 0.0 if rejected else 1.0, 0.5)
+        report.add("paged_decode_int8 拒绝 unsigned uint8 payload", 0.0 if rejected else 1.0, 0.5)
 
 
 def check_triton_cuda_graph(report: Report) -> None:

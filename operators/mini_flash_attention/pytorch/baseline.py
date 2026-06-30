@@ -26,7 +26,7 @@ __all__ = [
     "gather_paged_kv",
     "paged_attention_ref",
     "paged_decode_attention_ref",
-    "dequantize_uint8_kv",
+    "dequantize_symmetric_kv",
 ]
 
 
@@ -163,7 +163,8 @@ def gather_paged_kv(
     cache: torch.Tensor,
     block_tables: torch.Tensor,
     context_lens: torch.Tensor,
-    qparams: torch.Tensor | None = None,
+    scales: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """按 block table 显式 gather 分页 KV，展平成连续 varlen 布局。
 
@@ -171,22 +172,26 @@ def gather_paged_kv(
     计算完全独立。block table 乱序时两者才可能分歧，而乱序正是要测的场景。
 
     Args:
-        cache: ``[num_blocks, block_size, num_kv_heads, head_dim]``；uint8 时必须给
-            ``qparams``。
+        cache: ``[num_blocks, block_size, num_kv_heads, head_dim]``；int8 时必须给
+            ``scales`` 与 ``out_dtype``。
         block_tables: ``[num_seqs, max_blocks]``，可含 ``-1`` padding（超出所需块数的
             部分不会被读取）。
         context_lens: ``[num_seqs]``，每条序列的有效 KV 长度。
-        qparams: uint8 payload 对应的 ``[num_blocks, block_size, num_kv_heads, 2]``，
-            末维 ``[scale, zero]``。
+        scales: int8 payload 对应的 ``[num_blocks, block_size, num_kv_heads]`` float32
+            缩放页（scale-only 对称契约，无零点）。
+        out_dtype: 量化路径的输出 dtype。缩放页是 FP32，模型 dtype 无法从它推出来。
 
     Returns:
         ``(packed, cu_seqlens)``：``packed`` 为 ``[total_k, num_kv_heads, head_dim]``，
-        dtype 为 ``qparams.dtype``（量化路径）或 ``cache.dtype``；``cu_seqlens`` 为
+        dtype 为 ``out_dtype``（量化路径）或 ``cache.dtype``；``cu_seqlens`` 为
         ``[num_seqs+1]`` int32。
 
     Raises:
         IndexError: block table 覆盖不到 ``context_lens``，或物理块号越界。
+        ValueError: 给了 ``scales`` 却没给 ``out_dtype``。
     """
+    if scales is not None and out_dtype is None:
+        raise ValueError("量化 gather 必须显式给出 out_dtype（缩放页是 FP32）")
     num_blocks, block_size, num_kv_heads, head_dim = cache.shape
     lengths = [int(x) for x in context_lens.tolist()]
     if block_tables.shape[0] != len(lengths):
@@ -205,13 +210,13 @@ def gather_paged_kv(
             raise IndexError("block table 包含越界 physical block")
 
         payload = cache[ids].reshape(-1, num_kv_heads, head_dim)[:length]
-        if qparams is not None:
-            params = qparams[ids].reshape(-1, num_kv_heads, 2)[:length]
-            payload = dequantize_uint8_kv(payload, params)
+        if scales is not None:
+            page = scales[ids].reshape(-1, num_kv_heads)[:length]
+            payload = dequantize_symmetric_kv(payload, page, out_dtype)
         chunks.append(payload)
         cu.append(cu[-1] + length)
 
-    dtype = qparams.dtype if qparams is not None else cache.dtype
+    dtype = out_dtype if scales is not None else cache.dtype
     if chunks:
         packed = torch.cat(chunks)
     else:
@@ -219,24 +224,27 @@ def gather_paged_kv(
     return packed, torch.tensor(cu, dtype=torch.int32, device=cache.device)
 
 
-def dequantize_uint8_kv(payload: torch.Tensor, qparams: torch.Tensor) -> torch.Tensor:
-    """``(payload - zero) * scale``，per-token-per-KV-head asymmetric uint8。
+def dequantize_symmetric_kv(
+    payload: torch.Tensor, scales: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """``payload * scale``，per-token-per-KV-head scale-only 对称 8-bit。
 
     Args:
-        payload: uint8，最后一维是 head_dim。
-        qparams: ``payload.shape[:-1] + (2,)``，末维 ``[scale, zero]``，FP16/BF16。
+        payload: int8，最后一维是 head_dim。
+        scales: ``payload.shape[:-1]`` float32 缩放页。
+        out_dtype: 输出 dtype（模型 FP16/BF16）。
 
     Returns:
-        与 ``qparams`` 同 dtype 的反量化结果。
+        ``out_dtype`` 的反量化结果。
     """
-    if payload.dtype != torch.uint8:
-        raise TypeError(f"payload 必须为 uint8（拒绝 signed int8），实际 {payload.dtype}")
-    expected = tuple(payload.shape[:-1]) + (2,)
-    if tuple(qparams.shape) != expected:
-        raise ValueError(f"qparams shape 必须为 {expected}，实际 {tuple(qparams.shape)}")
-    scale = qparams[..., 0].float().unsqueeze(-1)
-    zero = qparams[..., 1].float().unsqueeze(-1)
-    return ((payload.float() - zero) * scale).to(qparams.dtype)
+    if payload.dtype != torch.int8:
+        raise TypeError(f"payload 必须为 signed int8（拒绝 uint8），实际 {payload.dtype}")
+    expected = tuple(payload.shape[:-1])
+    if tuple(scales.shape) != expected:
+        raise ValueError(f"scales shape 必须为 {expected}，实际 {tuple(scales.shape)}")
+    if scales.dtype != torch.float32:
+        raise TypeError(f"scales 必须为 float32，实际 {scales.dtype}")
+    return (payload.float() * scales.float().unsqueeze(-1)).to(out_dtype)
 
 
 def paged_attention_ref(
@@ -248,16 +256,18 @@ def paged_attention_ref(
     cu_seqlens_k: torch.Tensor,
     causal: bool = True,
     scale: float | None = None,
-    k_qparams: torch.Tensor | None = None,
-    v_qparams: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """paged prefill oracle：先 gather 成连续 K/V，再走 varlen 公式。
 
-    ``k_qparams``/``v_qparams`` 给出时按 uint8 KV 反量化，用于 INT8 paged prefill 的对拍。
+    ``k_scales``/``v_scales`` 给出时按对称 INT8 KV 反量化，用于 INT8 paged prefill 的对拍。
     """
     context_lens = (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).to(torch.int64)
-    keys, gathered_cu = gather_paged_kv(k_cache, block_tables, context_lens, k_qparams)
-    values, _ = gather_paged_kv(v_cache, block_tables, context_lens, v_qparams)
+    keys, gathered_cu = gather_paged_kv(
+        k_cache, block_tables, context_lens, k_scales, q.dtype
+    )
+    values, _ = gather_paged_kv(v_cache, block_tables, context_lens, v_scales, q.dtype)
     return varlen_attention_ref(q, keys, values, cu_seqlens_q, gathered_cu, causal=causal, scale=scale)
 
 
@@ -268,8 +278,8 @@ def paged_decode_attention_ref(
     block_tables: torch.Tensor,
     context_lens: torch.Tensor,
     scale: float | None = None,
-    k_qparams: torch.Tensor | None = None,
-    v_qparams: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """paged decode oracle。
 
@@ -284,8 +294,8 @@ def paged_decode_attention_ref(
     if q.shape[0] != context_lens.numel():
         raise ValueError("q 的 batch 必须等于 context_lens 长度")
 
-    keys, cu = gather_paged_kv(k_cache, block_tables, context_lens, k_qparams)
-    values, _ = gather_paged_kv(v_cache, block_tables, context_lens, v_qparams)
+    keys, cu = gather_paged_kv(k_cache, block_tables, context_lens, k_scales, q.dtype)
+    values, _ = gather_paged_kv(v_cache, block_tables, context_lens, v_scales, q.dtype)
 
     out = torch.zeros_like(q)
     for seq in range(q.shape[0]):

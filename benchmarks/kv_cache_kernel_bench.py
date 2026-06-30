@@ -40,7 +40,7 @@ from benchmarks.bandwidth import (
     peak_pct,
 )
 from benchmarks.protocol import write_result_document
-from operators.kv_cache.pytorch import quantize_asymmetric_uint8
+from operators.kv_cache.pytorch import quantize_symmetric_int8
 from operators.kv_cache.triton import dequantize_paged_kv
 from operators.mini_flash_attention.triton.prefill import (
     _varlen_prefill_kernel,
@@ -59,8 +59,8 @@ def int8_kernel_regs(head_dim: int, num_kv_heads: int) -> tuple[int, int]:
     _varlen_prefill_kernel.device_caches.clear()
     fp_k = torch.randn(4, BLOCK_SIZE, num_kv_heads, head_dim, dtype=DTYPE, device="cuda")
     fp_v = torch.randn_like(fp_k)
-    kc, kq = quantize_asymmetric_uint8(fp_k)
-    vc, vq = quantize_asymmetric_uint8(fp_v)
+    kc, kq = quantize_symmetric_int8(fp_k)
+    vc, vq = quantize_symmetric_int8(fp_v)
     bt = torch.arange(4, dtype=torch.int32, device="cuda").reshape(1, 4)
     q = torch.randn(8, num_kv_heads, head_dim, dtype=DTYPE, device="cuda")
     cu_q = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
@@ -82,10 +82,10 @@ def setup_case(context_len: int, query_len: int):
     fp_source = torch.randn(
         total_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, dtype=DTYPE, device="cuda"
     )
-    kc, kq = quantize_asymmetric_uint8(fp_source)
-    vc, vq = quantize_asymmetric_uint8(fp_source.neg())
+    kc, kq = quantize_symmetric_int8(fp_source)
+    vc, vq = quantize_symmetric_int8(fp_source.neg())
     bt = torch.arange(num_blocks, dtype=torch.int32, device="cuda").reshape(1, num_blocks)
-    fp_k, fp_v, fp_bt = dequantize_paged_kv(kc, vc, kq, vq, bt)
+    fp_k, fp_v, fp_bt = dequantize_paged_kv(kc, vc, kq, vq, bt, DTYPE)
     q = torch.randn(query_len, NUM_Q_HEADS, HEAD_DIM, dtype=DTYPE, device="cuda")
     cu_q = torch.tensor([0, query_len], dtype=torch.int32, device="cuda")
     cu_k = torch.tensor([0, context_len], dtype=torch.int32, device="cuda")
@@ -99,7 +99,7 @@ def setup_case(context_len: int, query_len: int):
 def tier_b_call(case):
     """乙档一次完整调用：物化 + FP16 分页预填充，两段都计时。"""
     fp_k, fp_v, remapped = dequantize_paged_kv(
-        case["kc"], case["vc"], case["kq"], case["vq"], case["bt"]
+        case["kc"], case["vc"], case["kq"], case["vq"], case["bt"], DTYPE
     )
     return paged_prefill_triton(
         case["q"], fp_k, fp_v, remapped, case["cu_q"], case["cu_k"], case["query_len"]

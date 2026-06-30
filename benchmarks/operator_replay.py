@@ -15,6 +15,7 @@ from benchmarks.timing import (
     TimingStats,
     measure_cuda_us,
 )
+from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
 
 FAMILY_ORDER = ATTRIBUTION_FAMILIES
 _PROJECTION_ORDER = ("qkv", "o", "gate_up", "down")
@@ -142,11 +143,10 @@ class Qwen3ReplayAdapter:
         self._validate_case_path(case)
         rows = case.batch_size * case.query_tokens
         model_dtype = _dtype_name(self.backbone.embed_tokens.weight.dtype)
-        configured_kv_dtype = (
-            "uint8"
-            if getattr(self.runner.config, "kvcache_dtype") == "int8"
-            else model_dtype
-        )
+        # 判档走 KVQuantMode：Config 会把 "int8" 规范化成 "int8_per_token_head"，
+        # 字符串比较会让这里静默报成 FP16 路径。
+        kv_mode = get_kv_quant_mode(self.runner.config.kvcache_dtype)
+        configured_kv_dtype = _kv_payload_dtype_name(kv_mode, model_dtype)
         attention_kv_dtype = (
             model_dtype if case.phase == "prefill" else configured_kv_dtype
         )
@@ -302,11 +302,7 @@ class Qwen3ReplayAdapter:
                     input_dtype=model_dtype,
                     weight_dtype="none",
                     kv_dtype=configured_kv_dtype,
-                    backend=(
-                        "CudaInt8KVBackend"
-                        if configured_kv_dtype == "uint8"
-                        else "Fp16KVBackend"
-                    ),
+                    backend=_kv_store_backend_name(kv_mode),
                 )
             )
         logits_rows = case.batch_size
@@ -391,9 +387,16 @@ class Qwen3ReplayAdapter:
         }
 
     def _validate_case_path(self, case: ReplayCase) -> None:
-        configured = getattr(self.runner.config, "kvcache_dtype")
+        kv_mode = get_kv_quant_mode(self.runner.config.kvcache_dtype)
+        if kv_mode is KVQuantMode.FP8_PER_TOKEN_HEAD:
+            raise ValueError(
+                "operator replay does not support FP8 KV: its attribution config "
+                "has no FP8 baseline label; refusing to replay it as FP16"
+            )
         expected = (
-            "w8a8_int8kv" if configured == "int8" else "w8a8_fp16kv"
+            "w8a8_int8kv"
+            if kv_mode is KVQuantMode.INT8_PER_TOKEN_HEAD
+            else "w8a8_fp16kv"
         )
         if case.baseline_label != expected:
             raise ValueError(
@@ -545,17 +548,18 @@ class Qwen3ReplayAdapter:
                     f"runner has {attention.k_cache.shape[0]}"
                 )
             for cache in (attention.k_cache[:blocks], attention.v_cache[:blocks]):
-                if cache.dtype == torch.uint8:
-                    cache.random_(0, 256)
+                if cache.dtype == torch.int8:
+                    cache.random_(-128, 128)
                 else:
                     cache.normal_()
-            for qparams in (
-                getattr(attention, "k_qparams", None),
-                getattr(attention, "v_qparams", None),
+            # 缩放页填 1.0：回放只要求 payload 分布真实，缩放为单位值时反量化
+            # 结果与 payload 同量级，不会把随机 int8 放大成 inf。
+            for scale_cache in (
+                getattr(attention, "k_scale_cache", None),
+                getattr(attention, "v_scale_cache", None),
             ):
-                if qparams is not None and qparams.numel():
-                    qparams[:blocks, ..., 0].fill_(1.0)
-                    qparams[:blocks, ..., 1].zero_()
+                if scale_cache is not None and scale_cache.numel():
+                    scale_cache[:blocks].fill_(1.0)
 
     def _run_projection(
         self, hidden: torch.Tensor, positions: torch.Tensor
@@ -623,14 +627,17 @@ class Qwen3ReplayAdapter:
                     context.max_seqlen_q,
                     scale=attention.scaling,
                 )
-            elif getattr(self.runner.config, "kvcache_dtype") == "int8":
+            elif (
+                get_kv_quant_mode(self.runner.config.kvcache_dtype)
+                is KVQuantMode.INT8_PER_TOKEN_HEAD
+            ):
                 module = attention.attn
                 q = paged_decode_int8(
                     q,
                     module.k_cache,
                     module.v_cache,
-                    module.k_qparams,
-                    module.v_qparams,
+                    module.k_scale_cache,
+                    module.v_scale_cache,
                     context.block_tables,
                     context.context_lens,
                     scale=attention.scaling,
@@ -693,8 +700,8 @@ class Qwen3ReplayAdapter:
             storage = KVCacheStorage(
                 module.k_cache,
                 module.v_cache,
-                module.k_qparams if module.k_qparams.numel() else None,
-                module.v_qparams if module.v_qparams.numel() else None,
+                module.k_scale_cache if module.k_scale_cache.numel() else None,
+                module.v_scale_cache if module.v_scale_cache.numel() else None,
                 module.kv_score_sum if module.kv_score_sum.numel() else None,
             )
             backend._store(k, v, storage, context)
@@ -895,6 +902,28 @@ def _shape_text(invocation: OperatorInvocation) -> str:
 
 def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
+
+
+def _kv_payload_dtype_name(kv_mode: KVQuantMode, model_dtype: str) -> str:
+    """返回 replay 身份中实际分配的 KV payload dtype。"""
+    if kv_mode is KVQuantMode.NONE:
+        return model_dtype
+    if kv_mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
+        return "int8"
+    if kv_mode is KVQuantMode.FP8_PER_TOKEN_HEAD:
+        return "float8_e4m3fn"
+    raise AssertionError(f"unknown KV quant mode: {kv_mode!r}")
+
+
+def _kv_store_backend_name(kv_mode: KVQuantMode) -> str:
+    """返回存储 dispatch 的身份；FP8 必须在 case 验证阶段被显式拒绝。"""
+    if kv_mode is KVQuantMode.NONE:
+        return "Fp16KVBackend"
+    if kv_mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
+        return "CudaInt8KVBackend"
+    if kv_mode is KVQuantMode.FP8_PER_TOKEN_HEAD:
+        return "TritonFp8KVBackend"
+    raise AssertionError(f"unknown KV quant mode: {kv_mode!r}")
 
 
 def _linear_backend(module: object) -> str:

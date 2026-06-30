@@ -234,7 +234,7 @@ def write_result_document(
     )
     # 先写 manifest 再写结果：若中途失败，留下的是「有身份没数据」而不是
     # 「有数据没身份」——后者会被误当成可信结果引用。
-    write_json_atomic(manifest_path, asdict(manifest))
+    write_json_atomic(manifest_path, manifest.to_json())
     dump_canonical_json(payload, result_path)
     return result_path, manifest_path
 

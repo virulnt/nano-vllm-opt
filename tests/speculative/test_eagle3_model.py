@@ -110,6 +110,10 @@ def test_prime_changes_forward_chain_output_vs_no_history():
     # 影响，就说明持久 KV 没有真正生效，会静默退回到"每次从零构造"的旧
     # bug 行为。用不同的历史内容必须产出不同结果来证明历史确实进入了
     # attention 的 key/value。
+    # 固定 seed：随机初始化的 tiny 模型在少数权重下 argmax 会塌到同一个 token，
+    # 让本断言按运行成败随机（实测 8 个 seed 里 seed=3 塌陷）。这是断言口径问题，
+    # 不是 prime 的行为问题——见 .claude/rules/tests.md「随机用例固定 seed」。
+    torch.manual_seed(0)
     target_embed = nn.Embedding(200, 32)
     model = Eagle3DraftModel(_tiny_config(), target_embed)
     fused_seed = torch.randn(1, 32 * 3)

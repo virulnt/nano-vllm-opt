@@ -212,9 +212,10 @@ def bench_int8_decode(warmup: int, repeat: int, records: list[dict]) -> None:
 
             kc16 = torch.randn(num_blocks, page, KV_HEADS, HEAD_DIM, device=DEV, dtype=DTYPE)
             vc16 = torch.randn(num_blocks, page, KV_HEADS, HEAD_DIM, device=DEV, dtype=DTYPE)
-            kc8 = torch.randint(0, 255, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.uint8)
-            vc8 = torch.randint(0, 255, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.uint8)
-            kq = torch.randn(num_blocks, page, KV_HEADS, 2, device=DEV, dtype=DTYPE).abs() + 1e-2
+            kc8 = torch.randint(-128, 128, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.int8)
+            vc8 = torch.randint(-128, 128, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.int8)
+            # 缩放页恒 FP32；这里只要求量级真实，数值本身不进正确性判据
+            kq = torch.randn(num_blocks, page, KV_HEADS, device=DEV, dtype=torch.float32).abs() + 1e-2
             vq = kq.clone()
 
             tag = f"b={batch} ctx={context}"

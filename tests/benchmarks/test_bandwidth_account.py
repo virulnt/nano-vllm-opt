@@ -34,12 +34,12 @@ def test_per_token_bytes_match_archived_numbers():
 def test_int8_traffic_is_just_over_half_of_fp16():
     slots = num_slots(4096, HEADS)
     ratio = int8_read_bytes(slots, DIM, ITEM) / fp16_read_bytes(slots, DIM, ITEM)
-    # payload 减半，外加每槽位 4 字节 qparams，故略高于 0.5
+    # payload 减半，外加每槽位 4 字节 FP32 缩放因子，故略高于 0.5
     assert 0.51 < ratio < 0.52
 
 
 def test_dequant_traffic_exceeds_both_other_tiers():
-    """乙档 = 读 uint8+qparams + 写 FP16 + 读 FP16，必然是三档里最重的。"""
+    """乙档 = 读 int8+缩放页 + 写 FP16 + 读 FP16，必然是三档里最重的。"""
     slots = num_slots(4096, HEADS)
     fp16 = fp16_read_bytes(slots, DIM, ITEM)
     fused = int8_read_bytes(slots, DIM, ITEM)

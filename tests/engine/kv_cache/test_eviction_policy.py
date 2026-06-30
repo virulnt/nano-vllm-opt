@@ -188,8 +188,8 @@ def test_config_rejects_invalid_eviction_combinations():
     )
     if not os.path.isdir(model):
         pytest.skip("需要本地模型目录")
-    # 预算开启必须 int8 KV
-    with pytest.raises(AssertionError, match="INT8"):
+    # 预算开启必须是 per-token-head 8-bit KV。
+    with pytest.raises(AssertionError, match="8-bit"):
         Config(model, kv_eviction_budget_tokens=2048)
     # 预算必须整除块大小（2001 相对默认 block_size=16 不整除；256 时代用的 2000
     # 在 16 下已整除，改用不整除 16 的值）
@@ -206,3 +206,7 @@ def test_config_rejects_invalid_eviction_combinations():
     # 合法组合可构造
     config = Config(model, kvcache_dtype="int8", kv_eviction_budget_tokens=2048)
     assert config.kv_eviction_budget_tokens == 2048
+    fp8_config = Config(
+        model, kvcache_dtype="fp8_per_token_head", kv_eviction_budget_tokens=2048
+    )
+    assert fp8_config.kv_eviction_budget_tokens == 2048

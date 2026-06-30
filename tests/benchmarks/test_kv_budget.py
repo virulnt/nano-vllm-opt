@@ -34,6 +34,8 @@ class _FakeConfig:
     kvcache_block_size = 256
     kvcache_dtype = "int8"
     gpu_memory_utilization = 0.9
+    # 块字节数要跟着驱逐开关走（关驱逐时不分配分数表），字节账必须与引擎同口径
+    kv_eviction_budget_tokens = None
 
     class hf_config:
         num_hidden_layers = 36

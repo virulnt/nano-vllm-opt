@@ -52,20 +52,27 @@ def score_retrieval(generated: str, passkey: str) -> bool:
 
 DEPTHS = [0.1, 0.5, 0.9]
 SAMPLES = 5
-# 长长度 KV 池容量不足 / 显存不足的预期失败；分类为 oom 而非崩整轮。
-_OOM_ERRORS = (RuntimeError, AssertionError, MemoryError)
 
 
 def aggregate_grid(results: dict) -> dict:
-    """各配置 cells 并成 {label: {(length, depth): accuracy | "oom"}}。"""
+    """各配置 cells 并成准确率、``"oom"`` 或 ``"error"`` 的网格。
+
+    只有 CUDA 的专用 OOM 异常才是容量失败。历史或外部结果中的其他非成功状态必须
+    保持为 error，不能在聚合展示时改写成 OOM。
+    """
     grid = {}
     for label, res in results.items():
-        grid[label] = {
-            (c["length"], c["depth"]): (
-                "oom" if c["status"] != "ok" else c["accuracy"]
-            )
-            for c in res["cells"]
-        }
+        cells = {}
+        for cell in res["cells"]:
+            status = cell["status"]
+            if status == "ok":
+                result = cell["accuracy"]
+            elif status.startswith("oom:OutOfMemoryError("):
+                result = "oom"
+            else:
+                result = "error"
+            cells[(cell["length"], cell["depth"])] = result
+        grid[label] = cells
     return grid
 
 
@@ -76,7 +83,8 @@ def op_needle(req) -> dict:
     seq_len=min(max_num_batched_tokens, max_model_len)（见 model_runner.warmup_model）。
     故必须把 max_model_len / max_num_batched_tokens 按本长度配额——若按最长长度配额，
     fp16 的 warmup 峰值会吃光 KV 池，使其在任何长度都无法调度（掩盖真实交叉点）。
-    构建失败或调度不下 → 本长度各 depth 记 oom，不崩整轮。
+    只有构建或调度的真实 CUDA OOM 才让本长度各 depth 记 oom；其他异常直接
+    终止 worker，保留 traceback 以便修复后重跑，绝不伪装成容量结论。
     """
     import torch
     from transformers import AutoTokenizer
@@ -87,7 +95,6 @@ def op_needle(req) -> dict:
     depths = cfg.get("depths", DEPTHS)
     samples = cfg.get("samples", SAMPLES)
     max_len = length + 64  # 覆盖 ~length 的 prompt 加 16 token 生成与余量
-    oom_errors = (torch.cuda.OutOfMemoryError,) + _OOM_ERRORS
 
     tokenizer = AutoTokenizer.from_pretrained(req.model_path)
     try:
@@ -99,7 +106,7 @@ def op_needle(req) -> dict:
             # 阶段四驱逐评测经此注入 kv_eviction_* 旋钮；默认空不改变旧行为
             **cfg.get("engine_kwargs", {}),
         )
-    except oom_errors as e:
+    except torch.cuda.OutOfMemoryError as e:
         # 构建即失败（权重 + 本长度 warmup 峰值后 KV 池 ≤0 块）：本长度全 depth 记 oom。
         return {"cells": [
             {"length": length, "depth": d, "accuracy": None,
@@ -121,7 +128,7 @@ def op_needle(req) -> dict:
             hits = sum(score_retrieval(o["text"], k) for o, k in zip(outs, keys))
             cells.append({"length": length, "depth": d,
                           "accuracy": hits / samples, "status": "ok"})
-        except oom_errors as e:
+        except torch.cuda.OutOfMemoryError as e:
             cells.append({"length": length, "depth": d, "accuracy": None,
                           "status": f"oom:{e!r}"[:200]})
     return {"cells": cells}

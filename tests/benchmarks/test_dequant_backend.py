@@ -11,16 +11,17 @@ pytestmark = pytest.mark.gpu
 BLOCKS, BLOCK_SIZE, HEADS, DIM = 6, 256, 4, 64
 
 
-def _int8_storage(dtype=torch.float16):
+def _int8_storage():
+    """缩放页恒为 FP32，与模型 dtype 无关（scale-only 对称契约）。"""
     return KVCacheStorage(
         k_cache=torch.zeros(BLOCKS, BLOCK_SIZE, HEADS, DIM,
-                            dtype=torch.uint8, device="cuda"),
+                            dtype=torch.int8, device="cuda"),
         v_cache=torch.zeros(BLOCKS, BLOCK_SIZE, HEADS, DIM,
-                            dtype=torch.uint8, device="cuda"),
-        k_qparams=torch.zeros(BLOCKS, BLOCK_SIZE, HEADS, 2,
-                              dtype=dtype, device="cuda"),
-        v_qparams=torch.zeros(BLOCKS, BLOCK_SIZE, HEADS, 2,
-                              dtype=dtype, device="cuda"),
+                            dtype=torch.int8, device="cuda"),
+        k_scale_cache=torch.zeros(BLOCKS, BLOCK_SIZE, HEADS,
+                                  dtype=torch.float32, device="cuda"),
+        v_scale_cache=torch.zeros(BLOCKS, BLOCK_SIZE, HEADS,
+                                  dtype=torch.float32, device="cuda"),
     )
 
 

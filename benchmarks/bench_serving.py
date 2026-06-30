@@ -38,6 +38,7 @@ from random import Random
 from typing import Any, Mapping, Sequence
 
 from benchmarks.kv_cache_memory import kv_cache_memory_report
+from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
@@ -281,15 +282,29 @@ def op_serving_cell(req) -> dict:
 
     block_size = llm.config.kvcache_block_size
     kv_blocks = llm.config.num_kvcache_blocks
-    memory = kv_cache_memory_report(llm.config.hf_config, block_size)
+    enable_eviction_score = cfg.get("engine_kwargs", {}).get(
+        "kv_eviction_budget_tokens"
+    ) is not None
+    memory = kv_cache_memory_report(
+        llm.config.hf_config,
+        block_size,
+        enable_eviction_score=enable_eviction_score,
+    )
     kv_tokens_capacity = kv_blocks * block_size
+    kv_mode = get_kv_quant_mode(req.kvcache_dtype)
+    mode_bytes = {
+        KVQuantMode.NONE: memory["fp16_bytes_per_token"],
+        KVQuantMode.INT8_PER_TOKEN_HEAD: memory["int8_bytes_per_token"],
+        KVQuantMode.FP8_PER_TOKEN_HEAD: memory["fp8_bytes_per_token"],
+    }
     capacity = {
         "block_size": block_size,
         "kv_blocks": kv_blocks,
         "kv_tokens_capacity": kv_tokens_capacity,
-        "kv_bytes_per_token": memory[f"{req.kvcache_dtype}_bytes_per_token"],
+        "kv_bytes_per_token": mode_bytes[kv_mode],
         "fp16_kv_bytes_per_token": memory["fp16_bytes_per_token"],
         "int8_kv_bytes_per_token": memory["int8_bytes_per_token"],
+        "fp8_kv_bytes_per_token": memory["fp8_bytes_per_token"],
         "workload_sequence_capacity": _workload_sequence_capacity(
             kv_tokens_capacity, block_size, prompt_tokens + output_tokens
         ),
@@ -367,7 +382,11 @@ def _parser() -> argparse.ArgumentParser:
         choices=("none", "int8", "w8a8", "w4a16"),
         help="引擎 quantization；none 表示原精度权重",
     )
-    parser.add_argument("--kvcache-dtype", default="fp16", choices=("fp16", "int8"))
+    parser.add_argument(
+        "--kvcache-dtype",
+        default="fp16",
+        choices=("fp16", "int8", "int8_per_token_head", "fp8_per_token_head"),
+    )
     parser.add_argument("--concurrency", default="1,4,8,16,32")
     parser.add_argument("--prompt-tokens", type=int, default=512)
     parser.add_argument("--output-tokens", type=int, default=256)

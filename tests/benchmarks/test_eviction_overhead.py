@@ -21,10 +21,10 @@ def _build_storage():
 
     torch.manual_seed(0)
     payload = torch.zeros(
-        (2, L, BLOCKS, BS, H, D), dtype=torch.uint8, device="cuda"
+        (2, L, BLOCKS, BS, H, D), dtype=torch.int8, device="cuda"
     )
-    qparams = torch.zeros(
-        (2, L, BLOCKS, BS, H, 2), dtype=torch.bfloat16, device="cuda"
+    scale_cache = torch.zeros(
+        (2, L, BLOCKS, BS, H), dtype=torch.float32, device="cuda"
     )
     score_sum = torch.zeros(BLOCKS, dtype=torch.float32, device="cuda")
     # 每块 V 的振幅显著不同（0.5/1/2/4 倍），K 同振幅 → 分数按块单调递增
@@ -37,19 +37,19 @@ def _build_storage():
         quantize_and_scatter_int8(
             key, value, slots,
             payload[0, layer], payload[1, layer],
-            qparams[0, layer], qparams[1, layer],
+            scale_cache[0, layer], scale_cache[1, layer],
             score_sum=score_sum,
         )
-    return payload, qparams, score_sum
+    return payload, scale_cache, score_sum
 
 
 def test_rescan_and_fused_scores_rank_identically():
     from benchmarks.eviction_overhead import rescan_block_scores
 
-    payload, qparams, score_sum = _build_storage()
+    payload, scale_cache, score_sum = _build_storage()
     candidates = torch.arange(BLOCKS, dtype=torch.int64, device="cuda")
 
-    rescan = rescan_block_scores(payload, qparams, candidates)
+    rescan = rescan_block_scores(payload, scale_cache, candidates)
 
     assert torch.isfinite(rescan).all()
     # 排序一致（构造的振幅差距远大于量化噪声）
@@ -63,7 +63,7 @@ def test_rescan_and_fused_scores_rank_identically():
 def test_rescan_bytes_matches_kv_layout_formula():
     from benchmarks.eviction_overhead import rescan_bytes
 
-    # 与 kv_block_bytes 的 payload+qparams 口径一致（不含旁挂分数本身）
+    # 与 kv_block_bytes 的 payload+缩放页口径一致（不含旁挂分数本身）
     slots = 2 * L * BS * H
-    per_block = slots * D + slots * 2 * 2
+    per_block = slots * D + slots * 4
     assert rescan_bytes(L, BS, H, D, 3) == 3 * per_block

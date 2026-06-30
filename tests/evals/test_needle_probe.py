@@ -46,12 +46,15 @@ def test_score_retrieval_exact_match_only():
     assert score_retrieval("", "0123456789") is False
 
 
-def test_aggregate_grid_merges_configs_and_marks_oom():
-    """聚合三配置结果，并格记 oom。"""
+def test_aggregate_grid_merges_configs_and_preserves_non_oom_errors():
+    """聚合配置；只有真实 OOM 记 oom，其他失败可审计地保留为 error。"""
     results = {
         "fp16": {"cells": [
             {"length": 2048, "depth": 0.5, "accuracy": 1.0, "status": "ok"},
-            {"length": 16384, "depth": 0.5, "accuracy": None, "status": "oom"},
+            {"length": 16384, "depth": 0.5, "accuracy": None,
+             "status": "oom:OutOfMemoryError('CUDA out of memory')"},
+            {"length": 32768, "depth": 0.5, "accuracy": None,
+             "status": "oom:AssertionError()"},
         ]},
         "w8a8_int8kv": {"cells": [
             {"length": 2048, "depth": 0.5, "accuracy": 0.8, "status": "ok"},
@@ -61,4 +64,5 @@ def test_aggregate_grid_merges_configs_and_marks_oom():
     grid = aggregate_grid(results)
     assert grid["fp16"][(2048, 0.5)] == 1.0
     assert grid["fp16"][(16384, 0.5)] == "oom"
+    assert grid["fp16"][(32768, 0.5)] == "error"
     assert grid["w8a8_int8kv"][(16384, 0.5)] == 0.6

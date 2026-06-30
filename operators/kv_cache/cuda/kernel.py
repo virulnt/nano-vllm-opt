@@ -1,14 +1,9 @@
 """native CUDA INT8 KV store backend 的加载与包装。
 
-与 `operators.gemm.cuda`、`operators.w4a16.cuda` 同一套约束：import 不编译、缺 CUDA
-显式报错、不静默 fallback 到 triton、走当前 CUDA stream。数学契约与
-`operators.kv_cache.pytorch`/`.triton.store_int8` 完全一致，见
-`csrc/store_int8.cu` 模块头部注释。
-
-只覆盖 `store_int8`（含 score_sum）——这是 T4 里唯一标为"核心/高风险"的 CUDA
-kernel；`store_fp16`（纯 scatter，无数值变换）与 `dequant_int8`（"乙档"评测基准，
-非生产路径）优先级更低，是否值得单独写 CUDA backend 留给后续按 spec §11 第 5 项
-评估，本 family 暂不提供。
+import 不编译 extension; 缺 CUDA 或编译失败显式报错, 不回落到 Triton。该 backend 只覆盖
+scale-only 对称 signed INT8 写入; FP8 继续由 Triton 生产核处理, 原生 CUDA FP8 明确不在
+契约重构范围内。为与 PyTorch oracle 一致, wrapper 会同步检查 K/V 均为有限数, 因而该
+诊断 backend 不支持 CUDA graph capture。
 """
 
 from __future__ import annotations
@@ -17,6 +12,8 @@ import threading
 from pathlib import Path
 
 import torch
+
+from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_EPS
 
 __all__ = ["store_int8", "load_extension"]
 
@@ -28,14 +25,18 @@ _ext = None
 
 
 def load_extension(verbose: bool = False):
-    """编译（或复用缓存）并返回 CUDA extension 模块。"""
+    """编译或复用对称 INT8 写入 extension。
+
+    Raises:
+        RuntimeError: 没有 CUDA 设备。
+        RuntimeError: PyTorch extension 编译或加载失败。
+    """
     global _ext
     if _ext is not None:
         return _ext
     with _ext_lock:
         if _ext is not None:
             return _ext
-
         if not torch.cuda.is_available():
             raise RuntimeError("operators.kv_cache.cuda requires a CUDA device")
 
@@ -43,7 +44,6 @@ def load_extension(verbose: bool = False):
 
         major, minor = torch.cuda.get_device_capability()
         arch = f"{major}{minor}"
-
         _ext = load(
             name=_EXTENSION_NAME,
             sources=[
@@ -56,8 +56,6 @@ def load_extension(verbose: bool = False):
                 "-O3",
                 "-std=c++17",
                 f"-gencode=arch=compute_{arch},code=sm_{arch}",
-                "--expt-relaxed-constexpr",
-                "--expt-extended-lambda",
             ],
             verbose=verbose,
         )
@@ -70,25 +68,42 @@ def store_int8(
     slot_mapping: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    k_qparams: torch.Tensor,
-    v_qparams: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
     score_sum: torch.Tensor | None = None,
 ) -> None:
-    """融合量化 K/V 并写入共享 physical slot 的 payload 与 qparams 页（原地写）。
+    """融合量化 K/V 并按 slot 写入 scale-only 对称 INT8 payload 与 FP32 缩放页。
 
     Args:
-        key: ``[tokens, kv_heads, head_dim]`` fp16/bf16，最后一维连续。
-        value: 与 ``key`` 同 shape/dtype。
-        slot_mapping: ``[tokens]`` int32，``-1`` 表示跳过该 token。
-        k_cache: ``[num_blocks, block_size, kv_heads, head_dim]`` uint8，连续，原地写。
-        v_cache: 与 ``k_cache`` 同 shape/dtype，原地写。
-        k_qparams: ``[num_blocks, block_size, kv_heads, 2]``，dtype 跟随 ``key``，原地写。
-        v_qparams: 同 ``k_qparams``，dtype 跟随 ``value``，原地写。
-        score_sum: 可选，``[num_blocks]`` float32；非 ``None`` 时原地原子累加
-            ``‖V‖₂/(‖K‖₂+eps)`` 到 ``slot // block_size`` 对应的物理块。
-    """
-    from operators.kv_cache.triton.store_int8 import SCORE_EPS
+        key/value: ``(tokens, kv_heads, head_dim)`` fp16/bf16, 最后一维连续。
+        slot_mapping: ``(tokens,)`` int32; ``-1`` 表示 padding, 不写 cache。
+        k_cache/v_cache: ``(num_blocks, block_size, kv_heads, head_dim)`` signed int8。
+        k_scales/v_scales: ``payload.shape[:-1]`` float32。
+        score_sum: 可选 ``(num_blocks,)`` float32; 非 None 时旁挂驱逐分数。
 
-    load_extension().store_int8(
-        key, value, slot_mapping, k_cache, v_cache, k_qparams, v_qparams, score_sum, SCORE_EPS
+    Raises:
+        TypeError: payload 或缩放页 dtype 不满足对称 INT8 契约。
+        ValueError: key/value 含 NaN 或 Inf。
+        RuntimeError: CUDA 不可用或 extension 不能构建。
+    """
+    # CUDA kernel 的 fmaxf 归约会忽略 NaN, 必须在 launch 前按 oracle 契约拒绝，
+    # 否则会把错误 payload 或 score_sum 写入与该 token 绑定的物理块。
+    if not bool(torch.isfinite(key).all()) or not bool(torch.isfinite(value).all()):
+        raise ValueError("key/value 不允许包含 NaN/Inf")
+    if k_cache.dtype != torch.int8 or v_cache.dtype != torch.int8:
+        raise TypeError("INT8 CUDA backend 只接受 signed torch.int8 payload")
+    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
+        raise TypeError("INT8 CUDA backend 要求 float32 缩放页")
+    extension = load_extension()
+    extension.store_int8(
+        key,
+        value,
+        slot_mapping,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scales,
+        score_sum,
+        SCORE_EPS,
+        KV_SCALE_MIN,
     )

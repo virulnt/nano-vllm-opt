@@ -52,50 +52,50 @@ def _make_inputs(num_seqs, ctx_len, query_len, dtype, int8):
         block_tables[s, : ctx_len // BLOCK_SIZE] = s * (ctx_len // BLOCK_SIZE) + blocks
 
     if int8:
-        k_cache = torch.randint(0, 255, (num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM),
-                                 dtype=torch.uint8, device=device)
-        v_cache = torch.randint(0, 255, (num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM),
-                                 dtype=torch.uint8, device=device)
-        k_qparams = torch.rand(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, 2, dtype=dtype, device=device) + 0.1
-        v_qparams = torch.rand(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, 2, dtype=dtype, device=device) + 0.1
+        k_cache = torch.randint(-128, 128, (num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM),
+                                 dtype=torch.int8, device=device)
+        v_cache = torch.randint(-128, 128, (num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM),
+                                 dtype=torch.int8, device=device)
+        k_scales = torch.rand(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, dtype=torch.float32, device=device) + 0.1
+        v_scales = torch.rand(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, dtype=torch.float32, device=device) + 0.1
     else:
         k_cache = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, dtype=dtype, device=device)
         v_cache = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, dtype=dtype, device=device)
-        k_qparams = v_qparams = q  # 占位，INT8=False 分支不读取
+        k_scales = v_scales = q  # 占位，QUANT_KV=False 分支不读取
 
-    return q, k_cache, v_cache, k_qparams, v_qparams, block_tables, cu_q, cu_k, query_len
+    return q, k_cache, v_cache, k_scales, v_scales, block_tables, cu_q, cu_k, query_len
 
 
 def _launch(bm, num_warps, num_stages, int8, args):
-    q, k_cache, v_cache, k_qparams, v_qparams, block_tables, cu_q, cu_k, max_seqlen_q = args
+    q, k_cache, v_cache, k_scales, v_scales, block_tables, cu_q, cu_k, max_seqlen_q = args
     total_q, num_q_heads, head_dim = q.shape
     num_seqs = cu_q.numel() - 1
     scale = head_dim ** -0.5
     out = torch.empty_like(q)
     grid = (triton.cdiv(max_seqlen_q, bm), num_seqs, num_q_heads)
 
-    kq = k_qparams if int8 else block_tables
-    vq = v_qparams if int8 else block_tables
-    kq_strides = k_qparams.stride() if int8 else (0, 0, 0, 0)
-    vq_strides = v_qparams.stride() if int8 else (0, 0, 0, 0)
+    ks = k_scales if int8 else block_tables
+    vs = v_scales if int8 else block_tables
+    ks_strides = k_scales.stride() if int8 else (0, 0, 0)
+    vs_strides = v_scales.stride() if int8 else (0, 0, 0)
 
     _varlen_prefill_kernel[grid](
         q, k_cache, v_cache, out,
         cu_q, cu_k,
         block_tables,
-        kq, vq,
+        ks, vs,
         q.stride(0), q.stride(1), q.stride(2),
         k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
         v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
         out.stride(0), out.stride(1), out.stride(2),
         block_tables.stride(0),
-        *kq_strides, *vq_strides,
+        *ks_strides, *vs_strides,
         NUM_KV_HEADS, NUM_Q_HEADS, scale,
         BLOCK_SIZE=BLOCK_SIZE,
         BM=bm, BN=BN,
         HEAD_DIM=HEAD_DIM,
         PAGED=True,
-        INT8=int8,
+        QUANT_KV=int8,
         num_warps=num_warps, num_stages=num_stages,
     )
     return out

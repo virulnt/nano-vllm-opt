@@ -20,11 +20,13 @@ Environment（默认，报告正文标注的口径优先）：
 | System / 调度公平性 | 长 prompt 插队时，在跑请求的停顿代价有多大？ | [system/scheduler-fairness/report.md](system/scheduler-fairness/report.md) | 已覆盖 |
 | KV Cache / Prefix Cache | INT8 KV 下前缀哈希命中的正确性与冷/热 TTFT | — | 待 block=16 重跑，历史见 [archive/block256/prefix-cache.md](archive/block256/prefix-cache.md) |
 | KV Cache / Eviction | 显存压力下 PagedEviction 是否值得、质量代价多大？ | [kv-cache/eviction/report.md](kv-cache/eviction/report.md) | **已在 block=16 下重测（当前）** |
+| KV Cache / 量化误差 | 对称 INT8 / FP8 相对现状非对称 uint8 的量化误差有多大？ | [kv-cache/quant-error/report.md](kv-cache/quant-error/report.md) | 已覆盖（契约重构 Commit 0 闸门；只测误差，不含质量与性能） |
+| KV Cache / Scale-only 契约 | 对称 INT8 / FP8 的存储、算子、eager serving 与质量边界是什么？ | [kv-cache/scale-only-contract/report.md](kv-cache/scale-only-contract/report.md) | 已覆盖（Commit 10–11；质量以 FP16 KV 为基线） |
 | Operators / Fused Quant | W8A8 误差谁主导；量化 kernel 相对 PyTorch 链的加速比 | [operators/fused-quant/attribution.md](operators/fused-quant/attribution.md)、[operators/fused-quant/report.md](operators/fused-quant/report.md) | 已覆盖（与 KV block size 无关） |
 | Operators / INT8 Paged Attention | 融合分页注意力相对独立反量化基线的加速比；block=16 后 tile 参数如何重新选型 | [operators/int8-paged-attention/tile-search.md](operators/int8-paged-attention/tile-search.md) | tile 选型已覆盖；端到端加速比待重跑，历史见 [archive/block256/fused-attention.md](archive/block256/fused-attention.md) |
 | Operators / Split-K Decode | 长 context、小 batch 下 split-K 相对单 kernel 的收益 | — | 已有 microbenchmark harness（`benchmarks/bench_serving.py` 等），尚未产出正式报告 |
 | Operators / GEMM | 各 GEMM backend（PyTorch/Triton/CUDA/CUTLASS）对照 | — | 尚未产出正式报告 |
-| Quality | GSM8K、long-context needle 的质量代价 | — | 目前分散在各报告内（如 eviction report §6），无独立汇总 |
+| Quality | GSM8K、long-context needle 的质量代价 | [kv-cache/scale-only-contract/report.md](kv-cache/scale-only-contract/report.md) | 已覆盖 INT8 / FP8 的 FP16-KV 对照；旧非对称质量对照未在本轮补跑 |
 
 ## 目录约定
 
@@ -35,14 +37,13 @@ results/
 │   ├── serving/report.md
 │   └── scheduler-fairness/report.md
 ├── kv-cache/                    KV 主线
-│   └── eviction/
-│       ├── report.md
-│       └── data/                原始 JSON + manifest
+│   ├── eviction/
+│   │   ├── report.md
+│   ├── quant-error/report.md
+│   └── scale-only-contract/report.md
 ├── operators/                   kernel / microbenchmark
 │   ├── fused-quant/{attribution,report}.md
 │   └── int8-paged-attention/tile-search.md
-└── archive/block256/            历史结果（kvcache_block_size=256 时代）
-    └── LEGACY.md                 归档说明，读它之前先看这个
 ```
 
 一个 benchmark family 对应一份 canonical `report.md`；探索性中间产物不进本目录。
@@ -58,13 +59,17 @@ Operators/int8-paged-attention（端到端加速比）、KV Cache/prefix-cache �
 `archive/block256/` 下的历史数据，尚未确认在 block=16 下是否成立——README 与简历
 表述不得引用这些历史数字作为当前结论。
 
-## 证据可追溯性缺口
+## 原始数据放哪
 
-部分报告引用的原始数据仍在仓库根 `data/`（`.gitignore` 锚定为 `/data/`，默认不入库），
-不同于本次已入库的 `results/**/data/`。受影响：
+**`results/` 下只放 `report.md`，不放数据。** 原始 JSON/JSONL 与 manifest 一律落在仓库根
+`data/`（`.gitignore` 锚定 `/data/`，是本地生成物，不入库）；报告用相对路径引用它们，
+并给出可重建这些文件的复现命令——数据的权威形式是"能重跑出来"，不是"在仓库里"。
+
+例外（历史遗留，待清理）：`kv-cache/eviction/data/` 是策略确定之前入库的，目前仍在
+`results/` 下。其余报告的数据本来就在根 `data/` 与 `logs/`：
 `system/serving/report.md`（`data/perf_narrative/`、`logs/perf_narrative/`）、
 `system/scheduler-fairness/report.md`（`data/mixed-batch-trace*.json`、
 `data/ab-graph-round*.json`）、`operators/fused-quant/attribution.md`
 （`data/activation-attribution-*.jsonl`）、`operators/fused-quant/report.md`
-（`data/activation-quant-latency.jsonl`）。这些文件是否该迁入各自的 `results/**/data/`
-一起入库，还是维持本地生成物，未决定。
+（`data/activation-quant-latency.jsonl`）、`kv-cache/quant-error/report.md`
+（`data/kv-quant-error/`）。

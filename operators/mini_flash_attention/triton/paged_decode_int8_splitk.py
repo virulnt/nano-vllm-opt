@@ -1,4 +1,4 @@
-"""Split-K implementation for fused asymmetric-uint8 paged decode.
+"""Split-K implementation for fused symmetric-int8 paged decode.
 
 The first phase keeps each split's online-softmax state entirely on chip.  Only
 ``[partial_out, partial_lse]`` are materialized, so this path never creates a
@@ -60,8 +60,8 @@ def _paged_decode_int8_split_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
-    k_qparams_ptr,
-    v_qparams_ptr,
+    k_scales_ptr,
+    v_scales_ptr,
     partial_out_ptr,
     partial_lse_ptr,
     block_table_ptr,
@@ -77,14 +77,12 @@ def _paged_decode_int8_split_kernel(
     stride_vn,
     stride_vh,
     stride_vd,
-    stride_kqb,
-    stride_kqn,
-    stride_kqh,
-    stride_kqp,
-    stride_vqb,
-    stride_vqn,
-    stride_vqh,
-    stride_vqp,
+    stride_ksb,
+    stride_ksn,
+    stride_ksh,
+    stride_vsb,
+    stride_vsn,
+    stride_vsh,
     stride_pob,
     stride_pos,
     stride_poh,
@@ -133,18 +131,18 @@ def _paged_decode_int8_split_kernel(
             + kv_head_idx * stride_kh
             + offsets_d[None, :] * stride_kd
         )
-        key_qparams = (
-            k_qparams_ptr
-            + physical_block * stride_kqb
-            + in_block_offsets * stride_kqn
-            + kv_head_idx * stride_kqh
+        key_scale_ptrs = (
+            k_scales_ptr
+            + physical_block * stride_ksb
+            + in_block_offsets * stride_ksn
+            + kv_head_idx * stride_ksh
         )
-        key_scales = tl.load(key_qparams, mask=mask_n, other=0.0).to(tl.float32)
-        key_zeros = tl.load(key_qparams + stride_kqp, mask=mask_n, other=0.0).to(tl.float32)
-        key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0).to(tl.float32)
-        key_block = (key_block - key_zeros[:, None]) * key_scales[:, None]
+        # other=0.0：尾部无效行的 score 随后被 mask_n 换成 -1e38，不进 softmax。
+        key_scales = tl.load(key_scale_ptrs, mask=mask_n, other=0.0)
+        key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        scores = tl.sum(q[None, :] * key_block, axis=1) * softmax_scale
+        # folded scale：与单核路径同一数学（见 paged_decode_int8 模块注释）
+        scores = tl.sum(q[None, :] * key_block, axis=1) * key_scales * softmax_scale
         scores = tl.where(mask_n, scores, -1e38)
         block_max = tl.max(scores[None, :], axis=1)
         new_max = tl.maximum(running_max, block_max)
@@ -160,17 +158,17 @@ def _paged_decode_int8_split_kernel(
             + kv_head_idx * stride_vh
             + offsets_d[None, :] * stride_vd
         )
-        value_qparams = (
-            v_qparams_ptr
-            + physical_block * stride_vqb
-            + in_block_offsets * stride_vqn
-            + kv_head_idx * stride_vqh
+        value_scale_ptrs = (
+            v_scales_ptr
+            + physical_block * stride_vsb
+            + in_block_offsets * stride_vsn
+            + kv_head_idx * stride_vsh
         )
-        value_scales = tl.load(value_qparams, mask=mask_n, other=0.0).to(tl.float32)
-        value_zeros = tl.load(value_qparams + stride_vqp, mask=mask_n, other=0.0).to(tl.float32)
-        value_block = tl.load(value_ptrs, mask=mask_n[:, None], other=0).to(tl.float32)
-        value_block = (value_block - value_zeros[:, None]) * value_scales[:, None]
-        accumulator += tl.sum(probabilities[:, None] * value_block, axis=0)
+        # other=0.0：无效行的权重归零，等价于不参与 PV 累加。
+        value_scales = tl.load(value_scale_ptrs, mask=mask_n, other=0.0)
+        value_block = tl.load(value_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
+        weights = probabilities * value_scales
+        accumulator += tl.sum(weights[:, None] * value_block, axis=0)
         running_max = new_max
         running_sum = new_sum
 
@@ -199,8 +197,8 @@ def paged_decode_int8_splitk(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    k_qparams: torch.Tensor,
-    v_qparams: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
     block_tables: torch.Tensor,
     context_lens: torch.Tensor,
     *,
@@ -226,8 +224,8 @@ def paged_decode_int8_splitk(
         q,
         k_cache,
         v_cache,
-        k_qparams,
-        v_qparams,
+        k_scales,
+        v_scales,
         partial_out,
         partial_lse,
         block_tables,
@@ -235,8 +233,8 @@ def paged_decode_int8_splitk(
         q.stride(0), q.stride(1), q.stride(2),
         k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
         v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
-        k_qparams.stride(0), k_qparams.stride(1), k_qparams.stride(2), k_qparams.stride(3),
-        v_qparams.stride(0), v_qparams.stride(1), v_qparams.stride(2), v_qparams.stride(3),
+        k_scales.stride(0), k_scales.stride(1), k_scales.stride(2),
+        v_scales.stride(0), v_scales.stride(1), v_scales.stride(2),
         partial_out.stride(0), partial_out.stride(1), partial_out.stride(2), partial_out.stride(3),
         partial_lse.stride(0), partial_lse.stride(1), partial_lse.stride(2),
         block_tables.stride(0),
