@@ -2,7 +2,7 @@
 # 因为它们是生成物、索引缓存或本地工具状态,不是项目文档证据源。语法与
 # .gitignore 兼容(注释、空行、glob、目录规则、! 取反)。
 #
-# docs/、results/、CLAUDE.md、AGENTS.md 等真正的事实源(见 CLAUDE.md §1)不在此
+# .superpowers/、results/、CLAUDE.md、AGENTS.md 等真正的事实源(见 CLAUDE.md「定位与事实源」)不在此
 # 排除之列——降低它们的证据权重是 openwiki/INSTRUCTIONS.md 的职责,不是读边界该做的事。
 
 # Python / 构建生成物
@@ -14,11 +14,9 @@ nano_vllm_opt.egg-info/
 uv.lock
 
 # 代码索引与评测生成物(体积大、非文档内容;锚定到仓库根,避免误伤
-# docs/superpowers/logs/ 等同名子目录,做法与 .gitignore 一致)
+# .superpowers/logs/ 等同名子目录,做法与 .gitignore 一致)
 .codegraph/
 /cache/
-/logs/
-data/
 
 # IDE 与本地 agent 会话状态,与项目文档无关
 .idea/

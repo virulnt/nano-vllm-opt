@@ -4,7 +4,7 @@
 
 INT8×INT8→INT32 GEMM，反量化融进 epilogue，是 W8A8 线性层（`myvllm/layers/linear.py`）
 的矩阵乘核心。完整数据契约、生命周期与迁移背景见
-`docs/superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md` §2.2/§7.2。
+`.superpowers/specs/2026-08-15-operators-kernels-full-migration-design.md` §2.2/§7.2。
 
 ## Backend
 

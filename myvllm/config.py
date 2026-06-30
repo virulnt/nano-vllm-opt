@@ -45,7 +45,7 @@ class Config:
     # 近期窗口：保护最近 W 个已封闭块。默认 32（对应 32*16=512 token），延续
     # block_size=256 时代"保护最近约 512 token"的语义；不是"保护最近 2 个块"这个
     # 块数语义——后者在 16 粒度下只等价 32 token，保护强度形同虚设。
-    # 见 docs/superpowers/specs/2026-07-28-kvcache-block-size-16-design.md §4.4。
+    # 见 .superpowers/specs/2026-07-28-kvcache-block-size-16-design.md §4.4。
     kv_eviction_recent_window: int = 32
     kv_eviction_protect_sink: bool = True  # 沉没块保护（消融开关，论文无此项）
     # 受害者选择："score"（范数比最低，本设计）| "oldest"（最旧候选，
@@ -71,7 +71,7 @@ class Config:
     speculative: bool = False
     # draft 提案方法。"ngram" 为已实现的 prompt-lookup；"eagle3" 目前只有 Stage A
     # （特征暴露 + 独立 draft 模型 + 离线探测，见
-    # docs/superpowers/specs/2026-07-30-eagle3-speculative-decoding-design.md）；
+    # .superpowers/specs/2026-07-30-eagle3-speculative-decoding-design.md）；
     # scheduler 构造 proposer 时仍显式 NotImplementedError，不做静默回退到 ngram。
     speculative_method: str = "ngram"
     # EAGLE-3 draft checkpoint 目录；speculative_method="eagle3" 时必填。
@@ -86,7 +86,7 @@ class Config:
         assert os.path.isdir(self.model)
         # 2 的幂且 >= 16：16 是 vLLM 上游默认粒度与 Triton tile 对齐下界，
         # 2 的幂是 BLOCK_N = min(64, block_size) 动态推导与 warp 对齐的前提。
-        # 见 docs/superpowers/specs/2026-07-28-kvcache-block-size-16-design.md。
+        # 见 .superpowers/specs/2026-07-28-kvcache-block-size-16-design.md。
         assert self.kvcache_block_size >= 16 and (self.kvcache_block_size & (self.kvcache_block_size - 1)) == 0
         assert self.kvcache_dtype in ("fp16", "int8")
         assert self.attention_backend in ("flash_attn", "triton")
