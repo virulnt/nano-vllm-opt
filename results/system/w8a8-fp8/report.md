@@ -236,9 +236,7 @@ M=2048 时四类投影全部选 `triton_epilogue`，FP8 每层 3.550 ms vs INT8 
 ×36 层 = +9.0 ms，而实测 TTFT 差 39.7 ms（暖缓存）。**剩下的四分之三本轮没有归因到具体阶段**，且两批
 数据的绝对值本身不可直接相减：微基准给出的 INT8 纯 GEMM 合计（118.8 ms/36 层）已经
 超过引擎实测的整段 INT8 预填充 TTFT（107.2 ms），说明微基准的绝对耗时偏高（每次调用
-的固定开销、L2 状态与引擎内不同）。要闭合它需要在引擎内做同口径的算子级 profile
-（`benchmarks/operator_attribution.py` 目前只认 `w8a8_fp16kv`/`w8a8_int8kv` 两个标签，
-未扩到 FP8），本轮未做。
+的固定开销、L2 状态与引擎内不同）。要闭合它需要在引擎内做同口径的算子级 profile，本轮未做。
 
 ## 四、Quality / Correctness
 

@@ -28,6 +28,7 @@ __all__ = [
     "flash_attn_with_kvcache_cuda",
     "paged_decode_quantized_cuda",
     "paged_decode_quantized_cuda_auto",
+    "paged_decode_quantized_fp8_cuda",
     "cutlass_include_dir",
     "load_extension",
 ]
@@ -84,6 +85,7 @@ def _source_files() -> list[str]:
         "flash_decode_fp16.cu",
         "flash_decode_bf16.cu",
         "paged_decode_quantized.cu",
+        "paged_decode_quantized_fp8.cu",
         "paged_decode_quantized_splitk.cu",
         "paged_decode_quantized_merge.cu",
     ]
@@ -249,6 +251,30 @@ def flash_attn_with_kvcache_cuda(
         causal,
         _check_scale(softmax_scale),
         int(num_splits),
+    )
+
+
+def paged_decode_quantized_fp8_cuda(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """FP8 E4M3FN scale-only paged decode 的原生 CUDA correctness backend。
+
+    这是逐输出元素的 study kernel：不物化 KV、遵守分页与缩放页寻址，但不参与
+    ``attention_backend=\"cuda\"`` 的生产自动路由。
+    """
+    if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
+        raise TypeError("FP8 CUDA decode requires float8_e4m3fn K/V payload")
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    return load_extension().paged_decode_fp8(
+        q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, float(softmax_scale)
     )
 
 

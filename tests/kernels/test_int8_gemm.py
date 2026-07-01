@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 import pytest
 
+from operators.gemm.cute import int8_gemm as int8_gemm_cute
 from operators.gemm.pytorch import reference_int8_gemm
 from operators.gemm.triton import M_BUCKET_CAP, int8_gemm, m_bucket
 from operators.gemm.triton.kernel import _int8_gemm_kernel
@@ -106,3 +107,45 @@ def test_bucketed_dispatch_keeps_numerics(M):
     torch.testing.assert_close(
         out, reference_int8_gemm(a, b, a_scale, b_scale), rtol=2e-3, atol=2e-3
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(("m", "n", "k"), [(64, 64, 64), (128, 128, 128), (64, 128, 256)])
+def test_cute_imma_matches_independent_oracle(m, n, k, out_dtype):
+    """CuTe INT8 backend 的 int32 MMA 累加与独立 PyTorch oracle 对拍。"""
+    torch.manual_seed(7)
+    a = torch.randint(-127, 128, (m, k), dtype=torch.int8, device="cuda")
+    b = torch.randint(-127, 128, (n, k), dtype=torch.int8, device="cuda")
+    a_scale = torch.rand(m, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
+    b_scale = torch.rand(n, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
+    out = int8_gemm_cute(a, b, a_scale, b_scale, out_dtype=out_dtype)
+    ref = reference_int8_gemm(a, b, a_scale, b_scale, out_dtype=out_dtype)
+    torch.testing.assert_close(out, ref, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("m", "n", "k"), [(65, 64, 64), (64, 65, 64), (64, 64, 65)])
+def test_cute_imma_rejects_unaligned_fixed_tile_shapes(m, n, k):
+    a = torch.zeros((m, k), dtype=torch.int8, device="cuda")
+    b = torch.zeros((n, k), dtype=torch.int8, device="cuda")
+    a_scale = torch.ones(m, dtype=torch.float32, device="cuda")
+    b_scale = torch.ones(n, dtype=torch.float32, device="cuda")
+    with pytest.raises(RuntimeError, match="divisible by 64"):
+        int8_gemm_cute(a, b, a_scale, b_scale)
+
+
+@pytest.mark.gpu
+def test_cute_imma_is_cudagraph_capturable_after_build():
+    a = torch.randint(-127, 128, (64, 64), dtype=torch.int8, device="cuda")
+    b = torch.randint(-127, 128, (64, 64), dtype=torch.int8, device="cuda")
+    a_scale = torch.rand(64, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
+    b_scale = torch.rand(64, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
+    int8_gemm_cute(a, b, a_scale, b_scale)  # extension 构建不进入 capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = int8_gemm_cute(a, b, a_scale, b_scale)
+    graph.replay()
+    ref = reference_int8_gemm(a, b, a_scale, b_scale)
+    torch.testing.assert_close(captured, ref, rtol=2e-3, atol=2e-3)

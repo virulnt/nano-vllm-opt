@@ -95,8 +95,7 @@ def percentile(values: list[float], q: float) -> float | None:
 class SeqRecorder:
     """单序列的时间戳记账。
 
-    `run_with_latency`（一次性提交）与 `mixed_batch_trace`（到达驱动）共用同一份
-    时间戳归属口径，两张表的 TTFT/ITL 因此可以直接横向比较。
+    一次性提交场景统一使用这套时间戳归属口径，避免 TTFT/ITL 的统计漂移。
     """
 
     __slots__ = ("seq_id", "submit_t", "mark_t", "last_token_t", "first_token_t",

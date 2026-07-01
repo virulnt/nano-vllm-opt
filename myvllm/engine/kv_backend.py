@@ -75,28 +75,38 @@ def _import_flash_attn():
 
 
 class Fp16KVBackend:
-    """保持既有模型 dtype KV Cache 行为的无状态 backend。"""
+    """保持模型 dtype KV Cache 的无状态 backend。
+
+    ``attention_backend="cuda"`` 走原生 CUDA FP16/BF16 scatter、varlen/paged
+    prefill 与 paged decode；这是显式选择的完整原精度路径，不会回落 Triton。
+    """
 
     def __init__(self, attention_backend: str = "triton"):
-        if attention_backend not in ("flash_attn", "triton"):
+        if attention_backend not in ("flash_attn", "triton", "cuda"):
             raise ValueError(f"未知 attention_backend: {attention_backend!r}")
         self.attention_backend = attention_backend
 
-    @staticmethod
     def _store(
+        self,
         k: torch.Tensor,
         v: torch.Tensor,
         storage: KVCacheStorage,
         metadata: Context,
     ) -> None:
-        if storage.k_cache.numel() and storage.v_cache.numel():
-            store_kvcache(
-                k,
-                v,
-                storage.k_cache,
-                storage.v_cache,
-                metadata.slot_mapping,
-            )
+        if not _has_storage(storage):
+            return
+        if self.attention_backend == "cuda":
+            from operators.kv_cache.cuda import store_fp16
+
+            store_fp16(k, v, metadata.slot_mapping, storage.k_cache, storage.v_cache)
+            return
+        store_kvcache(
+            k,
+            v,
+            storage.k_cache,
+            storage.v_cache,
+            metadata.slot_mapping,
+        )
 
     def prefill(
         self,
@@ -128,6 +138,23 @@ class Fp16KVBackend:
                 metadata.cu_seqlens_k,
                 metadata.max_seqlen_q,
                 scale=softmax_scale,
+            )
+        if self.attention_backend == "cuda":
+            from operators.mini_flash_attention.cuda import flash_attn_varlen_func_cuda
+
+            if metadata.block_tables is not None:
+                k, v = storage.k_cache, storage.v_cache
+            return flash_attn_varlen_func_cuda(
+                q,
+                k,
+                v,
+                metadata.cu_seqlens_q,
+                metadata.cu_seqlens_k,
+                metadata.max_seqlen_q,
+                metadata.max_seqlen_k,
+                causal=True,
+                softmax_scale=softmax_scale,
+                block_table=metadata.block_tables,
             )
 
         if metadata.block_tables is not None:
@@ -164,6 +191,18 @@ class Fp16KVBackend:
                 metadata.context_lens,
                 scale=softmax_scale,
             )
+        if self.attention_backend == "cuda":
+            from operators.mini_flash_attention.cuda import flash_attn_with_kvcache_cuda
+
+            return flash_attn_with_kvcache_cuda(
+                q.unsqueeze(1),
+                storage.k_cache,
+                storage.v_cache,
+                seqlens_k=metadata.context_lens,
+                block_table=metadata.block_tables,
+                causal=False,
+                softmax_scale=softmax_scale,
+            ).squeeze(1)
         return _import_flash_attn().flash_attn_with_kvcache(
             q.unsqueeze(1),
             storage.k_cache,
@@ -449,12 +488,7 @@ def build_kv_backend(
         if attention_backend == "flash_attn":
             return _FP16_FLASH_BACKEND
         if attention_backend == "cuda":
-            # 原精度 KV 的原生 CUDA 引擎接线是出本轮范围的 T13b（CuTe FP 注意力
-            # 接进引擎），不是"cuda"本身不存在——本轮 "cuda" 只覆盖 8-bit KV。
-            raise NotImplementedError(
-                "attention_backend='cuda' 目前只支持 8-bit KV（int8_per_token_head）；"
-                "原精度 KV 的原生 CUDA 引擎接线未实现（T13b，出本轮范围）"
-            )
+            return _FP16_CUDA_BACKEND
         raise ValueError(f"未知 attention_backend: {attention_backend!r}")
     if mode in (
         KVQuantMode.INT8_PER_TOKEN_HEAD,
@@ -474,6 +508,7 @@ def build_kv_backend(
 
 _FP16_TRITON_BACKEND = Fp16KVBackend("triton")
 _FP16_FLASH_BACKEND = Fp16KVBackend("flash_attn")
+_FP16_CUDA_BACKEND = Fp16KVBackend("cuda")
 _QUANTIZED_TRITON_BACKENDS: dict[KVQuantMode, QuantizedKVBackend] = {
     KVQuantMode.INT8_PER_TOKEN_HEAD: QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton"),
     KVQuantMode.FP8_PER_TOKEN_HEAD: QuantizedKVBackend(KVQuantMode.FP8_PER_TOKEN_HEAD, "triton"),

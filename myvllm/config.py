@@ -120,15 +120,14 @@ class Config:
             )
             self.kvcache_dtype = canonical
         assert self.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
-        # "cuda" 只覆盖 8-bit KV 的写入/新鲜 prefill/decode（QuantizedKVBackend，
-        # 迁移 spec §3.7）；原精度 KV 的原生 CUDA 引擎接线是 T13b，出本轮范围。
-        # 默认仍是 "triton"：切默认需要 T13b 先把 CuTe FP 注意力接进引擎并验收。
+        # "cuda" 的 FP16/BF16 与 INT8 KV 路径都经原生 store + attention 接进引擎；
+        # FP8 的完整 CUDA consumer（含分页 prefill/split-K）尚未验收，必须显式拒绝。
+        # 默认仍是 "triton"，不能因可选 backend 的存在改变既有复现路径。
         assert self.attention_backend in ("flash_attn", "triton", "cuda")
         if self.attention_backend == "cuda":
-            assert get_kv_quant_mode(self.kvcache_dtype) is KVQuantMode.INT8_PER_TOKEN_HEAD, (
-                "attention_backend='cuda' 目前只支持 INT8 KV；原精度 KV 的原生 "
-                "CUDA 引擎接线未实现（T13b，出本轮范围），FP8 写入与消费端也未实现，"
-                "请用 kvcache_dtype='int8' 或改回 attention_backend='triton'"
+            assert get_kv_quant_mode(self.kvcache_dtype) is not KVQuantMode.FP8_PER_TOKEN_HEAD, (
+                "attention_backend='cuda' 尚不支持 FP8 KV；请用 "
+                "kvcache_dtype='fp16'/'int8' 或改回 attention_backend='triton'"
             )
         if self.quantization == "w8a8":
             logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")

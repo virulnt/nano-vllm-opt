@@ -66,9 +66,16 @@ SPEC = OperatorSpec(
                 "production", "attention_backend=\"cuda\" 时经 kv_backend.py 调用"
             ),
             "paged_decode_quantized_cuda": Entry("study", "固定 split 数的显式入口"),
+            "paged_decode_quantized_fp8_cuda": Entry(
+                "study", "FP8 E4M3FN consumer correctness backend；不进生产自动路由"
+            ),
             "flash_attn_func_cuda": Entry("study", "dense prefill 对照"),
-            "flash_attn_varlen_func_cuda": Entry("study", "varlen prefill 对照"),
-            "flash_attn_with_kvcache_cuda": Entry("study", "分页 FP16/BF16 对照"),
+            "flash_attn_varlen_func_cuda": Entry(
+                "production", "FP16/BF16 CUDA varlen 与 paged prefill；经 kv_backend.py 调用"
+            ),
+            "flash_attn_with_kvcache_cuda": Entry(
+                "production", "FP16/BF16 CUDA paged decode；经 kv_backend.py 调用"
+            ),
         },
     },
     unsupported={

@@ -8,7 +8,7 @@
 > 与 `results/archive/block256/paged-eviction.md`（block_size=256 时代）**不可直接拼表**：
 > 组间口径不同（块粒度、`budget_blocks` 定义随之变化），仅同组内比较有效。
 > 本机是台式共享 GPU，跑本次基准期间与另一个并行会话的长时间 benchmark
-> （`benchmarks.mixed_batch_trace`）分时占用同一张卡，个别格因此撞上端口/显存
+> （另一项并行实验）分时占用同一张卡，个别格因此撞上端口/显存
 > 竞争被记为 OOM——已在对应小节标注，不代表引擎本身的容量上限。
 
 ## 一、覆盖范围（如实声明，非全量）
@@ -221,7 +221,6 @@ TPOT/吞吐差异同样很小，和场景 A 一样不足以分辨优劣，需要
 ## 八、工作区状态说明
 
 跑本次基准时，仓库工作区还存在与 block_size 迁移无关的其他未提交改动
-（`benchmarks/activation_quant_analysis.py`、`benchmarks/mixed_batch_trace.py`、
-`configs/benchmarks/w8a8.json` 等），部分来自同一台机器上并行运行的另一个会话。
+（其他实验脚本与输入配置），部分来自同一台机器上并行运行的另一个会话。
 这些文件未被本次改动触碰，manifest 里的 `git_dirty_files` 如实记录了当时的完整
 脏文件列表，仅供复现时核对环境，不代表本次变更范围。

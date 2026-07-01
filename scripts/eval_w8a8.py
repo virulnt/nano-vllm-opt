@@ -11,10 +11,10 @@ sys.path.insert(0, str(_REPO_ROOT))
 
 import torch
 
-from benchmarks.activation_quant_analysis import (
-    _GPU_MEMORY_UTILIZATION,
-    _MAX_MODEL_LEN,
-    _MAX_NUM_BATCHED_TOKENS,
+from benchmarks.quality_utils import (
+    QUALITY_GPU_MEMORY_UTILIZATION,
+    QUALITY_MAX_MODEL_LEN,
+    QUALITY_MAX_NUM_BATCHED_TOKENS,
     collect_quant_linears,
     fake_quant_activation_per_token,
     fingerprint_chunks,
@@ -88,9 +88,9 @@ def evaluate(compressed_dir: Path, model_path: str, split: str, case: str) -> di
         enforce_eager=True,
         tensor_parallel_size=1,
         quantization=None,
-        gpu_memory_utilization=_GPU_MEMORY_UTILIZATION,
-        max_model_len=_MAX_MODEL_LEN,
-        max_num_batched_tokens=_MAX_NUM_BATCHED_TOKENS,
+        gpu_memory_utilization=QUALITY_GPU_MEMORY_UTILIZATION,
+        max_model_len=QUALITY_MAX_MODEL_LEN,
+        max_num_batched_tokens=QUALITY_MAX_NUM_BATCHED_TOKENS,
     )
     model = llm.model_runner.model
     modules = dict(model.named_modules())

@@ -62,7 +62,6 @@ W4A16 没有 backend 开关：由 `quantization="w4a16"` 选路，实现固定�
 | `tests/`                 | 单元、边界、回归与集成验证                             |
 | `benchmarks/`            | kernel 与端到端性能实验（`protocol.py` 定义结果协议）  |
 | `scripts/`               | 量化产物导出与评测入口                                 |
-| `configs/benchmarks/`    | 实验配置，禁止隐式默认切换路径                         |
 | `results/`               | 真实运行后的方法、原始数据摘要与结论                   |
 | `.superpowers/`      | `specs/` 为 feature spec，`plans/` 与 `logs/` 为历史归档 |
 | `data/` `logs/`          | 评测数据与运行日志，默认视为生成物                     |
