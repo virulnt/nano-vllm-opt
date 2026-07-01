@@ -10,7 +10,7 @@
 namespace mfa {
 
 template <typename KernelTraits>
-static void run_mha_prefill(const ForwardParams& params, cudaStream_t stream) {
+static void run_mha_prefill(const ForwardParams &params, cudaStream_t stream) {
     dim3 block = dim3(KernelTraits::kNThreads);
 
     const int m_blocks = cute::ceil_div(params.seqlen_q, KernelTraits::kBlockM);
@@ -33,7 +33,7 @@ static void run_mha_prefill(const ForwardParams& params, cudaStream_t stream) {
 }
 
 template <typename Element>
-void run_prefill_dtype(const ForwardParams& params, cudaStream_t stream) {
+void run_prefill_dtype(const ForwardParams &params, cudaStream_t stream) {
     MFA_HEAD_DIM_SWITCH(params.head_dim, [&] {
         BOOL_SWITCH(params.cu_seqlens_k != nullptr, IsVarlen, [&] {
             // paged KV 只在 varlen 路径下被 prefill kernel 读取（prefill.cuh 的
@@ -52,4 +52,4 @@ void run_prefill_dtype(const ForwardParams& params, cudaStream_t stream) {
     });
 }
 
-} // namespace mfa
+}  // namespace mfa

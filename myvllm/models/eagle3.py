@@ -17,6 +17,7 @@ KV 起步是 accept length 恒为 1.0 的根因，不是"可选的简化"。
 语义（本模型明确不做 TP）。这里改为三个独立 ``nn.Linear``，与 checkpoint
 张量名 1:1 对应，加载更简单也更不容易出错。
 """
+
 import json
 import os
 from types import SimpleNamespace
@@ -29,9 +30,17 @@ from myvllm.layers.layernorm import RMSNorm
 from myvllm.layers.rotary_embedding import get_rope
 
 _CHECKPOINT_FIELDS = (
-    "hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim",
-    "draft_vocab_size", "vocab_size", "intermediate_size", "hidden_act",
-    "rms_norm_eps", "rope_theta", "max_position_embeddings",
+    "hidden_size",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "draft_vocab_size",
+    "vocab_size",
+    "intermediate_size",
+    "hidden_act",
+    "rms_norm_eps",
+    "rope_theta",
+    "max_position_embeddings",
 )
 # AngelSlim 血缘的 EAGLE-3 draft head 用固定 base=10000 的 RoPE，**不读** checkpoint
 # config.json 里的 `rope_theta`：训练侧 `train/models/draft/llama_eagle3.py`
@@ -75,14 +84,12 @@ class Eagle3Attention(nn.Module):
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
-        self.scaling = head_dim ** -0.5
+        self.scaling = head_dim**-0.5
         self.q_proj = nn.Linear(qkv_input_size, num_heads * head_dim, bias=False)
         self.k_proj = nn.Linear(qkv_input_size, num_kv_heads * head_dim, bias=False)
         self.v_proj = nn.Linear(qkv_input_size, num_kv_heads * head_dim, bias=False)
         self.o_proj = nn.Linear(num_heads * head_dim, o_proj_out_size, bias=False)
-        self.rotary_emb = get_rope(
-            head_dim, rotary_dim=head_dim, max_position=max_position, base=rope_theta
-        )
+        self.rotary_emb = get_rope(head_dim, rotary_dim=head_dim, max_position=max_position, base=rope_theta)
 
     def forward(
         self,
@@ -103,14 +110,14 @@ class Eagle3Attention(nn.Module):
             v = torch.cat([v_prev, v], dim=0)
         new_kv_cache = (k, v)
         rep = self.num_heads // self.num_kv_heads
-        k_rep = k.repeat_interleave(rep, dim=1)   # (kv_len, num_heads, head_dim)
+        k_rep = k.repeat_interleave(rep, dim=1)  # (kv_len, num_heads, head_dim)
         v_rep = v.repeat_interleave(rep, dim=1)
-        q_ = q.transpose(0, 1)                    # (num_heads, 1, head_dim)
-        k_ = k_rep.transpose(0, 1)                # (num_heads, kv_len, head_dim)
+        q_ = q.transpose(0, 1)  # (num_heads, 1, head_dim)
+        k_ = k_rep.transpose(0, 1)  # (num_heads, kv_len, head_dim)
         v_ = v_rep.transpose(0, 1)
         scores = torch.matmul(q_, k_.transpose(-1, -2)) * self.scaling  # (num_heads,1,kv_len)
         probs = torch.softmax(scores.float(), dim=-1).to(v_.dtype)
-        out = torch.matmul(probs, v_)             # (num_heads, 1, head_dim)
+        out = torch.matmul(probs, v_)  # (num_heads, 1, head_dim)
         out = out.transpose(0, 1).reshape(1, -1)  # (1, num_heads*head_dim)
         return self.o_proj(out), new_kv_cache
 
@@ -227,7 +234,7 @@ class Eagle3DraftModel(nn.Module):
         device = self.fc.weight.device
         if not torch.is_tensor(token_ids_seq):
             token_ids_seq = torch.tensor(token_ids_seq, device=device, dtype=torch.long)
-        fused = self.fc(fused_features_seq.to(device))   # (L, hidden)，每个真实位置各自一次
+        fused = self.fc(fused_features_seq.to(device))  # (L, hidden)，每个真实位置各自一次
         for p in range(fused.size(0)):
             emb = self.embed_tokens(token_ids_seq[p].view(1).to(device))
             _, kv_cache = self._midlayer_step(fused[p : p + 1], emb, start_position + p, kv_cache)
@@ -273,18 +280,18 @@ class Eagle3DraftModel(nn.Module):
         device = self.fc.weight.device
         if not torch.is_tensor(last_token_id):
             last_token_id = torch.tensor([last_token_id], device=device, dtype=torch.long)
-        h = self.fc(fused_features.to(device))          # (1, hidden)，只算一次
+        h = self.fc(fused_features.to(device))  # (1, hidden)，只算一次
         t = last_token_id.view(1).to(device)
         drafts: list[int] = []
         seed_kv_cache = kv_cache
         for i in range(k):
-            emb = self.embed_tokens(t)                   # (1, hidden)
+            emb = self.embed_tokens(t)  # (1, hidden)
             h, kv_cache = self._midlayer_step(h, emb, start_position + i, kv_cache)
             if i == 0:
                 seed_kv_cache = kv_cache
-            logits = self.lm_head(self.norm(h))           # (1, draft_vocab_size)
-            draft_id = logits.argmax(dim=-1)               # (1,)，贪心 top-1
-            true_id = draft_id + self.d2t[draft_id]        # 映射回真实词表 id
+            logits = self.lm_head(self.norm(h))  # (1, draft_vocab_size)
+            draft_id = logits.argmax(dim=-1)  # (1,)，贪心 top-1
+            true_id = draft_id + self.d2t[draft_id]  # 映射回真实词表 id
             drafts.append(int(true_id.item()))
             t = true_id
         return drafts, seed_kv_cache

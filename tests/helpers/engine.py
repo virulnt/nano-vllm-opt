@@ -5,6 +5,7 @@ pytest 已经作为插件加载过的 conftest 再被当成普通模块导入一
 模块对象，模块级状态（atexit 注册、fixture 缓存）随之分叉。测试要复用的普通函数走
 可导入的包，fixture 才留在 conftest。
 """
+
 import atexit
 import gc
 

@@ -16,9 +16,7 @@ from myvllm.utils.loader import load_model
 def _pack_signed(values: torch.Tensor, bits: int) -> torch.Tensor:
     unsigned = values.to(torch.int32) + (1 << (bits - 1))
     per_word = 32 // bits
-    padded = torch.nn.functional.pad(
-        unsigned, (0, (-unsigned.shape[1]) % per_word)
-    )
+    padded = torch.nn.functional.pad(unsigned, (0, (-unsigned.shape[1]) % per_word))
     shifts = torch.arange(0, 32, bits, dtype=torch.int32)
     return (padded.reshape(values.shape[0], -1, per_word) << shifts).sum(-1).to(torch.int32)
 

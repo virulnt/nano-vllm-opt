@@ -30,33 +30,28 @@ namespace {
 // 2% 以内。这是该卡、该组形状下的测量结果，换硬件或换形状族需要重测。
 constexpr int kSmallTileMaxM = 384;
 
-void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                  const at::Tensor& b_scale) {
+void check_inputs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda(), "a/b must be on CUDA");
     TORCH_CHECK(a.scalar_type() == at::kChar && b.scalar_type() == at::kChar,
-                "operators.gemm.cuda expects int8 a/b, got ", a.scalar_type(), "/",
-                b.scalar_type());
+                "operators.gemm.cuda expects int8 a/b, got ", a.scalar_type(), "/", b.scalar_type());
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "a/b must be 2-D");
     TORCH_CHECK(a.size(1) == b.size(1), "K mismatch: a=", a.sizes(), " b=", b.sizes());
     TORCH_CHECK(a.stride(1) == 1 && b.stride(1) == 1,
                 "a/b must have a contiguous K dimension; call .contiguous() first");
     TORCH_CHECK(a_scale.scalar_type() == at::kFloat && b_scale.scalar_type() == at::kFloat,
                 "a_scale/b_scale must be float32");
-    TORCH_CHECK(a_scale.is_contiguous() && b_scale.is_contiguous(),
-                "a_scale/b_scale must be contiguous");
-    TORCH_CHECK(a_scale.numel() == a.size(0), "a_scale must have M entries, got ",
-                a_scale.numel(), " vs M=", a.size(0));
-    TORCH_CHECK(b_scale.numel() == b.size(0), "b_scale must have N entries, got ",
-                b_scale.numel(), " vs N=", b.size(0));
-    TORCH_CHECK(a_scale.device() == a.device() && b_scale.device() == a.device() &&
-                    b.device() == a.device(),
+    TORCH_CHECK(a_scale.is_contiguous() && b_scale.is_contiguous(), "a_scale/b_scale must be contiguous");
+    TORCH_CHECK(a_scale.numel() == a.size(0), "a_scale must have M entries, got ", a_scale.numel(),
+                " vs M=", a.size(0));
+    TORCH_CHECK(b_scale.numel() == b.size(0), "b_scale must have N entries, got ", b_scale.numel(),
+                " vs N=", b.size(0));
+    TORCH_CHECK(a_scale.device() == a.device() && b_scale.device() == a.device() && b.device() == a.device(),
                 "all inputs must live on the same CUDA device");
 }
 
 template <typename scalar_t, int BM, int BN, int BK, int TM, int TN>
-void launch_tiled(const int8_t* a_ptr, const int8_t* b_ptr, const float* as_ptr,
-                  const float* bs_ptr, scalar_t* c_ptr, int M, int N, int K, int64_t lda,
-                  int64_t ldb, int64_t ldc, cudaStream_t stream) {
+void launch_tiled(const int8_t *a_ptr, const int8_t *b_ptr, const float *as_ptr, const float *bs_ptr, scalar_t *c_ptr,
+                  int M, int N, int K, int64_t lda, int64_t ldb, int64_t ldc, cudaStream_t stream) {
     constexpr int kThreads = (BM * BN) / (TM * TN);
     const dim3 block(kThreads);
     const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
@@ -65,29 +60,26 @@ void launch_tiled(const int8_t* a_ptr, const int8_t* b_ptr, const float* as_ptr,
 }
 
 template <typename scalar_t>
-void dispatch_tile(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                   const at::Tensor& b_scale, at::Tensor& c, int M, int N, int K,
-                   cudaStream_t stream) {
-    const int8_t* a_ptr = a.data_ptr<int8_t>();
-    const int8_t* b_ptr = b.data_ptr<int8_t>();
-    const float* as_ptr = a_scale.data_ptr<float>();
-    const float* bs_ptr = b_scale.data_ptr<float>();
-    scalar_t* c_ptr = c.data_ptr<scalar_t>();
+void dispatch_tile(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale,
+                   at::Tensor &c, int M, int N, int K, cudaStream_t stream) {
+    const int8_t *a_ptr = a.data_ptr<int8_t>();
+    const int8_t *b_ptr = b.data_ptr<int8_t>();
+    const float *as_ptr = a_scale.data_ptr<float>();
+    const float *bs_ptr = b_scale.data_ptr<float>();
+    scalar_t *c_ptr = c.data_ptr<scalar_t>();
     const int64_t lda = a.stride(0);
     const int64_t ldb = b.stride(0);
     const int64_t ldc = c.stride(0);
 
     if (M <= kSmallTileMaxM) {
-        launch_tiled<scalar_t, 64, 64, 32, 4, 4>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                                 ldb, ldc, stream);
+        launch_tiled<scalar_t, 64, 64, 32, 4, 4>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda, ldb, ldc, stream);
     } else {
-        launch_tiled<scalar_t, 128, 128, 32, 8, 8>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K,
-                                                   lda, ldb, ldc, stream);
+        launch_tiled<scalar_t, 128, 128, 32, 8, 8>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda, ldb, ldc, stream);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-} // namespace
+}  // namespace
 
 /// \brief a[int8,(M,K)] @ b[int8,(N,K)].T -> out_dtype (M,N)，融合 per-row 反量化。
 /// \param a [M, K] int8，K 维连续。
@@ -100,8 +92,8 @@ void dispatch_tile(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a
 /// block tile 形状由 M 在 host 侧选定（见 kSmallTileMaxM），对调用方不可见：两组形状
 /// 是同一 kernel 的不同模板实例，数值口径完全一致，不是精度或语义不同的两条路径。
 /// 全程在当前 CUDA stream 上执行，无 host 同步，可被 CUDA graph 捕获。
-at::Tensor int8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                          const at::Tensor& b_scale, at::ScalarType out_dtype) {
+at::Tensor int8_gemm_cuda(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale,
+                          const at::Tensor &b_scale, at::ScalarType out_dtype) {
     const at::cuda::CUDAGuard guard(a.device());
     check_inputs(a, b, a_scale, b_scale);
     TORCH_CHECK(out_dtype == at::kHalf || out_dtype == at::kBFloat16,
@@ -123,8 +115,7 @@ at::Tensor int8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Te
     return c;
 }
 
-} // namespace nano_gemm
-
+}  // namespace nano_gemm
 
 // operators.gemm.cuda 的 PyTorch extension 绑定。
 
@@ -132,13 +123,13 @@ at::Tensor int8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Te
 
 namespace nano_gemm {
 
-at::Tensor int8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                          const at::Tensor& b_scale, at::ScalarType out_dtype);
+at::Tensor int8_gemm_cuda(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale,
+                          const at::Tensor &b_scale, at::ScalarType out_dtype);
 
-} // namespace nano_gemm
+}  // namespace nano_gemm
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.gemm CUDA backend (INT8 W8A8)";
-    m.def("int8_gemm", &nano_gemm::int8_gemm_cuda, py::arg("a"), py::arg("b"), py::arg("a_scale"),
-          py::arg("b_scale"), py::arg("out_dtype"));
+    m.def("int8_gemm", &nano_gemm::int8_gemm_cuda, py::arg("a"), py::arg("b"), py::arg("a_scale"), py::arg("b_scale"),
+          py::arg("out_dtype"));
 }

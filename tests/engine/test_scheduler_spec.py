@@ -26,10 +26,16 @@ def make_sched(
 ):
     Sequence.block_size = block_size
     cfg = SimpleNamespace(
-        max_num_seqs=8, max_num_batched_tokens=max_tokens_budget, eos=-1,
-        kvcache_block_size=block_size, num_kvcache_blocks=num_blocks,
-        speculative=spec, speculative_method=method,
-        num_speculative_tokens=k, ngram_max=3, ngram_min=2,
+        max_num_seqs=8,
+        max_num_batched_tokens=max_tokens_budget,
+        eos=-1,
+        kvcache_block_size=block_size,
+        num_kvcache_blocks=num_blocks,
+        speculative=spec,
+        speculative_method=method,
+        num_speculative_tokens=k,
+        ngram_max=3,
+        ngram_min=2,
         kv_eviction_budget_tokens=block_size * 4 if eviction else None,
     )
     return Scheduler(cfg)
@@ -41,7 +47,7 @@ def add_decode_seq(sched, tokens, next_token, max_tokens=1000):
     sp = SamplingParams(temperature=1.0, max_tokens=max_tokens, ignore_eos=True)
     seq = Sequence(tokens, sp)
     sched.add(seq)
-    seqs, _ = sched.schedule()                   # prefill
+    seqs, _ = sched.schedule()  # prefill
     sched.postprocess_speculative(seqs, [[next_token]])
     return seq
 
@@ -65,7 +71,7 @@ def test_schedule_stages_draft_when_repetition():
     seq = add_decode_seq(sched, [5, 6, 7, 5, 6], 7)
     seqs, _ = sched.schedule()
     assert seq in seqs
-    assert len(seq.draft_tokens) >= 1              # 提出了 draft
+    assert len(seq.draft_tokens) >= 1  # 提出了 draft
     assert seq.num_scheduled_tokens == 1 + len(seq.draft_tokens)
 
 
@@ -73,14 +79,14 @@ def test_postprocess_partial_accept_kv_invariant():
     sched = make_sched(spec=True, k=3)
     seq = add_decode_seq(sched, [5, 6, 7, 5, 6], 7)
     seqs, _ = sched.schedule()
-    L = seq.num_cached_tokens                       # 提交前 cached
+    L = seq.num_cached_tokens  # 提交前 cached
     d = len(seq.draft_tokens)
     assert d >= 1
     # 接受 1 个 draft + 1 纠正（a=1）
     accepted = [seq.draft_tokens[0], 999]
     assert sched.postprocess_speculative(seqs, [accepted]) is None
-    assert seq.num_tokens == seq.num_cached_tokens + 1          # 不变量
-    assert seq.num_cached_tokens == L + len(accepted)           # +2
+    assert seq.num_tokens == seq.num_cached_tokens + 1  # 不变量
+    assert seq.num_cached_tokens == L + len(accepted)  # +2
     assert seq.draft_tokens == []
     assert seq.token_ids[-1] == 999
 
@@ -88,11 +94,11 @@ def test_postprocess_partial_accept_kv_invariant():
 def test_postprocess_all_accepted_advances_by_k_plus_1():
     sched = make_sched(spec=True, k=2)
     seq = add_decode_seq(sched, [5, 6, 7, 5, 6], 7)
-    before = seq.num_completion_tokens              # 本步前完成数（未受 stage 污染）
+    before = seq.num_completion_tokens  # 本步前完成数（未受 stage 污染）
     seqs, _ = sched.schedule()
     d = len(seq.draft_tokens)
     assert d >= 1
-    accepted = list(seq.draft_tokens) + [111]       # 全接受 + bonus
+    accepted = list(seq.draft_tokens) + [111]  # 全接受 + bonus
     sched.postprocess_speculative(seqs, [accepted])
     assert seq.num_completion_tokens == before + len(accepted)
     assert seq.num_tokens == seq.num_cached_tokens + 1
@@ -102,15 +108,13 @@ def test_max_tokens_truncates_accepted():
     sched = make_sched(spec=True, k=3)
     # prompt 长度 5，max_tokens=2；生成 7 后历史 [5,6,7,5,6,7]，decode 步可提 draft
     seq = add_decode_seq(sched, [5, 6, 7, 5, 6], 7, max_tokens=2)
-    assert not seq.is_finished                          # completion=1 < 2
-    seqs, _ = sched.schedule()                          # decode，stage draft
+    assert not seq.is_finished  # completion=1 < 2
+    seqs, _ = sched.schedule()  # decode，stage draft
     d = len(seq.draft_tokens)
     assert d >= 1
-    result = sched.postprocess_speculative(
-        seqs, [[9, 8, 7, 6][:d + 1]]
-    )  # 想接受多个 → 截断到 max
+    result = sched.postprocess_speculative(seqs, [[9, 8, 7, 6][: d + 1]])  # 想接受多个 → 截断到 max
     assert result is None
-    assert seq.num_completion_tokens == 2               # 被 max_tokens 截断
+    assert seq.num_completion_tokens == 2  # 被 max_tokens 截断
     assert seq.token_ids[-1] == 9
     assert seq.is_finished
 
@@ -123,12 +127,12 @@ def test_schedule_falls_back_to_shared_corpus_when_self_has_no_repeat():
     seq = add_decode_seq(sched, [1, 2, 3, 4, 5], 6)
     seqs, _ = sched.schedule()
     assert seq in seqs
-    assert seq.draft_tokens == [777]        # 靠共享语料命中，不是自身历史
+    assert seq.draft_tokens == [777]  # 靠共享语料命中，不是自身历史
 
 
 def test_decode_commit_records_into_shared_corpus():
     sched = make_sched(spec=True, k=4)
-    add_decode_seq(sched, [1, 2, 3, 4], 5)         # 自身历史全不重复，不触发 draft
+    add_decode_seq(sched, [1, 2, 3, 4], 5)  # 自身历史全不重复，不触发 draft
     seqs, _ = sched.schedule()
     sched.postprocess_speculative(seqs, [[111]])
     # 提交后，共享语料应该能查到刚生成的延续，供其它序列复用。
@@ -154,9 +158,7 @@ def test_eviction_boundary_draft_limit_matrix():
     for retained in (1, 14, 15, 16, 17, 31, 32):
         distance = block_size - retained % block_size
         for configured_k in (1, 4, 16, 32):
-            staged = max_speculative_drafts_before_eviction_boundary(
-                retained, block_size, configured_k
-            )
+            staged = max_speculative_drafts_before_eviction_boundary(retained, block_size, configured_k)
             assert 0 <= staged <= configured_k
             assert 1 + staged <= distance
 

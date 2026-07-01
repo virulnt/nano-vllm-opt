@@ -53,9 +53,7 @@ def neox_rope_oracle(
 
     cos, sin = cos_sin.chunk(2, dim=-1)
     first, second = x.float().chunk(2, dim=-1)
-    return torch.cat(
-        (first * cos - second * sin, second * cos + first * sin), dim=-1
-    ).to(x.dtype)
+    return torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1).to(x.dtype)
 
 
 def qk_norm_rope_oracle(
@@ -90,16 +88,10 @@ def qk_norm_rope_oracle(
         raise ValueError("positions 必须为与 query 同 device 的 int64 tensor")
     if positions.ndim != 1 or positions.shape[0] != query.shape[0]:
         raise ValueError("positions 必须为 (tokens,)")
-    if (
-        cos_sin_cache.ndim != 3
-        or cos_sin_cache.shape[1] != 1
-        or cos_sin_cache.shape[2] != query.shape[2]
-    ):
+    if cos_sin_cache.ndim != 3 or cos_sin_cache.shape[1] != 1 or cos_sin_cache.shape[2] != query.shape[2]:
         raise ValueError("cos_sin_cache 必须为 (max_position, 1, head_dim)")
 
     query_norm = rms_norm_oracle(query, q_weight, eps)
     key_norm = rms_norm_oracle(key, k_weight, eps)
     cos_sin = cos_sin_cache[positions]
-    return neox_rope_oracle(query_norm, cos_sin), neox_rope_oracle(
-        key_norm, cos_sin
-    )
+    return neox_rope_oracle(query_norm, cos_sin), neox_rope_oracle(key_norm, cos_sin)

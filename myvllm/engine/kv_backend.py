@@ -119,8 +119,7 @@ def _import_flash_attn():
         import flash_attn
     except ImportError as error:
         raise ImportError(
-            "attention_backend='flash_attn' 需要 flash-attn 库（仅用于对比基线），"
-            "默认 triton 后端无需安装"
+            "attention_backend='flash_attn' 需要 flash-attn 库（仅用于对比基线），默认 triton 后端无需安装"
         ) from error
     return flash_attn
 
@@ -296,9 +295,7 @@ def _require_decode_metadata(metadata: Context) -> None:
         raise RuntimeError("decode_cached 只允许 decode metadata")
 
 
-def _validated_prefill_groups(
-    metadata: Context, num_query_rows: int
-) -> tuple[PrefillGroup, ...] | None:
+def _validated_prefill_groups(metadata: Context, num_query_rows: int) -> tuple[PrefillGroup, ...] | None:
     """校验 mixed-prefill 分段完整覆盖 query，避免部分行静默漏算。"""
     groups = getattr(metadata, "prefill_groups", None)
     if not groups:
@@ -313,15 +310,11 @@ def _validated_prefill_groups(
             )
         expected_start = group.query_end
     if expected_start != num_query_rows:
-        raise ValueError(
-            f"prefill_groups 只覆盖 {expected_start}/{num_query_rows} 个 query 行"
-        )
+        raise ValueError(f"prefill_groups 只覆盖 {expected_start}/{num_query_rows} 个 query 行")
     return groups
 
 
-def _require_int8_storage(
-    storage: KVCacheStorage, payload_dtype: torch.dtype = torch.int8
-) -> None:
+def _require_int8_storage(storage: KVCacheStorage, payload_dtype: torch.dtype = torch.int8) -> None:
     if not _has_storage(storage):
         return
     if storage.k_cache.dtype != payload_dtype or storage.v_cache.dtype != payload_dtype:
@@ -329,15 +322,9 @@ def _require_int8_storage(
     if storage.k_scale_cache is None or storage.v_scale_cache is None:
         raise ValueError("8-bit backend 要求 K/V 缩放页")
     expected_shape = tuple(storage.k_cache.shape[:-1])
-    if (
-        tuple(storage.k_scale_cache.shape) != expected_shape
-        or tuple(storage.v_scale_cache.shape) != expected_shape
-    ):
+    if tuple(storage.k_scale_cache.shape) != expected_shape or tuple(storage.v_scale_cache.shape) != expected_shape:
         raise ValueError("8-bit backend 要求缩放页 shape 为 payload.shape[:-1]")
-    if (
-        storage.k_scale_cache.dtype != torch.float32
-        or storage.v_scale_cache.dtype != torch.float32
-    ):
+    if storage.k_scale_cache.dtype != torch.float32 or storage.v_scale_cache.dtype != torch.float32:
         raise TypeError("8-bit backend 要求 K/V 缩放页为 float32")
 
 
@@ -482,9 +469,7 @@ class QuantizedKVBackend:
         if mode not in self._PAYLOAD_DTYPE:
             raise ValueError(f"QuantizedKVBackend 不支持的 KV 量化模式: {mode}")
         if attention_backend not in ("triton", "cuda"):
-            raise ValueError(
-                f"量化 KV 消费端只支持 triton 或 cuda，收到 {attention_backend!r}"
-            )
+            raise ValueError(f"量化 KV 消费端只支持 triton 或 cuda，收到 {attention_backend!r}")
         self.mode = mode
         self.attention_backend = attention_backend
         self.payload_dtype = self._PAYLOAD_DTYPE[mode]

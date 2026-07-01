@@ -24,14 +24,12 @@ namespace mfa_quant {
 namespace {
 
 template <typename scalar_t>
-__global__ void paged_decode_quantized_merge_kernel(
-    const scalar_t* __restrict__ partial_out,
-    const float* __restrict__ partial_lse,
-    scalar_t* __restrict__ out,
-    int64_t po_batch_stride, int64_t po_split_stride, int64_t po_head_stride,
-    int64_t pl_batch_stride, int64_t pl_split_stride,
-    int64_t o_batch_stride, int64_t o_head_stride,
-    int num_q_heads, int num_splits) {
+__global__ void paged_decode_quantized_merge_kernel(const scalar_t *__restrict__ partial_out,
+                                                    const float *__restrict__ partial_lse, scalar_t *__restrict__ out,
+                                                    int64_t po_batch_stride, int64_t po_split_stride,
+                                                    int64_t po_head_stride, int64_t pl_batch_stride,
+                                                    int64_t pl_split_stride, int64_t o_batch_stride,
+                                                    int64_t o_head_stride, int num_q_heads, int num_splits) {
     const int batch_idx = blockIdx.x;
     const int q_head_idx = blockIdx.y;
     const int d = static_cast<int>(threadIdx.x);
@@ -61,20 +59,20 @@ __global__ void paged_decode_quantized_merge_kernel(
 }
 
 template <typename scalar_t>
-void launch_paged_decode_quantized_merge(PagedDecodeQuantizedMergeParams& params, cudaStream_t stream) {
+void launch_paged_decode_quantized_merge(PagedDecodeQuantizedMergeParams &params, cudaStream_t stream) {
     const dim3 grid(params.batch, params.num_q_heads);
     const dim3 block(params.head_dim);
     paged_decode_quantized_merge_kernel<scalar_t><<<grid, block, 0, stream>>>(
-        static_cast<const scalar_t*>(params.partial_out_ptr), params.partial_lse_ptr,
-        static_cast<scalar_t*>(params.out_ptr), params.po_batch_stride, params.po_split_stride,
-        params.po_head_stride, params.pl_batch_stride, params.pl_split_stride, params.o_batch_stride,
-        params.o_head_stride, params.num_q_heads, params.num_splits);
+        static_cast<const scalar_t *>(params.partial_out_ptr), params.partial_lse_ptr,
+        static_cast<scalar_t *>(params.out_ptr), params.po_batch_stride, params.po_split_stride, params.po_head_stride,
+        params.pl_batch_stride, params.pl_split_stride, params.o_batch_stride, params.o_head_stride, params.num_q_heads,
+        params.num_splits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace
 
-void run_paged_decode_quantized_merge(PagedDecodeQuantizedMergeParams& params, cudaStream_t stream) {
+void run_paged_decode_quantized_merge(PagedDecodeQuantizedMergeParams &params, cudaStream_t stream) {
     if (params.is_bf16) {
         launch_paged_decode_quantized_merge<at::BFloat16>(params, stream);
     } else {

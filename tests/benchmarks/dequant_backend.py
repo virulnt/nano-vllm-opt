@@ -62,13 +62,24 @@ class DequantInt8KVBackend:
         if metadata.block_tables is None or not _has_storage(storage):
             # fresh prefill：K/V 全新且未量化，与丙档一样直接用 raw 高精度算。
             return varlen_prefill_triton(
-                q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k,
-                metadata.max_seqlen_q, scale=softmax_scale,
+                q,
+                k,
+                v,
+                metadata.cu_seqlens_q,
+                metadata.cu_seqlens_k,
+                metadata.max_seqlen_q,
+                scale=softmax_scale,
             )
         fp_k, fp_v, remapped = self._materialize(storage, metadata.block_tables, q.dtype)
         return paged_prefill_triton(
-            q, fp_k, fp_v, remapped, metadata.cu_seqlens_q, metadata.cu_seqlens_k,
-            metadata.max_seqlen_q, scale=softmax_scale,
+            q,
+            fp_k,
+            fp_v,
+            remapped,
+            metadata.cu_seqlens_q,
+            metadata.cu_seqlens_k,
+            metadata.max_seqlen_q,
+            scale=softmax_scale,
         )
 
     def decode(
@@ -82,6 +93,4 @@ class DequantInt8KVBackend:
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
         fp_k, fp_v, remapped = self._materialize(storage, metadata.block_tables, q.dtype)
-        return paged_decode_triton(
-            q, fp_k, fp_v, remapped, metadata.context_lens, scale=softmax_scale
-        )
+        return paged_decode_triton(q, fp_k, fp_v, remapped, metadata.context_lens, scale=softmax_scale)

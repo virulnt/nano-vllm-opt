@@ -3,7 +3,7 @@
 #include <cuda_runtime.h>
 namespace mfa {
 
-template<typename T, int THREADS>
+template <typename T, int THREADS>
 __device__ __forceinline__ T warp_reduce_sum(T x) {
     static_assert(THREADS == 32 || THREADS == 16 || THREADS == 8 || THREADS == 4 || THREADS == 2);
 
@@ -13,7 +13,7 @@ __device__ __forceinline__ T warp_reduce_sum(T x) {
     return x;
 };
 
-template<typename T, int THREADS>
+template <typename T, int THREADS>
 __device__ __forceinline__ T warp_reduce_max(T x) {
     static_assert(THREADS == 32 || THREADS == 16 || THREADS == 8 || THREADS == 4 || THREADS == 2);
 
@@ -23,4 +23,4 @@ __device__ __forceinline__ T warp_reduce_max(T x) {
     return x;
 }
 
-} // namespace mfa
+}  // namespace mfa

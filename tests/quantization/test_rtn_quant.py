@@ -5,6 +5,7 @@
 
 运行: pytest tests/test_rtn_quant.py -v
 """
+
 import sys
 from pathlib import Path
 
@@ -88,4 +89,3 @@ def test_make_qzeros_and_g_idx():
     gi = make_g_idx(k, g_size)
     assert gi.dtype == torch.int32
     assert torch.equal(gi, torch.arange(k, dtype=torch.int32, device=gi.device) // g_size)
-

@@ -95,7 +95,7 @@ CAPABILITY_MATRIX = [
     ("int8", "cuda", True, True, True),
     ("int8", "flash_attn", False, False, False),
     ("fp8_per_token_head", "triton", True, True, True),
-    ("fp8_per_token_head", "cuda", True, True, True)
+    ("fp8_per_token_head", "cuda", True, True, True),
 ]
 
 
@@ -195,8 +195,13 @@ def test_capability_matrix_covers_every_documented_combination():
     """矩阵本身要覆盖 spec §3.7 的全部 8 行，防止有人漏填。"""
     seen = {(row[0], row[1]) for row in CAPABILITY_MATRIX}
     expected = {
-        ("fp16", "triton"), ("fp16", "flash_attn"), ("fp16", "cuda"),
-        ("int8", "triton"), ("int8", "cuda"), ("int8", "flash_attn"),
-        ("fp8_per_token_head", "triton"), ("fp8_per_token_head", "cuda"),
+        ("fp16", "triton"),
+        ("fp16", "flash_attn"),
+        ("fp16", "cuda"),
+        ("int8", "triton"),
+        ("int8", "cuda"),
+        ("int8", "flash_attn"),
+        ("fp8_per_token_head", "triton"),
+        ("fp8_per_token_head", "cuda"),
     }
     assert seen == expected

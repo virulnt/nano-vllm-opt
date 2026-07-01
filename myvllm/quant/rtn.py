@@ -47,10 +47,10 @@ def quantize_group_sym(w: torch.Tensor, g_size: int = 128) -> tuple[torch.Tensor
     n, k = w.shape
     assert k % g_size == 0, f"K={k} 不能被 group 大小 {g_size} 整除"
     # 先转置后升精度：反过来会多一份全尺寸 fp32 中间张量，且慢三成
-    wt = w.t().contiguous().float()                        # (K, N)
-    absmax = wt.reshape(k // g_size, g_size, n).abs().amax(dim=1)   # (K//g, N)
+    wt = w.t().contiguous().float()  # (K, N)
+    absmax = wt.reshape(k // g_size, g_size, n).abs().amax(dim=1)  # (K//g, N)
     scales = (absmax / _SYM_MAX).clamp(min=_MIN_SCALE)
-    scales_exp = scales.repeat_interleave(g_size, dim=0)   # (K, N)
+    scales_exp = scales.repeat_interleave(g_size, dim=0)  # (K, N)
     q = (wt / scales_exp).round().to(torch.int32) + GPTQ_ZERO_POINT
     return q.clamp(0, 15).to(torch.uint8), scales.to(torch.float16)
 
@@ -84,9 +84,9 @@ def dequant_gptq_sym(qweight: torch.Tensor, scales: torch.Tensor, g_size: int) -
     非对称的进来不会报错，会安静地算出错误权重——这正是量化路径最难查的一类故障，
     所以把前提写进函数名，让调用方在写下这个名字时就得先确认它。
     """
-    q = unpack_int4_gptq(qweight).to(torch.float32)        # (K, N)
+    q = unpack_int4_gptq(qweight).to(torch.float32)  # (K, N)
     scales_exp = scales.float().repeat_interleave(g_size, dim=0)
-    w = (q - GPTQ_ZERO_POINT) * scales_exp                 # (K, N)
+    w = (q - GPTQ_ZERO_POINT) * scales_exp  # (K, N)
     return w.t().contiguous().to(torch.float16)
 
 
@@ -100,7 +100,7 @@ def make_qzeros_v1_sym(k: int, n: int, g_size: int, device=None) -> torch.Tensor
     assert k % g_size == 0, f"K={k} 不能被 group 大小 {g_size} 整除"
     word = 0
     for i in range(PACK_FACTOR):
-        word |= GPTQ_V1_STORED_ZERO << (4 * i)             # 0x77777777，正数不溢出
+        word |= GPTQ_V1_STORED_ZERO << (4 * i)  # 0x77777777，正数不溢出
     return torch.full((k // g_size, n // PACK_FACTOR), word, dtype=torch.int32, device=device)
 
 

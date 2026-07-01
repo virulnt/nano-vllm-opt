@@ -59,16 +59,21 @@ def sse_events(resp):
     events = []
     for line in resp.iter_lines():
         if line.startswith("data: "):
-            payload = line[len("data: "):]
+            payload = line[len("data: ") :]
             events.append(payload if payload == "[DONE]" else json.loads(payload))
     return events
 
 
 def test_completions_non_stream():
     client, engine = make_client()
-    r = client.post("/v1/completions", json={
-        "prompt": "hi", "max_tokens": 8, "temperature": 0.5,
-    })
+    r = client.post(
+        "/v1/completions",
+        json={
+            "prompt": "hi",
+            "max_tokens": 8,
+            "temperature": 0.5,
+        },
+    )
     assert r.status_code == 200
     body = r.json()
     assert body["object"] == "text_completion"
@@ -79,6 +84,8 @@ def test_completions_non_stream():
     assert prompt == [ord("h") % 100, ord("i") % 100]
     assert sp.max_tokens == 8
     assert sp.temperature == 0.5
+    assert sp.top_p == 1.0
+    assert sp.top_k == 0
 
 
 def test_completions_prompt_token_ids_passthrough():
@@ -91,10 +98,16 @@ def test_completions_prompt_token_ids_passthrough():
 
 def test_completions_stream_sse():
     client, _ = make_client()
-    with client.stream("POST", "/v1/completions", json={
-        "prompt": "hi", "max_tokens": 8, "stream": True,
-        "stream_options": {"include_usage": True},
-    }) as r:
+    with client.stream(
+        "POST",
+        "/v1/completions",
+        json={
+            "prompt": "hi",
+            "max_tokens": 8,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
+    ) as r:
         assert r.status_code == 200
         assert r.headers["content-type"].startswith("text/event-stream")
         events = sse_events(r)
@@ -111,9 +124,12 @@ def test_completions_stream_sse():
 
 def test_chat_completions_non_stream():
     client, engine = make_client()
-    r = client.post("/v1/chat/completions", json={
-        "messages": [{"role": "user", "content": "hello"}],
-    })
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
     assert r.status_code == 200
     body = r.json()
     assert body["object"] == "chat.completion"
@@ -128,9 +144,14 @@ def test_chat_completions_non_stream():
 
 def test_chat_completions_stream_sse():
     client, _ = make_client()
-    with client.stream("POST", "/v1/chat/completions", json={
-        "messages": [{"role": "user", "content": "hello"}], "stream": True,
-    }) as r:
+    with client.stream(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": True,
+        },
+    ) as r:
         assert r.status_code == 200
         events = sse_events(r)
     assert events[-1] == "[DONE]"
@@ -172,9 +193,13 @@ def test_non_positive_max_tokens_returns_400():
         assert r.status_code == 400, bad
         assert r.json()["error"]["type"] == "invalid_request_error"
     # chat 的 max_tokens=0 不允许被 or 链静默换成默认值 1024
-    r = client.post("/v1/chat/completions", json={
-        "messages": [{"role": "user", "content": "hi"}], "max_tokens": 0,
-    })
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 0,
+        },
+    )
     assert r.status_code == 400
 
 
@@ -192,11 +217,29 @@ def test_greedy_with_speculative_is_accepted():
     assert r.status_code == 200
 
 
+def test_sampling_filters_are_passed_through():
+    client, engine = make_client()
+    r = client.post(
+        "/v1/completions",
+        json={
+            "prompt": "hi",
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0.05,
+            "presence_penalty": 1.5,
+        },
+    )
+    assert r.status_code == 200
+    sp = engine.calls[-1][1]
+    assert (sp.top_p, sp.top_k, sp.min_p, sp.presence_penalty) == (0.8, 20, 0.05, 1.5)
+
+
 def test_ignored_params_are_accepted():
     client, _ = make_client()
-    r = client.post("/v1/completions", json={
-        "prompt": "hi", "top_p": 0.9, "stop": ["\n"], "seed": 42, "logprobs": 1,
-    })
+    r = client.post(
+        "/v1/completions",
+        json={"prompt": "hi", "stop": ["\n"], "seed": 42, "logprobs": 1},
+    )
     assert r.status_code == 200
 
 

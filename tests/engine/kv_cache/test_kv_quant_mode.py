@@ -43,9 +43,7 @@ def make_hf():
 
 
 def local_model_or_skip() -> str:
-    model = os.environ.get(
-        "MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B")
-    )
+    model = os.environ.get("MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B"))
     if not os.path.isdir(model):
         pytest.skip("需要本地模型目录")
     return model
@@ -91,8 +89,7 @@ def test_alias_and_canonical_give_identical_block_bytes():
 def test_alias_and_canonical_build_identical_cache_tensors():
     hf = make_hf()
     built = [
-        build_kv_cache(hf, num_blocks=4, block_size=16, kvcache_dtype=name, device="cpu")
-        for name in ("int8", INT8)
+        build_kv_cache(hf, num_blocks=4, block_size=16, kvcache_dtype=name, device="cpu") for name in ("int8", INT8)
     ]
     for alias_tensor, canonical_tensor in zip(*built):
         assert alias_tensor.shape == canonical_tensor.shape
@@ -103,9 +100,7 @@ def test_fp8_layout_uses_the_same_scale_only_footprint_as_int8():
     hf = make_hf()
     # FP8 与 INT8 都是 1 B payload + FP32 scale，必须是干净的等足迹对照。
     assert kv_block_bytes(hf, 16, FP8) == kv_block_bytes(hf, 16, INT8)
-    payload, scales, score_sum = build_kv_cache(
-        hf, num_blocks=4, block_size=16, kvcache_dtype=FP8, device="cpu"
-    )
+    payload, scales, score_sum = build_kv_cache(hf, num_blocks=4, block_size=16, kvcache_dtype=FP8, device="cpu")
     assert payload.dtype == torch.float8_e4m3fn
     assert scales is not None and scales.dtype == torch.float32
     assert score_sum is not None and score_sum.dtype == torch.float32

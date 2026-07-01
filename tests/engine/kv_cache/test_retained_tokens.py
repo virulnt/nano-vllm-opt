@@ -4,6 +4,7 @@
 解码上下文长度一律由保留长度推导。对拍口径：驱逐后的簿记与「手工截断
 到保留集合」的期望逐项一致。
 """
+
 import pickle
 import sys
 from pathlib import Path
@@ -22,9 +23,7 @@ BS = 256
 
 def make_seq(num_tokens):
     Sequence.block_size = BS
-    return Sequence(
-        list(range(num_tokens)), SamplingParams(temperature=1.0, ignore_eos=True)
-    )
+    return Sequence(list(range(num_tokens)), SamplingParams(temperature=1.0, ignore_eos=True))
 
 
 def prefilled(bm: BlockManager, num_tokens: int) -> Sequence:
@@ -124,9 +123,7 @@ def test_prepare_prefill_mixed_batch_with_evicted_decode_seq():
     runner = ModelRunner.__new__(ModelRunner)
     runner.block_size = BS
     runner.kv_score_sum = None
-    input_ids, positions = ModelRunner.prepare_prefill(
-        runner, [decode_seq, prefill_seq]
-    )
+    input_ids, positions = ModelRunner.prepare_prefill(runner, [decode_seq, prefill_seq])
     context = get_context()
     torch.cuda.synchronize()
 
@@ -134,9 +131,7 @@ def test_prepare_prefill_mixed_batch_with_evicted_decode_seq():
     seqlens_k = (context.cu_seqlens_k[1:] - context.cu_seqlens_k[:-1]).tolist()
     assert seqlens_k == [decode_seq.retained_tokens, 300]
     # decode 序列的写槽位与 prepare_decode 口径一致（保留长度推导）
-    expected_slot = (
-        decode_seq.block_table[-1] * BS + decode_seq.last_block_num_tokens - 1
-    )
+    expected_slot = decode_seq.block_table[-1] * BS + decode_seq.last_block_num_tokens - 1
     assert context.slot_mapping[0].item() == expected_slot
     # mixed batch 必须保留一次 model forward，但 attention metadata 分成
     # cache-backed decode 与 fresh prefill；后者不能继承整批 block table。

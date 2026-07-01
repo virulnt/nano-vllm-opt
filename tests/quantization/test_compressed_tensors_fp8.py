@@ -83,12 +83,8 @@ def _fp8_artifact_tensors() -> dict[str, torch.Tensor]:
     }
     for index, (prefix, shape) in enumerate(shapes.items(), start=1):
         # 0A 实测：权重张量是 F8_E4M3，scale 是 BF16 [N,1]（不是 INT8 产物的 FP32/[N]）。
-        tensors[f"{prefix}.weight"] = torch.full(
-            shape, float(index), dtype=torch.bfloat16
-        ).to(torch.float8_e4m3fn)
-        tensors[f"{prefix}.weight_scale"] = torch.full(
-            (shape[0], 1), index / 10, dtype=torch.bfloat16
-        )
+        tensors[f"{prefix}.weight"] = torch.full(shape, float(index), dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+        tensors[f"{prefix}.weight_scale"] = torch.full((shape[0], 1), index / 10, dtype=torch.bfloat16)
     return tensors
 
 
@@ -99,9 +95,7 @@ def _write_artifact(
     tensors: dict[str, torch.Tensor] | None = None,
 ) -> Path:
     root.mkdir()
-    (root / "config.json").write_text(
-        json.dumps(config or _model_config()), encoding="utf-8"
-    )
+    (root / "config.json").write_text(json.dumps(config or _model_config()), encoding="utf-8")
     save_file(tensors or _fp8_artifact_tensors(), root / "model.safetensors")
     return root
 

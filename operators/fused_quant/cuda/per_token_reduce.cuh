@@ -35,7 +35,7 @@ __device__ __forceinline__ float warp_reduce_max(float value) {
 ///
 /// 内部含三次 __syncthreads，必须由整个 block 无分支地进入。最后一次同步保证所有人
 /// 读完 scratch[0] 之后调用方才可能覆盖 scratch。
-__device__ __forceinline__ float block_reduce_max(float value, float* scratch) {
+__device__ __forceinline__ float block_reduce_max(float value, float *scratch) {
     const int lane = threadIdx.x % kWarpSize;
     const int warp = threadIdx.x / kWarpSize;
     const int num_warps = (blockDim.x + kWarpSize - 1) / kWarpSize;
@@ -101,7 +101,7 @@ __device__ __forceinline__ float fp8_scale(float absmax) {
 
 __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float x, float inv_scale) {
     if (x != x) {
-        return __nv_fp8_e4m3(x); // NaN 透传，不进 clamp
+        return __nv_fp8_e4m3(x);  // NaN 透传，不进 clamp
     }
     if (x == INFINITY) {
         return __nv_fp8_e4m3(kFp8Max);
@@ -112,4 +112,4 @@ __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float x, float inv_scale) 
     return __nv_fp8_e4m3(fminf(fmaxf(x * inv_scale, -kFp8Max), kFp8Max));
 }
 
-} // namespace nano_quant
+}  // namespace nano_quant

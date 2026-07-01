@@ -88,14 +88,10 @@ def operand_scheme_from_raw(raw: dict) -> OperandScheme:
     num_bits = raw.get("num_bits")
     type_ = raw.get("type")
     if not isinstance(num_bits, int) or not isinstance(type_, str):
-        raise UnsupportedQuantScheme(
-            f"num_bits/type 字段缺失或类型错误：num_bits={num_bits!r} type={type_!r}"
-        )
+        raise UnsupportedQuantScheme(f"num_bits/type 字段缺失或类型错误：num_bits={num_bits!r} type={type_!r}")
     dtype = _RAW_DTYPE_TO_INTERNAL.get((num_bits, type_))
     if dtype is None:
-        raise UnsupportedQuantScheme(
-            f"不支持的 num_bits/type 组合：num_bits={num_bits!r} type={type_!r}"
-        )
+        raise UnsupportedQuantScheme(f"不支持的 num_bits/type 组合：num_bits={num_bits!r} type={type_!r}")
     strategy = raw.get("strategy")
     symmetric = raw.get("symmetric")
     dynamic = raw.get("dynamic")
@@ -144,8 +140,7 @@ def match_execution_plan(scheme: QuantScheme) -> ExecutionPlan:
         return ExecutionPlan.W8A8_FP8
     if weights.dtype == "fp8_e4m3" and weights.strategy == "block":
         raise UnsupportedQuantScheme(
-            "FP8_BLOCK（权重块粒度 + 激活 group 粒度）是本阶段显式非目标，"
-            "不接受、不回退到其他方案"
+            "FP8_BLOCK（权重块粒度 + 激活 group 粒度）是本阶段显式非目标，不接受、不回退到其他方案"
         )
     raise UnsupportedQuantScheme(
         f"QuantScheme 未命中任何已支持执行方案：weights={weights!r} activations={activations!r}"

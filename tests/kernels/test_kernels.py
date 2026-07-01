@@ -8,6 +8,7 @@
 
 flash-attn 仅作对照组:未安装时对照断言自动跳过,PyTorch 参考断言始终执行。
 """
+
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import torch
 
 try:
     from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+
     HAS_FLASH_ATTN = True
 except ImportError:
     HAS_FLASH_ATTN = False
@@ -50,8 +52,7 @@ def _make_paged_case(context_lens_list, num_q_heads, num_kv_heads, head_dim, dty
     max_blocks = (max_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     total_blocks = batch * max_blocks + 3  # 多留几块,让映射有空隙
 
-    k_cache = torch.randn(total_blocks, BLOCK_SIZE, num_kv_heads, head_dim,
-                          dtype=dtype, device="cuda")
+    k_cache = torch.randn(total_blocks, BLOCK_SIZE, num_kv_heads, head_dim, dtype=dtype, device="cuda")
     v_cache = torch.randn_like(k_cache)
 
     perm = torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
@@ -97,7 +98,7 @@ def test_paged_kernels():
         ([1, 255, 256, 257], 32, 8, 128),
         ([100, 1000], 28, 4, 128),
         ([513, 64, 4096], 32, 8, 64),
-        ([2048], 16, 16, 128),   # MHA、单序列长上下文
+        ([2048], 16, 16, 128),  # MHA、单序列长上下文
     ]
     for dtype in (torch.float16, torch.bfloat16):
         for lens, nq, nkv, hd in cases:
@@ -106,19 +107,22 @@ def test_paged_kernels():
             tol = 8e-3 if dtype == torch.float16 else 4e-2
             # PyTorch 主参考：逐序列 gather 后跑 dense 参考实现
             ref_rows = []
-            for i, (k_seq, v_seq) in enumerate(
-                    _gather_paged_kv(k_cache, v_cache, bt, lens)):
-                ref_rows.append(decode_attention_ref(
-                    q[i:i + 1].unsqueeze(1), k_seq[None], v_seq[None]).squeeze(1))
+            for i, (k_seq, v_seq) in enumerate(_gather_paged_kv(k_cache, v_cache, bt, lens)):
+                ref_rows.append(decode_attention_ref(q[i : i + 1].unsqueeze(1), k_seq[None], v_seq[None]).squeeze(1))
             ref = torch.cat(ref_rows)
             if HAS_FLASH_ATTN:
                 fa_ref = flash_attn_with_kvcache(
-                    q.unsqueeze(1), k_cache, v_cache,
-                    cache_seqlens=ctx_lens, block_table=bt, causal=True,
+                    q.unsqueeze(1),
+                    k_cache,
+                    v_cache,
+                    cache_seqlens=ctx_lens,
+                    block_table=bt,
+                    causal=True,
                 ).squeeze(1)
                 ok &= _check(f"flash 自身 vs torch [{tag}]", fa_ref, ref, tol)
-            ok &= _check(f"paged_decode       [{tag}]",
-                         paged_decode_triton(q, k_cache, v_cache, bt, ctx_lens), ref, tol)
+            ok &= _check(
+                f"paged_decode       [{tag}]", paged_decode_triton(q, k_cache, v_cache, bt, ctx_lens), ref, tol
+            )
     assert ok
 
 
@@ -141,12 +145,11 @@ def test_reference_prefill():
     cu = torch.tensor([0, 5, 38], dtype=torch.int32, device="cuda")
     out = varlen_attention_ref(q, k, v, cu, cu)
     for s, e in ((0, 5), (5, 38)):
-        q_i = q[s:e].permute(1, 0, 2)[None].float()                                # (1, nq, sq, hd)
+        q_i = q[s:e].permute(1, 0, 2)[None].float()  # (1, nq, sq, hd)
         k_i = k[s:e].repeat_interleave(groups, dim=1).permute(1, 0, 2)[None].float()
         v_i = v[s:e].repeat_interleave(groups, dim=1).permute(1, 0, 2)[None].float()
         ref = F.scaled_dot_product_attention(q_i, k_i, v_i, is_causal=True)
-        ok &= _check(f"ref/no-cache[{s}:{e}]",
-                     out[s:e], ref[0].permute(1, 0, 2), 1e-3)
+        ok &= _check(f"ref/no-cache[{s}:{e}]", out[s:e], ref[0].permute(1, 0, 2), 1e-3)
 
     # 带 cached prefix：cached=256，新 token 7 个（is_causal 不适用，需显式 mask）
     cached, new = 256, 7
@@ -158,7 +161,7 @@ def test_reference_prefill():
     out1 = varlen_attention_ref(q1, k1, v1, cu_q1, cu_k1)
     pos_q = torch.arange(new, device="cuda")[:, None] + cached
     pos_k = torch.arange(cached + new, device="cuda")[None, :]
-    attn_mask = pos_k <= pos_q                                                     # (new, cached+new) bool
+    attn_mask = pos_k <= pos_q  # (new, cached+new) bool
     q_i = q1.permute(1, 0, 2)[None].float()
     k_i = k1.repeat_interleave(groups, dim=1).permute(1, 0, 2)[None].float()
     v_i = v1.repeat_interleave(groups, dim=1).permute(1, 0, 2)[None].float()
@@ -173,8 +176,7 @@ def _make_varlen_case(lens, num_q_heads, num_kv_heads, head_dim, dtype):
     q = torch.randn(total, num_q_heads, head_dim, dtype=dtype, device="cuda")
     k = torch.randn(total, num_kv_heads, head_dim, dtype=dtype, device="cuda")
     v = torch.randn_like(k)
-    cu = torch.tensor([0] + torch.tensor(lens).cumsum(0).tolist(),
-                      dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0] + torch.tensor(lens).cumsum(0).tolist(), dtype=torch.int32, device="cuda")
     return q, k, v, cu
 
 
@@ -182,6 +184,7 @@ def test_prefill_varlen():
     print("== varlen prefill kernel vs PyTorch 参考 ==")
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
     from operators.mini_flash_attention.triton.prefill import varlen_prefill_triton
+
     ok = True
     cases = [
         # (lens, nq, nkv, head_dim) — 覆盖 len=1、跨 BLOCK_M(64) 边界、GQA、MHA、长序列
@@ -200,10 +203,16 @@ def test_prefill_varlen():
             ok &= _check(f"varlen_prefill [{tag}]", out, ref, tol)
             if HAS_FLASH_ATTN:
                 fa = flash_attn_varlen_func(
-                    q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu,
-                    max_seqlen_q=max(lens), max_seqlen_k=max(lens), causal=True)
-                ok &= _check(f"varlen vs flash [{tag}]", out, fa,
-                             8e-3 if dtype == torch.float16 else 4e-2)
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=cu,
+                    cu_seqlens_k=cu,
+                    max_seqlen_q=max(lens),
+                    max_seqlen_k=max(lens),
+                    causal=True,
+                )
+                ok &= _check(f"varlen vs flash [{tag}]", out, fa, 8e-3 if dtype == torch.float16 else 4e-2)
     assert ok
 
 
@@ -219,8 +228,7 @@ def _make_prefill_paged_case(specs, num_q_heads, num_kv_heads, head_dim, dtype):
     total_blocks = sum(blocks_per_seq) + 3
     max_blocks = max(blocks_per_seq)
 
-    k_cache = torch.zeros(total_blocks, BLOCK_SIZE, num_kv_heads, head_dim,
-                          dtype=dtype, device="cuda")
+    k_cache = torch.zeros(total_blocks, BLOCK_SIZE, num_kv_heads, head_dim, dtype=dtype, device="cuda")
     v_cache = torch.zeros_like(k_cache)
     perm = torch.randperm(total_blocks).tolist()
 
@@ -228,26 +236,24 @@ def _make_prefill_paged_case(specs, num_q_heads, num_kv_heads, head_dim, dtype):
     cursor = 0
     for (cached, new), full, nb in zip(specs, full_lens, blocks_per_seq):
         assert cached % BLOCK_SIZE == 0
-        blocks = perm[cursor:cursor + nb]
+        blocks = perm[cursor : cursor + nb]
         cursor += nb
         k_full = torch.randn(full, num_kv_heads, head_dim, dtype=dtype, device="cuda")
         v_full = torch.randn_like(k_full)
         for j, b in enumerate(blocks):
-            rows = k_full[j * BLOCK_SIZE:(j + 1) * BLOCK_SIZE]
-            k_cache[b, :rows.shape[0]] = rows
-            v_cache[b, :rows.shape[0]] = v_full[j * BLOCK_SIZE:(j + 1) * BLOCK_SIZE]
+            rows = k_full[j * BLOCK_SIZE : (j + 1) * BLOCK_SIZE]
+            k_cache[b, : rows.shape[0]] = rows
+            v_cache[b, : rows.shape[0]] = v_full[j * BLOCK_SIZE : (j + 1) * BLOCK_SIZE]
         q_parts.append(torch.randn(new, num_q_heads, head_dim, dtype=dtype, device="cuda"))
         k_parts.append(k_full)
         v_parts.append(v_full)
-        bt_rows.append(blocks + [-1] * (max_blocks - nb))    # 引擎同款 -1 padding
+        bt_rows.append(blocks + [-1] * (max_blocks - nb))  # 引擎同款 -1 padding
 
     q = torch.cat(q_parts)
     k_packed, v_packed = torch.cat(k_parts), torch.cat(v_parts)
     bt = torch.tensor(bt_rows, dtype=torch.int32, device="cuda")
-    cu_q = torch.tensor([0] + torch.tensor(new_lens).cumsum(0).tolist(),
-                        dtype=torch.int32, device="cuda")
-    cu_k = torch.tensor([0] + torch.tensor(full_lens).cumsum(0).tolist(),
-                        dtype=torch.int32, device="cuda")
+    cu_q = torch.tensor([0] + torch.tensor(new_lens).cumsum(0).tolist(), dtype=torch.int32, device="cuda")
+    cu_k = torch.tensor([0] + torch.tensor(full_lens).cumsum(0).tolist(), dtype=torch.int32, device="cuda")
     return q, k_packed, v_packed, k_cache, v_cache, bt, cu_q, cu_k
 
 
@@ -259,6 +265,7 @@ def test_prefill_varlen_fused_qkv():
     """
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
     from operators.mini_flash_attention.triton.prefill import varlen_prefill_triton
+
     print("== varlen prefill（fused qkv 切片，k/v stride 不同）==")
     ok = True
     nq, nkv, hd = 16, 8, 128
@@ -273,8 +280,7 @@ def test_prefill_varlen_fused_qkv():
         v = fused[:, (nq + nkv) * hd :].view(total, nkv, hd)
         assert k.stride(0) != v.stride(0), "测试前提：k/v token stride 必须不同"
         cu = torch.tensor([0, lens[0], total], dtype=torch.int32, device="cuda")
-        ref = varlen_attention_ref(
-            q.contiguous(), k.contiguous(), v.contiguous(), cu, cu)
+        ref = varlen_attention_ref(q.contiguous(), k.contiguous(), v.contiguous(), cu, cu)
         out = varlen_prefill_triton(q, k, v, cu, cu, max(lens))
         tag = str(dtype).split(".")[-1]
         tol = 1e-2 if dtype == torch.float16 else 5e-2
@@ -286,6 +292,7 @@ def test_prefill_paged():
     print("== paged prefill kernel vs PyTorch 参考 ==")
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
     from operators.mini_flash_attention.triton.prefill import paged_prefill_triton
+
     ok = True
     cases = [
         # [(cached, new)] — 覆盖无缓存序列混入、单 token 增量、跨块边界、长上下文
@@ -296,8 +303,7 @@ def test_prefill_paged():
     ]
     for dtype in (torch.float16, torch.bfloat16):
         for specs, nq, nkv, hd in cases:
-            q, kp, vp, kc, vc, bt, cu_q, cu_k = _make_prefill_paged_case(
-                specs, nq, nkv, hd, dtype)
+            q, kp, vp, kc, vc, bt, cu_q, cu_k = _make_prefill_paged_case(specs, nq, nkv, hd, dtype)
             max_q = max(n for _, n in specs)
             ref = varlen_attention_ref(q, kp, vp, cu_q, cu_k)
             out = paged_prefill_triton(q, kc, vc, bt, cu_q, cu_k, max_q)
@@ -307,11 +313,17 @@ def test_prefill_paged():
             if HAS_FLASH_ATTN:
                 max_k = max(c + n for c, n in specs)
                 fa = flash_attn_varlen_func(
-                    q, kc, vc, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
-                    max_seqlen_q=max_q, max_seqlen_k=max_k,
-                    causal=True, block_table=bt)
-                ok &= _check(f"paged vs flash [{tag}]", out, fa,
-                             8e-3 if dtype == torch.float16 else 4e-2)
+                    q,
+                    kc,
+                    vc,
+                    cu_seqlens_q=cu_q,
+                    cu_seqlens_k=cu_k,
+                    max_seqlen_q=max_q,
+                    max_seqlen_k=max_k,
+                    causal=True,
+                    block_table=bt,
+                )
+                ok &= _check(f"paged vs flash [{tag}]", out, fa, 8e-3 if dtype == torch.float16 else 4e-2)
     assert ok
 
 
@@ -324,14 +336,15 @@ def test_prefill_paged_block_size_16():
     """
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
     from operators.mini_flash_attention.triton.prefill import paged_prefill_triton
+
     print("== paged prefill kernel（block_size=16）vs PyTorch 参考 ==")
     block_size = 16
     ok = True
     # [(cached, new)]：cached 必须整除 block_size
     cases = [
-        ([(0, 1)], 8, 2, 64),      # 单 token，不满一块
-        ([(0, 16)], 8, 2, 64),     # 恰好一块
-        ([(16, 17)], 8, 2, 64),    # prefix 命中一块 + 跨入下一块
+        ([(0, 1)], 8, 2, 64),  # 单 token，不满一块
+        ([(0, 16)], 8, 2, 64),  # 恰好一块
+        ([(16, 17)], 8, 2, 64),  # prefix 命中一块 + 跨入下一块
         ([(0, 5), (32, 3)], 16, 4, 128),  # 多序列混合
     ]
     for dtype in (torch.float16, torch.bfloat16):
@@ -350,14 +363,14 @@ def test_prefill_paged_block_size_16():
             cursor = 0
             for (cached, new), full, nb in zip(specs, full_lens, blocks_per_seq):
                 assert cached % block_size == 0
-                blocks = perm[cursor:cursor + nb]
+                blocks = perm[cursor : cursor + nb]
                 cursor += nb
                 k_full = torch.randn(full, nkv, hd, dtype=dtype, device="cuda")
                 v_full = torch.randn_like(k_full)
                 for j, b in enumerate(blocks):
-                    rows = k_full[j * block_size:(j + 1) * block_size]
-                    k_cache[b, :rows.shape[0]] = rows
-                    v_cache[b, :rows.shape[0]] = v_full[j * block_size:(j + 1) * block_size]
+                    rows = k_full[j * block_size : (j + 1) * block_size]
+                    k_cache[b, : rows.shape[0]] = rows
+                    v_cache[b, : rows.shape[0]] = v_full[j * block_size : (j + 1) * block_size]
                 q_parts.append(torch.randn(new, nq, hd, dtype=dtype, device="cuda"))
                 k_parts.append(k_full)
                 v_parts.append(v_full)
@@ -366,10 +379,8 @@ def test_prefill_paged_block_size_16():
             q = torch.cat(q_parts)
             k_packed, v_packed = torch.cat(k_parts), torch.cat(v_parts)
             bt = torch.tensor(bt_rows, dtype=torch.int32, device="cuda")
-            cu_q = torch.tensor([0] + torch.tensor(new_lens).cumsum(0).tolist(),
-                                dtype=torch.int32, device="cuda")
-            cu_k = torch.tensor([0] + torch.tensor(full_lens).cumsum(0).tolist(),
-                                dtype=torch.int32, device="cuda")
+            cu_q = torch.tensor([0] + torch.tensor(new_lens).cumsum(0).tolist(), dtype=torch.int32, device="cuda")
+            cu_k = torch.tensor([0] + torch.tensor(full_lens).cumsum(0).tolist(), dtype=torch.int32, device="cuda")
             max_q = max(new_lens)
 
             ref = varlen_attention_ref(q, k_packed, v_packed, cu_q, cu_k)

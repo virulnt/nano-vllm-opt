@@ -114,10 +114,7 @@ def fused_qk_norm_rope_quant_store(
     """
     if k_cache.dtype == torch.int8 and v_cache.dtype == torch.int8:
         mode = KVQuantMode.INT8_PER_TOKEN_HEAD
-    elif (
-        k_cache.dtype == torch.float8_e4m3fn
-        and v_cache.dtype == torch.float8_e4m3fn
-    ):
+    elif k_cache.dtype == torch.float8_e4m3fn and v_cache.dtype == torch.float8_e4m3fn:
         mode = KVQuantMode.FP8_PER_TOKEN_HEAD
     else:
         raise TypeError("fused QK preprocess 只接受同 dtype INT8/E4M3FN payload")
@@ -192,9 +189,7 @@ def store_fp16(
         RuntimeError: 输入不在同一 CUDA device 或违反原生 kernel 的 layout 契约。
     """
     target = _validate_score_sum(key, k_cache, score_sum, layer_id)
-    load_extension().store_fp16(
-        key, value, slot_mapping, k_cache, v_cache, target, SCORE_EPS, layer_id == 0
-    )
+    load_extension().store_fp16(key, value, slot_mapping, k_cache, v_cache, target, SCORE_EPS, layer_id == 0)
 
 
 def _validate_score_sum(
@@ -239,8 +234,19 @@ def store_fp8(
     target = _validate_score_sum(key, k_cache, score_sum, layer_id)
     qmin, qmax = quant_bounds(KVQuantMode.FP8_PER_TOKEN_HEAD)
     load_extension().store_fp8(
-        key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, target,
-        qmin, qmax, SCORE_EPS, KV_SCALE_MIN, layer_id == 0,
+        key,
+        value,
+        slot_mapping,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scales,
+        target,
+        qmin,
+        qmax,
+        SCORE_EPS,
+        KV_SCALE_MIN,
+        layer_id == 0,
     )
 
 

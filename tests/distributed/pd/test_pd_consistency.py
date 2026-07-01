@@ -11,15 +11,17 @@ MODEL = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
 
 def _reference(prompts, sp):
     from myvllm.engine.llm_engine import LLMEngine
-    ref = LLMEngine(MODEL, enforce_eager=True, tensor_parallel_size=1,
-                    gpu_memory_utilization=0.6, max_num_batched_tokens=2048)
+
+    ref = LLMEngine(
+        MODEL, enforce_eager=True, tensor_parallel_size=1, gpu_memory_utilization=0.6, max_num_batched_tokens=2048
+    )
     # PDEngine 当前按请求串行执行。参考侧也必须保持 batch=1；否则 GEMM/attention
     # 的归约形状不同，greedy 在近邻 logits 上可能于若干 token 后分叉，这不属于
     # PD KV 传输或 decode 状态错误。
     out = []
     for prompt in prompts:
         out.extend(ref.generate([prompt], sp, use_tqdm=False))
-    atexit.unregister(ref.exit)   # exit 后 model_runner 属性被删，避免 atexit 二次调用报错
+    atexit.unregister(ref.exit)  # exit 后 model_runner 属性被删，避免 atexit 二次调用报错
     ref.exit()
     del ref
     gc.collect()

@@ -3,12 +3,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import torch
 from types import SimpleNamespace
+
+import torch
+
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.engine.sequence import Sequence
-from myvllm.sampling_params import SamplingParams
 from myvllm.layers.sampler import Sampler
+from myvllm.sampling_params import SamplingParams
 
 
 def make_seq(prompt_len, temp=1.0):
@@ -33,7 +35,7 @@ def test_partial_prefill_returns_empty():
     seq = make_seq(10)
     seq.is_prefill = True
     seq.num_cached_tokens = 0
-    seq.num_scheduled_tokens = 4          # 只 prefill 了前 4 个 < 10
+    seq.num_scheduled_tokens = 4  # 只 prefill 了前 4 个 < 10
     logits = peaked_logits([0, 1, 2, 3], v=16)
     assert verify(seq, logits) == []
 
@@ -43,7 +45,7 @@ def test_complete_prefill_samples_last_row():
     seq = make_seq(10)
     seq.is_prefill = True
     seq.num_cached_tokens = 6
-    seq.num_scheduled_tokens = 4          # 6+4 == 10 完成
+    seq.num_scheduled_tokens = 4  # 6+4 == 10 完成
     logits = peaked_logits([0, 0, 0, 9], v=16)  # 末行 argmax=9
     assert verify(seq, logits) == [9]
 
@@ -53,7 +55,7 @@ def test_decode_with_draft_all_accepted():
     seq = make_seq(5)
     seq.is_prefill = False
     seq.stage_drafts([2, 3])
-    seq.num_scheduled_tokens = 3          # 1 + 2 drafts
+    seq.num_scheduled_tokens = 3  # 1 + 2 drafts
     seq.num_cached_tokens = 5
     # probs 行：位置0 argmax=2（接受 d0=2），位置1 argmax=3（接受 d1=3），位置2 bonus argmax=7
     logits = peaked_logits([2, 3, 7], v=16)
@@ -70,3 +72,11 @@ def test_decode_with_draft_reject_middle():
     # 位置0 argmax=2 接受；位置1 argmax=8 ≠ draft 3 且 p[3]≈0 → 拒 → 纠正=8
     logits = peaked_logits([2, 8, 7], v=16)
     assert verify(seq, logits) == [2, 8]
+
+
+def test_presence_penalty_applies_once_per_seen_token():
+    seq = Sequence([1, 1, 2], SamplingParams(presence_penalty=1.5))
+    logits = torch.tensor([[0.0, 3.0, 2.0, 1.0]])
+    adjusted = ModelRunner.apply_presence_penalty(logits, [seq])
+    assert torch.equal(adjusted, torch.tensor([[0.0, 1.5, 0.5, 1.0]]))
+    assert torch.equal(logits, torch.tensor([[0.0, 3.0, 2.0, 1.0]]))

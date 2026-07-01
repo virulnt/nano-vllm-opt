@@ -65,15 +65,11 @@ def budget_cell(llm, probe: dict) -> dict:
         config.hf_config,
         config.kvcache_block_size,
         config.kvcache_dtype,
-        enable_eviction_score=(
-            config.kv_eviction_budget_tokens is not None
-            and config.kv_eviction_strategy == "score"
-        ),
+        enable_eviction_score=(config.kv_eviction_budget_tokens is not None and config.kv_eviction_strategy == "score"),
     )
     # 与 model_runner.allocate_kv_cache 的表达式逐字一致，避免两处各算各的。
     budget = int(
-        probe["total_bytes"] * probe["utilization"]
-        - probe["used_bytes"] - probe["peak_bytes"] + probe["current_bytes"]
+        probe["total_bytes"] * probe["utilization"] - probe["used_bytes"] - probe["peak_bytes"] + probe["current_bytes"]
     )
     # 环境占用 = 本进程 torch 已分配之外的一切：桌面、其他进程、本进程 CUDA context。
     env = probe["used_bytes"] - probe["current_bytes"]
@@ -119,14 +115,12 @@ def drift_note(cells: dict[str, dict]) -> str | None:
     2. **预算分子必须相等**（有记录时）。分子与 kvcache_dtype 无关，
        相差超过 2% 即为环境漂移的直接证据。
     """
-    usable = {k: v for k, v in cells.items()
-              if v.get("kv_blocks") and v.get("kv_block_bytes")}
+    usable = {k: v for k, v in cells.items() if v.get("kv_blocks") and v.get("kv_block_bytes")}
     if len(usable) < 2:
         return None
     notes = []
 
-    ranges = {k: implied_budget_range(v["kv_blocks"], v["kv_block_bytes"])
-              for k, v in usable.items()}
+    ranges = {k: implied_budget_range(v["kv_blocks"], v["kv_block_bytes"]) for k, v in usable.items()}
     lower = max(lo for lo, _ in ranges.values())
     upper = min(hi for _, hi in ranges.values())
     if lower >= upper:
@@ -134,8 +128,10 @@ def drift_note(cells: dict[str, dict]) -> str | None:
             f"{k} {v['kv_blocks']} 块⇒预算 ∈ [{lo / 2**20:.0f}, {hi / 2**20:.0f}) MiB"
             for (k, v), (lo, hi) in zip(usable.items(), ranges.values())
         )
-        big, small = (max(usable.items(), key=lambda kv: kv[1]["kv_block_bytes"]),
-                      min(usable.items(), key=lambda kv: kv[1]["kv_block_bytes"]))
+        big, small = (
+            max(usable.items(), key=lambda kv: kv[1]["kv_block_bytes"]),
+            min(usable.items(), key=lambda kv: kv[1]["kv_block_bytes"]),
+        )
         ratio = small[1]["kv_blocks"] / big[1]["kv_blocks"]
         notes.append(
             f"块数反推的预算区间无交集（{detail}）——不存在能同时产生这些块数的预算，"

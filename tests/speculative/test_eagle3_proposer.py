@@ -106,9 +106,7 @@ def test_propose_requires_existing_fused_last():
     model = FakeDraftModel()
     prop = Eagle3Proposer(model, k=2, max_draft_kv_tokens=100)
     prop.states[1] = Eagle3SeqState()  # fused_last 仍为 None：还没见过任何 tap
-    fake_seq = SimpleNamespace(
-        seq_id=1, draft_tokens=[0, 0], last_committed_token=lambda: 7
-    )
+    fake_seq = SimpleNamespace(seq_id=1, draft_tokens=[0, 0], last_committed_token=lambda: 7)
     with pytest.raises(AssertionError, match="融合特征"):
         prop.propose(fake_seq)
 
@@ -117,9 +115,7 @@ def test_propose_forwards_state_to_forward_chain_and_returns_drafts():
     model = FakeDraftModel()
     prop = Eagle3Proposer(model, k=3, max_draft_kv_tokens=100)
     prop.advance(1, torch.zeros(2, 1), 0, [5, 6])  # next_position=2, fused_last=fused[1:2]
-    fake_seq = SimpleNamespace(
-        seq_id=1, draft_tokens=[0, 0], last_committed_token=lambda: 6
-    )
+    fake_seq = SimpleNamespace(seq_id=1, draft_tokens=[0, 0], last_committed_token=lambda: 6)
 
     drafts = prop.propose(fake_seq)
 
@@ -136,8 +132,6 @@ def test_propose_rejects_zero_or_excess_dynamic_k():
     prop = Eagle3Proposer(model, k=3, max_draft_kv_tokens=100)
     prop.advance(1, torch.zeros(2, 1), 0, [5, 6])
     for drafts in ([], [0, 0, 0, 0]):
-        fake_seq = SimpleNamespace(
-            seq_id=1, draft_tokens=drafts, last_committed_token=lambda: 6
-        )
+        fake_seq = SimpleNamespace(seq_id=1, draft_tokens=drafts, last_committed_token=lambda: 6)
         with pytest.raises(AssertionError, match="本步 draft 数"):
             prop.propose(fake_seq)

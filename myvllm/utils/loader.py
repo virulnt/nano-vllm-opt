@@ -62,9 +62,7 @@ def _expand_model_source_names(model: nn.Module, ignored: tuple[str, ...]) -> se
     return expected
 
 
-def _strict_files_and_names(
-    path: Path, metadata: "QuantArtifactMetadata"
-) -> tuple[tuple[Path, ...], tuple[str, ...]]:
+def _strict_files_and_names(path: Path, metadata: "QuantArtifactMetadata") -> tuple[tuple[Path, ...], tuple[str, ...]]:
     if path.resolve() != Path(metadata.path).resolve():
         raise ValueError(f"metadata 属于 {metadata.path}，不能用于加载 {path}")
     files = tuple(path / name for name in metadata.tensor_files)
@@ -148,13 +146,9 @@ def load_model(
                         except AttributeError as exc:
                             unexpected_names.append(weight_name)
                             if metadata is not None:
-                                raise ValueError(
-                                    f"{weight_name} 映射到不存在的模型张量 {param_name}"
-                                ) from exc
+                                raise ValueError(f"{weight_name} 映射到不存在的模型张量 {param_name}") from exc
                             raise
-                        loaded = _adapt_compressed_tensor(
-                            param, loaded_weight, source_base, weight_shapes
-                        )
+                        loaded = _adapt_compressed_tensor(param, loaded_weight, source_base, weight_shapes)
                         weight_loader = getattr(param, "weight_loader", default_weight_loader)
                         weight_loader(param, loaded, shard_id)
                         loaded_names.append(weight_name)
@@ -167,9 +161,7 @@ def load_model(
                         if metadata is not None:
                             raise ValueError(f"checkpoint 多余张量: {weight_name}") from exc
                         raise
-                    loaded = _adapt_compressed_tensor(
-                        param, loaded_weight, source_base, weight_shapes
-                    )
+                    loaded = _adapt_compressed_tensor(param, loaded_weight, source_base, weight_shapes)
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded)
                     loaded_names.append(weight_name)
@@ -179,9 +171,7 @@ def load_model(
     loaded_tuple = tuple(sorted(loaded_names))
     skipped_tuple = tuple(sorted(skipped_names))
     unexpected_tuple = tuple(sorted(unexpected_names))
-    if metadata is not None and (
-        loaded_tuple != expected_names or skipped_tuple or unexpected_tuple
-    ):
+    if metadata is not None and (loaded_tuple != expected_names or skipped_tuple or unexpected_tuple):
         missing = sorted(set(expected_names) - set(loaded_tuple))
         raise ValueError(
             "权重加载集合不完整："

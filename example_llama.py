@@ -1,6 +1,8 @@
 import os
-from myvllm import LLM, SamplingParams
+
 from transformers import AutoTokenizer
+
+from myvllm import LLM, SamplingParams
 
 
 def main():

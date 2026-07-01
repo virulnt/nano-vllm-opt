@@ -25,9 +25,7 @@ from dataclasses import dataclass
 import torch
 
 
-def max_speculative_drafts_before_eviction_boundary(
-    retained_tokens: int, block_size: int, configured_k: int
-) -> int:
+def max_speculative_drafts_before_eviction_boundary(retained_tokens: int, block_size: int, configured_k: int) -> int:
     """返回在下一个 PagedEviction closure 前可暂存的最大 draft 数。
 
     query 包含最后一个已提交 token，因此 draft 上限比到边界的 token 距离少一。
@@ -42,9 +40,7 @@ def max_speculative_drafts_before_eviction_boundary(
     return min(configured_k, max(0, distance - 1))
 
 
-def rejection_verify(
-    draft_tokens: list[int], probs: torch.Tensor, sampler, temperature: float = 1.0
-) -> list[int]:
+def rejection_verify(draft_tokens: list[int], probs: torch.Tensor, sampler, temperature: float = 1.0) -> list[int]:
     """验证确定性 drafter 的提案并返回已接受 token。
 
     Args:
@@ -104,11 +100,11 @@ class NgramProposer:
         # 后缀最长可取 n-1（至少留 1 个更早位置供匹配）
         max_size = min(self.ngram_max, n - 1)
         for size in range(max_size, self.ngram_min - 1, -1):
-            suffix = token_ids[n - size:]
+            suffix = token_ids[n - size :]
             # 从最近往前找 suffix 的更早出现（排除后缀自身 start=n-size）
             for start in range(n - size - 1, -1, -1):
-                if token_ids[start:start + size] == suffix:
-                    draft = token_ids[start + size:start + size + self.k]
+                if token_ids[start : start + size] == suffix:
+                    draft = token_ids[start + size : start + size + self.k]
                     if draft:
                         return draft
         return []
@@ -117,8 +113,7 @@ class NgramProposer:
 class SharedNgramCorpus:
     """跨序列共享的 n-gram → 延续 表。"""
 
-    def __init__(self, k: int, ngram_max: int, ngram_min: int, max_entries: int = 65536,
-                 window: int | None = None):
+    def __init__(self, k: int, ngram_max: int, ngram_min: int, max_entries: int = 65536, window: int | None = None):
         self.k = k
         self.ngram_max = ngram_max
         self.ngram_min = ngram_min
@@ -136,23 +131,23 @@ class SharedNgramCorpus:
         lo = max(0, n - self.window)
         for size in range(self.ngram_min, self.ngram_max + 1):
             for end in range(max(size, lo), n):
-                continuation = token_ids[end:end + self.k]
+                continuation = token_ids[end : end + self.k]
                 if not continuation:
                     continue
-                context = tuple(token_ids[end - size:end])
+                context = tuple(token_ids[end - size : end])
                 self._put(context, tuple(continuation))
 
     def _put(self, context: tuple[int, ...], continuation: tuple[int, ...]) -> None:
         if context in self._table:
-            del self._table[context]           # 重新插入以更新"最近写入"顺序
+            del self._table[context]  # 重新插入以更新"最近写入"顺序
         elif len(self._table) >= self.max_entries:
-            self._table.popitem(last=False)     # 淘汰最久未写入的一条
+            self._table.popitem(last=False)  # 淘汰最久未写入的一条
         self._table[context] = continuation
 
     def lookup(self, token_ids: list[int]) -> list[int]:
         n = len(token_ids)
         for size in range(min(self.ngram_max, n), self.ngram_min - 1, -1):
-            context = tuple(token_ids[n - size:])
+            context = tuple(token_ids[n - size :])
             hit = self._table.get(context)
             if hit:
                 return list(hit)
@@ -226,9 +221,7 @@ class Eagle3Proposer:
             AssertionError: 本步预留长度不在 ``[1, self.k]``。
         """
         k = len(seq.draft_tokens)
-        assert 1 <= k <= self.k, (
-            f"seq {seq.seq_id} 的本步 draft 数必须在 [1, {self.k}]，收到 {k}"
-        )
+        assert 1 <= k <= self.k, f"seq {seq.seq_id} 的本步 draft 数必须在 [1, {self.k}]，收到 {k}"
         state = self.states[seq.seq_id]
         assert state.fused_last is not None, (
             f"seq {seq.seq_id} 的 draft 状态没有融合特征，说明 prefill 侧漏了 observe()"
@@ -270,9 +263,7 @@ class Eagle3Proposer:
             RuntimeError: draft KV 超过 ``max_draft_kv_tokens``。
         """
         n = len(tokens)
-        assert fused_rows.size(0) == n, (
-            f"融合特征行数 {fused_rows.size(0)} 与 token 数 {n} 不一致"
-        )
+        assert fused_rows.size(0) == n, f"融合特征行数 {fused_rows.size(0)} 与 token 数 {n} 不一致"
         if n == 0:
             return
         state = self.states.setdefault(seq_id, Eagle3SeqState())

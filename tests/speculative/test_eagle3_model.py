@@ -77,13 +77,9 @@ def test_prime_and_forward_chain_are_translation_invariant_with_history():
     history_tokens = [11, 22, 33]
 
     kv_at_0 = model.prime(history_fused, history_tokens, start_position=0, kv_cache=None)
-    drafts_at_3, _ = model.forward_chain(
-        seed_fused, last_token_id=44, k=3, start_position=3, kv_cache=kv_at_0
-    )
+    drafts_at_3, _ = model.forward_chain(seed_fused, last_token_id=44, k=3, start_position=3, kv_cache=kv_at_0)
     kv_at_100 = model.prime(history_fused, history_tokens, start_position=100, kv_cache=None)
-    drafts_at_103, _ = model.forward_chain(
-        seed_fused, last_token_id=44, k=3, start_position=103, kv_cache=kv_at_100
-    )
+    drafts_at_103, _ = model.forward_chain(seed_fused, last_token_id=44, k=3, start_position=103, kv_cache=kv_at_100)
 
     assert drafts_at_3 == drafts_at_103
 
@@ -172,9 +168,7 @@ def _checkpoint_config_json(**overrides) -> dict:
 def test_checkpoint_shape_mismatch_rejected_before_reading_weights(tmp_path):
     # 故意不写 model.safetensors：断言必须在读权重之前就失败，不依赖权重文件存在。
     (tmp_path / "config.json").write_text(json.dumps(_checkpoint_config_json(hidden_size=999)))
-    target_hf_config = SimpleNamespace(
-        hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8
-    )
+    target_hf_config = SimpleNamespace(hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8)
     target_embed = nn.Embedding(200, 32)
     with pytest.raises(AssertionError, match="hidden_size"):
         load_eagle3_checkpoint(str(tmp_path), target_hf_config, target_embed)
@@ -192,7 +186,7 @@ def test_draft_rope_base_ignores_checkpoint_rope_theta():
     head_dim = config.head_dim
     position = 3
     inv_freq = 10_000.0 ** (-torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim)
-    expected_cos = torch.cos(position * inv_freq)             # (head_dim // 2,)
+    expected_cos = torch.cos(position * inv_freq)  # (head_dim // 2,)
 
     cache_row = model.self_attn.rotary_emb.cos_sin_cache[position, 0]  # (head_dim,)
     actual_cos, _ = cache_row.chunk(2, dim=-1)
@@ -200,9 +194,7 @@ def test_draft_rope_base_ignores_checkpoint_rope_theta():
 
     # 反向确认：若真按 config.rope_theta=1e6 建表，同一行会明显不同，
     # 否则本用例无法区分两种 base。
-    wrong_inv_freq = 1_000_000.0 ** (
-        -torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim
-    )
+    wrong_inv_freq = 1_000_000.0 ** (-torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim)
     wrong_cos = torch.cos(position * wrong_inv_freq)
     assert (actual_cos - wrong_cos).abs().max() > 1e-3
 

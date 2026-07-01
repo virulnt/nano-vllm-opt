@@ -137,9 +137,7 @@ def baseline_operation(
     elif store_backend == "cuda" and kv_mode == "fp8":
         from operators.kv_cache.cuda import store_fp8 as store
     else:
-        raise ValueError(
-            f"未知 KV mode/store backend 组合: {kv_mode!r}/{store_backend!r}"
-        )
+        raise ValueError(f"未知 KV mode/store backend 组合: {kv_mode!r}/{store_backend!r}")
 
     def operation() -> torch.Tensor:
         q, k, v = case.qkv.split((Q_SIZE, KV_SIZE, KV_SIZE), dim=-1)
@@ -224,9 +222,7 @@ def oracle_compatibility(
     v_raw = v_raw.view(-1, NUM_KV_HEADS, HEAD_DIM)
     production_q = case.q_norm(q_raw)
     production_k = case.k_norm(k_raw)
-    production_q, production_k = case.rotary(
-        case.positions, production_q, production_k
-    )
+    production_q, production_k = case.rotary(case.positions, production_q, production_k)
     oracle_q, oracle_k = qk_norm_rope_oracle(
         q_raw,
         k_raw,
@@ -237,14 +233,9 @@ def oracle_compatibility(
         case.positions,
     )
 
-    production_cache = tuple(
-        tensor.clone()
-        for tensor in (case.k_cache, case.v_cache, case.k_scales, case.v_scales)
-    )
+    production_cache = tuple(tensor.clone() for tensor in (case.k_cache, case.v_cache, case.k_scales, case.v_scales))
     oracle_cache = tuple(tensor.clone() for tensor in production_cache)
-    scatter_int8_reference(
-        production_k, v_raw, case.slots, *production_cache
-    )
+    scatter_int8_reference(production_k, v_raw, case.slots, *production_cache)
     scatter_int8_reference(oracle_k, v_raw, case.slots, *oracle_cache)
     valid_payload = tokens * NUM_KV_HEADS * HEAD_DIM
     if valid_payload:
@@ -358,14 +349,8 @@ def benchmark_pair_cell(
     operations = {}
     for path in ("baseline", "fused"):
         case = make_baseline_case(tokens, model_dtype, kv_mode, with_score)
-        operation = (
-            baseline_operation(case, kv_mode, store_backend)
-            if path == "baseline"
-            else fused_operation(case)
-        )
-        operations[path] = (
-            _captured_replay(operation) if execution == "cudagraph" else operation
-        )
+        operation = baseline_operation(case, kv_mode, store_backend) if path == "baseline" else fused_operation(case)
+        operations[path] = _captured_replay(operation) if execution == "cudagraph" else operation
     for _ in range(warmup):
         operations["baseline"]()
         operations["fused"]()

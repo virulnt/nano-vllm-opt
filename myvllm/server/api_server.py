@@ -13,11 +13,20 @@ from myvllm.server.protocol import ChatCompletionRequest, CompletionRequest
 logger = logging.getLogger("myvllm.server")
 
 # 收到即忽略（打警告日志）的 OpenAI 参数：硬拒会让标准工具跑不起来
-IGNORED_PARAMS = frozenset({
-    "top_p", "top_k", "stop", "presence_penalty", "frequency_penalty",
-    "repetition_penalty", "seed", "logprobs", "top_logprobs", "logit_bias",
-    "suffix", "user", "min_tokens",
-})
+IGNORED_PARAMS = frozenset(
+    {
+        "stop",
+        "frequency_penalty",
+        "repetition_penalty",
+        "seed",
+        "logprobs",
+        "top_logprobs",
+        "logit_bias",
+        "suffix",
+        "user",
+        "min_tokens",
+    }
+)
 
 
 class ApiError(Exception):
@@ -81,6 +90,14 @@ def create_app(engine, served_model: str) -> FastAPI:
             raise ApiError("echo is not supported")
         if req.temperature < 0:
             raise ApiError("temperature must be non-negative")
+        if not 0 < req.top_p <= 1:
+            raise ApiError("top_p must be in (0, 1]")
+        if req.top_k < 0:
+            raise ApiError("top_k must be >= 0")
+        if not 0 <= req.min_p <= 1:
+            raise ApiError("min_p must be in [0, 1]")
+        if not -2 <= req.presence_penalty <= 2:
+            raise ApiError("presence_penalty must be in [-2, 2]")
         if requested_max_tokens < 1:
             raise ApiError("max_tokens must be >= 1")
         ignored = set(req.model_extra or ()) & IGNORED_PARAMS
@@ -93,6 +110,10 @@ def create_app(engine, served_model: str) -> FastAPI:
             temperature=req.temperature,
             max_tokens=min(requested_max_tokens, budget),
             ignore_eos=req.ignore_eos,
+            top_p=req.top_p,
+            top_k=req.top_k,
+            min_p=req.min_p,
+            presence_penalty=req.presence_penalty,
         )
 
     def usage_dict(num_prompt_tokens: int, num_completion_tokens: int) -> dict:
@@ -119,7 +140,10 @@ def create_app(engine, served_model: str) -> FastAPI:
 
         def chunk(text: str, finish: str | None) -> dict:
             return {
-                "id": rid, "object": "text_completion", "created": created, "model": model_name,
+                "id": rid,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
                 "choices": [{"index": 0, "text": text, "finish_reason": finish}],
             }
 
@@ -132,11 +156,16 @@ def create_app(engine, served_model: str) -> FastAPI:
                     completion_tokens += len(d.token_ids)
                     yield _sse(chunk(d.text_delta, d.finish_reason))
                 if include_usage:
-                    yield _sse({
-                        "id": rid, "object": "text_completion", "created": created,
-                        "model": model_name, "choices": [],
-                        "usage": usage_dict(len(prompt_ids), completion_tokens),
-                    })
+                    yield _sse(
+                        {
+                            "id": rid,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [],
+                            "usage": usage_dict(len(prompt_ids), completion_tokens),
+                        }
+                    )
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(stream(), media_type="text/event-stream")
@@ -147,7 +176,10 @@ def create_app(engine, served_model: str) -> FastAPI:
             completion_tokens += len(d.token_ids)
             finish = d.finish_reason
         return {
-            "id": rid, "object": "text_completion", "created": created, "model": model_name,
+            "id": rid,
+            "object": "text_completion",
+            "created": created,
+            "model": model_name,
             "choices": [{"index": 0, "text": text, "finish_reason": finish}],
             "usage": usage_dict(len(prompt_ids), completion_tokens),
         }
@@ -170,7 +202,10 @@ def create_app(engine, served_model: str) -> FastAPI:
 
         def chunk(delta: dict, finish: str | None) -> dict:
             return {
-                "id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                "id": rid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_name,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
             }
 
@@ -187,11 +222,16 @@ def create_app(engine, served_model: str) -> FastAPI:
                         yield _sse(chunk({"content": d.text_delta}, None))
                 yield _sse(chunk({}, finish))
                 if include_usage:
-                    yield _sse({
-                        "id": rid, "object": "chat.completion.chunk", "created": created,
-                        "model": model_name, "choices": [],
-                        "usage": usage_dict(len(prompt_ids), completion_tokens),
-                    })
+                    yield _sse(
+                        {
+                            "id": rid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [],
+                            "usage": usage_dict(len(prompt_ids), completion_tokens),
+                        }
+                    )
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(stream(), media_type="text/event-stream")
@@ -202,12 +242,17 @@ def create_app(engine, served_model: str) -> FastAPI:
             completion_tokens += len(d.token_ids)
             finish = d.finish_reason
         return {
-            "id": rid, "object": "chat.completion", "created": created, "model": model_name,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": finish,
-            }],
+            "id": rid,
+            "object": "chat.completion",
+            "created": created,
+            "model": model_name,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": finish,
+                }
+            ],
             "usage": usage_dict(len(prompt_ids), completion_tokens),
         }
 

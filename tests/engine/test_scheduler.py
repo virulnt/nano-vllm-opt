@@ -14,7 +14,7 @@ def make_scheduler(max_num_seqs=8, max_num_batched_tokens=1024, num_blocks=64, b
     cfg = SimpleNamespace(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
-        eos=-1,                       # -1：永不误命中 eos
+        eos=-1,  # -1：永不误命中 eos
         kvcache_block_size=block_size,
         num_kvcache_blocks=num_blocks,
     )
@@ -37,23 +37,23 @@ def get_decode_seq(sched):
     """跑一条序列到 decode 阶段（已完成 prefill，正在生成），返回该 seq。"""
     seq = make_seq(10)
     sched.add(seq)
-    seqs, is_prefill = fake_step(sched)          # prefill 该 seq
+    seqs, is_prefill = fake_step(sched)  # prefill 该 seq
     assert is_prefill and seq in seqs
     return seq
 
 
 def test_mixed_batch_contains_decode_and_prefill():
     sched = make_scheduler()
-    decode_seq = get_decode_seq(sched)           # 已在 running
+    decode_seq = get_decode_seq(sched)  # 已在 running
     new_seq = make_seq(20)
-    sched.add(new_seq)                            # 新 prompt 进 waiting
+    sched.add(new_seq)  # 新 prompt 进 waiting
 
     seqs, is_prefill = sched.schedule()
 
-    assert is_prefill is True                     # 含 prefill → varlen 路径
+    assert is_prefill is True  # 含 prefill → varlen 路径
     assert decode_seq in seqs, "正在 decode 的序列必须与 prefill 同批（mixed）"
     assert new_seq in seqs
-    assert decode_seq.num_scheduled_tokens == 1   # decode 只推进 1 token
+    assert decode_seq.num_scheduled_tokens == 1  # decode 只推进 1 token
     assert decode_seq.is_prefill is False
     assert new_seq.num_scheduled_tokens == new_seq.num_tokens  # 新 seq 整段 prefill
 
@@ -61,7 +61,7 @@ def test_mixed_batch_contains_decode_and_prefill():
 def test_pure_decode_batch_flag():
     sched = make_scheduler()
     get_decode_seq(sched)
-    seqs, is_prefill = sched.schedule()           # 无 waiting → 纯 decode
+    seqs, is_prefill = sched.schedule()  # 无 waiting → 纯 decode
     assert is_prefill is False
     assert all(s.num_scheduled_tokens == 1 for s in seqs)
 

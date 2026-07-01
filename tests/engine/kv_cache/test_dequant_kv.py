@@ -1,4 +1,5 @@
 """乙档 gather+反量化核：与纯 PyTorch 反量化逐元素对拍，并守住块表语义。"""
+
 import pytest
 import torch
 
@@ -48,9 +49,7 @@ def test_matches_reference_dequantization(heads, dim):
         (torch.float8_e4m3fn, quantize_symmetric_fp8, dequantize_symmetric_fp8),
     ],
 )
-def test_materializes_both_scale_only_payload_formats(
-    payload_dtype, quantizer, dequantizer
-):
+def test_materializes_both_scale_only_payload_formats(payload_dtype, quantizer, dequantizer):
     """乙档的 8-bit read 不能只在 INT8 时生效，FP8 也必须真实物化。"""
     torch.manual_seed(7)
     fp_k = torch.randn(4, 16, 3, 64, dtype=torch.float16, device="cuda")
@@ -86,9 +85,7 @@ def test_cuda_materialize_matches_independent_payload_scale_oracle(quantizer, de
     v_cache, v_scales = quantizer(fp_v)
     block_tables = torch.tensor([[2, -1], [0, 1]], dtype=torch.int32, device="cuda")
 
-    got_k, got_v, remapped = materialize_quantized(
-        k_cache, v_cache, k_scales, v_scales, block_tables, torch.bfloat16
-    )
+    got_k, got_v, remapped = materialize_quantized(k_cache, v_cache, k_scales, v_scales, block_tables, torch.bfloat16)
     ids = block_tables.clamp_min(0).reshape(-1).long()
     expected_k = dequantizer(k_cache[ids], k_scales[ids], torch.bfloat16)
     expected_v = dequantizer(v_cache[ids], v_scales[ids], torch.bfloat16)
@@ -114,9 +111,7 @@ def test_remapped_table_feeds_fp16_paged_decode():
         k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16
     )
     tier_b = paged_decode_triton(q, fp_k, fp_v, remapped, lens)
-    oracle = paged_attention_int8_reference(
-        q, k_cache, v_cache, k_scales, v_scales, block_tables, lens
-    )
+    oracle = paged_attention_int8_reference(q, k_cache, v_cache, k_scales, v_scales, block_tables, lens)
     torch.testing.assert_close(tier_b, oracle, rtol=2e-2, atol=2e-2)
 
 
@@ -126,9 +121,7 @@ def test_padding_entries_do_not_index_out_of_range():
     k_cache, k_scales = _make_cache(3, 256, 4, 64)
     v_cache, v_scales = _make_cache(3, 256, 4, 64)
     block_tables = torch.tensor([[2, -1]], dtype=torch.int32, device="cuda")
-    fp_k, _, _ = materialize_paged_quantized_kv(
-        k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16
-    )
+    fp_k, _, _ = materialize_paged_quantized_kv(k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16)
     expected_pad = dequantize_symmetric_int8(k_cache[0], k_scales[0], torch.float16)
     torch.testing.assert_close(fp_k[1], expected_pad, rtol=0, atol=0)
 
@@ -151,21 +144,13 @@ def test_rejects_unsigned_payload_and_shape_mismatch():
     v_cache, v_scales = _make_cache(2, 256, 4, 64)
     bt = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
     with pytest.raises(TypeError):
-        materialize_paged_quantized_kv(
-            k_cache.view(torch.uint8), v_cache, k_scales, v_scales, bt, torch.float16
-        )
+        materialize_paged_quantized_kv(k_cache.view(torch.uint8), v_cache, k_scales, v_scales, bt, torch.float16)
     with pytest.raises(TypeError):
-        materialize_paged_quantized_kv(
-            k_cache, v_cache, k_scales.half(), v_scales, bt, torch.float16
-        )
+        materialize_paged_quantized_kv(k_cache, v_cache, k_scales.half(), v_scales, bt, torch.float16)
     with pytest.raises(ValueError):
-        materialize_paged_quantized_kv(
-            k_cache, v_cache, k_scales[:, :, :1], v_scales, bt, torch.float16
-        )
+        materialize_paged_quantized_kv(k_cache, v_cache, k_scales[:, :, :1], v_scales, bt, torch.float16)
     with pytest.raises(ValueError):
-        materialize_paged_quantized_kv(
-            k_cache, v_cache, k_scales, v_scales, bt.to(torch.int64), torch.float16
-        )
+        materialize_paged_quantized_kv(k_cache, v_cache, k_scales, v_scales, bt.to(torch.int64), torch.float16)
 
 
 def test_bytes_accounting_counts_read_and_write():

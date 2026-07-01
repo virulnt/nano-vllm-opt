@@ -35,9 +35,7 @@ MAX_GRID_STEPS = 1
 SQNR_MIN_DB = 20.0
 
 
-def _assert_matches_oracle(
-    x: torch.Tensor, *, sqnr_min: float = SQNR_MIN_DB, quant_fn=None
-) -> None:
+def _assert_matches_oracle(x: torch.Tensor, *, sqnr_min: float = SQNR_MIN_DB, quant_fn=None) -> None:
     """把 `quant_fn` 的输出与独立 oracle 比对；默认测 Triton 生产入口。
 
     `quant_fn` 存在是为了让 CUDA backend 复用同一套三层判据，而不是另立一套阈值——
@@ -61,9 +59,7 @@ def _assert_matches_oracle(
     finite_mask = ~nan_mask
     if finite_mask.any():
         steps = _grid_steps(q_f32[finite_mask], ref_f32[finite_mask])
-        assert int(steps.max()) <= MAX_GRID_STEPS, (
-            f"FP8 网格步数差 {int(steps.max())} 超过容差 {MAX_GRID_STEPS}"
-        )
+        assert int(steps.max()) <= MAX_GRID_STEPS, f"FP8 网格步数差 {int(steps.max())} 超过容差 {MAX_GRID_STEPS}"
 
         # 层 3：反量化值，仅在有限值上比较（NaN 传播到 dequant 值本身就是 NaN）。
         scale_bc = scale.unsqueeze(-1).expand_as(q_f32)
@@ -112,7 +108,8 @@ def test_values_near_448_boundary_saturate_without_becoming_nan():
     """0B/Commit 3 实测：未 clamp 直接 cast，>=468 会变 NaN；kernel 必须先 clamp。"""
     x = torch.tensor(
         [[448.0, 452.0, 464.0, 468.0, 500.0, 1000.0, -1000.0, -452.0]] * 4,
-        device="cuda", dtype=torch.bfloat16,
+        device="cuda",
+        dtype=torch.bfloat16,
     )
     q, scale = fp8_quant_per_token(x)
     assert bool(torch.isfinite(q.float()).all()), "边界/溢出值不得产生 NaN"

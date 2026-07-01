@@ -69,9 +69,7 @@ def _require_equal(config: Mapping, path: str, expected) -> None:
             raise QuantArtifactError(f"quantization_config.{path} 缺失")
         cursor = cursor[part]
     if cursor != expected:
-        raise QuantArtifactError(
-            f"quantization_config.{path} 期望 {expected!r}，实际 {cursor!r}"
-        )
+        raise QuantArtifactError(f"quantization_config.{path} 期望 {expected!r}，实际 {cursor!r}")
 
 
 def _read_json_object(path: Path) -> dict:
@@ -140,8 +138,7 @@ def _validate_quantization_config(
 
     if FORMAT_TO_EXECUTION_PLAN[top_format] is not plan:
         raise QuantArtifactError(
-            f"quantization_config.format={top_format!r} 与 {base} 量化语义匹配出的方案 "
-            f"{plan.value!r} 不一致"
+            f"quantization_config.format={top_format!r} 与 {base} 量化语义匹配出的方案 {plan.value!r} 不一致"
         )
     return ("Linear",), ("lm_head",), plan
 
@@ -219,9 +216,7 @@ def _read_tensor_headers(files: tuple[Path, ...]) -> dict[str, _TensorHeader]:
             with safe_open(file, framework="pt", device="cpu") as handle:
                 for name in handle.keys():
                     if name in headers:
-                        raise QuantArtifactError(
-                            f"张量 {name} 在 {headers[name].file} 与 {file.name} 重复映射"
-                        )
+                        raise QuantArtifactError(f"张量 {name} 在 {headers[name].file} 与 {file.name} 重复映射")
                     tensor = handle.get_slice(name)
                     headers[name] = _TensorHeader(
                         dtype=tensor.get_dtype(),
@@ -245,9 +240,7 @@ def _validate_tensor_headers(
     INT8/FP8 共用同一套结构性规则（缺失/多余/形状/scale 浮点性），只有权重张量的
     期望 dtype 记号随方案变化——这就是"两层校验"在张量层的体现。
     """
-    expected_quant_tensors = {
-        name for prefix in expected for name in (prefix + ".weight", prefix + ".weight_scale")
-    }
+    expected_quant_tensors = {name for prefix in expected for name in (prefix + ".weight", prefix + ".weight_scale")}
     missing = sorted(expected_quant_tensors - headers.keys())
     if missing:
         raise QuantArtifactError(f"量化张量缺失: {', '.join(missing[:4])}")
@@ -263,15 +256,13 @@ def _validate_tensor_headers(
             )
         if scale.dtype not in _FLOAT_DTYPES or scale.shape not in {(shape[0],), (shape[0], 1)}:
             raise QuantArtifactError(
-                f"{scale_name} 归一化前应为浮点 [{shape[0]}] 或 [{shape[0]},1]，"
-                f"实际 {scale.dtype} {scale.shape}"
+                f"{scale_name} 归一化前应为浮点 [{shape[0]}] 或 [{shape[0]},1]，实际 {scale.dtype} {scale.shape}"
             )
 
     unexpected_quant = sorted(
         name
         for name, header in headers.items()
-        if name not in expected_quant_tensors
-        and (name.endswith(".weight_scale") or header.dtype == weight_dtype_tag)
+        if name not in expected_quant_tensors and (name.endswith(".weight_scale") or header.dtype == weight_dtype_tag)
     )
     if unexpected_quant:
         raise QuantArtifactError(f"多余的量化张量: {', '.join(unexpected_quant[:4])}")
@@ -284,9 +275,7 @@ def _validate_tensor_headers(
         raise QuantArtifactError(f"norm/embedding/非量化参数必须是浮点: {', '.join(non_float[:4])}")
 
 
-def inspect_quant_artifact(
-    path: str | Path, *, tensor_parallel_size: int = 1
-) -> QuantArtifactMetadata:
+def inspect_quant_artifact(path: str | Path, *, tensor_parallel_size: int = 1) -> QuantArtifactMetadata:
     """只读 JSON 与 safetensors header，在模型构造前校验正式 W8A8 产物。"""
     if tensor_parallel_size != 1:
         raise QuantArtifactError("compressed-tensors W8A8 当前仅支持 tp=1")
@@ -328,9 +317,7 @@ def inspect_quant_artifact(
     )
 
 
-def unpack_weight_packed(
-    packed: torch.Tensor, weight_shape: tuple[int, int], num_bits: int
-) -> torch.Tensor:
+def unpack_weight_packed(packed: torch.Tensor, weight_shape: tuple[int, int], num_bits: int) -> torch.Tensor:
     """把标准 ``weight_packed`` 精确解包为有符号 int8 ``[N, K]``。"""
     if packed.dtype != torch.int32 or packed.ndim != 2:
         raise ValueError(f"weight_packed 必须是二维 int32，实际为 {packed.shape}/{packed.dtype}")
@@ -343,18 +330,14 @@ def unpack_weight_packed(
     if tuple(packed.shape) != expected:
         raise ValueError(f"weight_packed 形状应为 {expected}，实际为 {tuple(packed.shape)}")
 
-    shifts = torch.arange(
-        0, 32, num_bits, dtype=torch.int32, device=packed.device
-    )
+    shifts = torch.arange(0, 32, num_bits, dtype=torch.int32, device=packed.device)
     mask = (1 << num_bits) - 1
     unsigned = (packed.unsqueeze(-1) >> shifts) & mask
     unsigned = unsigned.reshape(rows, -1)[:, :cols]
     return (unsigned - (1 << (num_bits - 1))).to(torch.int8)
 
 
-def w4_packed_to_internal(
-    packed: torch.Tensor, weight_shape: tuple[int, int]
-) -> torch.Tensor:
+def w4_packed_to_internal(packed: torch.Tensor, weight_shape: tuple[int, int]) -> torch.Tensor:
     """W4 标准布局 ``[N,K/8]`` 转成内部 kernel 布局 ``[K/8,N]``。"""
     rows, cols = weight_shape
     expected = (rows, (cols + 7) // 8)

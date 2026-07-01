@@ -55,9 +55,7 @@ def _metadata(*, prefill, paged):
         ("decode", True, "paged_decode_triton"),
     ],
 )
-def test_fp16_backend_preserves_store_then_kernel_order(
-    monkeypatch, method, paged, kernel_name
-):
+def test_fp16_backend_preserves_store_then_kernel_order(monkeypatch, method, paged, kernel_name):
     calls = []
     expected = torch.randn(2, 4, 64)
 
@@ -77,9 +75,7 @@ def test_fp16_backend_preserves_store_then_kernel_order(
     k = torch.randn(2, 2, 64)
     v = torch.randn_like(k)
 
-    actual = getattr(backend, method)(
-        q, k, v, _storage(), _metadata(prefill=method == "prefill", paged=paged), 0.125
-    )
+    actual = getattr(backend, method)(q, k, v, _storage(), _metadata(prefill=method == "prefill", paged=paged), 0.125)
 
     assert actual is expected
     assert calls == ["store", kernel_name]
@@ -210,9 +206,7 @@ def test_fp16_store_dispatches_score_and_layer_id(monkeypatch, with_score):
         lambda *args, **kwargs: calls.append(kwargs),
     )
 
-    Fp16KVBackend("triton")._store(
-        torch.randn(2, 2, 64), torch.randn(2, 2, 64), storage, metadata
-    )
+    Fp16KVBackend("triton")._store(torch.randn(2, 2, 64), torch.randn(2, 2, 64), storage, metadata)
 
     assert calls[0]["score_sum"] is storage.score_sum
     assert calls[0]["layer_id"] == 3
@@ -224,13 +218,9 @@ def test_fp16_backend_rejects_unknown_attention_backend():
 
 
 @pytest.mark.parametrize("with_score", [False, True])
-def test_quantized_store_dispatches_idempotent_score_and_layer_id(
-    monkeypatch, with_score
-):
+def test_quantized_store_dispatches_idempotent_score_and_layer_id(monkeypatch, with_score):
     storage = _int8_storage(torch.float16, heads=2, head_dim=64)
-    storage.score_sum = (
-        torch.zeros(2, 256, 2, dtype=torch.float32) if with_score else None
-    )
+    storage.score_sum = torch.zeros(2, 256, 2, dtype=torch.float32) if with_score else None
     storage.layer_id = 3
     metadata = SimpleNamespace(slot_mapping=torch.tensor([0, 1], dtype=torch.int32))
     calls = []
@@ -241,9 +231,7 @@ def test_quantized_store_dispatches_idempotent_score_and_layer_id(
         lambda *args, **kwargs: calls.append(kwargs),
     )
     key = torch.randn(2, 2, 64, dtype=torch.float16)
-    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD)._store(
-        key, key, storage, metadata
-    )
+    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD)._store(key, key, storage, metadata)
 
     assert calls[0]["score_sum"] is storage.score_sum
     assert calls[0]["layer_id"] == 3
@@ -270,23 +258,13 @@ def test_quantized_backend_rejects_unsupported_mode():
         QuantizedKVBackend(KVQuantMode.NONE)
 
 
-def _int8_storage(
-    dtype, *, device="cpu", blocks=2, heads=2, head_dim=64, payload_dtype=torch.int8
-):
+def _int8_storage(dtype, *, device="cpu", blocks=2, heads=2, head_dim=64, payload_dtype=torch.int8):
     """dtype 只决定 K/V 输入精度；payload 可为 INT8/FP8，缩放页恒为 FP32。"""
     return KVCacheStorage(
-        k_cache=torch.zeros(
-            blocks, 256, heads, head_dim, dtype=payload_dtype, device=device
-        ),
-        v_cache=torch.zeros(
-            blocks, 256, heads, head_dim, dtype=payload_dtype, device=device
-        ),
-        k_scale_cache=torch.ones(
-            blocks, 256, heads, dtype=torch.float32, device=device
-        ),
-        v_scale_cache=torch.ones(
-            blocks, 256, heads, dtype=torch.float32, device=device
-        ),
+        k_cache=torch.zeros(blocks, 256, heads, head_dim, dtype=payload_dtype, device=device),
+        v_cache=torch.zeros(blocks, 256, heads, head_dim, dtype=payload_dtype, device=device),
+        k_scale_cache=torch.ones(blocks, 256, heads, dtype=torch.float32, device=device),
+        v_scale_cache=torch.ones(blocks, 256, heads, dtype=torch.float32, device=device),
     )
 
 
@@ -307,9 +285,7 @@ def test_reference_backend_regular_prefill_uses_fresh_high_precision_kv(dtype):
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
     out = TorchReferenceKVBackend().prefill(q, k, v, storage, metadata, 0.125)
-    expected = varlen_attention_ref(
-        q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k, scale=0.125
-    )
+    expected = varlen_attention_ref(q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k, scale=0.125)
 
     assert torch.equal(out, expected)
     assert torch.count_nonzero(storage.k_cache[:1]) > 0
@@ -434,9 +410,7 @@ def test_reference_backend_decode_writes_current_token_before_attention(dtype):
         scale=0.125,
     )
 
-    out = TorchReferenceKVBackend().decode(
-        q, current_k, current_v, storage, metadata, 0.125
-    )
+    out = TorchReferenceKVBackend().decode(q, current_k, current_v, storage, metadata, 0.125)
 
     assert torch.equal(out, expected)
     assert torch.equal(storage.k_cache[:, 2], expected_storage.k_cache[:, 2])
@@ -496,9 +470,7 @@ def test_cuda_backend_regular_prefill_keeps_attention_on_fresh_kv(dtype):
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
     actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, k, v, storage, metadata, 0.125)
-    expected = varlen_attention_ref(
-        q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k, scale=0.125
-    )
+    expected = varlen_attention_ref(q, k, v, metadata.cu_seqlens_q, metadata.cu_seqlens_k, scale=0.125)
 
     tolerance = 1e-2 if dtype == torch.float16 else 5e-2
     assert (actual.float() - expected.float()).abs().max().item() < tolerance
@@ -544,9 +516,7 @@ def test_cuda_backend_prefix_prefill_matches_reference_backend(dtype):
         max_seqlen_q=2,
     )
 
-    expected = TorchReferenceKVBackend().prefill(
-        q, k, v, reference_storage, metadata, 0.125
-    )
+    expected = TorchReferenceKVBackend().prefill(q, k, v, reference_storage, metadata, 0.125)
     actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, k, v, cuda_storage, metadata, 0.125)
 
     # CUDA 路径走融合 int8 prefill（tile 内反量化 + fp16 dot），与 fp32 reference
@@ -607,21 +577,22 @@ def test_quantized_backend_cuda_store_matches_triton_store(dtype):
     torch.manual_seed(20)
     triton_storage = _int8_storage(dtype, device="cuda")
     cuda_storage = KVCacheStorage(
-        *(tensor.clone() for tensor in (
-            triton_storage.k_cache, triton_storage.v_cache,
-            triton_storage.k_scale_cache, triton_storage.v_scale_cache,
-        ))
+        *(
+            tensor.clone()
+            for tensor in (
+                triton_storage.k_cache,
+                triton_storage.v_cache,
+                triton_storage.k_scale_cache,
+                triton_storage.v_scale_cache,
+            )
+        )
     )
     k = torch.randn(2, 2, 64, dtype=dtype, device="cuda")
     v = torch.randn_like(k)
     metadata = SimpleNamespace(slot_mapping=torch.tensor([0, 256], dtype=torch.int32, device="cuda"))
 
-    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton")._store(
-        k, v, triton_storage, metadata
-    )
-    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda")._store(
-        k, v, cuda_storage, metadata
-    )
+    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton")._store(k, v, triton_storage, metadata)
+    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda")._store(k, v, cuda_storage, metadata)
 
     assert torch.equal(cuda_storage.k_cache, triton_storage.k_cache)
     assert torch.equal(cuda_storage.v_cache, triton_storage.v_cache)
@@ -630,9 +601,7 @@ def test_quantized_backend_cuda_store_matches_triton_store(dtype):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("dtype", "tolerance"), [(torch.float16, 1e-2), (torch.bfloat16, 5e-2)]
-)
+@pytest.mark.parametrize(("dtype", "tolerance"), [(torch.float16, 1e-2), (torch.bfloat16, 5e-2)])
 def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype, tolerance):
     """新鲜 prefill 用原精度 K/V，两个 backend 在数值容差内等价。
 
@@ -666,21 +635,22 @@ def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype, tole
 
     triton_storage = _int8_storage(dtype, device="cuda")
     cuda_storage = KVCacheStorage(
-        *(tensor.clone() for tensor in (
-            triton_storage.k_cache, triton_storage.v_cache,
-            triton_storage.k_scale_cache, triton_storage.v_scale_cache,
-        ))
+        *(
+            tensor.clone()
+            for tensor in (
+                triton_storage.k_cache,
+                triton_storage.v_cache,
+                triton_storage.k_scale_cache,
+                triton_storage.v_scale_cache,
+            )
+        )
     )
     expected = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton").prefill(
         q, k, v, triton_storage, metadata, 0.125
     )
-    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
-        q, k, v, cuda_storage, metadata, 0.125
-    )
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(q, k, v, cuda_storage, metadata, 0.125)
 
-    torch.testing.assert_close(
-        actual.float(), expected.float(), atol=tolerance, rtol=tolerance
-    )
+    torch.testing.assert_close(actual.float(), expected.float(), atol=tolerance, rtol=tolerance)
     # 写入侧不受本次派发变更影响：两条路径的量化 payload 与缩放页仍必须逐位相同。
     assert torch.equal(cuda_storage.k_cache, triton_storage.k_cache)
     assert torch.equal(cuda_storage.v_cache, triton_storage.v_cache)
@@ -696,15 +666,20 @@ def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype, tole
         (KVQuantMode.FP8_PER_TOKEN_HEAD, torch.float8_e4m3fn, torch.bfloat16, 5e-2),
     ],
 )
-def test_quantized_backend_cuda_paged_prefill_matches_triton_backend(
-    mode, payload_dtype, dtype, tolerance
-):
+def test_quantized_backend_cuda_paged_prefill_matches_triton_backend(mode, payload_dtype, dtype, tolerance):
     """INT8/FP8 × cuda 的 prefix/chunked prefill 直接消费分页 payload/scale 页。"""
     triton_storage = _int8_storage(dtype, device="cuda", payload_dtype=payload_dtype)
-    cuda_storage = KVCacheStorage(*(tensor.clone() for tensor in (
-        triton_storage.k_cache, triton_storage.v_cache,
-        triton_storage.k_scale_cache, triton_storage.v_scale_cache,
-    )))
+    cuda_storage = KVCacheStorage(
+        *(
+            tensor.clone()
+            for tensor in (
+                triton_storage.k_cache,
+                triton_storage.v_cache,
+                triton_storage.k_scale_cache,
+                triton_storage.v_scale_cache,
+            )
+        )
+    )
     q = torch.randn(2, 4, 64, dtype=dtype, device="cuda")
     k = torch.randn(2, 2, 64, dtype=dtype, device="cuda")
     v = torch.randn_like(k)
@@ -715,12 +690,8 @@ def test_quantized_backend_cuda_paged_prefill_matches_triton_backend(
         cu_seqlens_k=torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
         max_seqlen_q=2,
     )
-    expected = QuantizedKVBackend(mode, "triton").prefill(
-        q, k, v, triton_storage, metadata, 0.125
-    )
-    actual = QuantizedKVBackend(mode, "cuda").prefill(
-        q, k, v, cuda_storage, metadata, 0.125
-    )
+    expected = QuantizedKVBackend(mode, "triton").prefill(q, k, v, triton_storage, metadata, 0.125)
+    actual = QuantizedKVBackend(mode, "cuda").prefill(q, k, v, cuda_storage, metadata, 0.125)
     assert (actual.float() - expected.float()).abs().max().item() < tolerance
 
 
@@ -742,12 +713,15 @@ def test_quantized_backend_cuda_mixed_prefill_matches_independent_oracles():
         storage.v_scale_cache,
     )
     expected_storage = KVCacheStorage(
-        *(tensor.clone() for tensor in (
-            storage.k_cache,
-            storage.v_cache,
-            storage.k_scale_cache,
-            storage.v_scale_cache,
-        ))
+        *(
+            tensor.clone()
+            for tensor in (
+                storage.k_cache,
+                storage.v_cache,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
+            )
+        )
     )
     q = torch.randn(4, 4, 64, dtype=dtype, device="cuda")
     k = torch.randn(4, 2, 64, dtype=dtype, device="cuda")
@@ -806,9 +780,7 @@ def test_quantized_backend_cuda_mixed_prefill_matches_independent_oracles():
         fresh_group.cu_seqlens_k,
         scale=0.125,
     )
-    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
-        q, k, v, storage, metadata, 0.125
-    )
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(q, k, v, storage, metadata, 0.125)
 
     torch.testing.assert_close(
         actual.float(),
@@ -841,10 +813,15 @@ def test_quantized_backend_cuda_decode_matches_triton_backend(dtype):
 
     triton_storage = make_storage()
     cuda_storage = KVCacheStorage(
-        *(tensor.clone() for tensor in (
-            triton_storage.k_cache, triton_storage.v_cache,
-            triton_storage.k_scale_cache, triton_storage.v_scale_cache,
-        ))
+        *(
+            tensor.clone()
+            for tensor in (
+                triton_storage.k_cache,
+                triton_storage.v_cache,
+                triton_storage.k_scale_cache,
+                triton_storage.v_scale_cache,
+            )
+        )
     )
     q = torch.randn(1, num_q_heads, head_dim, dtype=dtype, device="cuda")
     k = torch.randn(1, num_kv_heads, head_dim, dtype=dtype, device="cuda")
@@ -859,9 +836,7 @@ def test_quantized_backend_cuda_decode_matches_triton_backend(dtype):
     expected = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton").decode(
         q, k, v, triton_storage, metadata, 0.125
     )
-    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").decode(
-        q, k, v, cuda_storage, metadata, 0.125
-    )
+    actual = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").decode(q, k, v, cuda_storage, metadata, 0.125)
 
     tolerance = 8e-3 if dtype == torch.float16 else 4e-2
     error = (actual.float() - expected.float()).abs().max().item()
@@ -979,9 +954,7 @@ def test_quantized_mixed_prefill_splits_fresh_from_cache_backed(monkeypatch):
         )[1],
     )
 
-    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(
-        q, k, v, storage, metadata, 0.125
-    )
+    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, k, v, storage, metadata, 0.125)
 
     assert calls == [("store", 5), ("paged", 2), ("fresh", 3, 3, 3)]
     assert torch.equal(out[:2], torch.ones_like(out[:2]))
@@ -1011,9 +984,7 @@ def test_quantized_mixed_prefill_rejects_incomplete_groups(monkeypatch):
     q = torch.randn(2, 2, 64, dtype=torch.float16)
 
     with pytest.raises(ValueError, match="只覆盖 1/2"):
-        QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(
-            q, q, q, storage, metadata, 0.125
-        )
+        QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, q, q, storage, metadata, 0.125)
 
 
 def test_quantized_fresh_prefill_uses_triton_varlen_by_default(monkeypatch):
@@ -1023,18 +994,15 @@ def test_quantized_fresh_prefill_uses_triton_varlen_by_default(monkeypatch):
     expected = torch.randn(2, 2, 64)
     calls = []
 
+    monkeypatch.setattr(kv_backend, "quantize_and_scatter_per_token_head", lambda *a, **k: None)
     monkeypatch.setattr(
-        kv_backend, "quantize_and_scatter_per_token_head", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        kv_backend, "varlen_prefill_triton",
+        kv_backend,
+        "varlen_prefill_triton",
         lambda *a, **k: (calls.append("triton"), expected)[1],
     )
 
     q = torch.randn(2, 2, 64, dtype=torch.float16)
-    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton").prefill(
-        q, q, q, storage, metadata, 0.125
-    )
+    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton").prefill(q, q, q, storage, metadata, 0.125)
     assert calls == ["triton"]
     assert out is expected
 
@@ -1059,21 +1027,22 @@ def test_quantized_fresh_prefill_dispatches_to_cuda_varlen(monkeypatch):
 
     def _fake_cuda_varlen(q, k, v, cu_q, cu_k, max_q, max_k, **kwargs):
         seen.update(
-            max_q=max_q, max_k=max_k,
-            block_table=kwargs.get("block_table"), causal=kwargs.get("causal"),
+            max_q=max_q,
+            max_k=max_k,
+            block_table=kwargs.get("block_table"),
+            causal=kwargs.get("causal"),
         )
         return expected
 
     monkeypatch.setattr(mfa_cuda, "flash_attn_varlen_func_cuda", _fake_cuda_varlen)
     monkeypatch.setattr(
-        kv_backend, "varlen_prefill_triton",
+        kv_backend,
+        "varlen_prefill_triton",
         lambda *a, **k: pytest.fail("cuda backend 的新鲜 prefill 不应走 Triton"),
     )
 
     q = torch.randn(2, 2, 64, dtype=torch.float16)
-    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
-        q, q, q, storage, metadata, 0.125
-    )
+    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(q, q, q, storage, metadata, 0.125)
     assert out is expected
     assert seen["causal"] is True
     # 新鲜 prefill 不经 block table 寻址，K/V 就是本轮张量。

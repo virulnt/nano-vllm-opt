@@ -10,7 +10,7 @@
 namespace mfa {
 
 template <typename KernelTraits, bool Split>
-static void run_mha_decode(const ForwardParams& params, cudaStream_t stream) {
+static void run_mha_decode(const ForwardParams &params, cudaStream_t stream) {
     dim3 block = dim3(KernelTraits::kNThreads);
     dim3 grid;
     if constexpr (Split) {
@@ -25,8 +25,8 @@ static void run_mha_decode(const ForwardParams& params, cudaStream_t stream) {
     constexpr int kBlockN = KernelTraits::kBlockN;
     constexpr int kHeadDim = KernelTraits::kHeadDim;
 
-    int smem_size = kHeadDim * sizeof(Element);            // Q（decode 只有一行）
-    smem_size += kBlockN * kHeadDim * 2 * sizeof(Element); // K/V tile
+    int smem_size = kHeadDim * sizeof(Element);             // Q（decode 只有一行）
+    smem_size += kBlockN * kHeadDim * 2 * sizeof(Element);  // K/V tile
 
     if (smem_size > 48 * 1024) {
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
@@ -44,7 +44,7 @@ static void run_mha_decode(const ForwardParams& params, cudaStream_t stream) {
 }
 
 template <typename Element>
-void run_decode_dtype(const ForwardParams& params, cudaStream_t stream) {
+void run_decode_dtype(const ForwardParams &params, cudaStream_t stream) {
     MFA_HEAD_DIM_SWITCH(params.head_dim, [&] {
         BOOL_SWITCH(params.num_splits > 1, Split, [&] {
             // decode.cuh 无条件读 block_table，所以 paged 与 dense 都要在这里定 tile 宽度。
@@ -59,4 +59,4 @@ void run_decode_dtype(const ForwardParams& params, cudaStream_t stream) {
     });
 }
 
-} // namespace mfa
+}  // namespace mfa

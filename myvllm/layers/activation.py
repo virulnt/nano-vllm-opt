@@ -13,14 +13,11 @@ from myvllm.layers.linear import (
 )
 from myvllm.quant.scheme import ExecutionPlan
 
+
 def _silu_and_mul_quantized_impl(plan: ExecutionPlan, backend: str):
     """只导入显式选择的 producer backend，CUDA 主线不加载 Triton 模块。"""
     if backend == "cuda":
-        return (
-            silu_and_mul_quantized_cuda
-            if plan is ExecutionPlan.W8A8_INT8
-            else silu_and_mul_quantized_fp8_cuda
-        )
+        return silu_and_mul_quantized_cuda if plan is ExecutionPlan.W8A8_INT8 else silu_and_mul_quantized_fp8_cuda
     if backend != "triton":
         raise ValueError(f"未知 fused activation producer backend: {backend!r}")
     from operators.fused_quant.triton import (
@@ -28,11 +25,7 @@ def _silu_and_mul_quantized_impl(plan: ExecutionPlan, backend: str):
         silu_and_mul_quantized_fp8,
     )
 
-    return (
-        silu_and_mul_quantized
-        if plan is ExecutionPlan.W8A8_INT8
-        else silu_and_mul_quantized_fp8
-    )
+    return silu_and_mul_quantized if plan is ExecutionPlan.W8A8_INT8 else silu_and_mul_quantized_fp8
 
 
 class SiluAndMul(nn.Module):
@@ -48,14 +41,10 @@ class SiluAndMul(nn.Module):
         # 不在 forward_quantized 里重读可能已被重置的进程级模块状态。
         self.execution_plan = get_execution_plan()
         self.int8_producer_backend = (
-            get_w8a8_int8_producer_backend()
-            if self.execution_plan is ExecutionPlan.W8A8_INT8
-            else None
+            get_w8a8_int8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_INT8 else None
         )
         self.fp8_producer_backend = (
-            get_w8a8_fp8_producer_backend()
-            if self.execution_plan is ExecutionPlan.W8A8_FP8
-            else None
+            get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
         )
 
     @torch.compile
@@ -63,9 +52,7 @@ class SiluAndMul(nn.Module):
         x, y = x.chunk(2, -1)
         return F.silu(x) * y
 
-    def forward_quantized(
-        self, x: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward_quantized(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """SiluAndMul 直接产生 A8，避免写回 FP 中间激活。"""
         assert self.execution_plan in (
             ExecutionPlan.W8A8_INT8,
@@ -75,8 +62,6 @@ class SiluAndMul(nn.Module):
             f"方案 {self.execution_plan!r} 未注册融合量化核"
         )
         backend = (
-            self.int8_producer_backend
-            if self.execution_plan is ExecutionPlan.W8A8_INT8
-            else self.fp8_producer_backend
+            self.int8_producer_backend if self.execution_plan is ExecutionPlan.W8A8_INT8 else self.fp8_producer_backend
         )
         return _silu_and_mul_quantized_impl(self.execution_plan, backend)(x)

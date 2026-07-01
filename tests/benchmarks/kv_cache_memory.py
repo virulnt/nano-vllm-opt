@@ -30,15 +30,9 @@ def kv_cache_memory_report(
     # 每物理 slot、每 KV head 一个 FP32 分数；跨层聚合，不再乘 num_layers。
     score_bytes = block_size * num_kv_heads * 4 if enable_eviction_score else 0
 
-    fp16_block = kv_block_bytes(
-        hf_config, block_size, "fp16", world_size, enable_eviction_score
-    )
-    int8_block = kv_block_bytes(
-        hf_config, block_size, "int8", world_size, enable_eviction_score
-    )
-    fp8_block = kv_block_bytes(
-        hf_config, block_size, "fp8_per_token_head", world_size, enable_eviction_score
-    )
+    fp16_block = kv_block_bytes(hf_config, block_size, "fp16", world_size, enable_eviction_score)
+    int8_block = kv_block_bytes(hf_config, block_size, "int8", world_size, enable_eviction_score)
+    fp8_block = kv_block_bytes(hf_config, block_size, "fp8_per_token_head", world_size, enable_eviction_score)
     return {
         "fp16_bytes_per_token": fp16_block / block_size,
         "int8_bytes_per_token": int8_block / block_size,

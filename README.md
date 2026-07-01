@@ -57,6 +57,87 @@ prefill 分块排队产生的假性能瓶颈），`repeats=3`。其中 `+W8A8_FP
   超过 +W8A8 的 SLO 并发上限——需要更高并发或更长上下文才能验证该优势是否能
   转化为 +W8A8 达不到的并发/上下文能力。
 
+## 完整质量评测（真实 GPU 实测）
+
+结论：在完整 C-Eval 与 GSM8K 上，没有观察到 W8A8、INT8 KV 或 FP8 KV 相对各自
+对照组的统计显著质量退化。分数的正负变化应视为当前单 seed 下的抽样/逐题差异，不能
+解释为量化带来的能力提升。
+
+为避免把 KV dtype 与 attention 实现混在一起，质量表的四档统一使用
+`attention_backend=triton`；上面的 Serving 消融使用 CUDA backend，回答的是另一项性能
+问题。运行环境为 RTX 4070 SUPER 12 GB、CUDA Graph、`max_num_seqs=8`、
+`max_num_batched_tokens=4096`、seed 0：
+
+| 配置 | C-Eval macro / overall（1346 题） | GSM8K EM（1319 题） | parser 命中 / 截断 | warm-cache 耗时 |
+|---|---:|---:|---:|---:|
+| FP16 权重 + FP16 KV | 73.5% / 72.9% | 87.7% | 2665/2665 / 0 | 579 s + 503 s |
+| W8A8 权重 + FP16 KV | 72.6% / 71.8% | 88.9% | 2665/2665 / 0 | 407 s + 330 s |
+| W8A8 权重 + INT8 KV | 73.6% / 72.6% | 89.2% | 2665/2665 / 1 | 791 s + 2117 s |
+| W8A8 权重 + FP8 KV | 72.9% / 72.4% | 88.1% | 2665/2665 / 0 | 772 s + 2058 s |
+
+表中耗时依次为 C-Eval + GSM8K wall time。量化 KV 的长 prompt 回读使 GSM8K 明显慢于
+FP16 KV；这是当前 Triton 路径的实测代价，不应由质量分数掩盖。INT8 KV 的一次 GSM8K
+输出达到 768-token 上限；raw generation 和 `hit_max_tokens` 已保存在结果 JSON 中。
+
+逐题配对的 gain/loss 与 McNemar exact p-value 如下。KV 档以相同 W8A8 权重 + FP16 KV
+作为直接对照：
+
+| 变更 | C-Eval gain/loss，p | GSM8K gain/loss，p |
+|---|---:|---:|
+| FP16 → W8A8 | 65/79，0.279 | 53/38，0.142 |
+| W8A8 → INT8 KV | 64/54，0.407 | 42/37，0.653 |
+| W8A8 → FP8 KV | 70/62，0.543 | 38/48，0.332 |
+
+这些直接对照均不显著。若把三个量化配置都直接与 FP16 比较，最小的未校正 p-value 是
+INT8 KV 的 GSM8K `p=0.035`；它不通过六项比较的 Holm 校正（adjusted `p=0.211`），
+因此同样不作为“量化提升”的证据。
+
+### 协议与复现
+
+- C-Eval 使用公开 val 全量 52 学科/1346 题，revision
+  `617524a00b307ff6f9933702f724131fe12ca7ce`，以学科等权 macro accuracy 为主指标；
+  non-thinking sampling 为 temperature 0.7、top-p 0.8、top-k 20、min-p 0、presence
+  penalty 1.5，保留公开的 32768-token 上限。
+- GSM8K 使用官方 `main/test` 全量 1319 题，Hugging Face revision
+  `740312add88f781978c0658806c59bc2815b9866`，上游 revision
+  `openai/grade-school-math@3101c7d5072418e28b9008a6636bde82a006892c`；采用
+  non-thinking chat template、few-shot-as-multiturn、greedy generation 与
+  flexible-extract exact match。
+- W8A8 artifact triple 为
+  `Qwen3-4B@1cfa9a7208912126459214e8b04321603b3df60c` / `llm-compressor-smoothquant-a0.8-gptq-w8a8-ct0.17.1` /
+  `triton-w8a8-v1`。manifest 同时记录数据 fingerprint、命令、环境和 dirty files。
+- Qwen3 报告的 C-Eval 72.2 没有公开内部 prompt、逐题输出和推理 batch，只能用于近似
+  protocol alignment，不能作为逐位一致的验收值。
+
+设置本地模型路径后，分别运行两个 task 可保留每项独立结果和 manifest：
+
+```bash
+export FP16_MODEL=/path/to/Qwen3-4B
+export W8A8_MODEL=/path/to/llmc-a0.8
+
+common=(--attention-backend triton --max-model-len 40960 \
+  --max-num-batched-tokens 4096 --max-num-seqs 8 --enforce-eager 0 --seed 0)
+
+for task in ceval gsm8k; do
+  uv run python -m tests.benchmarks.quality_eval --model "$FP16_MODEL" \
+    --quantization none --kvcache-dtype fp16 --tasks "$task" "${common[@]}" \
+    --json "data/quality-eval-local/${task}-fp16-full.json"
+  uv run python -m tests.benchmarks.quality_eval --model "$W8A8_MODEL" \
+    --quantization w8a8 --kvcache-dtype fp16 --tasks "$task" "${common[@]}" \
+    --json "data/quality-eval-local/${task}-w8a8-full.json"
+  uv run python -m tests.benchmarks.quality_eval --model "$W8A8_MODEL" \
+    --quantization w8a8 --kvcache-dtype int8_per_token_head --tasks "$task" \
+    "${common[@]}" --json "data/quality-eval-local/${task}-w8a8-int8kv-full.json"
+  uv run python -m tests.benchmarks.quality_eval --model "$W8A8_MODEL" \
+    --quantization w8a8 --kvcache-dtype fp8_per_token_head --tasks "$task" \
+    "${common[@]}" --json "data/quality-eval-local/${task}-w8a8-fp8kv-full.json"
+done
+```
+
+首次运行可能包含 Triton/Inductor compile 与 autotune，不应把 cold-cache timeout 与上表的
+warm-cache 正式耗时混用。默认数据入口和协议实现见
+`tests/benchmarks/quality_eval.py`。
+
 ## 环境
 
 ```bash

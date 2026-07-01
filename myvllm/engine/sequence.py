@@ -35,7 +35,7 @@ class Sequence:
     block_size = 16
     counter = count()
 
-    def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
+    def __init__(self, token_ids: list[int], sampling_params=SamplingParams()):
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
@@ -58,6 +58,10 @@ class Sequence:
         # 由 Scheduler 在分配 block 时写入（它是 Sequence 状态的唯一写入者）。
         self.speculation_disabled = False
         self.temperature = sampling_params.temperature
+        self.top_p = sampling_params.top_p
+        self.top_k = sampling_params.top_k
+        self.min_p = sampling_params.min_p
+        self.presence_penalty = sampling_params.presence_penalty
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
 
@@ -77,11 +81,11 @@ class Sequence:
 
     @property
     def prompt_token_ids(self):
-        return self.token_ids[:self.num_prompt_tokens]
+        return self.token_ids[: self.num_prompt_tokens]
 
     @property
     def completion_token_ids(self):
-        return self.token_ids[self.num_prompt_tokens:]
+        return self.token_ids[self.num_prompt_tokens :]
 
     @property
     def retained_tokens(self):
@@ -99,7 +103,7 @@ class Sequence:
 
     def block(self, i):
         assert 0 <= i < self.num_blocks
-        return self.token_ids[i*self.block_size: (i+1)*self.block_size]
+        return self.token_ids[i * self.block_size : (i + 1) * self.block_size]
 
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)
@@ -134,9 +138,7 @@ class Sequence:
             AssertionError: ``k < 1``，或本序列已有未提交的 draft。
         """
         assert k >= 1, f"预留槽位数必须 >= 1，收到 {k}"
-        assert not self.draft_tokens, (
-            f"seq {self.seq_id} 已有 {len(self.draft_tokens)} 个未提交 draft，不能重复预留"
-        )
+        assert not self.draft_tokens, f"seq {self.seq_id} 已有 {len(self.draft_tokens)} 个未提交 draft，不能重复预留"
         self.draft_tokens = [_DRAFT_SLOT_PLACEHOLDER] * k
         self.token_ids.extend(self.draft_tokens)
         self.num_tokens = len(self.token_ids)
@@ -157,7 +159,7 @@ class Sequence:
         assert len(drafts) == n, f"draft 数 {len(drafts)} 与预留槽位 {n} 不一致"
         if n == 0:
             return
-        self.token_ids[self.num_tokens - n:] = drafts
+        self.token_ids[self.num_tokens - n :] = drafts
         self.draft_tokens = list(drafts)
 
     def last_committed_token(self) -> int:
@@ -167,7 +169,7 @@ class Sequence:
     def drop_drafts(self) -> None:
         """撤销未执行的候选 token，恢复到提案前的逻辑长度。"""
         if self.draft_tokens:
-            del self.token_ids[len(self.token_ids) - len(self.draft_tokens):]
+            del self.token_ids[len(self.token_ids) - len(self.draft_tokens) :]
             self.num_tokens = len(self.token_ids)
             self.last_token = self.token_ids[-1]
         self.draft_tokens = []
@@ -186,11 +188,29 @@ class Sequence:
         # prefill 传完整 token_ids；decode/验证只传 query 段（num_cached 之后的
         # 已提交末 token + 暂存 draft），worker 侧 prepare_prefill 需要按绝对下标切片。
         # num_evicted_tokens 随行：worker 侧槽位与解码上下文长度由保留长度推导。
-        tokens = self.token_ids if self.is_prefill else self.token_ids[self.num_cached_tokens:]
-        return (self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.num_evicted_tokens, self.block_table, tokens)
+        tokens = self.token_ids if self.is_prefill else self.token_ids[self.num_cached_tokens :]
+        return (
+            self.is_prefill,
+            self.num_tokens,
+            self.num_prompt_tokens,
+            self.num_cached_tokens,
+            self.num_scheduled_tokens,
+            self.num_evicted_tokens,
+            self.block_table,
+            tokens,
+        )
 
     def __setstate__(self, state):
-        self.is_prefill, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.num_evicted_tokens, self.block_table, tokens = state
+        (
+            self.is_prefill,
+            self.num_tokens,
+            self.num_prompt_tokens,
+            self.num_cached_tokens,
+            self.num_scheduled_tokens,
+            self.num_evicted_tokens,
+            self.block_table,
+            tokens,
+        ) = state
         self.draft_tokens = []
         if self.is_prefill:
             self.token_ids = tokens

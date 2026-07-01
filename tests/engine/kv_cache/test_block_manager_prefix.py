@@ -8,6 +8,7 @@
 `hash_to_block_id` 是 `BlockManager` 实例私有、每进程单引擎单配置，
 跨配置污染在现架构下无发生路径——本文件所有断言均建立在该前提上。
 """
+
 import sys
 from pathlib import Path
 
@@ -42,10 +43,10 @@ def full_prefill(bm: BlockManager, seq: Sequence) -> int:
 def test_shared_prefix_ref_count_and_release():
     bm = BlockManager(num_blocks=16, block_size=BS)
     seq_a = make_seq(PREFIX + [10_000 + i for i in range(88)])
-    assert full_prefill(bm, seq_a) == 0          # 冷启动无命中
+    assert full_prefill(bm, seq_a) == 0  # 冷启动无命中
 
     seq_b = make_seq(PREFIX + [20_000 + i for i in range(88)])
-    assert bm.can_allocate(seq_b) == 2           # 两个整块命中，尾块不参与
+    assert bm.can_allocate(seq_b) == 2  # 两个整块命中，尾块不参与
     bm.allocate(seq_b, 2)
     # 命中块物理编号相同、引用计数为 2；尾块各自独立
     assert seq_b.block_table[:2] == seq_a.block_table[:2]

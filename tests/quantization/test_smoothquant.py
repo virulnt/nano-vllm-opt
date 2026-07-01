@@ -92,9 +92,7 @@ def test_compute_smooth_scale_uses_llmcompressor_exponents():
     weight = torch.rand(64) * 10 + 0.1
 
     expected = (act.pow(0.75) / weight.pow(0.25)).clamp(min=1e-5)
-    assert torch.allclose(
-        compute_smooth_scale(act, weight, alpha=0.75), expected, rtol=1e-6
-    )
+    assert torch.allclose(compute_smooth_scale(act, weight, alpha=0.75), expected, rtol=1e-6)
 
 
 def test_compute_smooth_scale_clamps_degenerate_inputs():
@@ -224,9 +222,7 @@ def test_fold_reduces_activation_dynamic_range():
     act_absmax = _rms_norm(x, gamma).abs().amax(dim=0)
     before_spread = float(act_absmax.max() / act_absmax.median())
 
-    scale = compute_smooth_scale(
-        act_absmax, compute_group_weight_absmax([w]), alpha=0.5
-    )
+    scale = compute_smooth_scale(act_absmax, compute_group_weight_absmax([w]), alpha=0.5)
     fold_rmsnorm_linears(gamma, [w], scale)
 
     after = _rms_norm(x, gamma).abs().amax(dim=0)
@@ -243,9 +239,7 @@ def test_fold_rejects_shape_mismatch():
 def test_fold_rejects_non_positive_scale():
     """s 必须为正：负值会翻转符号，0 会让 gamma 变 inf。"""
     with pytest.raises(QuantConfigError):
-        fold_rmsnorm_linears(
-            torch.ones(3), [torch.ones(2, 3)], torch.tensor([1.0, 0.0, 1.0])
-        )
+        fold_rmsnorm_linears(torch.ones(3), [torch.ones(2, 3)], torch.tensor([1.0, 0.0, 1.0]))
 
 
 # --- quantize_weight_per_channel ----------------------------------------------

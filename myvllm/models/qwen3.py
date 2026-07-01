@@ -65,7 +65,7 @@ class Qwen3Attention(nn.Module):
         self.head_dim = head_dim or hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
-        self.scaling = self.head_dim ** -0.5
+        self.scaling = self.head_dim**-0.5
         self.qkv_bias = qkv_bias
         self.decode_qkv_preprocess_backend = get_decode_qkv_preprocess_backend()
 
@@ -114,19 +114,12 @@ class Qwen3Attention(nn.Module):
         hidden_states_scale: torch.Tensor,
     ) -> torch.Tensor:
         """消费 RMSNorm 直接产生的 A8；o_proj 暂保留通用动态 A8。"""
-        qkv = self.qkv_proj.forward_quantized(
-            hidden_states_q, hidden_states_scale
-        )
+        qkv = self.qkv_proj.forward_quantized(hidden_states_q, hidden_states_scale)
         return self._forward_qkv(positions, qkv)
 
-    def _forward_qkv(
-        self, positions: torch.Tensor, qkv: torch.Tensor
-    ) -> torch.Tensor:
+    def _forward_qkv(self, positions: torch.Tensor, qkv: torch.Tensor) -> torch.Tensor:
         context = get_context()
-        if (
-            getattr(self, "decode_qkv_preprocess_backend", "unfused") == "cuda"
-            and not context.is_prefill
-        ):
+        if getattr(self, "decode_qkv_preprocess_backend", "unfused") == "cuda" and not context.is_prefill:
             storage = self.attn._storage()
             if storage.k_scale_cache is None or storage.v_scale_cache is None:
                 raise RuntimeError("CUDA decode QK preprocess 要求量化 KV scale cache")
@@ -190,9 +183,7 @@ class Qwen3MLP(nn.Module):
         x = self.down_proj(x)
         return x
 
-    def forward_quantized(
-        self, x_q: torch.Tensor, x_scale: torch.Tensor
-    ) -> torch.Tensor:
+    def forward_quantized(self, x_q: torch.Tensor, x_scale: torch.Tensor) -> torch.Tensor:
         """消费 post-attention RMSNorm 的 A8，并融合 MLP producer。"""
         gate_up = self.gate_up_proj.forward_quantized(x_q, x_scale)
         down_q, down_scale = self.act_fn.forward_quantized(gate_up)
@@ -217,8 +208,8 @@ class Qwen3DecoderLayer(nn.Module):
             num_kv_heads=config.num_key_value_heads,
             max_position=config.max_position_embeddings,
             rms_norm_eps=config.rms_norm_eps,
-            qkv_bias=getattr(config, 'attention_bias', True),
-            head_dim=getattr(config, 'head_dim', None),
+            qkv_bias=getattr(config, "attention_bias", True),
+            head_dim=getattr(config, "head_dim", None),
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
         )
@@ -239,22 +230,12 @@ class Qwen3DecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.w8a8:
             if residual is None:
-                hidden_q, hidden_scale = self.input_layernorm.forward_quantized(
-                    hidden_states
-                )
+                hidden_q, hidden_scale = self.input_layernorm.forward_quantized(hidden_states)
                 residual = hidden_states
             else:
-                hidden_q, hidden_scale, residual = (
-                    self.input_layernorm.forward_quantized(hidden_states, residual)
-                )
-            hidden_states = self.self_attn.forward_quantized(
-                positions, hidden_q, hidden_scale
-            )
-            hidden_q, hidden_scale, residual = (
-                self.post_attention_layernorm.forward_quantized(
-                    hidden_states, residual
-                )
-            )
+                hidden_q, hidden_scale, residual = self.input_layernorm.forward_quantized(hidden_states, residual)
+            hidden_states = self.self_attn.forward_quantized(positions, hidden_q, hidden_scale)
+            hidden_q, hidden_scale, residual = self.post_attention_layernorm.forward_quantized(hidden_states, residual)
             hidden_states = self.mlp.forward_quantized(hidden_q, hidden_scale)
             return hidden_states, residual
         if residual is None:
@@ -285,9 +266,7 @@ def eagle3_tap_indices(num_layers: int) -> tuple[int, int, int]:
     Raises:
         AssertionError: 层数太少，三个 tap 会重叠或越界。
     """
-    assert num_layers >= 6, (
-        f"EAGLE-3 特征暴露要求至少 6 层，当前 {num_layers} 层无法取到三个不重叠的 tap"
-    )
+    assert num_layers >= 6, f"EAGLE-3 特征暴露要求至少 6 层，当前 {num_layers} 层无法取到三个不重叠的 tap"
     indices = (2, (num_layers + 1) // 2, num_layers - 2)
     assert indices[0] < indices[1] < indices[2], f"tap 层号必须严格递增：{indices}"
     return indices
@@ -374,10 +353,7 @@ class Qwen3ForCausalLM(nn.Module):
         "up_proj": ("gate_up_proj", 1),
     }
 
-    def __init__(
-        self,
-        config: Qwen3Config
-    ) -> None:
+    def __init__(self, config: Qwen3Config) -> None:
         super().__init__()
         self.model = Qwen3Model(config)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)

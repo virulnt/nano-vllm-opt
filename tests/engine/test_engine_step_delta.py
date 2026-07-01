@@ -96,11 +96,8 @@ def test_abort_releases_blocks(engine_factory):
 @pytest.mark.optional
 @needs_model
 def test_speculative_step_deltas(engine_factory):
-    llm = engine_factory(LLM, MODEL, enforce_eager=True, speculative=True,
-                         num_speculative_tokens=4, max_model_len=512)
-    prompt = ("def add(a, b):\n    return a + b\n"
-              "def add(a, b):\n    return a + b\n"
-              "def add(a, b):\n    return")
+    llm = engine_factory(LLM, MODEL, enforce_eager=True, speculative=True, num_speculative_tokens=4, max_model_len=512)
+    prompt = "def add(a, b):\n    return a + b\ndef add(a, b):\n    return a + b\ndef add(a, b):\n    return"
     llm.add_request(prompt, SamplingParams(temperature=0.8, max_tokens=32, ignore_eos=True))
 
     total: list[int] = []

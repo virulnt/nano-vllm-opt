@@ -24,9 +24,6 @@
 #include <cmath>
 #include <cstdint>
 
-
-
-
 namespace nano_kv_cache {
 namespace {
 
@@ -42,18 +39,19 @@ constexpr int kFp8MaxPerWarpLane = 32;
 // warp 路径。max 与顺序无关，因此该映射保持 FP32 缩放页不变；FP8 payload 仍按既有 ULP
 // 契约判定，score_sum 则继续容忍浮点归约与 atomic 的次序差异。
 template <typename scalar_t, bool IsFirstLayer>
-__global__ void store_fp8_warp_kernel(
-    const scalar_t* __restrict__ key, const scalar_t* __restrict__ value, const int32_t* __restrict__ slots,
-    __nv_fp8_e4m3* __restrict__ k_cache, __nv_fp8_e4m3* __restrict__ v_cache, float* __restrict__ k_scales,
-    float* __restrict__ v_scales, float* __restrict__ score_sum, int kv_heads, int head_dim, int64_t stride_kt,
-    int64_t stride_kh, int64_t stride_vt, int64_t stride_vh, float qmin, float qmax,
-    float scale_min, float score_eps, bool has_score) {
+__global__ void store_fp8_warp_kernel(const scalar_t *__restrict__ key, const scalar_t *__restrict__ value,
+                                      const int32_t *__restrict__ slots, __nv_fp8_e4m3 *__restrict__ k_cache,
+                                      __nv_fp8_e4m3 *__restrict__ v_cache, float *__restrict__ k_scales,
+                                      float *__restrict__ v_scales, float *__restrict__ score_sum, int kv_heads,
+                                      int head_dim, int64_t stride_kt, int64_t stride_kh, int64_t stride_vt,
+                                      int64_t stride_vh, float qmin, float qmax, float scale_min, float score_eps,
+                                      bool has_score) {
     const int token = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
     const int32_t slot = slots[token];
     if (slot == -1) return;
     const int count = head_dim / kFp8WarpThreads;
-    const scalar_t* k_row = key + int64_t(token) * stride_kt + int64_t(head) * stride_kh;
-    const scalar_t* v_row = value + int64_t(token) * stride_vt + int64_t(head) * stride_vh;
+    const scalar_t *k_row = key + int64_t(token) * stride_kt + int64_t(head) * stride_kh;
+    const scalar_t *v_row = value + int64_t(token) * stride_vt + int64_t(head) * stride_vh;
     const int offset = lane * count;
     // (count,) 只前 count 项有效
     alignas(16) scalar_t k_values[kFp8MaxPerWarpLane], v_values[kFp8MaxPerWarpLane];
@@ -107,8 +105,10 @@ __global__ void store_fp8_warp_kernel(
 #pragma unroll
     for (int i = 0; i < kFp8MaxPerWarpLane; ++i) {
         if (i < count) {
-            const float k = k_invalid ? 0.f : fminf(fmaxf(__fdiv_rn(static_cast<float>(k_values[i]), k_scale), qmin), qmax);
-            const float v = v_invalid ? 0.f : fminf(fmaxf(__fdiv_rn(static_cast<float>(v_values[i]), v_scale), qmin), qmax);
+            const float k =
+                k_invalid ? 0.f : fminf(fmaxf(__fdiv_rn(static_cast<float>(k_values[i]), k_scale), qmin), qmax);
+            const float v =
+                v_invalid ? 0.f : fminf(fmaxf(__fdiv_rn(static_cast<float>(v_values[i]), v_scale), qmin), qmax);
             k_out[i] = __nv_fp8_e4m3(k);
             v_out[i] = __nv_fp8_e4m3(v);
         }
@@ -124,18 +124,19 @@ __global__ void store_fp8_warp_kernel(
 
 // 标量路径：为无法均分到 lane 的维度保留改造前的尾部安全映射。
 template <typename scalar_t, bool IsFirstLayer>
-__global__ void store_fp8_scalar_kernel(
-    const scalar_t* __restrict__ key, const scalar_t* __restrict__ value, const int32_t* __restrict__ slots,
-    __nv_fp8_e4m3* __restrict__ k_cache, __nv_fp8_e4m3* __restrict__ v_cache, float* __restrict__ k_scales,
-    float* __restrict__ v_scales, float* __restrict__ score_sum, int kv_heads, int head_dim, int64_t stride_kt,
-    int64_t stride_kh, int64_t stride_vt, int64_t stride_vh, float qmin, float qmax,
-    float scale_min, float score_eps, bool has_score) {
+__global__ void store_fp8_scalar_kernel(const scalar_t *__restrict__ key, const scalar_t *__restrict__ value,
+                                        const int32_t *__restrict__ slots, __nv_fp8_e4m3 *__restrict__ k_cache,
+                                        __nv_fp8_e4m3 *__restrict__ v_cache, float *__restrict__ k_scales,
+                                        float *__restrict__ v_scales, float *__restrict__ score_sum, int kv_heads,
+                                        int head_dim, int64_t stride_kt, int64_t stride_kh, int64_t stride_vt,
+                                        int64_t stride_vh, float qmin, float qmax, float scale_min, float score_eps,
+                                        bool has_score) {
     __shared__ float scratch[kMaxWarps];
     const int token = blockIdx.x, head = blockIdx.y;
     const int32_t slot = slots[token];
     if (slot == -1) return;
-    const scalar_t* k_row = key + int64_t(token) * stride_kt + int64_t(head) * stride_kh;
-    const scalar_t* v_row = value + int64_t(token) * stride_vt + int64_t(head) * stride_vh;
+    const scalar_t *k_row = key + int64_t(token) * stride_kt + int64_t(head) * stride_kh;
+    const scalar_t *v_row = value + int64_t(token) * stride_vt + int64_t(head) * stride_vh;
     float k_values[kFp8MaxPerThread], v_values[kFp8MaxPerThread];
     float k_amax = 0.f, v_amax = 0.f, k_sumsq = 0.f, v_sumsq = 0.f;
     int count = 0;
@@ -196,31 +197,35 @@ __global__ void store_fp8_scalar_kernel(
     }
 }
 
-void check_fp8(const at::Tensor& key, const at::Tensor& value, const at::Tensor& slots,
-               const at::Tensor& k_cache, const at::Tensor& v_cache, const at::Tensor& k_scales,
-               const at::Tensor& v_scales, double qmin, double qmax, double score_eps, double scale_min) {
+void check_fp8(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slots, const at::Tensor &k_cache,
+               const at::Tensor &v_cache, const at::Tensor &k_scales, const at::Tensor &v_scales, double qmin,
+               double qmax, double score_eps, double scale_min) {
     TORCH_CHECK(key.is_cuda() && value.is_cuda() && slots.is_cuda() && k_cache.is_cuda() && v_cache.is_cuda() &&
-                    k_scales.is_cuda() && v_scales.is_cuda(), "store_fp8 requires CUDA tensors");
+                    k_scales.is_cuda() && v_scales.is_cuda(),
+                "store_fp8 requires CUDA tensors");
     TORCH_CHECK(key.scalar_type() == at::kHalf || key.scalar_type() == at::kBFloat16,
                 "store_fp8 key/value must be fp16/bf16");
     TORCH_CHECK(value.scalar_type() == key.scalar_type() && key.sizes() == value.sizes() && key.dim() == 3,
                 "store_fp8 key/value must share [tokens,kv_heads,head_dim]");
     TORCH_CHECK(key.stride(2) == 1 && value.stride(2) == 1, "store_fp8 key/value last dimension must be contiguous");
     TORCH_CHECK(k_cache.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
-                    v_cache.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
-                    k_cache.sizes() == v_cache.sizes() && k_cache.dim() == 4 &&
-                    k_cache.size(2) == key.size(1) && k_cache.size(3) == key.size(2) &&
+                    v_cache.scalar_type() == c10::ScalarType::Float8_e4m3fn && k_cache.sizes() == v_cache.sizes() &&
+                    k_cache.dim() == 4 && k_cache.size(2) == key.size(1) && k_cache.size(3) == key.size(2) &&
                     k_cache.is_contiguous() && v_cache.is_contiguous(),
                 "store_fp8 cache must be contiguous E4M3FN [blocks,block,kv_heads,head_dim]");
     TORCH_CHECK(k_scales.scalar_type() == at::kFloat && v_scales.scalar_type() == at::kFloat &&
-                    k_scales.sizes() == k_cache.sizes().slice(0, 3) && v_scales.sizes() == k_cache.sizes().slice(0, 3) &&
-                    k_scales.is_contiguous() && v_scales.is_contiguous(), "store_fp8 scales must be contiguous float32 payload.shape[:-1]");
+                    k_scales.sizes() == k_cache.sizes().slice(0, 3) &&
+                    v_scales.sizes() == k_cache.sizes().slice(0, 3) && k_scales.is_contiguous() &&
+                    v_scales.is_contiguous(),
+                "store_fp8 scales must be contiguous float32 payload.shape[:-1]");
     TORCH_CHECK(slots.scalar_type() == at::kInt && slots.dim() == 1 && slots.numel() == key.size(0),
                 "store_fp8 slot_mapping must be int32 [tokens]");
-    TORCH_CHECK(std::isfinite(qmin) && std::isfinite(qmax) && qmin < qmax && std::isfinite(score_eps) && score_eps > 0 &&
-                    std::isfinite(scale_min) && scale_min > 0, "store_fp8 received invalid quantization constants");
+    TORCH_CHECK(std::isfinite(qmin) && std::isfinite(qmax) && qmin < qmax && std::isfinite(score_eps) &&
+                    score_eps > 0 && std::isfinite(scale_min) && scale_min > 0,
+                "store_fp8 received invalid quantization constants");
     TORCH_CHECK(key.device() == value.device() && key.device() == slots.device() && key.device() == k_cache.device() &&
-                    key.device() == v_cache.device() && key.device() == k_scales.device() && key.device() == v_scales.device(),
+                    key.device() == v_cache.device() && key.device() == k_scales.device() &&
+                    key.device() == v_scales.device(),
                 "store_fp8 requires one CUDA device");
 }
 
@@ -235,10 +240,10 @@ void check_fp8(const at::Tensor& key, const at::Tensor& value, const at::Tensor&
 ///     qmin/qmax/score_eps/scale_min 是由共享量化契约传入的有限 host 常量。
 /// \throws device、dtype、shape、stride、同卡或寄存器上限契约不合法时由 TORCH_CHECK 报错。
 /// launch 使用调用方当前 CUDA stream、没有 host 同步，且可被 CUDA graph 捕获。
-void store_fp8_cuda(const at::Tensor& key, const at::Tensor& value, const at::Tensor& slots,
-                    at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& k_scales, at::Tensor& v_scales,
-                    const c10::optional<at::Tensor>& score_sum, double qmin, double qmax,
-                    double score_eps, double scale_min, bool is_first_layer) {
+void store_fp8_cuda(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slots, at::Tensor &k_cache,
+                    at::Tensor &v_cache, at::Tensor &k_scales, at::Tensor &v_scales,
+                    const c10::optional<at::Tensor> &score_sum, double qmin, double qmax, double score_eps,
+                    double scale_min, bool is_first_layer) {
     const at::cuda::CUDAGuard guard(key.device());
     check_fp8(key, value, slots, k_cache, v_cache, k_scales, v_scales, qmin, qmax, score_eps, scale_min);
     TORCH_CHECK(key.size(2) <= kFp8Threads * kFp8MaxPerThread, "store_fp8 head_dim exceeds register limit");
@@ -252,49 +257,51 @@ void store_fp8_cuda(const at::Tensor& key, const at::Tensor& value, const at::Te
     }
     if (key.size(0) == 0) return;
     const auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_SWITCH(key.scalar_type(), "store_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-        const auto grid = dim3(key.size(0), key.size(1));
-        auto* k_payload = reinterpret_cast<__nv_fp8_e4m3*>(k_cache.data_ptr<c10::Float8_e4m3fn>());
-        auto* v_payload = reinterpret_cast<__nv_fp8_e4m3*>(v_cache.data_ptr<c10::Float8_e4m3fn>());
-        // 与 store_int8.cu 同一套推导：把所有会加进 lane 读/写地址的量按字节或起来，末尾
-        // 零位数即全 grid 公共的对齐位数；不满足级联所需宽度就整体改走 scalar kernel。
-        const int count = static_cast<int>(key.size(2)) / kFp8WarpThreads;
-        const auto elem = static_cast<uintptr_t>(sizeof(scalar_t));
-        const int load_bytes = lane_vector_bytes(
-            reinterpret_cast<uintptr_t>(key.data_ptr<scalar_t>()) |
-            reinterpret_cast<uintptr_t>(value.data_ptr<scalar_t>()) |
-            elem * static_cast<uintptr_t>(key.stride(0)) | elem * static_cast<uintptr_t>(key.stride(1)) |
-            elem * static_cast<uintptr_t>(value.stride(0)) | elem * static_cast<uintptr_t>(value.stride(1)) |
-            elem * static_cast<uintptr_t>(count));
-        const int store_bytes = lane_vector_bytes(
-            reinterpret_cast<uintptr_t>(k_payload) | reinterpret_cast<uintptr_t>(v_payload) |
-            static_cast<uintptr_t>(key.size(2)) | static_cast<uintptr_t>(count));
-        const bool use_warp_vector_path =
-            key.size(2) % kFp8WarpThreads == 0 && count >= 2 && (count & (count - 1)) == 0 &&
-            load_bytes >= lane_vector_required_bytes(count, static_cast<int>(sizeof(scalar_t))) &&
-            store_bytes >= lane_vector_required_bytes(count, 1);
-        auto launch_warp = [&](auto first_layer_tag) {
-            constexpr bool kIsFirstLayer = decltype(first_layer_tag)::value;
-            store_fp8_warp_kernel<scalar_t, kIsFirstLayer><<<grid, kFp8WarpThreads, 0, stream>>>(
-                key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slots.data_ptr<int32_t>(), k_payload, v_payload,
-                k_scales.data_ptr<float>(), v_scales.data_ptr<float>(), score_sum.has_value() ? score.data_ptr<float>() : nullptr,
-                key.size(1), key.size(2), key.stride(0), key.stride(1), value.stride(0), value.stride(1),
-                qmin, qmax, scale_min, score_eps, score_sum.has_value());
-        };
-        auto launch_scalar = [&](auto first_layer_tag) {
-            constexpr bool kIsFirstLayer = decltype(first_layer_tag)::value;
-            store_fp8_scalar_kernel<scalar_t, kIsFirstLayer><<<grid, kFp8Threads, 0, stream>>>(
-                key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slots.data_ptr<int32_t>(), k_payload, v_payload,
-                k_scales.data_ptr<float>(), v_scales.data_ptr<float>(), score_sum.has_value() ? score.data_ptr<float>() : nullptr,
-                key.size(1), key.size(2), key.stride(0), key.stride(1), value.stride(0), value.stride(1),
-                qmin, qmax, scale_min, score_eps, score_sum.has_value());
-        };
-        if (use_warp_vector_path) {
-            is_first_layer ? launch_warp(std::true_type{}) : launch_warp(std::false_type{});
-        } else {
-            is_first_layer ? launch_scalar(std::true_type{}) : launch_scalar(std::false_type{});
-        }
-    }));
+    AT_DISPATCH_SWITCH(
+        key.scalar_type(), "store_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+            const auto grid = dim3(key.size(0), key.size(1));
+            auto *k_payload = reinterpret_cast<__nv_fp8_e4m3 *>(k_cache.data_ptr<c10::Float8_e4m3fn>());
+            auto *v_payload = reinterpret_cast<__nv_fp8_e4m3 *>(v_cache.data_ptr<c10::Float8_e4m3fn>());
+            // 与 store_int8.cu 同一套推导：把所有会加进 lane 读/写地址的量按字节或起来，末尾
+            // 零位数即全 grid 公共的对齐位数；不满足级联所需宽度就整体改走 scalar kernel。
+            const int count = static_cast<int>(key.size(2)) / kFp8WarpThreads;
+            const auto elem = static_cast<uintptr_t>(sizeof(scalar_t));
+            const int load_bytes = lane_vector_bytes(
+                reinterpret_cast<uintptr_t>(key.data_ptr<scalar_t>()) |
+                reinterpret_cast<uintptr_t>(value.data_ptr<scalar_t>()) | elem * static_cast<uintptr_t>(key.stride(0)) |
+                elem * static_cast<uintptr_t>(key.stride(1)) | elem * static_cast<uintptr_t>(value.stride(0)) |
+                elem * static_cast<uintptr_t>(value.stride(1)) | elem * static_cast<uintptr_t>(count));
+            const int store_bytes =
+                lane_vector_bytes(reinterpret_cast<uintptr_t>(k_payload) | reinterpret_cast<uintptr_t>(v_payload) |
+                                  static_cast<uintptr_t>(key.size(2)) | static_cast<uintptr_t>(count));
+            const bool use_warp_vector_path =
+                key.size(2) % kFp8WarpThreads == 0 && count >= 2 && (count & (count - 1)) == 0 &&
+                load_bytes >= lane_vector_required_bytes(count, static_cast<int>(sizeof(scalar_t))) &&
+                store_bytes >= lane_vector_required_bytes(count, 1);
+            auto launch_warp = [&](auto first_layer_tag) {
+                constexpr bool kIsFirstLayer = decltype(first_layer_tag)::value;
+                store_fp8_warp_kernel<scalar_t, kIsFirstLayer><<<grid, kFp8WarpThreads, 0, stream>>>(
+                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slots.data_ptr<int32_t>(), k_payload,
+                    v_payload, k_scales.data_ptr<float>(), v_scales.data_ptr<float>(),
+                    score_sum.has_value() ? score.data_ptr<float>() : nullptr, key.size(1), key.size(2), key.stride(0),
+                    key.stride(1), value.stride(0), value.stride(1), qmin, qmax, scale_min, score_eps,
+                    score_sum.has_value());
+            };
+            auto launch_scalar = [&](auto first_layer_tag) {
+                constexpr bool kIsFirstLayer = decltype(first_layer_tag)::value;
+                store_fp8_scalar_kernel<scalar_t, kIsFirstLayer><<<grid, kFp8Threads, 0, stream>>>(
+                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slots.data_ptr<int32_t>(), k_payload,
+                    v_payload, k_scales.data_ptr<float>(), v_scales.data_ptr<float>(),
+                    score_sum.has_value() ? score.data_ptr<float>() : nullptr, key.size(1), key.size(2), key.stride(0),
+                    key.stride(1), value.stride(0), value.stride(1), qmin, qmax, scale_min, score_eps,
+                    score_sum.has_value());
+            };
+            if (use_warp_vector_path) {
+                is_first_layer ? launch_warp(std::true_type{}) : launch_warp(std::false_type{});
+            } else {
+                is_first_layer ? launch_scalar(std::true_type{}) : launch_scalar(std::false_type{});
+            }
+        }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

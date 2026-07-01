@@ -15,20 +15,20 @@ def test_cross_sequence_hit_borrows_continuation_from_other_sequence():
 
 def test_prefers_longer_context_over_shorter():
     corpus = SharedNgramCorpus(k=1, ngram_max=3, ngram_min=2, max_entries=100)
-    corpus.record([7, 8, 9, 200])   # 记 3-gram [7,8,9]->200（同时记 2-gram [8,9]->200）
-    corpus.record([8, 9, 100])      # 单独的 2-gram 场景把 [8,9] 覆盖成 100，3-gram 不受影响
+    corpus.record([7, 8, 9, 200])  # 记 3-gram [7,8,9]->200（同时记 2-gram [8,9]->200）
+    corpus.record([8, 9, 100])  # 单独的 2-gram 场景把 [8,9] 覆盖成 100，3-gram 不受影响
     # 查询后缀同时匹配 3-gram [7,8,9] 和已被覆盖的 2-gram [8,9]；应优先取未被覆盖的 3-gram
     assert corpus.lookup([0, 7, 8, 9]) == [200]
 
 
 def test_bounded_size_evicts_oldest_when_over_capacity():
     corpus = SharedNgramCorpus(k=1, ngram_max=2, ngram_min=2, max_entries=2)
-    corpus.record([1, 2, 100])   # 上下文 (1,2)
-    corpus.record([3, 4, 200])   # 上下文 (3,4)；表大小=2，达到上限
-    corpus.record([5, 6, 300])   # 上下文 (5,6)；插入第 3 个，应淘汰最旧的 (1,2)
+    corpus.record([1, 2, 100])  # 上下文 (1,2)
+    corpus.record([3, 4, 200])  # 上下文 (3,4)；表大小=2，达到上限
+    corpus.record([5, 6, 300])  # 上下文 (5,6)；插入第 3 个，应淘汰最旧的 (1,2)
     assert len(corpus) <= 2
-    assert corpus.lookup([1, 2]) == []       # 被淘汰
-    assert corpus.lookup([5, 6]) == [300]    # 最新的还在
+    assert corpus.lookup([1, 2]) == []  # 被淘汰
+    assert corpus.lookup([5, 6]) == [300]  # 最新的还在
 
 
 def test_no_match_returns_empty():
@@ -45,8 +45,8 @@ def test_continuation_capped_at_k():
 
 def test_most_recent_record_overwrites_earlier_continuation():
     corpus = SharedNgramCorpus(k=1, ngram_max=2, ngram_min=2, max_entries=100)
-    corpus.record([1, 2, 7])   # [1,2] -> 7
-    corpus.record([1, 2, 8])   # 同一上下文再次出现，延续换成 8，应覆盖
+    corpus.record([1, 2, 7])  # [1,2] -> 7
+    corpus.record([1, 2, 8])  # 同一上下文再次出现，延续换成 8，应覆盖
     assert corpus.lookup([1, 2]) == [8]
 
 
@@ -57,5 +57,5 @@ def test_record_only_scans_bounded_tail_window():
     corpus = SharedNgramCorpus(k=1, ngram_max=2, ngram_min=2, max_entries=100, window=10)
     long_history = [5, 6, 999] + [0] * 50 + [7, 8, 888]
     corpus.record(long_history)
-    assert corpus.lookup([7, 8]) == [888]   # 尾部窗口内，登记
-    assert corpus.lookup([5, 6]) == []      # 超出窗口，不登记
+    assert corpus.lookup([7, 8]) == [888]  # 尾部窗口内，登记
+    assert corpus.lookup([5, 6]) == []  # 超出窗口，不登记

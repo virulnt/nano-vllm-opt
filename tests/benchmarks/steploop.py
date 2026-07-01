@@ -26,8 +26,8 @@ class SeqLatency:
     """单条序列的延迟与前缀命中观测。"""
 
     seq_id: int
-    ttft_s: float | None                # 首字延迟；序列未产出任何 token 时为 None
-    tpot_mean_s: float | None           # 逐 token 延迟均值；输出 ≤1 token 时为 None
+    ttft_s: float | None  # 首字延迟；序列未产出任何 token 时为 None
+    tpot_mean_s: float | None  # 逐 token 延迟均值；输出 ≤1 token 时为 None
     tpot_p50_s: float | None
     tpot_p99_s: float | None
     # 稳态逐 token 延迟：只统计「全部序列都已出首字」之后、且本步没有混入
@@ -40,7 +40,7 @@ class SeqLatency:
     tpot_steady_mean_s: float | None
     tpot_steady_p99_s: float | None
     num_output_tokens: int
-    num_cached_tokens: int              # 前缀命中的 prompt token 数
+    num_cached_tokens: int  # 前缀命中的 prompt token 数
     finish_reason: str | None
 
 
@@ -56,10 +56,7 @@ class RunLatency:
         """跨序列聚合；空值序列不参与对应指标的平均。"""
         ttfts = [s.ttft_s for s in self.seqs if s.ttft_s is not None]
         tpots = [s.tpot_mean_s for s in self.seqs if s.tpot_mean_s is not None]
-        steady = [
-            s.tpot_steady_mean_s for s in self.seqs
-            if s.tpot_steady_mean_s is not None
-        ]
+        steady = [s.tpot_steady_mean_s for s in self.seqs if s.tpot_steady_mean_s is not None]
         output_tokens = sum(s.num_output_tokens for s in self.seqs)
         return {
             "num_seqs": len(self.seqs),
@@ -76,8 +73,7 @@ class RunLatency:
             "tpot_p99_s": percentile(tpots, 99),
             "tpot_steady_mean_s": sum(steady) / len(steady) if steady else None,
             "tpot_steady_p99_s": percentile(
-                [s.tpot_steady_p99_s for s in self.seqs
-                 if s.tpot_steady_p99_s is not None], 99
+                [s.tpot_steady_p99_s for s in self.seqs if s.tpot_steady_p99_s is not None], 99
             ),
             "cached_tokens": sum(s.num_cached_tokens for s in self.seqs),
         }
@@ -98,14 +94,23 @@ class SeqRecorder:
     一次性提交场景统一使用这套时间戳归属口径，避免 TTFT/ITL 的统计漂移。
     """
 
-    __slots__ = ("seq_id", "submit_t", "mark_t", "last_token_t", "first_token_t",
-                 "ttft", "intervals", "num_tokens", "num_cached_tokens",
-                 "finish_reason")
+    __slots__ = (
+        "seq_id",
+        "submit_t",
+        "mark_t",
+        "last_token_t",
+        "first_token_t",
+        "ttft",
+        "intervals",
+        "num_tokens",
+        "num_cached_tokens",
+        "finish_reason",
+    )
 
     def __init__(self, seq_id: int, submit_t: float):
         self.seq_id = seq_id
         self.submit_t = submit_t
-        self.mark_t = submit_t          # 上一次记账时刻（首次为提交时刻）
+        self.mark_t = submit_t  # 上一次记账时刻（首次为提交时刻）
         self.last_token_t: float | None = None
         self.first_token_t: float | None = None
         self.ttft: float | None = None
@@ -142,9 +147,9 @@ class SeqRecorder:
     def finalize(self, steady_from: float | None) -> SeqLatency:
         deltas = [dt for _, dt, _ in self.intervals]
         steady = (
-            [dt for token_t, dt, contaminated in self.intervals
-             if token_t >= steady_from and not contaminated]
-            if steady_from is not None else []
+            [dt for token_t, dt, contaminated in self.intervals if token_t >= steady_from and not contaminated]
+            if steady_from is not None
+            else []
         )
         return SeqLatency(
             seq_id=self.seq_id,
@@ -223,9 +228,7 @@ def warmup_shapes(engine, sampling_params_factory, prompt_len: int, max_batch: i
     """
     # 预填充侧：用与真实 prompt 等长的一条，覆盖 M = prompt_len；
     # max_tokens=2 顺带覆盖解码 M=1。
-    engine.generate(
-        [[7] * max(1, prompt_len)], [sampling_params_factory(2)], use_tqdm=False
-    )
+    engine.generate([[7] * max(1, prompt_len)], [sampling_params_factory(2)], use_tqdm=False)
     # 解码侧：让 k 条序列同时在跑，覆盖 M=k。
     for k in range(2, max_batch + 1):
         engine.generate(

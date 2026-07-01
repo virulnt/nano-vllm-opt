@@ -28,49 +28,42 @@ static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
 // RMSNorm(+residual) 融合 FP8 量化：一个 block 处理一行，行数据顺 shared memory
 // 周转；量化尾段调用 fp8_scale / quantize_fp8，输出 payload 为 __nv_fp8_e4m3。
 template <typename scalar_t, bool kVectorized>
-__global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
-                                         const scalar_t* __restrict__ weight,
-                                         const scalar_t* __restrict__ residual,
-                                         scalar_t* __restrict__ residual_out,
-                                         __nv_fp8_e4m3* __restrict__ q, float* __restrict__ scale,
-                                         int k, float eps, int64_t stride_x, int64_t stride_res,
-                                         int64_t stride_res_out, int64_t stride_q,
+__global__ void rmsnorm_quant_fp8_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ weight,
+                                         const scalar_t *__restrict__ residual, scalar_t *__restrict__ residual_out,
+                                         __nv_fp8_e4m3 *__restrict__ q, float *__restrict__ scale, int k, float eps,
+                                         int64_t stride_x, int64_t stride_res, int64_t stride_res_out, int64_t stride_q,
                                          bool has_residual) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    float* row = reinterpret_cast<float*>(smem_raw);
-    float* scratch = row + k;
-    float4* row_vec = reinterpret_cast<float4*>(row);
+    float *row = reinterpret_cast<float *>(smem_raw);
+    float *scratch = row + k;
+    float4 *row_vec = reinterpret_cast<float4 *>(row);
 
     const int m = blockIdx.x;
-    const scalar_t* x_row = x + static_cast<int64_t>(m) * stride_x;
+    const scalar_t *x_row = x + static_cast<int64_t>(m) * stride_x;
 
     // 阶段 1: 读 x(+residual)，算 sum(x^2)，把 residual_out 写回全局。
     float sumsq = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* x_vec = reinterpret_cast<const uint4*>(x_row);
-        const uint4* res_vec =
-            has_residual
-                ? reinterpret_cast<const uint4*>(residual + static_cast<int64_t>(m) * stride_res)
-                : nullptr;
-        uint4* res_out_vec =
-            has_residual
-                ? reinterpret_cast<uint4*>(residual_out + static_cast<int64_t>(m) * stride_res_out)
-                : nullptr;
+        const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
+        const uint4 *res_vec =
+            has_residual ? reinterpret_cast<const uint4 *>(residual + static_cast<int64_t>(m) * stride_res) : nullptr;
+        uint4 *res_out_vec =
+            has_residual ? reinterpret_cast<uint4 *>(residual_out + static_cast<int64_t>(m) * stride_res_out) : nullptr;
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 x_packed = x_vec[i];
-            const scalar_t* x_vals = reinterpret_cast<const scalar_t*>(&x_packed);
+            const scalar_t *x_vals = reinterpret_cast<const scalar_t *>(&x_packed);
             float vals[kVec];
             if (has_residual) {
                 const uint4 res_packed = res_vec[i];
-                const scalar_t* res_vals = reinterpret_cast<const scalar_t*>(&res_packed);
+                const scalar_t *res_vals = reinterpret_cast<const scalar_t *>(&res_packed);
                 __align__(16) scalar_t out_vals[kVec];
 #pragma unroll
                 for (int j = 0; j < kVec; ++j) {
                     vals[j] = static_cast<float>(x_vals[j]) + static_cast<float>(res_vals[j]);
                     out_vals[j] = static_cast<scalar_t>(vals[j]);
                 }
-                res_out_vec[i] = *reinterpret_cast<const uint4*>(out_vals);
+                res_out_vec[i] = *reinterpret_cast<const uint4 *>(out_vals);
             } else {
 #pragma unroll
                 for (int j = 0; j < kVec; ++j) {
@@ -89,8 +82,7 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
             float value = static_cast<float>(x_row[i]);
             if (has_residual) {
                 value += static_cast<float>(residual[static_cast<int64_t>(m) * stride_res + i]);
-                residual_out[static_cast<int64_t>(m) * stride_res_out + i] =
-                    static_cast<scalar_t>(value);
+                residual_out[static_cast<int64_t>(m) * stride_res_out + i] = static_cast<scalar_t>(value);
             }
             row[i] = value;
             sumsq += value * value;
@@ -106,17 +98,16 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
     float absmax = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* w_vec = reinterpret_cast<const uint4*>(weight);
+        const uint4 *w_vec = reinterpret_cast<const uint4 *>(weight);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 w_packed = w_vec[i];
-            const scalar_t* w_vals = reinterpret_cast<const scalar_t*>(&w_packed);
+            const scalar_t *w_vals = reinterpret_cast<const scalar_t *>(&w_packed);
             const float4 lo = row_vec[2 * i];
             const float4 hi = row_vec[2 * i + 1];
             float vals[kVec] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
-                const scalar_t y =
-                    static_cast<scalar_t>(vals[j] * inv_rms * static_cast<float>(w_vals[j]));
+                const scalar_t y = static_cast<scalar_t>(vals[j] * inv_rms * static_cast<float>(w_vals[j]));
                 vals[j] = static_cast<float>(y);
                 absmax = fmaxf(absmax, fabsf(vals[j]));
             }
@@ -125,8 +116,7 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
-            const scalar_t y =
-                static_cast<scalar_t>(row[i] * inv_rms * static_cast<float>(weight[i]));
+            const scalar_t y = static_cast<scalar_t>(row[i] * inv_rms * static_cast<float>(weight[i]));
             const float y_f32 = static_cast<float>(y);
             row[i] = y_f32;
             absmax = fmaxf(absmax, fabsf(y_f32));
@@ -143,10 +133,10 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
 
     // 阶段 3: 量化写回。除法只做一次，其余乘倒数，与 Triton 同口径。
     const float inv_scale = 1.0f / row_scale;
-    __nv_fp8_e4m3* q_row = q + static_cast<int64_t>(m) * stride_q;
+    __nv_fp8_e4m3 *q_row = q + static_cast<int64_t>(m) * stride_q;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        uint2* q_vec = reinterpret_cast<uint2*>(q_row);
+        uint2 *q_vec = reinterpret_cast<uint2 *>(q_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const float4 lo = row_vec[2 * i];
             const float4 hi = row_vec[2 * i + 1];
@@ -156,7 +146,7 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
             for (int j = 0; j < kVec; ++j) {
                 out[j] = quantize_fp8(vals[j], inv_scale);
             }
-            q_vec[i] = *reinterpret_cast<const uint2*>(out);
+            q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
@@ -168,32 +158,30 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t* __restrict__ x,
 // SiLU-and-Mul 融合 FP8 量化：一个 block 处理一行；y 以模型 dtype 缓存进
 // shared memory——量化本就要求先舍回 dtype 再取 absmax，缓存不引入精度损失。
 template <typename scalar_t, bool kVectorized>
-__global__ void silu_mul_quant_fp8_kernel(const scalar_t* __restrict__ x,
-                                          __nv_fp8_e4m3* __restrict__ q,
-                                          float* __restrict__ scale, int k, int64_t stride_x,
-                                          int64_t stride_q) {
+__global__ void silu_mul_quant_fp8_kernel(const scalar_t *__restrict__ x, __nv_fp8_e4m3 *__restrict__ q,
+                                          float *__restrict__ scale, int k, int64_t stride_x, int64_t stride_q) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    scalar_t* y_row = reinterpret_cast<scalar_t*>(smem_raw);
+    scalar_t *y_row = reinterpret_cast<scalar_t *>(smem_raw);
     // k 为奇数时 y 占的字节数不是 4 的倍数，向上取整到 float 边界，否则 block_reduce
     // 会对未对齐地址做 32 位访问。
-    float* scratch = reinterpret_cast<float*>(
-        smem_raw + ((static_cast<size_t>(k) * sizeof(scalar_t) + 3) & ~size_t(3)));
+    float *scratch =
+        reinterpret_cast<float *>(smem_raw + ((static_cast<size_t>(k) * sizeof(scalar_t) + 3) & ~size_t(3)));
 
     const int m = blockIdx.x;
-    const scalar_t* row = x + static_cast<int64_t>(m) * stride_x;
+    const scalar_t *row = x + static_cast<int64_t>(m) * stride_x;
 
     // 阶段 1: 算 y = silu(gate) * up 并求 absmax。
     float absmax = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* gate_vec = reinterpret_cast<const uint4*>(row);
-        const uint4* up_vec = reinterpret_cast<const uint4*>(row + k);
-        uint4* y_vec = reinterpret_cast<uint4*>(y_row);
+        const uint4 *gate_vec = reinterpret_cast<const uint4 *>(row);
+        const uint4 *up_vec = reinterpret_cast<const uint4 *>(row + k);
+        uint4 *y_vec = reinterpret_cast<uint4 *>(y_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 gate_packed = gate_vec[i];
             const uint4 up_packed = up_vec[i];
-            const scalar_t* gate_vals = reinterpret_cast<const scalar_t*>(&gate_packed);
-            const scalar_t* up_vals = reinterpret_cast<const scalar_t*>(&up_packed);
+            const scalar_t *gate_vals = reinterpret_cast<const scalar_t *>(&gate_packed);
+            const scalar_t *up_vals = reinterpret_cast<const scalar_t *>(&up_packed);
             __align__(16) scalar_t y_vals[kVec];
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
@@ -202,7 +190,7 @@ __global__ void silu_mul_quant_fp8_kernel(const scalar_t* __restrict__ x,
                 y_vals[j] = static_cast<scalar_t>(gate / (1.0f + expf(-gate)) * up);
                 absmax = fmaxf(absmax, fabsf(static_cast<float>(y_vals[j])));
             }
-            y_vec[i] = *reinterpret_cast<const uint4*>(y_vals);
+            y_vec[i] = *reinterpret_cast<const uint4 *>(y_vals);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
@@ -224,20 +212,20 @@ __global__ void silu_mul_quant_fp8_kernel(const scalar_t* __restrict__ x,
 
     // 阶段 2: 量化。读回的 y 已是 dtype，直接乘倒数。
     const float inv_scale = 1.0f / row_scale;
-    __nv_fp8_e4m3* q_row = q + static_cast<int64_t>(m) * stride_q;
+    __nv_fp8_e4m3 *q_row = q + static_cast<int64_t>(m) * stride_q;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* y_vec = reinterpret_cast<const uint4*>(y_row);
-        uint2* q_vec = reinterpret_cast<uint2*>(q_row);
+        const uint4 *y_vec = reinterpret_cast<const uint4 *>(y_row);
+        uint2 *q_vec = reinterpret_cast<uint2 *>(q_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 packed = y_vec[i];
-            const scalar_t* vals = reinterpret_cast<const scalar_t*>(&packed);
+            const scalar_t *vals = reinterpret_cast<const scalar_t *>(&packed);
             __align__(8) __nv_fp8_e4m3 out[kVec];
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
                 out[j] = quantize_fp8(static_cast<float>(vals[j]), inv_scale);
             }
-            q_vec[i] = *reinterpret_cast<const uint2*>(out);
+            q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
@@ -246,16 +234,14 @@ __global__ void silu_mul_quant_fp8_kernel(const scalar_t* __restrict__ x,
     }
 }
 
-void check_smem(size_t smem, at::DeviceIndex device, const char* what, int k) {
+void check_smem(size_t smem, at::DeviceIndex device, const char *what, int k) {
     int max_smem = 0;
-    C10_CUDA_CHECK(
-        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "operators.fused_quant.cuda ", what,
-                " needs ", smem, " bytes of shared memory for K=", k, " but the device allows ",
-                max_smem);
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "operators.fused_quant.cuda ", what, " needs ", smem,
+                " bytes of shared memory for K=", k, " but the device allows ", max_smem);
 }
 
-} // namespace
+}  // namespace
 
 /// \brief RMSNorm(+residual add) 融合 per-token 对称 FP8 E4M3 量化。
 /// \param x [..., K] FP16/BF16 CUDA tensor，最后一维必须连续。
@@ -267,9 +253,8 @@ void check_smem(size_t smem, at::DeviceIndex device, const char* what, int k) {
 ///
 /// 走调用方的当前 CUDA stream，无 host 同步，可被 CUDA graph 捕获。K 过大导致
 /// shared memory 需求超过设备上限时显式报错，不静默换成重读全局的实现。
-std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor& x, const at::Tensor& weight,
-                                                   double eps,
-                                                   const std::optional<at::Tensor>& residual) {
+std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
+                                                   const std::optional<at::Tensor> &residual) {
     const at::cuda::CUDAGuard guard(x.device());
     TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
     TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
@@ -288,7 +273,7 @@ std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor& x, const at
     at::Tensor residual_2d;
     const bool has_residual = residual.has_value();
     if (has_residual) {
-        const auto& res = residual.value();
+        const auto &res = residual.value();
         TORCH_CHECK(res.sizes() == x.sizes(), "residual must have the same shape as x");
         TORCH_CHECK(res.scalar_type() == x.scalar_type(), "residual dtype must match x");
         TORCH_CHECK(res.stride(-1) == 1, "residual must have a contiguous last dimension");
@@ -308,41 +293,34 @@ std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor& x, const at
 
         auto stream = at::cuda::getCurrentCUDAStream();
         AT_DISPATCH_SWITCH(
-            x.scalar_type(), "rmsnorm_quantized_fp8_cuda",
-            AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                const scalar_t* x_ptr = x_2d.data_ptr<scalar_t>();
-                const scalar_t* w_ptr = weight.data_ptr<scalar_t>();
-                const scalar_t* res_ptr = has_residual ? residual_2d.data_ptr<scalar_t>() : nullptr;
-                scalar_t* res_out_ptr =
-                    has_residual ? residual_out_2d.data_ptr<scalar_t>() : nullptr;
-                auto* q_ptr = reinterpret_cast<__nv_fp8_e4m3*>(q.data_ptr<c10::Float8_e4m3fn>());
+            x.scalar_type(), "rmsnorm_quantized_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                const scalar_t *x_ptr = x_2d.data_ptr<scalar_t>();
+                const scalar_t *w_ptr = weight.data_ptr<scalar_t>();
+                const scalar_t *res_ptr = has_residual ? residual_2d.data_ptr<scalar_t>() : nullptr;
+                scalar_t *res_out_ptr = has_residual ? residual_out_2d.data_ptr<scalar_t>() : nullptr;
+                auto *q_ptr = reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>());
                 const int64_t stride_x = x_2d.stride(0);
                 const int64_t stride_res = has_residual ? residual_2d.stride(0) : 0;
                 const int64_t stride_res_out = has_residual ? residual_out_2d.stride(0) : 0;
                 const int64_t stride_q = q.stride(0);
-                const bool vectorized =
-                    (k % kVec == 0) && (stride_x % kVec == 0) && (stride_q % kVec == 0) &&
-                    is_aligned(x_ptr, 16) && is_aligned(w_ptr, 16) && is_aligned(q_ptr, 8) &&
-                    (!has_residual || ((stride_res % kVec == 0) && (stride_res_out % kVec == 0) &&
-                                       is_aligned(res_ptr, 16) && is_aligned(res_out_ptr, 16)));
+                const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) && (stride_q % kVec == 0) &&
+                                        is_aligned(x_ptr, 16) && is_aligned(w_ptr, 16) && is_aligned(q_ptr, 8) &&
+                                        (!has_residual || ((stride_res % kVec == 0) && (stride_res_out % kVec == 0) &&
+                                                           is_aligned(res_ptr, 16) && is_aligned(res_out_ptr, 16)));
                 if (vectorized) {
                     auto kernel = rmsnorm_quant_fp8_kernel<scalar_t, true>;
-                    C10_CUDA_CHECK(cudaFuncSetAttribute(
-                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(smem)));
+                    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                        static_cast<int>(smem)));
                     kernel<<<static_cast<int>(m), kThreadsFp8, smem, stream>>>(
-                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k,
-                        static_cast<float>(eps), stride_x, stride_res, stride_res_out, stride_q,
-                        has_residual);
+                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k, static_cast<float>(eps),
+                        stride_x, stride_res, stride_res_out, stride_q, has_residual);
                 } else {
                     auto kernel = rmsnorm_quant_fp8_kernel<scalar_t, false>;
-                    C10_CUDA_CHECK(cudaFuncSetAttribute(
-                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(smem)));
+                    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                        static_cast<int>(smem)));
                     kernel<<<static_cast<int>(m), kThreadsFp8, smem, stream>>>(
-                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k,
-                        static_cast<float>(eps), stride_x, stride_res, stride_res_out, stride_q,
-                        has_residual);
+                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k, static_cast<float>(eps),
+                        stride_x, stride_res, stride_res_out, stride_q, has_residual);
                 }
             }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -365,7 +343,7 @@ std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor& x, const at
 /// \return {q, scale}：q 为 [..., K] float8_e4m3fn，scale 为 float32、形状 x.shape[:-1]。
 ///
 /// 走调用方的当前 CUDA stream，无 host 同步，可被 CUDA graph 捕获。
-std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor& x) {
+std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor &x) {
     const at::cuda::CUDAGuard guard(x.device());
     TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
     TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
@@ -382,36 +360,31 @@ std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor& x) {
     auto scale = at::empty({m}, x.options().dtype(at::kFloat));
 
     if (m > 0) {
-        const size_t smem =
-            ((static_cast<size_t>(k) * x.element_size() + 3) & ~size_t(3)) + kMaxWarps * sizeof(float);
+        const size_t smem = ((static_cast<size_t>(k) * x.element_size() + 3) & ~size_t(3)) + kMaxWarps * sizeof(float);
         check_smem(smem, x.device().index(), "silu_and_mul fp8", k);
 
         auto stream = at::cuda::getCurrentCUDAStream();
         AT_DISPATCH_SWITCH(
-            x.scalar_type(), "silu_and_mul_quantized_fp8_cuda",
-            AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                const scalar_t* x_ptr = x_2d.data_ptr<scalar_t>();
-                auto* q_ptr = reinterpret_cast<__nv_fp8_e4m3*>(q.data_ptr<c10::Float8_e4m3fn>());
+            x.scalar_type(), "silu_and_mul_quantized_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                const scalar_t *x_ptr = x_2d.data_ptr<scalar_t>();
+                auto *q_ptr = reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>());
                 const int64_t stride_x = x_2d.stride(0);
                 const int64_t stride_q = q.stride(0);
                 // k % kVec == 0 同时保证了行内 up 段起点 `row + k` 的 16 字节对齐。
-                const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) &&
-                                        (stride_q % kVec == 0) && is_aligned(x_ptr, 16) &&
-                                        is_aligned(q_ptr, 8);
+                const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) && (stride_q % kVec == 0) &&
+                                        is_aligned(x_ptr, 16) && is_aligned(q_ptr, 8);
                 if (vectorized) {
                     auto kernel = silu_mul_quant_fp8_kernel<scalar_t, true>;
-                    C10_CUDA_CHECK(cudaFuncSetAttribute(
-                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(smem)));
-                    kernel<<<static_cast<int>(m), kThreadsFp8, smem, stream>>>(
-                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
+                    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                        static_cast<int>(smem)));
+                    kernel<<<static_cast<int>(m), kThreadsFp8, smem, stream>>>(x_ptr, q_ptr, scale.data_ptr<float>(), k,
+                                                                               stride_x, stride_q);
                 } else {
                     auto kernel = silu_mul_quant_fp8_kernel<scalar_t, false>;
-                    C10_CUDA_CHECK(cudaFuncSetAttribute(
-                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(smem)));
-                    kernel<<<static_cast<int>(m), kThreadsFp8, smem, stream>>>(
-                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
+                    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                        static_cast<int>(smem)));
+                    kernel<<<static_cast<int>(m), kThreadsFp8, smem, stream>>>(x_ptr, q_ptr, scale.data_ptr<float>(), k,
+                                                                               stride_x, stride_q);
                 }
             }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -424,4 +397,4 @@ std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor& x) {
     return {q.reshape(q_shape), scale.reshape(scale_shape)};
 }
 
-} // namespace nano_fused_quant
+}  // namespace nano_fused_quant

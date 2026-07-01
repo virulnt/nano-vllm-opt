@@ -30,25 +30,19 @@ def greedy_reference(draft, scores):
 def test_greedy_verification_matches_reference_for_first_rejection():
     scores = torch.tensor([[0.1, 0.6, 0.3], [0.8, 0.1, 0.1], [0.2, 0.3, 0.5]])
     draft = [0, 2]
-    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(
-        draft, scores
-    )
+    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(draft, scores)
 
 
 def test_greedy_verification_matches_reference_for_partial_match():
     scores = torch.tensor([[0.1, 0.8, 0.1], [0.1, 0.2, 0.7], [0.6, 0.2, 0.2]])
     draft = [1, 0]
-    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(
-        draft, scores
-    )
+    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(draft, scores)
 
 
 def test_greedy_verification_matches_reference_for_all_matches():
     scores = torch.tensor([[0.1, 0.8, 0.1], [0.2, 0.1, 0.7], [0.6, 0.2, 0.2]])
     draft = [1, 2]
-    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(
-        draft, scores
-    )
+    assert rejection_verify(draft, scores, S, temperature=0) == greedy_reference(draft, scores)
 
 
 def test_all_accepted_appends_bonus():

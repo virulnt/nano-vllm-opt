@@ -5,6 +5,7 @@
 逐元素比较触发设备到主机同步；`Context.max_seqlen_k` 因此变成 0 维张量，沿路径
 一路把张量比较、`math.ceil` 等主机运算污染成隐式同步点。
 """
+
 import os
 import sys
 from pathlib import Path
@@ -37,9 +38,7 @@ def test_decode_max_seqlen_k_is_host_int(engine_factory):
     llm.step()  # prefill
     llm.step()  # decode：prepare_decode 在这一步写 context
     ctx = get_context()
-    assert isinstance(ctx.max_seqlen_k, int), (
-        f"max_seqlen_k 应为主机侧 int，实际 {type(ctx.max_seqlen_k)}"
-    )
+    assert isinstance(ctx.max_seqlen_k, int), f"max_seqlen_k 应为主机侧 int，实际 {type(ctx.max_seqlen_k)}"
 
 
 @pytest.mark.gpu

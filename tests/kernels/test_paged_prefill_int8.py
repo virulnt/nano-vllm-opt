@@ -27,8 +27,7 @@ def _cumulative(lengths):
     return prefix
 
 
-def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype,
-                block_size=256):
+def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype, block_size=256):
     """构造分页 INT8 KV、block table 与 varlen q。
 
     context_lens 为每序列 cached+new 的全量长度，query_lens 仅新 token；
@@ -39,27 +38,15 @@ def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dt
     max_blocks = max((c + block_size - 1) // block_size for c in context_lens)
     total_blocks = len(context_lens) * max_blocks + 5
     torch.manual_seed(sum(context_lens) + sum(query_lens) + head_dim)
-    fp_k = torch.randn(
-        total_blocks, block_size, num_kv_heads, head_dim, dtype=dtype, device="cuda"
-    )
+    fp_k = torch.randn(total_blocks, block_size, num_kv_heads, head_dim, dtype=dtype, device="cuda")
     fp_v = torch.randn_like(fp_k)
     k_cache, k_scales = quantize_symmetric_int8(fp_k)
     v_cache, v_scales = quantize_symmetric_int8(fp_v)
     permutation = torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
-    block_tables = (
-        permutation[: len(context_lens) * max_blocks]
-        .reshape(len(context_lens), max_blocks)
-        .contiguous()
-    )
-    q = torch.randn(
-        sum(query_lens), num_q_heads, head_dim, dtype=dtype, device="cuda"
-    )
-    cu_seqlens_q = torch.tensor(
-        _cumulative(query_lens), dtype=torch.int32, device="cuda"
-    )
-    cu_seqlens_k = torch.tensor(
-        _cumulative(context_lens), dtype=torch.int32, device="cuda"
-    )
+    block_tables = permutation[: len(context_lens) * max_blocks].reshape(len(context_lens), max_blocks).contiguous()
+    q = torch.randn(sum(query_lens), num_q_heads, head_dim, dtype=dtype, device="cuda")
+    cu_seqlens_q = torch.tensor(_cumulative(query_lens), dtype=torch.int32, device="cuda")
+    cu_seqlens_k = torch.tensor(_cumulative(context_lens), dtype=torch.int32, device="cuda")
     max_seqlen_q = max(query_lens)
     return (
         q,
@@ -85,16 +72,10 @@ def _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dt
         ([700], [1], 8, 2, 64),  # 单新 token 的 chunked 尾段
     ],
 )
-def test_paged_prefill_int8_matches_reference(
-    dtype, context_lens, query_lens, num_q_heads, num_kv_heads, head_dim
-):
-    case = _make_case(
-        context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype
-    )
+def test_paged_prefill_int8_matches_reference(dtype, context_lens, query_lens, num_q_heads, num_kv_heads, head_dim):
+    case = _make_case(context_lens, query_lens, num_q_heads, num_kv_heads, head_dim, dtype)
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
-    expected = paged_prefill_attention_int8_reference(
-        q, kc, vc, ks, vs, block_tables, cu_q, cu_k
-    )
+    expected = paged_prefill_attention_int8_reference(q, kc, vc, ks, vs, block_tables, cu_q, cu_k)
 
     actual = paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
@@ -116,9 +97,7 @@ def test_paged_prefill_int8_non_aligned_prefix_boundaries(dtype, cached_len):
     context_len = cached_len + query_len
     case = _make_case([context_len], [query_len], 8, 2, 64, dtype)
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
-    expected = paged_prefill_attention_int8_reference(
-        q, kc, vc, ks, vs, block_tables, cu_q, cu_k
-    )
+    expected = paged_prefill_attention_int8_reference(q, kc, vc, ks, vs, block_tables, cu_q, cu_k)
 
     actual = paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
@@ -137,13 +116,9 @@ def test_paged_prefill_int8_block_size_16(dtype, context_len):
     远小于一块 / 差 1 不满一块 / 恰好一块 / 差 1 跨块 / 恰好两块整。
     """
     query_len = context_len
-    case = _make_case(
-        [context_len], [query_len], 8, 2, 64, dtype, block_size=16
-    )
+    case = _make_case([context_len], [query_len], 8, 2, 64, dtype, block_size=16)
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
-    expected = paged_prefill_attention_int8_reference(
-        q, kc, vc, ks, vs, block_tables, cu_q, cu_k
-    )
+    expected = paged_prefill_attention_int8_reference(q, kc, vc, ks, vs, block_tables, cu_q, cu_k)
 
     actual = paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
@@ -162,9 +137,7 @@ def test_paged_prefill_fp8_reuses_quantized_read_path(dtype):
     block_size, context_len, num_kv_heads, head_dim = 16, 33, 2, 64
     num_blocks = 6
     torch.manual_seed(92)
-    fp_k = torch.randn(
-        num_blocks, block_size, num_kv_heads, head_dim, dtype=dtype, device="cuda"
-    )
+    fp_k = torch.randn(num_blocks, block_size, num_kv_heads, head_dim, dtype=dtype, device="cuda")
     fp_v = torch.randn_like(fp_k)
     k_cache, k_scales = quantize_symmetric_fp8(fp_k)
     v_cache, v_scales = quantize_symmetric_fp8(fp_v)
@@ -172,15 +145,17 @@ def test_paged_prefill_fp8_reuses_quantized_read_path(dtype):
     q = torch.randn(context_len, 8, head_dim, dtype=dtype, device="cuda")
     cu = torch.tensor([0, context_len], dtype=torch.int32, device="cuda")
     blocks = block_tables[0].long()
-    key = (k_cache[blocks].reshape(-1, num_kv_heads, head_dim)[:context_len].float()
-           * k_scales[blocks].reshape(-1, num_kv_heads)[:context_len, :, None]).to(dtype)
-    value = (v_cache[blocks].reshape(-1, num_kv_heads, head_dim)[:context_len].float()
-             * v_scales[blocks].reshape(-1, num_kv_heads)[:context_len, :, None]).to(dtype)
+    key = (
+        k_cache[blocks].reshape(-1, num_kv_heads, head_dim)[:context_len].float()
+        * k_scales[blocks].reshape(-1, num_kv_heads)[:context_len, :, None]
+    ).to(dtype)
+    value = (
+        v_cache[blocks].reshape(-1, num_kv_heads, head_dim)[:context_len].float()
+        * v_scales[blocks].reshape(-1, num_kv_heads)[:context_len, :, None]
+    ).to(dtype)
     expected = varlen_attention_ref(q, key, value, cu, cu)
 
-    actual = paged_prefill_quantized_triton(
-        q, k_cache, v_cache, k_scales, v_scales, block_tables, cu, cu, context_len
-    )
+    actual = paged_prefill_quantized_triton(q, k_cache, v_cache, k_scales, v_scales, block_tables, cu, cu, context_len)
 
     tolerance = 1e-2 if dtype == torch.float16 else 5e-2
     assert (actual.float() - expected.float()).abs().max().item() < tolerance
@@ -193,17 +168,13 @@ def test_paged_prefill_int8_is_cuda_graph_capturable():
     paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = paged_prefill_quantized_triton(
-            q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q
-        )
+        output = paged_prefill_quantized_triton(q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q)
 
     for seed in range(3):
         torch.manual_seed(seed)
         q.copy_(torch.randn_like(q))
         graph.replay()
-        expected = paged_prefill_attention_int8_reference(
-            q, kc, vc, ks, vs, block_tables, cu_q, cu_k
-        )
+        expected = paged_prefill_attention_int8_reference(q, kc, vc, ks, vs, block_tables, cu_q, cu_k)
         error = (output.float() - expected.float()).abs().max().item()
         assert error < 4e-2
 
@@ -240,8 +211,7 @@ def test_paged_prefill_int8_register_pressure():
             max_spills = max(max_spills, compiled.n_spills)
             max_regs = max(max_regs, compiled.n_regs)
     assert max_spills <= MAX_INT8_PREFILL_SPILLS, (
-        f"INT8 prefill 寄存器溢出塌陷 n_spills={max_spills} n_regs={max_regs}，"
-        f"上限 {MAX_INT8_PREFILL_SPILLS}"
+        f"INT8 prefill 寄存器溢出塌陷 n_spills={max_spills} n_regs={max_regs}，上限 {MAX_INT8_PREFILL_SPILLS}"
     )
 
 
@@ -277,13 +247,9 @@ def test_paged_prefill_int8_rejects_mismatched_scale_layout():
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
 
     with pytest.raises(ValueError, match="缩放页"):
-        paged_prefill_quantized_triton(
-            q, kc, vc, ks[..., :1], vs, block_tables, cu_q, cu_k, max_q
-        )
+        paged_prefill_quantized_triton(q, kc, vc, ks[..., :1], vs, block_tables, cu_q, cu_k, max_q)
     with pytest.raises(TypeError, match="缩放页"):
-        paged_prefill_quantized_triton(
-            q, kc, vc, ks.half(), vs, block_tables, cu_q, cu_k, max_q
-        )
+        paged_prefill_quantized_triton(q, kc, vc, ks.half(), vs, block_tables, cu_q, cu_k, max_q)
 
 
 def test_paged_prefill_int8_rejects_unsigned_payload():
@@ -292,6 +258,4 @@ def test_paged_prefill_int8_rejects_unsigned_payload():
     q, kc, vc, ks, vs, block_tables, cu_q, cu_k, max_q = case
 
     with pytest.raises(TypeError, match="payload"):
-        paged_prefill_quantized_triton(
-            q, kc.view(torch.uint8), vc, ks, vs, block_tables, cu_q, cu_k, max_q
-        )
+        paged_prefill_quantized_triton(q, kc.view(torch.uint8), vc, ks, vs, block_tables, cu_q, cu_k, max_q)

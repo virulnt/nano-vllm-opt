@@ -28,24 +28,22 @@ static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
 // per-token FP8 量化：一个 block 处理一行，第二遍按 quantize_fp8 的
 // 量化网格与非有限值口径写回。
 template <typename scalar_t, bool kVectorized>
-__global__ void per_token_quant_fp8_kernel(const scalar_t* __restrict__ x,
-                                           __nv_fp8_e4m3* __restrict__ q,
-                                           float* __restrict__ scale, int k, int64_t stride_x,
-                                           int64_t stride_q) {
+__global__ void per_token_quant_fp8_kernel(const scalar_t *__restrict__ x, __nv_fp8_e4m3 *__restrict__ q,
+                                           float *__restrict__ scale, int k, int64_t stride_x, int64_t stride_q) {
     __shared__ float scratch[kMaxWarps];
 
     const int64_t row = blockIdx.x;
-    const scalar_t* x_row = x + row * stride_x;
-    __nv_fp8_e4m3* q_row = q + row * stride_q;
+    const scalar_t *x_row = x + row * stride_x;
+    __nv_fp8_e4m3 *q_row = q + row * stride_q;
 
     // 阶段 1: 求整行 absmax。fmaxf 跳过 NaN、传播 Inf，正是 quantize_fp8 的口径前提。
     float absmax = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVecFp8;
-        const uint4* x_vec = reinterpret_cast<const uint4*>(x_row);
+        const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 packed = x_vec[i];
-            const scalar_t* vals = reinterpret_cast<const scalar_t*>(&packed);
+            const scalar_t *vals = reinterpret_cast<const scalar_t *>(&packed);
 #pragma unroll
             for (int j = 0; j < kVecFp8; ++j) {
                 absmax = fmaxf(absmax, fabsf(static_cast<float>(vals[j])));
@@ -69,17 +67,17 @@ __global__ void per_token_quant_fp8_kernel(const scalar_t* __restrict__ x,
     const float inv_scale = 1.0f / row_scale;
     if constexpr (kVectorized) {
         const int num_vec = k / kVecFp8;
-        const uint4* x_vec = reinterpret_cast<const uint4*>(x_row);
-        uint2* q_vec = reinterpret_cast<uint2*>(q_row);
+        const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
+        uint2 *q_vec = reinterpret_cast<uint2 *>(q_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 packed = x_vec[i];
-            const scalar_t* vals = reinterpret_cast<const scalar_t*>(&packed);
+            const scalar_t *vals = reinterpret_cast<const scalar_t *>(&packed);
             __align__(8) __nv_fp8_e4m3 out[kVecFp8];
 #pragma unroll
             for (int j = 0; j < kVecFp8; ++j) {
                 out[j] = quantize_fp8(static_cast<float>(vals[j]), inv_scale);
             }
-            q_vec[i] = *reinterpret_cast<const uint2*>(out);
+            q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
@@ -96,11 +94,11 @@ int pick_threads_fp8(int64_t work_per_row) {
     return threads;
 }
 
-bool is_aligned_fp8(const void* ptr, size_t bytes) {
+bool is_aligned_fp8(const void *ptr, size_t bytes) {
     return (reinterpret_cast<uintptr_t>(ptr) % bytes) == 0;
 }
 
-} // namespace
+}  // namespace
 
 /// \brief per-token 动态对称 FP8 E4M3 量化。
 /// \param x [..., K] FP16/BF16 CUDA tensor，最后一维必须连续。
@@ -109,7 +107,7 @@ bool is_aligned_fp8(const void* ptr, size_t bytes) {
 ///
 /// 全零行返回 scale=1.0 与全零 payload；+-Inf 输入饱和到 +-448；NaN 输入原样透传，
 /// 不污染同行 scale。不做任何 host 同步，可被 CUDA graph 捕获。
-std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor& x) {
+std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor &x) {
     const at::cuda::CUDAGuard guard(x.device());
     TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
     TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
@@ -121,33 +119,27 @@ std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor& x) {
     const auto x_2d = x.reshape({-1, static_cast<int64_t>(k)});
     const int64_t m = x_2d.size(0);
 
-    auto q = at::empty({m, static_cast<int64_t>(k)},
-                       x.options().dtype(at::kFloat8_e4m3fn));
+    auto q = at::empty({m, static_cast<int64_t>(k)}, x.options().dtype(at::kFloat8_e4m3fn));
     auto scale = at::empty({m}, x.options().dtype(at::kFloat));
 
     if (m > 0) {
         auto stream = at::cuda::getCurrentCUDAStream();
         AT_DISPATCH_SWITCH(
-            x.scalar_type(), "fp8_quant_per_token_cuda",
-            AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                const scalar_t* x_ptr = x_2d.data_ptr<scalar_t>();
-                auto* q_ptr = reinterpret_cast<__nv_fp8_e4m3*>(
-                    q.data_ptr<c10::Float8_e4m3fn>());
+            x.scalar_type(), "fp8_quant_per_token_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                const scalar_t *x_ptr = x_2d.data_ptr<scalar_t>();
+                auto *q_ptr = reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>());
                 const int64_t stride_x = x_2d.stride(0);
                 const int64_t stride_q = q.stride(0);
                 // 行首地址由 base + row*stride 决定，所以 stride 也要满足对齐。
-                const bool vectorized = (k % kVecFp8 == 0) && (stride_x % kVecFp8 == 0) &&
-                                        (stride_q % kVecFp8 == 0) && is_aligned_fp8(x_ptr, 16) &&
-                                        is_aligned_fp8(q_ptr, 8);
+                const bool vectorized = (k % kVecFp8 == 0) && (stride_x % kVecFp8 == 0) && (stride_q % kVecFp8 == 0) &&
+                                        is_aligned_fp8(x_ptr, 16) && is_aligned_fp8(q_ptr, 8);
                 const int threads = pick_threads_fp8(vectorized ? k / kVecFp8 : k);
                 if (vectorized) {
-                    per_token_quant_fp8_kernel<scalar_t, true>
-                        <<<static_cast<int>(m), threads, 0, stream>>>(
-                            x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
+                    per_token_quant_fp8_kernel<scalar_t, true><<<static_cast<int>(m), threads, 0, stream>>>(
+                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
                 } else {
-                    per_token_quant_fp8_kernel<scalar_t, false>
-                        <<<static_cast<int>(m), threads, 0, stream>>>(
-                            x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
+                    per_token_quant_fp8_kernel<scalar_t, false><<<static_cast<int>(m), threads, 0, stream>>>(
+                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
                 }
             }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -157,4 +149,4 @@ std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor& x) {
     return {q.reshape(x.sizes()), scale.reshape(scale_shape)};
 }
 
-} // namespace nano_quant
+}  // namespace nano_quant

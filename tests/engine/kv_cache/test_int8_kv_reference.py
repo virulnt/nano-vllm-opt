@@ -123,9 +123,7 @@ def test_quantize_symmetric_int8_supports_noncontiguous_input():
 
     payload, scales = quantize_symmetric_int8(x)
 
-    assert torch.isfinite(
-        dequantize_symmetric_int8(payload, scales, torch.float16)
-    ).all()
+    assert torch.isfinite(dequantize_symmetric_int8(payload, scales, torch.float16)).all()
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
@@ -159,13 +157,9 @@ def test_dequantize_symmetric_int8_rejects_mismatched_scale_shape_and_dtype():
     with pytest.raises(ValueError, match="scales"):
         dequantize_symmetric_int8(payload, torch.ones(2, 1), torch.float16)
     with pytest.raises(TypeError, match="float32"):
-        dequantize_symmetric_int8(
-            payload, torch.ones(2, 3, dtype=torch.float16), torch.float16
-        )
+        dequantize_symmetric_int8(payload, torch.ones(2, 3, dtype=torch.float16), torch.float16)
     with pytest.raises(TypeError, match="int8"):
-        dequantize_symmetric_int8(
-            payload.view(torch.uint8), torch.ones(2, 3), torch.float16
-        )
+        dequantize_symmetric_int8(payload.view(torch.uint8), torch.ones(2, 3), torch.float16)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -211,9 +205,7 @@ def test_scatter_int8_reference_validates_all_slots_before_writing():
     v_cache = torch.full_like(k_cache, -17)
     k_scales = torch.full((1, 2, 1), -2.0, dtype=torch.float32)
     v_scales = torch.full_like(k_scales, 3.0)
-    before = tuple(
-        tensor.clone() for tensor in (k_cache, v_cache, k_scales, v_scales)
-    )
+    before = tuple(tensor.clone() for tensor in (k_cache, v_cache, k_scales, v_scales))
 
     with pytest.raises(IndexError, match="physical slot"):
         scatter_int8_reference(
@@ -286,9 +278,7 @@ def test_paged_attention_int8_reference_covers_boundaries_gqa_and_sparse_blocks(
     q = torch.randn(len(lengths), 4, 64, dtype=dtype)
 
     out = paged_attention_int8_reference(q, kc, vc, ks, vs, block_tables, context_lens)
-    packed_k, packed_v, cu_k = gather_paged_int8_reference(
-        kc, vc, ks, vs, block_tables, context_lens, dtype
-    )
+    packed_k, packed_v, cu_k = gather_paged_int8_reference(kc, vc, ks, vs, block_tables, context_lens, dtype)
     rows = []
     for seq, length in enumerate(lengths):
         start, end = cu_k[seq].item(), cu_k[seq + 1].item()
@@ -315,9 +305,7 @@ def test_paged_prefill_int8_reference_materializes_only_batch_context(dtype):
     cu_k = torch.tensor([0, 259, 264], dtype=torch.int32)
     q = torch.randn(sum(new_lengths), 4, 64, dtype=dtype)
 
-    out = paged_prefill_attention_int8_reference(
-        q, kc, vc, ks, vs, block_tables, cu_q, cu_k
-    )
+    out = paged_prefill_attention_int8_reference(q, kc, vc, ks, vs, block_tables, cu_q, cu_k)
     packed_k, packed_v, gathered_cu = gather_paged_int8_reference(
         kc,
         vc,

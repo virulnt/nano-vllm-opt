@@ -48,15 +48,10 @@ def get_model_class(hf_config):
     for arch in getattr(hf_config, "architectures", None) or []:
         if arch in MODEL_REGISTRY:
             return MODEL_REGISTRY[arch]
-    raise ValueError(
-        f"暂不支持的模型架构 {getattr(hf_config, 'architectures', None)}，"
-        f"已支持：{list(MODEL_REGISTRY)}"
-    )
+    raise ValueError(f"暂不支持的模型架构 {getattr(hf_config, 'architectures', None)}，已支持：{list(MODEL_REGISTRY)}")
 
 
-def _preload_native_gemm_extension(
-    quantization: str | None, int8_backend: str, fp8_backend: str
-) -> None:
+def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, fp8_backend: str) -> None:
     """按执行方案预构建被显式选中的 native GEMM extension。
 
     只构建本次真正会走到的那一个：INT8 与 FP8 是互斥的执行方案，`Config` 已保证
@@ -102,10 +97,7 @@ class ModelRunner:
         if config.decode_qkv_preprocess_backend == "cuda":
             capability = torch.cuda.get_device_capability(rank)
             if capability != (8, 9):
-                raise RuntimeError(
-                    "CUDA decode QK preprocess v1 只支持 sm_89，"
-                    f"当前 sm_{capability[0]}{capability[1]}"
-                )
+                raise RuntimeError(f"CUDA decode QK preprocess v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
             # 显式模式在模型 warmup 与 graph capture 前完成 extension 构建；import 本身不编译。
             from operators.kv_cache.cuda import load_extension as load_kv_extension
 
@@ -123,27 +115,21 @@ class ModelRunner:
         # 与 decode QK 前处理同理：显式选中的 native backend 在模型构造与 graph capture
         # 前完成 extension 构建，避免首次 forward 把编译（CUTLASS 模板展开尤其慢）
         # 计入请求延迟。构建失败在这里直接抛出，不留到首次 forward 才失败。
-        _preload_native_gemm_extension(
-            config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend
-        )
+        _preload_native_gemm_extension(config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend)
         self.w8a8_producer_fusion = config.w8a8_producer_fusion
         set_w8a8_producer_fusion(self.w8a8_producer_fusion)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
         self.model = get_model_class(hf_config)(hf_config)
-        self.load_report = load_model(
-            self.model, config.model, metadata=config.quant_artifact_metadata
-        )
+        self.load_report = load_model(self.model, config.model, metadata=config.quant_artifact_metadata)
         self.eagle3_proposer = None
         if config.speculative and config.speculative_method == "eagle3":
             # 与目标模型同一 torch.set_default_dtype/device 上下文内构造，权重加载
             # 后即已在 cuda + hf_config.dtype 上，无需额外 .to()；embed_tokens 是
             # 对目标模型词嵌入的引用，不是独立权重，见 load_eagle3_checkpoint 的
             # docstring。tp>1 已在 Config.__post_init__ 显式拒绝（EAGLE-3 不支持 TP）。
-            eagle3_model = load_eagle3_checkpoint(
-                config.eagle3_model, hf_config, self.model.model.embed_tokens
-            ).eval()
+            eagle3_model = load_eagle3_checkpoint(config.eagle3_model, hf_config, self.model.model.embed_tokens).eval()
             self.eagle3_proposer = Eagle3Proposer(
                 eagle3_model, config.num_speculative_tokens, config.eagle3_draft_kv_max_tokens
             )
@@ -170,9 +156,7 @@ class ModelRunner:
 
     def _init_distributed(self):
         self.dist_url = getattr(self, "dist_url", "tcp://localhost:2333")
-        dist.init_process_group(
-            "nccl", self.dist_url, world_size=self.world_size, rank=self.rank
-        )
+        dist.init_process_group("nccl", self.dist_url, world_size=self.world_size, rank=self.rank)
         torch.cuda.set_device(self.rank)
 
     def exit(self):
@@ -268,13 +252,12 @@ class ModelRunner:
             logits = self.run_model(input_ids, positions, True)
             expected = (len(seqs), self.config.hf_config.vocab_size)
             if tuple(logits.shape) != expected:
-                raise RuntimeError(
-                    f"W8A8 启动检查 logits 形状应为 {expected}，实际 {tuple(logits.shape)}"
-                )
+                raise RuntimeError(f"W8A8 启动检查 logits 形状应为 {expected}，实际 {tuple(logits.shape)}")
             if not torch.isfinite(logits).all().item():
                 raise RuntimeError("W8A8 启动检查发现非有限 logits")
-            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            sampling = self.prepare_sample(seqs) if self.rank == 0 else None
             if self.rank == 0:
+                temperatures, _ = sampling
                 self.sampler(logits, temperatures)
         finally:
             reset_context()
@@ -288,10 +271,7 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         # 只有 score 策略消费旁挂表；关闭驱逐或运行 oldest 对照时不分配，写入核
         # 随之走 HAS_SCORE=False。预算除法与真实分配必须使用同一个开关。
-        enable_eviction_score = (
-            config.kv_eviction_budget_tokens is not None
-            and config.kv_eviction_strategy == "score"
-        )
+        enable_eviction_score = config.kv_eviction_budget_tokens is not None and config.kv_eviction_strategy == "score"
         block_bytes = kv_block_bytes(
             hf_config,
             self.block_size,
@@ -299,10 +279,7 @@ class ModelRunner:
             self.world_size,
             enable_eviction_score,
         )
-        config.num_kvcache_blocks = (
-            int(total * config.gpu_memory_utilization - used - peak + current)
-            // block_bytes
-        )
+        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
         payload, scale_cache, score_sum = build_kv_cache(
             hf_config,
@@ -320,12 +297,8 @@ class ModelRunner:
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [
-            seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs
-        ]
-        block_tables = torch.tensor(
-            block_tables, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
+        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
+        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):
@@ -370,31 +343,17 @@ class ModelRunner:
                 if i != end_block - 1:
                     slot_end = seq.block_table[i] * self.block_size + self.block_size
                 else:
-                    slot_end = (
-                        seq.block_table[i] * self.block_size
-                        + write_end
-                        - i * self.block_size
-                    )
+                    slot_end = seq.block_table[i] * self.block_size + write_end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
         if any(not fresh for fresh in fresh_flags):
             block_tables = self.prepare_block_tables(seqs)
         cu_seqlens_q_host = cu_seqlens_q
         cu_seqlens_k_host = cu_seqlens_k
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
-            non_blocking=True
-        )
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
-            non_blocking=True
-        )
-        cu_seqlens_q = torch.tensor(
-            cu_seqlens_q, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(
-            cu_seqlens_k, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(
-            slot_mapping, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
 
         prefill_groups = None
         if block_tables is not None and any(fresh_flags):
@@ -411,30 +370,24 @@ class ModelRunner:
                 q_start = cu_seqlens_q_host[run_start]
                 q_end = cu_seqlens_q_host[run_end]
                 local_cu_q = [
-                    value - cu_seqlens_q_host[run_start]
-                    for value in cu_seqlens_q_host[run_start : run_end + 1]
+                    value - cu_seqlens_q_host[run_start] for value in cu_seqlens_q_host[run_start : run_end + 1]
                 ]
                 local_cu_k = [
-                    value - cu_seqlens_k_host[run_start]
-                    for value in cu_seqlens_k_host[run_start : run_end + 1]
+                    value - cu_seqlens_k_host[run_start] for value in cu_seqlens_k_host[run_start : run_end + 1]
                 ]
                 groups.append(
                     PrefillGroup(
                         query_start=q_start,
                         query_end=q_end,
-                        cu_seqlens_q=torch.tensor(
-                            local_cu_q, dtype=torch.int32, pin_memory=True
-                        ).cuda(non_blocking=True),
-                        cu_seqlens_k=torch.tensor(
-                            local_cu_k, dtype=torch.int32, pin_memory=True
-                        ).cuda(non_blocking=True),
+                        cu_seqlens_q=torch.tensor(local_cu_q, dtype=torch.int32, pin_memory=True).cuda(
+                            non_blocking=True
+                        ),
+                        cu_seqlens_k=torch.tensor(local_cu_k, dtype=torch.int32, pin_memory=True).cuda(
+                            non_blocking=True
+                        ),
                         max_seqlen_q=max(query_lengths[run_start:run_end]),
                         max_seqlen_k=max(key_lengths[run_start:run_end]),
-                        block_tables=(
-                            None
-                            if run_fresh
-                            else block_tables[run_start:run_end].contiguous()
-                        ),
+                        block_tables=(None if run_fresh else block_tables[run_start:run_end].contiguous()),
                     )
                 )
                 run_start = run_end
@@ -464,25 +417,15 @@ class ModelRunner:
             # 一律由保留长度驱动——绝对位置与保留长度分离（stage4 设计 3.6）。
             positions.append(len(seq) - 1)
             context_lens.append(seq.retained_tokens)
-            slot_mapping.append(
-                seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
-            )
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
-            non_blocking=True
-        )
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
-            non_blocking=True
-        )
+            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         # 主机侧列表求最大值，再转张量——`max()` 作用于 CUDA 张量会逐元素
         # 触发设备到主机同步（每个 decode step 同步 batch 次）。与 prefill 的
         # max_seqlen_k 算法一致（model_runner.py:362-363）。
         max_seqlen_k = max(context_lens) if context_lens else 0
-        slot_mapping = torch.tensor(
-            slot_mapping, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        context_lens = torch.tensor(
-            context_lens, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
         set_context(
             False,
@@ -494,11 +437,30 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
-        temperatures = [seq.temperature for seq in seqs]
         temperatures = torch.tensor(
-            temperatures, dtype=torch.float32, pin_memory=True
+            [seq.temperature for seq in seqs], dtype=torch.float32, pin_memory=True
         ).cuda(non_blocking=True)
-        return temperatures
+        if not any(seq.top_p < 1 or seq.top_k > 0 or seq.min_p > 0 for seq in seqs):
+            return temperatures, None
+        filters = (
+            torch.tensor([seq.top_p for seq in seqs], dtype=torch.float32, pin_memory=True).cuda(non_blocking=True),
+            torch.tensor([seq.top_k for seq in seqs], dtype=torch.int64, pin_memory=True).cuda(non_blocking=True),
+            torch.tensor([seq.min_p for seq in seqs], dtype=torch.float32, pin_memory=True).cuda(non_blocking=True),
+        )
+        return temperatures, filters
+
+    @staticmethod
+    def apply_presence_penalty(logits: torch.Tensor, seqs: list[Sequence]) -> torch.Tensor:
+        """对每条序列历史中出现过的 token 各减一次 presence penalty。"""
+        if not any(seq.presence_penalty != 0 for seq in seqs):
+            return logits
+        adjusted = logits.float().clone()
+        for row, seq in enumerate(seqs):
+            if seq.presence_penalty == 0:
+                continue
+            token_ids = torch.tensor(list(set(seq.token_ids)), dtype=torch.int64, device=logits.device)
+            adjusted[row, token_ids] -= seq.presence_penalty
+        return adjusted
 
     @torch.inference_mode()
     def run_model(
@@ -528,21 +490,24 @@ class ModelRunner:
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][
-                :bs, : context.block_tables.size(1)
-            ] = context.block_tables
+            graph_vars["block_tables"][:bs, : context.block_tables.size(1)] = context.block_tables
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = (
-            self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        )
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        sampling = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = (
-            self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
-        )
+        if self.rank == 0:
+            temperatures, filters = sampling
+            logits = self.apply_presence_penalty(logits, seqs)
+            token_ids = (
+                self.sampler(logits, temperatures).tolist()
+                if filters is None
+                else self.sampler(logits, temperatures, *filters).tolist()
+            )
+        else:
+            token_ids = None
         reset_context()
         return token_ids
 
@@ -577,9 +542,7 @@ class ModelRunner:
             seq.num_cached_tokens = start
             seq.num_scheduled_tokens = end - start
             input_ids, positions = self.prepare_prefill([seq])
-            get_context().logits_indices = torch.arange(
-                end - start, device=input_ids.device
-            )
+            get_context().logits_indices = torch.arange(end - start, device=input_ids.device)
             rows.append(self.run_model(input_ids, positions, True))
             reset_context()
             start = end
@@ -587,28 +550,19 @@ class ModelRunner:
 
     def verify_seq(self, seq: Sequence, seq_logits: torch.Tensor) -> list[int]:
         # 部分 prefill 未完成：本序列不产出 token
-        if (
-            seq.is_prefill
-            and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_prompt_tokens
-        ):
+        if seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_prompt_tokens:
             return []
         d = len(seq.draft_tokens)
         rows = seq_logits if d > 0 else seq_logits[-1:]
         if seq.temperature == 0:
             # 贪心验证只比较 argmax；避免把零温度送入 softmax 的除法路径。
             return rejection_verify(seq.draft_tokens, rows, self.sampler, temperature=0)
-        temps = torch.full(
-            (rows.size(0),), seq.temperature, dtype=torch.float32, device=rows.device
-        )
+        temps = torch.full((rows.size(0),), seq.temperature, dtype=torch.float32, device=rows.device)
         probs = self.sampler.probs(rows, temps)
-        return rejection_verify(
-            seq.draft_tokens, probs, self.sampler, temperature=seq.temperature
-        )
+        return rejection_verify(seq.draft_tokens, probs, self.sampler, temperature=seq.temperature)
 
     @torch.inference_mode()
-    def run_speculative(
-        self, seqs: list[Sequence], dead_seq_ids: list[int] | None = None
-    ) -> list[list[int]] | None:
+    def run_speculative(self, seqs: list[Sequence], dead_seq_ids: list[int] | None = None) -> list[list[int]] | None:
         """执行一步投机验证；静态驱逐分数由每层 KV store 直接幂等写入。"""
         try:
             is_eagle3 = self.eagle3_proposer is not None
@@ -619,8 +573,7 @@ class ModelRunner:
                     # k=0 的 closure step 没有占位，也不会调用 proposer。
                     if not seq.is_prefill and seq.draft_tokens:
                         assert self.eagle3_proposer.has_state(seq.seq_id), (
-                            f"seq {seq.seq_id} 预留了 draft 槽位但没有 draft 状态，"
-                            f"说明其 prefill 阶段漏了 advance()"
+                            f"seq {seq.seq_id} 预留了 draft 槽位但没有 draft 状态，说明其 prefill 阶段漏了 advance()"
                         )
                         seq.fill_draft_slots(self.eagle3_proposer.propose(seq))
 
@@ -641,21 +594,15 @@ class ModelRunner:
                 offset += q
 
             context = get_context()
-            context.logits_indices = torch.tensor(
-                logits_indices, dtype=torch.int64, device=input_ids.device
-            )
+            context.logits_indices = torch.tensor(logits_indices, dtype=torch.int64, device=input_ids.device)
             if is_eagle3:
-                logits, fused = self.run_model(
-                    input_ids, positions, True, return_eagle_features=True
-                )
+                logits, fused = self.run_model(input_ids, positions, True, return_eagle_features=True)
             else:
                 logits = self.run_model(input_ids, positions, True)
             accepted_lists = None
             if self.rank == 0:
                 chunks = torch.split(logits, kept, dim=0)
-                accepted_lists = [
-                    self.verify_seq(seq, chunk) for seq, chunk in zip(seqs, chunks)
-                ]
+                accepted_lists = [self.verify_seq(seq, chunk) for seq, chunk in zip(seqs, chunks)]
                 if is_eagle3:
                     for seq, accepted, span in zip(seqs, accepted_lists, spans):
                         if seq.speculation_disabled:
@@ -666,9 +613,7 @@ class ModelRunner:
                             # prefill query 都是真实 token，与 verify 是否产出 next 无关。
                             start = seq.num_cached_tokens
                             tokens = seq.token_ids[start : start + query_rows]
-                            self.eagle3_proposer.advance(
-                                seq.seq_id, seq_fused, start, tokens
-                            )
+                            self.eagle3_proposer.advance(seq.seq_id, seq_fused, start, tokens)
                         else:
                             # EAGLE 状态只接收 rejection_verify 接受前缀；最终 stop
                             # 截断仍由 scheduler 处理，不影响物理尾槽的幂等静态分数。
@@ -703,11 +648,7 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = sorted(
-            {bs for bs in [1, 2, 4, 8] if bs <= max_bs}
-            | set(range(16, max_bs + 1, 16))
-            | {max_bs}
-        )
+        self.graph_bs = sorted({bs for bs in [1, 2, 4, 8] if bs <= max_bs} | set(range(16, max_bs + 1, 16)) | {max_bs})
         self.graphs = {}
         self.graph_pool = None
 

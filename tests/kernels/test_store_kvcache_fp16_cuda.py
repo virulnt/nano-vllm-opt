@@ -18,9 +18,7 @@ def _score_oracle(key, value, slots, blocks, block_size, *, first_layer=True, pr
         if slot < 0:
             continue
         contribution = value[token].float().norm(dim=-1) / (key[token].float().norm(dim=-1) + 1e-6)
-        contribution = torch.where(
-            torch.isfinite(contribution), contribution, torch.zeros_like(contribution)
-        )
+        contribution = torch.where(torch.isfinite(contribution), contribution, torch.zeros_like(contribution))
         block, offset = divmod(slot, block_size)
         if first_layer:
             score[block, offset] = contribution
@@ -67,13 +65,9 @@ def test_cuda_store_fp16_score_matches_independent_oracle(dtype):
 
     initial_score = score.clone()
     store_fp16(first_key, first_value, slots, k_cache, v_cache, score, layer_id=0)
-    expected = _score_oracle(
-        first_key, first_value, slots, blocks, block_size, prior=initial_score
-    )
+    expected = _score_oracle(first_key, first_value, slots, blocks, block_size, prior=initial_score)
     store_fp16(second_key, second_value, slots, k_cache, v_cache, score, layer_id=1)
-    expected = _score_oracle(
-        second_key, second_value, slots, blocks, block_size, first_layer=False, prior=expected
-    )
+    expected = _score_oracle(second_key, second_value, slots, blocks, block_size, first_layer=False, prior=expected)
 
     torch.testing.assert_close(score, expected, rtol=2e-4, atol=2e-4)
 

@@ -72,10 +72,7 @@ def resolve_linear_backend(
     """
     if plan is ExecutionPlan.W8A8_INT8:
         if int8_gemm_backend not in _INT8_GEMM_BACKENDS:
-            raise ValueError(
-                f"w8a8_int8_gemm_backend 必须是 {_INT8_GEMM_BACKENDS} 之一，"
-                f"实际 {int8_gemm_backend!r}"
-            )
+            raise ValueError(f"w8a8_int8_gemm_backend 必须是 {_INT8_GEMM_BACKENDS} 之一，实际 {int8_gemm_backend!r}")
         if int8_gemm_backend == "cuda":
             from operators.gemm.cuda import int8_gemm
 
@@ -89,10 +86,7 @@ def resolve_linear_backend(
         return int8_gemm
     if plan is ExecutionPlan.W8A8_FP8:
         if fp8_gemm_backend not in _FP8_GEMM_BACKENDS:
-            raise ValueError(
-                f"w8a8_fp8_gemm_backend 必须是 {_FP8_GEMM_BACKENDS} 之一，"
-                f"实际 {fp8_gemm_backend!r}"
-            )
+            raise ValueError(f"w8a8_fp8_gemm_backend 必须是 {_FP8_GEMM_BACKENDS} 之一，实际 {fp8_gemm_backend!r}")
         if fp8_gemm_backend == "scaled_mm":
             return _scaled_mm_backend()
         if fp8_gemm_backend == "triton_epilogue":
@@ -142,7 +136,21 @@ def _fp8_cuda_backend() -> Callable[..., torch.Tensor]:
 # triton_epilogue，`gate_up_proj` 全程 triton_epilogue 更快。点集必须覆盖到这些
 # 交叉点两侧，稀疏点集（比如只取 1/64/512）会把交叉点前后的 M 整体分给错误的后端。
 _AUTO_PROBE_M_POINTS: tuple[int, ...] = (
-    1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096,
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    48,
+    64,
+    96,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
 )
 _AUTO_PROBE_WARMUP = 5
 _AUTO_PROBE_REPEAT = 20
@@ -229,22 +237,16 @@ def _load_cached_decisions(n: int, k: int, output_dtype: torch.dtype) -> dict[in
                 # `_FP8_GEMM_BACKENDS`——那是 Config 的合法取值集合，含 cutlass/cuda
                 # 这些只能显式选择的后端；用它校验会让手改或损坏的缓存把 probe 从未
                 # 测过的后端名带进选路表。
-                if any(
-                    name not in _FP8_AUTO_PROBE_CANDIDATES for name in decisions.values()
-                ):
+                if any(name not in _FP8_AUTO_PROBE_CANDIDATES for name in decisions.values()):
                     raise ValueError("decisions 包含 auto_probe 不会产出的 GEMM 后端")
                 return decisions
             except (KeyError, ValueError, TypeError) as exc:
-                logger.info(
-                    "W8A8_FP8_AUTO_PROBE_CACHE 条目格式非法，忽略并重新测量：%r", exc
-                )
+                logger.info("W8A8_FP8_AUTO_PROBE_CACHE 条目格式非法，忽略并重新测量：%r", exc)
                 return None
     return None
 
 
-def _save_decisions(
-    n: int, k: int, output_dtype: torch.dtype, decisions: dict[int, str]
-) -> None:
+def _save_decisions(n: int, k: int, output_dtype: torch.dtype, decisions: dict[int, str]) -> None:
     """把一条新测量结果原子写回磁盘缓存；同键旧条目被替换，其余条目原样保留。"""
     path = _probe_cache_path()
     signature = _probe_signature()
@@ -254,9 +256,7 @@ def _save_decisions(
         try:
             entries = json.loads(path.read_text(encoding="utf-8"))["entries"]
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            logger.info(
-                "W8A8_FP8_AUTO_PROBE_CACHE 现有文件不可读，整体重建：%r", exc
-            )
+            logger.info("W8A8_FP8_AUTO_PROBE_CACHE 现有文件不可读，整体重建：%r", exc)
             entries = []
     entries = [
         entry
@@ -317,17 +317,13 @@ def _measure_and_pick(n: int, k: int, output_dtype: torch.dtype) -> dict[int, st
     # 模型跑在 fp16 时 auto_probe 直接不测它，全走 triton_epilogue。cuBLASLt 还
     # 要求 K、N 都整除 16，不满足时 scaled_mm 会直接抛错（同一文件记录），
     # auto_probe 必须提前判掉，不能让测量本身崩溃。
-    scaled_mm_eligible = (
-        output_dtype is torch.bfloat16 and k % 16 == 0 and n % 16 == 0
-    )
+    scaled_mm_eligible = output_dtype is torch.bfloat16 and k % 16 == 0 and n % 16 == 0
 
     decisions: dict[int, str] = {}
     for m in _AUTO_PROBE_M_POINTS:
         a = torch.randn(m, k, device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
         a_scale = torch.full((m,), 1e-2, device=device, dtype=torch.float32)
-        triton_ms = _time_gemm_ms(
-            fp8_gemm_triton_epilogue, a, w, a_scale, w_scale, output_dtype
-        )
+        triton_ms = _time_gemm_ms(fp8_gemm_triton_epilogue, a, w, a_scale, w_scale, output_dtype)
         if scaled_mm_eligible:
             scaled_ms = _time_gemm_ms(fp8_gemm_scaled_mm, a, w, a_scale, w_scale, output_dtype)
             decisions[m] = "scaled_mm" if scaled_ms < triton_ms else "triton_epilogue"
@@ -335,7 +331,10 @@ def _measure_and_pick(n: int, k: int, output_dtype: torch.dtype) -> dict[int, st
             decisions[m] = "triton_epilogue"
     logger.info(
         "W8A8_FP8_AUTO_PROBE N=%d K=%d out_dtype=%s decisions=%s",
-        n, k, output_dtype, decisions,
+        n,
+        k,
+        output_dtype,
+        decisions,
     )
     return decisions
 
@@ -361,7 +360,10 @@ def _auto_probe_backend(n: int, k: int, output_dtype: torch.dtype) -> Callable[.
             if decisions is not None:
                 logger.info(
                     "W8A8_FP8_AUTO_PROBE_CACHE_HIT N=%d K=%d out_dtype=%s decisions=%s",
-                    n, k, output_dtype, decisions,
+                    n,
+                    k,
+                    output_dtype,
+                    decisions,
                 )
             else:
                 decisions = _measure_and_pick(n, k, output_dtype)

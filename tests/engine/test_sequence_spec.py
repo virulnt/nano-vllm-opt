@@ -26,8 +26,8 @@ def test_stage_then_drop_restores_state():
 
 
 def test_commit_partial_accept_rolls_back_rejected():
-    seq = make_seq([1, 2, 3])       # t_L = 3
-    seq.stage_drafts([9, 8, 7])     # 提案 3 个
+    seq = make_seq([1, 2, 3])  # t_L = 3
+    seq.stage_drafts([9, 8, 7])  # 提案 3 个
     # 接受 d1=9，纠正 c=5（拒 d2）
     seq.commit_verified([9, 5])
     assert seq.token_ids == [1, 2, 3, 9, 5]

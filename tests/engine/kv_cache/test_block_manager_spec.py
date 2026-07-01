@@ -17,7 +17,7 @@ def make_seq(n):
 
 def test_may_append_multi_token_crosses_block():
     bm = BlockManager(num_blocks=8, block_size=BS)
-    seq = make_seq(BS)                 # 恰好 1 块
+    seq = make_seq(BS)  # 恰好 1 块
     seq.block_table = [0]
     bm.used_block_ids = {0}
     bm.free_block_ids.remove(0)
@@ -25,7 +25,7 @@ def test_may_append_multi_token_crosses_block():
     seq.stage_drafts(list(range(5)))
     assert bm.can_append(seq) is True
     bm.may_append(seq)
-    assert len(seq.block_table) == 2   # 覆盖 BS+5 需 2 块
+    assert len(seq.block_table) == 2  # 覆盖 BS+5 需 2 块
 
 
 def test_single_token_growth_matches_old_behavior():
@@ -34,7 +34,7 @@ def test_single_token_growth_matches_old_behavior():
     seq.block_table = [0]
     bm.used_block_ids = {0}
     bm.free_block_ids.remove(0)
-    seq.append_token(999)              # num_tokens = BS+1，跨入新块
+    seq.append_token(999)  # num_tokens = BS+1，跨入新块
     assert bm.can_append(seq) is True
     bm.may_append(seq)
     assert len(seq.block_table) == 2
@@ -46,7 +46,7 @@ def test_no_new_block_when_room_in_current():
     seq.block_table = [0]
     bm.used_block_ids = {0}
     bm.free_block_ids.remove(0)
-    seq.stage_drafts([1, 2, 3])        # 10+3 仍在第 1 块内
+    seq.stage_drafts([1, 2, 3])  # 10+3 仍在第 1 块内
     bm.may_append(seq)
     assert len(seq.block_table) == 1
 
@@ -56,6 +56,6 @@ def test_can_append_false_when_blocks_exhausted():
     seq = make_seq(BS)
     seq.block_table = [0]
     bm.used_block_ids = {0}
-    bm.free_block_ids.remove(0)        # 无 free block
-    seq.stage_drafts([1, 2])           # 需第 2 块但没有
+    bm.free_block_ids.remove(0)  # 无 free block
+    seq.stage_drafts([1, 2])  # 需第 2 块但没有
     assert bm.can_append(seq) is False

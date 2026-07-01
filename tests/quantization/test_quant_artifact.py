@@ -54,9 +54,7 @@ def _valid_manifest_json() -> dict:
 # --- ArtifactManifest：三元组与文件校验 ---------------------------------------
 
 
-@pytest.mark.parametrize(
-    "missing", ["model_version", "quant_version", "kernel_version"]
-)
+@pytest.mark.parametrize("missing", ["model_version", "quant_version", "kernel_version"])
 def test_manifest_version_triple_required(missing):
     """model/quant/kernel 三元组缺一不可：回滚要求整组一起换。"""
     payload = _valid_manifest_json()
@@ -69,9 +67,7 @@ def test_manifest_version_triple_required(missing):
 def test_manifest_must_not_hash_itself():
     """manifest 自身进入 files 会形成自引用哈希，永远算不出稳定值。"""
     payload = _valid_manifest_json()
-    payload["files"].append(
-        {"name": ARTIFACT_MANIFEST_FILENAME, "size_bytes": 1, "sha256": "1" * 64}
-    )
+    payload["files"].append({"name": ARTIFACT_MANIFEST_FILENAME, "size_bytes": 1, "sha256": "1" * 64})
     with pytest.raises(QuantArtifactError) as exc:
         ArtifactManifest.from_json(payload)
     assert ARTIFACT_MANIFEST_FILENAME in str(exc.value)
