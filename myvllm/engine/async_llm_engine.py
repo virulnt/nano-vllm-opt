@@ -48,21 +48,26 @@ class AsyncLLMEngine:
 
     @property
     def tokenizer(self):
+        """返回底层同步引擎的 tokenizer；仅在初始化成功后可用。"""
         return self.engine.tokenizer
 
     @property
     def max_model_len(self) -> int:
+        """返回底层模型允许的最大上下文长度。"""
         return self.engine.config.max_model_len
 
     @property
     def speculative(self) -> bool:
+        """返回当前引擎是否启用投机解码。"""
         return self.engine.scheduler.speculative
 
     @property
     def is_dead(self) -> bool:
+        """返回引擎线程是否已因未处理异常终止。"""
         return self._dead is not None
 
     def shutdown(self):
+        """停止引擎线程并唤醒在飞流；可重复调用。"""
         if self._closed:
             return
         self._closed = True
@@ -82,7 +87,19 @@ class AsyncLLMEngine:
             self.engine.exit()
 
     async def generate(self, prompt: str | list[int], sampling_params: SamplingParams):
-        """流式生成。协程被取消/提前关闭时自动中止序列并回收 KV cache 块。"""
+        """异步流式生成，并在协程取消或提前关闭时回收 KV block。
+
+        Args:
+            prompt: 原始文本或已编码 token id。
+            sampling_params: 该请求的生成参数。
+
+        Yields:
+            每次解码产生的 ``StreamDelta``。
+
+        Raises:
+            RuntimeError: 引擎线程已终止或已关闭时。
+            ValueError: prompt 为空时。
+        """
         if self._dead is not None:
             raise RuntimeError("engine thread dead") from self._dead
         if self._closed:

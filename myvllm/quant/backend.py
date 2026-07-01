@@ -30,6 +30,12 @@ _FP8_GEMM_BACKENDS = ("auto_probe", "scaled_mm", "triton_epilogue")
 
 
 class LinearGemm(Protocol):
+    """量化线性层统一调用约定。
+
+    输入为量化激活/权重及其 FP32 scale，返回 ``out_dtype`` 的 ``(M, N)`` 张量；实现
+    必须在不可用时显式报错，不能自行切换到另一个 backend。
+    """
+
     def __call__(
         self,
         a_q: torch.Tensor,
@@ -68,9 +74,8 @@ def resolve_linear_backend(
             return _scaled_mm_backend()
         if fp8_gemm_backend == "triton_epilogue":
             return _triton_epilogue_backend()
-        # auto_probe：按 (N, K, output_dtype) 实测两个后端的吞吐后选路（spec §6/§8.2），
-        # 不是纯可行性探测——0B 实测证明后端 A 在逐行/逐列缩放下"可行但慢"，
-        # 纯功能探测会选中实测更差的路径。
+        # auto_probe 按 (N, K, output_dtype) 的真实测量选路，而非仅探测可用性；
+        # 测量协议与结论由 benchmark 和 results 维护。
         if n is None or k is None or output_dtype is None:
             raise ValueError("auto_probe 需要 n/k/output_dtype 才能实测选路")
         return _auto_probe_backend(n, k, output_dtype)

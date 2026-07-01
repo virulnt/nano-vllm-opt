@@ -143,6 +143,36 @@ def test_config_loads_profile_before_model_construction(tmp_path, monkeypatch):
     assert config.w8a8_dispatch_profile == str(profile_path.resolve())
 
 
+def test_config_accepts_explicit_cuda_int8_producer_backend(tmp_path, monkeypatch):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        "myvllm.config.inspect_quant_artifact",
+        lambda *args, **kwargs: SimpleNamespace(path=str(model), execution_plan="w8a8_int8"),
+    )
+    monkeypatch.setattr(
+        "myvllm.config.AutoConfig.from_pretrained",
+        lambda _path: SimpleNamespace(max_position_embeddings=1024),
+    )
+    from myvllm.config import Config
+
+    config = Config(
+        str(model), quantization="w8a8_int8", w8a8_int8_producer_backend="cuda"
+    )
+    assert config.w8a8_int8_producer_backend == "cuda"
+
+
+def test_config_rejects_cuda_int8_producer_backend_for_non_int8(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}", encoding="utf-8")
+    from myvllm.config import Config
+
+    with pytest.raises(ValueError, match="只能与 quantization='w8a8_int8'"):
+        Config(str(model), w8a8_int8_producer_backend="cuda")
+
+
 def test_config_rejects_profile_on_non_w8a8_model(tmp_path):
     model = tmp_path / "model"
     model.mkdir()

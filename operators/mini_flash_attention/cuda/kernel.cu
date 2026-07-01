@@ -168,6 +168,11 @@ int num_splits_heuristic(int batch_nheads, int num_n_blocks, int max_splits) {
 
 } // namespace
 
+/// \brief 在调用方当前 CUDA stream 上执行 dense FP16/BF16 attention。
+/// \param q [B,Sq,H,D]，k/v [B,Sk,Hkv,D]；均为末维连续的 CUDA tensor。
+/// \param is_causal 是否应用因果 mask；未提供 softmax_scale 时取 1/sqrt(D)。
+/// \return 新分配的 [B,Sq,H,D] tensor；不原地修改输入，可被 CUDA graph 捕获。
+/// \throws dtype、device、rank、shape 或 GQA head 比例不合法时由 TORCH_CHECK 报错。
 at::Tensor flash_attn_func_cuda(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, bool is_causal,
                                 std::optional<double> softmax_scale) {
     const at::cuda::CUDAGuard guard(q.device());
@@ -202,6 +207,11 @@ at::Tensor flash_attn_func_cuda(const torch::Tensor& q, const torch::Tensor& k, 
     return out;
 }
 
+/// \brief 在调用方当前 CUDA stream 上执行 varlen FP16/BF16 attention。
+/// \param q [total_q,H,D]；dense k/v 为 [total_k,Hkv,D]，paged k/v 为 [blocks,page,Hkv,D]。
+/// \param cu_seqlens_q/k 是 CUDA int32 [B+1] prefix sum；可选 block_table 是 CUDA int32 [B,max_blocks]。
+/// \return 新分配的 q 同 shape tensor，不修改输入；extension 构建后可被 CUDA graph 捕获。
+/// \throws device、dtype、rank、shape、GQA 比例或 page size 契约不合法时由 TORCH_CHECK 报错。
 at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                                        const torch::Tensor& cu_seqlens_q, const torch::Tensor& cu_seqlens_k,
                                        int64_t max_seqlen_q, int64_t max_seqlen_k, bool is_causal,
@@ -270,6 +280,11 @@ at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor& q, const torch::Tens
     return out;
 }
 
+/// \brief 在调用方当前 CUDA stream 上让一个 FP16/BF16 query token 读取 dense 或 paged KV。
+/// \param q [B,1,H,D]；k_cache/v_cache 是匹配的 dense 或 [blocks,page,Hkv,D] CUDA tensor。
+/// \param seqlens_k 与 block_table 选择 cache 寻址模式；不修改 cache 或 metadata。
+/// \return 新分配的 [B,1,H,D] tensor；extension 构建后可被 CUDA graph 捕获。
+/// \throws device、dtype、rank、shape、page size 或 GQA 契约不合法时由 TORCH_CHECK 报错。
 at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Tensor& k_cache,
                                         const torch::Tensor& v_cache, const std::optional<torch::Tensor>& seqlens_k_,
                                         const std::optional<torch::Tensor>& block_table_, bool is_causal,
@@ -440,6 +455,11 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, co
     return DecodeQuantizedShape{batch, num_q_heads, head_dim, num_kv_heads};
 }
 
+/// \brief 在调用方当前 CUDA stream 上 decode scale-only INT8 paged KV。
+/// \param q 为 [B,H,D] FP16/BF16；k_cache/v_cache 为 [blocks,page,Hkv,D] int8；scale 是匹配的 FP32 页。
+/// \param block_table 是 CUDA int32 [B,max_blocks]，context_lens 是 CUDA int32 [B]，共同选择物理 token。
+/// \return 新分配的 q 同 shape tensor；不修改输入或 cache，可被 CUDA graph 捕获。
+/// \throws device、dtype、layout、冻结 shape 或 block table 契约不合法时由 TORCH_CHECK 报错。
 at::Tensor paged_decode_quantized_cuda(const torch::Tensor& q, const torch::Tensor& k_cache,
                                        const torch::Tensor& v_cache, const torch::Tensor& k_scales,
                                        const torch::Tensor& v_scales, const torch::Tensor& block_table,
@@ -490,6 +510,11 @@ at::Tensor paged_decode_quantized_cuda(const torch::Tensor& q, const torch::Tens
     return out;
 }
 
+/// \brief 在当前 CUDA stream 上执行 scale-only INT8 paged decode 的 split-K 第一阶段。
+/// \param q/cache/scales/block_table/context_lens 与 paged_decode_quantized_cuda 的 layout 和 device 契约相同。
+/// \param kv_per_split 是正且按 block size 对齐的 token span；num_splits 是独立区间数。
+/// \return {partial_out [B,S,H,D], partial_lse [B,S,H] FP32}；不修改输入，可被 CUDA graph 捕获。
+/// \throws decode 输入或 split 几何不合法时由 TORCH_CHECK 报错。
 // split-K 第一阶段（T10）：kv_per_split 由调用方（Python）按 block_size 对齐好，
 // 这里只按它切 grid.z 并按 [split*kv_per_split, min(...)) 跑，见
 // paged_decode_quantized_splitk.cu 文件头。返回 (partial_out, partial_lse)，
@@ -556,6 +581,10 @@ std::tuple<at::Tensor, at::Tensor> paged_decode_quantized_splitk_cuda(
     return {partial_out, partial_lse};
 }
 
+/// \brief 在调用方当前 CUDA stream 上归并 split-K INT8 decode partial。
+/// \param partial_out 是连续的 [B,S,H,D] FP16/BF16，partial_lse 是连续的 [B,S,H] FP32 CUDA tensor。
+/// \return 新分配的 [B,H,D] tensor，不修改 partial 输入，可被 CUDA graph 捕获。
+/// \throws device、dtype、rank、shape 或 layout 不合法时由 TORCH_CHECK 报错。
 // LSE 归并第二阶段（T11）。
 at::Tensor paged_decode_quantized_merge_cuda(const torch::Tensor& partial_out, const torch::Tensor& partial_lse) {
     const at::cuda::CUDAGuard guard(partial_out.device());

@@ -1,14 +1,18 @@
 import torch
 from torch import nn
 
+from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_quantized_cuda
 from operators.fused_quant.triton import rmsnorm_quantized, rmsnorm_quantized_fp8
-from myvllm.layers.linear import get_execution_plan
+from myvllm.layers.linear import get_execution_plan, get_w8a8_int8_producer_backend
 from myvllm.quant.scheme import ExecutionPlan
 
 # producer fusion 的量化目标按当前进程级执行方案选择；INT8/FP8 两条融合核共用
 # 同一调用约定 `(x, weight, eps, residual) -> (q, scale[, residual_out])`。
+_RMSNORM_INT8_BY_BACKEND = {
+    "triton": rmsnorm_quantized,
+    "cuda": rmsnorm_quantized_cuda,
+}
 _RMSNORM_QUANT_BY_PLAN = {
-    ExecutionPlan.W8A8_INT8: rmsnorm_quantized,
     ExecutionPlan.W8A8_FP8: rmsnorm_quantized_fp8,
 }
 
@@ -33,6 +37,11 @@ class RMSNorm(nn.Module):
         # 上下文里构造完各层后就把开关重置回 None，构造之后再调用 forward_quantized
         # 时如果去读实时全局状态会读到错误的（已重置的）模式。
         self.execution_plan = get_execution_plan()
+        self.int8_producer_backend = (
+            get_w8a8_int8_producer_backend()
+            if self.execution_plan is ExecutionPlan.W8A8_INT8
+            else None
+        )
 
     @torch.compile
     def rms_forward(
@@ -78,10 +87,12 @@ class RMSNorm(nn.Module):
         torch.Tensor, torch.Tensor, torch.Tensor
     ]:
         """RMSNorm 直接产生 A8；有 residual 时同时返回更新后的 residual。"""
+        if self.execution_plan is ExecutionPlan.W8A8_INT8:
+            return _RMSNORM_INT8_BY_BACKEND[self.int8_producer_backend](
+                x, self.weight, self.eps, residual
+            )
         assert self.execution_plan in _RMSNORM_QUANT_BY_PLAN, (
             f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
             f"方案 {self.execution_plan!r} 未注册融合量化核"
         )
-        return _RMSNORM_QUANT_BY_PLAN[self.execution_plan](
-            x, self.weight, self.eps, residual
-        )
+        return _RMSNORM_QUANT_BY_PLAN[self.execution_plan](x, self.weight, self.eps, residual)

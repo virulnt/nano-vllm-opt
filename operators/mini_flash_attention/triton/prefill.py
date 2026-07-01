@@ -18,43 +18,22 @@ import triton
 import triton.language as tl
 
 
-# tile 尺寸：网格搜索（BM∈{32,64,128}×BN∈{32,64,128}×num_warps∈{2,4,8}×
-# num_stages∈{2,3,4}，Qwen3-0.6B 形状 nq=16/nkv=8/hd=128）选出的最优组合，
-# 较之前的 64×64/w4/s2 在各 batch/seqlen 下一致提速 35-40%；
-# 仅当 kvcache_block_size >= 64 时使用（BN 整除 block_size，保证分页路径一个 tile
-# 不跨物理页）。block_size < 64（新默认 16）走下方 _SMALL 配置，见 _prefill_tile_config。
+# 此配置由 benchmarks/prefill_tile_search.py 筛选。仅当 block_size >= 64 时使用：
+# BN 必须整除物理页，保证 paged tile 不跨页；较小页走下方独立的 _SMALL 配置。
 BLOCK_M = 128
 BLOCK_N = 64
 NUM_WARPS = 8
 NUM_STAGES = 2
 
-# INT8 融合 prefill 的独立启动配置。tile 内反量化临时值抬高寄存器压力，沿用 FP16 的
-# BM=128 在 head_dim=128 会 spill，故 BM 取 64。**warps 必须与 BM 一同调**：
-# NUM_WARPS=8 是为 BM=128 搜出来的，BM 减半而 warps 不变会让每个 warp 只分到
-# 8×BN 的 tile，这正是「预填充侧融合核比 FP16 慢 1.4~1.9×」的成因，与融合语义无关。
-# 含 num_warps 的完整网格（BM∈{32,64,128} × warps∈{2,4,8} × stages∈{2,3,4}，
-# 8 个 (ctx, query_len) 形状）按「相对甲档 FP16 的最差比值」选优：
-#     BM=64 w=8 s=2（旧）: 最差 1.82×，逐格 1.42 1.30 1.62 1.41 0.90 1.82 1.46 1.70
-#     BM=64 w=4 s=2（新）: 最差 1.25×，逐格 0.98 0.91 1.13 0.98 0.86 1.25 1.00 1.16
-# 新配置 n_regs=255 / n_spills=8：溢出不为零但实测全面更快（同网格里溢出为零的最优
-# 解 BM=32/w=4 最差 1.47×），故寄存器溢出是记录项而非门禁，
-# 见 tests/kernels/test_paged_prefill_int8.py::test_paged_prefill_int8_register_pressure。
-# 换 warps 会改变 tl.dot 的归约顺序，输出与旧配置有约 1 个 fp16 ULP 的差异。
-# BN 与 FP16 共用，同样仅当 block_size >= 64 时使用。
+# INT8 prefill 的 tile 内含反量化临时值，寄存器约束不同于 FP16，故独立调参。
+# BM、warps 与 stages 必须作为一组由 benchmarks/prefill_tile_search.py 复核；换 warps
+# 会改变 tl.dot 的归约顺序。BN 与 FP16 共用，且只在 block_size >= 64 时使用。
 INT8_BLOCK_M = 64
 INT8_NUM_WARPS = 4
 INT8_NUM_STAGES = 2
 
-# block_size < 64（新默认 16）的 tile 配置：BN 直接取 block_size，上面为 BN=64 搜索的
-# warps/stages 组合形状不同不能复用。网格搜索（BM∈{32,64,128}×num_warps∈{2,4,8}×
-# num_stages∈{2,3,4}，BN=16 固定，Qwen3-4B 形状 nq=32/nkv=8/hd=128，
-# 4 个 (num_seqs, ctx_len, query_len) 形状，见 benchmarks/prefill_tile_search.py，
-# 实测数据见 results/prefill-tile-search-block16.md）：
-#   FP16 最优 BM=128 w=4 s=4：4 形状总延迟 1.823ms，次优 BM=128 w=4 s=2/s=3 在噪声
-#   范围内（1.85/1.86ms）；BM=128 w=2 反而比 w=4 慢 3 倍以上（tile 内循环步数
-#   随 BN 变小而增加，warps 太少无法掩盖）。
-#   INT8 最优 BM=128 w=4 s=2：4 形状总延迟 2.343ms，第二名 BM=64 w=2 s=4 为 2.864ms，
-#   差距明显不是噪声；BN=64 时代的 INT8_BLOCK_M=64 在 BN=16 下不再是最优选择。
+# block_size < 64 时 BN 直接取页大小；BN=64 的调参结果不能复用。筛选入口为
+# benchmarks/prefill_tile_search.py；对应测量记录在 results/prefill-tile-search-block16.md。
 BLOCK_M_SMALL = 128
 NUM_WARPS_SMALL = 4
 NUM_STAGES_SMALL = 4

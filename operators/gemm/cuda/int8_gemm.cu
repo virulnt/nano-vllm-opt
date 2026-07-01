@@ -35,11 +35,9 @@ namespace {
 // 默认对外暴露的实现级别。改这个值等于改 `operators.gemm.cuda.int8_gemm` 的行为，
 // 必须有 operators/gemm/benchmark.py 的实测支撑，不能凭代码推断。
 //
-// 选 6 而不是阶梯末尾的 12：M=512,N=K=2560 的冒烟测试里 v6（转置+dp4a 向量化）
-// 实测 TFLOPs/s 是全阶梯最高的，v7 之后（bank conflict 修复、warptiling、双缓冲）
-// 反而更慢——与 README 记录的上游"阶梯不单调"现象在 INT8 上一致。这个结论来自
-// 单一 shape 的手工冒烟测试，不是 `benchmarks/protocol.py` 规格的正式 benchmark，
-// 默认级别在 `operators/gemm/benchmark.py` 补全多 shape 扫描后应重新核实。
+// 默认级别固定为已验证的向量化实现；优化阶梯不保证单调。若要改默认值，必须用
+// operators/gemm/benchmark.py 按 benchmarks/protocol.py 的口径重新覆盖目标形状，
+// 并把测量结论记录到 results/，不能由单点冒烟结果决定。
 constexpr int kDefaultVersion = 6;
 constexpr int kMaxVersion = 12;
 

@@ -2,16 +2,17 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from operators.fused_quant.triton import (
-    silu_and_mul_quantized,
-    silu_and_mul_quantized_fp8,
-)
-from myvllm.layers.linear import get_execution_plan
+from operators.fused_quant.cuda import silu_and_mul_quantized as silu_and_mul_quantized_cuda
+from operators.fused_quant.triton import silu_and_mul_quantized, silu_and_mul_quantized_fp8
+from myvllm.layers.linear import get_execution_plan, get_w8a8_int8_producer_backend
 from myvllm.quant.scheme import ExecutionPlan
 
 # producer fusion 的量化目标按当前进程级执行方案选择，与 layernorm.py 同一模式。
+_SILU_AND_MUL_INT8_BY_BACKEND = {
+    "triton": silu_and_mul_quantized,
+    "cuda": silu_and_mul_quantized_cuda,
+}
 _SILU_AND_MUL_QUANT_BY_PLAN = {
-    ExecutionPlan.W8A8_INT8: silu_and_mul_quantized,
     ExecutionPlan.W8A8_FP8: silu_and_mul_quantized_fp8,
 }
 
@@ -28,6 +29,11 @@ class SiluAndMul(nn.Module):
         # 与 RMSNorm 同一模式（见 layernorm.py 的注释）：构造期捕获一次执行方案，
         # 不在 forward_quantized 里重读可能已被重置的进程级模块状态。
         self.execution_plan = get_execution_plan()
+        self.int8_producer_backend = (
+            get_w8a8_int8_producer_backend()
+            if self.execution_plan is ExecutionPlan.W8A8_INT8
+            else None
+        )
 
     @torch.compile
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -38,6 +44,8 @@ class SiluAndMul(nn.Module):
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """SiluAndMul 直接产生 A8，避免写回 FP 中间激活。"""
+        if self.execution_plan is ExecutionPlan.W8A8_INT8:
+            return _SILU_AND_MUL_INT8_BY_BACKEND[self.int8_producer_backend](x)
         assert self.execution_plan in _SILU_AND_MUL_QUANT_BY_PLAN, (
             f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
             f"方案 {self.execution_plan!r} 未注册融合量化核"

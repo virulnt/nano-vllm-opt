@@ -80,6 +80,9 @@ class Config:
     w8a8_dispatch_profile: str | None = None
     w8a8_dispatch_strict: bool = False
     w8a8_producer_fusion: bool = True
+    # INT8 producer-fused quantization backend. Default keeps existing reproducible Triton
+    # execution; ``cuda`` is opt-in and never selected as an availability fallback.
+    w8a8_int8_producer_backend: str = "triton"
     w8a8_execution_profile: "W8A8ExecutionProfile | None" = field(
         init=False, default=None, repr=False
     )
@@ -154,6 +157,8 @@ class Config:
             raise TypeError("w8a8_dispatch_strict 必须是 bool")
         if type(self.w8a8_producer_fusion) is not bool:
             raise TypeError("w8a8_producer_fusion 必须是 bool")
+        if self.w8a8_int8_producer_backend not in ("triton", "cuda"):
+            raise ValueError("w8a8_int8_producer_backend 必须是 'triton' 或 'cuda'")
         assert self.w8a8_fp8_gemm_backend in ("auto_probe", "scaled_mm", "triton_epilogue")
         # 正式 compressed-tensors 产物只能走严格 W8A8 loader；避免调用方漏传开关后
         # 按 FP 参数构造模型，直到 copy 时才因 dtype/显存峰值失败。
@@ -183,6 +188,10 @@ class Config:
         if self.w8a8_fp8_gemm_backend != "auto_probe" and self.quantization != "w8a8_fp8":
             raise ValueError(
                 "w8a8_fp8_gemm_backend 显式指定后端只能与 quantization='w8a8_fp8' 同时使用"
+            )
+        if self.w8a8_int8_producer_backend != "triton" and self.quantization != "w8a8_int8":
+            raise ValueError(
+                "w8a8_int8_producer_backend='cuda' 只能与 quantization='w8a8_int8' 同时使用"
             )
         if self.quantization in ("w8a8_int8", "w8a8_fp8"):
             self.quant_artifact_metadata = inspect_quant_artifact(

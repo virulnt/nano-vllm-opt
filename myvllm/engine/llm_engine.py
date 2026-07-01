@@ -67,6 +67,10 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
+        """停止 worker 并释放引擎持有的资源；可显式调用且允许重复调用。
+
+        副作用是销毁 ``model_runner``、等待 worker 退出并清空进程表。
+        """
         # 用户可显式关闭，引擎也会注册 atexit；清理必须允许重复调用。
         model_runner = getattr(self, "model_runner", None)
         if model_runner is None:
@@ -78,14 +82,31 @@ class LLMEngine:
         self.ps.clear()
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+        """将一个文本或 token prompt 加入 scheduler。
+
+        Args:
+            prompt: 原始文本或已编码 token id。
+            sampling_params: 该请求的生成参数。
+        """
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
 
     def forward_logits(self, token_ids: list[int]) -> torch.Tensor:
-        """teacher-forced 全位置 logits (len, vocab)，供 eval harness 计算 PPL。
-        强制 fresh 分配（绕开 prefix cache），保证每个位置都参与前向。仅 tp=1 直接可用。"""
+        """为评测计算 teacher-forced 全位置 logits。
+
+        Args:
+            token_ids: 完整输入 token 序列。
+
+        Returns:
+            ``(len(token_ids), vocab)`` logits。
+
+        Raises:
+            RuntimeError: 可用 KV block 不足时。
+
+        强制 fresh 分配以绕过 prefix cache；仅 tp=1 可直接调用。
+        """
         bm = self.scheduler.block_manager
         seq = Sequence(list(token_ids))
         seq.num_scheduled_tokens = seq.num_tokens
@@ -102,9 +123,20 @@ class LLMEngine:
     def forward_logits_chunked(
         self, token_ids: list[int], chunk_size: int
     ) -> torch.Tensor:
-        """cache-aware 分块版 forward_logits：后块经 block table 读取前块写入的
-        （量化）KV，使 INT8 KV 真正参与前向。整段 fresh 分配 block，逐块推进
-        num_cached_tokens。仅 tp=1 直接可用。"""
+        """以分块 KV 回读计算 cache-aware teacher-forced logits。
+
+        Args:
+            token_ids: 完整输入 token 序列。
+            chunk_size: 每次前向写入 cache 的 token 数。
+
+        Returns:
+            ``(len(token_ids), vocab)`` logits。
+
+        Raises:
+            RuntimeError: 可用 KV block 不足时。
+
+        后块通过 block table 读取前块的（量化）KV；仅 tp=1 可直接调用。
+        """
         bm = self.scheduler.block_manager
         seq = Sequence(list(token_ids))
         if len(bm.free_block_ids) < seq.num_blocks:
@@ -118,6 +150,12 @@ class LLMEngine:
             bm.deallocate(seq)
 
     def step(self):
+        """调度并执行一个批次，然后提交模型结果和可选驱逐决策。
+
+        Returns:
+            ``(outputs, prefill_tokens, decode_tokens)``；每个 output 为
+            ``(seq_id, token_ids, finish_reason)``，仅包含本步可见增量。
+        """
         seqs, is_prefill = self.scheduler.schedule()
         # 增量基线：schedule 已把 draft 暂存进 token_ids（stage_drafts），须扣回
         befores = [seq.num_completion_tokens - len(seq.draft_tokens) for seq in seqs]
@@ -149,9 +187,11 @@ class LLMEngine:
         return outputs, prefill_tokens, decode_tokens
 
     def abort_request(self, seq_id: int) -> bool:
+        """中止指定请求并回收其资源；不存在或已完成时返回 ``False``。"""
         return self.scheduler.abort(seq_id)
 
     def is_finished(self):
+        """返回 scheduler 是否已没有等待或运行中的请求。"""
         return self.scheduler.is_finished()
 
     def generate(
@@ -160,6 +200,16 @@ class LLMEngine:
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
     ) -> list[str]:
+        """同步生成一批 completion。
+
+        Args:
+            prompts: 文本或 token id prompt 列表。
+            sampling_params: 单个共享参数或与 prompt 一一对应的参数列表。
+            use_tqdm: 是否显示进度条。
+
+        Returns:
+            与 ``prompts`` 顺序一致的解码文本列表。
+        """
         pbar = tqdm(
             total=len(prompts),
             desc="Generating",

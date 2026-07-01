@@ -21,6 +21,7 @@ from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.linear import (
     set_quant_mode,
+    set_w8a8_int8_producer_backend,
     set_w8a8_fp8_gemm_backend,
     set_w8a8_path_metrics,
     set_w8a8_producer_fusion,
@@ -92,6 +93,7 @@ class ModelRunner:
         self._init_distributed()
         set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
         set_quant_mode(config.quantization)
+        set_w8a8_int8_producer_backend(config.w8a8_int8_producer_backend)
         set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
         self.w8a8_path_metrics = (
             new_w8a8_path_metrics(torch.device("cuda", rank))

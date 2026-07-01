@@ -1,46 +1,12 @@
-"""FP8 E4M3×FP8 E4M3→FP32 GEMM（Triton），反量化融进 epilogue（后端 B，见 spec §6）。
+"""FP8 E4M3 GEMM 的 Triton epilogue 后端。
 
-结构直接复刻 `operators/gemm/triton/kernel.py`（INT8 版）：权重 ``b`` 布局
-``[N, K]``，kernel 内把 ``b`` 当 ``[K, N]`` 索引（隐式转置，省一次物理拷贝，
-``b`` 沿 K 连续正是 ``tl.dot`` 想要的布局）。唯一算法差异是累加器 dtype 从
-``int32`` 换成 ``float32``——``tl.dot`` 对 FP8 输入只支持 FP32 累加，这正是
-spec §6 恒等式 ``Y[i,j] = (Σ_k qA·qW)·sA[i]·sW[j]`` 依赖的精度前提：缩放因子是
-事后一次性乘上去的秩 1 外积，不参与求和，求和本身必须先在 FP32 精度下做完。
+``a`` 采用 ``[M, K]``，``b`` 保持 ``nn.Linear`` 的 ``[N, K]`` 布局；kernel 以
+stride 将 ``b`` 索引为 ``[K, N]``，避免物理转置。``tl.dot`` 对 FP8 输入以 FP32
+累加，缩放因子只在 epilogue 相乘：``Y[i,j] = sum_k(qA*qW) * sA[i] * sW[j]``。
 
-溢出核算（spec §6）：E4M3 幅值上限 448，Qwen3-4B 最大 K=9728（``down_proj`` 输入），
-最坏单元素乘积量级 ``448²≈2.0e5``，K 项累加上限 ``448²·9728≈1.95e9``，FP32 可精确
-表示到 2^24≈1.68e7——**这个量级已经超出 FP32 精确整数范围**，意味着累加本身在
-FP32 下会有相对误差（量级 1e-7，FP32 的 ULP），但不会溢出（FP32 最大值 ~3.4e38，
-1.95e9 远小于它）。这与 INT32 累加逐位精确不同：FP8 路径的正确性判据只能是
-"数值接近"而不是"逐位相等"，测试因此用 SQNR/相对误差而不是精确对拍。
-
-参照并核实过的一份 Hopper（SM90）FP8 实现及其 DEV_LOG：在 H20 上开发的 per-tensor /
-per-block 方案（CUTLASS + CuTe），曾作为独立探索迁入本仓，因硬件目标（WGMMA vs sm_89）
-与量化粒度（per-tensor/per-block vs per-token×per-channel）都不适用而移除，其可复用
-结论保留在下面三条里。核实结论——它的两条经验哪些能搬、哪些不能搬到
-RTX 4070 SUPER（sm_89）：
-
-* **能搬且已经在用**：FP8 张量必须以 ``torch.float8_e4m3fn`` 原生 dtype 直传
-  ``tl.load``/``tl.dot``，不能先 ``.to(tl.float16)`` 再算——那份 DEV_LOG 记录了
-  H20 上转成 FP16 会退化成 HMMA、吞吐掉到 0.7×FP16 的教训。本 kernel 全程没有
-  任何中间 cast，`a`/`b` 从 `tl.load` 到 `tl.dot` 都是 fp8。
-* **不能直接搬的结论**："B 用 (N,K) 原生布局 + ``tl.trans`` 比 (K,N) 直接存储快 3×"
-  是 H20 上的实测，不能假设在 sm_89 上同样成立或同样适用于本 kernel 已经用的
-  「stride 隐式转置」写法。已用 `benchmarks/fp8_gemm_probe.py` 之外的独立脚本在本卡
-  上对比这两种写法（Qwen3-4B 四个真实投影 × M∈{1,8,64,512,4096}），结果两者吞吐
-  差异在 1% 噪声范围内、输出逐位一致——说明 Triton 编译器在 sm_89 上把两种写法编译
-  成了等价访存，`tl.trans` 不是必需的，继续沿用与 INT8 版一致的隐式转置写法。
-* **完全不搬**：per-tensor / per-block（128 along K）两种量化粒度。本 kernel 固定
-  per-token（激活）× per-channel（权重）——这是 spec §3 的匹配表要求，也是 Commit
-  0A 实测 llm-compressor `FP8_DYNAMIC` 产物的真实粒度；per-block 是 spec §1/§3
-  显式列为非目标的 FP8_BLOCK，`myvllm/quant/scheme.py` 会显式拒绝，不是这里能不能
-  实现的问题，是契约上不接受。
-
-顺带验证了一个额外事实（供 spec §6/§9 参照，不外推）：本 kernel 在 M=4096 时四个
-投影稳定在 ~136-145 TFLOPs/s，仍明显低于 INT8 同形状的 220+ TFLOPs/s（见
-`benchmarks/fp8_gemm_probe.py` 记录），但显著优于后端 A 的逐行/逐列缩放路径在
-同形状下的 ~53 TFLOPs/s——这印证了 spec §8.2 的结论：后端 B 才是 prefill 区间
-应该选的路径。
+该实现固定消费 compressed-tensors 的 per-token activation 与 per-channel weight
+scale；不接受 per-block 格式。它不复用或宣称适用 Hopper/WGMMA 的实现结论。性能选择
+由 ``benchmarks/fp8_gemm_probe.py`` 和结果记录裁决，数值正确性以容差而非逐位相等判定。
 """
 
 import torch
@@ -58,15 +24,14 @@ def m_bucket(m: int) -> int:
     return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 
 
+# 配置表由 benchmarks/fp8_gemm_probe.py 筛选；性能数字仅记录在 results/。
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=4, num_warps=4),
         triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=4, num_warps=4),
         triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=3, num_warps=4),
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=3, num_warps=8),
-        # 借自模块 docstring 记载的那份 H100/H20 FP8 实现的调优起点
-        # （BLOCK_N=256），在 sm_89 上按 fp8_b_layout_probe 实测对比只是"多一个候选
-        # 不吃亏"（autotune 会按实测选，不会强行用它），未单独证明它是最优。
+        # BLOCK_N=256 保留为待筛选候选；autotune 按实际测量选择，不预设其适用性。
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64}, num_stages=4, num_warps=8),
     ],
     key=["M_BUCKET", "N", "K"],

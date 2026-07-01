@@ -23,15 +23,16 @@ M_BUCKET_CAP = 128
 def m_bucket(m: int) -> int:
     """把 M 归到 2 的幂桶（上限 M_BUCKET_CAP），作为 autotune 的 key。
 
-    autotune 直接按 key=["M",...] 分档时，每出现一个没见过的 M 就跑一次约两秒的
-    配置扫描。M 在预填充是本步 token 数、解码是本步序列数，线上取值连续，
-    等于每来一个新长度的请求就在它的首字延迟里塞进两秒——那是调优不是推理。
+    autotune 若直接按 key=["M",...] 分档，每个未见 M 都会触发一次配置扫描。M 在
+    预填充是本步 token 数、解码是本步序列数，线上取值连续；首次扫描属于调优，不能
+    混入推理延迟。
     分桶把档数钉死为 8 个（1/2/4/…/128），扫描总次数因此有界。
     配置表按 BLOCK_M 的 2 倍关系分档，桶内选同一配置不损失性能。
     """
     return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 
 
+# 配置表由 operators/gemm/benchmark.py 按真实 GEMM shape 筛选；性能数字仅记录在 results/。
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=4, num_warps=4),
