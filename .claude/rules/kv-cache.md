@@ -8,7 +8,7 @@ paths:
   - "myvllm/engine/sequence.py"
   - "operators/kv_cache/**/*.py"
   - "operators/mini_flash_attention/triton/paged_decode_quantized*.py"
-  - "operators/mini_flash_attention/cuda/csrc/paged_decode_quantized*"
+  - "operators/mini_flash_attention/cuda/paged_decode_quantized*"
   - "tests/engine/kv_cache/**/*.py"
   - "tests/kernels/test_paged_decode_quantized*.py"
   - "tests/benchmarks/test_prefix_reuse_int8.py"

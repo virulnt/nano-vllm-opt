@@ -27,43 +27,22 @@ backend 平级对照，不做自动 dispatch（同 ``operators/gemm/`` 的既有
 
 from __future__ import annotations
 
+import importlib
+from types import ModuleType
 from typing import TYPE_CHECKING
-
-from operators._registry import Entry, OperatorSpec, lazy_submodule_getattr
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
     from . import cuda, cute, cutlass, pytorch, triton
 
-SPEC = OperatorSpec(
-    backends={
-        "pytorch": {
-            "reference_fp8_gemm": Entry("oracle", "float64 精确累加"),
-            "fp8_gemm_scaled_mm": Entry(
-                "production",
-                "torch._scaled_mm；只接受 bf16 输出，且 K、N 须整除 16，均显式 ValueError",
-            ),
-        },
-        "triton": {
-            "fp8_gemm_triton_epilogue": Entry("production", "M>=512 区间主路径"),
-        },
-        "cuda": {
-            "fp8_gemm": Entry("study", "独立原生 CUDA FP32 累加对照；不参加 auto_probe"),
-        },
-        "cutlass": {
-            "fp8_gemm": Entry("study", "SM89 E4M3 tensor-op + EVT 融合逐行/逐通道 scale"),
-        },
-        "cute": {
-            "fp8_gemm": Entry(
-                "study", "直接使用 SM89 CuTe MMA；v1 只支持 64x64x64 对齐 tile"
-            ),
-        },
-    },
-    unsupported={},
-)
+_SUBMODULES = frozenset(('pytorch', 'triton', 'cuda', 'cutlass', 'cute',))
 
-__all__ = ["pytorch", "triton", "cuda", "cutlass", "cute", "SPEC"]
+__all__ = ['pytorch', 'triton', 'cuda', 'cutlass', 'cute']
 
-__getattr__ = lazy_submodule_getattr(__name__, SPEC)
+
+def __getattr__(name: str) -> ModuleType:
+    if name in _SUBMODULES:
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:

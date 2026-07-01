@@ -18,7 +18,7 @@ __all__ = [
     "load_extension",
 ]
 
-_CSRC_DIR = Path(__file__).resolve().parent / "csrc"
+_NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_fused_quant_cuda"
 
 _ext_lock = threading.Lock()
@@ -45,12 +45,11 @@ def load_extension(verbose: bool = False):
         _ext = load(
             name=_EXTENSION_NAME,
             sources=[
-                str(_CSRC_DIR / "bindings.cpp"),
-                str(_CSRC_DIR / "quant_per_token.cu"),
-                str(_CSRC_DIR / "rmsnorm_quant.cu"),
-                str(_CSRC_DIR / "silu_mul_quant.cu"),
+                str(_NATIVE_DIR / "quant_per_token.cu"),
+                str(_NATIVE_DIR / "rmsnorm_quant.cu"),
+                str(_NATIVE_DIR / "silu_mul_quant.cu"),
             ],
-            extra_include_paths=[str(_CSRC_DIR)],
+            extra_include_paths=[str(_NATIVE_DIR)],
             extra_cflags=["-O3", "-std=c++17"],
             extra_cuda_cflags=[
                 "-O3",

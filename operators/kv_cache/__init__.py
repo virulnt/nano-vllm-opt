@@ -30,58 +30,22 @@
 
 from __future__ import annotations
 
+import importlib
+from types import ModuleType
 from typing import TYPE_CHECKING
-
-from operators._registry import Entry, OperatorSpec, lazy_submodule_getattr
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
     from . import cuda, pytorch, triton
 
-SPEC = OperatorSpec(
-    backends={
-        "pytorch": {
-            "quantize_symmetric_int8": Entry("oracle", "对称 INT8 量化参考"),
-            "dequantize_symmetric_int8": Entry("oracle", "对称 INT8 反量化参考"),
-            "scatter_int8_reference": Entry("oracle", "分页 scatter 参考"),
-            "quantize_symmetric_fp8": Entry("oracle", "FP8 量化参考，按 ULP 界限对拍"),
-            "dequantize_symmetric_fp8": Entry("oracle", "FP8 反量化参考"),
-            "scatter_fp8_reference": Entry("oracle", "FP8 分页 scatter 参考"),
-            "gather_paged_int8_reference": Entry("oracle", "分页 gather 参考"),
-            "paged_attention_int8_reference": Entry("oracle", "INT8 分页 decode 参考"),
-            "paged_prefill_attention_int8_reference": Entry("oracle", "INT8 分页 prefill 参考"),
-        },
-        "triton": {
-            "store_kvcache": Entry("production", "原精度 scatter"),
-            "quantize_and_scatter_int8": Entry("production", "融合 INT8 量化 + scatter"),
-            "quantize_and_scatter_per_token_head": Entry(
-                "production", "融合 INT8/FP8 量化 + scatter，含 PagedEviction 依赖的 score_sum"
-            ),
-            "materialize_paged_quantized_kv": Entry(
-                "eval", "「乙档」评测对照，不进生产推理路径"
-            ),
-        },
-        "cuda": {
-            "materialize_quantized": Entry("eval", "量化 KV 乙档物化基线，不接生产 attention"),
-            "store_fp16": Entry(
-                "production", "attention_backend=\"cuda\" 的原精度分页 scatter"
-            ),
-            "store_fp8": Entry(
-                "production", "attention_backend=\"cuda\" 的 E4M3FN scatter；对应单核 decode"
-            ),
-            "store_int8": Entry(
-                "production", "attention_backend=\"cuda\" 时经 kv_backend.py 调用；含 score_sum"
-            ),
-        },
-    },
-    unsupported={
-        "cutlass": "不适合：本族是量化 + scatter/gather，无 GEMM 主循环",
-        "cute": "不适合：同上",
-    },
-)
+_SUBMODULES = frozenset(('pytorch', 'triton', 'cuda',))
 
-__all__ = ["pytorch", "triton", "cuda", "SPEC"]
+__all__ = ['pytorch', 'triton', 'cuda']
 
-__getattr__ = lazy_submodule_getattr(__name__, SPEC)
+
+def __getattr__(name: str) -> ModuleType:
+    if name in _SUBMODULES:
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:

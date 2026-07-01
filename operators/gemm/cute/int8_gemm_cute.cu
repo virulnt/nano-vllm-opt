@@ -1,46 +1,36 @@
-// Ada SM89 FP8 GEMM 的直接 C++ CuTe backend。
+// SM80+ INT8 GEMM 的直接 C++ CuTe backend。
 //
-// 这份实现只复用 CuTe 的张量抽象、copy partition 与
-// SM89_16x8x32_F32E4M3E4M3F32_TN MMA 原语；没有调用 CUTLASS collective、EVT 或
-// device GEMM wrapper。数学契约是：
+// 实现只使用 CuTe 张量抽象、copy partition 与
+// SM80_16x8x32_S32S8S8S32_TN IMMA 原语；不调用 CUTLASS collective、EVT 或 device
+// GEMM wrapper。A [M,K]、B [N,K] 是 PyTorch 行主序 int8，B 不预转置；TN MMA 以
+// (N,K) 逻辑坐标直接消费这个 nn.Linear 权重布局。每个 CTA 为 64x64x64，128 线程由
+// 2x2 个 16x8x32 MMA atom 构成。v1 显式拒绝 M/N/K 非 64 对齐，绝不对尾块回退。
 //
-//   C[m,n] = (sum_k A[m,k] * B[n,k]) * a_scale[m] * b_scale[n]
-//
-// A [M,K]、B [N,K] 都是 PyTorch 行主序 E4M3FN，B 不预转置。CuTe 将 B 的逻辑坐标
-// 保持为 (N,K)，因此 TN MMA 所见的 column operand 与 nn.Linear 的 [N,K] 存储逐字节
-// 对应。v1 的 CTA 是 64x64x64：每个 block 的 128 个线程由 2x2 个 16x8x32 MMA atom
-// 构成，K 每步消费一块 64。M/N/K 非 64 对齐在 wrapper 显式拒绝，而不是用越界 copy
-// 伪造尾块支持。
-//
-// Shared memory 是 A/B 各 64x64 byte。每个 K tile 的 global->register->shared copy
-// 由 CuTe TiledCopy 分给 128 个线程；两道 __syncthreads 分别保证填充完成与所有 MMA
-// 消费完成后才覆盖同一片 shared memory。FP32 accumulator 完全留在寄存器，最后按
-// accumulator fragment 对应的 (m,n) 坐标读取 scale 后转换至输出类型。所有 launch 均
-// 使用 PyTorch 当前 stream；无 host 同步，extension 构建完成后可 CUDA graph capture。
+// Shared memory 是 A/B 各 64x64 byte；两道 __syncthreads 保证每个 K tile 填充完成和
+// 被所有 MMA 消费后才覆盖。int32 accumulator 全程留在寄存器，epilogue 以 FP32 乘
+// per-token/per-channel scale 后写输出。launch 使用 PyTorch 当前 stream、无 host
+// 同步，因此 extension 构建完成后可 CUDA graph capture。
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/types.h>
 
-#include <cute/arch/mma_sm89.hpp>
+#include <cute/arch/mma_sm80.hpp>
 #include <cute/atom/mma_traits.hpp>
 #include <cute/tensor.hpp>
 
-namespace nano_quant_fp8_cute {
+namespace nano_gemm_cute {
 namespace {
 
-using Element = cutlass::float_e4m3_t;
+using Element = int8_t;
 
 constexpr int kTileM = 64;
 constexpr int kTileN = 64;
 constexpr int kTileK = 64;
 constexpr int kThreads = 128;
 
-static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(Element),
-              "PyTorch and CuTe E4M3 payloads must share the one-byte ABI");
-
 template <typename Output>
-__global__ __launch_bounds__(kThreads) void fp8_gemm_cute_kernel(
+__global__ __launch_bounds__(kThreads) void int8_gemm_cute_kernel(
     const Element* a,             // [M, K], row-major
     const Element* b,             // [N, K], row-major
     const float* a_scale,         // [M]
@@ -101,13 +91,13 @@ __global__ __launch_bounds__(kThreads) void fp8_gemm_cute_kernel(
     auto tBrB = make_fragment_like(tBsB);                              // register staging
 
     const auto mma = TiledMMA<
-        MMA_Atom<SM89_16x8x32_F32E4M3E4M3F32_TN>,
+        MMA_Atom<SM80_16x8x32_S32S8S8S32_TN>,
         Layout<Shape<_2, _2, _1>>>{};
     auto thr_mma = mma.get_slice(threadIdx.x);
     auto tCsA = thr_mma.partition_A(sA);                               // (MMA,MMA_M,MMA_K)
     auto tCsB = thr_mma.partition_B(sB);                               // (MMA,MMA_N,MMA_K)
     auto tCgC = thr_mma.partition_C(gC);                               // (MMA,MMA_M,MMA_N)
-    auto tCrC = thr_mma.make_fragment_C(tCgC);                         // FP32 accumulator fragment
+    auto tCrC = thr_mma.make_fragment_C(tCgC);                         // int32 accumulator fragment
     clear(tCrC);
 
     copy(copy_a, tAgA(_, _, _, 0), tArA);
@@ -140,40 +130,39 @@ __global__ __launch_bounds__(kThreads) void fp8_gemm_cute_kernel(
 void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
                   const at::Tensor& b_scale) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && a_scale.is_cuda() && b_scale.is_cuda(),
-                "operators.quant_fp8.cute requires CUDA inputs");
+                "operators.gemm.cute requires CUDA inputs");
     TORCH_CHECK(a.device() == b.device() && a.device() == a_scale.device() &&
                     a.device() == b_scale.device(),
-                "operators.quant_fp8.cute requires all inputs on one CUDA device");
-    TORCH_CHECK(a.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
-                    b.scalar_type() == c10::ScalarType::Float8_e4m3fn,
-                "operators.quant_fp8.cute expects float8_e4m3fn a/b");
+                "operators.gemm.cute requires all inputs on one CUDA device");
+    TORCH_CHECK(a.scalar_type() == at::kChar && b.scalar_type() == at::kChar,
+                "operators.gemm.cute expects int8 a/b");
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && a.size(1) == b.size(1),
-                "operators.quant_fp8.cute expects a[M,K], b[N,K] with matching K");
+                "operators.gemm.cute expects a[M,K], b[N,K] with matching K");
     TORCH_CHECK(a.stride(1) == 1 && b.stride(1) == 1,
-                "operators.quant_fp8.cute requires a/b contiguous along K");
+                "operators.gemm.cute requires a/b contiguous along K");
     TORCH_CHECK(a_scale.scalar_type() == at::kFloat && b_scale.scalar_type() == at::kFloat &&
                     a_scale.is_contiguous() && b_scale.is_contiguous() &&
                     a_scale.dim() == 1 && b_scale.dim() == 1 &&
                     a_scale.numel() == a.size(0) && b_scale.numel() == b.size(0),
-                "operators.quant_fp8.cute expects contiguous float32 scales [M] and [N]");
+                "operators.gemm.cute expects contiguous float32 scales [M] and [N]");
 }
 
 }  // namespace
 
-/// \brief Direct CuTe SM89 E4M3 GEMM with fused FP32 per-row/per-channel dequantization.
-/// \param a [M,K] CUDA float8_e4m3fn, K-contiguous and M/K divisible by 64.
-/// \param b [N,K] CUDA float8_e4m3fn linear-weight layout, K-contiguous and N/K divisible by 64.
+/// \brief Direct CuTe SM80+ int8 IMMA GEMM with fused FP32 per-row/per-channel dequantization.
+/// \param a [M,K] CUDA int8, K-contiguous and M/K divisible by 64.
+/// \param b [N,K] CUDA int8 linear-weight layout, K-contiguous and N/K divisible by 64.
 /// \param a_scale [M] contiguous CUDA float32 per-token scale.
 /// \param b_scale [N] contiguous CUDA float32 per-output-channel scale.
 /// \param out_dtype fp16 or bf16.
 /// \return [M,N] CUDA output on the caller's current stream.
 /// \throws TORCH_CHECK on invalid device, dtype, layout, or the fixed v1 64x64x64 tile contract.
-at::Tensor fp8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                         const at::Tensor& b_scale, at::ScalarType out_dtype) {
+at::Tensor int8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
+                          const at::Tensor& b_scale, at::ScalarType out_dtype) {
     const at::cuda::CUDAGuard guard(a.device());
     check_inputs(a, b, a_scale, b_scale);
     TORCH_CHECK(out_dtype == at::kHalf || out_dtype == at::kBFloat16,
-                "operators.quant_fp8.cute only supports fp16/bf16 output");
+                "operators.gemm.cute only supports fp16/bf16 output");
 
     const int m = static_cast<int>(a.size(0));
     const int n = static_cast<int>(b.size(0));
@@ -182,16 +171,16 @@ at::Tensor fp8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Ten
         return at::empty({a.size(0), b.size(0)}, a.options().dtype(out_dtype));
     }
     TORCH_CHECK(m % kTileM == 0 && n % kTileN == 0 && k % kTileK == 0,
-                "operators.quant_fp8.cute v1 requires M/N/K divisible by 64, got M=", m,
+                "operators.gemm.cute v1 requires M/N/K divisible by 64, got M=", m,
                 " N=", n, " K=", k);
 
     auto c = at::empty({a.size(0), b.size(0)}, a.options().dtype(out_dtype));
     const auto grid = dim3(m / kTileM, n / kTileN);
     const auto stream = at::cuda::getCurrentCUDAStream();
-    const auto* a_ptr = reinterpret_cast<const Element*>(a.data_ptr<c10::Float8_e4m3fn>());
-    const auto* b_ptr = reinterpret_cast<const Element*>(b.data_ptr<c10::Float8_e4m3fn>());
-    AT_DISPATCH_SWITCH(out_dtype, "fp8_gemm_cute", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-        fp8_gemm_cute_kernel<scalar_t><<<grid, kThreads, 0, stream>>>(
+    const auto* a_ptr = a.data_ptr<int8_t>();
+    const auto* b_ptr = b.data_ptr<int8_t>();
+    AT_DISPATCH_SWITCH(out_dtype, "int8_gemm_cute", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+        int8_gemm_cute_kernel<scalar_t><<<grid, kThreads, 0, stream>>>(
             a_ptr, b_ptr, a_scale.data_ptr<float>(), b_scale.data_ptr<float>(), c.data_ptr<scalar_t>(),
             m, n, k, a.stride(0), b.stride(0), c.stride(0));
     }));
@@ -199,4 +188,23 @@ at::Tensor fp8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Ten
     return c;
 }
 
-}  // namespace nano_quant_fp8_cute
+}  // namespace nano_gemm_cute
+
+
+// operators.gemm.cute 的 PyTorch extension 绑定。
+
+#include <torch/extension.h>
+
+namespace nano_gemm_cute {
+
+at::Tensor int8_gemm_cute(const at::Tensor& a, const at::Tensor& b,
+                          const at::Tensor& a_scale, const at::Tensor& b_scale,
+                          at::ScalarType out_dtype);
+
+}  // namespace nano_gemm_cute
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.doc() = "nano-vllm-opt operators.gemm C++ CuTe IMMA backend";
+    m.def("int8_gemm", &nano_gemm_cute::int8_gemm_cute, py::arg("a"), py::arg("b"),
+          py::arg("a_scale"), py::arg("b_scale"), py::arg("out_dtype"));
+}

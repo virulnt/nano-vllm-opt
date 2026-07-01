@@ -1,3 +1,3 @@
 # 文件
 
-- [Operators —— 推理 Runtime 的算子子系统](overview.md) - 描述 operators/ 的 PyTorch、Triton、CUDA 平级显式后端，以及 attention、量化、GEMM、W4A16、scale-only INT8/FP8 KV store/dequant 的生产接线与算子契约。
+- [算子抽象、后端注册与生产接线](overview.md) - 说明 operators/ 的算子族注册表、PyTorch/Triton/CUDA/CUTLASS/CuTe 平级后端、角色标签，以及注意力、量化、INT8/FP8 GEMM 与 KV Cache 的张量和失败契约。

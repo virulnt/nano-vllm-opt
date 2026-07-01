@@ -13,7 +13,7 @@
 `N*K` 计，不把它误称为全部 kernel 的实测 DRAM 流量。
 
 ``cuda`` 列默认跑 C++ 侧当前默认级别（见 `operators.gemm.cuda.KERNEL_LADDER`），
-不逐级扫描；对比阶梯内部数字用 `operators/gemm/cuda/csrc` 里的版本号改
+不逐级扫描；对比阶梯内部数字用 `operators/gemm/cuda` 里的版本号改
 `operators.gemm.cuda.kernel.int8_gemm(..., version=N)` 单独跑。
 
 ``cutlass`` 要求 K 是 16 元素的整数倍（tensor core int8 mma 的对齐约束，见 test.py

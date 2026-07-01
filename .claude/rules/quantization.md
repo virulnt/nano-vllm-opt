@@ -45,7 +45,7 @@ benchmark、评测或报告必须分别给出各自的产物路径（如 `--w8a8
 - `w8a8_dispatch_profile` / `w8a8_dispatch_strict` 只接受 `quantization="w8a8_int8"`；
   FP8 的选路由 `w8a8_fp8_gemm_backend` 承担，两套机制不通用。
 - FP8 后端 A（`torch._scaled_mm`）的两条硬约束写在
-  `operators/quant_fp8/pytorch/scaled_mm.py`：逐行/逐列缩放只在 `out_dtype=bfloat16`
+  `operators/quant_fp8/pytorch/baseline.py`：逐行/逐列缩放只在 `out_dtype=bfloat16`
   下数值正确（fp16 输出不报错但结果错），且 K、N 必须整除 16。两者都是显式
   `ValueError`，不得改成回退到另一后端——那是静默 fallback。
 - `w8a8_fp8_gemm_backend="auto_probe"` 的磁盘缓存

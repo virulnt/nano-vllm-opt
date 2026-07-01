@@ -14,9 +14,9 @@
 
 from __future__ import annotations
 
+import importlib
+from types import ModuleType
 from typing import TYPE_CHECKING
-
-from operators._registry import Entry, OperatorSpec, lazy_submodule_getattr
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
     from . import cuda, pytorch, triton
@@ -24,37 +24,15 @@ if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
 # 对称 INT8 的正半幅。独立量化与 producer-fused 版本都固定到 [-127, 127]。
 SYM_MAX = 127.0
 
-SPEC = OperatorSpec(
-    backends={
-        "pytorch": {
-            "quant_per_token_reference": Entry("oracle", "独立 per-token INT8 量化参考"),
-            "fp8_quant_per_token_reference": Entry("oracle", "独立 per-token FP8 量化参考"),
-            "rmsnorm_quantized_ref": Entry("oracle", "RMSNorm + A8 融合参考"),
-            "silu_and_mul_quantized_ref": Entry("oracle", "SwiGLU + A8 融合参考"),
-            "rmsnorm_quantized_fp8_ref": Entry("oracle", "RMSNorm + FP8 融合参考"),
-            "silu_and_mul_quantized_fp8_ref": Entry("oracle", "SwiGLU + FP8 融合参考"),
-        },
-        "triton": {
-            "quant_per_token": Entry("production", "FP 激活已物化时的独立 A8 量化"),
-            "fp8_quant_per_token": Entry("production", "同上，FP8 档"),
-            "rmsnorm_quantized": Entry("production", "producer 与 A8 融合，避免物化中间激活"),
-            "silu_and_mul_quantized": Entry("production", "同上，SwiGLU 侧"),
-            "rmsnorm_quantized_fp8": Entry("production", "同上，FP8 档"),
-            "silu_and_mul_quantized_fp8": Entry("production", "同上，FP8 档"),
-        },
-        "cuda": {
-            "quant_per_token": Entry("study", "平级对照，不做自动 dispatch"),
-            "rmsnorm_quantized": Entry("study", "平级对照，不做自动 dispatch"),
-            "silu_and_mul_quantized": Entry("study", "平级对照，不做自动 dispatch"),
-        },
-    },
-    unsupported={"cutlass": "不适合：本族是 elementwise/reduction，无 GEMM 主循环",
-                 "cute": "不适合：同上"},
-)
+_SUBMODULES = frozenset(('pytorch', 'triton', 'cuda',))
 
-__all__ = ["pytorch", "triton", "cuda", "SYM_MAX", "SPEC"]
+__all__ = ['pytorch', 'triton', 'cuda', "SYM_MAX"]
 
-__getattr__ = lazy_submodule_getattr(__name__, SPEC)
+
+def __getattr__(name: str) -> ModuleType:
+    if name in _SUBMODULES:
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:

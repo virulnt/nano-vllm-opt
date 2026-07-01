@@ -1,193 +1,96 @@
 ---
 type: 算子架构
-title: Operators —— 推理 Runtime 的算子子系统
-description: 描述 operators/ 的 PyTorch、Triton、CUDA 平级显式后端，以及 attention、量化、GEMM、W4A16、scale-only INT8/FP8 KV store/dequant 的生产接线与算子契约。
-tags: [operators, triton, attention, gemm, quantization]
+title: 算子抽象、后端注册与生产接线
+description: 说明 operators/ 的算子族注册表、PyTorch/Triton/CUDA/CUTLASS/CuTe 平级后端、角色标签，以及注意力、量化、INT8/FP8 GEMM 与 KV Cache 的张量和失败契约。
+tags: [operators, triton, cuda, attention, gemm, quantization]
 openwiki:
   roles: [architecture, integration]
-  change_kinds: [operator-contract, backend, kv-contract]
-  source_paths: [operators/, myvllm/engine/kv_backend.py, myvllm/layers/linear.py]
-  symbols: [quantize_and_scatter_per_token_head, paged_decode_int8, int8_gemm, w4a16_gemm, CudaQuantizedKVBackend]
-  test_paths: [tests/kernels/test_store_kvcache_int8.py, tests/kernels/test_store_kvcache_fp8.py, tests/kernels/test_paged_prefill_int8.py, tests/kernels/test_paged_decode_int8.py, tests/kernels/test_w4a16.py]
-  invariants: [后端由调用方显式选择且不得自动回退。, 8-bit KV payload 与逐 token 逐 KV head 的 FP32 scale 同槽绑定。, W4A16 生产路径仅为项目内 Triton 且模型层仅支持 TP=1。]
-  validation_commands: [uv run pytest tests/kernels/test_store_kvcache_int8.py tests/kernels/test_store_kvcache_fp8.py tests/kernels/test_paged_prefill_int8.py tests/kernels/test_paged_decode_int8.py -q]
+  change_kinds: [operator-contract, backend, registry, kv-contract]
+  source_paths: [operators/_registry.py, operators/mini_flash_attention/__init__.py, operators/kv_cache/__init__.py, operators/fused_quant/__init__.py, operators/gemm/__init__.py, operators/quant_fp8/__init__.py, myvllm/engine/kv_backend.py, myvllm/quant/backend.py, myvllm/layers/w4a16_triton.py]
+  symbols: [OperatorSpec, Entry, iter_operators, QuantizedKVBackend, paged_prefill_quantized_cuda, paged_decode_quantized_cuda_auto, fp8_gemm_triton_epilogue, w4a16_gemm]
+  test_paths: [tests/kernels/test_operator_registry.py, tests/engine/kv_cache/test_backend_capability_matrix.py, tests/kernels/test_paged_prefill_quantized_cuda.py, tests/kernels/test_paged_decode_quantized_cuda.py, tests/kernels/test_fp8_gemm.py]
+  invariants: [后端由调用方或明确 Config 字段选择，注册表不提供自动 fallback。, 8-bit KV payload 与逐 token 逐 KV head 的 FP32 scale 同槽绑定。, CUDA 量化分页 KV 只有正确性与 standalone CUDA graph 证据，不构成端到端性能结论。, W4A16 不属于 operators 多后端注册体系。]
+  validation_commands: [uv run pytest tests/kernels/test_operator_registry.py -q]
 ---
 
-# Operators
+# 算子抽象、后端注册与生产接线
 
-`operators/` 是全部算子的**唯一实现事实源**，承担 attention、producer-fused quantization、通用 per-token 量化、INT8 GEMM、W4A16 与 KV cache store/dequant。`myvllm/` 只负责引擎接线（调度、KV 生命周期、层组装），`myvllm/kernels/` 已整体删除。
+`operators/` 是 attention、producer-fused/per-token 量化、INT8/FP8 GEMM 与 KV cache store/dequant 的实现事实源；`myvllm/` 负责通过 [KV backend](../architecture/kv-cache.md)、[量化方案解析](../quantization/w8a8.md)和模型层接线。W4A16 是例外：唯一实现固定在 `myvllm/layers/w4a16_triton.py`，不属于 `operators/` 多后端体系。
 
-## 算子体系概览
+## 三层结构：抽象、后端、kernel
 
-```text
-operators/
-├── mini_flash_attention/     # Attention 算子族
-│   ├── pytorch/              # reference / oracle
-│   ├── triton/               # 生产路径
-│   └── cuda/                 # native CUDA/CuTe（可选）
-├── fused_quant/              # 融合量化算子族
-│   ├── pytorch/
-│   ├── triton/
-│   └── cuda/
-├── gemm/                     # INT8 GEMM
-│   ├── pytorch/
-│   ├── triton/
-│   ├── cuda/
-│   └── cutlass/
-├── kv_cache/                 # KV store / dequant
-│   ├── pytorch/
-│   ├── triton/
-│   └── cuda/
-└── w4a16/                    # W4A16 GEMM
-    ├── pytorch/
-    ├── triton/
-    └── cuda/
+1. **算子抽象**：`operators/_registry.py` 定义 `OperatorSpec`、`Entry` 与固定后端槽位 `pytorch/triton/cuda/cutlass/cute`。每个算子族 `__init__.py` 导出 `SPEC`，声明入口角色：`oracle`、`production`、`study` 或 `eval`。
+2. **后端包**：如 `operators/mini_flash_attention/cuda/`、`operators/gemm/triton/`。后端目录按实现手段划分，不代表快慢或成熟度；同一 `pytorch/` 可同时含 oracle 和 `torch._scaled_mm` 生产候选。
+3. **具体 kernel**：后端包中的 `kernel.py`、Triton JIT 函数或 `csrc/`。CUDA extension 延迟到第一次调用才编译；顶层 import 与 `iter_operators()` 不应触发 nvcc。
+
+`OPERATOR_PACKAGES` 当前只含 `fused_quant`、`gemm`、`kv_cache`、`mini_flash_attention`、`quant_fp8`。`tests/kernels/test_operator_registry.py` 校验注册声明、磁盘后端和惰性导入边界。注册表是能力与角色的事实源，**不是自动 dispatch 入口**；生产选择仍由 `Config`、`build_kv_backend()` 或 `resolve_linear_backend()` 显式完成。
+
+## 算子族与生产边界
+
+| 算子族 | 共同契约 | 引擎生产接线 | 对照与边界 |
+|---|---|---|---|
+| `mini_flash_attention` | `q:[T,Hq,D]`；分页 KV `[B,S,Hkv,D]`；`block_tables` 与长度张量为 `int32` | 默认 Triton；`attention_backend="cuda"` 显式走 CUDA；FlashAttention 仅 FP16/BF16 对照 | PyTorch 主要作 oracle；CUDA 的固定 split 入口为 study |
+| `fused_quant` | FP16/BF16 producer 或已物化激活 → A8 payload + 逐 token FP32 scale；全零行 scale 为 1 | INT8/FP8 的 Triton per-token、RMSNorm 融合、SwiGLU 融合 | CUDA 当前是 study，不因 Triton 不可用而接管 |
+| `gemm` | `a:int8[M,K]`、`b:int8[N,K]`，逐行/逐输出通道 FP32 scale，INT32 累加 | `operators.gemm.triton.int8_gemm` | PyTorch oracle；CUDA/CUTLASS/CuTe 是显式 study |
+| `quant_fp8` | `a/b:float8_e4m3fn`，布局仍为 `[M,K]` 与 `[N,K]`；scale 分别 `[M]`、`[N]` FP32，FP32 累加 | `torch._scaled_mm` 或 Triton 尾声，由 `w8a8_fp8_gemm_backend` 明确选择 | CUDA/CUTLASS/CuTe 不参加引擎 `auto_probe` |
+| `kv_cache` | 单层 payload `[B,S,Hkv,D]`；scale `[B,S,Hkv] float32`；同槽、同生命周期 | Triton 或显式 CUDA store；attention consumer 在 `mini_flash_attention` | materialize/dequant 是评测入口，不是生产 attention |
+
+## 注意力与分页 KV 执行图
+
+```mermaid
+flowchart TD
+    Config["Config 的 KV dtype 与 attention backend"] --> Build["build_kv_backend"]
+    Build --> Fresh{"fresh prefill"}
+    Fresh -->|是| Varlen["原精度 K 和 V 进入 Triton varlen"]
+    Fresh -->|否且 Triton| TConsumer["Triton 分页量化 consumer"]
+    Fresh -->|否且 CUDA| CConsumer["CUDA 分页量化 consumer"]
+    Build --> Store{"写入后端"}
+    Store -->|Triton| TStore["quantize_and_scatter_per_token_head"]
+    Store -->|CUDA| CStore["store_int8 或 store_fp8"]
+    TStore --> Cache["payload 与 FP32 scale 页"]
+    CStore --> Cache
+    Cache --> TConsumer
+    Cache --> CConsumer
 ```
 
-每个算子族内部，`pytorch/` 是**独立 oracle**，`triton/` 是当前**生产路径**，`cuda/` 是**原生 CUDA/CuTe 可选后端**。三者平级，调用方必须显式选用；不存在自动 dispatch，也不允许因目标 kernel 不可用而悄悄 fallback 到另一后端。
+图示体现格式和消费端是正交的显式字段。fresh prefill 使用本轮原精度 K/V，是固定语义分支；分页 prefill/decode 才读取量化页。
 
-## Backend 组织
+`attention_backend="cuda"` 已接通以下路径：
 
-### PyTorch reference
+- FP16/BF16：`store_fp16`、`flash_attn_varlen_func_cuda`、`flash_attn_with_kvcache_cuda`。
+- INT8/FP8：`store_int8`/`store_fp8`；`paged_prefill_quantized_cuda` 直接消费 payload、FP32 scale 页和 block table，不物化 dense KV；decode 分别走 `paged_decode_quantized_cuda_auto` 与 `paged_decode_quantized_fp8_cuda_auto`，可按宿主已知最大上下文选择 split-K。
+- CUDA 量化路径为 **correctness-first**。现有证据覆盖算子与引擎正确性、乱序块表、边界页和 standalone kernel CUDA graph capture/replay；没有端到端性能结论。性能主张必须进入[三层性能归因](../profiling/benchmarks.md)。
 
-- 职责：提供与生产 Triton kernel **数值等价但实现独立**的 baseline，用于对拍和回归护栏。
-- 特点：实现直接、可读，不追求性能；通常用原生 `torch.matmul` / `F.scaled_dot_product_attention` / 逐元素量化模拟。
-- 启用方式：算子目录下的 `test.py --backends pytorch,triton`。
+## W8A8 INT8 与 FP8 GEMM
 
-### Triton
+[正式 W8A8](../quantization/w8a8.md)先由 `QuantScheme` 匹配执行方案，再由 `resolve_linear_backend()` 接线：
 
-- 职责：生产 kernel，承担推理 hot path。
-- attention 由 `operators.mini_flash_attention.triton` 提供 varlen/paged prefill、paged decode 与 INT8 paged decode。
-- 量化由 `operators.fused_quant.triton` 提供 RMSNorm+Quant、SiLU-and-Mul+Quant 与 per-token 量化。
-- GEMM 与 W4A16 分别由 `operators.gemm.triton` 和 `operators.w4a16.triton` 提供。
-- KV cache 由 `operators.kv_cache.triton` 提供模型 dtype store、scale-only INT8/FP8 store 与独立 dequant；生产 attention 读取侧采用 consumer fusion。
+- `W8A8_INT8` 固定解析到 `operators.gemm.triton.int8_gemm`。
+- `W8A8_FP8` 的 Config 字段 `w8a8_fp8_gemm_backend` 可取 `auto_probe`、`scaled_mm`、`triton_epilogue`。显式后端不可用时直接报错；`auto_probe` 在真实 `(N,K,out_dtype)` 与预设 M 点上测量两个生产候选，并缓存决策。
+- `scaled_mm` 仅接受 BF16 输出且 K、N 均整除 16；FP16 输出会显式拒绝。Triton 尾声支持 FP16/BF16 输出。CUDA/CUTLASS/CuTe FP8 GEMM 虽有正确性测试，但未加入该引擎选择面。
 
-### CUDA / CUTLASS
+## W4A16 的例外边界
 
-- 职责：可选 native 实现，用于显式对照 CuTe/CUTLASS 路径；它不是 Triton 不可用时的自动替代。
-- 当前 `operators/mini_flash_attention/cuda/`、`operators/kv_cache/cuda/`、`operators/gemm/cuda/`、`operators/gemm/cutlass/`、`operators/w4a16/cuda/` 均不属于默认引擎接线，默认 CI 与安装不编译；需要时必须由对应算子入口显式选择和构建。
-- 缺失 CUTLASS 或 nvcc 环境时**显式报错**，不会静默跳过；FP8 KV 写入当前没有 CUDA 后端，选择 CUDA 必须拒绝而非改走 Triton。
+W4A16 唯一生产实现是 `myvllm.layers.w4a16_triton.w4a16_gemm`，由 `myvllm/layers/linear.py` 模块级导入。契约为 `qweight:int32[K/8,N]`、`scales:[K/group_size,N]`、FP16/BF16 激活；每个 int32 低位优先保存 8 个 int4，固定零点为 8。packed 权重当前断言 TP=1。Marlin、`w4a16_backend`、`marlin` extra 和 `operators/w4a16/` 均不存在；详见[其他量化路径](../quantization/other-paths.md)。
 
-## Attention Operators
+## 失败语义
 
-算子族路径：`operators/mini_flash_attention/`。引擎实际导入 `operators.mini_flash_attention.triton`。
+- 未知 backend、未注册格式、dtype/shape/layout 不符、CUDA 冻结工作点不满足时显式报错，不切换实现。
+- 量化 KV 与 `flash_attn` 的组合由 `build_kv_backend()` 拒绝。
+- CUDA extension 在首次 kernel 调用时构建；构建依赖缺失是显式失败，不能被 Triton 掩盖。
+- FP8 `auto_probe` 是用户选择的测量型 dispatch，不是失败回退。磁盘缓存损坏只导致重新测量；显式指定的 `scaled_mm` 或 `triton_epilogue` 仍严格执行。
 
-| 算子 | 关键语义 | 生产路径 |
-|---|---|---|
-| Varlen Prefill | packed token + `cu_seqlens`，支持 dense FP16/BF16 KV | `varlen_prefill_triton` |
-| Paged Prefill | `block_tables` + `cu_seqlens`，消费分页 FP16 KV | `paged_prefill_triton` |
-| Paged Decode | decode 阶段按 `block_tables` / `context_lens` 读取 FP16 KV | `paged_decode_triton` |
-| 8-bit Paged Decode | decode 阶段融合读取 signed INT8 或 FP8 E4M3FN payload 与 FP32 scale；由指针 dtype 特化 | `paged_decode_int8` |
-| 8-bit Paged Prefill | prefix/chunked 命中时融合读取已量化分页 KV；由指针 dtype 特化 | `paged_prefill_int8_triton` |
+## 扩展配方
 
-- `head_dim` 必须是 2 的幂；`kvcache_block_size` 默认 16 且须为不小于 16 的 2 的幂。
-- FlashAttention 是**显式可选的对照后端**，仅在 `attention_backend="flash_attn"` 时走 `flash-attn` 库；不是 Triton 的隐式替身。
-- CUDA attention backend 是可选能力，需要 CUTLASS 与显式预编译。
-
-## Quantization Operators
-
-### Producer-Fused Quantization
-
-路径：`operators/fused_quant/triton/`。
-
-- `rmsnorm_quantized`：RMSNorm 后接 symmetric INT8 量化，FP32 opmath，round 回模型 dtype 后再量化。
-- `silu_and_mul_quantized`：SiLU-and-Mul 后接 symmetric INT8 量化。
-- 量化约定：逐 token 对称量化到 `int8`，scale 为 `float32`；全零 scale 固定为 1。
-
-### Per-Token Quantization
-
-- `quant_per_token`：通用逐 token 对称量化入口，用于 W8A8 激活量化；返回 `int8` payload 与逐行 FP32 scale。
-
-### KV Cache Store / Dequant
-
-路径：`operators/kv_cache/triton/`。
-
-- `quantize_and_scatter_per_token_head`：当前生产写入入口；对每个 token、每个 KV head 做 scale-only 对称量化，写入 signed `torch.int8` 或 `torch.float8_e4m3fn` payload，并将一个 FP32 scale 写入同一物理槽。可选 `score_sum` 在同一 kernel 中累加。
-- `store_kvcache`：模型 dtype KV 的分页写入。
-- `dequantize_paged_kv`：保留的独立反量化/归因入口；生产 paged prefill/decode 直接在 attention consumer 内融合读取，不先物化整份 KV。
-- `quantize_and_scatter_int8`：兼容旧测试/基准的导出名，不是当前引擎 backend 的 owning 入口；新执行接线应使用 `quantize_and_scatter_per_token_head`。
-
-payload、FP32 scale 的 shape 与物理生命周期在[分页 KV Cache](../architecture/kv-cache.md)统一说明。旧 asymmetric `uint8 + [scale,zero]` 仅作冻结误差对照，不得写回当前算子契约。
-
-## GEMM Operators
-
-### INT8 GEMM
-
-路径：`operators/gemm/triton/`。
-
-- `int8_gemm`：W8A8 真实引擎路径的矩阵乘。
-- 契约：`a:int8[M,K]`、`b:int8[N,K]`，两侧逐行/逐输出 `float32` scale；int32 accumulate 后一次反量化。
-- 拒绝非 int8 输入或 K mismatch。
-
-### W4A16
-
-路径：`operators/w4a16/triton/`。
-
-- `w4a16_gemm`：本项目自研 Triton W4A16 kernel。
-- 权重布局：`qweight:int32[K/8,N]`，每 word LSB-first 包 8 个 int4；scale `[K/group_size,N]`；激活为 FP16/BF16。
-- 这是模型层唯一接线的 W4A16 实现；`myvllm.layers.linear` 硬导入该符号并对 packed 权重断言 TP=1。Marlin、`w4a16_backend` 和 `marlin` extra 均已删除或不存在。
-
-## Engine Integration
-
-`myvllm.engine.kv_backend` 是 attention + KV 写入的调度层：
-
-- **生产 8-bit KV 路径**：`CudaQuantizedKVBackend`，由 `CudaInt8KVBackend` 或 `CudaFp8KVBackend` 固定 payload dtype
-  - store：`operators.kv_cache.triton.quantize_and_scatter_per_token_head`
-  - prefill（fresh）：`operators.mini_flash_attention.triton.varlen_prefill_triton`（raw FP K/V，不回读量化缓存）
-  - prefill（chunked/prefix）：`operators.mini_flash_attention.triton.paged_prefill_int8_triton`
-  - decode：`operators.mini_flash_attention.triton.paged_decode_int8`
-- **生产 FP16 KV 路径**：`Fp16KVBackend(attention_backend="triton")`
-  - store：`operators.kv_cache.triton.store_kvcache`
-  - prefill/decode：`paged_prefill_triton` / `varlen_prefill_triton` / `paged_decode_triton`
-- **Oracle 路径**：`TorchReferenceKVBackend`
-  - 引擎参考 backend 使用 `operators.kv_cache.pytorch` 与 `operators.mini_flash_attention.pytorch` 对拍 INT8，不进入生产调度；FP8 的独立量化/反量化 oracle 位于 `operators.kv_cache.pytorch`，当前不会由该 backend 自动选择。
-- **Fusion 接入**：`myvllm.layers.layernorm`、`myvllm.layers.activation`、`myvllm.layers.quant` 直接导入 `operators.fused_quant.triton` 的 `rmsnorm_quantized`、`silu_and_mul_quantized`、`quant_per_token`。
-- **Linear 接入**：`myvllm.layers.linear` 导入 `operators.gemm.triton.int8_gemm` 与 `operators.w4a16.triton.w4a16_gemm`。
-
-## Operator Contracts
-
-### dtype
-
-- Attention：query/key/value 为 FP16/BF16；量化 KV payload 必须与模式一致，为 `torch.int8` 或 `torch.float8_e4m3fn`，scale 必须为 `torch.float32`。
-- Fused quant：输入 FP16/BF16，输出 `int8` + `float32` scale。
-- INT8 GEMM：`a`、`b` 必须为 `torch.int8`。
-- W4A16：`qweight` 为 `torch.int32`；scale 为 FP16/BF16。
-
-### shape / layout
-
-- Attention：query `[T,Hq,D]`；paged KV `[B,S,Hkv,D]`；`block_tables` `[B, max_blocks]`；`cu_seqlens` 长度 `B+1`。
-- 8-bit KV：单层 payload `[B,S,Hkv,D]`，dtype 为 signed INT8 或 FP8 E4M3FN；scale `[B,S,Hkv] float32`。payload 与 scale 使用相同 block、块内 token 和 KV head 索引。
-- INT8 GEMM：`a[M,K]`、`b[N,K]`、scale shape 与量化约定匹配。
-- W4A16：`qweight[K/8,N]`、`scale[K/group_size,N]`。
-
-### failure semantics
-
-- 目标 backend 不可用时必须显式报错：缺失 CUTLASS、dtype 不符、shape mismatch、连续/layout 错误、`slot_mapping` 越界。
-- 不自动切换后端；不静默 fallback。
-
-## Correctness & Benchmark
+新增算子入口时，先在 owning 算子族的 backend 包实现并导出，再更新该族 `SPEC` 的角色和边界；若增加新算子族，还须更新 `_registry.py` 的 `OPERATOR_PACKAGES`。接入引擎时必须继续更新实际 consumer（例如 `kv_backend.py` 或 `quant/backend.py`）、Config 验证、模型层 import 与聚焦测试。算子 oracle 通过只证明数学，注册测试证明交付声明，真实消费测试才证明 shipped surface。
 
 ```bash
-# attention 三 backend 对拍
-uv run python operators/mini_flash_attention/test.py --backends pytorch,triton
+# CPU：注册、角色与惰性导入
+uv run pytest tests/kernels/test_operator_registry.py -q
 
-# fused quant 对拍与边界
-uv run python operators/fused_quant/test.py --backends pytorch,triton
-uv run python operators/fused_quant/quant_test.py
+# 条件性 GPU：CUDA 量化 KV 的完整消费面
+uv run pytest tests/engine/kv_cache/test_backend_capability_matrix.py tests/kernels/test_paged_prefill_quantized_cuda.py tests/kernels/test_paged_decode_quantized_cuda.py -q
 
-# INT8 GEMM / W4A16
-uv run python operators/gemm/test.py
-uv run python operators/w4a16/test.py
-
-# KV store/dequant
-uv run python operators/kv_cache/test.py
+# 条件性 GPU：INT8/FP8 GEMM
+uv run pytest tests/kernels/test_int8_gemm.py tests/kernels/test_fp8_gemm.py -q
 ```
-
-引擎级验证（证明确实走到了生产路径）：
-
-```bash
-uv run pytest tests/kernels/test_int8_gemm.py tests/kernels/test_store_kvcache_int8.py tests/kernels/test_store_kvcache_fp8.py tests/kernels/test_fused_activation_quant.py -q
-uv run pytest tests/kernels/test_paged_prefill_int8.py tests/kernels/test_paged_decode_int8.py tests/kernels/test_w4a16.py tests/quantization/test_w4a16_linear.py -q
-```
-
-`operators/*/` 的对拍脚本证明**算子本身正确**；`tests/kernels/` 证明**引擎接线正确**。两者职责不重叠。

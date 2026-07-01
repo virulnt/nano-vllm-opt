@@ -11,9 +11,6 @@ INT8×INT8→INT32 GEMM，反量化融进 epilogue，是 W8A8 线性层（`myvll
 四方对拍，全部独立对齐 `pytorch/baseline.py` 的 float64 精确整数 oracle，互相不当
 oracle（`.claude/rules/kernels.md`）。
 
-各后端的角色（oracle / production / study）与边界以 `operators/gemm/__init__.py`
-的 `SPEC` 为准，本表只记实现手段与构建依赖。
-
 | Backend | 实现 | 依赖 |
 |---|---|---|
 | `pytorch/` | float64 精确整数 | torch |

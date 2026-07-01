@@ -1,14 +1,14 @@
 ---
 type: 性能实验
-title: Performance Profiling 与 Benchmark 方法
+title: 性能剖析与基准测试方法
 description: 按算子 → 引擎 → 端到端三层组织性能测量、归因与结果解释，并说明 serving 并发阶梯如何区分完成并发、零抢占驻留容量与理论 KV 容量。
 tags: [profiling, benchmarks, performance, kv-cache, attribution]
 openwiki:
   roles: [testing, workflow, operations]
   change_kinds: [benchmark, attribution, serving]
-  source_paths: [benchmarks/protocol.py, benchmarks/bench_serving.py, benchmarks/operator_replay.py, benchmarks/kv_cache_memory.py]
+  source_paths: [benchmarks/protocol.py, benchmarks/bench_serving.py, benchmarks/fp8_gemm_attribution.py, benchmarks/kv_cache_memory.py]
   symbols: [op_serving_cell, _ServingProbe, format_report, max_ok_concurrency]
-  test_paths: [tests/benchmarks/test_protocol.py, tests/benchmarks/test_operator_attribution.py, tests/benchmarks/test_bench_serving.py]
+  test_paths: [tests/benchmarks/test_protocol.py, tests/benchmarks/test_bench_serving.py, tests/benchmarks/test_steploop.py, tests/kernels/test_fp8_gemm.py]
   invariants: [算子微基准不得直接外推为端到端收益。, 请求完成不等于请求曾同时驻留，容量必须结合抢占与最大 forward 序列数解释。]
   validation_commands: [uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_protocol.py -q]
 ---
@@ -32,7 +32,7 @@ End-to-end confirmation
 ## 1. Measurement Principles
 
 - **对象先行**：先确定测的是算子延迟、引擎调度开销、KV 容量还是端到端吞吐，再选脚本。
-- **路径明确**：W8A8、FP16、INT8 KV、fresh/chunked prefill、CUDA graph / eager 必须显式标注，不可混称。
+- **路径明确**：W8A8 INT8/FP8、FP16、INT8/FP8 KV、fresh/chunked prefill、Triton/CUDA、CUDA graph/eager 必须显式标注，不可混称。
 - **复现封闭**：正式结果走 `benchmarks/protocol.py`，记录身份、命令、环境、数据指纹、原子落盘 manifest。
 - **保留失败**：OOM、失败格、异常样本必须保留，不能只展示成功样本。
 - **不跨批拼表**：不同硬件、commit、环境的结果不可直接合并；组间不可比时要显式说明。
@@ -43,14 +43,15 @@ End-to-end confirmation
 
 | 测量对象 | 主要入口 | 关注点 |
 |---|---|---|
-| 算子 replay | `benchmarks/operator_replay.py` | 固定输入 shape 下 attention / GEMM / quant 的延迟与带宽 |
-| 激活量化 | `benchmarks/benchmark_activation_quant.py`、`benchmarks/activation_quant_analysis.py` | per-token 量化延迟、CUDA graph 友好性 |
+| 算子归因 | `benchmarks/fp8_gemm_attribution.py`、各族 `operators/*/benchmark.py`（存在时） | 固定输入 shape 下 GEMM/attention/quant 的延迟与带宽；不得假设每族都有统一入口 |
+| 激活量化 | `operators/fused_quant/benchmark.py`、`operators/fused_quant/quant_benchmark.py` | per-token 与 producer-fused 量化延迟、CUDA graph 友好性 |
 | attention | `benchmarks/benchmark_prefilling.py`、`benchmarks/kv_decode_kernel_bench.py` | prefill/decode tile、INT8 paged decode |
 | KV store/dequant | `benchmarks/kv_cache_kernel_bench.py`、`benchmarks/dequant_backend.py` | INT8 store、dequant 带宽、backend 对照 |
 | INT8 GEMM | `benchmarks/int8_gemv_bandwidth.py` | GEMM 带宽与 M 维度 bucket |
-| W4A16 | `operators/w4a16/benchmark.py` | 自研 W4A16 kernel 微基准 |
+| FP8 GEMM | `benchmarks/fp8_gemm_probe.py`、`benchmarks/fp8_gemm_attribution.py` | `scaled_mm` 与 Triton 尾声在真实 shape/M 点的可行性、延迟与选路归因 |
+| W4A16 | 当前无独立 benchmark 入口 | 固定实现位于 `myvllm/layers/w4a16_triton.py`；性能结论未覆盖 |
 
-operator 微基准必须用 warm-up、同步、子进程隔离，排除 autotune cache 冷启动和主机侧抖动。
+operator 微基准必须用 warm-up、同步、子进程隔离，排除 autotune cache 冷启动和主机侧抖动。W8A8 FP8 的 `auto_probe` 会按真实 `(N,K,out_dtype)` 与 M 点测量 `scaled_mm`/Triton 候选并持久化软缓存；它只形成层级选路证据，不能替代引擎归因或端到端确认。CUDA 量化 KV 的正确性和 standalone CUDA graph capture/replay 测试也不是性能实验。
 
 ## 3. Engine Profiling
 
@@ -60,7 +61,7 @@ operator 微基准必须用 warm-up、同步、子进程隔离，排除 autotune
 |---|---|---|
 | KV 容量与显存 | `benchmarks/kv_cache_memory.py`、`benchmarks/kv_budget.py`、`benchmarks/perf_matrix.py` | block 字节、可分配页数、上下文/吞吐矩阵 |
 | attention tile | `benchmarks/prefill_tile_search.py` | block size 16 相关 tile 搜索；结果不得外推为任意 block size |
-| 前缀与混合批 | `benchmarks/prefix_ttft.py`、`benchmarks/mixed_batch_trace.py`、`benchmarks/steploop.py` | prefix reuse、TTFT、decode 优先和公平性轨迹 |
+| 前缀与混合批 | `benchmarks/prefix_ttft.py`、`benchmarks/steploop.py` | prefix reuse、TTFT、decode 优先和公平性轨迹 |
 | 驱逐 | `benchmarks/eviction_matrix.py`、`benchmarks/eviction_overhead.py` | score/oldest、sink/recent window、带宽与真实释放分列 |
 
 引擎 profiling 必须与 `myvllm/config.py` 的 `kvcache_block_size`、`kvcache_dtype`、`kv_eviction_*` 等字段对齐；block size 不是普通调参。
@@ -72,7 +73,7 @@ operator 微基准必须用 warm-up、同步、子进程隔离，排除 autotune
 | 指标 | 主要入口 | 关注点 |
 |---|---|---|
 | TTFT | `benchmarks/prefix_ttft.py` | 首 token 时间，区分 fresh / prefix hit |
-| TPOT / ITL | `benchmarks/steploop.py`、`benchmarks/mixed_batch_trace.py` | 每 token / 每步延迟 |
+| TPOT / ITL | `benchmarks/steploop.py`、`benchmarks/bench_serving.py` | 每 token / 每步延迟 |
 | Throughput | `benchmarks/perf_matrix.py` | tok/s，区分 eager / CUDA graph、batch size |
 | Peak GPU memory | `benchmarks/kv_cache_memory.py`、`benchmarks/perf_matrix.py` | 12 GB 卡上的上下文上限 |
 | 长上下文 passkey | `benchmarks/needle_probe.py` | 指定长度和样本内的检索能力，不代表通用长上下文质量 |
@@ -110,7 +111,7 @@ kernel 测得快不等于系统变快。常见归因错误：
 - **环境**：CUDA、PyTorch、Triton、Python 版本，以及 `TORCH_COMPILE_DISABLE` 等关键环境变量。
 - **命令**：完整可复现命令行。
 - **数据指纹**：数据集 hash、tokenizer 设置、采样范围。
-- **执行路径**：W8A8/FP16、INT8/FP16 KV、eager/graph、fresh/chunked。
+- **执行路径**：W8A8 INT8/FP8 或 BF16、INT8/FP8/FP16 KV、Triton/CUDA、eager/graph、fresh/chunked。
 - **原子落盘**：stdout 结构化解析 + manifest 写入，避免半份结果成为事实源。
 
 子进程隔离用于防止主进程显存碎片与 autotune 状态污染；warm-up 必须足够让 Triton autotune 稳定。
@@ -119,13 +120,13 @@ kernel 测得快不等于系统变快。常见归因错误：
 
 - `results/` 中的 stage 报告只能在其明确写出的硬件、命令、样本、eager/CUDA graph 和采样条件下引用；它们不是源码契约，也不能把未实测数字补成结论。
 - `data/`、`logs/` 是生成物，不作为文档事实源。
-- 没有 `results/` 实测佐证的性能数字一律写明“未覆盖”，不得按相邻配置外推。
+- 没有 `results/` 实测佐证的性能数字一律写明“未覆盖”，不得按相邻配置外推。W8A8 FP8 只能引用 `results/system/w8a8-fp8/report.md` 的 FP16 KV、eager 和既定 workload 边界；CUDA 量化 KV paged prefill 后尚未重跑的 serving 格不能沿用旧“不支持”口径，也不能补写新性能结论。
 
 ## 常用验证
 
 ```bash
 # 协议与函数级测试
-uv run pytest tests/benchmarks/test_protocol.py tests/benchmarks/test_operator_attribution.py -q
+uv run pytest tests/benchmarks/test_protocol.py tests/benchmarks/test_timing.py -q
 
 # 容量、显存、驱逐
 uv run pytest tests/benchmarks/test_kv_budget.py tests/benchmarks/test_kv_cache_memory.py tests/benchmarks/test_eviction_matrix.py -q
@@ -133,6 +134,6 @@ uv run pytest tests/benchmarks/test_kv_budget.py tests/benchmarks/test_kv_cache_
 # Serving 并发阶梯的解析、汇总和容量语义
 uv run pytest tests/benchmarks/test_bench_serving.py -q
 
-# 混合批与 trace
-uv run pytest tests/benchmarks/test_mixed_batch_trace.py -q
+# 步循环与用户侧时延统计
+uv run pytest tests/benchmarks/test_steploop.py tests/benchmarks/test_bench_serving.py -q
 ```

@@ -13,9 +13,9 @@ paths:
 
 # 代码注释规范
 
-全仓库通用纪律。`operators/**/csrc/**` 下的 C++/CUDA 另有专属层（Doxygen 形式、布局标注
-排版、kernel 执行模型必写项、mfa 上游血缘边界），见 `cpp-cuda-comments.md`；Triton 侧的
-落法见 `kernels.md`。
+全仓库通用纪律。`operators/` 下的 C++/CUDA 另有专属层（Doxygen 形式、布局标注排版、
+kernel 执行模型必写项、mfa 上游血缘边界），见 `cpp-cuda-comments.md`；Triton 侧的落法见
+`kernels.md`。
 
 注释为代码评审者和后续维护者服务，优先解释代码本身无法表达的**原因、约束和边界**，
 不追求注释覆盖率，不要求每个私有函数都有长 docstring。两条前置原则：

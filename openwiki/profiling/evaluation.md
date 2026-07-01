@@ -1,6 +1,6 @@
 ---
 type: 质量评测
-title: Performance Optimization 的 Quality Gate
+title: 性能优化的质量门禁
 description: 区分 fresh 与真实 scale-only INT8/FP8 KV 消费路径的 PPL、logits 保真度、lm-eval recovery 与 adapter parity，作为性能分析结果的有效性护栏。
 tags: [evaluation, profiling, w8a8, fidelity, lm-eval]
 ---
@@ -34,8 +34,8 @@ tags: [evaluation, profiling, w8a8, fidelity, lm-eval]
 
 | 评测 | 入口 | 目的与边界 |
 |---|---|---|
-| PPL | `benchmarks/eval_harness.py`、`scripts/eval_w8a8.py` | 语言建模损失；注明 fresh 或 chunked KV 路径 |
-| logits fidelity | `scripts/eval_fidelity.py`、`benchmarks/fidelity_gate.py` | FP 与真实 W8A8 logits 的 top-1、KL、finite 护栏；不是下游质量终判 |
+| PPL | `benchmarks/eval_harness.py`、`scripts/eval_w8a8.py` | 语言建模损失；注明 fresh 或 chunked KV 路径，并标明 `w8a8_int8`/`w8a8_fp8` |
+| logits fidelity | `scripts/eval_fidelity.py`、`benchmarks/fidelity_gate.py` | FP 与正式 compressed-tensors W8A8 logits 的 top-1、KL、finite 护栏；不是下游质量终判 |
 | recovery | `scripts/eval_recovery.py`、`benchmarks/lm_eval_adapter.py` | lm-evaluation-harness 进程内适配真实引擎，对 FP 基线与 W8A8 独立子进程比较 |
 | adapter parity | `scripts/eval_adapter_parity.py` | 验证适配器和 HF 对照后端的一致性 |
 
@@ -43,7 +43,7 @@ tags: [evaluation, profiling, w8a8, fidelity, lm-eval]
 
 ## 结果可回放要求
 
-`benchmarks/protocol.py` 规定正式结果应包含运行身份、命令/环境、数据指纹与清晰的真实路径标记；子进程 stdout 使用协议化输出，结果/manifest 采用原子写入，避免半份结果成为事实源。采样限制、未测项和无 GPU 情形必须在报告中标注；没有 `results/` 实测佐证的数字一律写明“未覆盖”，不得补成结论或按相邻配置外推。尤其 fresh PPL 不能作为 8-bit KV **读取**质量的证明；只有 chunked 路径覆盖这一误差源。`results/kv-cache/scale-only-contract/report.md` 是当前 scale-only INT8/FP8 的实测证据，并明确限制了样本、长度、失败格和不能外推的结论；引用其中数字时必须携带这些边界。
+`benchmarks/protocol.py` 规定正式结果应包含运行身份、命令/环境、数据指纹与清晰的真实路径标记；子进程 stdout 使用协议化输出，结果/manifest 采用原子写入，避免半份结果成为事实源。采样限制、未测项和无 GPU 情形必须在报告中标注；没有 `results/` 实测佐证的数字一律写明“未覆盖”，不得补成结论或按相邻配置外推。尤其 fresh PPL 不能作为 8-bit KV **读取**质量的证明；只有 chunked 路径覆盖这一误差源。`results/system/w8a8-fp8/report.md` 已在指定 RTX 4070 SUPER、Qwen3-4B、FP16 KV 与样本条件下覆盖 GSM8K，但 HellaSwag、FP8 长上下文 needle 和 FP8 权重 × INT8 KV 组合未覆盖；不得把“该样本未见可见塌陷”外推成通用无损。`results/kv-cache/scale-only-contract/report.md` 是当前 scale-only INT8/FP8 的实测证据，并明确限制了样本、长度、失败格和不能外推的结论；引用其中数字时必须携带这些边界。
 
 ## 事实源关系
 
