@@ -36,14 +36,14 @@ def test_int8_plan_resolves_to_int8_gemm():
 
 
 def test_fp8_plan_explicit_scaled_mm():
-    from operators.gemm_fp8.scaled_mm import fp8_gemm_scaled_mm
+    from operators.quant_fp8.pytorch import fp8_gemm_scaled_mm
 
     fn = resolve_linear_backend(ExecutionPlan.W8A8_FP8, fp8_gemm_backend="scaled_mm")
     assert fn is fp8_gemm_scaled_mm
 
 
 def test_fp8_plan_explicit_triton_epilogue():
-    from operators.gemm_fp8.triton import fp8_gemm_triton_epilogue
+    from operators.quant_fp8.triton import fp8_gemm_triton_epilogue
 
     fn = resolve_linear_backend(ExecutionPlan.W8A8_FP8, fp8_gemm_backend="triton_epilogue")
     assert fn is fp8_gemm_triton_epilogue
@@ -61,7 +61,7 @@ def test_auto_probe_requires_shape_and_dtype():
 
 @pytest.mark.gpu
 def test_auto_probe_returns_working_callable_and_matches_oracle(isolated_probe_cache):
-    from operators.gemm_fp8.pytorch import reference_fp8_gemm
+    from operators.quant_fp8.pytorch import reference_fp8_gemm
 
     gemm = resolve_linear_backend(
         ExecutionPlan.W8A8_FP8,
@@ -134,7 +134,7 @@ def test_auto_probe_skips_scaled_mm_measurement_for_fp16_output(
 def test_auto_probe_skips_scaled_mm_measurement_for_shape_not_divisible_by_16(
     monkeypatch, isolated_probe_cache
 ):
-    """cuBLASLt 要求 K、N 都整除 16（见 operators/gemm_fp8/scaled_mm/kernel.py 的
+    """cuBLASLt 要求 K、N 都整除 16（见 operators/quant_fp8/pytorch/scaled_mm.py 的
     Commit 6 记录）；K/N 不整除 16 时 auto_probe 必须直接跳过 scaled_mm 测量，不能
     让测量本身因为 cuBLASLt 报错而崩溃。"""
     import myvllm.quant.backend as backend_module

@@ -24,21 +24,35 @@ sm_89（Ada）的 Ampere 混合精度路线；按 spec §10/§11 第 4 项的停
 
 from __future__ import annotations
 
-import importlib
 from typing import TYPE_CHECKING
+
+from operators._registry import Entry, OperatorSpec, lazy_submodule_getattr
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
     from . import cuda, pytorch, triton
 
-_SUBMODULES = frozenset({"pytorch", "triton", "cuda"})
+SPEC = OperatorSpec(
+    backends={
+        "pytorch": {
+            "w4a16_gemm_reference": Entry("oracle", "显式解包 + 分组反量化参考"),
+        },
+        "triton": {
+            "w4a16_gemm": Entry("production", "myvllm/layers/linear.py 硬导入，断言 tp=1"),
+        },
+        "cuda": {
+            "w4a16_gemm": Entry("study", "项目自己的实现，不是外部 kernel 包装；不接引擎"),
+        },
+    },
+    unsupported={
+        "cutlass": "硬件不可达：CUTLASS 的 int4 混合输入主循环只有 Sm90/Sm100，"
+                   "不覆盖本机 sm_89；不退化成先反量化成 dense 再走标准 GEMM",
+        "cute": "未实现",
+    },
+)
 
-__all__ = ["pytorch", "triton", "cuda"]
+__all__ = ["pytorch", "triton", "cuda", "SPEC"]
 
-
-def __getattr__(name: str):
-    if name in _SUBMODULES:
-        return importlib.import_module(f"{__name__}.{name}")
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_submodule_getattr(__name__, SPEC)
 
 
 def __dir__() -> list[str]:

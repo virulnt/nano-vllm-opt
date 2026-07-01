@@ -1,7 +1,7 @@
-"""FP8 GEMM 两个后端（`operators/gemm_fp8/`）数值正确性测试。
+"""FP8 GEMM 两个后端（`operators/quant_fp8/`）数值正确性测试。
 
 对应 `.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §6/Commit 4。oracle 是
-`operators/gemm_fp8/pytorch/baseline.py`（float64 精确累加），不 import 任一后端。
+`operators/quant_fp8/pytorch/baseline.py`（float64 精确累加），不 import 任一后端。
 
 与 INT8 版 `test_int8_gemm.py` 的关键差异：INT32 累加逐位精确，可以用 `rtol=2e-3` 之类
 的小容差直接对拍；FP8 路径是 FP32 累加 + bf16/fp16 输出舍入，量级判据用 SQNR
@@ -12,10 +12,9 @@
 import torch
 import pytest
 
-from operators.gemm_fp8.pytorch import reference_fp8_gemm
-from operators.gemm_fp8.scaled_mm import fp8_gemm_scaled_mm
-from operators.gemm_fp8.triton import fp8_gemm_triton_epilogue, m_bucket
-from operators.gemm_fp8.triton.kernel import _fp8_gemm_kernel, M_BUCKET_CAP
+from operators.quant_fp8.pytorch import reference_fp8_gemm, fp8_gemm_scaled_mm
+from operators.quant_fp8.triton import fp8_gemm_triton_epilogue, m_bucket
+from operators.quant_fp8.triton.kernel import _fp8_gemm_kernel, M_BUCKET_CAP
 
 pytestmark = pytest.mark.gpu
 
@@ -84,7 +83,7 @@ def test_scaled_mm_matches_oracle_with_bf16_output():
 
 def test_scaled_mm_rejects_fp16_output_instead_of_returning_wrong_numbers():
     """实测发现：逐行/逐列缩放 + fp16 输出在本环境下不报错但数值错误（幅值偏大
-    60~90x，见 operators/gemm_fp8/scaled_mm/kernel.py 模块 docstring）。后端 A
+    60~90x，见 operators/quant_fp8/pytorch/scaled_mm.py 模块 docstring）。后端 A
     必须显式拒绝这个组合，不能让调用方拿到静默错误的结果。"""
     a, b, a_scale, b_scale = _make_operands(32, 64, 256)
     with pytest.raises(ValueError):

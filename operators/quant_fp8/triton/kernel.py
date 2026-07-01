@@ -1,361 +1,143 @@
-"""
-FP8 量化 Triton Kernel — WGMMA 版本
+"""FP8 E4M3×FP8 E4M3→FP32 GEMM（Triton），反量化融进 epilogue（后端 B，见 spec §6）。
 
-关键设计：
-  - FP8 指针直接以 float8e4nv 类型传入（不做 uint8 转换）
-  - tl.dot(fp8_a, tl.trans(fp8_b)) → Triton 自动发射 wgmma.mma_async（SM90+）
-  - 不再做 .to(tl.float16) 的 cast，避免退化成 HMMA
+结构直接复刻 `operators/gemm/triton/kernel.py`（INT8 版）：权重 ``b`` 布局
+``[N, K]``，kernel 内把 ``b`` 当 ``[K, N]`` 索引（隐式转置，省一次物理拷贝，
+``b`` 沿 K 连续正是 ``tl.dot`` 想要的布局）。唯一算法差异是累加器 dtype 从
+``int32`` 换成 ``float32``——``tl.dot`` 对 FP8 输入只支持 FP32 累加，这正是
+spec §6 恒等式 ``Y[i,j] = (Σ_k qA·qW)·sA[i]·sW[j]`` 依赖的精度前提：缩放因子是
+事后一次性乘上去的秩 1 外积，不参与求和，求和本身必须先在 FP32 精度下做完。
 
-实现方案：
-  - Per-Tensor FP8 GEMM：K-loop 后统一乘 scalar scale
-  - Per-Block FP8 GEMM：每个 K-tile 乘对应 per-group scale，再累加
+溢出核算（spec §6）：E4M3 幅值上限 448，Qwen3-4B 最大 K=9728（``down_proj`` 输入），
+最坏单元素乘积量级 ``448²≈2.0e5``，K 项累加上限 ``448²·9728≈1.95e9``，FP32 可精确
+表示到 2^24≈1.68e7——**这个量级已经超出 FP32 精确整数范围**，意味着累加本身在
+FP32 下会有相对误差（量级 1e-7，FP32 的 ULP），但不会溢出（FP32 最大值 ~3.4e38，
+1.95e9 远小于它）。这与 INT32 累加逐位精确不同：FP8 路径的正确性判据只能是
+"数值接近"而不是"逐位相等"，测试因此用 SQNR/相对误差而不是精确对拍。
 
-Triton 版本要求：>= 3.0（float8e4nv dtype 支持）
+参照并核实过的一份 Hopper（SM90）FP8 实现及其 DEV_LOG：在 H20 上开发的 per-tensor /
+per-block 方案（CUTLASS + CuTe），曾作为独立探索迁入本仓，因硬件目标（WGMMA vs sm_89）
+与量化粒度（per-tensor/per-block vs per-token×per-channel）都不适用而移除，其可复用
+结论保留在下面三条里。核实结论——它的两条经验哪些能搬、哪些不能搬到
+RTX 4070 SUPER（sm_89）：
+
+* **能搬且已经在用**：FP8 张量必须以 ``torch.float8_e4m3fn`` 原生 dtype 直传
+  ``tl.load``/``tl.dot``，不能先 ``.to(tl.float16)`` 再算——那份 DEV_LOG 记录了
+  H20 上转成 FP16 会退化成 HMMA、吞吐掉到 0.7×FP16 的教训。本 kernel 全程没有
+  任何中间 cast，`a`/`b` 从 `tl.load` 到 `tl.dot` 都是 fp8。
+* **不能直接搬的结论**："B 用 (N,K) 原生布局 + ``tl.trans`` 比 (K,N) 直接存储快 3×"
+  是 H20 上的实测，不能假设在 sm_89 上同样成立或同样适用于本 kernel 已经用的
+  「stride 隐式转置」写法。已用 `benchmarks/fp8_gemm_probe.py` 之外的独立脚本在本卡
+  上对比这两种写法（Qwen3-4B 四个真实投影 × M∈{1,8,64,512,4096}），结果两者吞吐
+  差异在 1% 噪声范围内、输出逐位一致——说明 Triton 编译器在 sm_89 上把两种写法编译
+  成了等价访存，`tl.trans` 不是必需的，继续沿用与 INT8 版一致的隐式转置写法。
+* **完全不搬**：per-tensor / per-block（128 along K）两种量化粒度。本 kernel 固定
+  per-token（激活）× per-channel（权重）——这是 spec §3 的匹配表要求，也是 Commit
+  0A 实测 llm-compressor `FP8_DYNAMIC` 产物的真实粒度；per-block 是 spec §1/§3
+  显式列为非目标的 FP8_BLOCK，`myvllm/quant/scheme.py` 会显式拒绝，不是这里能不能
+  实现的问题，是契约上不接受。
+
+顺带验证了一个额外事实（供 spec §6/§9 参照，不外推）：本 kernel 在 M=4096 时四个
+投影稳定在 ~136-145 TFLOPs/s，仍明显低于 INT8 同形状的 220+ TFLOPs/s（见
+`benchmarks/fp8_gemm_probe.py` 记录），但显著优于后端 A 的逐行/逐列缩放路径在
+同形状下的 ~53 TFLOPs/s——这印证了 spec §8.2 的结论：后端 B 才是 prefill 区间
+应该选的路径。
 """
 
 import torch
 import triton
 import triton.language as tl
-from typing import Optional, Tuple
 
-FP8_MAX = 448.0
-FP8_DTYPE = torch.float8_e4m3fn
+__all__ = ["fp8_gemm_triton_epilogue", "m_bucket"]
 
-
-# ============================================================
-# Part 1：Per-Tensor FP8 量化（Python 层，直接复用）
-# ============================================================
-
-def triton_fp8_per_tensor_quant(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Per-Tensor FP8 量化（Python 实现，用于配合 Triton GEMM）。
-
-    Returns:
-        q         : float8_e4m3fn，与 x 相同形状
-        inv_scale : scalar float32（解量化 scale = amax / 448.0）
-    """
-    x_f32 = x.float()
-    amax = x_f32.abs().amax().clamp(min=1e-12)
-    inv_scale = (amax / FP8_MAX).to(torch.float32)
-    scale = FP8_MAX / amax
-    q = (x_f32 * scale).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE)
-    return q, inv_scale
+# 与 operators/gemm/triton/kernel.py 同一分桶策略：把 autotune key 里的 M 归到
+# 2 的幂桶，避免每个新 M 都触发一次配置扫描（约 2 秒）。
+M_BUCKET_CAP = 128
 
 
-# ============================================================
-# Part 2：Per-Block FP8 激活量化（Python 层）
-# ============================================================
+def m_bucket(m: int) -> int:
+    return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 
-def triton_fp8_per_block_act_quant(
-    x: torch.Tensor,
-    group_size: int = 128,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Per-Block FP8 激活量化（沿 K 维 group_size 分组）。
-
-    Returns:
-        q         : (M, K) float8_e4m3fn
-        inv_scales: (M, K // group_size) float32
-    """
-    M, K = x.shape
-    assert K % group_size == 0
-    ngroups = K // group_size
-
-    x_g = x.float().reshape(M, ngroups, group_size)
-    amax_g = x_g.abs().amax(dim=-1).clamp(min=1e-12)
-    inv_scales = amax_g / FP8_MAX
-    q_g = x_g / inv_scales.unsqueeze(-1)
-    q = q_g.clamp(-FP8_MAX, FP8_MAX).reshape(M, K).to(FP8_DTYPE)
-    return q, inv_scales.to(torch.float32)
-
-
-# ============================================================
-# Part 3：Per-Tensor FP8 GEMM Kernel（WGMMA）
-# ============================================================
 
 @triton.autotune(
     configs=[
-        # FP8 WGMMA 最优：BLOCK_M=128, BLOCK_N=256, BLOCK_K=64
-        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 256, 'BLOCK_K': 64,
-                       'num_warps': 8, 'num_stages': 4}),
-        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 128, 'BLOCK_K': 64,
-                       'num_warps': 8, 'num_stages': 4}),
-        triton.Config({'BLOCK_M': 64,  'BLOCK_N': 256, 'BLOCK_K': 64,
-                       'num_warps': 4, 'num_stages': 4}),
-        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 256, 'BLOCK_K': 128,
-                       'num_warps': 8, 'num_stages': 3}),
-        triton.Config({'BLOCK_M': 64,  'BLOCK_N': 128, 'BLOCK_K': 64,
-                       'num_warps': 4, 'num_stages': 3}),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=4, num_warps=4),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=4, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=3, num_warps=4),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+        # 借自模块 docstring 记载的那份 H100/H20 FP8 实现的调优起点
+        # （BLOCK_N=256），在 sm_89 上按 fp8_b_layout_probe 实测对比只是"多一个候选
+        # 不吃亏"（autotune 会按实测选，不会强行用它），未单独证明它是最优。
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64}, num_stages=4, num_warps=8),
     ],
-    key=['M', 'N', 'K'],
+    key=["M_BUCKET", "N", "K"],
 )
 @triton.jit
-def _fp8_per_tensor_gemm_wgmma_kernel(
-    a_ptr,          # (M, K) float8e4nv
-    b_ptr,          # (N, K) float8e4nv（B 以行优先存储，每行长 K）
-    out_ptr,        # (M, N) bfloat16
-    inv_scale_a,    # scalar float32：inv_scale_a = amax_a / 448
-    inv_scale_b,    # scalar float32：inv_scale_b = amax_b / 448
+def _fp8_gemm_kernel(
+    A_ptr, B_ptr, C_ptr, As_ptr, Bs_ptr,
     M, N, K,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
+    stride_am, stride_ak,
+    stride_bn, stride_bk,
+    stride_cm, stride_cn,
+    M_BUCKET,   # 仅参与 autotune key 的分档，kernel 主体不读
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    """
-    Per-Tensor FP8 GEMM：out = (a @ b.T) * inv_scale_a * inv_scale_b
-
-    关键：
-      - a_ptr / b_ptr 为 float8e4nv 指针，tl.load 直接得到 float8e4nv tensor
-      - tl.dot(a_tile, tl.trans(b_tile)) → wgmma.mma_async（SM90+）
-      - scalar scale 在 K-loop 结束后统一乘（最高效）
-    """
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
 
-    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    a_ptrs = A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    # b 视作 [K, N]：行 offs_k、列 offs_n（"隐式转置"，同 INT8 版）
+    b_ptrs = B_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
 
-    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        k_remain = K - k * BLOCK_K
+        # other=0.0：越界位置补 0（FP8 网格上可精确表示的值），不污染累加。
+        a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_remain), other=0.0)
+        b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_remain) & (offs_n[None, :] < N), other=0.0)
+        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
 
-    for k_start in range(0, tl.cdiv(K, BLOCK_K)):
-        k_offs = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
-
-        # 直接加载 FP8（float8e4nv），不做任何类型转换
-        a_tile = tl.load(
-            a_ptr + m_offs[:, None] * K + k_offs[None, :],
-            mask=(m_offs[:, None] < M) & (k_offs[None, :] < K),
-            other=0.0,
-        )
-        b_tile = tl.load(
-            b_ptr + n_offs[:, None] * K + k_offs[None, :],
-            mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
-            other=0.0,
-        )
-
-        # WGMMA：FP8 dot → FP32 accumulator
-        # tl.dot 看到 float8e4nv 输入，SM90+ 自动发射 wgmma.mma_async
-        acc = tl.dot(a_tile, tl.trans(b_tile), acc=acc, out_dtype=tl.float32)
-
-    # 应用标量 scale（一次乘法，比 per-element 更高效）
-    alpha = inv_scale_a.to(tl.float32) * inv_scale_b.to(tl.float32)
-    acc = acc * alpha
-
-    # 写输出（BF16）
-    out_ptrs = out_ptr + m_offs[:, None] * N + n_offs[None, :]
-    tl.store(
-        out_ptrs,
-        acc.to(tl.bfloat16),
-        mask=(m_offs[:, None] < M) & (n_offs[None, :] < N),
-    )
+    # epilogue：反量化融合，FP32 累加结果不落 HBM。
+    a_scale = tl.load(As_ptr + offs_m, mask=offs_m < M, other=0.0)
+    b_scale = tl.load(Bs_ptr + offs_n, mask=offs_n < N, other=0.0)
+    c = acc * a_scale[:, None] * b_scale[None, :]
+    c = c.to(C_ptr.dtype.element_ty)  # 跟随输出 tensor dtype（fp16 / bf16）
+    c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+    tl.store(c_ptrs, c, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
 
-def triton_fp8_per_tensor_gemm(
+def fp8_gemm_triton_epilogue(
     a: torch.Tensor,
-    a_inv_scale: torch.Tensor,
     b: torch.Tensor,
-    b_inv_scale: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
+    """``a[float8_e4m3fn,(M,K)] @ b[float8_e4m3fn,(N,K)].T -> out_dtype (M,N)``。
+
+    与 ``operators.gemm.triton.int8_gemm`` 同一调用约定：``b`` 是 ``nn.Linear``
+    权重布局，融合 per-row/per-col 反量化，``out_dtype`` 需与调用方激活 dtype 一致。
     """
-    Per-Tensor FP8 GEMM（Triton WGMMA 实现）。
-
-    Args:
-        a           : (M, K) float8_e4m3fn
-        a_inv_scale : scalar float32
-        b           : (N, K) float8_e4m3fn
-        b_inv_scale : scalar float32
-        out_dtype   : 输出精度（默认 bfloat16）
-
-    Returns:
-        out : (M, N) out_dtype
-    """
-    assert a.dtype == torch.float8_e4m3fn, f"a.dtype must be float8_e4m3fn, got {a.dtype}"
-    assert b.dtype == torch.float8_e4m3fn, f"b.dtype must be float8_e4m3fn, got {b.dtype}"
-
-    M, K = a.shape
-    N = b.shape[0]
-
-    # 输出直接为 BF16（kernel 内部 acc=FP32，store 为 BF16）
-    out = torch.empty(M, N, dtype=torch.bfloat16, device=a.device)
-
-    # 确保 contiguous
-    a = a.contiguous()
-    b = b.contiguous()
-
-    def grid(meta):
-        return (triton.cdiv(M, meta['BLOCK_M']), triton.cdiv(N, meta['BLOCK_N']))
-
-    _fp8_per_tensor_gemm_wgmma_kernel[grid](
-        a, b, out,
-        a_inv_scale.float().item(),
-        b_inv_scale.float().item(),
-        M, N, K,
+    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+        raise TypeError(f"a/b 必须为 float8_e4m3fn，实际为 {a.dtype}/{b.dtype}")
+    m, k = a.shape
+    n, kb = b.shape
+    if k != kb:
+        raise ValueError(f"K 不匹配：a={tuple(a.shape)} b={tuple(b.shape)}")
+    c = torch.empty((m, n), dtype=out_dtype, device=a.device)
+    if m == 0 or n == 0:
+        return c
+    grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(n, meta["BLOCK_N"]))
+    _fp8_gemm_kernel[grid](
+        a, b, c, a_scale, b_scale,
+        m, n, k,
+        a.stride(0), a.stride(1),
+        b.stride(0), b.stride(1),
+        c.stride(0), c.stride(1),
+        m_bucket(m),
     )
-
-    if out_dtype != torch.bfloat16:
-        out = out.to(out_dtype)
-    return out
-
-
-# ============================================================
-# Part 4：Per-Block FP8 GEMM Kernel（WGMMA + per-group scale）
-# ============================================================
-
-@triton.autotune(
-    configs=[
-        # BLOCK_K = GROUP_SIZE = 128，FP8 WGMMA 每个 K-tile 一个 group
-        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 256, 'BLOCK_K': 128,
-                       'num_warps': 8, 'num_stages': 3}),
-        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 128, 'BLOCK_K': 128,
-                       'num_warps': 8, 'num_stages': 3}),
-        triton.Config({'BLOCK_M': 64,  'BLOCK_N': 256, 'BLOCK_K': 128,
-                       'num_warps': 4, 'num_stages': 3}),
-        triton.Config({'BLOCK_M': 64,  'BLOCK_N': 128, 'BLOCK_K': 128,
-                       'num_warps': 4, 'num_stages': 3}),
-        triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64,  'BLOCK_K': 128,
-                       'num_warps': 4, 'num_stages': 3}),
-    ],
-    key=['M', 'N', 'K'],
-)
-@triton.jit
-def _fp8_per_block_gemm_wgmma_kernel(
-    # A: (M, K) FP8
-    a_ptr,
-    a_inv_scales_ptr,  # (M, K // GROUP_SIZE) float32
-    # B: (N, K) FP8（行优先，行长 K）
-    b_ptr,
-    b_inv_scales_ptr,  # (N // GROUP_SIZE, K // GROUP_SIZE) float32
-    # 输出
-    out_ptr,           # (M, N) bfloat16
-    # 维度
-    M, N, K,
-    GROUP_SIZE: tl.constexpr,   # = BLOCK_K = 128
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,      # 必须 == GROUP_SIZE
-):
-    """
-    Per-Block FP8 GEMM：
-      out[i,j] = Σ_g inv_scale_a[i,g] * inv_scale_b[j//128,g]
-                   * raw_dot(q_a[i,g*128:], q_b[j,g*128:])
-
-    策略：
-      - BLOCK_K = GROUP_SIZE = 128，每 K-tile 恰好对应一个 group
-      - 对每个 K-tile：raw = tl.dot(fp8_a, fp8_b.T)（WGMMA）
-      - 然后：acc += raw * a_scale[:, None] * b_scale[None, :]
-    """
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-
-    m_start = pid_m * BLOCK_M
-    n_start = pid_n * BLOCK_N
-
-    m_offs = m_start + tl.arange(0, BLOCK_M)
-    n_offs = n_start + tl.arange(0, BLOCK_N)
-
-    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-
-    ngroups_k = K // GROUP_SIZE
-
-    for k_tile in range(ngroups_k):
-        k_offs = k_tile * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
-
-        # 加载 A tile：(BLOCK_M, GROUP_SIZE) float8e4nv
-        a_tile = tl.load(
-            a_ptr + m_offs[:, None] * K + k_offs[None, :],
-            mask=(m_offs[:, None] < M) & (k_offs[None, :] < K),
-            other=0.0,
-        )
-        # 加载 B tile：(BLOCK_N, GROUP_SIZE) float8e4nv
-        b_tile = tl.load(
-            b_ptr + n_offs[:, None] * K + k_offs[None, :],
-            mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
-            other=0.0,
-        )
-
-        # WGMMA：raw FP8 dot（不带任何 scale）
-        raw = tl.dot(a_tile, tl.trans(b_tile), out_dtype=tl.float32)
-
-        # 加载当前 K-group 的 scale
-        # a_inv_scales: (M, K//GROUP_SIZE)，取 [:, k_tile]
-        a_scale = tl.load(
-            a_inv_scales_ptr + m_offs * ngroups_k + k_tile,
-            mask=m_offs < M,
-            other=1.0,
-        ).to(tl.float32)  # (BLOCK_M,)
-
-        # b_inv_scales: (N//GROUP_SIZE, K//GROUP_SIZE)
-        # b 的 N-block：n_offs // GROUP_SIZE
-        b_block_n = n_offs // GROUP_SIZE
-        b_scale = tl.load(
-            b_inv_scales_ptr + b_block_n * ngroups_k + k_tile,
-            mask=n_offs < N,
-            other=1.0,
-        ).to(tl.float32)  # (BLOCK_N,)
-
-        # 应用 per-group scale，累加到 acc
-        acc = acc + raw * a_scale[:, None] * b_scale[None, :]
-
-    # 写输出（BF16）
-    out_ptrs = out_ptr + m_offs[:, None] * N + n_offs[None, :]
-    tl.store(
-        out_ptrs,
-        acc.to(tl.bfloat16),
-        mask=(m_offs[:, None] < M) & (n_offs[None, :] < N),
-    )
-
-
-def triton_fp8_per_block_gemm(
-    a: torch.Tensor,
-    a_inv_scales: torch.Tensor,
-    b: torch.Tensor,
-    b_inv_scales: torch.Tensor,
-    out_dtype: torch.dtype = torch.bfloat16,
-) -> torch.Tensor:
-    """
-    Per-Block FP8 GEMM（Triton WGMMA 实现）。
-
-    Args:
-        a           : (M, K) float8_e4m3fn
-        a_inv_scales: (M, K // 128) float32
-        b           : (N, K) float8_e4m3fn
-        b_inv_scales: (N // 128, K // 128) float32
-        out_dtype   : 输出精度（默认 bfloat16）
-
-    Returns:
-        out : (M, N) out_dtype
-    """
-    assert a.dtype == torch.float8_e4m3fn
-    assert b.dtype == torch.float8_e4m3fn
-
-    M, K = a.shape
-    N = b.shape[0]
-    GROUP_SIZE = 128
-
-    assert K % GROUP_SIZE == 0, f"K={K} must be divisible by GROUP_SIZE={GROUP_SIZE}"
-    assert a_inv_scales.shape == (M, K // GROUP_SIZE), \
-        f"a_inv_scales.shape={a_inv_scales.shape}, expected ({M}, {K // GROUP_SIZE})"
-    assert b_inv_scales.shape == (N // GROUP_SIZE, K // GROUP_SIZE), \
-        f"b_inv_scales.shape={b_inv_scales.shape}, expected ({N // GROUP_SIZE}, {K // GROUP_SIZE})"
-
-    out = torch.empty(M, N, dtype=torch.bfloat16, device=a.device)
-
-    a = a.contiguous()
-    b = b.contiguous()
-    a_inv_scales = a_inv_scales.contiguous()
-    b_inv_scales = b_inv_scales.contiguous()
-
-    def grid(meta):
-        return (triton.cdiv(M, meta['BLOCK_M']), triton.cdiv(N, meta['BLOCK_N']))
-
-    _fp8_per_block_gemm_wgmma_kernel[grid](
-        a, a_inv_scales,
-        b, b_inv_scales,
-        out,
-        M, N, K,
-        GROUP_SIZE=GROUP_SIZE,
-    )
-
-    if out_dtype != torch.bfloat16:
-        out = out.to(out_dtype)
-    return out
+    return c
