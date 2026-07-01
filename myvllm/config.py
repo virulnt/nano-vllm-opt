@@ -120,15 +120,11 @@ class Config:
             )
             self.kvcache_dtype = canonical
         assert self.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
-        # "cuda" 的 FP16/BF16 与 INT8 KV 路径都经原生 store + attention 接进引擎；
-        # FP8 的完整 CUDA consumer（含分页 prefill/split-K）尚未验收，必须显式拒绝。
-        # 默认仍是 "triton"，不能因可选 backend 的存在改变既有复现路径。
+        # "cuda" 的 FP16/BF16、INT8 与 FP8 KV 写入/decode 都经原生实现接进引擎；
+        # INT8/FP8 的 prefix/chunked paged prefill 也直接读 payload、FP32 scale 页和 block table。
+        # FP8 与量化 paged-prefill 均为 correctness-first，默认仍是 "triton"，不能因可选
+        # backend 的存在改变既有复现路径。
         assert self.attention_backend in ("flash_attn", "triton", "cuda")
-        if self.attention_backend == "cuda":
-            assert get_kv_quant_mode(self.kvcache_dtype) is not KVQuantMode.FP8_PER_TOKEN_HEAD, (
-                "attention_backend='cuda' 尚不支持 FP8 KV；请用 "
-                "kvcache_dtype='fp16'/'int8' 或改回 attention_backend='triton'"
-            )
         if self.quantization == "w8a8":
             logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
             self.quantization = "w8a8_int8"

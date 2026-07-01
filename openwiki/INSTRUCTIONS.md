@@ -13,6 +13,7 @@
    - 项目不允许 silent fallback：目标 kernel/量化格式/执行路径不可用时必须显式报错或由 Config 字段明确选择
    - 不要把 nano-vLLM 原有的前缀哈希、引用计数、空闲队列表述为本项目原创
    - W4A16 只有项目内 Triton 实现（`operators/w4a16/triton/`，`myvllm/layers/linear.py` 硬导入并断言 tp=1）；Marlin 已整体删除，`pyproject.toml` 也没有 `marlin` extra，`Config` 中不存在 `w4a16_backend` 字段。现存的 `architecture/overview.md`「Marlin 是可选 W4A16 后端」与 `quantization/other-paths.md`「`w4a16_backend` 仅允许 `triton`/`marlin`」是过期口径，重新生成时必须纠正
+   - `attention_backend="cuda"` 下的 scale-only INT8 与 FP8 分页 KV 已覆盖写入、prefix/chunked paged prefill 与 decode 三条路径；量化 paged prefill 直接读取 payload、FP32 scale 页和 block table，不物化 dense KV，也不回落 Triton。它们均为 correctness-first 实现，只有算子/引擎 correctness 与 standalone kernel CUDA graph capture/replay 证据，不能写成性能收益或端到端结论
 
 3. 事实源优先级（写文档时按此裁决冲突）
    用户当前任务要求 > 已确认 feature spec（.superpowers/specs/，本地保留、未公开） > results/ 下的实测证据 > 当前代码/测试/配置 > README 与本 wiki 等说明文档
@@ -35,8 +36,8 @@
 
 7. Operators 栏目生成意图
    - 以 `operators/overview.md` 为算子 subsystem 主入口
-   - 明确 PyTorch / Triton / CUDA backend 是平级对照，禁止自动 dispatch 或 silent fallback
-   - 区分 production path（Triton）与 oracle/reference path（PyTorch / 可选 CUDA）
+   - 明确 PyTorch / Triton / CUDA backend 是平级的显式选择，禁止自动 dispatch 或 silent fallback
+   - 区分 production path（Triton 与显式 `attention_backend="cuda"`）和 oracle/reference path（PyTorch）；CUDA 的量化 paged prefill/FP8 路径只能标为 correctness-first，不能外推性能
    - attention、quantization、GEMM、W4A16、KV cache store/dequant 作为并列算子族
    - 必须说明 operator contract：dtype、shape、layout、failure semantics
 

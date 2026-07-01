@@ -138,10 +138,10 @@ def test_quantized_backend_rejects_unknown_attention_backend():
         QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "flash_attn")
 
 
-def test_quantized_backend_rejects_fp8_with_cuda_attention_backend():
-    """cuda 消费端目前只支持 INT8；原生 CUDA 未实现 FP8 写核（T8）。"""
-    with pytest.raises(ValueError, match="FP8"):
-        QuantizedKVBackend(KVQuantMode.FP8_PER_TOKEN_HEAD, "cuda")
+def test_quantized_backend_accepts_fp8_with_cuda_attention_backend():
+    """FP8 CUDA 的 store + correctness-first decode 是显式可选路径。"""
+    backend = QuantizedKVBackend(KVQuantMode.FP8_PER_TOKEN_HEAD, "cuda")
+    assert backend.attention_backend == "cuda"
 
 
 def test_quantized_backend_accepts_int8_with_cuda_attention_backend():
@@ -154,14 +154,16 @@ def test_quantized_backend_rejects_unsupported_mode():
         QuantizedKVBackend(KVQuantMode.NONE)
 
 
-def _int8_storage(dtype, *, device="cpu", blocks=2, heads=2, head_dim=64):
-    """dtype 只决定该用例的 K/V 输入精度；缩放页恒为 FP32。"""
+def _int8_storage(
+    dtype, *, device="cpu", blocks=2, heads=2, head_dim=64, payload_dtype=torch.int8
+):
+    """dtype 只决定 K/V 输入精度；payload 可为 INT8/FP8，缩放页恒为 FP32。"""
     return KVCacheStorage(
         k_cache=torch.zeros(
-            blocks, 256, heads, head_dim, dtype=torch.int8, device=device
+            blocks, 256, heads, head_dim, dtype=payload_dtype, device=device
         ),
         v_cache=torch.zeros(
-            blocks, 256, heads, head_dim, dtype=torch.int8, device=device
+            blocks, 256, heads, head_dim, dtype=payload_dtype, device=device
         ),
         k_scale_cache=torch.ones(
             blocks, 256, heads, dtype=torch.float32, device=device
@@ -547,10 +549,22 @@ def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype):
 
 
 @pytest.mark.gpu
-def test_quantized_backend_cuda_paged_prefill_raises_not_implemented():
-    """T8：INT8×cuda 的分页（prefix/chunked）prefill 显式不支持，不静默落到 Triton。"""
-    dtype = torch.float16
-    storage = _int8_storage(dtype, device="cuda")
+@pytest.mark.parametrize(
+    ("mode", "payload_dtype", "dtype", "tolerance"),
+    [
+        (KVQuantMode.INT8_PER_TOKEN_HEAD, torch.int8, torch.float16, 1e-2),
+        (KVQuantMode.FP8_PER_TOKEN_HEAD, torch.float8_e4m3fn, torch.bfloat16, 5e-2),
+    ],
+)
+def test_quantized_backend_cuda_paged_prefill_matches_triton_backend(
+    mode, payload_dtype, dtype, tolerance
+):
+    """INT8/FP8 × cuda 的 prefix/chunked prefill 直接消费分页 payload/scale 页。"""
+    triton_storage = _int8_storage(dtype, device="cuda", payload_dtype=payload_dtype)
+    cuda_storage = KVCacheStorage(*(tensor.clone() for tensor in (
+        triton_storage.k_cache, triton_storage.v_cache,
+        triton_storage.k_scale_cache, triton_storage.v_scale_cache,
+    )))
     q = torch.randn(2, 4, 64, dtype=dtype, device="cuda")
     k = torch.randn(2, 2, 64, dtype=dtype, device="cuda")
     v = torch.randn_like(k)
@@ -561,11 +575,13 @@ def test_quantized_backend_cuda_paged_prefill_raises_not_implemented():
         cu_seqlens_k=torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
         max_seqlen_q=2,
     )
-
-    with pytest.raises(NotImplementedError, match="分页 prefill"):
-        QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
-            q, k, v, storage, metadata, 0.125
-        )
+    expected = QuantizedKVBackend(mode, "triton").prefill(
+        q, k, v, triton_storage, metadata, 0.125
+    )
+    actual = QuantizedKVBackend(mode, "cuda").prefill(
+        q, k, v, cuda_storage, metadata, 0.125
+    )
+    assert (actual.float() - expected.float()).abs().max().item() < tolerance
 
 
 @pytest.mark.gpu
@@ -628,9 +644,11 @@ def test_build_kv_backend_selects_cuda_for_int8():
     assert backend.mode is KVQuantMode.INT8_PER_TOKEN_HEAD
 
 
-def test_build_kv_backend_rejects_fp8_with_cuda():
-    with pytest.raises(ValueError, match="FP8"):
-        build_kv_backend("fp8_per_token_head", "cuda")
+def test_build_kv_backend_selects_cuda_for_fp8():
+    backend = build_kv_backend("fp8_per_token_head", "cuda")
+    assert isinstance(backend, QuantizedKVBackend)
+    assert backend.attention_backend == "cuda"
+    assert backend.mode is KVQuantMode.FP8_PER_TOKEN_HEAD
 
 
 def test_materialize_symbol_not_referenced_in_production_engine():

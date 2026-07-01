@@ -1,28 +1,31 @@
-"""W4A16 分组权重 GEMM（Triton）。
+"""W4A16 的固定 Triton 生产 kernel。
 
-内部权重布局为 ``qweight[K/8, N] int32``，每个 int32 按低位优先保存八个
-带固定零点 8 的 int4；scale 为 ``[K/group_size, N]``。kernel 在读取权重时
-完成解包和反量化，不产生完整的稠密权重副本。
+权重布局为 ``qweight[K/8, N] int32``：每个 int32 按低位优先保存八个带固定零点 8
+的 int4；``scales[K/group_size, N]``。kernel 在读取权重时完成解包和反量化，不产生
+完整的稠密权重副本。
+
+这是 ``quantization=\"w4a16\"`` 的唯一执行路径；不提供后端选择或 fallback。
 """
 
 import torch
 import triton
 import triton.language as tl
 
-__all__ = ["w4a16_gemm", "m_bucket", "M_BUCKET_CAP"]
+__all__ = ["w4a16_gemm"]
 
 
-# The largest candidate tile has BLOCK_M=64.  Above 128 rows the autotuner
+# The largest candidate tile has BLOCK_M=64. Above 128 rows the autotuner
 # does not need finer M distinctions, so use the same bounded key policy as
 # the production W8A8 GEMM path.
-M_BUCKET_CAP = 128
+_M_BUCKET_CAP = 128
 
 
-def m_bucket(m: int) -> int:
-    """Map a continuous token count to a bounded W4A16 autotune key."""
-    return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
+def _m_bucket(m: int) -> int:
+    return min(1 << max(0, m - 1).bit_length(), _M_BUCKET_CAP) if m > 1 else 1
 
 
+# Backend variants are gone, but this fixed path retains the established tile set;
+# Triton's runtime autotuner selects one configuration for each bounded shape key.
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64}, num_warps=4, num_stages=3),
@@ -129,7 +132,7 @@ def w4a16_gemm(
         n,
         k,
         group_size,
-        m_bucket(flat.shape[0]),
+        _m_bucket(flat.shape[0]),
         flat.stride(0),
         flat.stride(1),
         qweight.stride(0),

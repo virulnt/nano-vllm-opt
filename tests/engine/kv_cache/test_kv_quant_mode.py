@@ -158,13 +158,13 @@ def test_config_accepts_cuda_attention_backend_with_fp16_kv():
     assert config.attention_backend == "cuda"
 
 
-def test_config_rejects_cuda_attention_backend_with_fp8_kv():
-    """FP8 CUDA 在配置期拒绝，避免 ModelRunner 初始化 NCCL 后才在 backend 建构失败。"""
+def test_config_accepts_cuda_attention_backend_with_fp8_kv():
+    """FP8 CUDA decode 是 correctness-first 单核；Config 不得把它误拒在构造期。"""
     from myvllm.config import Config
 
     model = local_model_or_skip()
-    with pytest.raises(AssertionError, match="FP8"):
-        Config(model, kvcache_dtype=FP8, attention_backend="cuda")
+    config = Config(model, kvcache_dtype=FP8, attention_backend="cuda")
+    assert config.attention_backend == "cuda"
 
 
 def test_build_kv_backend_dispatches_by_mode():

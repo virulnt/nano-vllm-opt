@@ -5,12 +5,19 @@
 > [`decode-native-cuda.md`](decode-native-cuda.md) 的实测 decode 延迟对照与
 > [`tile-search.md`](tile-search.md) 的既有 Triton prefill tile 选型。
 
-## 结论：本轮不下沉
+## 范围更新（2026-08-19）
 
-不为量化（INT8）分页 prefill 开发原生 CUDA 消费端实现。维持现状：分页 prefill
-（prefix/chunked 命中）固定走 Triton `paged_prefill_quantized_triton`；
-`attention_backend="cuda"` 对该路径继续显式 `NotImplementedError`
-（`myvllm/engine/kv_backend.py`，T8 已落地）。
+这份原有决策的证据只是否定**性能导向的 CuTe/MMA prefill 投入**。随后用户明确要求补齐
+INT8/FP8 correctness-first CUDA paged prefill；现行实现直接读取 payload、FP32 scale 页和
+block table，不物化 dense KV，也不以 Triton 作 fallback。因而本页不再是当前能力矩阵的
+否决依据：`attention_backend="cuda"` 已支持 prefix/chunked prefill。它仍不能构成任何
+性能、质量或端到端收益结论；这些都尚未重测。
+
+## 历史结论：当时不下沉性能实现
+
+本次实测时，没有为量化（INT8）分页 prefill 开发原生 CUDA 消费端实现。彼时分页 prefill
+（prefix/chunked 命中）固定走 Triton `paged_prefill_quantized_triton`，
+`attention_backend="cuda"` 对该路径显式 `NotImplementedError`。
 
 ## 依据
 

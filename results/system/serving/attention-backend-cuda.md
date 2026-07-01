@@ -6,24 +6,26 @@
 > 未提交改动，见各 manifest 的 `git_dirty_files`）。原精度权重
 > `~/huggingface/Qwen3-4B`，`kvcache_dtype="int8"`，`enforce_eager=True`。
 > 复现命令见「六、复现命令」。
+>
+> **能力状态更新（2026-08-19）：** 本报告的运行早于 INT8/FP8 correctness-first CUDA
+> paged prefill。表中 concurrency 16/32 的 `NotImplementedError` 是 commit `6bf3afd4`
+> 的历史观测，不再表示当前 backend 不支持该路径；本次没有重跑 serving，不能用它推断
+> 新 kernel 的 TTFT、TPOT、吞吐、显存或质量。
 
-## 一、结论
+## 一、历史结论
 
 1. **concurrency∈{1,4,8} 下 cuda 与 triton 的 TTFT/TPOT/吞吐几乎相同**
    （吞吐差 ≤4%，TTFT/TPOT 差 ≤5%），符合预期：这个区间内调度器不需要
    chunked/分页 prefill，两个 backend 走的都是同一条 Triton `varlen_prefill_triton`
    新鲜 prefill + 各自的 decode 实现（cuda 是 T9 原生 CUDA 单核；本次
    context=512 未触发 split-K 阈值 `SPLIT_K_MIN_CONTEXT=2048`）。
-2. **concurrency∈{16,32} 下 attention_backend="cuda" 在 warmup 阶段显式报错
-   `NotImplementedError`**，不是静默降级或崩溃：这个并发度下调度器需要
-   分页/chunked prefill（多请求批处理超过 `max_num_batched_tokens` 或触发
-   前缀复用路径），而 `INT8 × cuda` 的分页 prefill 是刻意的非目标（迁移
-   spec §3.7/§3.8，T17 才是否下沉的决策点）。**这一格必须标注为"不支持"，
-   不是性能劣势**——两者性质不同，不能混进同一张吞吐对比表。
-3. 结合以上两点：本轮的原生 CUDA decode 消费端在**不触发分页 prefill 的
-   工作负载**（低并发、短上下文、无前缀复用）下可以替代 Triton 且性能相当；
-   一旦工作负载需要分页 prefill，必须回退到 `attention_backend="triton"`，
-   这是当前架构的诚实边界，不是待修的 bug。
+2. **历史上 concurrency∈{16,32} 下 attention_backend="cuda" 在 warmup 阶段显式报错
+   `NotImplementedError`**，不是静默降级或崩溃：当时该并发度需要
+   分页/chunked prefill，而该能力尚未实现。**这一格仅是历史失败观测，
+   不是当前能力边界，也没有任何新性能数字可替代它。**
+3. 因而本报告只能说明：在当时不触发分页 prefill 的低并发、短上下文工作负载中，
+   原生 CUDA decode 与 Triton 性能相当。INT8/FP8 CUDA paged prefill 后的端到端行为
+   必须以新运行验证，不能从这里外推。
 
 ## 二、结果
 
@@ -81,9 +83,9 @@ Qwen3-4B，短 prompt 与触发 split-K 的 2200-token 长 prompt 两种场景�
   的 decode 路径在 `tests/kernels/test_paged_decode_quantized_cuda.py` 里
   已验证 CUDA graph capture/replay 正确，但未在 `bench_serving.py` 的完整
   引擎 serving 场景下实测 graph 模式的端到端数字。
-- **并发 16/32 的"不支持"是能力边界，不是性能数字**：不得把这两格的空白
-  误读成"cuda 在高并发下更慢"——真实情况是这两格根本跑不完整个 warmup，
-  连一个请求都没有完成。
+- **并发 16/32 的历史失败不是当前能力边界**：不得把这两格的空白误读成
+  "cuda 在高并发下更慢"，也不得把后来的 kernel correctness 误读为这些格已经
+  有性能数据；两者都需要新的 serving 运行。
 - **样本量小**：repeats=3、单一 workload 分布（synthetic），不是覆盖真实
   产品流量模式的评测；1/4/8 并发的差异在噪声量级，不构成显著性结论。
 

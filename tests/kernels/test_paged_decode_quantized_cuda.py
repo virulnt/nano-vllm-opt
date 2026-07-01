@@ -45,6 +45,12 @@ def _cuda_fp8_kernel():
     return paged_decode_quantized_fp8_cuda
 
 
+def _cuda_fp8_kernel_auto():
+    from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_fp8_cuda_auto
+
+    return paged_decode_quantized_fp8_cuda_auto
+
+
 def _make_case(lengths, dtype, block_size=BLOCK_SIZE, num_q_heads=NUM_Q_HEADS,
                num_kv_heads=NUM_KV_HEADS, head_dim=HEAD_DIM, seed=None):
     """乱序物理块表：随机 permutation 保证块表非恒等映射（"乱序块表"验收要求）。"""
@@ -95,6 +101,63 @@ def test_cuda_fp8_decode_matches_fp32_oracle_on_scrambled_blocks(dtype):
     error = (actual.float() - expected.float()).abs().max().item()
     assert error < tolerance, f"cuda FP8 vs FP32 oracle: {error}"
     assert torch.isfinite(actual).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cuda_fp8_decode_splitk_matches_single_kernel_and_oracle(dtype):
+    """FP8 split-K 保持 scale-page/block-table 语义，归并复用有限 -1e38 哨兵契约。"""
+    q, _, _, _, _, _, _ = _make_case([17, 33], dtype, seed=421)
+    blocks, block_size, heads, dim = 7, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM
+    torch.manual_seed(422)
+    fp_k = torch.randn(blocks, block_size, heads, dim, dtype=dtype, device="cuda")
+    fp_v = torch.randn_like(fp_k)
+    kc, ks = quantize_symmetric_fp8(fp_k)
+    vc, vs = quantize_symmetric_fp8(fp_v)
+    block_tables = torch.tensor([[5, 1, -1], [2, 6, 0]], dtype=torch.int32, device="cuda")
+    context_lens = torch.tensor([17, 33], dtype=torch.int32, device="cuda")
+    expected_rows = []
+    for row, length in enumerate((17, 33)):
+        physical = block_tables[row, : (length + BLOCK_SIZE - 1) // BLOCK_SIZE].long()
+        key = (kc[physical].reshape(-1, heads, dim)[:length].float()
+               * ks[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
+        value = (vc[physical].reshape(-1, heads, dim)[:length].float()
+                 * vs[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
+        expected_rows.append(
+            decode_attention_ref(q[row : row + 1].unsqueeze(1), key.unsqueeze(0), value.unsqueeze(0)).squeeze(1)
+        )
+    expected = torch.cat(expected_rows)
+    single = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
+    splitk = _cuda_fp8_kernel_auto()(
+        q, kc, vc, ks, vs, block_tables, context_lens, max_context_len=33, num_splits=2
+    )
+    tolerance = 1.2e-2 if dtype == torch.float16 else 5e-2
+    assert (splitk.float() - expected.float()).abs().max().item() < tolerance
+    assert (splitk.float() - single.float()).abs().max().item() < tolerance
+    assert torch.isfinite(splitk).all()
+
+
+def test_cuda_fp8_decode_splitk_is_cuda_graph_capturable():
+    """FP8 split-K 分配与两阶段 launch 必须能被 graph capture/replay。"""
+    dtype = torch.bfloat16
+    q, _, _, _, _, _, _ = _make_case([17, 33], dtype, seed=431)
+    torch.manual_seed(432)
+    fp_k = torch.randn(7, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, dtype=dtype, device="cuda")
+    fp_v = torch.randn_like(fp_k)
+    kc, ks = quantize_symmetric_fp8(fp_k)
+    vc, vs = quantize_symmetric_fp8(fp_v)
+    block_tables = torch.tensor([[5, 1, -1], [2, 6, 0]], dtype=torch.int32, device="cuda")
+    context_lens = torch.tensor([17, 33], dtype=torch.int32, device="cuda")
+    fn = _cuda_fp8_kernel_auto()
+    kwargs = {"max_context_len": 33, "num_splits": 2}
+    fn(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)  # build outside capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = fn(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)
+    torch.manual_seed(433)
+    q.copy_(torch.randn_like(q))
+    graph.replay()
+    expected = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
+    assert (output.float() - expected.float()).abs().max().item() < 5e-2
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

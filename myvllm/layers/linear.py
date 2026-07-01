@@ -3,8 +3,8 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
-from operators.w4a16.triton import w4a16_gemm
 from myvllm.layers.quant import fp8_quant_per_token, quant_per_token, quant_per_channel
+from myvllm.layers.w4a16_triton import w4a16_gemm
 from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.dispatch import record_w8a8_path
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
