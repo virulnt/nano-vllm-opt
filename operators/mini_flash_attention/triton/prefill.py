@@ -2,7 +2,7 @@
 
 - varlen_prefill_triton:      连续 varlen K/V（普通 prefill、warmup）
 - paged_prefill_triton:       K/V 从分页 KV cache 经 block_table 读取（prefix cache 命中）
-- paged_prefill_int8_triton:  分页 int8 KV 的 consumer-fused 读取
+- paged_prefill_quantized_triton:  分页 int8 KV 的 consumer-fused 读取
 
 三个入口共用 _varlen_prefill_kernel，PAGED / QUANT_KV: tl.constexpr 编译期特化，
 online softmax / GQA / causal mask 主体只写一份。
@@ -339,7 +339,7 @@ def paged_prefill_triton(
     return out
 
 
-def paged_prefill_int8_triton(
+def paged_prefill_quantized_triton(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,

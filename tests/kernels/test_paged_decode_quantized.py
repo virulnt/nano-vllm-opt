@@ -3,9 +3,9 @@
 import pytest
 import torch
 
-from operators.mini_flash_attention.triton.paged_decode_int8 import (
-    auto_int8_decode_num_splits,
-    paged_decode_int8,
+from operators.mini_flash_attention.triton.paged_decode_quantized import (
+    auto_quantized_decode_num_splits,
+    paged_decode_quantized,
 )
 from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,
@@ -59,7 +59,7 @@ def _make_case(lengths, num_q_heads, num_kv_heads, head_dim, dtype, block_size=2
         ([257], 8, 8, 128),
     ],
 )
-def test_paged_decode_int8_matches_reference(
+def test_paged_decode_quantized_matches_reference(
     dtype, lengths, num_q_heads, num_kv_heads, head_dim
 ):
     case = _make_case(lengths, num_q_heads, num_kv_heads, head_dim, dtype)
@@ -68,7 +68,7 @@ def test_paged_decode_int8_matches_reference(
         q, kc, vc, ks, vs, block_tables, context_lens
     )
 
-    actual = paged_decode_int8(q, kc, vc, ks, vs, block_tables, context_lens)
+    actual = paged_decode_quantized(q, kc, vc, ks, vs, block_tables, context_lens)
 
     error = (actual.float() - expected.float()).abs()
     tolerance = 8e-3 if dtype == torch.float16 else 4e-2
@@ -77,14 +77,14 @@ def test_paged_decode_int8_matches_reference(
 
 
 @pytest.mark.parametrize("num_splits", [1, 2, 4])
-def test_paged_decode_int8_splitk_matches_reference_and_block16(num_splits):
+def test_paged_decode_quantized_splitk_matches_reference_and_block16(num_splits):
     case = _make_case([1, 2049, 4097], 8, 2, 64, torch.float16, block_size=16)
     q, kc, vc, ks, vs, block_tables, context_lens = case
     expected = paged_attention_int8_reference(
         q, kc, vc, ks, vs, block_tables, context_lens
     )
 
-    actual = paged_decode_int8(
+    actual = paged_decode_quantized(
         q, kc, vc, ks, vs, block_tables, context_lens,
         max_context_len=4097, num_splits=num_splits,
     )
@@ -95,14 +95,14 @@ def test_paged_decode_int8_splitk_matches_reference_and_block16(num_splits):
 
 
 @pytest.mark.parametrize("num_splits", [1, 4])
-def test_paged_decode_int8_is_cuda_graph_capturable(num_splits):
+def test_paged_decode_quantized_is_cuda_graph_capturable(num_splits):
     case = _make_case([257, 513], 8, 2, 64, torch.bfloat16)
     q, kc, vc, ks, vs, block_tables, context_lens = case
     kwargs = {"max_context_len": 513, "num_splits": num_splits}
-    paged_decode_int8(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)
+    paged_decode_quantized(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = paged_decode_int8(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)
+        output = paged_decode_quantized(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)
 
     for seed in range(3):
         torch.manual_seed(seed)
@@ -153,7 +153,7 @@ def test_paged_decode_fp8_reuses_quantized_read_path(dtype, num_splits):
         )
     expected = torch.cat(expected_rows)
 
-    actual = paged_decode_int8(
+    actual = paged_decode_quantized(
         q, k_cache, v_cache, k_scales, v_scales, block_tables, context_lens,
         max_context_len=max(lengths), num_splits=num_splits,
     )
@@ -163,19 +163,19 @@ def test_paged_decode_fp8_reuses_quantized_read_path(dtype, num_splits):
     assert torch.isfinite(actual).all()
 
 
-def test_auto_int8_decode_num_splits_is_bounded_and_context_aware():
-    assert auto_int8_decode_num_splits(1024, 32, 1, sm_count=56) == 1
-    assert auto_int8_decode_num_splits(8192, 32, 1, sm_count=56) == 2
-    assert auto_int8_decode_num_splits(8192, 32, 2, sm_count=56) == 1
-    assert auto_int8_decode_num_splits(1 << 20, 1, 1, sm_count=10_000) == 8
+def test_auto_quantized_decode_num_splits_is_bounded_and_context_aware():
+    assert auto_quantized_decode_num_splits(1024, 32, 1, sm_count=56) == 1
+    assert auto_quantized_decode_num_splits(8192, 32, 1, sm_count=56) == 2
+    assert auto_quantized_decode_num_splits(8192, 32, 2, sm_count=56) == 1
+    assert auto_quantized_decode_num_splits(1 << 20, 1, 1, sm_count=10_000) == 8
 
 
-def test_paged_decode_int8_rejects_mismatched_scale_layout():
+def test_paged_decode_quantized_rejects_mismatched_scale_layout():
     case = _make_case([1], 8, 2, 64, torch.float16)
     q, kc, vc, ks, vs, block_tables, context_lens = case
 
     with pytest.raises(ValueError, match="缩放页"):
-        paged_decode_int8(
+        paged_decode_quantized(
             q,
             kc,
             vc,
@@ -186,31 +186,31 @@ def test_paged_decode_int8_rejects_mismatched_scale_layout():
         )
     # 缩放页必须是 FP32：模型 dtype 的缩放页是旧契约的形状，不能被当成新契约收下
     with pytest.raises(TypeError, match="缩放页"):
-        paged_decode_int8(
+        paged_decode_quantized(
             q, kc, vc, ks.half(), vs, block_tables, context_lens
         )
 
 
-def test_paged_decode_int8_rejects_invalid_split_contract():
+def test_paged_decode_quantized_rejects_invalid_split_contract():
     case = _make_case([1], 8, 2, 64, torch.float16)
     q, kc, vc, kq, vq, block_tables, context_lens = case
 
     with pytest.raises(ValueError, match="max_context_len"):
-        paged_decode_int8(q, kc, vc, kq, vq, block_tables, context_lens, num_splits=2)
+        paged_decode_quantized(q, kc, vc, kq, vq, block_tables, context_lens, num_splits=2)
     with pytest.raises(ValueError, match="num_splits"):
-        paged_decode_int8(
+        paged_decode_quantized(
             q, kc, vc, kq, vq, block_tables, context_lens,
             max_context_len=1, num_splits=0,
         )
 
 
-def test_paged_decode_int8_rejects_unsigned_payload():
+def test_paged_decode_quantized_rejects_unsigned_payload():
     """旧非对称契约的 uint8 payload 必须被拒绝，而不是按 int8 重新解释位模式。"""
     case = _make_case([1], 8, 2, 64, torch.float16)
     q, kc, vc, kq, vq, block_tables, context_lens = case
 
     with pytest.raises(TypeError, match="payload"):
-        paged_decode_int8(
+        paged_decode_quantized(
             q,
             kc.view(torch.uint8),
             vc,

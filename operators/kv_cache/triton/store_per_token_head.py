@@ -24,6 +24,27 @@ _SCORE_EPS = tl.constexpr(SCORE_EPS)
 _KV_SCALE_MIN = tl.constexpr(KV_SCALE_MIN)
 
 
+def _payload_dtype_to_mode(payload_dtype: torch.dtype):
+    """payload dtype → `myvllm.engine.kv_quant.KVQuantMode`。延迟导入见 `_quant_bounds`。"""
+    from myvllm.engine.kv_quant import KVQuantMode
+
+    if payload_dtype == torch.int8:
+        return KVQuantMode.INT8_PER_TOKEN_HEAD
+    return KVQuantMode.FP8_PER_TOKEN_HEAD
+
+
+def _quant_bounds(mode) -> tuple[float, float]:
+    """逻辑量化区间的单一事实源是 `myvllm.engine.kv_quant.quant_bounds`。
+
+    延迟到调用期才导入：`operators/` 是 `myvllm/` 的下层依赖，若在模块顶层导入
+    `myvllm`，会在 `myvllm.engine.kv_backend` 反向 import
+    `operators.kv_cache.triton`（本包）时形成循环 import。
+    """
+    from myvllm.engine.kv_quant import quant_bounds
+
+    return quant_bounds(mode)
+
+
 @triton.jit
 def _div_rn_f32(numerator, denominator):
     # Triton 的普通除法允许近似倒数，恰好落在 n+0.5 时会改变量化结果。
@@ -45,8 +66,14 @@ def _quantize_symmetric(
     QMAX: tl.constexpr,
     INTEGER_PAYLOAD: tl.constexpr,
 ):
-    # padding 位取 |0|，不影响 absmax 归约。
-    amax = tl.max(tl.where(mask, tl.abs(values), 0.0), axis=0)
+    # padding 位取 |0|，不影响 absmax 归约。非有限元素（NaN/Inf）显式转成 +inf 再
+    # 参与归约：`tl.max` 对 NaN 是 ignore-NaN（minNum/maxNum）语义，把裸 NaN 混进
+    # `tl.where` 会被静默丢弃而不会让 amax 变 non-finite——只有 +inf 才是 NaN 也
+    # 不会被吞掉的哨兵（与 store_int8.cu 的同一缺陷、同一修法，见迁移 spec §2.2）。
+    abs_values = tl.abs(values)
+    nonfinite = (values != values) | (abs_values == float("inf"))
+    reduced = tl.where(nonfinite, float("inf"), abs_values)
+    amax = tl.max(tl.where(mask, reduced, 0.0), axis=0)
     scale = tl.maximum(_div_rn_f32(amax, QMAX), _KV_SCALE_MIN)
     # 非有限输入不得把 NaN scale 写进缩放页——那会污染该物理块之后的每一次回读。
     invalid = (amax != amax) | (amax == float("inf"))
@@ -106,12 +133,20 @@ def _quantize_and_scatter_per_token_head_kernel(
 
     if HAS_SCORE:
         # 驱逐分数取量化前 BF16/FP16 的范数比；padding 位为 0 不影响平方和。
-        # 每个 (token, kv_head) 贡献一次，块分数即跨层跨头跨 token 的原子累加总和。
+        # 非有限 K/V 向量的 payload/scale 会收敛到 0/1，分数也须贡献 0：NaN 进入
+        # atomic_add 会污染整个物理块，令 PagedEviction 的 argsort 没有排序语义。
         key_norm = tl.sqrt(tl.sum(key * key, axis=0))
         value_norm = tl.sqrt(tl.sum(value * value, axis=0))
+        score_valid = (
+            (key_norm == key_norm)
+            & (value_norm == value_norm)
+            & (key_norm != float("inf"))
+            & (value_norm != float("inf"))
+        )
+        score = value_norm / (key_norm + _SCORE_EPS)
         tl.atomic_add(
             score_sum_ptr + slot // CACHE_BLOCK,
-            value_norm / (key_norm + _SCORE_EPS),
+            tl.where(score_valid, score, 0.0),
         )
 
     quantized_key, key_scale = _quantize_symmetric(
@@ -218,12 +253,11 @@ def quantize_and_scatter_per_token_head(
     if not num_tokens:
         return
     block_d = triton.next_power_of_2(head_dim)
-    if k_cache.dtype == torch.int8:
-        payload_info = torch.iinfo(k_cache.dtype)
-        qmin, qmax, integer_payload = float(payload_info.min), float(payload_info.max), True
-    else:
-        payload_info = torch.finfo(k_cache.dtype)
-        qmin, qmax, integer_payload = -float(payload_info.max), float(payload_info.max), False
+    # 逻辑量化区间的单一事实源是 myvllm.engine.kv_quant.quant_bounds（INT8/FP8
+    # 两档同源）；按 payload dtype 映射到 KVQuantMode 后调用它，不再本地推导。
+    mode = _payload_dtype_to_mode(k_cache.dtype)
+    qmin, qmax = _quant_bounds(mode)
+    integer_payload = k_cache.dtype == torch.int8
     _quantize_and_scatter_per_token_head_kernel[(num_tokens, num_kv_heads)](
         key,
         value,

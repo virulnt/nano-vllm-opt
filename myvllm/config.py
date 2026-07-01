@@ -120,7 +120,16 @@ class Config:
             )
             self.kvcache_dtype = canonical
         assert self.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
-        assert self.attention_backend in ("flash_attn", "triton")
+        # "cuda" 只覆盖 8-bit KV 的写入/新鲜 prefill/decode（QuantizedKVBackend，
+        # 迁移 spec §3.7）；原精度 KV 的原生 CUDA 引擎接线是 T13b，出本轮范围。
+        # 默认仍是 "triton"：切默认需要 T13b 先把 CuTe FP 注意力接进引擎并验收。
+        assert self.attention_backend in ("flash_attn", "triton", "cuda")
+        if self.attention_backend == "cuda":
+            assert get_kv_quant_mode(self.kvcache_dtype) is KVQuantMode.INT8_PER_TOKEN_HEAD, (
+                "attention_backend='cuda' 目前只支持 INT8 KV；原精度 KV 的原生 "
+                "CUDA 引擎接线未实现（T13b，出本轮范围），FP8 写入与消费端也未实现，"
+                "请用 kvcache_dtype='int8' 或改回 attention_backend='triton'"
+            )
         if self.quantization == "w8a8":
             logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
             self.quantization = "w8a8_int8"

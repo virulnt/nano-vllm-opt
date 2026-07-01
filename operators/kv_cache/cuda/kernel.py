@@ -2,8 +2,9 @@
 
 import 不编译 extension; 缺 CUDA 或编译失败显式报错, 不回落到 Triton。该 backend 只覆盖
 scale-only 对称 signed INT8 写入; FP8 继续由 Triton 生产核处理, 原生 CUDA FP8 明确不在
-契约重构范围内。为与 PyTorch oracle 一致, wrapper 会同步检查 K/V 均为有限数, 因而该
-诊断 backend 不支持 CUDA graph capture。
+契约重构范围内。kernel 内部已定义非有限 key/value 的行为(scale=1, payload=0, 与
+PyTorch oracle、Triton 写核同一定义), wrapper 不再做 launch 前的主机同步拒绝, 因而
+该 backend 支持 CUDA graph capture。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import torch
 
+from myvllm.engine.kv_quant import KVQuantMode, quant_bounds
 from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_EPS
 
 __all__ = ["store_int8", "load_extension"]
@@ -81,19 +83,19 @@ def store_int8(
         k_scales/v_scales: ``payload.shape[:-1]`` float32。
         score_sum: 可选 ``(num_blocks,)`` float32; 非 None 时旁挂驱逐分数。
 
+    Kernel 内部按 (token, kv_head) 向量定义非有限输入：任一元素为 NaN/Inf 时该
+    向量整体收敛到 ``scale=1, payload=0``，与 PyTorch oracle、Triton 写核同一
+    定义（不再由本 wrapper 主机同步拒绝，见模块 docstring）。
+
     Raises:
         TypeError: payload 或缩放页 dtype 不满足对称 INT8 契约。
-        ValueError: key/value 含 NaN 或 Inf。
         RuntimeError: CUDA 不可用或 extension 不能构建。
     """
-    # CUDA kernel 的 fmaxf 归约会忽略 NaN, 必须在 launch 前按 oracle 契约拒绝，
-    # 否则会把错误 payload 或 score_sum 写入与该 token 绑定的物理块。
-    if not bool(torch.isfinite(key).all()) or not bool(torch.isfinite(value).all()):
-        raise ValueError("key/value 不允许包含 NaN/Inf")
     if k_cache.dtype != torch.int8 or v_cache.dtype != torch.int8:
         raise TypeError("INT8 CUDA backend 只接受 signed torch.int8 payload")
     if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
         raise TypeError("INT8 CUDA backend 要求 float32 缩放页")
+    qmin, qmax = quant_bounds(KVQuantMode.INT8_PER_TOKEN_HEAD)
     extension = load_extension()
     extension.store_int8(
         key,
@@ -104,6 +106,8 @@ def store_int8(
         k_scales,
         v_scales,
         score_sum,
+        qmin,
+        qmax,
         SCORE_EPS,
         KV_SCALE_MIN,
     )

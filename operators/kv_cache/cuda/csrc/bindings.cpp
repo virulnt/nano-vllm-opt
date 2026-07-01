@@ -10,6 +10,9 @@ namespace nano_kv_cache {
 /// \param k_cache/v_cache (num_blocks, block_size, kv_heads, head_dim) signed int8。
 /// \param k_scales/v_scales payload.shape[:-1] float32。
 /// \param score_sum 可选 (num_blocks) float32 驱逐分数旁挂表。
+/// \param qmin 逻辑量化区间下界，由 Python 侧 myvllm.engine.kv_quant.quant_bounds()
+///     传入，本文件不重复硬编码。
+/// \param qmax 逻辑量化区间上界，同上。
 /// \param score_eps 驱逐分母下限。
 /// \param scale_min 对称量化 scale 下限。
 void store_int8_cuda(
@@ -21,6 +24,8 @@ void store_int8_cuda(
     at::Tensor& k_scales,
     at::Tensor& v_scales,
     const c10::optional<at::Tensor>& score_sum,
+    double qmin,
+    double qmax,
     double score_eps,
     double scale_min);
 
@@ -31,6 +36,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def(
         "store_int8", &nano_kv_cache::store_int8_cuda, py::arg("key"), py::arg("value"),
         py::arg("slot_mapping"), py::arg("k_cache"), py::arg("v_cache"), py::arg("k_scales"),
-        py::arg("v_scales"), py::arg("score_sum") = py::none(), py::arg("score_eps"),
-        py::arg("scale_min"));
+        py::arg("v_scales"), py::arg("score_sum") = py::none(), py::arg("qmin"), py::arg("qmax"),
+        py::arg("score_eps"), py::arg("scale_min"));
 }

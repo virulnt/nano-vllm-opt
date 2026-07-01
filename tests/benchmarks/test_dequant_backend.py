@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from myvllm.engine.kv_backend import CudaInt8KVBackend, KVCacheStorage
+from myvllm.engine.kv_backend import KVCacheStorage, QuantizedKVBackend
+from myvllm.engine.kv_quant import KVQuantMode
 
 pytestmark = pytest.mark.gpu
 
@@ -53,7 +54,7 @@ def _seed_context(storage, context_len):
     meta = SimpleNamespace(
         slot_mapping=torch.arange(context_len, dtype=torch.int32, device="cuda")
     )
-    CudaInt8KVBackend._store(k, v, storage, meta)
+    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD)._store(k, v, storage, meta)
     return k, v
 
 
@@ -70,7 +71,7 @@ def test_decode_matches_fused_backend():
     new_v = torch.randn_like(new_k)
     scale = DIM ** -0.5
 
-    fused = CudaInt8KVBackend().decode(
+    fused = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).decode(
         q, new_k, new_v, storage,
         _metadata(prefill=False, num_new=1, context_len=context_len), scale,
     )
@@ -95,7 +96,7 @@ def test_paged_prefill_matches_fused_backend():
     new_v = torch.randn_like(new_k)
     scale = DIM ** -0.5
 
-    fused = CudaInt8KVBackend().prefill(
+    fused = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(
         q, new_k, new_v, storage,
         _metadata(prefill=True, num_new=num_new, context_len=context_len), scale,
     )
@@ -119,7 +120,7 @@ def test_fresh_prefill_takes_raw_high_precision_path_like_fused():
     meta = _metadata(prefill=True, num_new=num_new, context_len=num_new, paged=False)
     scale = DIM ** -0.5
 
-    fused = CudaInt8KVBackend().prefill(q, k, v, storage, meta, scale)
+    fused = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, k, v, storage, meta, scale)
     tier_b = DequantInt8KVBackend().prefill(q, k, v, storage, meta, scale)
     torch.testing.assert_close(tier_b, fused, rtol=0, atol=0)
 
@@ -130,7 +131,7 @@ def test_backend_not_reachable_from_build_kv_backend():
     from benchmarks.dequant_backend import DequantInt8KVBackend
 
     assert not isinstance(build_kv_backend("int8"), DequantInt8KVBackend)
-    assert isinstance(build_kv_backend("int8"), CudaInt8KVBackend)
+    assert isinstance(build_kv_backend("int8"), QuantizedKVBackend)
     with pytest.raises(ValueError):
         build_kv_backend("dequant_int8")
 

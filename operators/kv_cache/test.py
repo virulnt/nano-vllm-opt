@@ -18,12 +18,15 @@ score_sum 判据用 `max_abs_error`：多个 (token, kv_head) 原子加到同一
 
 覆盖 `.claude/rules/kv-cache.md` 与迁移 spec §7.3 的边界：block_size 覆盖非 256
 的合法值（16/32/64）、乱序物理块、``-1`` padding slot（跳过写入）、payload 必须是
-signed ``torch.int8``、缩放页必须是 ``torch.float32``、``score_sum`` 数值对齐，以及
-Triton 路径的 CUDA graph capture/replay。
+signed ``torch.int8``、缩放页必须是 ``torch.float32``、``score_sum`` 数值对齐、
+payload 不含 ``-128``（T3+T7，逻辑量化区间 ``[-127,127]``）、非有限输入收敛到
+``scale=1, payload=0, score_sum+=0``，以及 Triton 与原生 CUDA 两条路径的 CUDA graph
+capture/replay。
 
 cuda backend 走独立的原生对称 INT8 写入核，并与 PyTorch oracle 逐位对拍；它不回落到
-Triton，extension 构建失败即为该 backend 的明确错误。为在 launch 前拒绝 NaN/Inf，
-其 Python wrapper 有 host 同步，故原生 CUDA backend 不支持 CUDA graph capture。
+Triton，extension 构建失败即为该 backend 的明确错误。kernel 内部已定义非有限输入的
+行为（scale=1, payload=0），wrapper 不再做 launch 前的主机同步拒绝，因而原生 CUDA
+backend 与 Triton 一样支持 CUDA graph capture。
 """
 
 from __future__ import annotations
@@ -83,9 +86,8 @@ def _make_kv(kind: str, tokens: int, kv_heads: int, head_dim: int, dtype: torch.
         return (torch.full((tokens, kv_heads, head_dim), 2.5, device=DEV, dtype=dtype),
                torch.full((tokens, kv_heads, head_dim), -1.25, device=DEV, dtype=dtype))
     if kind == "extreme":
-        # dtype 最大量级的交替正负值：打满 scale/zero 的动态范围，但不足以让
-        # norm 平方和溢出 FP32（那属于 score_sum 公式自身在极端输入下的已知
-        # 数值行为，oracle 与 backend 会一致地产出 NaN，不是可对拍的边界）。
+        # dtype 最大量级的交替正负值：打满量化动态范围，但范数平方和仍留在
+        # FP32 有限区间，因而 score_sum 继续是可对拍的数值判据。
         maxval = min(float(torch.finfo(dtype).max), 6.0e4)
         key = torch.full((tokens, kv_heads, head_dim), maxval, device=DEV, dtype=dtype)
         key[:, :, ::2] = -maxval
@@ -96,6 +98,15 @@ def _make_kv(kind: str, tokens: int, kv_heads: int, head_dim: int, dtype: torch.
         if head_dim > 2:
             key[:, :, head_dim // 3] = 40.0
             value[:, :, head_dim // 2] = -40.0
+        return key, value
+    if kind in ("nan", "inf"):
+        # 单个 (token, kv_head) 向量含 NaN/Inf：整条向量收敛到 scale=1, payload=0
+        # （T3+T7，spec §2.2）；oracle 与 backend 必须逐位一致。
+        key = (torch.randn(tokens, kv_heads, head_dim, device=DEV) * 0.5).to(dtype)
+        value = (torch.randn(tokens, kv_heads, head_dim, device=DEV) * 0.5).to(dtype)
+        bad = float("nan") if kind == "nan" else float("inf")
+        key[0, 0, 0] = bad
+        value[-1, -1, -1] = -bad
         return key, value
     raise ValueError(kind)
 
@@ -117,6 +128,14 @@ def _make_slots(tokens: int, num_blocks: int, block_size: int, order: str,
 
 def _check_case(report: Report, name: str, k_cache_a, v_cache_a, ks_a, vs_a, score_a,
                 k_cache_b, v_cache_b, ks_b, vs_b, score_b) -> None:
+    # 逻辑量化区间收紧到 [-127,127]（T3+T7，spec §2.2/§3.3）：-128 是不使用的
+    # 存储编码，任何有限或非有限输入都不应产出它。两侧 payload 都要覆盖。
+    min_payload = min(
+        int(k_cache_a.min()), int(v_cache_a.min()),
+        int(k_cache_b.min()), int(v_cache_b.min()),
+    )
+    report.add(f"{name} [payload 不含 -128]", 0.0 if min_payload > -128 else 1.0, 0.5)
+
     # payload：逐位相等（MAX_LSB=0），见模块头部。
     payload_diff = torch.cat([
         (k_cache_a.int() - k_cache_b.int()).abs().reshape(-1),
@@ -164,9 +183,9 @@ def _numeric_cases(report: Report, label: str, fn) -> None:
                               f"T={tokens} {order} {dtype_tag(dtype)}")
                         _check_case(report, tag, *ref, score_ref, *got, score_got)
 
-    # 边界输入：全零、常量（退化 invalid 分支）、极值、outlier。
+    # 边界输入：全零、常量（退化 invalid 分支）、极值、outlier、单元素 NaN/Inf。
     for dtype in (torch.float16, torch.bfloat16):
-        for kind in ("zero", "constant", "extreme", "outlier"):
+        for kind in ("zero", "constant", "extreme", "outlier", "nan", "inf"):
             block_size, kv_heads, head_dim, tokens = 16, 4, 64, 8
             key, value = _make_kv(kind, tokens, kv_heads, head_dim, dtype, 2)
             slots = _make_slots(tokens, NUM_BLOCKS, block_size, "shuffled", 3)
@@ -178,18 +197,13 @@ def _numeric_cases(report: Report, label: str, fn) -> None:
 
             scatter_int8_reference(key, value, slots, *ref, score_ref)
             fn(key, value, slots, *got, score_got)
-            if kind == "extreme":
-                # 见 _make_kv：极端输入下 score_sum 的 FP32 sumsq 可能溢出成
-                # inf/nan，oracle 与 backend 会一致地产出同样的 NaN——只对拍
-                # payload/缩放页，score_sum 的相等性单独在下面显式验证。
-                _check_case(report, f"{label} boundary {kind} {dtype_tag(dtype)}",
-                           *ref, None, *got, None)
-                same_nan_mask = torch.equal(torch.isnan(score_ref), torch.isnan(score_got))
-                report.add(f"{label} boundary {kind} {dtype_tag(dtype)} [score NaN mask 一致]",
-                          0.0 if same_nan_mask else 1.0, 0.5)
-            else:
-                _check_case(report, f"{label} boundary {kind} {dtype_tag(dtype)}",
-                           *ref, score_ref, *got, score_got)
+            tag = f"{label} boundary {kind} {dtype_tag(dtype)}"
+            _check_case(report, tag, *ref, score_ref, *got, score_got)
+            report.add(
+                f"{tag} [score_sum finite]",
+                0.0 if bool(torch.isfinite(score_ref).all() and torch.isfinite(score_got).all()) else 1.0,
+                0.5,
+            )
 
     # 无 score_sum 路径：传 None 不应报错，也不该产生任何统计副作用。
     for dtype in (torch.float16, torch.bfloat16):
@@ -326,8 +340,7 @@ def main() -> int:
         with report.guard("cuda"):
             _numeric_cases(report, "cuda", store_int8_cuda)
         _error_paths(report, "cuda", store_int8_cuda)
-        # wrapper 的非有限输入诊断会同步读取 CUDA 归约结果，不能被 graph capture；
-        # 生产写入固定走 Triton，capture/replay 覆盖保留在上面的 Triton 路径。
+        _graph_replay(report, "cuda", store_int8_cuda)
 
     return report.summary(allow_skip=args.allow_skip)
 

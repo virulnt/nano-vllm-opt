@@ -57,8 +57,12 @@ uv run python operators/w4a16/test.py            # W4A16 pytorch/triton 对拍
 uv run python operators/mini_flash_attention/benchmark.py   # 微基准（先跑 build.sh 预编译）
 ```
 
-`operators/gemm/`、`operators/w4a16/` 的 CUDA/CUTLASS backend 与 `operators/kv_cache/`
-的 CUDA backend（须复现 `PagedEviction` 依赖的 `score_sum` 统计）仍在推进中。
+`operators/gemm/`、`operators/w4a16/` 的 CUDA/CUTLASS backend 仍在推进中。
+`operators/kv_cache/` 的 CUDA backend（含 `PagedEviction` 依赖的 `score_sum` 统计）
+与 `operators/mini_flash_attention/cuda/` 的原生 CUDA 融合量化 decode（INT8，
+单核 + split-K + LSE 归并）均已实现，只覆盖 INT8；FP8 与分页 prefill 是记录在案
+的能力边界，不是未实现，见
+[`.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`](.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md)。
 
 CUDA backend 是**可选**能力：默认安装与 CPU CI 都不编译它，extension 在第一次调用
 kernel 时才构建。attention 的 CuTe 核需要 CUTLASS——用 `CUTLASS_DIR` 指向本地 CUTLASS，

@@ -259,6 +259,7 @@ def op_serving_cell(req) -> dict:
         "output_tokens": output_tokens,
         "quantization": req.quantization,
         "kvcache_dtype": req.kvcache_dtype,
+        "attention_backend": cfg.get("engine_kwargs", {}).get("attention_backend", "triton"),
     }
 
     engine_kwargs = dict(cfg.get("engine_kwargs", {}))
@@ -388,6 +389,13 @@ def _parser() -> argparse.ArgumentParser:
         default="fp16",
         choices=("fp16", "int8", "int8_per_token_head", "fp8_per_token_head"),
     )
+    parser.add_argument(
+        "--attention-backend",
+        default="triton",
+        choices=("triton", "flash_attn", "cuda"),
+        help="cuda 只支持 8-bit KV（QuantizedKVBackend，迁移 spec §3.7）；"
+             "cuda + fp16 KV 会在 Config 构造期显式报错，不静默回落",
+    )
     parser.add_argument("--concurrency", default="1,4,8,16,32")
     parser.add_argument("--prompt-tokens", type=int, default=512)
     parser.add_argument("--output-tokens", type=int, default=256)
@@ -435,6 +443,8 @@ def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int]) -> list[di
     max_model_len = args.max_model_len or (max_tokens_per_seq + args.kvcache_block_size)
 
     engine_kwargs: dict[str, Any] = {}
+    if args.attention_backend != "triton":
+        engine_kwargs["attention_backend"] = args.attention_backend
     if args.kv_eviction_budget_tokens is not None:
         engine_kwargs.update(
             kv_eviction_budget_tokens=args.kv_eviction_budget_tokens,
@@ -500,6 +510,7 @@ def _config_for_manifest(args: argparse.Namespace, concurrencies: Sequence[int])
         "lineage": artifact_lineage(args.model),
         "quantization": None if args.quantization == "none" else args.quantization,
         "kvcache_dtype": args.kvcache_dtype,
+        "attention_backend": args.attention_backend,
         "concurrency": list(concurrencies),
         "prompt_tokens": args.prompt_tokens,
         "output_tokens": args.output_tokens,

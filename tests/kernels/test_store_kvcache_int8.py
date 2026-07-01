@@ -74,24 +74,81 @@ def test_cuda_store_int8_matches_reference_bitwise(dtype, head_dim):
 
 @pytest.mark.parametrize(
     ("target", "invalid"),
-    [("key", float("nan")), ("value", float("inf"))],
+    [("key", float("nan")), ("key", float("inf")), ("value", float("-inf"))],
 )
-def test_cuda_store_int8_rejects_nonfinite_input_before_writing(target, invalid):
-    """原生 CUDA wrapper 必须与 PyTorch oracle 一样拒绝 K/V 的 NaN/Inf。"""
+def test_cuda_store_int8_nonfinite_input_matches_reference(target, invalid):
+    """非有限输入不再由 wrapper 主机同步拒绝：该 (token, kv_head) 向量整体收敛到
+    ``scale=1, payload=0``，原生 CUDA 与 PyTorch oracle 必须逐位一致（T7）。
+    """
     from operators.kv_cache.cuda import store_int8 as store_int8_cuda
 
-    key = torch.ones(1, 1, 64, dtype=torch.float16, device="cuda")
-    value = torch.ones_like(key)
+    key = torch.randn(1, 1, 64, dtype=torch.float16, device="cuda")
+    value = torch.randn_like(key)
     (key if target == "key" else value)[0, 0, 0] = invalid
     slots = torch.zeros(1, dtype=torch.int32, device="cuda")
     actual = _make_cache(heads=1)
-    before = tuple(tensor.clone() for tensor in actual)
+    expected = tuple(tensor.clone() for tensor in actual)
 
-    with pytest.raises(ValueError, match="不允许包含 NaN/Inf"):
-        store_int8_cuda(key, value, slots, *actual)
+    scatter_int8_reference(key, value, slots, *expected)
+    store_int8_cuda(key, value, slots, *actual)
 
-    for got, previous in zip(actual, before):
-        assert torch.equal(got, previous)
+    for got, want in zip(actual, expected):
+        assert torch.equal(got, want)
+    # 只有被污染的一侧（key 或 value）的向量应退化；另一侧是普通随机输入，
+    # 按正常路径量化，不应被这条 NaN/Inf 波及。
+    payload_idx, scale_idx = (0, 2) if target == "key" else (1, 3)
+    assert torch.equal(
+        actual[payload_idx][0, 0, 0], torch.zeros(64, dtype=torch.int8, device="cuda")
+    )
+    assert actual[scale_idx][0, 0, 0].item() == 1.0
+
+
+@pytest.mark.parametrize(
+    ("target", "invalid"),
+    [("key", float("nan")), ("key", float("inf")), ("value", float("-inf"))],
+)
+def test_nonfinite_vector_contributes_zero_eviction_score(target, invalid):
+    """三条 INT8 写入实现都不能把无效向量的 NaN/Inf 留在 PagedEviction 分数中。"""
+    from operators.kv_cache.cuda import store_int8 as store_int8_cuda
+
+    key = torch.randn(1, 1, 64, dtype=torch.float16, device="cuda")
+    value = torch.randn_like(key)
+    (key if target == "key" else value)[0, 0, 0] = invalid
+    slots = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+    for store in (scatter_int8_reference, quantize_and_scatter_int8, store_int8_cuda):
+        cache = _make_cache(heads=1)
+        score_sum = torch.zeros(cache[0].shape[0], dtype=torch.float32, device="cuda")
+        store(key, value, slots, *cache, score_sum=score_sum)
+        assert torch.isfinite(score_sum).all()
+        assert torch.equal(score_sum, torch.zeros_like(score_sum))
+
+
+def test_cuda_store_int8_is_cuda_graph_capturable():
+    """写核 wrapper 去掉主机同步后，原生 CUDA backend 必须能被 CUDA graph 捕获（T7）。"""
+    from operators.kv_cache.cuda import store_int8 as store_int8_cuda
+
+    dtype = torch.bfloat16
+    key = torch.randn(4, 2, 64, dtype=dtype, device="cuda")
+    value = torch.randn_like(key)
+    slots = torch.tensor([0, 1, 256, 257], dtype=torch.int32, device="cuda")
+    cache = _make_cache()
+    store_int8_cuda(key, value, slots, *cache)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        store_int8_cuda(key, value, slots, *cache)
+
+    for seed in range(3):
+        torch.manual_seed(seed)
+        new_key = torch.randn_like(key)
+        new_value = torch.randn_like(value)
+        key.copy_(new_key)
+        value.copy_(new_value)
+        graph.replay()
+        expected = _make_cache()
+        scatter_int8_reference(new_key, new_value, slots, *expected)
+        for got, want in zip(cache, expected):
+            assert torch.equal(got, want)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

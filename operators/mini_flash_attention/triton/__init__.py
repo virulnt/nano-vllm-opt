@@ -10,9 +10,9 @@ from .flash_decode import (
     flash_decode_triton,
     paged_flash_decode_triton,
 )
-from .paged_decode_int8 import auto_int8_decode_num_splits, paged_decode_int8
+from .paged_decode_quantized import auto_quantized_decode_num_splits, paged_decode_quantized
 from .prefill import (
-    paged_prefill_int8_triton,
+    paged_prefill_quantized_triton,
     paged_prefill_triton,
     varlen_prefill_triton,
 )
@@ -23,9 +23,9 @@ __all__ = [
     "flash_decode_triton",
     "paged_flash_decode_triton",
     "auto_num_splits",
-    "paged_decode_int8",
-    "auto_int8_decode_num_splits",
+    "paged_decode_quantized",
+    "auto_quantized_decode_num_splits",
     "varlen_prefill_triton",
     "paged_prefill_triton",
-    "paged_prefill_int8_triton",
+    "paged_prefill_quantized_triton",
 ]

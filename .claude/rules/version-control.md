@@ -25,24 +25,30 @@ working-copy change 和 DAG 为准，不以 Git index 判断工作状态。
   `jj workspace add ../nano-vllm-opt-claude --name claude`。禁止两个 Agent 同时 rewrite
   同一个 change，避免 divergent changes。
 
-## 保留 jj 分层记录、向 Git main 发布单提交
+## 已确认 spec：保留 jj 分层记录、向 Git main 发布单提交
 
-当用户明确要求保留一组 jj change 的分层记录，但只向 Git `main` 发布一个 squash
-commit 时，**不得**对原栈执行 `jj squash`；它会移动变更并废弃原 source change。应建立
-一条与原栈平行的单提交，再只移动/推送该提交的 bookmark：
+对已确认 `.superpowers/specs/` 的实施计划，默认保留计划内的 jj 分层 change，并只准备一条
+Git-facing 单提交；用户明确要求不同提交边界时才例外。**不得**对原栈执行 `jj squash`；它会
+移动变更并废弃原 source change。应建立一条与原栈平行的单提交，再只移动/推送该提交的
+bookmark：
 
-1. 记录原栈顶 `<top>` 和其首个 change 的父提交 `<base>`，确认原栈均为用户所有。
+1. 开始实施 spec 时，将首个 change 的父提交 `<base>` 保存为当时 `main` 所指向的**具体、不可变 commit ID**（不得在发布时重新以符号 `main` 解析）；完成后将原栈顶 `<top>` 同样解析为具体 commit revision。确认原栈均为用户所有。
 2. 用 `jj new <base> -m '<中文提交描述>'` 创建平行的空 change；再执行
    `jj restore --from <top> --into @`，只复制 `<top>` 的树内容，不改写原栈。
 3. 用 `jj bookmark create <temporary-name> -r @` 为该单提交建立 Git-facing ref。在
    colocated 仓库中，jj bookmark 自动映射到本地 Git ref。
-4. 必须以 `jj diff --from <top> --to @ --summary` 验证无输出，才可发布。
-5. 经用户明确授权后，先 `jj git fetch --remote origin`；确认远端 `main` 未前进且
-   `<base>` 是 `main`，然后 `jj bookmark set main -r <temporary-name>`，依次运行
-   `jj git push --remote origin --bookmark main --dry-run` 与实际 push。
-6. 确认 `main`、`main@git`、`main@origin` 都指向该单提交后，删除未推送的临时 bookmark：
-   `jj bookmark delete <temporary-name>`。若临时 bookmark 已推送，删除它还须显式 push
-   该删除操作。
+4. 必须以 `jj diff --from <top> --to @ --summary` 验证无输出，才可发布。新 change 的
+   描述使用标题空行加项目符号的格式，例如：
+   ```text
+   feat: <本计划交付物>
+
+   - <能力或行为变化>
+   - <能力或行为变化>
+   - <验证或兼容性边界>
+   ```
+5. 经用户明确授权后，先 `jj git fetch --remote origin`，并以 `jj log -r 'main@origin | main | <temporary-name>'` 确认 **`main@origin == <base>`**。这要求 publication commit 的父提交仍是已记录的 spec base；若远端已前进，停止发布，改以新的 `main@origin` 为 base 重新创建并验证平行 publication commit，禁止强推。确认后执行 `jj bookmark set main -r <temporary-name>`（不加 `--allow-backwards`），依次运行 `jj git push --remote origin --bookmark main --dry-run` 与实际 push。
+6. 确认 `main`、`main@git`、`main@origin` 都指向该单提交后，仅忘记未推送的临时 bookmark：
+   `jj bookmark forget <temporary-name>`。`forget` 不会向 remote 传播删除；临时 bookmark 已推送时，不得静默清理，须经用户明确授权后再处理远端 ref。
 
 `jj status` 会把当前 working-copy change 显示为 changes；这不等于 Git index 中存在未
 提交内容。push 后若工作副本因 `main` immutable 自动变成空 child，属于正常 jj 行为。

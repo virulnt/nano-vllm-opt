@@ -25,7 +25,7 @@ import triton.language as tl
 from benchmarks.protocol import fingerprint_dataset, write_result_document
 from operators._harness import print_manifest, time_op
 from operators.kv_cache.pytorch import quantize_symmetric_int8
-from operators.mini_flash_attention.triton.paged_decode_int8 import paged_decode_int8
+from operators.mini_flash_attention.triton.paged_decode_quantized import paged_decode_quantized
 
 DEV = "cuda"
 DTYPE = torch.float16
@@ -265,7 +265,7 @@ def run_check(batches: tuple[int, ...], contexts: tuple[int, ...]) -> int:
     for batch in batches:
         for context in contexts:
             case = _make_case(batch, context)
-            folded = paged_decode_int8(*case, num_splits=1)
+            folded = paged_decode_quantized(*case, num_splits=1)
             unfolded = paged_decode_int8_unfolded(*case)
             error = _relative_error(unfolded, folded)
             status = "PASS" if error < FOLDING_CHECK_REL_TOL else "FAIL"
@@ -287,7 +287,7 @@ def run_benchmark(
     for batch in batches:
         for context in contexts:
             case = _make_case(batch, context)
-            folded_fn = lambda: paged_decode_int8(*case, num_splits=1)
+            folded_fn = lambda: paged_decode_quantized(*case, num_splits=1)
             unfolded_fn = lambda: paged_decode_int8_unfolded(*case)
             # 先完成两个 JIT key 的编译；time_op 的 warmup 只稳定时钟和 cache。
             folded_fn()

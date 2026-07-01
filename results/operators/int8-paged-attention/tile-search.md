@@ -6,6 +6,12 @@
 > 默认值，本次是独立脚本，未经过 conftest，手工确认未启用 `torch.compile`）。
 > 复现命令：`.venv/bin/python -m benchmarks.prefill_tile_search`
 
+> **符号改名说明（T1，2026-08-19）**：本报告正文引用的 `paged_prefill_int8_triton`
+> 已重命名为 `paged_prefill_quantized_triton`（`.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`
+> §3.2，因为该 kernel 早已同时服务 INT8 与 FP8 两档 payload，旧名字只反映了历史上先实现的那一档）。
+> 纯符号重命名，tile 参数（`BM/num_warps/num_stages`）与实现未变，下方数字继续有效，
+> 不需要重跑。
+
 ## 一、目的与方法
 
 `kvcache_block_size` 从 256 改为 16 后，`triton_prefill.py` 的 paged prefill kernel

@@ -119,7 +119,9 @@ L 级或交付前才跑完整回归。
 自审与独立审查用同一份）。
 
 **版本控制**：用 `jj`，禁止改写历史或暂存区的 Git 命令；动 VCS 前读
-`.claude/rules/version-control.md`。
+`.claude/rules/version-control.md`。已确认 spec 的实施默认保留其 jj 分层 change；计划
+完成后仅建立一条从该计划基底出发、复制栈顶树的 Git-facing change，具体命令、等树验证
+与发布授权边界以该规则的「已确认 spec：保留 jj 分层记录、向 Git main 发布单提交」为准。
 
 ## 7. 停止条件
 

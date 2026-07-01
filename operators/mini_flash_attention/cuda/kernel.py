@@ -26,6 +26,8 @@ __all__ = [
     "flash_attn_func_cuda",
     "flash_attn_varlen_func_cuda",
     "flash_attn_with_kvcache_cuda",
+    "paged_decode_quantized_cuda",
+    "paged_decode_quantized_cuda_auto",
     "cutlass_include_dir",
     "load_extension",
 ]
@@ -81,6 +83,9 @@ def _source_files() -> list[str]:
         "flash_prefill_bf16.cu",
         "flash_decode_fp16.cu",
         "flash_decode_bf16.cu",
+        "paged_decode_quantized.cu",
+        "paged_decode_quantized_splitk.cu",
+        "paged_decode_quantized_merge.cu",
     ]
     return [str(_CSRC_DIR / name) for name in names]
 
@@ -245,3 +250,109 @@ def flash_attn_with_kvcache_cuda(
         _check_scale(softmax_scale),
         int(num_splits),
     )
+
+
+def paged_decode_quantized_cuda(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """原生 CUDA 融合量化（INT8）paged decode（T9，v1 单核，无 split-K）。
+
+    v1 冻结工作点，其余组合显式报错，不静默降级或走近似档位（迁移 spec §3.6.2）：
+    payload=int8、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16。
+
+    Args:
+        q: ``[batch, num_q_heads, head_dim]``，fp16/bf16，最后一维连续。
+        k_cache/v_cache: ``[num_blocks, block_size, num_kv_heads, head_dim]``，
+            signed ``torch.int8``，必须连续（int32 向量化读取要求 4 字节对齐）。
+        k_scales/v_scales: ``payload.shape[:-1]``，``float32``，必须连续。
+        block_table: ``[batch, max_blocks]``，int32。
+        context_lens: ``[batch]``，int32。
+        softmax_scale: 默认 ``1/sqrt(head_dim)``。
+
+    Returns:
+        ``[batch, num_q_heads, head_dim]``，与 ``q`` 同 dtype。
+
+    Raises:
+        RuntimeError: shape/dtype 不满足 v1 冻结工作点，或 CUDA 不可用/extension 编译失败。
+    """
+    return load_extension().paged_decode_quantized(
+        q,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scales,
+        block_table,
+        context_lens,
+        _check_scale(softmax_scale),
+    )
+
+
+def paged_decode_quantized_cuda_auto(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    softmax_scale: float | None = None,
+    *,
+    max_context_len: int | None = None,
+    num_splits: int | None = None,
+) -> torch.Tensor:
+    """原生 CUDA 量化 decode，自动在单核（T9）与 split-K（T10/T11）之间路由。
+
+    路由启发式复用 Triton 版同一个函数（``auto_quantized_decode_num_splits``），
+    因为它与 payload 格式和消费端实现都无关，只依赖 host 侧已知的 batch 元数据
+    （见该函数 docstring）。``max_context_len`` 语义与 Triton 版一致：runner 已知
+    的 host-side 整数，提供它才会在长上下文启用 split-K；不提供则固定单核，
+    避免为设备 ``context_lens`` 做 host 同步。``num_splits`` 显式给出时跳过
+    启发式，便于复现 benchmark 或强制某条路径。
+
+    Raises:
+        ValueError: ``num_splits > 1`` 但未提供 ``max_context_len``。
+        RuntimeError: shape/dtype 不满足 v1 冻结工作点，或 CUDA 不可用。
+    """
+    from operators.mini_flash_attention.triton.paged_decode_quantized_splitk import (
+        auto_quantized_decode_num_splits,
+    )
+
+    if num_splits is None:
+        num_splits = (
+            auto_quantized_decode_num_splits(max_context_len, q.shape[1], q.shape[0])
+            if max_context_len is not None
+            else 1
+        )
+    if num_splits <= 1:
+        return paged_decode_quantized_cuda(
+            q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, softmax_scale
+        )
+    if max_context_len is None:
+        raise ValueError("split-K decode 需要调用方提供 max_context_len")
+
+    block_size = 16  # v1 冻结工作点
+    # 对齐到 block_size，保证一个 split 内的 tile 不跨两个物理页；对齐后 splits 数
+    # 可能比启发式给出的更小，与 Triton 版 paged_decode_quantized_splitk 同一处理。
+    kv_per_split = -(-max_context_len // num_splits // block_size) * block_size
+    num_splits = -(-max_context_len // kv_per_split)
+
+    partial_out, partial_lse = load_extension().paged_decode_quantized_splitk(
+        q,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scales,
+        block_table,
+        context_lens,
+        kv_per_split,
+        num_splits,
+        _check_scale(softmax_scale),
+    )
+    return load_extension().paged_decode_quantized_merge(partial_out, partial_lse)

@@ -8,8 +8,8 @@ from operators.kv_cache.pytorch import (
     quantize_symmetric_fp8,
     quantize_symmetric_int8,
 )
-from operators.kv_cache.triton import dequantize_paged_kv
-from operators.kv_cache.triton.dequant_int8 import dequantized_bytes
+from operators.kv_cache.triton import materialize_paged_quantized_kv
+from operators.kv_cache.triton.materialize_quantized import dequantized_bytes
 
 pytestmark = pytest.mark.gpu
 
@@ -28,7 +28,7 @@ def test_matches_reference_dequantization(heads, dim):
     v_cache, v_scales = _make_cache(6, 256, heads, dim)
     block_tables = torch.tensor([[3, 1], [0, 5]], dtype=torch.int32, device="cuda")
 
-    fp_k, fp_v, remapped = dequantize_paged_kv(
+    fp_k, fp_v, remapped = materialize_paged_quantized_kv(
         k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16
     )
     ids = block_tables.reshape(-1).long()
@@ -58,7 +58,7 @@ def test_materializes_both_scale_only_payload_formats(
     v_cache, v_scales = quantizer(fp_v)  # (blocks, block, heads, dim)
     block_tables = torch.tensor([[3, 1]], dtype=torch.int32, device="cuda")
 
-    got_k, got_v, remapped = dequantize_paged_kv(
+    got_k, got_v, remapped = materialize_paged_quantized_kv(
         k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16
     )
     ids = block_tables.reshape(-1).long()
@@ -83,7 +83,7 @@ def test_remapped_table_feeds_fp16_paged_decode():
     lens = torch.tensor([300, 512], dtype=torch.int32, device="cuda")
     q = torch.randn(2, 16, dim, dtype=torch.float16, device="cuda")
 
-    fp_k, fp_v, remapped = dequantize_paged_kv(
+    fp_k, fp_v, remapped = materialize_paged_quantized_kv(
         k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16
     )
     tier_b = paged_decode_triton(q, fp_k, fp_v, remapped, lens)
@@ -99,7 +99,7 @@ def test_padding_entries_do_not_index_out_of_range():
     k_cache, k_scales = _make_cache(3, 256, 4, 64)
     v_cache, v_scales = _make_cache(3, 256, 4, 64)
     block_tables = torch.tensor([[2, -1]], dtype=torch.int32, device="cuda")
-    fp_k, _, _ = dequantize_paged_kv(
+    fp_k, _, _ = materialize_paged_quantized_kv(
         k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16
     )
     expected_pad = dequantize_symmetric_int8(k_cache[0], k_scales[0], torch.float16)
@@ -111,7 +111,7 @@ def test_output_shape_is_full_materialization():
     k_cache, k_scales = _make_cache(16, 256, 8, 128)
     v_cache, v_scales = _make_cache(16, 256, 8, 128)
     block_tables = torch.zeros(4, 3, dtype=torch.int32, device="cuda")
-    fp_k, fp_v, remapped = dequantize_paged_kv(
+    fp_k, fp_v, remapped = materialize_paged_quantized_kv(
         k_cache, v_cache, k_scales, v_scales, block_tables, torch.float16
     )
     assert fp_k.shape == (12, 256, 8, 128)
@@ -124,19 +124,19 @@ def test_rejects_unsigned_payload_and_shape_mismatch():
     v_cache, v_scales = _make_cache(2, 256, 4, 64)
     bt = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
     with pytest.raises(TypeError):
-        dequantize_paged_kv(
+        materialize_paged_quantized_kv(
             k_cache.view(torch.uint8), v_cache, k_scales, v_scales, bt, torch.float16
         )
     with pytest.raises(TypeError):
-        dequantize_paged_kv(
+        materialize_paged_quantized_kv(
             k_cache, v_cache, k_scales.half(), v_scales, bt, torch.float16
         )
     with pytest.raises(ValueError):
-        dequantize_paged_kv(
+        materialize_paged_quantized_kv(
             k_cache, v_cache, k_scales[:, :, :1], v_scales, bt, torch.float16
         )
     with pytest.raises(ValueError):
-        dequantize_paged_kv(
+        materialize_paged_quantized_kv(
             k_cache, v_cache, k_scales, v_scales, bt.to(torch.int64), torch.float16
         )
 

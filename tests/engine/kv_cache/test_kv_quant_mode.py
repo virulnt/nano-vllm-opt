@@ -139,6 +139,34 @@ def test_eviction_budget_accepts_all_per_token_head_8bit_modes():
         Config(model, kvcache_dtype="fp16", kv_eviction_budget_tokens=2048)
 
 
+def test_config_accepts_cuda_attention_backend_with_int8_kv():
+    """T13a：attention_backend 允许 "cuda"，默认仍是 "triton"。"""
+    from myvllm.config import Config
+
+    model = local_model_or_skip()
+    config = Config(model, kvcache_dtype="int8", attention_backend="cuda")
+    assert config.attention_backend == "cuda"
+    assert Config(model).attention_backend == "triton"
+
+
+def test_config_rejects_cuda_attention_backend_with_fp16_kv():
+    """T13a：cuda + fp16 显式报未实现——原精度 KV 的原生 CUDA 引擎接线是 T13b。"""
+    from myvllm.config import Config
+
+    model = local_model_or_skip()
+    with pytest.raises(AssertionError, match="T13b"):
+        Config(model, kvcache_dtype="fp16", attention_backend="cuda")
+
+
+def test_config_rejects_cuda_attention_backend_with_fp8_kv():
+    """FP8 CUDA 在配置期拒绝，避免 ModelRunner 初始化 NCCL 后才在 backend 建构失败。"""
+    from myvllm.config import Config
+
+    model = local_model_or_skip()
+    with pytest.raises(AssertionError, match="FP8"):
+        Config(model, kvcache_dtype=FP8, attention_backend="cuda")
+
+
 def test_build_kv_backend_dispatches_by_mode():
     from myvllm.engine.kv_backend import build_kv_backend
 

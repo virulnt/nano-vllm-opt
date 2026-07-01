@@ -34,7 +34,7 @@ from operators._harness import (  # noqa: E402
 )
 from operators.mini_flash_attention.pytorch import paged_decode_attention_ref, varlen_attention_ref  # noqa: E402
 from operators.mini_flash_attention.triton import (  # noqa: E402
-    paged_decode_int8,
+    paged_decode_quantized,
     paged_decode_triton,
     paged_flash_decode_triton,
     paged_prefill_triton,
@@ -212,8 +212,9 @@ def bench_int8_decode(warmup: int, repeat: int, records: list[dict]) -> None:
 
             kc16 = torch.randn(num_blocks, page, KV_HEADS, HEAD_DIM, device=DEV, dtype=DTYPE)
             vc16 = torch.randn(num_blocks, page, KV_HEADS, HEAD_DIM, device=DEV, dtype=DTYPE)
-            kc8 = torch.randint(-128, 128, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.int8)
-            vc8 = torch.randint(-128, 128, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.int8)
+            # 逻辑量化区间是 [-127,127]（T3+T7）；randint 上界为开区间，(-127,128) 恰好覆盖它。
+            kc8 = torch.randint(-127, 128, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.int8)
+            vc8 = torch.randint(-127, 128, (num_blocks, page, KV_HEADS, HEAD_DIM), device=DEV, dtype=torch.int8)
             # 缩放页恒 FP32；这里只要求量级真实，数值本身不进正确性判据
             kq = torch.randn(num_blocks, page, KV_HEADS, device=DEV, dtype=torch.float32).abs() + 1e-2
             vq = kq.clone()
@@ -223,7 +224,7 @@ def bench_int8_decode(warmup: int, repeat: int, records: list[dict]) -> None:
                 records, backend="fp16_kv", batch=batch, context=context)
             _row(
                 f"丙 INT8 融合读取  {tag}",
-                time_op(lambda: paged_decode_int8(q, kc8, vc8, kq, vq, bt, ctx), warmup, repeat),
+                time_op(lambda: paged_decode_quantized(q, kc8, vc8, kq, vq, bt, ctx), warmup, repeat),
                 records, backend="int8_fused", batch=batch, context=context,
             )
 

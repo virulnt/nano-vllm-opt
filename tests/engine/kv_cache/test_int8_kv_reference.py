@@ -129,11 +129,28 @@ def test_quantize_symmetric_int8_supports_noncontiguous_input():
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
-def test_quantize_symmetric_int8_rejects_nonfinite_input(bad):
+def test_quantize_symmetric_int8_nonfinite_vector_degenerates_to_scale_one_payload_zero(bad):
+    """T7：不再由主机侧拒绝非有限输入；该向量整体收敛到 scale=1, payload=0
+    （§2.2），与 Triton/原生 CUDA 写核同一定义。"""
     x = torch.tensor([[0.0, bad]], dtype=torch.float16)
 
-    with pytest.raises(ValueError, match="NaN/Inf"):
-        quantize_symmetric_int8(x)
+    payload, scales = quantize_symmetric_int8(x)
+
+    assert payload.tolist() == [[0, 0]]
+    assert scales.tolist() == [1.0]
+
+
+def test_quantize_symmetric_int8_nonfinite_element_poisons_whole_vector_not_others():
+    """非有限元素只污染它所在的 (token, head) 向量，同批次其它向量不受影响。"""
+    x = torch.tensor([[0.5, float("nan")], [3.5, -7.0]], dtype=torch.float16)
+
+    payload, scales = quantize_symmetric_int8(x)
+
+    assert payload[0].tolist() == [0, 0]
+    assert scales[0].item() == 1.0
+    # absmax=7.0 → scale=7/127；3.5/scale=63.5 round-half-up 到 64，-7.0/scale=-127。
+    assert payload[1].tolist() == [64, -127]
+    assert scales[1].item() == pytest.approx(7.0 / 127.0, rel=1e-6)
 
 
 def test_dequantize_symmetric_int8_rejects_mismatched_scale_shape_and_dtype():

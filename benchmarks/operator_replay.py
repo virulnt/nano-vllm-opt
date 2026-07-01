@@ -607,7 +607,7 @@ class Qwen3ReplayAdapter:
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> None:
-        from operators.mini_flash_attention.triton.paged_decode_int8 import paged_decode_int8
+        from operators.mini_flash_attention.triton.paged_decode_quantized import paged_decode_quantized
         from operators.mini_flash_attention.triton.decode import paged_decode_triton
         from operators.mini_flash_attention.triton.prefill import varlen_prefill_triton
         from myvllm.utils.context import get_context
@@ -632,7 +632,7 @@ class Qwen3ReplayAdapter:
                 is KVQuantMode.INT8_PER_TOKEN_HEAD
             ):
                 module = attention.attn
-                q = paged_decode_int8(
+                q = paged_decode_quantized(
                     q,
                     module.k_cache,
                     module.v_cache,
@@ -920,9 +920,9 @@ def _kv_store_backend_name(kv_mode: KVQuantMode) -> str:
     if kv_mode is KVQuantMode.NONE:
         return "Fp16KVBackend"
     if kv_mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
-        return "CudaInt8KVBackend"
+        return "QuantizedKVBackend"
     if kv_mode is KVQuantMode.FP8_PER_TOKEN_HEAD:
-        return "TritonFp8KVBackend"
+        return "QuantizedKVBackend"
     raise AssertionError(f"unknown KV quant mode: {kv_mode!r}")
 
 

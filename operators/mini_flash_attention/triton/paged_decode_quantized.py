@@ -14,18 +14,24 @@ import triton.language as tl
 # 启动 warps 数。提出为常量而非写死在 launch 处：预填充侧就是因为 num_warps 被当成
 # 跟着别处走的常数、从未单独扫过，导致 query_len≥128 时白白慢 1.5 倍
 # （见 triton_prefill.INT8_NUM_WARPS 的注释）。本值的扫描结果记在
-# tests/kernels/test_paged_decode_int8.py::test_decode_num_warps_is_tuned 的注释里。
+# tests/kernels/test_paged_decode_quantized.py::test_decode_num_warps_is_tuned 的注释里。
 DECODE_NUM_WARPS = 4
 
+# split-K 归并核（paged_decode_quantized_merge.py）与路由（本文件、splitk 模块）
+# 共用的槽位上限：单 program 一次性 tl.load 全部 [MAX_SPLITS, HEAD_DIM]，定义在
+# 此处而非 splitk 模块，避免 splitk ↔ merge 之间形成模块级循环 import
+# （两者都要拿这个常量，同时 splitk 又要导入 merge 的归并函数）。
+MAX_SPLITS = 8
+
 # 延迟到常量定义之后导入，split-K 模块复用同一 launch 配置而不形成循环初始化。
-from .paged_decode_int8_splitk import (  # noqa: E402
-    auto_int8_decode_num_splits,
-    paged_decode_int8_splitk,
+from .paged_decode_quantized_splitk import (  # noqa: E402
+    auto_quantized_decode_num_splits,
+    paged_decode_quantized_splitk,
 )
 
 
 @triton.jit
-def _paged_decode_int8_kernel(
+def _paged_decode_quantized_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
@@ -139,7 +145,7 @@ def _paged_decode_int8_kernel(
     tl.store(output_ptrs, output.to(out_ptr.dtype.element_ty))
 
 
-def paged_decode_int8(
+def paged_decode_quantized(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -230,14 +236,14 @@ def paged_decode_int8(
     # every layer and is illegal while CUDA graph capture is active.
     if num_splits is None:
         num_splits = (
-            auto_int8_decode_num_splits(max_context_len, num_q_heads, batch)
+            auto_quantized_decode_num_splits(max_context_len, num_q_heads, batch)
             if max_context_len is not None
             else 1
         )
     if num_splits > 1:
         if max_context_len is None:
             raise ValueError("split-K decode 需要 runner 提供 max_context_len")
-        return paged_decode_int8_splitk(
+        return paged_decode_quantized_splitk(
             q,
             k_cache,
             v_cache,
@@ -251,7 +257,7 @@ def paged_decode_int8(
         )
 
     output = torch.empty_like(q)
-    _paged_decode_int8_kernel[(batch, num_q_heads)](
+    _paged_decode_quantized_kernel[(batch, num_q_heads)](
         q,
         k_cache,
         v_cache,

@@ -13,9 +13,12 @@
 
 枚举取整数值而非字符串值：写侧 kernel 以整数 constexpr 做编译期特化，constexpr 需要整数。
 
-8-bit 两档共用 **scale-only 对称**契约：payload 是有符号 8 位（INT8 或 FP8 E4M3），
-缩放页是 per-token-per-KV-head 的单个 FP32，没有零点。契约本身的数学在
-`operators/kv_cache/`，本模块只负责"哪个模式对应哪种 payload dtype 与量化边界"。
+8-bit 两档共用的只是**存储契约**：payload 加一个 per-token-per-KV-head 的单个 FP32
+缩放因子、不存零点、缩放页与 payload 同生命周期。数学上两档不同，不得笼统称
+「都是对称整数量化」：INT8 是对称均匀整数量化，绝对分辨率 `absmax/127`；FP8 是
+缩放后的 E4M3FN 浮点表示，相对精度约 `2^-4`，且 E4M3 没有 Inf 编码，转换前必须
+显式钳位。契约本身的数学在 `operators/kv_cache/`，本模块只负责"哪个模式对应哪种
+payload dtype 与量化边界"。
 """
 
 from enum import Enum
@@ -101,16 +104,39 @@ def payload_dtype(mode: KVQuantMode, model_dtype: torch.dtype) -> torch.dtype:
 
 
 def quant_bounds(mode: KVQuantMode) -> tuple[float, float]:
-    """返回 payload 的可表示区间 `(qmin, qmax)`。
+    """返回写核钳位用的逻辑量化区间 `(qmin, qmax)`。
 
+    INT8 为 `(-127, 127)`：分母是 `iinfo(int8).max == 127`，不是 128，
+    `-128` 因此是逻辑区间之外、物理存储里不使用的编码（见 `payload_storage_bounds`）。
     FP8 的边界取自 `torch.finfo`，不硬编码 448：E4M3 的 `fn` 变体没有 Inf 编码，
-    超界输入在 torch 侧转换成 NaN 而不是饱和，写侧必须按这个上界钳位。
+    超界输入在 torch 侧转换成 NaN 而不是饱和，写侧必须按这个上界钳位；FP8 的逻辑
+    区间与物理存储区间重合，不存在 INT8 那种两个概念混淆。
 
     Raises:
         ValueError: `NONE` 没有量化边界。
     """
     if mode is KVQuantMode.NONE:
         raise ValueError("原精度 KV 没有量化边界")
+    if mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
+        qmax = float(torch.iinfo(torch.int8).max)
+        return -qmax, qmax
+    info = torch.finfo(torch.float8_e4m3fn)
+    return -float(info.max), float(info.max)
+
+
+def payload_storage_bounds(mode: KVQuantMode) -> tuple[float, float]:
+    """返回 payload 的物理存储可表示区间 `(min, max)`，仅供诊断与断言。
+
+    INT8 为 `(-128, 127)`：signed `torch.int8` 的全表示范围；`-128` 对任何有限输入
+    都不可达（写核钳位到 `quant_bounds` 的 `-127`），只在非有限输入的 NaN 分支
+    历史上出现过，现按契约收敛到 `scale=1, payload=0`，因此这条边界不再被写入。
+    FP8 与 `quant_bounds` 重合，理由同上。
+
+    Raises:
+        ValueError: `NONE` 没有存储区间。
+    """
+    if mode is KVQuantMode.NONE:
+        raise ValueError("原精度 KV 没有存储区间")
     if mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
         info = torch.iinfo(torch.int8)
         return float(info.min), float(info.max)

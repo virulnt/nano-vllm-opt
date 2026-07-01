@@ -5,6 +5,8 @@
 张量表达式，不做任何 tile 化或 kernel 侧的地址假设。
 """
 
+import functools
+
 import torch
 
 from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_EPS
@@ -13,8 +15,18 @@ from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_E
 # 不复制一份 softmax 实现（spec §8.2）。
 from operators.mini_flash_attention.pytorch import decode_attention_ref, varlen_attention_ref
 
-_QMIN = float(torch.iinfo(torch.int8).min)
-_QMAX = float(torch.iinfo(torch.int8).max)
+
+@functools.lru_cache(maxsize=1)
+def _int8_quant_bounds() -> tuple[float, float]:
+    """逻辑量化区间的单一事实源是 `myvllm.engine.kv_quant.quant_bounds`。
+
+    延迟到调用期才导入：`operators/` 是 `myvllm/` 的下层依赖，若在模块顶层导入
+    `myvllm`，会在 `myvllm.engine.kv_backend` 反向 import
+    `operators.kv_cache.pytorch`（本包）时形成循环 import。
+    """
+    from myvllm.engine.kv_quant import KVQuantMode, quant_bounds
+
+    return quant_bounds(KVQuantMode.INT8_PER_TOKEN_HEAD)
 
 
 def quantize_symmetric_int8(
@@ -27,28 +39,36 @@ def quantize_symmetric_int8(
 
     Returns:
         ``(payload, scales)``：payload 为 ``torch.int8``，scales 为
-        ``x.shape[:-1]`` 的 ``float32``。
+        ``x.shape[:-1]`` 的 ``float32``。任一 (token, kv_head) 向量含 NaN/Inf 时，
+        该向量整体收敛到 ``scale=1, payload=0``（§2.2）——不再由本函数拒绝，
+        写核与 oracle 对非有限输入的定义必须一致，主机侧拒绝会阻断 CUDA graph capture。
 
     Raises:
         TypeError: x 不是 FP16/BF16。
-        ValueError: x 是标量，或含 NaN/Inf。
+        ValueError: x 是标量。
     """
     if x.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError(f"x 只支持 FP16/BF16，实际为 {x.dtype}")
     if x.ndim == 0:
         raise ValueError("x 必须至少有一个 head_dim 维度")
-    if not bool(torch.isfinite(x).all()):
-        raise ValueError("x 不允许包含 NaN/Inf")
 
+    qmin, qmax = _int8_quant_bounds()
     values = x.float()
     # 缩放页是 FP32，不再经模型 dtype 舍入，因此不需要旧非对称契约里的"存储后回读"步骤。
     # 除数必须是张量：CUDA 上 `tensor / python_float` 走倒数乘，与 kernel 的
     # `div.rn.f32` 会差 1 ULP，逐位对拍会红；张量除法才是正确舍入的。
+    # torch.amax 对 NaN 是传播语义（不同于 CUDA fmaxf 的 ignore-NaN），因此这里
+    # 不需要像原生 CUDA 写核那样手动做 isfinite 门控的逐元素归约。
     amax = values.abs().amax(dim=-1)
-    scales = (amax / torch.full_like(amax, _QMAX)).clamp_min(KV_SCALE_MIN)
+    invalid = ~torch.isfinite(amax)
+    scales = (amax / torch.full_like(amax, qmax)).clamp_min(KV_SCALE_MIN)
+    # invalid 向量的中间结果（NaN 或 Inf）被下面的 where 整体替换，不影响最终值。
+    scales = torch.where(invalid, torch.ones_like(scales), scales)
     # floor(x+0.5) 是 round-half-up，与写入核逐位一致；torch.round 的 half-even 不是本契约。
     payload = torch.floor(values / scales.unsqueeze(-1) + 0.5)
-    payload = payload.clamp_(_QMIN, _QMAX).to(torch.int8)
+    payload = payload.clamp_(qmin, qmax)
+    payload = torch.where(invalid.unsqueeze(-1), torch.zeros_like(payload), payload)
+    payload = payload.to(torch.int8)
     return payload, scales
 
 
@@ -216,6 +236,10 @@ def scatter_int8_reference(
         key_norm = key.float().norm(dim=-1)  # [tokens, heads]
         value_norm = value.float().norm(dim=-1)
         ratio = value_norm / (key_norm + SCORE_EPS)
+        # 无效向量按量化契约收敛到 payload=0、scale=1，驱逐分数也必须贡献 0；
+        # 不能把 NaN 经 index_add_ 留在物理块分数里交给后续 argsort 排序。
+        score_valid = torch.isfinite(key).all(dim=-1) & torch.isfinite(value).all(dim=-1)
+        ratio = torch.where(score_valid, ratio, torch.zeros_like(ratio))
         num_heads = key.shape[1]
         block_ids = (valid_slots // block_size).repeat_interleave(num_heads)
         score_sum.index_add_(0, block_ids, ratio[valid].reshape(-1))

@@ -1,4 +1,4 @@
-"""Split-K implementation for fused symmetric-int8 paged decode.
+"""Split-K implementation for fused quantized (INT8/FP8) paged decode.
 
 The first phase keeps each split's online-softmax state entirely on chip.  Only
 ``[partial_out, partial_lse]`` are materialized, so this path never creates a
@@ -16,13 +16,13 @@ import torch
 import triton
 import triton.language as tl
 
-from .paged_decode_int8 import DECODE_NUM_WARPS
+from .paged_decode_quantized import DECODE_NUM_WARPS, MAX_SPLITS
+from .paged_decode_quantized_merge import merge_paged_decode_quantized_splits
 
 # A second launch plus workspace is not worthwhile below this context length.
 # This is a policy threshold, not an implicit fallback: callers can pass an
 # explicit ``num_splits`` to benchmark or force either implementation.
 SPLIT_K_MIN_CONTEXT = 2048
-MAX_SPLITS = 8
 
 
 @functools.lru_cache(maxsize=None)
@@ -30,7 +30,7 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def auto_int8_decode_num_splits(
+def auto_quantized_decode_num_splits(
     max_context_len: int,
     num_q_heads: int,
     batch: int,
@@ -56,7 +56,7 @@ def auto_int8_decode_num_splits(
 
 
 @triton.jit
-def _paged_decode_int8_split_kernel(
+def _paged_decode_quantized_split_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
@@ -141,7 +141,7 @@ def _paged_decode_int8_split_kernel(
         key_scales = tl.load(key_scale_ptrs, mask=mask_n, other=0.0)
         key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        # folded scale：与单核路径同一数学（见 paged_decode_int8 模块注释）
+        # folded scale：与单核路径同一数学（见 paged_decode_quantized 模块注释）
         scores = tl.sum(q[None, :] * key_block, axis=1) * key_scales * softmax_scale
         scores = tl.where(mask_n, scores, -1e38)
         block_max = tl.max(scores[None, :], axis=1)
@@ -193,7 +193,7 @@ def _paged_decode_int8_split_kernel(
     tl.store(pl_base + tl.arange(0, 1), lse)
 
 
-def paged_decode_int8_splitk(
+def paged_decode_quantized_splitk(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -206,7 +206,7 @@ def paged_decode_int8_splitk(
     num_splits: int,
     scale: float,
 ) -> torch.Tensor:
-    """Run the two-phase split-K path after ``paged_decode_int8`` validates inputs."""
+    """Run the two-phase split-K path after ``paged_decode_quantized`` validates inputs."""
     batch, num_q_heads, head_dim = q.shape
     _, block_size, num_kv_heads, _ = k_cache.shape
     block_n = min(64, block_size)
@@ -220,7 +220,7 @@ def paged_decode_int8_splitk(
     partial_lse = torch.empty(
         batch, num_splits, num_q_heads, dtype=torch.float32, device=q.device
     )
-    _paged_decode_int8_split_kernel[(batch, num_q_heads, num_splits)](
+    _paged_decode_quantized_split_kernel[(batch, num_q_heads, num_splits)](
         q,
         k_cache,
         v_cache,
@@ -249,8 +249,7 @@ def paged_decode_int8_splitk(
     )
 
     # Log-sum-exp is the independently reduced softmax state.  Empty splits use
-    # -inf LSE and therefore receive zero weight without a special host branch.
-    max_lse = partial_lse.max(dim=1, keepdim=True).values
-    weights = torch.exp(partial_lse - max_lse)
-    weights = weights / weights.sum(dim=1, keepdim=True)
-    return (weights.unsqueeze(-1) * partial_out.float()).sum(dim=1).to(q.dtype)
+    # a finite -1e38 sentinel LSE (see _paged_decode_quantized_split_kernel
+    # above) and therefore receive uniform, harmless weight without a special
+    # host branch; merge kernel preserves this exactly (T6, spec §3.5).
+    return merge_paged_decode_quantized_splits(partial_out, partial_lse)
