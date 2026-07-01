@@ -28,7 +28,7 @@ def _dist():
 
 
 def _make_pipeline(k=256, n=384):
-    set_quant_mode("w8a8")
+    set_quant_mode("w8a8_int8")
     try:
         norm = RMSNorm(k).cuda().to(torch.bfloat16)
         linear = ColumnParallelLinear(k, n).cuda()

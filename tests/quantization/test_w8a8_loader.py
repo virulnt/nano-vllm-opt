@@ -134,6 +134,13 @@ def test_inspect_returns_frozen_metadata_without_materializing_tensors(tmp_path:
     ],
 )
 def test_inspect_rejects_unsupported_config_semantics(tmp_path: Path, path, bad):
+    """结构性字段（quant_method/format/targets/ignore）仍逐字段报错，可用路径定位；
+
+    weights/input_activations 内部字段的语义校验已按 spec §3 收拢进 QuantScheme
+    匹配器（见 myvllm/quant/scheme.py），不再是逐字段独立校验，因此这里改为断言
+    错误信息里包含被改坏的实际取值——两层校验的架构变化是本次重构的目标之一，
+    不是回归；仍然覆盖同一组"哪些取值必须被拒绝"的用例。
+    """
     scheme = _quantization_config()
     cursor = scheme
     for part in path[:-1]:
@@ -145,7 +152,15 @@ def test_inspect_rejects_unsupported_config_semantics(tmp_path: Path, path, bad)
 
     with pytest.raises(QuantArtifactError) as exc:
         inspect_quant_artifact(artifact)
-    assert ".".join(path) in str(exc.value)
+    message = str(exc.value)
+    is_operand_semantic_field = path[:2] == ("config_groups", "group_0") and path[2] in (
+        "weights",
+        "input_activations",
+    )
+    if is_operand_semantic_field:
+        assert repr(bad) in message
+    else:
+        assert ".".join(path) in message
 
 
 @pytest.mark.parametrize("problem", ["weight_dtype", "scale_shape", "float_dtype", "missing", "extra"])
@@ -199,8 +214,9 @@ def test_config_auto_detects_artifact_before_transformers_config(tmp_path: Path,
     from myvllm.config import Config
 
     config = Config(str(artifact))
-    assert config.quantization == "w8a8"
+    assert config.quantization == "w8a8_int8"
     assert config.quant_artifact_metadata is not None
+    assert config.quant_artifact_metadata.execution_plan == "w8a8_int8"
     assert calls == [str(artifact)]
 
 
@@ -209,7 +225,7 @@ def test_w8a8_linear_constructs_final_storage_without_fp_skeleton(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
     from myvllm.layers.linear import ColumnParallelLinear, set_quant_mode
 
-    set_quant_mode("w8a8")
+    set_quant_mode("w8a8_int8")
     try:
         linear = ColumnParallelLinear(4, 8)
         assert linear.weight.dtype == torch.int8

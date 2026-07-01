@@ -205,6 +205,37 @@ def test_build_run_manifest_records_artifact_triple(tmp_path):
     )
 
 
+def test_artifact_lineage_separates_int8_and_fp8_products(tmp_path):
+    """两条 W8A8 血缘在 manifest 里必须可区分：format 是唯一的机器可读判据。"""
+    from benchmarks.protocol import artifact_lineage
+
+    for name, fmt in (("int8", "int-quantized"), ("fp8", "float-quantized")):
+        model = tmp_path / name
+        model.mkdir()
+        (model / "config.json").write_text(json.dumps({
+            "quantization_config": {
+                "quant_method": "compressed-tensors", "format": fmt, "version": "0.17.1",
+            }
+        }), encoding="utf-8")
+        assert artifact_lineage(model) == {
+            "quant_method": "compressed-tensors", "format": fmt, "version": "0.17.1",
+        }
+
+
+@pytest.mark.parametrize("payload", ["{}", "not json", None])
+def test_artifact_lineage_reports_plain_weights_as_all_none(tmp_path, payload):
+    """原精度权重与读不到的目录都记全 None——本函数只描述身份，不承担判路。"""
+    from benchmarks.protocol import artifact_lineage
+
+    model = tmp_path / "m"
+    model.mkdir()
+    if payload is not None:
+        (model / "config.json").write_text(payload, encoding="utf-8")
+    assert artifact_lineage(model) == {
+        "quant_method": None, "format": None, "version": None,
+    }
+
+
 # --- 数据指纹 ----------------------------------------------------------------
 
 

@@ -21,6 +21,7 @@ from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import rejection_verify
 from myvllm.layers.linear import (
     set_quant_mode,
+    set_w8a8_fp8_gemm_backend,
     set_w8a8_path_metrics,
     set_w8a8_producer_fusion,
 )
@@ -92,9 +93,10 @@ class ModelRunner:
         self._init_distributed()
         set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
         set_quant_mode(config.quantization)
+        set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
         self.w8a8_path_metrics = (
             new_w8a8_path_metrics(torch.device("cuda", rank))
-            if config.quantization == "w8a8"
+            if config.quantization in ("w8a8_int8", "w8a8_fp8")
             else None
         )
         set_w8a8_path_metrics(self.w8a8_path_metrics)
@@ -126,7 +128,7 @@ class ModelRunner:
         if not self.enforce_eager:
             self.capture_cudagraph()
         self.reset_w8a8_path_metrics()
-        if config.quantization == "w8a8" and rank == 0:
+        if config.quantization in ("w8a8_int8", "w8a8_fp8") and rank == 0:
             self._log_w8a8_runtime()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
@@ -250,7 +252,7 @@ class ModelRunner:
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
-        if self.config.quantization == "w8a8":
+        if self.config.quantization in ("w8a8_int8", "w8a8_fp8"):
             self._startup_health_check(seqs)
         else:
             self.run(seqs, True)

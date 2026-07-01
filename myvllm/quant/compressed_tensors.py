@@ -22,6 +22,15 @@ from myvllm.quant.artifact import (
     load_artifact_manifest,
     validate_artifact_files,
 )
+from myvllm.quant.scheme import (
+    FORMAT_TO_EXECUTION_PLAN,
+    TENSOR_DTYPE_TAG,
+    ExecutionPlan,
+    QuantScheme,
+    UnsupportedQuantScheme,
+    match_execution_plan,
+    operand_scheme_from_raw,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +47,9 @@ class QuantArtifactMetadata:
     quantized_modules: tuple[str, ...]
     tensor_names: tuple[str, ...]
     tensor_files: tuple[str, ...]
+    # QuantScheme 匹配结果（"w8a8_int8" | "w8a8_fp8"）；下游 Config/linear.py 据此选路，
+    # 不重新解析 config_groups（见 spec §3）。
+    execution_plan: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,12 +84,35 @@ def _read_json_object(path: Path) -> dict:
     return value
 
 
-def _validate_quantization_config(config: Mapping) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """校验当前构造期全局开关能够完整表达的唯一 W8A8 方案。"""
+def _require_mapping(config: Mapping, path: str) -> Mapping:
+    cursor = config
+    for part in path.split("."):
+        if not isinstance(cursor, Mapping) or part not in cursor:
+            raise QuantArtifactError(f"quantization_config.{path} 缺失")
+        cursor = cursor[part]
+    if not isinstance(cursor, Mapping):
+        raise QuantArtifactError(f"quantization_config.{path} 必须是 object")
+    return cursor
+
+
+def _validate_quantization_config(
+    config: Mapping,
+) -> tuple[tuple[str, ...], tuple[str, ...], ExecutionPlan]:
+    """两层校验（spec §3）：`format` 只判存储契约，量化语义交给 QuantScheme 匹配器。
+
+    `format` 描述产物怎么编码（`int-quantized` / `float-quantized`），不能反推量化
+    语义；`config_groups` 才是语义事实源。两者独立校验、再要求彼此一致，避免"以
+    format 猜方案"这种历史上被明确否决的映射（spec §3 首段）。
+    """
     _require_equal(config, "quant_method", "compressed-tensors")
-    _require_equal(config, "format", "int-quantized")
     _require_equal(config, "quantization_status", "compressed")
     _require_equal(config, "ignore", ["lm_head"])
+
+    top_format = config.get("format")
+    if top_format not in FORMAT_TO_EXECUTION_PLAN:
+        raise QuantArtifactError(
+            f"quantization_config.format 期望 {sorted(FORMAT_TO_EXECUTION_PLAN)!r}，实际 {top_format!r}"
+        )
 
     groups = config.get("config_groups")
     if not isinstance(groups, Mapping) or len(groups) != 1:
@@ -86,25 +121,29 @@ def _validate_quantization_config(config: Mapping) -> tuple[tuple[str, ...], tup
     if not isinstance(group, Mapping):
         raise QuantArtifactError(f"quantization_config.config_groups.{group_name} 必须是 object")
     base = f"config_groups.{group_name}"
-    _require_equal(config, f"{base}.format", "int-quantized")
+    _require_equal(config, f"{base}.format", top_format)
     _require_equal(config, f"{base}.targets", ["Linear"])
-    for field, expected in {
-        "num_bits": 8,
-        "type": "int",
-        "symmetric": True,
-        "strategy": "channel",
-        "dynamic": False,
-    }.items():
-        _require_equal(config, f"{base}.weights.{field}", expected)
-    for field, expected in {
-        "num_bits": 8,
-        "type": "int",
-        "symmetric": True,
-        "strategy": "token",
-        "dynamic": True,
-    }.items():
-        _require_equal(config, f"{base}.input_activations.{field}", expected)
-    return ("Linear",), ("lm_head",)
+
+    weights_raw = _require_mapping(config, f"{base}.weights")
+    activations_raw = _require_mapping(config, f"{base}.input_activations")
+    try:
+        scheme = QuantScheme(
+            weights=operand_scheme_from_raw(weights_raw),
+            activations=operand_scheme_from_raw(activations_raw),
+        )
+        plan = match_execution_plan(scheme)
+    except UnsupportedQuantScheme as exc:
+        raise QuantArtifactError(
+            f"{base} 量化语义不受支持：weights={dict(weights_raw)!r} "
+            f"input_activations={dict(activations_raw)!r}（{exc}）"
+        ) from exc
+
+    if FORMAT_TO_EXECUTION_PLAN[top_format] is not plan:
+        raise QuantArtifactError(
+            f"quantization_config.format={top_format!r} 与 {base} 量化语义匹配出的方案 "
+            f"{plan.value!r} 不一致"
+        )
+    return ("Linear",), ("lm_head",), plan
 
 
 def _expected_quantized_modules(model_config: Mapping) -> dict[str, tuple[int, int]]:
@@ -197,8 +236,15 @@ def _read_tensor_headers(files: tuple[Path, ...]) -> dict[str, _TensorHeader]:
 
 
 def _validate_tensor_headers(
-    headers: Mapping[str, _TensorHeader], expected: Mapping[str, tuple[int, int]]
+    headers: Mapping[str, _TensorHeader],
+    expected: Mapping[str, tuple[int, int]],
+    weight_dtype_tag: str,
 ) -> None:
+    """按 `weight_dtype_tag`（QuantScheme 匹配出的执行方案对应的物理 dtype）校验张量头。
+
+    INT8/FP8 共用同一套结构性规则（缺失/多余/形状/scale 浮点性），只有权重张量的
+    期望 dtype 记号随方案变化——这就是 spec §3 "两层校验"在张量层的体现。
+    """
     expected_quant_tensors = {
         name for prefix in expected for name in (prefix + ".weight", prefix + ".weight_scale")
     }
@@ -211,9 +257,9 @@ def _validate_tensor_headers(
         scale_name = prefix + ".weight_scale"
         weight = headers[weight_name]
         scale = headers[scale_name]
-        if weight.dtype != "I8" or weight.shape != shape:
+        if weight.dtype != weight_dtype_tag or weight.shape != shape:
             raise QuantArtifactError(
-                f"{weight_name} 期望 int8 {shape}，实际 {weight.dtype} {weight.shape}"
+                f"{weight_name} 期望 {weight_dtype_tag} {shape}，实际 {weight.dtype} {weight.shape}"
             )
         if scale.dtype not in _FLOAT_DTYPES or scale.shape not in {(shape[0],), (shape[0], 1)}:
             raise QuantArtifactError(
@@ -225,7 +271,7 @@ def _validate_tensor_headers(
         name
         for name, header in headers.items()
         if name not in expected_quant_tensors
-        and (name.endswith(".weight_scale") or header.dtype == "I8")
+        and (name.endswith(".weight_scale") or header.dtype == weight_dtype_tag)
     )
     if unexpected_quant:
         raise QuantArtifactError(f"多余的量化张量: {', '.join(unexpected_quant[:4])}")
@@ -251,11 +297,11 @@ def inspect_quant_artifact(
     quant_config = model_config.get("quantization_config")
     if not isinstance(quant_config, Mapping):
         raise QuantArtifactError("config.json.quantization_config 缺失")
-    targets, ignore = _validate_quantization_config(quant_config)
+    targets, ignore, plan = _validate_quantization_config(quant_config)
     expected = _expected_quantized_modules(model_config)
     files = _artifact_files(root)
     headers = _read_tensor_headers(files)
-    _validate_tensor_headers(headers, expected)
+    _validate_tensor_headers(headers, expected, TENSOR_DTYPE_TAG[plan])
 
     manifest_path = root / ARTIFACT_MANIFEST_FILENAME
     if manifest_path.is_file():
@@ -278,6 +324,7 @@ def inspect_quant_artifact(
         quantized_modules=tuple(sorted(expected)),
         tensor_names=tuple(sorted(headers)),
         tensor_files=tuple(file.name for file in files),
+        execution_plan=plan.value,
     )
 
 

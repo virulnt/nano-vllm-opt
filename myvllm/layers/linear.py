@@ -3,22 +3,55 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
-from operators.gemm.triton import int8_gemm
 from operators.w4a16.triton import w4a16_gemm
-from myvllm.layers.quant import quant_per_token, quant_per_channel
+from myvllm.layers.quant import fp8_quant_per_token, quant_per_token, quant_per_channel
+from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.dispatch import record_w8a8_path
+from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
+
+# 未融合路径（producer 没有直接吐出预量化 A8）时，按执行方案选激活量化 kernel——
+# W8A8_INT8 与 W8A8_FP8 的权重/GEMM 已经分叉，激活量化如果仍硬调 INT8 版
+# quant_per_token，会把 FP8 层的激活错误量化成 int8 传给 FP8 GEMM（dtype 不匹配，
+# _validate_quantized_input 会当场报错，但那已经是运行期才发现的错误，应该在这里
+# 就用正确的表堵掉）。
+_ACTIVATION_QUANT_BY_PLAN = {
+    ExecutionPlan.W8A8_INT8: quant_per_token,
+    ExecutionPlan.W8A8_FP8: fp8_quant_per_token,
+}
 
 # 量化开关（照搬 attention.py 的模块级后端开关惯例），由 ModelRunner 设置
 _QUANT_MODE: str | None = None
 _W8A8_PATH_METRICS: torch.Tensor | None = None
 _W8A8_PRODUCER_FUSION = True
+_W8A8_FP8_GEMM_BACKEND = "auto_probe"
+
+# quant_mode 字符串 -> 执行方案。"int8" 是在线对照路径，"w8a8_int8"/"w8a8_fp8" 是
+# 离线 compressed-tensors 产物路径；三者在 GEMM 语义上分别对应 §3 匹配表的
+# W8A8_INT8/W8A8_FP8 两行（在线 int8 与离线 int8 复用同一执行方案，权重/激活语义
+# 逐位相同，区别只在权重来自在线量化还是产物直载）。"w4a16" 不在这张表里，
+# 走 LinearBase 里独立的 packed-int4 分支，不经 QuantScheme。
+_EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
+    "int8": ExecutionPlan.W8A8_INT8,
+    "w8a8_int8": ExecutionPlan.W8A8_INT8,
+    "w8a8_fp8": ExecutionPlan.W8A8_FP8,
+}
 
 
 def set_quant_mode(mode: str | None):
     """设置后续构造 Linear 层使用的进程级量化模式。"""
     global _QUANT_MODE
-    assert mode in (None, "int8", "w4a16", "w8a8")
+    assert mode in (None, "int8", "w4a16", "w8a8_int8", "w8a8_fp8")
     _QUANT_MODE = mode
+
+
+def get_execution_plan() -> ExecutionPlan | None:
+    """当前进程级量化模式对应的执行方案。
+
+    供 RMSNorm/SiluAndMul 的 producer fusion（`forward_quantized`）按方案选择
+    INT8 还是 FP8 融合量化核，避免在 layernorm.py/activation.py 里重复维护一份
+    quant_mode -> ExecutionPlan 的映射。
+    """
+    return _EXECUTION_PLAN_BY_QUANT_MODE.get(_QUANT_MODE)
 
 
 def set_w8a8_producer_fusion(enabled: bool) -> None:
@@ -27,6 +60,13 @@ def set_w8a8_producer_fusion(enabled: bool) -> None:
     if type(enabled) is not bool:
         raise TypeError("W8A8 producer fusion 开关必须是 bool")
     _W8A8_PRODUCER_FUSION = enabled
+
+
+def set_w8a8_fp8_gemm_backend(mode: str) -> None:
+    """设置后续构造 W8A8_FP8 层使用的 GEMM 后端（见 myvllm/quant/backend.py）。"""
+    global _W8A8_FP8_GEMM_BACKEND
+    assert mode in ("auto_probe", "scaled_mm", "triton_epilogue")
+    _W8A8_FP8_GEMM_BACKEND = mode
 
 
 def set_w8a8_path_metrics(metrics: torch.Tensor | None) -> None:
@@ -72,15 +112,28 @@ class LinearBase(nn.Module):
         # 预量化输入不再携带原始 FP 激活，输出 dtype 必须在模型构造期固定。
         self.output_dtype = torch.get_default_dtype()
         self.quant_mode = _QUANT_MODE if self.quantizable else None
-        # int8 是加载 FP 权重后在线量化的对照路径；w8a8 是正式离线产物直载路径。
-        self.quantized = self.quant_mode in ("int8", "w8a8")
-        self.offline_w8a8 = self.quant_mode == "w8a8"
+        # int8 是加载 FP 权重后在线量化的对照路径；w8a8_int8/w8a8_fp8 是正式离线
+        # 产物直载路径，两者共享同一张 quant_mode -> ExecutionPlan 表（见模块顶部）。
+        self.execution_plan = _EXECUTION_PLAN_BY_QUANT_MODE.get(self.quant_mode)
+        self.quantized = self.execution_plan is not None
+        self.offline_w8a8 = self.quant_mode in ("w8a8_int8", "w8a8_fp8")
         self.producer_fused = self.offline_w8a8 and _W8A8_PRODUCER_FUSION
         self.w4a16 = self.quant_mode == "w4a16"
         if self.quantized:
             if self.offline_w8a8:
                 assert self.tp_size == 1, "compressed-tensors W8A8 当前仅支持 tp=1"
-            self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=torch.int8), requires_grad=False)
+            # 按后端解析，不在模块 import 期硬绑定 kernel（spec §7）：只有真正构造
+            # 量化层时才 import 对应 operators 实现；GEMM 后端本身不可用（如显式指定
+            # 了未实现的方案组合，见 backend.py）会在这里立即显式报错，不做静默回退。
+            self._gemm = resolve_linear_backend(
+                self.execution_plan,
+                n=output_size,
+                k=input_size,
+                output_dtype=self.output_dtype,
+                fp8_gemm_backend=_W8A8_FP8_GEMM_BACKEND,
+            )
+            weight_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
+            self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=weight_dtype), requires_grad=False)
             scale_dtype = torch.float32 if self.offline_w8a8 else torch.float16
             self.register_buffer("weight_scale", torch.empty(output_size, dtype=scale_dtype))
             self.weight_scale.weight_loader = self.weight_loader
@@ -112,8 +165,11 @@ class LinearBase(nn.Module):
     ) -> None:
         if not self.quantized:
             raise RuntimeError("forward_quantized 仅支持 W8A8 Linear")
-        if x_q.dtype != torch.int8:
-            raise TypeError(f"x_q 必须是 int8，实际为 {x_q.dtype}")
+        expected_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
+        if x_q.dtype != expected_dtype:
+            raise TypeError(f"x_q 必须是 {expected_dtype}，实际为 {x_q.dtype}")
+        # 激活 scale 的运行时 ABI 恒为 FP32，与执行方案无关（spec §4：产物侧 scale
+        # dtype 可以是任意浮点，但运行时统一归一化到 FP32，这是我们守的边界）。
         if x_scale.dtype != torch.float32:
             raise TypeError(f"x_scale 必须是 float32，实际为 {x_scale.dtype}")
         if x_q.ndim != 2:
@@ -133,7 +189,7 @@ class LinearBase(nn.Module):
         if not x_scale.is_contiguous():
             raise ValueError("x_scale 必须连续")
 
-    def _forward_int8(
+    def _forward_w8a8(
         self,
         x_q: torch.Tensor,
         x_scale: torch.Tensor,
@@ -141,7 +197,12 @@ class LinearBase(nn.Module):
         out_dtype: torch.dtype,
         fused_path: bool,
     ) -> torch.Tensor:
-        """四类量化 Linear 共用的 GEMM、bias 与 Row-TP 收敛路径。"""
+        """四类量化 Linear 共用的 GEMM、bias 与 Row-TP 收敛路径。
+
+        GEMM 后端由 ``self.execution_plan`` 在构造期解析（见 __init__），本方法
+        不关心具体是 INT8 还是 FP8 kernel——两条方案共用同一调用约定
+        ``(a_q, b_q, a_scale, b_scale, out_dtype) -> Tensor``（backend.py）。
+        """
         self._validate_quantized_input(x_q, x_scale)
         record_w8a8_path(
             _W8A8_PATH_METRICS,
@@ -153,7 +214,7 @@ class LinearBase(nn.Module):
                 (0, self.weight.shape[0]), dtype=out_dtype, device=x_q.device
             )
         else:
-            y = int8_gemm(
+            y = self._gemm(
                 x_q,
                 self.weight,
                 x_scale,
@@ -170,7 +231,7 @@ class LinearBase(nn.Module):
         self, x_q: torch.Tensor, x_scale: torch.Tensor
     ) -> torch.Tensor:
         """消费已量化激活；不得再次调用动态 per-token 量化。"""
-        return self._forward_int8(
+        return self._forward_w8a8(
             x_q, x_scale, out_dtype=self.output_dtype, fused_path=True
         )
 
@@ -220,7 +281,7 @@ class ColumnParallelLinear(LinearBase):
         start_idx = self.tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
         if self.quantized:
-            if loaded_weight.dtype == torch.int8:
+            if loaded_weight.dtype == self.weight.dtype:
                 param.data.copy_(loaded_weight)
                 return
             w_q, w_scale = quant_per_channel(loaded_weight)
@@ -236,8 +297,8 @@ class ColumnParallelLinear(LinearBase):
                 y = y + self.bias
             return y
         if self.quantized:
-            x_q, x_scale = quant_per_token(x)
-            return self._forward_int8(
+            x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
+            return self._forward_w8a8(
                 x_q, x_scale, out_dtype=x.dtype, fused_path=False
             )
         return F.linear(x, self.weight, self.bias)
@@ -270,7 +331,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             return
         loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
         if self.quantized:
-            if loaded_weight.dtype == torch.int8:
+            if loaded_weight.dtype == self.weight.dtype:
                 param.data.narrow(self.tp_dim, shard_offset, shard_size).copy_(loaded_weight)
                 return
             w_q, w_scale = quant_per_channel(loaded_weight)
@@ -320,7 +381,7 @@ class QKVParallelLinear(ColumnParallelLinear):
             return
         loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
         if self.quantized:
-            if loaded_weight.dtype == torch.int8:
+            if loaded_weight.dtype == self.weight.dtype:
                 param.data.narrow(self.tp_dim, shard_offset, shard_size).copy_(loaded_weight)
                 return
             w_q, w_scale = quant_per_channel(loaded_weight)
@@ -360,7 +421,7 @@ class RowParallelLinear(LinearBase):
         start_idx = self.tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
         if self.quantized:
-            if loaded_weight.dtype == torch.int8:
+            if loaded_weight.dtype == self.weight.dtype:
                 param.data.copy_(loaded_weight)
                 return
             w_q, w_scale = quant_per_channel(loaded_weight)
@@ -375,8 +436,8 @@ class RowParallelLinear(LinearBase):
             if self.bias is not None and self.tp_rank == 0:
                 y = y + self.bias
         elif self.quantized:
-            x_q, x_scale = quant_per_token(x)
-            return self._forward_int8(
+            x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
+            return self._forward_w8a8(
                 x_q, x_scale, out_dtype=x.dtype, fused_path=False
             )
         else:

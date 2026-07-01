@@ -1,11 +1,16 @@
 """下游任务 Recovery%：FP16 与真实 W8A8 各起子进程跑 lm-eval，父进程算 Recovery% + Δ。
 
---w8a8 必须是 compressed-tensors 产物（真实引擎路径只认它），非 nano-native int8_w8a8。
+--w8a8 必须是 compressed-tensors `int-quantized` 产物（真实引擎路径只认它），
+非 nano-native int8_w8a8；--fp8 是另一条血缘的 `float-quantized`（FP8_DYNAMIC）产物，
+两者是不同文件，不能互相顶替。
 
 运行（regression 档）:
     .venv/bin/python scripts/eval_recovery.py \
         --fp ~/huggingface/Qwen3-4B --w8a8 ~/huggingface/w8a8-community/llmc-a0.8 \
         --profile regression
+
+加 `--fp8 ~/huggingface/qwen3-4b-fp8` 时多跑一列 FP8 权重（KV 仍是原精度），
+口径与 W8A8 列完全相同（同 profile、同任务、同 few-shot、同 limit）。
 """
 import argparse
 import json
@@ -105,7 +110,10 @@ def op_lm_eval(req) -> dict:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--fp", required=True)
-    p.add_argument("--w8a8", required=True)
+    p.add_argument("--w8a8", required=True, help="compressed-tensors int-quantized 产物")
+    p.add_argument("--fp8", default=None,
+                   help="compressed-tensors float-quantized（FP8_DYNAMIC）产物；"
+                        "给了才多跑 FP8 权重那一列")
     p.add_argument("--profile", choices=list(PROFILE_LIMIT), default="regression")
     p.add_argument("--tasks", default=None, help="逗号分隔任务名子集，默认全部")
     p.add_argument("--limit", type=int, default=None, help="覆盖 profile 的样本上限")
@@ -121,6 +129,17 @@ def main() -> int:
         fp = run_worker(WorkerRequest("lm_eval", args.fp, None, cfg), f"{d}/fp")
         w8 = run_worker(WorkerRequest("lm_eval", args.w8a8, "w8a8", cfg), f"{d}/w8")
     table = build_recovery_table(fp, w8, tasks)
+    if args.fp8:
+        # FP8 权重列与 W8A8-INT8 列共用同一份 FP16 分母和同一套任务配置，两列因此
+        # 可直接横比；跑的是 float-quantized 产物，quantization 显式给 "w8a8_fp8"
+        # 而不是靠 Config 从 config.json 反推，免得产物换了却没人发现列名变了义。
+        with tempfile.TemporaryDirectory() as d:
+            fp8 = run_worker(
+                WorkerRequest("lm_eval", args.fp8, "w8a8_fp8", cfg), f"{d}/fp8"
+            )
+        table["fp8_rows"] = [
+            build_kv_column(fp[t["name"]], fp8[t["name"]], t, "w8a8_fp8") for t in tasks
+        ]
     # 两条 INT8 KV 基线（B2 原精度权重 + INT8 KV、B3 W8A8 + INT8 KV）各起一 worker。
     # 只跑 GSM8K：另两项走 lm-eval loglikelihood → forward_logits 整段 fresh prefill，
     # 读的是原精度 KV，测不到 KV 量化，跑了也只是复制 B0/B1 的数（既有局限）。

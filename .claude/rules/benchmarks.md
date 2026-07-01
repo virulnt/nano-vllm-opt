@@ -31,6 +31,11 @@ uv run python scripts/eval_recovery.py --fp "$FP" --w8a8 "$W8A8" --tasks gsm8k -
   不要自己另写一套记录格式**。答不上“哪个 revision / 哪块卡 / 哪个 seed / 哪份数据 /
   什么命令”的运行不能标 `is_official`。
 - 区分首次运行、autotune、冷启动与稳态。Triton 新 key 的调优时间不得计入稳态延迟。
+  **warmup 里做完的重活仍可能污染紧随其后的第一次计时**：FP8 的 `auto_probe`（15 个 M 点
+  × 2 后端 × 4 shape 的真实 GEMM）发生在 warmup 阶段，却让第一次预填充多花约 20 ms
+  （实测，见 `results/system/w8a8-fp8/report.md` 2.7）。跑 FP8 性能前先确认
+  `~/.cache/nano-vllm-opt/fp8_gemm_auto_probe.json` 已有该形状条目，或用
+  `NANO_VLLM_FP8_AUTO_PROBE_CACHE` 显式控制冷暖并在结论里标明是哪一档。
 - CUDA 测时用正确同步；kernel 微基准优先 CUDA Event 或成熟 benchmark helper。
 - 至少报中位数；有抖动时补 P90/P95 与样本数，不只报最快一次。
 - GEMV/GEMM 带宽测试轮换足够大的输入或权重，避免 L2 驻留制造不可能的峰值带宽

@@ -123,7 +123,7 @@ def test_config_loads_profile_before_model_construction(tmp_path, monkeypatch):
     (model / "config.json").write_text("{}", encoding="utf-8")
     profile_path = tmp_path / "dispatch.json"
     profile_path.write_text(json.dumps(_profile_payload()), encoding="utf-8")
-    metadata = SimpleNamespace(path=str(model))
+    metadata = SimpleNamespace(path=str(model), execution_plan="w8a8_int8")
     monkeypatch.setattr(
         "myvllm.config.inspect_quant_artifact", lambda *args, **kwargs: metadata
     )
@@ -161,7 +161,7 @@ def test_config_strict_mismatch_fails_before_worker_construction(tmp_path, monke
     profile_path.write_text(json.dumps(_profile_payload()), encoding="utf-8")
     monkeypatch.setattr(
         "myvllm.config.inspect_quant_artifact",
-        lambda *args, **kwargs: SimpleNamespace(path=str(model)),
+        lambda *args, **kwargs: SimpleNamespace(path=str(model), execution_plan="w8a8_int8"),
     )
     monkeypatch.setattr(
         "myvllm.config.AutoConfig.from_pretrained",

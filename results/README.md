@@ -15,8 +15,9 @@ Environment（默认，报告正文标注的口径优先）：
 
 | Area | 问题 | 报告 | 状态 |
 |---|---|---|---|
-| System / Baseline | W8A8 + INT8 KV 能省多少显存、扩多少容量？ | — | 待 block=16 重跑，历史见 [archive/block256/baseline.md](archive/block256/baseline.md) |
+| System / Baseline | W8A8 + INT8 KV 能省多少显存、扩多少容量？ | — | 待 block=16 重跑，历史见 [archive/block256/baseline.md](archive/block256/baseline.md)；其中「BF16 vs W8A8 权重、FP16 KV」那半张表已由 [system/w8a8-fp8/report.md](system/w8a8-fp8/report.md) 在 block=16 下重测，INT8 KV 列仍缺 |
 | System / Serving | 端到端 serving（TTFT/ITL/吞吐/显存）的整体收益？ | [system/serving/report.md](system/serving/report.md) | 已覆盖（capacity + kernel attribution 部分；完整 concurrency ladder 待补） |
+| System / W8A8-FP8 | FP8 权重相对 INT8 权重与 BF16，端到端差在哪、差多少？ | [system/w8a8-fp8/report.md](system/w8a8-fp8/report.md) | 已覆盖（block=16、FP16 KV、eager：单流长上下文矩阵 + 并发 ladder + GSM8K；CUDA graph、长 prompt 并发未覆盖） |
 | System / 调度公平性 | 长 prompt 插队时，在跑请求的停顿代价有多大？ | [system/scheduler-fairness/report.md](system/scheduler-fairness/report.md) | 已覆盖 |
 | KV Cache / Prefix Cache | INT8 KV 下前缀哈希命中的正确性与冷/热 TTFT | — | 待 block=16 重跑，历史见 [archive/block256/prefix-cache.md](archive/block256/prefix-cache.md) |
 | KV Cache / Eviction | 显存压力下 PagedEviction 是否值得、质量代价多大？ | [kv-cache/eviction/report.md](kv-cache/eviction/report.md) | **已在 block=16 下重测（当前）** |
@@ -26,7 +27,7 @@ Environment（默认，报告正文标注的口径优先）：
 | Operators / INT8 Paged Attention | 融合分页注意力相对独立反量化基线的加速比；block=16 后 tile 参数如何重新选型 | [operators/int8-paged-attention/tile-search.md](operators/int8-paged-attention/tile-search.md) | tile 选型已覆盖；端到端加速比待重跑，历史见 [archive/block256/fused-attention.md](archive/block256/fused-attention.md) |
 | Operators / Split-K Decode | 长 context、小 batch 下 split-K 相对单 kernel 的收益 | — | 已有 microbenchmark harness（`benchmarks/bench_serving.py` 等），尚未产出正式报告 |
 | Operators / GEMM | 各 GEMM backend（PyTorch/Triton/CUDA/CUTLASS）对照 | — | 尚未产出正式报告 |
-| Quality | GSM8K、long-context needle 的质量代价 | [kv-cache/scale-only-contract/report.md](kv-cache/scale-only-contract/report.md) | 已覆盖 INT8 / FP8 的 FP16-KV 对照；旧非对称质量对照未在本轮补跑 |
+| Quality | GSM8K、long-context needle 的质量代价 | [kv-cache/scale-only-contract/report.md](kv-cache/scale-only-contract/report.md)（KV 精度轴）、[system/w8a8-fp8/report.md](system/w8a8-fp8/report.md)（权重血缘轴） | 已覆盖 KV 侧 INT8 / FP8 的 FP16-KV 对照，以及权重侧 BF16 / W8A8-INT8 / W8A8-FP8 的 GSM8K；旧非对称质量对照未在本轮补跑 |
 
 ## 目录约定
 
@@ -35,6 +36,7 @@ results/
 ├── README.md                    本页：导航 + 状态
 ├── system/                      系统级最终效果
 │   ├── serving/report.md
+│   ├── w8a8-fp8/report.md
 │   └── scheduler-fairness/report.md
 ├── kv-cache/                    KV 主线
 │   ├── eviction/

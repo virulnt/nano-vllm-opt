@@ -5,5 +5,6 @@
 需要 setup/teardown 语义的一律写成 conftest fixture。
 """
 from helpers.engine import close_engine
+from helpers.fp8_grid import fp8_grid, grid_steps, sqnr_db
 
-__all__ = ["close_engine"]
+__all__ = ["close_engine", "fp8_grid", "grid_steps", "sqnr_db"]
