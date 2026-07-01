@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from myvllm.engine.ngram import NgramProposer
+from myvllm.engine.speculative import NgramProposer
 
 
 def test_longest_suffix_match_copies_continuation():

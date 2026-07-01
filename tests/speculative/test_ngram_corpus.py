@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from myvllm.engine.ngram import SharedNgramCorpus
+from myvllm.engine.speculative import SharedNgramCorpus
 
 
 def test_cross_sequence_hit_borrows_continuation_from_other_sequence():

@@ -1,9 +1,12 @@
+import logging
 from collections import deque
 
 from myvllm.config import Config
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.block_manager import BlockManager
-from myvllm.engine.ngram import NgramProposer, SharedNgramCorpus
+from myvllm.engine.speculative import NgramProposer, SharedNgramCorpus
+
+logger = logging.getLogger(__name__)
 
 
 class Scheduler:
@@ -23,16 +26,14 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.speculative = getattr(config, "speculative", False)
-        speculative_method = getattr(config, "speculative_method", "ngram")
-        if self.speculative and speculative_method == "eagle3":
-            # 预留取值：draft head、hidden-state 取样与 checkpoint 加载均未实现，
-            # 显式报错而非静默退回 ngram，避免用户以为已经跑上了 EAGLE-3。
-            raise NotImplementedError(
-                "speculative_method='eagle3' 尚未实现；当前唯一可用方法是 'ngram'。"
-            )
+        self.speculative_method = getattr(config, "speculative_method", "ngram")
+        self.num_speculative_tokens = getattr(config, "num_speculative_tokens", 4)
+        # eagle3 的 draft 在 worker 侧算（需要目标前向的融合特征和一次 GPU 前向），
+        # 调度器只预留槽位，因此这里不构造任何 CPU 提案器，也没有共享语料。
+        ngram = self.speculative and self.speculative_method == "ngram"
         self.proposer = (
             NgramProposer(config.num_speculative_tokens, config.ngram_max, config.ngram_min)
-            if self.speculative else None
+            if ngram else None
         )
         # 跨序列共享的 draft 语料：自身历史没有重复时的兜底来源（如公共 system
         # prompt、代码套路在别的并发请求里已经出现过）。同进程内共享，随 decode
@@ -40,8 +41,11 @@ class Scheduler:
         self.corpus = (
             SharedNgramCorpus(config.num_speculative_tokens, config.ngram_max, config.ngram_min,
                                max_entries=getattr(config, "ngram_corpus_max_entries", 65536))
-            if self.speculative else None
+            if ngram else None
         )
+        # 本步进入 FINISHED / 被 abort / 被 preempt 的 seq_id。worker 侧的 eagle3
+        # draft 状态只能由这里显式驱动回收，见 Eagle3Proposer.release 的 docstring。
+        self.dead_seq_ids: list[int] = []
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -57,6 +61,7 @@ class Scheduler:
                 if seq.seq_id == seq_id:
                     q.remove(seq)
                     self.block_manager.deallocate(seq)
+                    self.dead_seq_ids.append(seq.seq_id)
                     seq.status = SequenceStatus.FINISHED
                     return True
         return False
@@ -86,13 +91,20 @@ class Scheduler:
             if seq is None:
                 continue
             seq.is_prefill = False
-            draft = self.proposer.propose(seq.token_ids) if self.speculative else []
-            if self.speculative and not draft:
-                draft = self.corpus.lookup(seq.token_ids)  # 自身无重复，退而找共享语料
-            if draft:
-                seq.stage_drafts(draft)
-                if not self.block_manager.can_append(seq):   # draft 需要的块不够
-                    seq.drop_drafts()
+            if self.speculative and self.speculative_method == "eagle3":
+                # 只预留长度；真实 draft 由 ModelRunner 在目标前向前回填。
+                if not seq.speculation_disabled:
+                    seq.reserve_draft_slots(self.num_speculative_tokens)
+                    if not self.block_manager.can_append(seq):  # draft 需要的块不够
+                        seq.drop_drafts()
+            elif self.speculative:
+                draft = self.proposer.propose(seq.token_ids)
+                if not draft:
+                    draft = self.corpus.lookup(seq.token_ids)  # 自身无重复，退而找共享语料
+                if draft:
+                    seq.stage_drafts(draft)
+                    if not self.block_manager.can_append(seq):   # draft 需要的块不够
+                        seq.drop_drafts()
             seq.num_scheduled_tokens = 1 + len(seq.draft_tokens)
             self.block_manager.may_append(seq)
             num_batched_tokens += seq.num_scheduled_tokens
@@ -119,6 +131,19 @@ class Scheduler:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
+                if (
+                    self.speculative
+                    and self.speculative_method == "eagle3"
+                    and num_cached_blocks > 0
+                ):
+                    # 被前缀缓存命中的位置不会进入本次前向，它们的融合特征因此
+                    # 不存在，draft KV 会缺一段历史。按 Stage B 设计 §4.5 取
+                    # "显式禁用该序列的投机"，不拿残缺历史继续投机。
+                    seq.speculation_disabled = True
+                    logger.info(
+                        "seq %d 命中 %d 个前缀 block，本序列禁用 EAGLE-3 投机",
+                        seq.seq_id, num_cached_blocks,
+                    )
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -136,6 +161,9 @@ class Scheduler:
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
+        # 目标 KV 已作废、序列将重新 prefill，draft 侧的 KV 与位置一并失效。
+        self.dead_seq_ids.append(seq.seq_id)
+        seq.drop_drafts()
         self.waiting.appendleft(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
@@ -148,9 +176,7 @@ class Scheduler:
                 continue
             seq.append_token(token_id)
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
-                seq.status = SequenceStatus.FINISHED
-                self.block_manager.deallocate(seq)
-                self.running.remove(seq)
+                self._finish(seq)
 
     def postprocess_speculative(self, seqs: list[Sequence], accepted_lists: list[list[int]]):
         """提交投机验证结果，只把最终接受的 token 计入缓存进度。"""
@@ -168,7 +194,8 @@ class Scheduler:
             # decode 段：变长接受
             accepted = self._truncate_on_stop(seq, accepted)
             seq.commit_verified(accepted)                  # 先定型 token_ids（含被截断的输出）
-            self.corpus.record(seq.token_ids)              # 喂给共享语料，供其它序列复用
+            if self.corpus is not None:                    # eagle3 模式没有共享语料
+                self.corpus.record(seq.token_ids)          # 喂给共享语料，供其它序列复用
             if seq.is_finished:
                 continue                                    # 已 deallocate，无需再记 KV
             seq.num_scheduled_tokens = len(accepted)       # 本步实际入 cache 的 token 数
@@ -195,4 +222,10 @@ class Scheduler:
     def _finish(self, seq: Sequence):
         seq.status = SequenceStatus.FINISHED
         self.block_manager.deallocate(seq)
+        self.dead_seq_ids.append(seq.seq_id)
         self.running.remove(seq)
+
+    def drain_dead_seq_ids(self) -> list[int]:
+        """取走并清空本步累计的死亡 seq_id，交给 worker 释放 draft 状态。"""
+        dead, self.dead_seq_ids = self.dead_seq_ids, []
+        return dead

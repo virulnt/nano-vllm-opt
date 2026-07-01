@@ -18,7 +18,7 @@ from myvllm.engine.kv_layout import (
     kv_block_bytes,
 )
 from myvllm.engine.sequence import Sequence
-from myvllm.engine.speculative import rejection_verify
+from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.linear import (
     set_quant_mode,
     set_w8a8_fp8_gemm_backend,
@@ -26,6 +26,7 @@ from myvllm.layers.linear import (
     set_w8a8_producer_fusion,
 )
 from myvllm.layers.sampler import Sampler
+from myvllm.models.eagle3 import load_eagle3_checkpoint
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.models.qwen3 import Qwen3ForCausalLM
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
@@ -57,9 +58,7 @@ def first_write_blocks(
     start_block = start // block_size
     end_block = (end + block_size - 1) // block_size
     return [
-        block_table[i]
-        for i in range(start_block, end_block)
-        if i * block_size >= start
+        block_table[i] for i in range(start_block, end_block) if i * block_size >= start
     ]
 
 
@@ -120,6 +119,18 @@ class ModelRunner:
         self.load_report = load_model(
             self.model, config.model, metadata=config.quant_artifact_metadata
         )
+        self.eagle3_proposer = None
+        if config.speculative and config.speculative_method == "eagle3":
+            # 与目标模型同一 torch.set_default_dtype/device 上下文内构造，权重加载
+            # 后即已在 cuda + hf_config.dtype 上，无需额外 .to()；embed_tokens 是
+            # 对目标模型词嵌入的引用，不是独立权重，见 load_eagle3_checkpoint 的
+            # docstring。tp>1 已在 Config.__post_init__ 显式拒绝（EAGLE-3 不支持 TP）。
+            eagle3_model = load_eagle3_checkpoint(
+                config.eagle3_model, hf_config, self.model.model.embed_tokens
+            ).eval()
+            self.eagle3_proposer = Eagle3Proposer(
+                eagle3_model, config.num_speculative_tokens, config.eagle3_draft_kv_max_tokens
+            )
         self.sampler = Sampler()
         # 驱逐分数张量在 allocate_kv_cache 才存在；warmup 序列无 block_table 不触碰
         self.kv_score_sum = None
@@ -468,11 +479,22 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run_model(
-        self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        is_prefill: bool,
+        return_eagle_features: bool = False,
     ):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+            if return_eagle_features:
+                hidden_states, fused = self.model(input_ids, positions, True)
+                return self.model.compute_logits(hidden_states), fused
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
+            assert not return_eagle_features, (
+                "EAGLE-3 特征暴露只支持 eager/prefill 路径；CUDA graph 与 W8A8 融合"
+                "路径下取到的中间态不是训练时的浮点特征分布（见 Qwen3Model.forward）"
+            )
             bs = input_ids.size(0)
             context = get_context()
             graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
@@ -549,23 +571,53 @@ class ModelRunner:
             return []
         d = len(seq.draft_tokens)
         rows = seq_logits if d > 0 else seq_logits[-1:]
+        if seq.temperature == 0:
+            # 贪心验证只比较 argmax；避免把零温度送入 softmax 的除法路径。
+            return rejection_verify(seq.draft_tokens, rows, self.sampler, temperature=0)
         temps = torch.full(
             (rows.size(0),), seq.temperature, dtype=torch.float32, device=rows.device
         )
         probs = self.sampler.probs(rows, temps)
-        return rejection_verify(seq.draft_tokens, probs, self.sampler)
+        return rejection_verify(
+            seq.draft_tokens, probs, self.sampler, temperature=seq.temperature
+        )
 
     @torch.inference_mode()
-    def run_speculative(self, seqs: list[Sequence]) -> list[list[int]] | None:
-        # 复用变长 prefill 路径；draft 已在 schedule 中 stage 进 token_ids
+    def run_speculative(
+        self, seqs: list[Sequence], dead_seq_ids: list[int] | None = None
+    ) -> list[list[int]] | None:
+        """执行一步投机验证；``dead_seq_ids`` 仅 eagle3 模式使用。
+
+        eagle3 模式下 draft 本身也在这里生成（Stage B 设计 §4.1：draft 依赖上一次
+        目标前向的融合特征和一次 GPU 前向，两者只存在于 worker 进程，scheduler 只
+        预留了槽位）；ngram 模式的 draft 已在 ``Scheduler.schedule()`` 里 stage 进
+        ``token_ids``，这里不需要额外处理。
+        """
+        is_eagle3 = self.eagle3_proposer is not None
+        if is_eagle3:
+            if dead_seq_ids:
+                self.eagle3_proposer.release(dead_seq_ids)
+            for seq in seqs:
+                # decode 序列且预留了真实槽位（未被前缀命中禁用、也未因块不足撤销）
+                if not seq.is_prefill and seq.draft_tokens:
+                    assert self.eagle3_proposer.has_state(seq.seq_id), (
+                        f"seq {seq.seq_id} 预留了 draft 槽位但没有 draft 状态，"
+                        f"说明其 prefill 阶段漏了 advance()"
+                    )
+                    seq.fill_draft_slots(self.eagle3_proposer.propose(seq))
+        # 复用变长 prefill 路径；draft（ngram 或刚回填的 eagle3）已在 token_ids 里
         input_ids, positions = self.prepare_prefill(seqs)
         # 只保留验证需要的 logits 行：decode 序列全部 query 行、prefill 序列仅末位，
         # 避免对长 prompt 的每个 token 都算全词表 logits（显存/算力浪费甚至 OOM）。
+        # spans 额外记录每条序列在本批里的完整行区间，eagle3 用它取全量 fused
+        # （advance() 需要 prefill 的每个 query 位置，不止验证用的末位）。
         logits_indices = []
         kept = []
+        spans = []
         offset = 0
         for seq in seqs:
             q = seq.num_scheduled_tokens
+            spans.append((offset, q))
             if seq.is_prefill:
                 logits_indices.append(offset + q - 1)
                 kept.append(1)
@@ -576,13 +628,35 @@ class ModelRunner:
         get_context().logits_indices = torch.tensor(
             logits_indices, dtype=torch.int64, device=input_ids.device
         )
-        logits = self.run_model(
-            input_ids, positions, True
-        )  # (sum(kept), vocab)，rank0 有效
+        if is_eagle3:
+            logits, fused = self.run_model(
+                input_ids, positions, True, return_eagle_features=True
+            )
+        else:
+            logits = self.run_model(input_ids, positions, True)
         accepted_lists = None
         if self.rank == 0:
             chunks = torch.split(logits, kept, dim=0)
             accepted_lists = [self.verify_seq(seq, ch) for seq, ch in zip(seqs, chunks)]
+            if is_eagle3:
+                for seq, accepted, (offset, q) in zip(seqs, accepted_lists, spans):
+                    if seq.speculation_disabled:
+                        continue
+                    seq_fused = fused[offset : offset + q]
+                    if seq.is_prefill:
+                        # 未完成的 chunk 同样产出真实 tap，逐块 prime() 增量扩展
+                        # draft KV（Stage B 设计 §4.5），与是否已出 token 无关。
+                        start = seq.num_cached_tokens
+                        tokens = seq.token_ids[start : start + q]
+                        self.eagle3_proposer.advance(seq.seq_id, seq_fused, start, tokens)
+                    else:
+                        # 只有 accepted 覆盖的前缀对应的 tap 是用真实上下文算出的；
+                        # 被拒绝的 draft 位置产生的 KV 一律不入持久状态（§4.4 第 6 步）。
+                        n = len(accepted)
+                        tokens = [seq.last_committed_token()] + accepted[: n - 1]
+                        self.eagle3_proposer.advance(
+                            seq.seq_id, seq_fused[:n], seq.num_cached_tokens, tokens
+                        )
         reset_context()
         return accepted_lists
 

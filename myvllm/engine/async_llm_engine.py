@@ -13,9 +13,9 @@ from myvllm.sampling_params import SamplingParams
 class StreamDelta:
     """一次流式推送的增量；文本已避开未闭合的 UTF-8 token 边界。"""
 
-    token_ids: list[int]        # 本次新增 token
-    text_delta: str             # 本次新增文本（已处理 UTF-8 边界）
-    finish_reason: str | None   # "stop" | "length" | None
+    token_ids: list[int]  # 本次新增 token
+    text_delta: str  # 本次新增文本（已处理 UTF-8 边界）
+    finish_reason: str | None  # "stop" | "length" | None
 
 
 class AsyncLLMEngine:
@@ -35,8 +35,10 @@ class AsyncLLMEngine:
         self._closed = False
         ready = threading.Event()
         self._thread = threading.Thread(
-            target=self._engine_loop, args=(model, kwargs, ready),
-            name="myvllm-engine", daemon=True,
+            target=self._engine_loop,
+            args=(model, kwargs, ready),
+            name="myvllm-engine",
+            daemon=True,
         )
         self._thread.start()
         ready.wait()
@@ -85,8 +87,6 @@ class AsyncLLMEngine:
             raise RuntimeError("engine thread dead") from self._dead
         if self._closed:
             raise RuntimeError("engine is shut down")
-        if self.speculative and sampling_params.temperature == 0:
-            raise ValueError("speculative decoding does not support greedy (temperature=0)")
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         else:
@@ -119,7 +119,9 @@ class AsyncLLMEngine:
                 safe = full if finish is not None else full.rstrip("�")
                 text_delta = safe[emitted:]
                 emitted = max(emitted, len(safe))
-                yield StreamDelta(token_ids=delta, text_delta=text_delta, finish_reason=finish)
+                yield StreamDelta(
+                    token_ids=delta, text_delta=text_delta, finish_reason=finish
+                )
                 if finish is not None:
                     finished = True
                     return

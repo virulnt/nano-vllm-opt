@@ -20,6 +20,7 @@ Environment（默认，报告正文标注的口径优先）：
 | System / Serving（cuda 消费端） | `attention_backend="cuda"`（INT8 KV）相对 `"triton"` 的端到端 TTFT/TPOT/吞吐 | [system/serving/attention-backend-cuda.md](system/serving/attention-backend-cuda.md) | concurrency∈{1,4,8}（ctx=512）的历史运行已覆盖且性能相当；INT8/FP8 CUDA paged prefill 后来的 correctness-first 实现尚未重跑 serving，因此原表 16/32 的历史“不支持”格不能代表当前能力；ctx≥2K 因默认显存预算 OOM 未覆盖 |
 | System / W8A8-FP8 | FP8 权重相对 INT8 权重与 BF16，端到端差在哪、差多少？ | [system/w8a8-fp8/report.md](system/w8a8-fp8/report.md) | 已覆盖（block=16、FP16 KV、eager：单流长上下文矩阵 + 并发 ladder + GSM8K；CUDA graph、长 prompt 并发未覆盖） |
 | System / 调度公平性 | 长 prompt 插队时，在跑请求的停顿代价有多大？ | [system/scheduler-fairness/report.md](system/scheduler-fairness/report.md) | 已覆盖 |
+| System / Speculative | EAGLE-3 chain 模式是否达到进入引擎集成的正确性门禁？ | [system/speculative/report.md](system/speculative/report.md) | **修正 RoPE base 与特征 tap 层号后门禁通过（0.3546 对 0.35，余量薄）；Stage B 仍按指示停止** |
 | KV Cache / Prefix Cache | INT8 KV 下前缀哈希命中的正确性与冷/热 TTFT | — | 待 block=16 重跑，历史见 [archive/block256/prefix-cache.md](archive/block256/prefix-cache.md) |
 | KV Cache / Eviction | 显存压力下 PagedEviction 是否值得、质量代价多大？ | [kv-cache/eviction/report.md](kv-cache/eviction/report.md) | **已在 block=16 下重测（当前）** |
 | KV Cache / 量化误差 | 对称 INT8 / FP8 相对现状非对称 uint8 的量化误差有多大？ | [kv-cache/quant-error/report.md](kv-cache/quant-error/report.md) | 已覆盖（契约重构 Commit 0 闸门；只测误差，不含质量与性能） |

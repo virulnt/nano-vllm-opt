@@ -78,9 +78,6 @@ class LLMEngine:
         self.ps.clear()
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
-        # 拒绝采样按 temperature>0 设计，除以 0 产生 NaN；离线入口在此拦截
-        if self.scheduler.speculative and sampling_params.temperature == 0:
-            raise ValueError("speculative decoding does not support greedy (temperature=0)")
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
@@ -93,7 +90,9 @@ class LLMEngine:
         seq = Sequence(list(token_ids))
         seq.num_scheduled_tokens = seq.num_tokens
         if len(bm.free_block_ids) < seq.num_blocks:
-            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
+            raise RuntimeError(
+                f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}"
+            )
         bm.allocate(seq, 0)
         try:
             return self.model_runner.call("_prefill_logits", seq)
@@ -125,10 +124,16 @@ class LLMEngine:
         # num_scheduled_tokens 在 postprocess 中会清零，须在此之前统计
         decode_tokens = sum(1 for seq in seqs if not seq.is_prefill)
         # prefill_tokens 扣除 draft 数，只计真实 prefill token
-        prefill_tokens = sum(seq.num_scheduled_tokens for seq in seqs) \
-            - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
+        prefill_tokens = (
+            sum(seq.num_scheduled_tokens for seq in seqs)
+            - sum(len(seq.draft_tokens) for seq in seqs)
+            - decode_tokens
+        )
+        # 无论是否投机都要排空：finish/abort/preempt 在 Scheduler 里无条件登记
+        # dead_seq_ids（eagle3 的 draft 状态回收要用），不排空会让该表无限增长。
+        dead_seq_ids = self.scheduler.drain_dead_seq_ids()
         if self.scheduler.speculative:
-            accepted = self.model_runner.call("run_speculative", seqs)
+            accepted = self.model_runner.call("run_speculative", seqs, dead_seq_ids)
             self.scheduler.postprocess_speculative(seqs, accepted)
         else:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
@@ -155,13 +160,18 @@ class LLMEngine:
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
     ) -> list[str]:
-        pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
+        pbar = tqdm(
+            total=len(prompts),
+            desc="Generating",
+            dynamic_ncols=True,
+            disable=not use_tqdm,
+        )
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = {}
-        prefill_throughput = decode_throughput = 0.
+        prefill_throughput = decode_throughput = 0.0
         while not self.is_finished():
             t = perf_counter()
             output, prefill_tokens, decode_tokens = self.step()
@@ -170,15 +180,20 @@ class LLMEngine:
                 prefill_throughput = prefill_tokens / elapsed
             if decode_tokens:
                 decode_throughput = decode_tokens / elapsed
-            pbar.set_postfix({
-                "Prefill": f"{int(prefill_throughput)}tok/s",
-                "Decode": f"{int(decode_throughput)}tok/s",
-            })
+            pbar.set_postfix(
+                {
+                    "Prefill": f"{int(prefill_throughput)}tok/s",
+                    "Decode": f"{int(decode_throughput)}tok/s",
+                }
+            )
             for seq_id, delta, finish in output:
                 outputs.setdefault(seq_id, []).extend(delta)
                 if finish is not None:
                     pbar.update(1)
         pbar.close()
         outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
-        outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
+        outputs = [
+            {"text": self.tokenizer.decode(token_ids), "token_ids": token_ids}
+            for token_ids in outputs
+        ]
         return outputs
