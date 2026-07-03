@@ -51,13 +51,18 @@ def test_eagle3_greedy_output_matches_non_speculative():
     )
     sp = SamplingParams(temperature=0.0, max_tokens=48, ignore_eos=True)
 
-    baseline = LLM(EAGLE3_TARGET_MODEL, enforce_eager=True, max_model_len=512)
+    # max_num_batched_tokens 显式收紧到 max_model_len：默认 16384 会让 warmup 按
+    # 满批峰值预留显存，Qwen3-4B target 已占满 12GB 卡的大部分，第二个引擎（target+
+    # draft 权重叠加）的 KV 预算会因此算成负数（num_kvcache_blocks<=0）——单请求、
+    # 48 token 的冒烟测试用不到吞吐档的 warmup 峰值。
+    baseline = LLM(EAGLE3_TARGET_MODEL, enforce_eager=True, max_model_len=512,
+                   max_num_batched_tokens=512)
     baseline_out = baseline.generate([prompt], sp, use_tqdm=False)
     close_engine(baseline)
 
     spec = LLM(
         EAGLE3_TARGET_MODEL, enforce_eager=True, max_model_len=512,
-        speculative=True, speculative_method="eagle3",
+        max_num_batched_tokens=512, speculative=True, speculative_method="eagle3",
         eagle3_model=EAGLE3_DRAFT_MODEL, num_speculative_tokens=4,
     )
     spec_out = spec.generate([prompt], sp, use_tqdm=False)
