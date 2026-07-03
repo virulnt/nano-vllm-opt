@@ -178,10 +178,16 @@ def test_non_positive_max_tokens_returns_400():
     assert r.status_code == 400
 
 
-def test_greedy_with_speculative_returns_400():
-    client, _ = make_client(speculative=True)
+def test_greedy_with_speculative_is_accepted():
+    """曾在此处 400；EAGLE-3 接入时 rejection_verify 加了确定性分支使贪心投机
+    无损（2026-08-19 spec §3.2），入口拒绝随之解除，HTTP 层不应再单独拦一道。
+    离线引擎的逐 token 正确性判据见
+    tests/engine/test_async_engine.py::test_speculative_accepts_greedy_matches_non_speculative。
+    """
+    client, engine = make_client(speculative=True)
     r = client.post("/v1/completions", json={"prompt": "hi", "temperature": 0})
-    assert r.status_code == 400
+    assert r.status_code == 200
+    assert engine.calls[-1][1].temperature == 0
     r = client.post("/v1/completions", json={"prompt": "hi", "temperature": 0.7})
     assert r.status_code == 200
 
