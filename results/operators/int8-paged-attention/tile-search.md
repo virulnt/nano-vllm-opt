@@ -1,10 +1,13 @@
 # block_size=16 paged prefill tile 网格搜索
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 对应 `.superpowers/specs/2026-07-28-kvcache-block-size-16-design.md` §4.2。
 > 环境：RTX 4070 SUPER 12GB，CUDA 12.8，torch 2.10.0+cu128，triton 3.6.0，
 > commit `8c515c1`（main）。全程 eager，`TORCH_COMPILE_DISABLE=1`（`tests/conftest.py`
 > 默认值，本次是独立脚本，未经过 conftest，手工确认未启用 `torch.compile`）。
-> 复现命令：`.venv/bin/python -m benchmarks.prefill_tile_search`
+> 原复现入口已移除。
 
 > **符号改名说明（T1，2026-08-19）**：本报告正文引用的 `paged_prefill_int8_triton`
 > 已重命名为 `paged_prefill_quantized_triton`（`.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`

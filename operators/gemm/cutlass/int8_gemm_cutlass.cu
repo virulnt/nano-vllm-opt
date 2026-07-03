@@ -46,7 +46,7 @@ using namespace cute;
 ///
 /// Threadblock/Warp/Instruction tile 取自 CUTLASS 自带的 sm80 s8 tensorop 单测配置
 /// （test/unit/gemm/device/gemm_s8t_s8n_f16t_tensor_op_s32_sm80.cu），未针对 Ada
-/// 重新扫参——这是"先证明正确"的第一版，tile 调优留给 benchmark.py 出数后再做。
+/// 重新调参不属于本实现；此版本只承诺数学正确性。
 template <typename ElementOutput_>
 struct Int8GemmEvt {
     using ElementA = int8_t;

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
-from benchmarks.kv_cache_memory import kv_cache_memory_report
+from tests.benchmarks.kv_cache_memory import kv_cache_memory_report
 
 
 def _fake_hf_config():

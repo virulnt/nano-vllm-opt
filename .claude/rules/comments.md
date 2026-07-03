@@ -2,8 +2,6 @@
 paths:
   - "myvllm/**/*.py"
   - "operators/**/*.py"
-  - "benchmarks/**/*.py"
-  - "scripts/**/*.py"
   - "tests/**/*.py"
   - "operators/**/*.cu"
   - "operators/**/*.cuh"

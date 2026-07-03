@@ -7,9 +7,8 @@
 
 命名与兼容：正式名是 `fp16` / `int8_per_token_head` / `fp8_per_token_head`；
 `int8` 保留为 `int8_per_token_head` 的**输入别名**，由 `normalize_kvcache_dtype`
-在 `Config.__post_init__` 里就地规范化。保留别名的原因是 `results/` 里全部已发布报告
-的复现命令都带着 `kvcache_dtype="int8"`，而那些结果是本项目的裁决依据之一；别名只做
-名字规范化，不改变任何执行路径，因此不属于禁止的静默 fallback。
+在 `Config.__post_init__` 里就地规范化。保留别名是为了兼容既有调用方；别名只做名字
+规范化，不改变任何执行路径，因此不属于禁止的静默 fallback。
 
 枚举取整数值而非字符串值：写侧 kernel 以整数 constexpr 做编译期特化，constexpr 需要整数。
 

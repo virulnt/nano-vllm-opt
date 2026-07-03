@@ -1,5 +1,8 @@
 # Scale-only 对称 INT8/FP8 KV Cache：契约重构结果
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 本报告只汇总当前 scale-only 契约的真实运行。数值事实源是仓库根
 > `data/kv-{store,decode,serving,quality}-*.json` 与同名 manifest；所有引用的本轮
 > manifest 均为 `official=true`。它们并非同一次运行，表格只在各自明确的组内比较。
@@ -89,7 +92,7 @@ GSM8K 是 300 样本抽样，不是完整社区 benchmark；单次抽样的 +0.3
 数值正确性方面，INT8 写入 payload 与 FP32 scale 和 PyTorch oracle 逐位一致；FP8 按
 反量化容差、最大 1 ULP 与不一致比例三重断言。分页 prefill、decode 和 split-K decode
 均通过独立 PyTorch 反量化参考对拍。旧非对称 uint8 仅保留在
-`benchmarks/kv_quant_error.py` 作为冻结误差基线，不属于执行路径。
+`已移除的归档入口` 作为冻结误差基线，不属于执行路径。
 
 ## 五、限制
 
@@ -102,25 +105,7 @@ GSM8K 是 300 样本抽样，不是完整社区 benchmark；单次抽样的 +0.3
 
 ## 六、复现
 
-```bash
-# 写入：INT8 可选 triton,cuda；FP8 仅 triton。
-uv run python operators/kv_cache/benchmark.py --backends triton,cuda --payload-dtype int8 \
-  --warmup 20 --repeat 200 --output data/kv-store-symmetric-int8-score-off.json
-uv run python operators/kv_cache/benchmark.py --backends triton --payload-dtype fp8_e4m3fn \
-  --score-sum --warmup 20 --repeat 200 --output data/kv-store-fp8-e4m3fn-score-on.json
-
-# decode 三档与 serving 矩阵。
-uv run python -m benchmarks.kv_decode_kernel_bench --payload-dtype int8 \
-  --contexts 2048,8192 --batches 1,8 --json data/kv-decode-symmetric-int8.json
-uv run python -m benchmarks.bench_serving --model ~/huggingface/Qwen3-4B --quantization none \
-  --kvcache-dtype fp8_per_token_head --concurrency 1,4 --prompt-tokens 512 --output-tokens 128 \
-  --warmup-runs 1 --repeats 3 --seed 0 --enforce-eager 1 \
-  --json data/kv-serving-qwen3-4b-fp8-e4m3fn.json
-
-# 质量矩阵。
-uv run --extra eval python -m benchmarks.kv_quality_matrix --model ~/huggingface/Qwen3-4B \
-  --output data/kv-quality-qwen3-4b-regression.json --profile regression
-```
+> 已移除的复现入口。
 
 ## 七、Artifacts
 
@@ -128,4 +113,4 @@ uv run --extra eval python -m benchmarks.kv_quality_matrix --model ~/huggingface
 - `data/kv-decode-{symmetric-int8,fp8-e4m3fn}.json` 与 manifests
 - `data/kv-serving-qwen3-4b-{fp16,int8,fp8-e4m3fn}.json` 与 manifests
 - `data/kv-quality-qwen3-4b-{smoke,regression}.json` 与 manifests
-- `benchmarks/kv_quality_matrix.py` 与 `tests/evals/test_kv_quality_matrix.py`
+- `已移除的归档入口` 与 `已移除的归档测试`

@@ -21,7 +21,7 @@ tags: [overview, navigation, qwen3]
 - [算子](operators/overview.md)：后端注册、Triton/CUDA attention、融合量化、INT8/FP8 GEMM、KV 与固定 W4A16 边界。
 - [异步引擎](engine/async.md)、[投机解码](engine/speculative.md)、[PD 原型](engine/pd.md)：三种独立状态所有权和支持面。
 - [HTTP 服务](interfaces/server.md)：OpenAI 风格 endpoint、SSE、错误契约。
-- [质量评测](profiling/evaluation.md) 与 [性能实验](profiling/benchmarks.md)：口径、复现和结果解释。
+- [历史质量资料](profiling/evaluation.md) 与 [历史性能资料](profiling/benchmarks.md)：归档结果的适用边界。
 
 ## 任务路由
 
@@ -35,8 +35,8 @@ tags: [overview, navigation, qwen3]
 | HTTP/流式取消 | [HTTP 服务](interfaces/server.md)、[异步引擎](engine/async.md) | `create_app`、`AsyncLLMEngine.generate` | `test_server_protocol.py`、`test_async_engine.py` | `uv run pytest tests/entrypoints/test_server_protocol.py -q` |
 | 投机或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `NgramProposer`、`rejection_verify`、`PDEngine` | `tests/speculative/`、`tests/distributed/pd/` | `uv run pytest tests/speculative/test_ngram_proposer.py tests/speculative/test_rejection_verify.py -q` |
 | W4A16 权重布局或 GEMM | [其他量化路径](quantization/other-paths.md)、[算子](operators/overview.md) | `LinearBase`、`myvllm.layers.w4a16_triton.w4a16_gemm` | `test_w4a16_linear.py`、`test_w4a16.py` | `uv run pytest tests/quantization/test_w4a16_linear.py tests/kernels/test_w4a16.py -q` |
-| serving 并发、容量与用户指标 | [性能实验](profiling/benchmarks.md) | `op_serving_cell`、`_ServingProbe`、`format_report` | `tests/benchmarks/test_bench_serving.py` | `uv run pytest tests/benchmarks/test_bench_serving.py -q` |
-| 数值/性能结论 | [质量评测](profiling/evaluation.md)、[性能实验](profiling/benchmarks.md) | `benchmarks/protocol.py`、`scripts/eval_*` | `tests/evals/`、`tests/benchmarks/` | `uv run pytest tests/evals tests/benchmarks/test_protocol.py -q` |
+| 历史 serving、容量与用户指标 | [历史性能资料](profiling/benchmarks.md) | 已归档 | 已归档 | 不可在当前工作树重跑 |
+| 历史数值/性能结论 | [历史质量资料](profiling/evaluation.md)、[历史性能资料](profiling/benchmarks.md) | 已归档 | 已归档 | 不可在当前工作树重跑 |
 
 ## 先检查的硬约束
 

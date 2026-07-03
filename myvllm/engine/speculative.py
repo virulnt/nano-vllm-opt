@@ -10,7 +10,7 @@ draft 需要上一次目标前向的融合特征和一份自己的持久 KV，�
 因此提案时机从 ``Scheduler.schedule()`` 迁到 ``ModelRunner.run_speculative()``
 （Stage B 设计 §4.1）。
 
-位置约定与 ``scripts/eagle3_offline_probe.py`` 已跑通的循环一致：``fused[p]`` 是
+位置约定固定为：``fused[p]`` 是
 target 处理完绝对位置 ``p`` 之后的 tap，draft 以 ``(fused[p-1], token[p])`` 在 RoPE
 位置 ``p`` 上预测 ``token[p+1]``。因此 draft 自己的 KV 从位置 1 起步——位置 0 没有
 "前一个 tap"可用，这不是可省的边界，而是该配对关系的直接后果。

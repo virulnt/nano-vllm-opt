@@ -1,5 +1,8 @@
 # EAGLE-3 Stage B 门禁重测与 T4b 根因
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 ## Conclusion
 
 **T4b 定位到两处实现缺陷，修复后 top-1 门禁由失败转为通过。** 基线（Stage A 实现）
@@ -79,7 +82,7 @@ AngelSlim 训练侧 `train/models/target/target_model_wrapper.py` 的
 再统一加 `embed_offset = 1`。HF `output_hidden_states` 长度为 `N+1`，代入即
 下标 `[2, (N+1)//2, N-2]`，对 36 层的 Qwen3-4B 是 `[2, 18, 34]`；HF 的
 `hidden_states[k]` 就是第 `k` 层的输入，与本仓库的取样点定义一致。训练脚本
-`scripts/speculative/train_eagle3_online.sh` 指向的
+`已移除的归档入口` 指向的
 `configs/qwen3-4b-eagle3.json` 没有 `aux_hidden_states_layer_ids`，因此该
 checkpoint 走的就是这个默认值。
 
@@ -156,39 +159,11 @@ checkpoint 同期（早于 v0.2.0）的 AngelSlim revision 或 sglang 的对拍�
 
 ## Reproduction
 
-```bash
-# 门禁两格（当前实现默认即 tap {2,18,34} + RoPE base 1e4）
-uv run python scripts/eagle3_offline_probe.py \
-  --model ~/huggingface/Qwen3-4B \
-  --eagle3-model ~/huggingface/Qwen3-4B_eagle3 \
-  --metric top1 --prompt-set gsm8k --num-prompts 24 --seed 0 \
-  --output data/eagle3-stage-b-gate/top1-gsm8k-angelslim-aligned.json
+> 已移除的复现入口。
 
-uv run python scripts/eagle3_offline_probe.py \
-  --model ~/huggingface/Qwen3-4B \
-  --eagle3-model ~/huggingface/Qwen3-4B_eagle3 \
-  --metric top1 --prompt-set wikitext --num-prompts 6 --seed 0 \
-  --output data/eagle3-stage-b-gate/top1-wikitext-angelslim-aligned.json
-
-# 与上游 draft token 对拍；AngelSlim v0.2.0 commit eafed3e5be164cb282ef17a013f9d66cd0d0bf92
-uv run python scripts/eagle3_upstream_compare.py \
-  --model ~/huggingface/Qwen3-4B \
-  --eagle3-model ~/huggingface/Qwen3-4B_eagle3 \
-  --angelslim-source /tmp/AngelSlim-v0.2.0 \
-  --output data/eagle3-stage-b-gate/angelslim-v0.2-draft-compare-aligned.json
-
-# 单因子消融：只改 RoPE base（把 tap 显式退回基线的 {2,18,33}）
-uv run python scripts/eagle3_offline_probe.py \
-  --model ~/huggingface/Qwen3-4B \
-  --eagle3-model ~/huggingface/Qwen3-4B_eagle3 \
-  --metric top1 --prompt-set gsm8k --num-prompts 24 --seed 0 \
-  --tap-indices 2,18,33 --tap-source input \
-  --output data/eagle3-stage-b-gate/top1-gsm8k-taps-2-18-33.json
-```
-
-「只改 RoPE base」一行可由上面最后一条命令在当前工作树复现（实测 460 / 1,361，
+「只改 RoPE base」一行曾由已移除的归档入口得到（实测 460 / 1,361，
 与排障期 scratchpad 覆盖脚本的数字一致）。基线行与「只改 tap」一行依赖修复前的
-RoPE base，当前工作树没有对应的命令行开关，无法逐字重现；它们的原始数据与
+RoPE base；它们的原始数据与
 manifest 保留在 Artifacts 中，作为修复前后的对照证据。
 
 ## Artifacts

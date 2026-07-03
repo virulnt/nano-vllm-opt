@@ -38,7 +38,7 @@ def _profile(*, profile_id="sm89-test", strict=False, runtime=RUNTIME):
         profile_id=profile_id,
         gpu_name="test-gpu",
         expected_runtime=RUNTIME,
-        generated_command=("python", "benchmark.py"),
+        generated_command=("python", "build-profile"),
         runtime=runtime,
         input_dtype="bfloat16",
         strict=strict,
@@ -85,7 +85,7 @@ def _profile_payload(**overrides):
         "torch_version": "2.10.0",
         "triton_version": "3.6.0",
         "kernel_version": W8A8_KERNEL_VERSION,
-        "generated_command": ["python", "benchmark.py"],
+        "generated_command": ["python", "build-profile"],
     }
     payload.update(overrides)
     return payload
@@ -96,7 +96,7 @@ def test_profile_json_roundtrip():
     assert profile.profile_id == "sm89-config-test"
     assert profile.expected_runtime.gpu_capability == (8, 9)
     assert profile.expected_runtime.kernel_version == W8A8_KERNEL_VERSION
-    assert profile.generated_command == ("python", "benchmark.py")
+    assert profile.generated_command == ("python", "build-profile")
 
 
 def test_profile_json_rejects_stale_schema_version():

@@ -5,8 +5,8 @@ stride 将 ``b`` 索引为 ``[K, N]``，避免物理转置。``tl.dot`` 对 FP8 
 累加，缩放因子只在 epilogue 相乘：``Y[i,j] = sum_k(qA*qW) * sA[i] * sW[j]``。
 
 该实现固定消费 compressed-tensors 的 per-token activation 与 per-channel weight
-scale；不接受 per-block 格式。它不复用或宣称适用 Hopper/WGMMA 的实现结论。性能选择
-由 ``benchmarks/fp8_gemm_probe.py`` 和结果记录裁决，数值正确性以容差而非逐位相等判定。
+scale；不接受 per-block 格式。它不复用或宣称适用 Hopper/WGMMA 的实现结论；数值
+正确性以容差而非逐位相等判定。
 """
 
 import torch
@@ -24,7 +24,7 @@ def m_bucket(m: int) -> int:
     return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 
 
-# 配置表由 benchmarks/fp8_gemm_probe.py 筛选；性能数字仅记录在 results/。
+# 配置表只定义可选 launch 形状；数值测试不依赖某个固定配置被选中。
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=4, num_warps=4),

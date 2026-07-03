@@ -11,8 +11,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from benchmarks.metrics import kl_divergence, top1_agreement
-from benchmarks.fidelity_gate import compute_fidelity
+from tests.benchmarks.metrics import kl_divergence, top1_agreement
+from tests.benchmarks.fidelity_gate import compute_fidelity
 
 
 def test_kl_same_distribution_is_zero():

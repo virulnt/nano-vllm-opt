@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # 预编译 operators.gemm 的手写 CUDA extension。
 #
-# 存在的理由：把首次 JIT 编译挪出计时窗口。benchmark.py 的 time_op 假定调用方已完成
-# 编译与 autotune（`operators/_harness.py` 的纪律），直接跑未编译的 extension 会把
-# 几十秒的 nvcc 时间算进第一次迭代。correctness 入口不需要先跑这个。
+# 预编译只用于缩短首次调用延迟；correctness 入口不要求先运行本脚本。
 #
 # host compiler：nvcc 12.8 解析不了 GCC 15/16 的 libstdc++ 头文件，系统默认 gcc 较新时
 # 会报几十条 `error: type name is not allowed`。torch 的 cpp_extension 走的是

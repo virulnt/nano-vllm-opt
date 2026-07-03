@@ -17,5 +17,6 @@ model="${PI_FAST_MODEL:-kimi-for-coding-highspeed}"
 exec mise exec -- pi \
   --model "$model" \
   --tools "read,edit,write,bash,grep,find,ls" \
+  --append-system-prompt ".pi/APPEND_SYSTEM.md" \
   --append-system-prompt ".claude/agents/fast-worker.md" \
   "$@"

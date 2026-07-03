@@ -1,5 +1,7 @@
 # 决策：是否下沉原生 CUDA 量化分页 prefill（T17）
 
+> **归档说明：** 本页保留历史决策依据；相关性能评测入口已移除。
+
 > 对应 `.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md` §3.8/T17。
 > 这是一页结论，不是 kernel 交付物；证据来自
 > [`decode-native-cuda.md`](decode-native-cuda.md) 的实测 decode 延迟对照与

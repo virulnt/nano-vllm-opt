@@ -5,7 +5,7 @@
 
 本 backend 内部是一条**优化阶梯**：同一个数学契约的多级实现，从 naive 一路到
 tensor core。`int8_gemm()` 默认走 C++ 侧 `kDefaultVersion` 指定的那一级；
-显式传 `version=` 可以点名任意一级，供 `benchmark.py` 做纵向对照。
+显式传 `version=` 可以点名任意一级，供正确性对拍定位实现差异。
 阶梯不是 fallback 链——低级实现永远不会被自动选中。
 """
 
@@ -22,7 +22,7 @@ _NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_gemm_cuda"
 
 # (version, 展示名, 关键手法)。顺序即优化阶梯，与 int8_gemm.cu 的 dispatch_version
-# 一一对应，benchmark.py 直接消费。全阶梯只用标量整数乘加与 __dp4a，不含 tensor core
+# 一一对应。全阶梯只用标量整数乘加与 __dp4a，不含 tensor core
 # mma 指令——tensor core 路线由 operators.gemm.cutlass 承担（见该 family 的 README）。
 KERNEL_LADDER: tuple[tuple[int, str, str], ...] = (
     (1, "Naive", "每线程一个输出元素，故意用坏线程映射"),

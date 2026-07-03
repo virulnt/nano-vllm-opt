@@ -36,7 +36,7 @@
 // launch 前的主机同步拒绝, 因而本 backend 可以被 CUDA graph capture。
 //
 // 性能取舍: 每 block 写两个 INT8 payload 向量和两个 FP32 scale, 不物化反量化
-// 临时张量; 性能结论由 operators/kv_cache/benchmark.py 与 Commit 10 结果给出。
+// 临时张量；不得由单点冒烟推断端到端性能。
 
 #include "lane_vector.cuh"
 #include "reduce.cuh"

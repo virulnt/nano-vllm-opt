@@ -1,5 +1,8 @@
 # W8A8-FP8 vs W8A8-INT8 vs BF16：Qwen3-4B 端到端对照（RTX 4070 SUPER）
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 运行日期：2026-08-19。硬件：NVIDIA GeForce RTX 4070 SUPER 12 GB；驱动 610.57.04；
 > CUDA 12.8；PyTorch 2.10.0+cu128；Triton 3.6.0；commit `e8901f7d192a`，工作区有未提交的
 > benchmark 改动（完整 dirty 列表、命令行、输入指纹见 manifest）。
@@ -59,7 +62,7 @@
 
 ## 二、Results
 
-2.1–2.4 的表由 `benchmarks/perf_matrix.py:format_matrix` 直接渲染；2.5–2.9 是同几份 JSON
+2.1–2.4 的表由 `已移除的归档入口` 直接渲染；2.5–2.9 是同几份 JSON
 里对应字段的整理，没有任何手工输入的数字。
 
 ### 2.1 KV 池容量（token）
@@ -288,48 +291,9 @@ fusion 的三层判据与容差断言由 `tests/kernels/test_fp8_gemm.py`、
 
 ## 六、Reproduction
 
-```bash
-# 性能矩阵（约 25 分钟，15 格各起一个子进程）
-.venv/bin/python -m benchmarks.perf_matrix \
-  --fp ~/huggingface/Qwen3-4B \
-  --w8a8 ~/huggingface/w8a8-community/llmc-a0.8 \
-  --fp8 ~/huggingface/qwen3-4b-fp8 \
-  --labels fp16,w8a8_fp16kv,w8a8_fp8_fp16kv \
-  --out data/fp8-perf-matrix.json
+> 已移除的复现入口。
 
-# 差距最大的四格重跑（2.7 节）
-.venv/bin/python -m benchmarks.perf_matrix \
-  --fp ~/huggingface/Qwen3-4B \
-  --w8a8 ~/huggingface/w8a8-community/llmc-a0.8 \
-  --fp8 ~/huggingface/qwen3-4b-fp8 \
-  --labels w8a8_fp16kv,w8a8_fp8_fp16kv --lengths 2048,4096 \
-  --out data/fp8-perf-matrix-recheck.json
-
-# 并发 ladder（每条权重一次，约 8 分钟）
-.venv/bin/python -m benchmarks.bench_serving --model ~/huggingface/Qwen3-4B \
-  --quantization none --kvcache-dtype fp16 --concurrency 1,8,32 \
-  --prompt-tokens 512 --output-tokens 256 --warmup-runs 1 --repeats 3 \
-  --json data/fp8-serving-bf16.json
-# 另两条把 --model/--quantization 换成 llmc-a0.8 + w8a8、qwen3-4b-fp8 + w8a8_fp8
-
-# 冷/暖 auto_probe 缓存对照（2.7 节）：cold 前先删缓存文件，warm 直接复用
-NANO_VLLM_FP8_AUTO_PROBE_CACHE=/tmp/probe-cache.json .venv/bin/python -m benchmarks.perf_matrix \
-  --fp ~/huggingface/Qwen3-4B --w8a8 ~/huggingface/w8a8-community/llmc-a0.8 \
-  --fp8 ~/huggingface/qwen3-4b-fp8 --labels w8a8_fp8_fp16kv --lengths 2048 \
-  --out data/fp8-probe-cache-cold1.json
-
-# GSM8K 质量（三条血缘 + 两条 INT8 KV 列）
-.venv/bin/python scripts/eval_recovery.py \
-  --fp ~/huggingface/Qwen3-4B \
-  --w8a8 ~/huggingface/w8a8-community/llmc-a0.8 \
-  --fp8 ~/huggingface/qwen3-4b-fp8 \
-  --tasks gsm8k --limit 200 --max-model-len 4096
-
-# 回归
-uv run pytest tests -q
-```
-
-FP8 产物由 `scripts/export_fp8_probe.py --src ~/huggingface/Qwen3-4B --dst ~/huggingface/qwen3-4b-fp8`
+FP8 产物由 `已移除的归档入口`
 导出（llm-compressor `FP8_DYNAMIC` 预设，`ignore=["lm_head"]`）。
 
 ## 七、Artifacts
@@ -345,4 +309,4 @@ FP8 产物由 `scripts/export_fp8_probe.py --src ~/huggingface/Qwen3-4B --dst ~/
   `logs/fp8-serving-ladder.log`：三次运行的完整 stdout（含逐格状态与渲染表）。
 - `logs/fp8-gsm8k-recovery.log`：GSM8K 运行的完整 stdout（该入口无 run manifest）。
 
-上述 `data/` 与 `logs/` 都是本地生成物（`.gitignore` 锚定），复现命令见第六节。
+上述 `data/` 与 `logs/` 是已清理的历史运行产物；对应复现入口已移除。

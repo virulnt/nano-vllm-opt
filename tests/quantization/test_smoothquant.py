@@ -27,6 +27,7 @@ from myvllm.quant.smoothquant import (
     compute_smooth_scale,
     fold_rmsnorm_linears,
     quantize_weight_per_channel,
+    recover_reference_scale,
 )
 
 
@@ -45,8 +46,6 @@ def test_standard_smooth_groups_exclude_output_projections():
 
 def test_recover_reference_scale_reproduces_reference_norm():
     """参考 checkpoint 的 norm 比值应能让我们的 fold 逐位复现其 norm。"""
-    from scripts.quantize_w8a8 import recover_reference_scale
-
     source = torch.tensor([1.0, 1.5, 0.75], dtype=torch.bfloat16)
     reference = torch.tensor([0.5, 3.0, 0.25], dtype=torch.bfloat16)
     scale = recover_reference_scale(source, reference)
@@ -58,8 +57,6 @@ def test_recover_reference_scale_reproduces_reference_norm():
 
 
 def test_recover_reference_scale_rejects_invalid_norms():
-    from scripts.quantize_w8a8 import recover_reference_scale
-
     with pytest.raises(ValueError):
         recover_reference_scale(torch.ones(3), torch.ones(2))
     with pytest.raises(ValueError):

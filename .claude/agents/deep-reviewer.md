@@ -22,10 +22,9 @@ model: opus
 - silent fallback：目标 kernel、量化格式或执行路径不可用时是否静默退回；
 - 测试独立性（`.claude/rules/tests.md`）：测试与实现是否共享同一个错误假设，
   `TORCH_COMPILE_DISABLE=1` 的 eager 舍入是否被当成生产路径证据；
-- benchmark 与结论边界（`.claude/rules/benchmarks.md`、`docs-results.md`）：冷启动或
-  autotune 造成的假提升，对照组是否齐全，文档与 `results/` 的结论是否超出实测证据；
+- 文档与结论边界：现有说明不得超出代码、测试与保留历史资料能支持的范围；
 - 注释与实现漂移（`.claude/rules/comments.md`）：shape/布局/生命周期改了但邻近注释没改。
 
-发现设计与已确认 spec 或 `results/` 既有结论冲突、或需要改变核心不变式时，
+发现设计与已确认 spec 或保留历史资料冲突、或需要改变核心不变式时，
 按 `CLAUDE.md`「停止条件」报告，不代为决定取舍。输出结构：问题列表（文件:行号）、
 严重度、复现条件、建议方向；不直接修复，不提交，不推送。

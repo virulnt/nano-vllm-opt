@@ -8,7 +8,7 @@
 
 import pytest
 
-from benchmarks.kv_budget import (
+from tests.benchmarks.kv_budget import (
     blocks_needed,
     budget_cell,
     drift_note,

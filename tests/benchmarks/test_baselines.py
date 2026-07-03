@@ -1,7 +1,7 @@
 """基线配置表：三条评测链路共用的唯一定义处。"""
 import pytest
 
-from benchmarks.baselines import ALL_LABELS, FP8_LABELS, LENGTHS, build_configs
+from tests.benchmarks.baselines import ALL_LABELS, FP8_LABELS, LENGTHS, build_configs
 
 
 def test_covers_the_two_by_two_of_weight_and_kv_precision():
@@ -34,7 +34,7 @@ def test_int8_kv_flag_survives_canonical_spelling():
     """别名与规范名必须给出同一个判档结果（字符串比较会在这里失效）。"""
     from dataclasses import replace
 
-    from benchmarks.baselines import build_configs as _build
+    from tests.benchmarks.baselines import build_configs as _build
 
     alias = [c for c in _build("/fp", "/w8") if c.label == "w8a8_int8kv"][0]
     assert alias.int8_kv

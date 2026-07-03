@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 
-from benchmarks.protocol import (
+from tests.benchmarks.protocol import (
     RunManifest,
     build_run_manifest,
     config_fingerprint,
@@ -44,7 +44,7 @@ def _manifest(**overrides) -> RunManifest:
         dataset_fingerprint="a" * 64,
         warmup=25,
         repeats=100,
-        command=("python", "-m", "benchmarks.stage3_w8a8"),
+        command=("python", "-m", "tests.benchmarks.stage3_w8a8"),
         created_at="2026-07-21T00:00:00+00:00",
         benchmark_config={"seed": 1234},
         config_fingerprint=config_fingerprint({"seed": 1234}),
@@ -199,7 +199,7 @@ def test_build_run_manifest_records_artifact_triple(tmp_path):
 
 def test_artifact_lineage_separates_int8_and_fp8_products(tmp_path):
     """两条 W8A8 血缘在 manifest 里必须可区分：format 是唯一的机器可读判据。"""
-    from benchmarks.protocol import artifact_lineage
+    from tests.benchmarks.protocol import artifact_lineage
 
     for name, fmt in (("int8", "int-quantized"), ("fp8", "float-quantized")):
         model = tmp_path / name
@@ -217,7 +217,7 @@ def test_artifact_lineage_separates_int8_and_fp8_products(tmp_path):
 @pytest.mark.parametrize("payload", ["{}", "not json", None])
 def test_artifact_lineage_reports_plain_weights_as_all_none(tmp_path, payload):
     """原精度权重与读不到的目录都记全 None——本函数只描述身份，不承担判路。"""
-    from benchmarks.protocol import artifact_lineage
+    from tests.benchmarks.protocol import artifact_lineage
 
     model = tmp_path / "m"
     model.mkdir()

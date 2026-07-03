@@ -23,8 +23,7 @@
 // 布局假设：延续 v6 起的转置 + int32 打包；计算逻辑复用 warptile.cuh。
 // 非整除边界：见上文访存策略；M/N 越界在写回时逐元素判断。
 // 已知瓶颈：本级的收益是否兑现取决于异步拷贝引擎在具体 SM 架构上的实际吞吐，
-//   README 记录过上游在 A6000 上 v12 反而慢于 v10/v11——本项目的实测结论以
-//   `operators/gemm/benchmark.py` 为准，不预设这一级一定更快。
+//   README 记录过上游在 A6000 上 v12 反而慢于 v10/v11，因此不预设这一级一定更快。
 
 #include "../common.cuh"
 #include "warptile.cuh"

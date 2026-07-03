@@ -1,11 +1,14 @@
 # INT8 KV：attention_backend="cuda" 相对 "triton" 的端到端 serving 对照
 
+> **归档说明：** 本报告保留历史数字与方法边界；对应的评测、导出和测试入口已移除，以下不再保留可执行复现命令。
+
+
 > 对应 `.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md` §9.2
 > （端到端 serving 矩阵）。环境：RTX 4070 SUPER 12GB，驱动 610.57.04，
 > CUDA 12.8，torch 2.10.0+cu128，triton 3.6.0，commit `6bf3afd4`（工作区含
 > 未提交改动，见各 manifest 的 `git_dirty_files`）。原精度权重
 > `~/huggingface/Qwen3-4B`，`kvcache_dtype="int8"`，`enforce_eager=True`。
-> 复现命令见「六、复现命令」。
+> 原复现入口已移除。
 >
 > **能力状态更新（2026-08-19）：** 本报告的运行早于 INT8/FP8 correctness-first CUDA
 > paged prefill。表中 concurrency 16/32 的 `NotImplementedError` 是 commit `6bf3afd4`
@@ -48,7 +51,7 @@ cuda 相对 triton 在 concurrency∈{1,4,8} 的吞吐比：0.957×、0.977×、
 
 ## 三、方法
 
-- 复用 `benchmarks/bench_serving.py`（Baseline→Diagnosis→Optimization→
+- 复用 `已移除的归档入口`（Baseline→Diagnosis→Optimization→
   Attribution 叙事用的既有 serving 工具），本次新增 `--attention-backend`
   CLI 开关（T15，本轮交付），透传到 `LLM(..., attention_backend=...)`；
   `cuda` 只在 `engine_kwargs` 显式传入非默认值时才注入，不改变该工具
@@ -91,23 +94,7 @@ Qwen3-4B，短 prompt 与触发 split-K 的 2200-token 长 prompt 两种场景�
 
 ## 六、复现命令
 
-```bash
-# triton
-.venv/bin/python -m benchmarks.bench_serving \
-    --model ~/huggingface/Qwen3-4B \
-    --quantization none --kvcache-dtype int8 --attention-backend triton \
-    --concurrency 1,4,8,16,32 --prompt-tokens 512 --output-tokens 128 \
-    --enforce-eager 1 \
-    --json data/serving-int8-triton-eager-ctx512.json
-
-# cuda
-.venv/bin/python -m benchmarks.bench_serving \
-    --model ~/huggingface/Qwen3-4B \
-    --quantization none --kvcache-dtype int8 --attention-backend cuda \
-    --concurrency 1,4,8,16,32 --prompt-tokens 512 --output-tokens 128 \
-    --enforce-eager 1 \
-    --json data/serving-int8-cuda-eager-ctx512.json
-```
+> 已移除的复现入口。
 
 ## 七、产物
 

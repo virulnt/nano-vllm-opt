@@ -1,4 +1,4 @@
-from benchmarks.subprocess_quant import WorkerRequest
+from tests.benchmarks.subprocess_quant import WorkerRequest
 
 
 def test_worker_request_defaults_kvcache_fp16():

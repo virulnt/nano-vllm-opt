@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# 只读 pi 会话的公共启动逻辑，被 pi-review / pi-bench 复用。
+# 仓库只读 pi 会话的公共启动逻辑，被 pi-review / pi-bench 复用。
 #
 # 用法：_pi-readonly <角色提示词路径（相对仓库根）> [pi 参数...]
 # 角色模型通过 PI_ROLE_MODEL 指定；未设置时沿用 pi 自身的 settings 解析结果。
 #
-# 只读性由操作系统保证，不由提示词保证。pi 没有内置沙箱，其 docs/security.md 指出
-# 进程内的部分沙箱容易被误当成安全边界，真正的隔离必须来自操作系统或容器边界。
-# 因此这里把仓库以 read-only 重新挂进一个命名空间：越权写入拿到的是 EROFS，
-# 而不是一段模型可以绕过的禁令。
+# 当前仓库的只读性由操作系统保证，不由提示词保证。pi 没有内置沙箱，其
+# docs/security.md 指出进程内的部分沙箱容易被误当成安全边界，真正的隔离必须来自操作系统
+# 或容器边界。因此这里把仓库以 read-only 重新挂进命名空间：仓库内越权写入拿到 EROFS。
+# 这不是完整主机沙箱：HOME、网络和仓库外路径仍保留启动用户权限，不得用本入口处理不可信
+# 仓库或声称它阻止了远端及仓库外副作用。
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -29,9 +30,9 @@ fi
 
 if ! command -v bwrap >/dev/null 2>&1; then
   cat >&2 <<'MSG'
-找不到 bwrap，拒绝启动只读会话。
+找不到 bwrap，拒绝启动仓库只读会话。
 
-只读性完全由 bubblewrap 提供。缺了它就只剩提示词约束，而提示词不是边界，
+仓库只读性完全由 bubblewrap 提供。缺了它就只剩提示词约束，而提示词不是边界，
 悄悄降级成“无隔离会话”正是本项目禁止的 silent fallback。
 
 安装后重试：
@@ -68,5 +69,6 @@ exec bwrap \
   mise exec -- pi \
   "${model_args[@]}" \
   --tools "read,bash,grep,find,ls" \
+  --append-system-prompt ".pi/APPEND_SYSTEM.md" \
   --append-system-prompt "$role_prompt" \
   "$@"

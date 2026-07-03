@@ -44,7 +44,7 @@ def _build_storage():
 
 
 def test_rescan_and_fused_scores_rank_identically():
-    from benchmarks.eviction_overhead import rescan_block_scores
+    from tests.benchmarks.eviction_overhead import rescan_block_scores
 
     payload, scale_cache, score_sum = _build_storage()
     candidates = torch.arange(BLOCKS, dtype=torch.int64, device="cuda")
@@ -61,7 +61,7 @@ def test_rescan_and_fused_scores_rank_identically():
 
 
 def test_rescan_bytes_matches_kv_layout_formula():
-    from benchmarks.eviction_overhead import rescan_bytes
+    from tests.benchmarks.eviction_overhead import rescan_bytes
 
     # 与 kv_block_bytes 的 payload+缩放页口径一致（不含旁挂分数本身）
     slots = 2 * L * BS * H

@@ -40,7 +40,7 @@ _FP8_MAX = 448.0
 _FP8_MAX_TL = tl.constexpr(_FP8_MAX)
 
 
-# 配置表由 operators/fused_quant/benchmark.py 筛选；性能数字仅记录在 results/。
+# 配置表覆盖运行时 shape；数值正确性不依赖某个固定配置被选中。
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_K": 512}, num_warps=4),

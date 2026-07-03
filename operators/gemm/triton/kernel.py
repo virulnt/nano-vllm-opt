@@ -32,7 +32,7 @@ def m_bucket(m: int) -> int:
     return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 
 
-# 配置表由 operators/gemm/benchmark.py 按真实 GEMM shape 筛选；性能数字仅记录在 results/。
+# 配置表覆盖运行时 GEMM shape；数值正确性不依赖某个固定配置被选中。
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 128}, num_stages=4, num_warps=4),

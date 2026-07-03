@@ -4,7 +4,7 @@ import argparse
 
 import pytest
 
-from benchmarks.bench_serving import (
+from tests.benchmarks.bench_serving import (
     _config_for_manifest,
     _median_numeric,
     format_kv_dashboard,
