@@ -1,10 +1,7 @@
-// per-token 动态对称 FP8 E4M3 激活量化（native CUDA）。
-//
-// 一个 block 处理一行，两遍访存整行 x（第一遍求 absmax，第二遍量化写回），
-// host 侧按对齐静态选向量化路径。量化网格为 FP8 E4M3 的 [-448,448]，非有限
-// 输入按 Inf 饱和、NaN 透传处理，口径集中在 per_token_reduce.cuh 的 quantize_fp8。
-//
-// 数值口径与 oracle：operators/fused_quant/pytorch/per_token.py 的 FP8 参考实现。
+// 原生 CUDA 的 per-token 对称 FP8 E4M3 激活量化。
+// 复用 per_token_reduce.cuh 的非有限值口径，不复用 producer-fused 的 shared-memory 数据流。
+// 一个 block 的 grid-stride 线程处理一行 [M, K]，对齐时整体使用向量化布局。
+// 非 CUDA FP16/BF16、非连续末维或低秩输入由入口显式拒绝。
 
 #include "per_token_reduce.cuh"
 

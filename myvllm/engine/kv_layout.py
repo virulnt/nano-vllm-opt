@@ -1,22 +1,6 @@
-"""INT8/FP8/FP16 分页 KV Cache 的物理布局纯函数层。
+"""分页 KV cache 的物理布局、分配和 attention 绑定。
 
-只负责三件事：按 dtype 计算每个 block 的字节数（供显存预算除法）、
-构造 payload 与缩放页物理张量、把两者按同一 (layer, block) 索引绑定到
-attention 模块。block table、slot mapping、allocate/free 与本层无关。
-
-布局约定（scale-only 对称契约）：
-    payload:     [2, L, num_blocks, block_size, num_kv_heads, head_dim]  int8 / fp8
-    scale_cache: [2, L, num_blocks, block_size, num_kv_heads]            float32
-    score_sum:   [num_blocks, block_size, num_kv_heads]                   float32
-    第 0 维 2 = K/V 两路；缩放页每 (token, kv_head) 一个 FP32 scale，没有零点。
-    缩放因子取 FP32 而非模型 dtype：FP8 档下 BF16 的 amax/qmax 会溢出半精度。
-    FP32 scale 与旧契约的 [scale, zero] 两个 BF16 恰好同为 4 B，
-    因此 block_bytes 与非对称基线逐字节相同——本次重构没有显存收益。
-    payload 与缩放页共用 phys_block、块内偏移、kv_head 索引，保证同生共死。
-    score_sum 按 (物理块, 块内 offset, KV head) 旁挂驱逐分数；layer 0
-    覆盖最近写入，后续层向同一条目累加本轮贡献。单块表跨层共享决定驱逐
-    仍须全层同步，但 token/head 条目独立使物理槽重写不再依赖整块清零。
-    缩放页只在 8-bit 档分配；score_sum 独立于 payload dtype，只在 score 驱逐时分配。
+8-bit KV 按 token/KV head 保存 FP32 scale；驱逐分数页按需独立分配。
 """
 
 import torch

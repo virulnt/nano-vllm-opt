@@ -1,8 +1,4 @@
-"""GEMM backend × tile 配置的冷/热 L2 微基准（INT8 与 FP8 两条 W8A8 血缘）。
-
-decode 的真实状态是 36 层权重连续流过、L2 留不住上一层，因此默认口径是冷 L2；
-`--hot-l2` 只用于与历史热 L2 数字对照，不作为验收依据。
-"""
+"""INT8 与 FP8 W8A8 GEMM backend、tile 配置的冷/热 L2 微基准。默认冷 L2 模拟 decode 时逐层连续流式权重，热 L2 仅供历史数字对照。"""
 
 from __future__ import annotations
 

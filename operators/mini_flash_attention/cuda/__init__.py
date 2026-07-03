@@ -1,10 +1,5 @@
-"""native CUDA backend：CuTe FlashAttention（FP16/BF16）+ 原生 CUDA 融合量化
-（INT8）decode。两条实现完全独立编译单元，共用同一个 extension 与 Python
-包装模块，见 `kernel.py` 与 `paged_decode_quantized.cu` 文件头的边界说明。
-
-顶层只导出符号，不在 import 时加载或编译 extension——CPU-only 环境、pytest 收集阶段和
-`compileall` 都不应该触发 nvcc。第一次调用 kernel 时才构建（见 `kernel.py`）。
-"""
+"""CuTe FP16/BF16 attention 与原生 INT8/FP8 量化 paged-attention CUDA backend 的符号导出。
+Import 不加载或编译 extension，首次调用时构建；不支持的路径由 wrapper 显式拒绝。"""
 
 from .kernel import (
     cutlass_include_dir,
@@ -12,11 +7,11 @@ from .kernel import (
     flash_attn_varlen_func_cuda,
     flash_attn_with_kvcache_cuda,
     load_extension,
-    paged_prefill_quantized_cuda,
     paged_decode_quantized_cuda,
     paged_decode_quantized_cuda_auto,
     paged_decode_quantized_fp8_cuda,
     paged_decode_quantized_fp8_cuda_auto,
+    paged_prefill_quantized_cuda,
 )
 
 __all__ = [

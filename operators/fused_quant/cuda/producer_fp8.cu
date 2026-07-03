@@ -1,13 +1,6 @@
-// 融合 RMSNorm(+residual add) / SiLU-and-Mul 与 per-token 对称 FP8 E4M3 量化。
-//
-// 一个 block 处理一行，行数据在 shared memory 里周转，host 侧按对齐静态选
-// 向量化/标量路径。量化网格为 FP8 E4M3 的 [-448,448]，Inf 饱和、NaN 透传，
-// 实现见 reduce.cuh 的 quantize_fp8。
-//
-// (normalized * weight) 与 (silu(gate) * up) 必须先舍回模型 dtype 再决定
-// absmax 与量化结果，否则网格边界上系统性偏移。
-//
-// oracle：operators/fused_quant/pytorch/producer_fp8.py。
+// 融合 RMSNorm(+residual) 或 SiLU-and-Mul 的 per-token FP8 E4M3 量化。
+// 复用 reduce.cuh 的量化口径，不复用 Triton/PyTorch oracle 的执行实现。
+// 每个 block 处理一行并经 shared memory 周转；不支持的 dtype、布局或 shared-memory 容量显式报错。
 
 #include "reduce.cuh"
 

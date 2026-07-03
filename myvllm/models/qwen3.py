@@ -1,16 +1,15 @@
 import torch
-from torch import nn
 import torch.distributed as dist
+from torch import nn
 from transformers import Qwen3Config
 
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.attention import Attention
+from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from myvllm.layers.layernorm import RMSNorm
-from myvllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
+from myvllm.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 from myvllm.layers.rotary_embedding import get_rope
-from myvllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 from myvllm.utils.context import get_context
-
 
 _DECODE_QKV_PREPROCESS_BACKEND = "unfused"
 
@@ -296,13 +295,8 @@ class Qwen3Model(nn.Module):
         尚未并入 residual 的 delta）处取样，按 idx 升序拼接成
         ``(seq, 3*hidden_size)``。
 
-        层号必须复刻**训练该 draft checkpoint 时**的取法，而不是某个通用惯例：
-        本项目用的 AngelSlim ``Qwen3-4B_eagle3`` 由
-        ``train/models/target/target_model_wrapper.py`` 训练，其默认
-        ``aux_hidden_states_layer_ids = [1, len(hidden_states)//2 - 1,
-        len(hidden_states) - 4]`` 再统一加 ``embed_offset=1``，落到 HF
-        ``output_hidden_states`` 的下标 ``[2, (N+1)//2, N-2]``；HF 的
-        ``hidden_states[k]`` 就是第 ``k`` 层的输入，因此与这里的取样点一一对应。
+        层号必须复刻**训练该 draft checkpoint 时**的取法，而不是某个通用惯例；
+        本项目用的 AngelSlim ``Qwen3-4B_eagle3`` 的推导见 ``eagle3_tap_indices``。
         sglang ``Qwen3Model`` 用的是 ``{2, N//2, N-3}``，高层 tap 比 AngelSlim
         早一层，只适用于按 sglang recipe 训练的 head；两者混用会让 draft 读到
         训练时没见过的特征分布，实测会明显拖累接受率。``hidden_states + residual``
@@ -321,12 +315,9 @@ class Qwen3Model(nn.Module):
         for idx, layer in enumerate(self.layers):
             if idx in tap_indices:
                 # decoder layer 返回的 hidden_states 是尚未并入 residual 的
-                # attn+mlp 融合 delta（fused pre-norm 惯例），真正的"该层输入"
-                # 残差流值需要把它加回 residual 才是训练时看到的浮点特征——
-                # 不能直接拿 hidden_states 当作该层输入。用 delta 或
-                # input_layernorm 输出替代完整残差流都实测更差。取「完整残差流」这一点
-                # 上 sglang Qwen3Model 与 AngelSlim 一致（前者同样显式写
-                # `hidden_states + residual`），有分歧的只是上面 docstring 说的层号。
+                # attn+mlp 融合 delta（fused pre-norm 惯例），必须加回 residual
+                # 才是训练时看到的完整残差流；用 delta 或 input_layernorm 输出
+                # 替代完整残差流都实测更差。
                 taps.append(hidden_states + residual if residual is not None else hidden_states)
             if return_eagle_features:
                 assert not layer.w8a8, "EAGLE-3 特征暴露与 W8A8 融合路径互斥：量化中间态不是训练时的浮点特征分布"

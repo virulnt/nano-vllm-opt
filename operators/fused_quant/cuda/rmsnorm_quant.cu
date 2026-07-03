@@ -1,28 +1,7 @@
-// 融合 RMSNorm(+residual add) 与 per-token 对称 INT8 量化。
-//
-// 一个 block 处理一行（一个 token）。行内数据在 **shared memory** 里周转，全局内存只读
-// 一次 x（和一次 residual）、只写一次 residual_out / q / scale。这里刻意不把中间的 FP
-// 激活写回全局：producer fusion 的收益正来自省掉那次往返，物化它等于把这个 kernel 变回
-// 非融合链。
-//
-// 数值口径必须与 Triton backend 和 PyTorch oracle 完全一致（见
-// operators/fused_quant/pytorch/baseline.py 的说明）：
-//   1. residual add 与 RMSNorm 在 FP32 下算；
-//   2. residual_out 以模型 dtype 写回；
-//   3. (normalized * weight) 先舍入回模型 dtype，再由它决定 absmax 与量化结果；
-//   4. scale = absmax/127（absmax==0 时取 1.0），q = clamp(rint(y * (1/scale)), ±127)。
-// 第 3 步的舍入不是可省的中间步骤——省掉它 INT8 会在边界上系统性偏移。
-//
-// 访存策略：对齐允许时走 16 字节向量化路径（一次 8 个 16-bit 元素），否则整行退回标量
-//   循环。两条路径由 host 侧的对齐条件静态选择，是同语义实现，不是「kernel 不可用时的
-//   fallback」。
-//   与 silu_mul_quant.cu 不同的是，这里**无法从原理上保证逐位相同**：向量化改变了每个
-//   线程认领的元素集合，sum(x^2) 的 FP32 累加顺序随之改变，variance 原则上可能差最后
-//   一位并经 rsqrt 传到 y（silu 只有 max 归约，对顺序不敏感）。实测在 fp16/bf16 ×
-//   K=2560/3584 上两条路径的 q 与 scale 均逐位相同——每线程认领的元素个数没变、归约树
-//   形状也没变，只是元素归属不同，randn 量级下不足以改变 FP32 舍入。因此约束两条路径的
-//   判据是各自对 pytorch oracle 的 1 LSB / 0.1% 门限（operators/fused_quant/test.py），
-//   而不是互相逐位比对；新增 K 或 dtype 时不要假定这份逐位一致会继续成立。
+// 融合 RMSNorm(+residual) 与 per-token 对称 INT8 量化。
+// 复用 reduce.cuh 的归约和量化尾段，不物化中间激活或复用非融合实现。
+// 一个 block 处理一行，FP32 行数据经 shared memory 周转；对齐时整体使用向量化布局。
+// 非 CUDA FP16/BF16、非法布局或超出动态 shared-memory 限制时显式报错。
 
 #include "reduce.cuh"
 

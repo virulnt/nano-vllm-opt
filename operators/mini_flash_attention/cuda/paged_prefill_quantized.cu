@@ -1,9 +1,6 @@
-// INT8/FP8 scale-only paged prefill 的 correctness-first V1.
-//
-// grid=(total_q,q_head,ceil(head_dim/128)), 一线程计算一个输出元素的右对齐 causal online
-// softmax. payload 与 per-token-per-KV-head FP32 scale 原地读取, 不物化 dense KV. prefill
-// 在 QK/PV 累加前逐元素反量化, 不能复用 decode 的 scale-folding 顺序; 无 host readback,
-// 非法 device metadata 在解引用前 trap, 保留 CUDA graph capture.
+// INT8/FP8 scale-only paged prefill 的原生 CUDA 实现，独立于上游 CuTe prefill 模板与 decode 路径。
+// grid=(total_q,q_head,ceil(head_dim/128))，每线程计算一个输出元素并读取分页 payload 与 FP32 scale。
+// prefill 在 QK/PV 累加前逐元素反量化，不复用 decode 的 scale folding；非法 device metadata 在解引用前拒绝。
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -159,16 +156,16 @@ void launch(const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc, con
 
 }  // namespace
 
-/// \brief Fused scale-only INT8/FP8 paged prefill on the current CUDA stream.
-/// \param q CUDA FP16/BF16 [total_q,q_heads,head_dim], last dimension contiguous.
-/// \param kc/vc matching contiguous INT8 or E4M3FN [blocks,block,kv_heads,head_dim] payload pages.
-/// \param ks/vs contiguous FP32 [blocks,block,kv_heads] scale pages indexed with the payload.
-/// \param table CUDA int32 [batch,max_blocks] physical block table; its rows may be strided.
-/// \param cuq/cuk contiguous CUDA int32 [batch+1] new-query and total-KV prefix sums; the first
-///        entries must be zero, cuq's final entry total_q, and every active row needs 0 < q_len <= k_len.
-/// \param scale softmax scale; this entry neither synchronizes nor writes any input.
-/// \returns CUDA [total_q,q_heads,head_dim] with q's dtype and a right-aligned causal mask for cached prefixes.
-/// \throws CUDA error asynchronously if device-resident prefix sums or physical block IDs are invalid.
+/// \brief 在当前 CUDA stream 上融合执行 scale-only INT8/FP8 paged prefill。
+/// \param q CUDA FP16/BF16 [total_q,q_heads,head_dim]，最后一维连续。
+/// \param kc/vc 形状一致且连续的 INT8 或 E4M3FN [blocks,block,kv_heads,head_dim] payload 页。
+/// \param ks/vs 连续的 FP32 [blocks,block,kv_heads] scale 页，索引与 payload 一致。
+/// \param table CUDA int32 [batch,max_blocks] 物理 block table；行可以有 stride。
+/// \param cuq/cuk 连续的 CUDA int32 [batch+1] 新 query 与总 KV prefix sum；首元素必须为零，
+///        cuq 的末元素必须为 total_q，且每个活跃行均须满足 0 < q_len <= k_len。
+/// \param scale softmax scale；该入口既不同步，也不写入输入。
+/// \returns 带有缓存前缀右对齐 causal mask 的 CUDA [total_q,q_heads,head_dim]，dtype 与 q 相同。
+/// \throws device 上的 prefix sum 或物理 block ID 非法时异步报告 CUDA 错误。
 at::Tensor paged_prefill_quantized_cuda(const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc,
                                         const at::Tensor &ks, const at::Tensor &vs, const at::Tensor &table,
                                         const at::Tensor &cuq, const at::Tensor &cuk, double scale) {

@@ -1,36 +1,5 @@
-"""Split-K 部分结果的单核 log-sum-exp 归并。
-
-```text
-partial_out [batch, splits, q_heads, head_dim]  q.dtype
-partial_lse [batch, splits, q_heads]            float32
-        |  一个 Triton kernel，grid = (batch, q_heads)
-out         [batch, q_heads, head_dim]          q.dtype
-```
-
-数学与 `paged_decode_quantized_splitk.py` 里此前的 PyTorch 归并逐式等价：
-
-```text
-m = max_s L_s
-w_s = exp(L_s - m)          非空 split 之间正常竞争
-O = sum_s w_s O_s / sum_s w_s
-```
-
-`splits <= MAX_SPLITS`（复用 `paged_decode_quantized.MAX_SPLITS`，定义在那里而非
-`paged_decode_quantized_splitk.py` 是为了避免两个 split-K 相关模块间的循环
-import——`splitk.py` 要导入本模块的归并函数，本模块与它又都要用这个常量）、
-`head_dim` 是 2 的幂，因此单 program 一次性 `tl.load` 全部 `[MAX_SPLITS, HEAD_DIM]`，
-不需要循环或第二次归约。
-
-空 split 的哨兵沿用 `paged_decode_quantized_splitk.py` 写出的 **`-1e38`**（有限值，
-不是 `-inf`）：`partial_lse` 里这些槽位已经是真实数据，本核按普通值参与
-`tl.max`/`exp`，不做特殊分支。全部 split 皆空时 `m=-1e38`，各权重
-`exp(0)=1`，归一化后每个 split 权重 `1/num_splits`、`partial_out` 全 0，
-故整体输出为 0——与改前的 PyTorch 归并行为相同（不是新增语义，是回归保护）。
-
-`MAX_SPLITS` 与 `num_splits` 之间的 padding（`split_offsets >= num_splits` 的槽位）
-用 `-inf` 屏蔽——这是"这个 split 槽位不存在"的数组填充手法，与上面"这个 split
-存在但为空"的 `-1e38` 业务哨兵是两回事，不冲突。
-"""
+"""将 ``partial_out [batch, splits, q_heads, head_dim]`` 与 FP32 ``partial_lse [batch, splits, q_heads]`` 归并为最终输出的单核 split-K LSE merge。
+Grid 为 ``(batch, q_heads)``；真实空 split 的 ``-1e38`` 参与归并，而 ``num_splits`` 外的 padding 以 ``-inf`` 屏蔽。"""
 
 import torch
 import triton

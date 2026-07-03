@@ -1,33 +1,6 @@
 #!/usr/bin/env python3
-"""kv_cache operator 的 backend correctness 入口（可直接运行）。
-
-    uv run python operators/kv_cache/test.py
-    uv run python operators/kv_cache/test.py --backends pytorch,triton
-
-判据是 `operators.kv_cache.pytorch.scatter_int8_reference`。triton/cuda 各自独立
-与它对齐，不互相当 oracle（`.claude/rules/kernels.md`）。
-
-payload 与缩放页判据是**逐位相等**。scale-only 对称契约下写侧只剩 absmax 归约、
-一次 `div.rn.f32`、`floor(x+0.5)` 与钳位，每一步都能与 oracle 对上；旧非对称契约
-里那条 `zero_fp32 = -xmin/safe_scale` 的除法（其 1 ULP 分歧曾迫使这里放宽到
-<=1 LSB）已经不存在了。放宽的容差会盖掉舍入模式写错这类真实缺陷，因此不保留。
-
-score_sum 判据用 `max_abs_error`：多个 (token, kv_head) 原子加到同一物理块时，
-浮点加法不满足结合律，累加顺序（由 CUDA/Triton 的调度决定）不保证与 oracle 的
-`index_add_` 顺序一致，允许有界的浮点噪声，不要求逐位相等。
-
-覆盖 `.claude/rules/kv-cache.md` 的边界：block_size 覆盖非 256 的合法值
-（16/32/64）、乱序物理块、``-1`` padding slot（跳过写入）、payload 必须是 signed
-``torch.int8``、缩放页必须是 ``torch.float32``、``score_sum`` 数值对齐、payload
-不含 ``-128``（逻辑量化区间 ``[-127,127]``）、非有限输入收敛到
-``scale=1, payload=0, score_sum+=0``，以及 Triton 与原生 CUDA 两条路径的 CUDA graph
-capture/replay。
-
-cuda backend 走独立的原生对称 INT8 写入核，并与 PyTorch oracle 逐位对拍；它不回落到
-Triton，extension 构建失败即为该 backend 的明确错误。kernel 内部已定义非有限输入的
-行为（scale=1, payload=0），wrapper 不再做 launch 前的主机同步拒绝，因而原生 CUDA
-backend 与 Triton 一样支持 CUDA graph capture。
-"""
+"""可直接运行的 KV-cache backend correctness 入口。
+Triton 与 CUDA 分别对拍独立 PyTorch oracle；量化 payload/scale 要求逐位一致，原子 ``score_sum`` 允许有界浮点误差。"""
 
 from __future__ import annotations
 

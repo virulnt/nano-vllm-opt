@@ -1,20 +1,6 @@
 #!/usr/bin/env python3
-"""attention operator 的三 backend correctness 入口（可直接运行）。
-
-    uv run python operators/mini_flash_attention/test.py
-    uv run python operators/mini_flash_attention/test.py --backends pytorch,triton   # 无 CUTLASS 时
-
-与 `tests/` 下的 pytest 分工不同：这里证明**算法本身**在三个 backend 上一致，
-`tests/` 证明 nano-vLLM 引擎确实接到了这条路径（配置、CUDA graph、KV 生命周期）。
-
-判据是 `operators.mini_flash_attention.pytorch` 的独立 FP32 实现，paged 场景先显式 gather 成连续
-K/V 再算——不复用任何 backend 的 block-table 寻址。每个用例都**直接调用具体 backend
-函数**，不经过统一 wrapper，这样"到底跑了哪条路径"是代码本身写死的，而不是靠参数推断。
-
-门限用相对误差（见 `_harness.relative_error`）：FP32 oracle 与 FP16/BF16 kernel 之间的
-差异来自累加顺序与中间舍入，规模随 head_dim 和序列长度变化，用绝对值定门限会在长序列
-上失效。
-"""
+"""可直接运行的 attention 三-backend correctness 入口。
+各 backend 直接对拍独立 FP32 oracle，使用相对误差容纳 FP16/BF16 累加顺序差异。"""
 
 from __future__ import annotations
 

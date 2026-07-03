@@ -1,22 +1,7 @@
 // 融合 SiLU-and-Mul 与 per-token 对称 INT8 量化。
-//
-// 输入末维是 2K：前 K 列 gate、后 K 列 up；输出 K 列 INT8 加逐行 scale。
-// 一个 block 处理一行。
-//
-// 为什么 y 能整行放进 shared memory：量化契约本来就要求 y 先舍回模型 dtype 再取 absmax
-// （见 pytorch/baseline.py），所以以 scalar_t 缓存 y 是**无损**的，不是为省空间做的近似。
-// 这样 gate/up 只从全局读一次，也不需要 spec 里预留的"两遍读输入"退路。
-// K=9728（Qwen3-4B 的 intermediate size）时 smem 约 19KB，仍在单 block 限额内。
-//
-// 数值口径与 Triton backend 对齐：SiLU 用 `gate / (1 + exp(-gate))`，
-// 乘 up 后舍回模型 dtype，再算 absmax 与 `rint(y * (1/scale))`。
-//
-// 访存策略：对齐允许时走 16 字节向量化路径（一次 8 个 16-bit 元素），否则整行退回标量
-//   循环。两条路径**逐位相同**：逐元素的 SiLU 与量化本来就无跨元素依赖，而 absmax 是
-//   max 归约，对求值顺序不敏感。这不是「kernel 不可用时的 fallback」，是同语义的两条
-//   访存路径，由 host 侧的对齐条件静态选择。
-//   gate 与 up 在同一行内相距 k 个元素，所以 `row + k` 的 16 字节对齐由 k % 8 == 0 保证，
-//   不需要对 up 单独放宽条件。
+// 复用 reduce.cuh 的归约和量化尾段，不复用非融合的两遍全局访存实现。
+// 一个 block 处理 [M, 2K] 的一行，gate/up 结果以模型 dtype 缓存于 shared memory。
+// 非 CUDA FP16/BF16、非连续偶数末维或超出动态 shared-memory 限制时显式报错。
 
 #include "reduce.cuh"
 

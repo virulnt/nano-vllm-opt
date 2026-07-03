@@ -1,12 +1,6 @@
-"""Ada SM89 的 C++ CuTe FP8 tensor-core GEMM backend。
+"""SM89 C++ CuTe FP8 tensor-core GEMM backend，使用 ``SM89_16x8x32_F32E4M3E4M3F32_TN`` 在 FP32 累加后于 epilogue 乘 per-token/per-channel scale。
 
-该 backend 直接用 CuTe 的 ``SM89_16x8x32_F32E4M3E4M3F32_TN`` 原语组装 tiled
-MMA；FP32 accumulator 在同一 kernel 的 epilogue 乘 per-token/per-channel scale。
-它不是 CUTLASS collective wrapper，也不会反量化为稠密 FP16/BF16 操作数。
-
-v1 固定 CTA 为 ``64x64x64``，因此 M、N、K 必须都是 64 的整数倍。这是 CuTe
-correctness/study 槽的显式 ABI，不满足时抛 ``ValueError``，不会改走 Triton、
-CUTLASS 或 ``torch._scaled_mm``。
+固定 ``64x64x64`` CTA，M、N、K 必须为 64 的倍数；不满足时抛 ``ValueError`` 且不回退到其他 backend。
 """
 
 from __future__ import annotations

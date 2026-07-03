@@ -5,9 +5,9 @@
 
 #include <cmath>
 
-// 独立 per-token 版本只需要 block 级 max 归约，故本文件比 producer-fused 版本的
-// reduce.cuh 精简：不带算子模板，也不做 sum。两个版本各自持有归约实现，避免任一方
-// 调整 tile 策略时意外改变另一方。
+// 独立 per-token INT8/FP8 CUDA 量化的归约与量化 helper。
+// 仅供 quant_per_token*.cu 复用，不与 producer-fused reduce.cuh 共享算子或 tile 策略。
+// warp shuffle 后由 warp 0 汇总 block max；调用方须让整个 block 无分支到达归约点。
 
 namespace nano_quant {
 

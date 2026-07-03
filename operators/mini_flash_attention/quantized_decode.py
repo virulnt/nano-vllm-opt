@@ -1,8 +1,5 @@
-"""量化 paged decode 的 backend-neutral host 路由契约。
-
-这里只保存不依赖 Triton/CUDA kernel 实现的 split 上限与 occupancy 启发式。CUDA 与
-Triton backend 分别负责 launch 和 workspace，不能反向 import 对方来获取 host helper。
-"""
+"""量化 paged decode 的 backend-neutral host split 路由契约。
+CUDA 与 Triton 各自负责 launch/workspace，不能反向导入对方的 kernel helper。"""
 
 from __future__ import annotations
 

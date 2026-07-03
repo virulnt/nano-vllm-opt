@@ -1,22 +1,8 @@
 #pragma once
 
-// W8A8 INT8 GEMM CUDA backend 的公共定义。
-//
-// 问题定义（与 operators/gemm/pytorch/baseline.py 的 oracle 同口径）：
-//
-//   C[m][n] = (sum_k A[m][k] * B[n][k]) * a_scale[m] * b_scale[n]
-//
-//   A: [M, K] int8，行主序，行间 stride 为 lda，K 维连续
-//   B: [N, K] int8，行主序，行间 stride 为 ldb，K 维连续（nn.Linear 权重布局）
-//   C: [M, N] fp16/bf16，行主序，行间 stride 为 ldc
-//
-// 注意 B 是 [N, K] 而不是 [K, N]：算的是 A @ B^T。这不是为了迁就调用方而付出的代价，
-// 恰恰相反——A 与 B 都沿归约维 K 连续，正是 tensor core 的 TN layout，fragment
-// 可以直接从连续字节里取，不需要任何预重排。
-//
-// 累加一律用 int32：|sum| <= 127*127*K，K 取到 Qwen3-4B 最大的 9728 时约 1.57e8，
-// 距离 int32 上限 2.1e9 还有一个数量级，不会溢出。反量化只在 epilogue 做一次，
-// int32 中间结果不落 HBM。
+// W8A8 INT8 GEMM CUDA backend 的公共定义与反量化 helper。
+// 仅供手写 dp4a backend 复用，不承载 CuTe/CUTLASS 的 MMA 或 epilogue 实现。
+// A[M,K]、B[N,K] 均沿 K 连续，按 A @ B^T 以 int32 累加后应用逐行/逐列 scale。
 
 #include <cuda_runtime.h>
 

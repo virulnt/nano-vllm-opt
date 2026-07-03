@@ -1,42 +1,7 @@
-//
-// 线程映射有两条同数学、逐位等价的路径，grid 都是 (tokens, kv_heads)：
-//   - warp 路径：每 lane 认领 count = head_dim/32 个连续元素，一个 CTA 恰为一个 warp 负责
-//     一个 (token, kv_head)。访问宽度由固定的分块级联决定，host 先按基址、stride 与 count
-//     校验对齐，只有 count 为 2 的幂且地址真正对齐时才走这里（见 lane_vector.cuh）。
-//     absmax 与可选 sumsq 都只用 warp shuffle 归约，不使用 shared scratch 或 __syncthreads。
-//   - 标量路径：128 线程按 grid-stride 覆盖 head_dim。head_dim=17 这类不能均分到 lane 的
-//     形状、head_dim=192 这类 count 非 2 的幂（奇数 lane 只对齐到 4 字节）的形状，以及
-//     行 stride 为奇数的非连续输入，全部走这里。
-// 两条路径都把 K/V 只读一次到寄存器，host 显式拒绝 head_dim > 1024。
-//
-// 布局: key/value=(tokens, kv_heads, head_dim) fp16/bf16, head_dim 连续;
-// k_cache/v_cache=(num_blocks, block_size, kv_heads, head_dim) signed int8, 连续;
-// k_scales/v_scales=payload.shape[:-1] float32; slot_mapping=(tokens,) int32, -1
-// 表示不写入 padding token；score_sum 可选为
-// (num_blocks, block_size, kv_heads) float32。
-//
-// 访存与同步: warp fast path 的 K/V 只从 global memory 读一次到 lane-local
-// 寄存器，纯 shuffle 完成 absmax 和可选 sumsq，整个 kernel 没有 shared memory 或
-// __syncthreads。scalar tail path 保留 block_reduce 的 shared scratch 与同步；所有线程
-// 只在 slot==-1 时于任意归约之前共同退出，d < head_dim 排除尾元素。
-//
-// 数值口径: 与 operators/kv_cache/pytorch/baseline.py::quantize_symmetric_int8
-// 和 operators/kv_cache/triton/store_per_token_head.py 对齐: scale=max(absmax/qmax,
-// KV_SCALE_MIN), payload=clamp(floor(x/scale+0.5), qmin, qmax). qmin/qmax 由
-// Python wrapper 按 myvllm.engine.kv_quant.quant_bounds() 传入 (INT8 为
-// (-127, 127)), 不在本文件重复硬编码逻辑区间常量。__fdiv_rn 强制 IEEE FP32
-// round-to-nearest, 防止编译器倒数近似改变 half-up 边界。
-//
-// 非有限输入: key/value 某个 (token, kv_head) 向量内任一元素为 NaN/Inf 时,
-// 该向量整体收敛到 scale=1, payload=0 (与 PyTorch oracle、Triton 写核同一定义)。
-// `fmaxf` 对 NaN 是 ignore-NaN (minNum/maxNum) 语义, 逐元素累加 absmax 时必须先
-// 用 isfinite 把 NaN 转成 +Inf 再参与 fmaxf, 否则 NaN 会被 fmaxf 悄悄丢弃、
-// 只有对应 lane 的 payload 在 clamp 后变成 qmin 而其余 lane 仍按错误的有限
-// scale 计算 (真实发生过的缺陷)。Python wrapper 不再做
-// launch 前的主机同步拒绝, 因而本 backend 可以被 CUDA graph capture。
-//
-// 性能取舍: 每 block 写两个 INT8 payload 向量和两个 FP32 scale, 不物化反量化
-// 临时张量；不得由单点冒烟推断端到端性能。
+// 在显式 CUDA backend 上将 FP16/BF16 K/V 融合量化为 scale-only INT8 并 scatter 到分页 payload。
+// grid=(tokens, kv_heads)：可均分且对齐时一个 warp 处理一个 (token, kv_head)，否则 128-thread scalar 路径覆盖尾元素；scale 与 payload 共用 (slot, head)。
+// payload 与 scale 在两路径逐位等价，score 保留归约/atomic 次序容差；slot=-1 不写，非有限向量写 scale=1、payload=0 且 score 贡献为零。
+// 仅接受校验过的 CUDA device、dtype、shape、layout 与量化常量；不支持的配置 TORCH_CHECK 拒绝，不切换 backend。
 
 #include "lane_vector.cuh"
 #include "reduce.cuh"
@@ -85,7 +50,10 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
     copy_lane_vector<scalar_t>(key_local, key_row + offset, count);
     copy_lane_vector<scalar_t>(value_local, value_row + offset, count);
 
-    float key_absmax = 0.0f, value_absmax = 0.0f, key_sumsq = 0.0f, value_sumsq = 0.0f;
+    // fmaxf 对 NaN 是 ignore-NaN 语义，会悄悄丢弃 NaN 而只让含它的那个 lane 在 clamp 后错误
+    // 收敛到 qmin；先用 isfinite 把 NaN/Inf 转成 +HUGE_VALF 再进 fmaxf，使整条 (token,
+    // kv_head) 向量一起判定为非有限（真实发生过的缺陷）。
+    float key_absmax = 0.0f, value_absmax = 0.0f;
 #pragma unroll
     for (int i = 0; i < kMaxPerWarpLane; ++i) {
         if (i < count) {
@@ -93,12 +61,12 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
             const float value_value = static_cast<float>(value_local[i]);
             key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
             value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
-            key_sumsq += key_value * key_value;
-            value_sumsq += value_value * value_value;
         }
     }
     key_absmax = warp_reduce(key_absmax, MaxOp{});
     value_absmax = warp_reduce(value_absmax, MaxOp{});
+    // 非有限向量整体收敛到 scale=1, payload=0，与 baseline.py::quantize_symmetric_int8、
+    // store_per_token_head.py 同一定义。scale/payload 公式见下方量化循环。
     const bool key_invalid = !isfinite(key_absmax);
     const bool value_invalid = !isfinite(value_absmax);
     const float key_scale = key_invalid ? 1.0f : fmaxf(__fdiv_rn(key_absmax, qmax), scale_min);
@@ -107,8 +75,9 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
     if (has_score) {
         float score = 0.0f;
         if (!key_invalid && !value_invalid) {
-            key_sumsq = 0.0f;
-            value_sumsq = 0.0f;
+            // 分数用按 absmax 归一后的 rms，不是原始 sumsq：见 reduce.cuh::score_ratio。
+            float key_sumsq = 0.0f;
+            float value_sumsq = 0.0f;
 #pragma unroll
             for (int i = 0; i < kMaxPerWarpLane; ++i) {
                 if (i < count) {
@@ -133,6 +102,9 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
         }
     }
 
+    // payload=clamp(floor(x/scale+0.5), qmin, qmax)；qmin/qmax 由 Python wrapper 按
+    // quant_bounds() 传入，不在本文件重复硬编码区间常量。__fdiv_rn 强制 IEEE round-to-nearest，
+    // 避免编译器倒数近似改变 half-up 边界。
     alignas(16) int8_t key_quantized[kMaxPerWarpLane];    // (count,) 只前 count 项有效
     alignas(16) int8_t value_quantized[kMaxPerWarpLane];  // 同 key_quantized
 #pragma unroll
@@ -173,9 +145,10 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
     const scalar_t *key_row = key + static_cast<int64_t>(token) * stride_kt + static_cast<int64_t>(kv_head) * stride_kh;
     const scalar_t *value_row =
         value + static_cast<int64_t>(token) * stride_vt + static_cast<int64_t>(kv_head) * stride_vh;
+    // NaN 用 isfinite 转 +HUGE_VALF 再进 fmaxf 的理由、非有限向量的收敛口径见 warp kernel。
     float key_local[kMaxPerScalarThread], value_local[kMaxPerScalarThread];
     int local_count = 0;
-    float key_absmax = 0.0f, value_absmax = 0.0f, key_sumsq = 0.0f, value_sumsq = 0.0f;
+    float key_absmax = 0.0f, value_absmax = 0.0f;
 #pragma unroll
     for (int d = threadIdx.x; d < head_dim; d += kScalarThreads) {
         const float key_value = static_cast<float>(key_row[d]);
@@ -185,8 +158,6 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
         ++local_count;
         key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
         value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
-        key_sumsq += key_value * key_value;
-        value_sumsq += value_value * value_value;
     }
     key_absmax = block_reduce(key_absmax, 0.0f, scratch, MaxOp{});
     value_absmax = block_reduce(value_absmax, 0.0f, scratch, MaxOp{});
@@ -196,8 +167,9 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
     if (has_score) {
         float score = 0.0f;
         if (!key_invalid && !value_invalid) {
-            key_sumsq = 0.0f;
-            value_sumsq = 0.0f;
+            // 分数用按 absmax 归一后的 rms，不是原始 sumsq：见 reduce.cuh::score_ratio。
+            float key_sumsq = 0.0f;
+            float value_sumsq = 0.0f;
 #pragma unroll
             for (int i = 0; i < kMaxPerScalarThread; ++i) {
                 if (i < local_count) {
@@ -255,8 +227,8 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
 /// \param scale_min 对称量化 scale 下限, 必须与 Triton/PyTorch oracle 一致。
 ///
 /// extension 调用本身在当前 CUDA stream 异步执行; kernel 内部已定义非有限
-/// key/value 的行为 (scale=1, payload=0, 见文件头), wrapper 不再做 launch 前的
-/// 主机同步拒绝, 因而可以被 CUDA graph 捕获。
+/// key/value 的行为 (scale=1, payload=0, 见 store_int8_warp_kernel 内注释), wrapper 不再做
+/// launch 前的主机同步拒绝, 因而可以被 CUDA graph 捕获。
 void store_int8_cuda(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slot_mapping,
                      at::Tensor &k_cache, at::Tensor &v_cache, at::Tensor &k_scales, at::Tensor &v_scales,
                      const c10::optional<at::Tensor> &score_sum, double qmin, double qmax, double score_eps,
@@ -374,7 +346,7 @@ void store_int8_cuda(const at::Tensor &key, const at::Tensor &value, const at::T
 
 namespace nano_kv_cache {
 
-/// \brief Materialize int8/E4M3FN paged KV plus scales to fp16/bf16 contiguous blocks.
+/// \brief 将 int8/E4M3FN 分页 KV 与 scale 物化为连续的 fp16/bf16 block。
 std::tuple<at::Tensor, at::Tensor> materialize_quantized_cuda(const at::Tensor &k_cache, const at::Tensor &v_cache,
                                                               const at::Tensor &k_scales, const at::Tensor &v_scales,
                                                               const at::Tensor &block_table, at::ScalarType out_dtype);

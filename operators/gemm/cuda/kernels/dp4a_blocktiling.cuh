@@ -1,24 +1,9 @@
 #pragma once
 
-// INT8 GEMM 主 kernel：2D blocktiling + A/B 双向 k-major 转置 + dp4a 向量化内积。
-//
-// 只用标量整数指令（__dp4a，sm_61+），不含 tensor core mma；tensor core 路线由
-// operators/gemm/cutlass 承担。转置的载体是 int32（4 个 int8 x 8bit）而不是 float4：
-// INT8 的"向量化单位"本来就是 dp4a 能吃的 4 元素打包，一条 dp4a 同时完成 4 次乘加。
-// A 与 B 都是行主序、沿 K 连续（B 是 [N,K]，算 A @ B^T），所以两边都要转成 k-major
-// 才能让 fragment 读连续——这一点与上游 siboehm/SGEMM_CUDA 只转置 A 不同，那里的
-// B 是 [K,N]，天然 k-major。
-//
-// 线程映射：NUM_THREADS 线性化；thread_col = tid % (BN/TN)、thread_row = tid / (BN/TN)。
-// 布局假设：As[BK/4][BM]、Bs[BK/4][BN]，元素类型是 int32（每个装 4 个连续 k）。
-//   转置后 As[k4][m] 沿 m 连续，取 TM 个连续 m 的 fragment 是一次合并读；Bs[k4][n] 同理。
-// 访存策略：加载时按 4 字节 pack 后转置写入；计算时每个 k4 迭代读 TM+TN 个 int32
-//   fragment，做 TM*TN 次 dp4a。算术强度由 TM*TN 对 TM+TN 决定，向量化带来的是访存
-//   合并，不是访存次数减少。
-// 同步不变式：两次 __syncthreads；越界填 0（pack_int8x4 逐字节判断），全 block 无分支。
-// 非整除边界：K 不是 4 的倍数、M/N 不是 tile 整数倍都由 pack_int8x4 的逐字节 mask 处理。
-//
-// tile 形状由 int8_gemm.cu 按 M 实例化两组模板参数，见该文件的选择依据。
+// 手写 INT8 GEMM kernel：dp4a block tiling 与 A/B 的 k-major shared-memory 转置。
+// 仅复用 common.cuh 的 packing/epilogue helper，不复用 CuTe、CUTLASS 或上游 SGEMM 的布局。
+// NUM_THREADS 线性映射为 (thread_row, thread_col)，As/Bs 为 [BK/4][BM/BN] 的 int32 pack。
+// K、M 或 N 尾块由零填充和 mask 处理；调用方必须提供与模板匹配的完整 block。
 
 #include "../common.cuh"
 

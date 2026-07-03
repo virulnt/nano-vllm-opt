@@ -1,17 +1,6 @@
-"""per-token 对称 INT8 量化的独立 PyTorch oracle。
+"""Per-token 对称 INT8 量化的独立 PyTorch 公式 oracle，不复用 Triton/CUDA helper 或常量。
 
-期望值由公式**直接**算出，不调用 triton/cuda backend 的任何 helper，也不复用它们的
-常量定义——oracle 与被测实现共享同一份舍入代码时，scale 或 round 模式写错两边会一起
-错（`.claude/rules/kernels.md` 的 oracle 独立性）。
-
-与 backend 的两处有意差异，构成 1 LSB 的对拍门限：
-
-* 这里用 ``x / scale``，backend 用 ``x * (1/scale)``。倒数再乘会在最后一位上偶尔与
-  精确除法不同，但除法在 SM 上贵得多，热路径不该为对齐 oracle 付这个代价。
-* ``.round()`` 与 backend 的 ``rint`` 同为 round-half-to-even，这一项不产生差异。
-
-先 ``.float()`` 再算 absmax/scale 不是可省的步骤：在 FP16 上直接算，小激活的
-``absmax / 127`` 会下溢成 0，oracle 自己先坏掉，拿它对照 backend 只会得出错误结论。
+在 FP32 中计算 absmax 与 scale=absmax/127，零行 scale 为 1.0，并按 round-half-to-even 量化到 [-127, 127]。
 """
 
 from __future__ import annotations

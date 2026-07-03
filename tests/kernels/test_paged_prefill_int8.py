@@ -3,13 +3,13 @@
 import pytest
 import torch
 
-from operators.mini_flash_attention.triton.prefill import (
-    _varlen_prefill_kernel,
-    paged_prefill_quantized_triton,
-)
 from operators.kv_cache.pytorch import (
     paged_prefill_attention_int8_reference,
     quantize_symmetric_int8,
+)
+from operators.mini_flash_attention.triton.prefill import (
+    _varlen_prefill_kernel,
+    paged_prefill_quantized_triton,
 )
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），

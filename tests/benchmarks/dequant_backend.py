@@ -1,22 +1,13 @@
-"""评测专用的「乙档」KV backend：先把 INT8 分页 KV 物化为 FP16，再走 FP16 注意力核。
-
-存在的唯一理由是给融合 INT8 核（丙档）一个公平的引擎级对照：写侧完全相同
-（复用 `QuantizedKVBackend._store` 的融合量化写入），只有读侧不同——乙档物化临时
-FP16 KV，丙档在 kernel tile 内反量化。两档之差因此干净地归因于「消费端是否融合」。
-
-**不进正式配置面**：`build_kv_backend` 不认识本类，只有 benchmark 子进程显式
-`set_kv_backend(DequantInt8KVBackend())` 才会启用。主路径上没有对应开关，
-避免留下逃生通道。
-"""
+"""评测专用 INT8 KV backend：读侧先物化 FP16 KV，再走 FP16 attention，以隔离消费端融合的收益。它不进入正式配置面，只能由 benchmark 子进程显式注入。"""
 
 import torch
 
 from myvllm.engine.kv_backend import KVCacheStorage, QuantizedKVBackend, _has_storage
 from myvllm.engine.kv_quant import KVQuantMode
-from operators.mini_flash_attention.triton.decode import paged_decode_triton
-from operators.kv_cache.triton import materialize_paged_quantized_kv
-from operators.mini_flash_attention.triton.prefill import paged_prefill_triton, varlen_prefill_triton
 from myvllm.utils.context import Context
+from operators.kv_cache.triton import materialize_paged_quantized_kv
+from operators.mini_flash_attention.triton.decode import paged_decode_triton
+from operators.mini_flash_attention.triton.prefill import paged_prefill_triton, varlen_prefill_triton
 
 _INT8_STORE_BACKEND = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD)
 

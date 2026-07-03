@@ -1,13 +1,6 @@
-"""动态量化入口（无 host 同步，可被 CUDA graph 捕获）。
+"""提供可由 CUDA graph 捕获的动态激活量化入口及显式后端选择。
 
-两条 scale 契约刻意不同，不要合并：
-
-    激活 scale = FP32   每次 forward 动态算，只活在显存里，不落盘
-    权重 scale = FP16   离线定好，artifact 里存的就是 FP16
-
-激活 scale 从 FP16 升到 FP32 是 Stage 3 的有意变更：旧实现 `clamp(min=1e-8)` 之后转
-FP16，而 1e-8 低于 FP16 的最小非规格数，守卫等于没写——真遇到极小激活时整行会静默变成
-NaN/Inf。`int8_gemm()` 的 epilogue 本来就把 a_scale 提升到 FP32 再用，改契约不增加分支。
+激活 scale 必须为运行时 FP32、权重 scale 为产物中的 FP16；所选后端不可用时应显式失败，不得切换后端。
 """
 
 import torch

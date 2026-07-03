@@ -1,9 +1,4 @@
-"""FP16、INT8 与 FP8 分页 KV Cache 的显存与压缩比报告（纯计算，可单测）。
-
-由 kv_layout 的物理布局纯函数直接推导每 token 字节数与实际压缩比。scale-only
-对称 INT8 与 FP8 E4M3FN 都有每 token-head 一个 FP32 缩放因子，故两档逐字节等大；
-实际压缩比必然小于「理论减半」，本报告如实计入，不写 2.0。
-"""
+"""FP16、INT8 与 FP8 分页 KV Cache 的显存与压缩比纯计算报告。scale-only INT8 与 FP8 E4M3FN 均为每 token-head 一个 FP32 scale，故两档逐字节等大且实际压缩比小于理论减半。"""
 
 from myvllm.engine.kv_layout import _kv_dims, kv_block_bytes
 

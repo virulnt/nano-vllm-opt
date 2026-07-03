@@ -1,14 +1,5 @@
-"""per-token-per-KV-head 融合量化与分页 scatter 写入。
-
-两档共用 scale-only 对称契约：payload 为 signed `torch.int8` 或
-`torch.float8_e4m3fn`，缩放页是每个 (token, kv_head) 一个 `float32`，没有零点。
-缩放页与 payload 共用 slot 与 kv_head 索引，同分配同回收。
-
-INT8 使用 round-half-up，必须与 PyTorch oracle 逐位一致；FP8 E4M3 的转换在
-Triton 与 PyTorch 中点舍入方向不同，测试改为反量化容差 + payload 一 ULP / 比例上限。
-两档都走 `div.rn.f32`，FP8 在转换前必须 clamp 到 ±finfo.max（448），否则 E4M3FN
-没有 Inf 编码、超界转换会写出 NaN 并污染整个 KV 页。
-"""
+"""per-token-per-KV-head scale-only INT8/FP8 融合量化与分页 scatter，每个 payload 按相同 slot/head 索引绑定无零点 FP32 scale。
+INT8 使用 round-half-up；FP8 E4M3FN 在转换前钳位至 ±448，避免其无 Inf 编码时写入 NaN。"""
 
 import torch
 import triton

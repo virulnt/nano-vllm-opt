@@ -1,20 +1,6 @@
-"""FP8 GEMM 的 PyTorch 实现：float64 oracle 与 ``torch._scaled_mm`` 后端。
+"""FP8 GEMM 的 PyTorch float64 oracle 与 ``torch._scaled_mm`` backend，均先累加再乘两侧 scale。
 
-用 float64 做矩阵乘：FP8 E4M3 每个值本身就是粗网格浮点数（256 个字节编码里
-253 个有限值，见 `operators/fused_quant/triton/per_token_fp8.py` 的
-``_fp8_grid``），转 float64 是精确转换（没有精度损失，float64 的 52 位尾数远超
-FP8 的 3 位）。累加量级上限 ``448²·9728 ≈ 1.95e9``（Qwen3-4B 最大 K），float64
-对这个量级的求和误差在 1e-8 相对量级，远小于 FP8/BF16 输出需要的对拍容差。
-
-两个入口都先精确累加，**再**乘两侧 scale——顺序必须与 backend 一致，否则会把正确
-实现判成错的。
-
-``torch._scaled_mm`` 的 cuBLASLt 约束（实测钉死）：A 必须行主序、B 必须
-列主序；``b: [N, K]`` 的 ``b.t()`` 是零拷贝的 ``[K, N]`` 列主序。逐行 ``scale_a``
-和逐列 ``scale_b`` 必须为 ``[M, 1]`` / ``[1, N]``。调用固定启用
-``use_fast_accum=True``；这是 FP8 原生主循环的执行策略，不改变输入、scale 或输出 ABI。
-本机 torch 2.10.0+cu128、sm_89 下，逐行/列缩放配合 fp16 输出会静默产生错误结果，故
-该入口只接受 bf16；K、N 也必须整除 16。所有这些条件都显式报错，绝不回退到另一 backend。
+``torch._scaled_mm`` 要求 A 行主序、``b.t()`` 列主序、scale 为 ``[M, 1]``/``[1, N]``、BF16 输出且 K、N 为 16 的倍数；不满足时显式报错且不回退。
 """
 
 from __future__ import annotations

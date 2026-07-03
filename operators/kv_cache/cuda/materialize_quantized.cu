@@ -1,8 +1,6 @@
-// 量化分页 KV materialization 的 CUDA correctness baseline.
-//
-// K/V_out[row,t,h,d] = payload[table[row],t,h,d] * scale[table[row],t,h]. 一维 grid
-// 覆盖输出, 线程在寄存器完成回读. -1 padding 映射物理块 0, 与 Triton 对拍语义一致.
-// 这是不复用 scale, 不融合 attention 的 V1, 只服务 benchmark/correctness.
+// 将 scale-only 量化分页 KV 物化为连续 FP16/BF16 K/V，用于独立检查 block-table 回读。
+// 一维 grid 每线程处理一个输出 [row, token, kv_head, head_dim] 元素；payload 与 FP32 scale 按同一物理页索引，-1 映射页 0。
+// 在寄存器以 FP32 反量化；仅接受同卡连续 INT8/E4M3FN payload、FP32 scale、INT32 table 与 FP16/BF16 输出，其余输入显式拒绝。
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -66,7 +64,7 @@ void launch_materialize_payload(const at::Tensor &k_cache, const at::Tensor &v_c
 }
 }  // namespace
 
-/// \brief Materialize int8/E4M3FN paged payload plus FP32 scales to contiguous fp16/bf16 blocks.
+/// \brief 将 int8/E4M3FN 分页 payload 与 FP32 scale 物化为连续的 fp16/bf16 block。
 std::tuple<at::Tensor, at::Tensor> materialize_quantized_cuda(const at::Tensor &k_cache, const at::Tensor &v_cache,
                                                               const at::Tensor &ks, const at::Tensor &vs,
                                                               const at::Tensor &table, at::ScalarType out_dtype) {

@@ -1,5 +1,8 @@
 #pragma once
 
+// producer-fused INT8/FP8 量化共用的归约、对齐和量化 helper。
+// 仅供本目录融合 kernel 复用；调用方须满足 block 全员到达归约及向量化对齐契约。
+
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <float.h>

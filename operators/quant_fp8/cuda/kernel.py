@@ -1,9 +1,6 @@
-"""FP8 E4M3 原生 CUDA GEMM backend 的加载与 Python 接口。
+"""FP8 E4M3 原生 CUDA GEMM backend 的加载与 Python 接口，以 ``__nv_fp8_e4m3`` 解码 payload 并在 kernel 内完成 FP32 累加及逐行/逐通道反量化。
 
-这个 backend 用 CUDA 的 ``__nv_fp8_e4m3`` 解码 PyTorch 的
-``torch.float8_e4m3fn`` payload，在同一 kernel 里完成 FP32 累加和逐行/逐通道
-反量化。它是显式的 correctness/benchmark 对照，不参与 ``auto_probe``，因此
-extension 不可用时会直接报错，绝不切换到 Triton 或 ``torch._scaled_mm``。
+Extension 或 CUDA FP8 支持不可用时显式报错，绝不回退到 Triton 或 ``torch._scaled_mm``。
 """
 
 from __future__ import annotations

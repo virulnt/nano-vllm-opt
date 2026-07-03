@@ -1,17 +1,7 @@
-// scale-only FP8 E4M3FN KV 融合量化与分页 scatter 写入。
-//
-// 这是本仓的原生 CUDA 实现；它与 PyTorch/Triton oracle 只共享量化契约，不复用其 kernel。
-// 仅服务显式选择的 CUDA backend：不支持的 device、dtype、shape、layout 或量化常量由
-// TORCH_CHECK 拒绝，绝不切换到另一 backend。
-//
-// grid=(tokens,kv_heads)。head_dim 是 64 的倍数时，一个 32-thread warp 负责一个
-// (token, kv_head)，每 lane 连续认领 head_dim/32 个元素；输入与 FP8 payload 的访问宽度
-// 由 lane_vector.cuh 按运行期实际地址对齐自选（1~16 byte），不按元素数推断。absmax 与
-// 可选 sumsq 归约仅用 warp shuffle，没有 shared scratch 或 __syncthreads。其余形状
-// （包括 head_dim=17）走同数学语义的 128-thread scalar 分支以覆盖尾元素，并非 backend
-// fallback。缩放页与 payload 使用同一 (slot,head) 索引；含 NaN/Inf 的向量统一写
-// scale=1、payload=0，score 条目贡献为零，避免污染驱逐排序。launch 异步使用调用方当前
-// CUDA stream；extension 构建后支持 CUDA graph capture。
+// 在显式 CUDA backend 上将 K/V 融合量化为 scale-only FP8 E4M3FN 并 scatter 到分页 payload。
+// grid=(tokens, kv_heads)：可均分且对齐时一个 warp 处理一个 (token, kv_head)，否则 128-thread scalar 路径覆盖尾元素；scale 与 payload 共用 (slot, head)。
+// 两路径遵循同一量化契约，NaN/Inf 向量写 scale=1、payload=0 且 score 贡献为零。
+// 仅接受校验过的 CUDA device、dtype、shape、layout 与量化常量；不支持的配置 TORCH_CHECK 拒绝，不切换 backend。
 
 #include "lane_vector.cuh"
 #include "reduce.cuh"
@@ -57,15 +47,13 @@ __global__ void store_fp8_warp_kernel(const scalar_t *__restrict__ key, const sc
     alignas(16) scalar_t k_values[kFp8MaxPerWarpLane], v_values[kFp8MaxPerWarpLane];
     copy_lane_vector<scalar_t>(k_values, k_row + offset, count);
     copy_lane_vector<scalar_t>(v_values, v_row + offset, count);
-    float k_amax = 0.f, v_amax = 0.f, k_sumsq = 0.f, v_sumsq = 0.f;
+    float k_amax = 0.f, v_amax = 0.f;
 #pragma unroll
     for (int i = 0; i < kFp8MaxPerWarpLane; ++i) {
         if (i < count) {
             const float k = static_cast<float>(k_values[i]), v = static_cast<float>(v_values[i]);
             k_amax = isfinite(k) ? fmaxf(k_amax, fabsf(k)) : HUGE_VALF;
             v_amax = isfinite(v) ? fmaxf(v_amax, fabsf(v)) : HUGE_VALF;
-            k_sumsq += k * k;
-            v_sumsq += v * v;
         }
     }
     k_amax = warp_reduce(k_amax, MaxOp{});
@@ -76,8 +64,9 @@ __global__ void store_fp8_warp_kernel(const scalar_t *__restrict__ key, const sc
     if (has_score) {
         float score = 0.0f;
         if (!k_invalid && !v_invalid) {
-            k_sumsq = 0.0f;
-            v_sumsq = 0.0f;
+            // 分数用按 absmax 归一后的 rms，不是原始 sumsq：见 reduce.cuh::score_ratio。
+            float k_sumsq = 0.0f;
+            float v_sumsq = 0.0f;
 #pragma unroll
             for (int i = 0; i < kFp8MaxPerWarpLane; ++i) {
                 if (i < count) {
@@ -138,7 +127,7 @@ __global__ void store_fp8_scalar_kernel(const scalar_t *__restrict__ key, const 
     const scalar_t *k_row = key + int64_t(token) * stride_kt + int64_t(head) * stride_kh;
     const scalar_t *v_row = value + int64_t(token) * stride_vt + int64_t(head) * stride_vh;
     float k_values[kFp8MaxPerThread], v_values[kFp8MaxPerThread];
-    float k_amax = 0.f, v_amax = 0.f, k_sumsq = 0.f, v_sumsq = 0.f;
+    float k_amax = 0.f, v_amax = 0.f;
     int count = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < head_dim; d += kFp8Threads) {
@@ -147,8 +136,6 @@ __global__ void store_fp8_scalar_kernel(const scalar_t *__restrict__ key, const 
         v_values[count++] = v;
         k_amax = isfinite(k) ? fmaxf(k_amax, fabsf(k)) : HUGE_VALF;
         v_amax = isfinite(v) ? fmaxf(v_amax, fabsf(v)) : HUGE_VALF;
-        k_sumsq += k * k;
-        v_sumsq += v * v;
     }
     k_amax = block_reduce(k_amax, 0.f, scratch, MaxOp{});
     v_amax = block_reduce(v_amax, 0.f, scratch, MaxOp{});
@@ -158,8 +145,9 @@ __global__ void store_fp8_scalar_kernel(const scalar_t *__restrict__ key, const 
     if (has_score) {
         float score = 0.0f;
         if (!k_invalid && !v_invalid) {
-            k_sumsq = 0.0f;
-            v_sumsq = 0.0f;
+            // 分数用按 absmax 归一后的 rms，不是原始 sumsq：见 reduce.cuh::score_ratio。
+            float k_sumsq = 0.0f;
+            float v_sumsq = 0.0f;
 #pragma unroll
             for (int i = 0; i < kFp8MaxPerThread; ++i) {
                 if (i < count) {

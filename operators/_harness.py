@@ -1,10 +1,6 @@
-"""operator-local correctness 入口的公共骨架。
+"""独立算子 correctness CLI 的公共报告与退出码骨架。
 
-收集独立 backend 对拍结果、按 backend 分组打印并决定退出码。`tests/` 下的 pytest
-仍是仓库门禁；此模块只让单个算子可以脱离引擎运行其正确性对拍。
-
-缺 GPU 或缺 CUDA extension 不算通过。跳过会被单独计数并让 `Report.summary()` 返回非零，
-除非调用方显式传入 `--allow-skip`。
+GPU 或 extension 缺失默认不算通过，除非调用方显式传入 ``--allow-skip``。
 """
 
 from __future__ import annotations

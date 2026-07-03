@@ -1,19 +1,6 @@
-"""producer-fused FP8 quantization 的独立 PyTorch oracle。
+"""Producer-fused FP8 E4M3 量化的独立 PyTorch 公式 oracle，不复用其他 oracle 或 kernel 符号。
 
-量化网格用 FP8 E4M3 契约（`per_token_fp8.py` 模块 docstring 记录的 448 上限、
-cast 不自动饱和、NaN/Inf 策略）。独立重写量化公式，不 import `per_token_fp8.py`
-的 oracle 或 kernel 侧任何符号，延续 oracle 独立性纪律（`.claude/rules/kernels.md`）。
-
-必须逐字复刻的数值步骤（顺序会改变最后一位）：
-
-1. residual add 与 RMSNorm 全在 FP32 下算；
-2. ``(normalized * weight)`` 先转回模型 dtype再参与量化——这次舍入属于生产 opmath
-   契约的一部分；
-3. absmax 从转回 dtype 之后的值取，且忽略 NaN（nanmax 语义，与 kernel 侧 ``tl.max``
-   天然忽略 NaN 对齐）；
-4. ``scale = absmax / 448``，全零行取 ``scale = 1.0``（不是 eps，避免下溢）；
-5. ±Inf 元素饱和到 ±448（FP8 E4M3 没有 inf 编码），NaN 元素原样透传（原生支持 NaN
-   编码）——两条都用独立 ``torch.where`` 显式处理，不依赖除法/乘法自然产生的值。
+Residual add 与 RMSNorm 在 FP32 计算，输出先舍回模型 dtype 后按忽略 NaN 的 absmax/448 缩放；零行取 1.0、NaN 保留且 ±Inf 饱和到 ±448。
 """
 
 from __future__ import annotations

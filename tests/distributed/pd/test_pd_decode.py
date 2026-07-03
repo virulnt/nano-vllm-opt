@@ -1,4 +1,5 @@
 import os
+
 import pytest
 
 pytestmark = pytest.mark.gpu
@@ -7,11 +8,12 @@ MODEL = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
 
 
 def test_decode_emits_first_token_then_generates():
-    from myvllm.config import Config
-    from myvllm.sampling_params import SamplingParams
-    from myvllm.engine.sequence import Sequence
-    from myvllm.engine.pd_engine import DecodeWorker, KVMeta, extract_kv
     from transformers import AutoTokenizer
+
+    from myvllm.config import Config
+    from myvllm.engine.pd_engine import DecodeWorker, KVMeta, extract_kv
+    from myvllm.engine.sequence import Sequence
+    from myvllm.sampling_params import SamplingParams
 
     config = Config(MODEL, enforce_eager=True, tensor_parallel_size=1, gpu_memory_utilization=0.35)
     tok = AutoTokenizer.from_pretrained(MODEL)

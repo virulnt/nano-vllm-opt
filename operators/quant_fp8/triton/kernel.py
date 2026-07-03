@@ -1,12 +1,6 @@
-"""FP8 E4M3 GEMM 的 Triton epilogue 后端。
+"""FP8 E4M3 GEMM 的 Triton epilogue backend：``a`` 为 ``[M, K]``，``b`` 保持 ``[N, K]`` 并按 ``[K, N]`` 索引，以 FP32 累加 ``a @ b.T`` 而不物理转置。
 
-``a`` 采用 ``[M, K]``，``b`` 保持 ``nn.Linear`` 的 ``[N, K]`` 布局；kernel 以
-stride 将 ``b`` 索引为 ``[K, N]``，避免物理转置。``tl.dot`` 对 FP8 输入以 FP32
-累加，缩放因子只在 epilogue 相乘：``Y[i,j] = sum_k(qA*qW) * sA[i] * sW[j]``。
-
-该实现固定消费 compressed-tensors 的 per-token activation 与 per-channel weight
-scale；不接受 per-block 格式。它不复用或宣称适用 Hopper/WGMMA 的实现结论；数值
-正确性以容差而非逐位相等判定。
+只接受 compressed-tensors 的 per-token activation 与 per-channel weight scale，并在 epilogue 相乘；不接受 per-block 格式。
 """
 
 import torch
@@ -70,7 +64,7 @@ def _fp8_gemm_kernel(
     a_scale = tl.load(As_ptr + offs_m, mask=offs_m < M, other=0.0)
     b_scale = tl.load(Bs_ptr + offs_n, mask=offs_n < N, other=0.0)
     c = acc * a_scale[:, None] * b_scale[None, :]
-    c = c.to(C_ptr.dtype.element_ty)  # 跟随输出 tensor dtype（fp16 / bf16）
+    c = c.to(C_ptr.dtype.element_ty)
     c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     tl.store(c_ptrs, c, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 

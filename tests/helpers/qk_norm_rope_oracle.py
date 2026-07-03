@@ -1,9 +1,4 @@
-"""Qwen3 decode Q/K RMSNorm + NeoX RoPE 的独立 PyTorch oracle。
-
-该模块只写直接 FP32 公式，不导入生产 RMSNorm、RoPE 或 KV kernel。生产
-Torch 2.10/Inductor 基线把 RMSNorm 的归一、weight 乘法融合后一次舍回模型 dtype；
-RoPE 再在 FP32 中计算并第二次舍回。源码 eager 在 weight 前多一次 cast，不是生产口径。
-"""
+"""Qwen3 decode Q/K RMSNorm 与 NeoX RoPE 的独立 PyTorch oracle，不导入生产 RMSNorm、RoPE 或 KV kernel。oracle 按 FP32 公式和生产路径的两次模型 dtype 舍回建模，不能以 eager 的额外 cast 作为基线。"""
 
 from __future__ import annotations
 

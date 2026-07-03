@@ -1,14 +1,14 @@
 import torch
-from torch import nn
 import torch.distributed as dist
+from torch import nn
 from transformers import LlamaConfig
 
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.attention import Attention
+from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from myvllm.layers.layernorm import RMSNorm
-from myvllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
+from myvllm.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 from myvllm.layers.rotary_embedding import get_rope
-from myvllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 
 
 class LlamaAttention(nn.Module):
@@ -79,7 +79,6 @@ class LlamaAttention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        # Llama 3.2 与 Qwen3 不同：注意力里没有 q_norm / k_norm。
         q, k = self.rotary_emb(positions, q, k)
         o = self.attn(q, k, v)
         output = self.o_proj(o.flatten(1, -1))

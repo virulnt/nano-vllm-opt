@@ -12,6 +12,6 @@ model: haiku
 跨文件设计取舍的部分，停止并报告，交回主 session，不代为决策。
 
 不删除断言、`Config.__post_init__` 校验、异常检查或数据完整性保护；不引入 silent
-fallback；不改动 `results/` 中的实测数值或结论，不手改生成的 `openwiki/` 页面；不新增第三方依赖；
+fallback；不改动 `docs/optimization-report.md` 中的实测数值或结论，不手改生成的 `openwiki/` 页面；不新增第三方依赖；
 不执行改写 Git 历史或暂存区的命令；不提交、不推送。不得与其他 session 并发写同一
 workspace；发现当前 working copy 有来源不明的修改时停止并报告，不在其上继续编辑。

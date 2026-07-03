@@ -1,24 +1,16 @@
-"""坑2 验证：TP row-parallel 下 W8A8 的 per-rank 独立量化 + fp16 求和，
-数学上等价于全量 fp16（在量化误差内），无需跨 rank 协调 scale。
-
-单卡起不了 tp>1（model_runner 会 set_device(rank=1) 失败），故单进程模拟：
-沿 K(输入维) 切 tp 份，每份用自己的 per-token/per-channel scale 独立 int8_gemm，
-出 fp16 部分积再相加 —— 这正是 RowParallelLinear.forward 在 tp>1 下做的事
-（int8_gemm 出 fp16 -> dist.all_reduce 求和）。
-运行: pytest tests/test_tp_quant_equivalence.py (需 CUDA)
-"""
+"""TP row-parallel W8A8 的各 rank 独立量化、FP16 部分积求和应在量化误差内等价于全量 FP16。测试在单进程沿输入维模拟分片，避免单卡无法启动多 rank 的设备设置路径。"""
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import pytest
 import torch
 import torch.nn.functional as F
-import pytest
 
+from myvllm.layers.quant import quant_per_channel, quant_per_token
 from operators.gemm.triton import int8_gemm
-from myvllm.layers.quant import quant_per_token, quant_per_channel
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
 # 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。

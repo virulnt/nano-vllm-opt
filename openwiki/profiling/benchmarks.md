@@ -6,16 +6,16 @@ tags: [profiling, benchmark, latency, throughput, memory]
 openwiki:
   roles: [operations, testing, workflow]
   change_kinds: [performance, measurement]
-  source_paths: [tests/benchmarks/bench_serving.py, tests/benchmarks/kv_engine_scan.py, tests/benchmarks/eviction_matrix.py, tests/benchmarks/decode_qkv_fusion.py, tests/benchmarks/steploop.py, tests/benchmarks/protocol.py, tests/benchmarks/subprocess_quant.py]
+  source_paths: [docs/optimization-report.md, tests/benchmarks/bench_serving.py, tests/benchmarks/kv_engine_scan.py, tests/benchmarks/eviction_matrix.py, tests/benchmarks/decode_qkv_fusion.py, tests/benchmarks/steploop.py, tests/benchmarks/protocol.py, tests/benchmarks/subprocess_quant.py]
   symbols: [run_with_latency, RunLatency, op_serving_cell, op_kv_tier_scan, op_eviction_matrix, write_result_document, RunManifest, WorkerRequest]
   test_paths: [tests/benchmarks/bench_serving.py, tests/benchmarks/kv_engine_scan.py, tests/benchmarks/eviction_matrix.py, tests/benchmarks/decode_qkv_fusion.py, tests/benchmarks/protocol.py, tests/benchmarks/steploop.py]
   invariants: [算子微基准不能直接外推为端到端收益。, 正式结果必须带运行身份和数据指纹并由端到端测量确认。, TTFT 和 TPOT 属于请求或引擎层观测，不是单 kernel 指标。]
-  validation_commands: [uv run pytest tests -q]
+  validation_commands: [uv run pytest tests/benchmarks/test_bench_serving_ablation.py tests/benchmarks/test_quality_eval.py -q]
 ---
 
 # 算子、引擎与端到端性能分析
 
-性能分析必须沿 **算子 → 引擎 → 端到端** 三层闭环。算子本地 `operators/*/test.py`（含计时报告）、`tests/benchmarks/` 与 `results/` 的职责不同：前两者生成局部或当前工作树证据，`results/` 保存已完成实验的报告快照。任何“更快”“更省显存”的公开结论都必须指向 `results/` 中具有明确环境和路径边界的实测，不能从微基准、正确性测试或容量公式直接推出。
+性能分析必须沿 **算子 → 引擎 → 端到端** 三层闭环。算子本地 `operators/*/test.py`（含计时报告）与 `tests/benchmarks/` 生成局部或当前工作树证据；外部可引用的历史数值、实验条件与结论边界集中在 `docs/optimization-report.md`。任何“更快”“更省显存”的公开结论都必须回到该报告中具有明确环境和路径边界的实测，不能从微基准、正确性测试或容量公式直接推出。
 
 ```mermaid
 flowchart LR
@@ -53,7 +53,7 @@ W8A8 eager 基准必须先由 `warmup_shapes()` 覆盖实际 prefill M 和 `1..b
 
 `tests/benchmarks/protocol.py` 的 `write_result_document()` 将结果与同名 `.manifest.json` 成对原子写入。`RunManifest` 要求正式结果能回答 revision、GPU、驱动、Torch/Triton/CUDA 版本、seed、数据指纹、命令、warmup/repeats 和配置；缺字段的运行会降级为探索性结果。Markdown 报告应从结构化结果生成，而不是手工改数字。
 
-历史报告位于 `results/`，每份只在自身声明的模型、硬件、backend、样本和 revision 下成立。当前工作树虽然保留了可执行 benchmark 工具，但历史原始产物未必仍在，因此“工具可运行”不等于“历史数字可原样重现”。性能改动发布前还必须通过[质量评测门禁](evaluation.md)。
+`docs/optimization-report.md` 是外部工程文档中唯一的历史数值锚点，每个数字只在其声明的模型、硬件、backend、样本和 revision 条件下成立。当前工具可运行不等于历史数字可原样重现。性能改动发布前还必须通过[质量评测门禁](evaluation.md)。
 
 ## 变更导航与最小验证
 
@@ -61,11 +61,11 @@ W8A8 eager 基准必须先由 `warmup_shapes()` 覆盖实际 prefill M 和 `1..b
 - 改端到端 serving 指标或并发格：从 `op_serving_cell()`、`_ServingProbe`、`format_serving_table()` 开始；实现位于 `bench_serving.py`。
 - 改 KV 引擎归因：三档 KV 读写扫描从 `op_kv_tier_scan()`、`TIERS` 与 `warmup_shapes()` 开始；驱逐比较从 `op_eviction_matrix()`、`MODES` 与 `_BlockUsageProbe` 开始。两者通过 `subprocess_quant.WorkerRequest` 显式分派，原因是一个进程只能构建一个引擎实例。
 - 改 Q/K 融合基准：从 `decode_qkv_fusion.make_baseline_case()` 与其生产 baseline/融合路径开始；其固定 Qwen3-4B 几何和量化误差阈值只适用于该基准。
-- 改结果 schema 或正式身份：从 `write_result_document()`、`RunManifest` 开始；不要手改派生 Markdown。
+- 改结果 schema 或正式身份：从 `write_result_document()`、`RunManifest` 开始；不要手改派生 Markdown。更新外部可引用结论时，以 `docs/optimization-report.md` 为唯一报告页。
 
 ```bash
-# 静态/CPU 回归：本次精简后 benchmarks 没有独立 test_*.py；运行全套测试以覆盖现存测试资产
-uv run pytest tests -q
+# 静态/CPU 回归：先验证 serving 判读、质量协议与样本解析
+uv run pytest tests/benchmarks/test_bench_serving_ablation.py tests/benchmarks/test_quality_eval.py -q
 
 # 条件性 GPU/模型：先查看保留旗舰入口的参数，再显式给出结果路径
 uv run python -m tests.benchmarks.bench_serving --help
@@ -74,4 +74,4 @@ uv run python -m tests.benchmarks.eviction_matrix --help
 uv run python -m tests.benchmarks.decode_qkv_fusion --help
 ```
 
-不要默认执行模型、GPU、长上下文或多进程实验：这些旗舰入口不是普通单元测试。只有当性能声明跨越相应层级时，才运行对应的算子基准、引擎归因格和端到端确认，并把结构化结果及 manifest 纳入 `results/`。
+不要默认执行模型、GPU、长上下文或多进程实验：这些旗舰入口不是普通单元测试。只有当性能声明跨越相应层级时，才运行对应的算子基准、引擎归因格和端到端确认，并将结构化结果、manifest 与更新后的结论同步到 `docs/optimization-report.md`。

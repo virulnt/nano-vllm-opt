@@ -1,23 +1,6 @@
-"""KV Cache 量化模式的唯一事实源。
+"""定义 KV Cache dtype 的规范名、执行枚举与 payload 契约。
 
-`kvcache_dtype` 是引擎的输入字符串，`KVQuantMode` 是执行路径的枚举。全仓的量化路径
-分派一律经这里的枚举，**不得**在别处写 `kvcache_dtype == "int8"` 或
-`kvcache_dtype.startswith("fp8")` 这类字符串判断——多处字符串比较是"新增一档量化就
-漏改一处"的经典来源，而漏改的表现是静默走错路径，不是报错。
-
-命名与兼容：正式名是 `fp16` / `int8_per_token_head` / `fp8_per_token_head`；
-`int8` 保留为 `int8_per_token_head` 的**输入别名**，由 `normalize_kvcache_dtype`
-在 `Config.__post_init__` 里就地规范化。保留别名是为了兼容既有调用方；别名只做名字
-规范化，不改变任何执行路径，因此不属于禁止的静默 fallback。
-
-枚举取整数值而非字符串值：写侧 kernel 以整数 constexpr 做编译期特化，constexpr 需要整数。
-
-8-bit 两档共用的只是**存储契约**：payload 加一个 per-token-per-KV-head 的单个 FP32
-缩放因子、不存零点、缩放页与 payload 同生命周期。数学上两档不同，不得笼统称
-「都是对称整数量化」：INT8 是对称均匀整数量化，绝对分辨率 `absmax/127`；FP8 是
-缩放后的 E4M3FN 浮点表示，相对精度约 `2^-4`，且 E4M3 没有 Inf 编码，转换前必须
-显式钳位。契约本身的数学在 `operators/kv_cache/`，本模块只负责"哪个模式对应哪种
-payload dtype 与量化边界"。
+INT8/FP8 都是每 token、每 KV head 一个 FP32 scale 且无零点，scale 页必须与 payload 同生命周期；未知名称显式报错，``int8`` 仅规范化为兼容别名。
 """
 
 from enum import Enum

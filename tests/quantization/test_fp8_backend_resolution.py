@@ -1,7 +1,4 @@
-"""`myvllm/quant/backend.py` 的 FP8 GEMM 后端解析与 auto_probe 选路。
-
-对应 `.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` Commit 4。
-"""
+"""`myvllm/quant/backend.py` 的 FP8 GEMM backend 解析与 auto-probe 选路测试。"""
 
 import json
 from pathlib import Path

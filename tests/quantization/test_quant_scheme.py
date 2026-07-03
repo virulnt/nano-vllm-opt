@@ -1,7 +1,4 @@
-"""QuantScheme 数据类与执行方案匹配器（myvllm/quant/scheme.py）。
-
-见 .superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md §3 §7。
-"""
+"""QuantScheme 数据类与执行方案匹配器测试。"""
 
 import ast
 from pathlib import Path

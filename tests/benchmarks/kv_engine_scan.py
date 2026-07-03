@@ -1,26 +1,4 @@
-"""引擎级 KV 三档扫描：固定 W8A8 权重，只改 KV Cache 的读写方式。
-
-三档（权重、调度、采样全部相同，唯一变量是 KV）：
-    甲 fp16    —— `kvcache_dtype="fp16"`，量化前的原始成本；
-    乙 dequant —— `kvcache_dtype="int8"` + 注入 `DequantInt8KVBackend`，
-                  写侧与丙完全一致，读侧先物化临时 FP16 KV；
-    丙 fused   —— `kvcache_dtype="int8"`，正式路径的融合核。
-
-两张表：
-- **斜率表**（`--mode slope`）：batch × 上下文长度的逐 token 延迟，
-  回答「INT8 KV 是否压平长上下文的逐 token 延迟增长」；
-- **并发表**（`--mode concurrency`）：同一显存预算下各档的 KV 池能装下多少条
-  该长度的序列，以及跑满时的总吞吐——把「每 token 74.25 KB 对 144 KB」换算成
-  批容量优势。
-
-全档 **eager**：乙档每次读都要新分配临时 FP16 KV，与 CUDA graph 的静态显存假设
-不合；三档同时用 eager 才是公平对照（launch 开销对三档一致）。故本表的绝对延迟
-高于 graph 下的部署值，档间比值才是结论。
-
-
-测试入口：
-    uv run pytest tests/benchmarks -q
-"""
+"""引擎级 FP16、读侧物化 FP16 的 INT8 与融合 INT8 KV 三档对照，写侧和其余执行条件保持一致。三档均使用 eager，因物化临时 KV 与 CUDA graph 的静态显存假设不兼容。"""
 
 import argparse
 import json

@@ -1,14 +1,5 @@
-"""FP16/BF16 分页 KV scatter 写入。
-
-一个 Triton program 对应一个逻辑 token：输入 K/V 的逻辑 shape 为
-``(tokens, kv_heads, head_dim)``，wrapper 将连续的 ``(kv_heads, head_dim)`` 行展平为
-``D = kv_heads * head_dim``。``slot_mapping[token]`` 给出 payload 的线性物理槽位；-1 是
-padding，必须不写任何 cache。cache 行与输入行均要求 ``D`` 连续，因此 kernel 不需要尾块
-mask；``D`` 是正的编译期常量，且必须与两侧行宽相等。
-
-本核只原地修改模型 dtype 的 K/V payload，不分配 scale 页；score 驱逐开启时，
-第二个 kernel 在同一量化前 K/V 上写入独立 FP32 token-head 分数页。调用方负责
-block 所有权与 slot_mapping 的物理寻址。"""
+"""FP16/BF16 分页 KV scatter：每个 Triton program 写入一个逻辑 token 的连续 ``D = kv_heads * head_dim`` 行。
+``slot_mapping[token] == -1`` 不写 cache；本核只修改 payload，不分配 scale 页或管理 block 所有权。"""
 
 import torch
 import triton

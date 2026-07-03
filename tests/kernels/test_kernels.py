@@ -1,13 +1,4 @@
-"""Triton attention kernel 数值正确性测试。
-
-运行方式: python tests/test_kernels.py  (或 pytest tests/test_kernels.py)
-
-对照基准:
-- dense 版:   PyTorch 参考实现
-- 分页版:     PyTorch gather 参考（flash_attn 可用时追加对照;乱序块表 + 不等长 batch）
-
-flash-attn 仅作对照组:未安装时对照断言自动跳过,PyTorch 参考断言始终执行。
-"""
+"""Triton attention kernel 数值正确性测试，分别对照 dense PyTorch 与分页 gather PyTorch reference。flash-attn 仅作可选对照，缺失时 PyTorch 断言仍必须执行。"""
 
 import sys
 from pathlib import Path
@@ -105,7 +96,6 @@ def test_paged_kernels():
             q, k_cache, v_cache, bt, ctx_lens = _make_paged_case(lens, nq, nkv, hd, dtype)
             tag = f"{str(dtype).split('.')[-1]}/lens={lens}/hd{hd}"
             tol = 8e-3 if dtype == torch.float16 else 4e-2
-            # PyTorch 主参考：逐序列 gather 后跑 dense 参考实现
             ref_rows = []
             for i, (k_seq, v_seq) in enumerate(_gather_paged_kv(k_cache, v_cache, bt, lens)):
                 ref_rows.append(decode_attention_ref(q[i : i + 1].unsqueeze(1), k_seq[None], v_seq[None]).squeeze(1))
@@ -129,6 +119,7 @@ def test_paged_kernels():
 def test_reference_prefill():
     """参考实现自检：无缓存时与 SDPA causal 等价；带 cached prefix 时与显式 mask 等价。"""
     import torch.nn.functional as F
+
     from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
     print("== varlen_attention_ref vs SDPA ==")

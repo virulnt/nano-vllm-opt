@@ -1,10 +1,6 @@
-"""Ada SM89 的 C++ CuTe INT8 GEMM backend。
+"""SM80+ C++ CuTe INT8 GEMM backend，使用 ``SM80_16x8x32_S32S8S8S32_TN`` IMMA 在 INT32 累加后于 epilogue 乘 FP32 per-token/per-channel scale。
 
-该 backend 直接使用 CuTe ``SM80_16x8x32_S32S8S8S32_TN`` IMMA 原语，先在 int32
-精确累加，再在同一 kernel 的 epilogue 乘 per-token/per-channel FP32 scale。它不是
-CUTLASS collective wrapper，不参与引擎 dispatch，也不会回退到其他 backend。
-
-v1 固定 CTA 为 ``64x64x64``，故 M、N、K 必须是 64 的整数倍；不满足时显式报错。
+固定 ``64x64x64`` CTA，M、N、K 必须为 64 的倍数；不满足时显式报错且不回退到其他 backend。
 """
 
 from __future__ import annotations

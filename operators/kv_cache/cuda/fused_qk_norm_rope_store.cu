@@ -1,10 +1,6 @@
-// Qwen3-4B decode-only Q/K RMSNorm + NeoX RoPE + INT8/FP8 KV 分页写入融合核。
-//
-// 首版只接受 sm_89、tp=1、Hq/Hkv/D=32/8/128、block_size=16、无 bias 的
-// FP16/BF16 QKV。grid 每 token 5 个 CTA，每 CTA 8 个 warp；logical head 0..31
-// 处理 Q，32..39 同时处理对应 K/V。Q 原地写回 qkv 前 4096 列，K/V projection
-// 段只读；slot=-1 仅屏蔽 cache/scale 写入，不影响 Q。量化常量由 Python 共享契约
-// 传入，不在本文件复制逻辑区间。launch 使用调用方当前 stream，可 CUDA graph capture。
+// Qwen3-4B decode 融合 Q/K RMSNorm、NeoX RoPE 与 scale-only INT8/FP8 分页 KV 写入。
+// 每 token 5 个 CTA、每 CTA 8 个 warp：logical head 0..31 原地写回 Q，32..39 写对应 K/V；slot=-1 仅跳过 KV 与 scale。
+// FP32 归约和 Python 传入的量化边界决定数值口径；仅接受 sm_89、tp=1、32/8/128 head 配置、block_size=16、无 bias 的 FP16/BF16 QKV。
 
 #include "reduce.cuh"
 

@@ -1,20 +1,4 @@
-"""独立算子实现与多 backend 对照入口。
+"""Attention、量化、GEMM 与 KV cache 算子的实现及多 backend 对照入口；`myvllm/` 仅负责引擎接线。
 
-`operators/` 是 attention、producer-fused quantization、通用 per-token 量化、W8A8
-INT8 GEMM 与 KV cache store/dequant 的**唯一实现事实源**；`myvllm/` 只负责引擎接线
-（调度、KV 生命周期、层组装）。这样拆分是为了让每个算子都能脱离引擎单独对拍和测速——
-`operators/*/test.py` 证明算法本身正确，`tests/` 证明引擎确实走到了这条路径，
-两者职责不重叠。
-
-W4A16 的唯一 Triton 生产实现固定在 `myvllm/layers/w4a16_triton.py`，不属于本包的
-多后端算子族。
-
-`operators/kv_cache/` 的 CUDA backend（含 `PagedEviction` 依赖的 `score_sum` 统计）与
-`operators/mini_flash_attention/cuda/` 的原生 CUDA 融合量化 decode（INT8 的
-`paged_decode_quantized*` 与 FP8 的 `paged_decode_fp8*` 均派发到共享 warp 协作实现，
-含单核 + split-K + LSE 归并）都已实现；INT8/FP8 的分页 prefill 均已接入
-correctness-first CUDA kernel，尚无性能结论。
-
-各算子族只暴露其 backend 子包；实现入口与适用边界由对应 backend 的模块 docstring、
-独立测试和 benchmark 说明。
+W4A16 的生产 Triton 实现在 `myvllm/layers/w4a16_triton.py`，不属于本包的多 backend 算子族。
 """

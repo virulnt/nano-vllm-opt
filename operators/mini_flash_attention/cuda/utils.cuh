@@ -1,3 +1,5 @@
+// 本地 CuTe attention 模板共用的 warp XOR 归约辅助函数，不承载上游 kernel 或调度逻辑。
+// 每个调用者在单个 warp 内映射并同步；不支持跨 warp/CTA 归约。
 #pragma once
 
 #include <cuda_runtime.h>

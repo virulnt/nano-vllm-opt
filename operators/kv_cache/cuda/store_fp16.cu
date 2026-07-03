@@ -1,8 +1,7 @@
-// FP16/BF16 分页 KV scatter 与可选 PagedEviction 分数页。
-//
-// payload 仍由每 token 一个 CTA 写入；启用 score_sum 时，第二张 grid 以一个 CTA 对应
-// 一个 (token, KV head)，在量化前 K/V 上做 FP32 归约。分数页与 payload 共用物理
-// slot/head 索引；layer 0 覆盖复用槽，后续层饱和原子累加。padding 在两种写入前退出。
+// 将原精度 FP16/BF16 K/V scatter 到分页 payload，并可更新 PagedEviction FP32 分数页。
+// payload grid 每 CTA 写一个 token 的连续 [kv_heads, head_dim] 行；score grid 每 CTA 归约一个 (token, kv_head)，共用 slot/head 索引。
+// 分数以 FP32 归约，layer 0 覆盖、后续层饱和累加，slot=-1 不写任何页。
+// 仅接受同卡 FP16/BF16、指定连续 payload/score layout 与 INT32 slot mapping；不支持的输入显式拒绝。
 
 #include "reduce.cuh"
 

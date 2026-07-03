@@ -1,19 +1,5 @@
-"""attention 的独立 PyTorch oracle。
-
-这些实现是 Triton / CUDA backend 的**判据**，不是它们的简化版：地址计算、mask 语义和
-softmax 都用 PyTorch 张量运算从公式直接写出，不复用任何 backend 的 helper、tile 划分或
-block-table 寻址代码。Triton kernel 与它自己的 oracle 共享一个寻址 bug 是这类项目最容易
-漏掉的失效模式，所以 paged 路径在这里一律先**显式 gather** 成连续 K/V 再算 attention。
-
-数值契约：
-
-* 全程 FP32 opmath，只在返回前转回 ``q.dtype``。
-* causal 采用 FlashAttention 的右下对齐语义：query 位置按 ``cached = seqlen_k -
-  seqlen_q`` 偏移，即 mask 掉 ``pos_k > pos_q + cached``。带 prefix 的 chunked prefill
-  依赖这一点。
-* ``context_len == 0`` 的序列输出全零，与 Triton kernel 的 ``safe_l`` 兜底一致；
-  softmax 在这里没有可归一化的行，返回 NaN 才是错误行为。
-"""
+"""attention 的独立 PyTorch FP32 oracle，paged KV 先显式 gather，避免复用 backend 寻址逻辑。
+Causal mask 按 ``cached = seqlen_k - seqlen_q`` 右下对齐，``context_len == 0`` 的输出为零并在返回前转换为 ``q.dtype``。"""
 
 from __future__ import annotations
 

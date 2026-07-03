@@ -1,19 +1,13 @@
-"""triton int8 gemm 数值正确性测试。
-
-对照:
-- reference_int8_gemm: 精确 int32 参考（a.int32 @ b.int32.T 再乘 scale）
-- fp16 F.linear:       量化前 fp16 结果，设相对误差界
-运行: pytest tests/test_int8_gemm.py  (需 CUDA)
-"""
+"""Triton INT8 GEMM 数值正确性测试，以精确 INT32 累加参考和量化前 FP16 结果分别约束算术与量化误差。"""
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import pytest
 import torch
 import torch.nn.functional as F
-import pytest
 
 from operators.gemm.cute import int8_gemm as int8_gemm_cute
 from operators.gemm.pytorch import reference_int8_gemm
@@ -62,7 +56,7 @@ def test_matches_fp16_linear(M, N, K):
     x_q, x_scale = _quant_rows(x.float())
     w_q, w_scale = _quant_rows(w.float())
     out = int8_gemm(x_q, w_q, x_scale, w_scale)
-    ref = F.linear(x, w)  # fp16
+    ref = F.linear(x, w)
     rel = (out.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
     assert rel < 0.03, f"relative error {rel:.4f} too high"
 

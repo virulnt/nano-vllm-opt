@@ -11,10 +11,10 @@ import pytest
 
 from tests.benchmarks.bench_serving import (
     StageSpec,
-    _ServingProbe,
     _engine_kwargs_for_stage,
     _median_numeric,
     _resolved_backend_fields,
+    _ServingProbe,
     interactivity_tok_s,
     iso_interactivity_throughput,
     meets_slo,
@@ -182,7 +182,7 @@ def test_iso_needs_two_ok_points():
     assert iso_interactivity_throughput(rows, 40.0)["reason"] == "need_two_ok_concurrency_points"
 
 
-# --- serving probe ------------------------------------------------------------
+# --- 服务探针 -----------------------------------------------------------------
 
 
 def test_serving_probe_records_mixed_shape_and_eviction_deltas():

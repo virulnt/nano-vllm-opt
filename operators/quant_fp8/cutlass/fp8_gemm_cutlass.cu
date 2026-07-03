@@ -1,18 +1,7 @@
-// Ada SM89 FP8 GEMM 的 CUTLASS backend。
-//
-// A [M,K] 与 B [N,K]（按 LayoutB ColumnMajor 解释）直接进入 E4M3 tensor-core MMA，
-// 输出前的 EVT 以 FP32 执行 ``acc * a_scale[row] * b_scale[column]``。B 的这个列主
-// 视图与调用约定的 [N,K] 行主序逐字节等价，故不需要转置或权重重排。
-//
-// Grid/block 由 CUTLASS Universal GEMM 根据 (M,N,K) 分档：M<=512 保留低浪费的小 M
-// tile；大 M 使用 vLLM SM89 W8A8 的 128x128/256x128 tile，长 K、窄 N 的 down projection
-// 使用同一 EVT 的 Stream-K 调度。M/N 尾块由 CUTLASS predication 处理。大 M tile 的模板
-// 取自 vLLM commit 163e091b 的 scaled_mm_c2x_sm89_dispatch.cuh；本实现只复用 tile、
-// FastAccum tag 与 Stream-K 调度，scale-only per-token/per-channel ABI 仍由本文件的 EVT 定义。
-// A/B 的 K 维需 16-byte（16 FP8 元素）对齐，这是 SM89 FP8 tensor-op 的 ABI，
-// can_implement 失败时向 Python 显式报错而非换 backend。
-// 全部 launch 使用 PyTorch 当前 stream。生产 CUDA graph 只覆盖 M<=64 的 identity
-// swizzle decode 档；大 M Stream-K 仅用于 eager prefill，不把未验证的 graph 能力外推到该档。
+// Ada SM89 FP8 GEMM 的 CUTLASS backend，EVT 融合逐行/逐列 FP32 反量化。
+// 复用 CUTLASS Universal GEMM/EVT 与 vLLM 的 tile、FastAccum、Stream-K 调度边界；scale ABI 由本文件定义。
+// A[M,K] 与 B[N,K] 分别映射 RowMajor/ColumnMajor，CUTLASS predication 处理 M/N 尾块。
+// K 维未按 16 个 FP8 元素对齐、输入/输出不合法或 can_implement 失败均显式报错，不换 backend。
 
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
@@ -238,15 +227,15 @@ void dispatch_tile(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a
     }
 }
 
-/// \brief SM89 FP8 tensor-op GEMM with EVT fused per-row/per-channel dequantization.
-/// \param a [M,K] CUDA float8_e4m3fn; K stride is one.
-/// \param b [N,K] CUDA float8_e4m3fn in linear-weight layout; K stride is one.
-/// \param a_scale [M] contiguous CUDA float32.
-/// \param b_scale [N] contiguous CUDA float32.
-/// \param out_dtype fp16 or bf16.
+/// \brief SM89 FP8 tensor-op GEMM，并通过 EVT 融合逐行/逐通道反量化。
+/// \param a [M,K] CUDA float8_e4m3fn；K stride 为一。
+/// \param b [N,K] CUDA float8_e4m3fn，采用 linear-weight layout；K stride 为一。
+/// \param a_scale [M] 连续的 CUDA float32。
+/// \param b_scale [N] 连续的 CUDA float32。
+/// \param out_dtype fp16 或 bf16。
 /// \param tile 显式 threadblock tile id，空串表示按 (M,N,K) 自动分档。各档只影响
 ///        分块/调度与 FP32 累加顺序，不改变 scale-only 数学契约。
-/// \return [M,N] CUDA output on the caller's current stream.
+/// \return 调用方当前 stream 上的 [M,N] CUDA 输出。
 at::Tensor fp8_gemm_cutlass(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale,
                             const at::Tensor &b_scale, at::ScalarType out_dtype, const std::string &tile) {
     const at::cuda::CUDAGuard guard(a.device());

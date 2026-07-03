@@ -1,6 +1,7 @@
-import os
-import gc
 import atexit
+import gc
+import os
+
 import pytest
 import torch
 
@@ -30,8 +31,8 @@ def _reference(prompts, sp):
 
 
 def test_pd_matches_llmengine_greedy_cpu_baseline():
-    from myvllm.sampling_params import SamplingParams
     from myvllm.engine.pd_engine import PDEngine
+    from myvllm.sampling_params import SamplingParams
 
     prompts = ["The capital of France is", "List three primes:"]
     sp = SamplingParams(temperature=0.0, max_tokens=16)
@@ -47,8 +48,8 @@ def test_pd_matches_llmengine_greedy_cpu_baseline():
 
 
 def test_pd_ipc_matches_llmengine_greedy():
-    from myvllm.sampling_params import SamplingParams
     from myvllm.engine.pd_engine import PDEngine
+    from myvllm.sampling_params import SamplingParams
 
     prompts = ["The capital of France is", "List three primes:"]
     sp = SamplingParams(temperature=0.0, max_tokens=16)

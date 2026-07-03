@@ -1,26 +1,6 @@
-"""producer fusion 的 FP8 版本：RMSNorm / SiluAndMul 直接产出动态 per-token FP8 E4M3。
+"""RMSNorm 与 SiLU-and-mul 的 Triton producer-fused 路径直接产出动态 per-token FP8 E4M3。
 
-RMSNorm / SiluAndMul 融合核：单 block 整行加载（不做两遍分块归约，
-`BLOCK_K = triton.next_power_of_2(k)`），第二遍（这里退化为单遍）乘 scale 倒数
-而非除法，全零行 scale 取 1.0。量化网格用 448 上限、无 inf 编码、cast 本身不
-自动饱和、`tl.clamp` 对 NaN 会错误折成下界、`tl.max` 天然忽略 NaN 但正确传播
-Inf 这套已用真实 GPU 探针钉死的口径（见 per_token_fp8.py 模块 docstring）。
-
-**RMSNorm 与 SiLU 两个融合核在 NaN/Inf 传播上并不对称，用真实 GPU 探针钉死**：
-
-* SiLU 是逐元素运算，与 `per_token_fp8.py` 的隔离策略完全一致：单个 NaN/Inf 只污染
-  它自己那个输出位置，同行其它元素与 scale 不受影响（Inf 正确饱和到 ±448）。
-* RMSNorm 的 ``variance`` 是**求和归约**而不是 max 归约：raw 输入里单个 NaN 会让
-  ``variance`` 整体变成 NaN，进而通过 ``normalized = x * rsqrt(variance)`` 让**整行**
-  输出都变成 NaN（实测：256 个元素全部 NaN，而非只污染那一个位置）；单个 Inf 会让
-  ``variance=Inf``、``rsqrt(inf)=0``，于是该行大多数元素退化成带符号的 ``0``（``0*x``），
-  Inf 元素自己因 ``inf*0=nan``（IEEE 语义）反而变成 NaN——不会触发本文件下面那条
-  "Inf 饱和到 ±448" 的分支，因为它在乘以 ``rsqrt`` 之前就已经不是字面 Inf 了。
-  也就是说，本文件的 Inf 饱和分支对"raw 输入含 Inf"这条路径是死代码；它真正生效的
-  场景是 ``(normalized * weight).to(x_ptr.dtype.element_ty)`` 在窄 dtype（如 FP16，
-  上限 65504）下发生**转换溢出**产生的字面 Inf——这时 ``variance`` 本身仍是有限值，
-  Inf 只出现在乘完 weight 之后的单个位置，走的正是下面这条分支（已用
-  ``weight=60000`` 量级的 FP16 探针复现：该位置正确饱和到 448，不产生 NaN）。
+输出按忽略 NaN 的 absmax 缩放，零行 scale 为 1.0；NaN 保留、FP8 E4M3 无法表示的最终 ±Inf 在写回前饱和到 ±448。
 """
 
 from __future__ import annotations

@@ -1,8 +1,6 @@
-"""llm-compressor ``compressed-tensors`` 权重布局适配。
+"""适配 llm-compressor ``compressed-tensors`` 权重布局并严格预检产物。
 
-标准 ``pack-quantized`` 格式沿线性层权重的输入维打包：原始权重形状为
-``[N, K]``，W4 保存为 ``weight_packed[N, K/8]``，W8 保存为
-``weight_packed[N, K/4]``。本模块只做无损布局变换，不重新量化。
+只做无损布局变换，不重新量化。
 """
 
 from __future__ import annotations

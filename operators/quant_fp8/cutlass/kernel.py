@@ -1,8 +1,6 @@
-"""Ada SM89 CUTLASS FP8 tensor-core GEMM backend.
+"""Ada SM89 CUTLASS FP8 tensor-core GEMM backend。
 
-该后端直接使用 CUTLASS 的 SM89 E4M3 tensor-op 主循环，且以 EVT 在 epilogue 中
-乘 per-row ``a_scale`` 和 per-output-channel ``b_scale``；不会先反量化成稠密
-FP16/BF16 操作数，也不会在不可用时改走 Triton 或 ``torch._scaled_mm``。
+EVT epilogue 应用 per-row/per-channel scale；不物化 FP16/BF16 操作数或回退至其他 backend。
 """
 
 from __future__ import annotations

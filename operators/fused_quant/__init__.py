@@ -1,15 +1,4 @@
-"""per-token INT8 activation quantization operator family。
-
-本包保留两类显式版本，三个 backend 均平级对照且不做自动 dispatch：
-
-* ``quant_per_token``：FP 激活已经物化时的独立 per-token A8 量化；
-* ``rmsnorm_quantized`` / ``silu_and_mul_quantized``：producer 与 A8 融合，避免物化中间
-  FP 激活。
-
-所有入口返回 int8 payload 与 float32 per-token scale。producer-fused 路径在算 absmax
-之前先把输出舍回模型 dtype；全零输出行固定为 ``q=0, scale=1.0``。
-
-惰性导入子模块（PEP 562）保证 import 不触发 Triton 编译或 CUDA extension 构建。
+"""独立 per-token INT8/FP8 量化及避免物化中间 FP 激活的 producer-fused 算子；payload 配套 FP32 per-token scale，零行 scale 固定为 1.0。
 """
 
 from __future__ import annotations

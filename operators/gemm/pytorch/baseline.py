@@ -1,16 +1,6 @@
-"""INT8 GEMM 的独立 PyTorch oracle。
+"""INT8 GEMM 的独立 PyTorch oracle，以 float64 精确表示 INT32 范围内的整数累加。
 
-用 float64 做整数 matmul：int8 乘积累加的最大量级约 ``127*127*K``，K 取到 Qwen3-4B
-最大的 9728 时也只有 1.57e8，远在 float64 的精确整数范围（2^53）内，所以结果与 int32
-累加**逐位一致**。这样既绕开了 CUDA 没有通用 int matmul 的问题，也绕开
-``torch._int_mm`` 的尺寸下限（M >= 16，而 decode 路径 M=1）。
-
-为什么不用 int32 张量直接乘：PyTorch 在 CUDA 上没有 int32 的 matmul 内核，逐元素
-展开成 ``(a.unsqueeze * b.unsqueeze).sum`` 在 K=9728 时会物化一个 M*N*K 的中间张量，
-oracle 自己先 OOM。
-
-反量化顺序必须与 backend 一致：**先** int32 累加完，**再**乘两侧 scale。
-先把 a 或 b 转成浮点再乘会引入额外舍入，拿它当判据会把 backend 的正确实现判成错的。
+先计算 ``a @ b.T`` 再乘两侧 scale，避免在累加前反量化引入额外舍入。
 """
 
 from __future__ import annotations

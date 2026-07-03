@@ -1,14 +1,7 @@
-// 原生 CUDA 融合量化（INT8/FP8）paged decode 的 split-K 第一阶段。
-//
-// 与 paged_decode_quantized.cu 的单核路径共用同一线程映射（4 warp、交错 token
-// 子集、warp 内 __shfl_xor_sync 归约、CTA 内四路 LSE 合并，见该文件文件头），
-// 唯一差别是每个 CTA 只在 [split*kv_per_split, min((split+1)*kv_per_split,
-// context_len)) 这个子区间内循环，并把结果写成 (partial_out, partial_lse) 而不是
-// 直接除法得到最终输出——第二阶段的跨 split 归并见 paged_decode_quantized_merge.cu。
-//
-// kv_per_split 必须由主机侧按 block_size 对齐（ceil 到 block_size 的整数倍），
-// 保证一个 warp 循环内的物理块查找不会让同一个 split 内的 tile 跨两个物理页；
-// 这个约束与 Triton 版 paged_decode_quantized_splitk.py 完全一致。
+// 原生 CUDA INT8/FP8 paged decode 的 split-K 第一阶段，复用单核路径的 4-warp 交错 token 映射。
+// 每个 CTA 处理一个 (batch,q_head,split) 区间并写出 partial_out/partial_lse，跨 split 归并由专属 TU 完成。
+// kv_per_split 必须按 block_size 对齐，避免单个 split 的 tile 跨物理页。
+// 该路径不直接生成最终输出，也不为未对齐分页布局提供替代执行。
 
 #include "paged_decode_quantized.cuh"
 

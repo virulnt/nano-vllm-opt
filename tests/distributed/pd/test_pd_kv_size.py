@@ -1,5 +1,6 @@
 from types import SimpleNamespace
-from myvllm.engine.pd_engine import kv_bytes, blocks_needed
+
+from myvllm.engine.pd_engine import blocks_needed, kv_bytes
 
 
 def test_kv_bytes_matches_block_formula():

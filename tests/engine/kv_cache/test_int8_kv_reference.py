@@ -3,8 +3,7 @@
 import pytest
 import torch
 
-from operators.mini_flash_attention.pytorch import decode_attention_ref
-from operators.mini_flash_attention.pytorch import varlen_attention_ref
+from operators.kv_cache.contracts import KV_SCALE_MIN
 from operators.kv_cache.pytorch import (
     dequantize_symmetric_int8,
     gather_paged_int8_reference,
@@ -13,7 +12,7 @@ from operators.kv_cache.pytorch import (
     quantize_symmetric_int8,
     scatter_int8_reference,
 )
-from operators.kv_cache.contracts import KV_SCALE_MIN
+from operators.mini_flash_attention.pytorch import decode_attention_ref, varlen_attention_ref
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -240,7 +239,6 @@ def _build_paged_reference_case(dtype, lengths, num_kv_heads=2, head_dim=64):
     v_cache = torch.zeros_like(k_cache)
     k_scales = torch.zeros(14, block_size, num_kv_heads, dtype=torch.float32)
     v_scales = torch.zeros_like(k_scales)
-    original = []
     for seq, (length, blocks) in enumerate(zip(lengths, block_rows)):
         torch.manual_seed(100 + seq)
         key = torch.randn(length, num_kv_heads, head_dim, dtype=dtype)
@@ -258,21 +256,19 @@ def _build_paged_reference_case(dtype, lengths, num_kv_heads=2, head_dim=64):
             k_scales,
             v_scales,
         )
-        original.append((key, value))
     return (
         k_cache,
         v_cache,
         k_scales,
         v_scales,
         block_tables,
-        original,
     )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_paged_attention_int8_reference_covers_boundaries_gqa_and_sparse_blocks(dtype):
     lengths = [1, 255, 256, 257, 513]
-    kc, vc, ks, vs, block_tables, _ = _build_paged_reference_case(dtype, lengths)
+    kc, vc, ks, vs, block_tables = _build_paged_reference_case(dtype, lengths)
     context_lens = torch.tensor(lengths, dtype=torch.int32)
     torch.manual_seed(9)
     q = torch.randn(len(lengths), 4, 64, dtype=dtype)
@@ -300,7 +296,7 @@ def test_paged_prefill_int8_reference_materializes_only_batch_context(dtype):
     # 两条序列分别覆盖 chunked prefill 与 fresh prefill；全局 cache 还留有无关 block。
     full_lengths = [259, 5]
     new_lengths = [3, 5]
-    kc, vc, ks, vs, block_tables, _ = _build_paged_reference_case(dtype, full_lengths)
+    kc, vc, ks, vs, block_tables = _build_paged_reference_case(dtype, full_lengths)
     cu_q = torch.tensor([0, 3, 8], dtype=torch.int32)
     cu_k = torch.tensor([0, 259, 264], dtype=torch.int32)
     q = torch.randn(sum(new_lengths), 4, 64, dtype=dtype)
@@ -324,7 +320,7 @@ def test_paged_prefill_int8_reference_materializes_only_batch_context(dtype):
 
 
 def test_gather_paged_int8_reference_rejects_invalid_block_table():
-    kc, vc, ks, vs, block_tables, _ = _build_paged_reference_case(torch.float16, [1])
+    kc, vc, ks, vs, block_tables = _build_paged_reference_case(torch.float16, [1])
     block_tables[0, 0] = kc.shape[0]
 
     with pytest.raises(IndexError, match="physical block"):
@@ -340,7 +336,7 @@ def test_gather_paged_int8_reference_rejects_invalid_block_table():
 
 
 def test_gather_paged_int8_reference_rejects_short_block_table():
-    kc, vc, ks, vs, _, _ = _build_paged_reference_case(torch.float16, [257])
+    kc, vc, ks, vs, _ = _build_paged_reference_case(torch.float16, [257])
 
     with pytest.raises(IndexError, match="不足"):
         gather_paged_int8_reference(

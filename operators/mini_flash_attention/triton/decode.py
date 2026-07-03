@@ -1,38 +1,24 @@
-"""Decode attention（dense 与 paged KV，单 kernel 版）。
-
-- triton_decode_attention: dense KV，每个 program 处理一个 (batch, q_head)
-- paged_decode_triton:     分页 KV，经 block table 寻址
-
-grid 只有 batch*num_q_heads，长序列低 batch 场景并行度有限；这里不做 split-K，
-量化 decode 的 split-K 见 `paged_decode_quantized_splitk.py`（引擎实际接线的量化路径）。
-
-数值判据在 `operators.mini_flash_attention.pytorch.baseline`，不在本模块——待测 kernel 与它的
-oracle 放同一个文件容易让两者共享同一个寻址假设，那样对拍就失去意义。
-"""
+"""dense 与 paged KV 的单核 Triton decode attention：每个 program 处理一个 ``(batch, q_head)``。
+本模块不做 split-K；量化 split-K decode 由专用模块实现。"""
 import torch
 import triton
 import triton.language as tl
 
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 @triton.jit
 def _decode_attn_kernel(
-    # 指针
     Q_ptr, K_ptr, V_ptr, Out_ptr,
-    # Q strides: (batch, 1, num_q_heads, head_dim)
+    # Q stride：(batch, 1, num_q_heads, head_dim)
     stride_qb, stride_qh, stride_qd,
-    # K strides: (batch, seq_len, num_kv_heads, head_dim)
+    # K stride：(batch, seq_len, num_kv_heads, head_dim)
     stride_kb, stride_kn, stride_kh, stride_kd,
-    # V strides: (batch, seq_len, num_kv_heads, head_dim)
+    # V stride：(batch, seq_len, num_kv_heads, head_dim)
     stride_vb, stride_vn, stride_vh, stride_vd,
     stride_ob, stride_oh, stride_od,
-    # 运行时标量
     seq_len,
     num_kv_heads,
     num_q_heads,
     scale,
-    # 编译期常量
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
@@ -44,48 +30,38 @@ def _decode_attn_kernel(
     batch_idx  = tl.program_id(0)
     q_head_idx = tl.program_id(1)
 
-    # GQA：将 q_head 映射到对应的 kv_head
     kv_head_idx = q_head_idx * num_kv_heads // num_q_heads
 
-    # 加载 Q 向量：(HEAD_DIM,)
     d_range = tl.arange(0, HEAD_DIM)
     q_ptr = Q_ptr + batch_idx * stride_qb + q_head_idx * stride_qh
     q = tl.load(q_ptr + d_range * stride_qd).to(tl.float32)
 
-    # Online softmax 状态初始化
     m_i = tl.full([1], -1e38, dtype=tl.float32)   # 当前最大值
     l_i = tl.zeros([1], dtype=tl.float32)           # 归一化分母
     acc = tl.zeros([HEAD_DIM], dtype=tl.float32)    # 加权累积 V
 
-    # K/V 在 (batch, kv_head) 维度的基指针
     k_base = K_ptr + batch_idx * stride_kb + kv_head_idx * stride_kh
     v_base = V_ptr + batch_idx * stride_vb + kv_head_idx * stride_vh
 
-    # 分 block 迭代整个 KV 序列
     for block_start in range(0, seq_len, BLOCK_N):
         block_range = block_start + tl.arange(0, BLOCK_N)  # (BLOCK_N,)
         mask = block_range < seq_len
 
-        # 加载 K block: (BLOCK_N, HEAD_DIM)
         k_ptrs  = k_base + block_range[:, None] * stride_kn + d_range[None, :] * stride_kd
-        k_block = tl.load(k_ptrs, mask=mask[:, None], other=0.0).to(tl.float32)
+        k_block = tl.load(k_ptrs, mask=mask[:, None], other=0.0).to(tl.float32)  # (BLOCK_N, HEAD_DIM)
 
-        # 注意力得分: q (HEAD_DIM,) · k_block[i] (HEAD_DIM,) → scores (BLOCK_N,)
-        scores = tl.sum(q[None, :] * k_block, axis=1) * scale
-        scores = tl.where(mask, scores, -1e38)   # padding 位置屏蔽
+        scores = tl.sum(q[None, :] * k_block, axis=1) * scale                   # (BLOCK_N,)
+        scores = tl.where(mask, scores, -1e38)   # -1e38 是 softmax 的 mask 中性值
 
-        # Online softmax 更新
-        # 使用 scores[None, :] 升维后 reduce，结果为 [1]，与 m_i 的 blocked encoding 一致
-        # 避免 tl.max(scores, 0) 返回 scalar 导致 encoding 不匹配的编译报错
+        # Online softmax 更新。用 scores[None, :] 升维后 reduce，结果为 [1]，与 m_i 的
+        # blocked encoding 一致；tl.max(scores, 0) 返回 scalar 会编译报 encoding 不匹配。
         block_max  = tl.max(scores[None, :], axis=1)                       # [1]
         m_new      = tl.maximum(m_i, block_max)                            # [1]
         exp_scores = tl.exp(scores - m_new)                                # (BLOCK_N,)
         l_new      = l_i * tl.exp(m_i - m_new) + tl.sum(exp_scores[None, :], axis=1)  # [1]
 
-        # 重新缩放已有 accumulator
         acc = acc * tl.exp(m_i - m_new)
 
-        # 加载 V block 并累积: exp_scores (BLOCK_N,) × V (BLOCK_N, HEAD_DIM) → (HEAD_DIM,)
         v_ptrs  = v_base + block_range[:, None] * stride_vn + d_range[None, :] * stride_vd
         v_block = tl.load(v_ptrs, mask=mask[:, None], other=0.0).to(tl.float32)
         acc     = acc + tl.sum(exp_scores[:, None] * v_block, axis=0)
@@ -93,14 +69,10 @@ def _decode_attn_kernel(
         m_i = m_new
         l_i = l_new
 
-    # 归一化并写回（cast 到输出 tensor 自身的 dtype，兼容 fp16/bf16）
     out_vec = acc / l_i
     out_ptr = Out_ptr + batch_idx * stride_ob + q_head_idx * stride_oh
     tl.store(out_ptr + d_range * stride_od, out_vec.to(Out_ptr.dtype.element_ty))
 
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 def triton_decode_attention(
     q: torch.Tensor,
@@ -156,18 +128,16 @@ def triton_decode_attention(
 def _paged_decode_attn_kernel(
     Q_ptr, KCache_ptr, VCache_ptr, Out_ptr,
     BlockTable_ptr, ContextLens_ptr,
-    # Q strides: (batch, num_q_heads, head_dim)
+    # Q stride：(batch, num_q_heads, head_dim)
     stride_qb, stride_qh, stride_qd,
     stride_kb, stride_kn, stride_kh, stride_kd,
     stride_vb, stride_vn, stride_vh, stride_vd,
     stride_ob, stride_oh, stride_od,
     # block table 行 stride: (batch, max_blocks)
     stride_btb,
-    # 运行时标量
     num_kv_heads,
     num_q_heads,
     scale,
-    # 编译期常量
     BLOCK_SIZE: tl.constexpr,   # KV cache 物理块大小
     BLOCK_N: tl.constexpr,      # 每次迭代的 KV token 数，需整除 BLOCK_SIZE
     HEAD_DIM: tl.constexpr,

@@ -1,23 +1,4 @@
-"""块驱逐评测矩阵：4 组对照 × 三场景（spec 2026-07-25-stage4 第四章）。
-
-对照组（全部 INT8 KV，唯一变量是驱逐策略）：
-    full     —— 不驱逐，上界基线（质量恢复率分母，即 B3 口径）；
-    sliding  —— 最旧 page 优先的滑动窗口，结构化下界；
-    paged    —— V/K 范数比 page mean + 融合统计。
-
-场景：
-    A 长输入短输出 —— 预填充收口驱逐是主角，测 TTFT/TPOT/KV 峰值；
-    B 长输入长输出 —— 解码期整页驱逐是主角，测 KV 占用是否封顶；
-    C 固定显存池并发吞吐 —— 预算封顶把单序列 KV 占用压小，
-      同一池能装下的并发数放大，总吞吐是驱逐最有说服力的收益。
-
-指标口径（spec 4.3）：显存回收块数与解引用块数分列；每格报告保护块
-占预算比例；质量（needle）恢复率以 full（完整 INT8 KV）为分母。
-
-
-测试入口：
-    uv run pytest tests/benchmarks -q
-"""
+"""块驱逐策略在长上下文与固定显存并发场景下的评测矩阵。报告回收与解引用块数及保护块占预算比例，以区分共享前缀生命周期和实际回收。"""
 
 import argparse
 import json
@@ -119,7 +100,7 @@ def op_eviction_matrix(req) -> dict:
         # .superpowers/specs/2026-07-28-kvcache-block-size-16-design.md
         # §4.4 的更正说明——2026-07-28 曾误判为容量公式随 block_size 缩放不足，
         # 实测重新核实后确认真正问题在 TPOT 统计口径，见 tests/benchmarks/steploop.py
-        # 的 contaminated 过滤与 results/stage4-paged-eviction-block16.md 第五节）。
+        # 的 contaminated 过滤与 docs/optimization-report.md 的固定池结论边界）。
         per_seq = budget_blocks + 2 if mode != "full" else -(-(length + decode_tokens) // block_size)
         batch = max(1, min(kv_blocks // per_seq, llm.config.max_num_seqs))
     else:
@@ -235,34 +216,6 @@ def _perf_rows(model, scenario, modes, lengths, budget, decode_tokens, droot, se
     return rows
 
 
-def _quality_rows(model, modes, lengths, budget, droot):
-    """needle 质量列：恢复率以 full 档为分母（spec 4.3.3）。"""
-    from tests.benchmarks.subprocess_quant import WorkerRequest, run_worker
-
-    rows = []
-    for mode in modes:
-        for length in lengths:
-            cfg = {"length": length, "engine_kwargs": engine_kwargs_for(mode, budget)}
-            req = WorkerRequest("needle", model, None, cfg, kvcache_dtype="int8")
-            try:
-                result = run_worker(req, os.path.join(droot, f"needle-{mode}-{length}"))
-            except RuntimeError as e:
-                rows.append(
-                    {
-                        "mode": mode,
-                        "budget_tokens": budget,
-                        "length": length,
-                        "depth": None,
-                        "status": f"worker_failed:{e}"[:300],
-                    }
-                )
-                continue
-            for cell in result["cells"]:
-                rows.append({"mode": mode, "budget_tokens": budget, **cell})
-                print(f"# needle/{mode} ctx={length} depth={cell['depth']}: {cell.get('accuracy')}", flush=True)
-    return rows
-
-
 def format_perf(rows: list[dict], modes: list[str], lengths: list[int]) -> str:
     """按 (mode, length) 聚合所有 repeat：repeats>1 时 TPOT 列另附 std，避免
     多次重复的方差被字典覆盖悄悄丢弃（这正是 D0 要暴露的问题）。
@@ -313,35 +266,18 @@ def format_perf(rows: list[dict], modes: list[str], lengths: list[int]) -> str:
     return "\n".join(lines)
 
 
-def format_quality(rows: list[dict], modes: list[str]) -> str:
-    """质量表 + 恢复率（分母 = full 档同格准确率）。"""
-    full = {(r["length"], r["depth"]): r.get("accuracy") for r in rows if r["mode"] == "full" and r["status"] == "ok"}
-    lines = ["\n## needle 准确率（恢复率以 full 为分母）"]
-    lines.append("| 对照 | 长度 | depth | 准确率 | 恢复率 |")
-    lines.append("|---|--:|--:|--:|--:|")
-    for r in rows:
-        if r["status"] != "ok":
-            acc, rec = "OOM", "—"
-        else:
-            acc = f"{r['accuracy']:.2f}"
-            base = full.get((r["length"], r["depth"]))
-            rec = f"{r['accuracy'] / base:.2f}" if base else "—"
-        lines.append(f"| {r['mode']} | {r['length']} | {r['depth']} | {acc} | {rec} |")
-    return "\n".join(lines)
-
-
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--model", default=os.environ.get("MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B"))
     )
-    p.add_argument("--scenario", choices=("A", "B", "C", "quality"), required=True)
+    p.add_argument("--scenario", choices=("A", "B", "C"), required=True)
     p.add_argument("--modes", default=None, help="逗号分隔对照组子集")
     p.add_argument("--lengths", default="4096,8192")
     p.add_argument("--budget", type=int, default=2048)
     p.add_argument("--decode-tokens", type=int, default=None)
     p.add_argument("--seed", type=int, default=0, help="prompt 生成种子，写入 manifest 供正式结果复现")
-    p.add_argument("--repeats", type=int, default=1, help="每格重复次数；quality 场景忽略本参数")
+    p.add_argument("--repeats", type=int, default=1, help="每格重复次数")
     p.add_argument("--json", default=None)
     args = p.parse_args()
 
@@ -349,24 +285,19 @@ def main() -> int:
     lengths = [int(x) for x in args.lengths.split(",")]
 
     with tempfile.TemporaryDirectory() as droot:
-        if args.scenario == "quality":
-            rows = _quality_rows(args.model, modes, lengths, args.budget, droot)
-            print("EVICTION_QUALITY " + json.dumps(rows, ensure_ascii=False))
-            print(format_quality(rows, modes))
-        else:
-            rows = _perf_rows(
-                args.model,
-                args.scenario,
-                modes,
-                lengths,
-                args.budget,
-                args.decode_tokens,
-                droot,
-                seed=args.seed,
-                repeats=args.repeats,
-            )
-            print("EVICTION_MATRIX " + json.dumps(rows, ensure_ascii=False))
-            print(format_perf(rows, modes, lengths))
+        rows = _perf_rows(
+            args.model,
+            args.scenario,
+            modes,
+            lengths,
+            args.budget,
+            args.decode_tokens,
+            droot,
+            seed=args.seed,
+            repeats=args.repeats,
+        )
+        print("EVICTION_MATRIX " + json.dumps(rows, ensure_ascii=False))
+        print(format_perf(rows, modes, lengths))
     if args.json:
         from hashlib import sha256
 

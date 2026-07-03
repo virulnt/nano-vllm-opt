@@ -2,8 +2,8 @@
 
 import pytest
 import torch
-from torch import nn
 from safetensors.torch import save_file
+from torch import nn
 
 from myvllm.quant.compressed_tensors import (
     scale_to_internal,

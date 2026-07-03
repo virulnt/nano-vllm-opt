@@ -1,10 +1,4 @@
-"""引擎生命周期 helper。
-
-放在 `helpers` 包而不是根 `conftest.py`：`from conftest import close_engine` 会让
-pytest 已经作为插件加载过的 conftest 再被当成普通模块导入一次，同一份代码存在两个
-模块对象，模块级状态（atexit 注册、fixture 缓存）随之分叉。测试要复用的普通函数走
-可导入的包，fixture 才留在 conftest。
-"""
+"""引擎生命周期 helper。将可复用普通函数置于 package 而非 `conftest`，避免 pytest 插件与普通导入形成两个模块对象并分叉状态。"""
 
 import atexit
 import gc

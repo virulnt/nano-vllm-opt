@@ -1,3 +1,5 @@
+// CuTe FP16/BF16 attention 的按 dtype 公共分派入口。
+// 模板实例化位于独立 translation unit；量化 paged 路径不经过此文件。
 #include <cutlass/numeric_types.h>
 #include "flash.h"
 #include "flash_dtype_entry.h"

@@ -1,11 +1,4 @@
-"""SmoothQuant 纯函数层：scale 公式、RMSNorm→Linear 折叠等价性与校准 manifest。
-
-全部在 CPU 上跑。折叠等价性是整个 Task 3 的地基：只要
-`(RMSNorm(x)·gamma) @ W.T` 在折叠前后不等，后面所有 PPL 数字都失去意义，
-所以这里用手算参考和端到端数值对照两种方式各钉一遍。
-
-运行: pytest tests/test_smoothquant.py -v
-"""
+"""SmoothQuant 纯函数的 scale、RMSNorm→Linear 折叠等价性与校准 manifest 测试。折叠同时以手算 reference 和端到端数值对照，确保后续量化评估的数学基础。"""
 
 import sys
 from pathlib import Path

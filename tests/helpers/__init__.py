@@ -1,9 +1,4 @@
-"""测试间共享的工具函数。
-
-`tests/` 目录本身在 `pyproject.toml` 的 `pythonpath` 上，故用例里直接
-`from helpers import close_engine`。此处只放**不依赖 pytest 上下文**的纯函数；
-需要 setup/teardown 语义的一律写成 conftest fixture。
-"""
+"""测试间共享的不依赖 pytest 上下文的纯函数。可导入 helper 避免将已作为 pytest 插件加载的 `conftest` 再导入为普通模块而分叉模块级状态。"""
 
 from .engine import close_engine
 from .fp8_grid import fp8_grid, grid_steps, sqnr_db

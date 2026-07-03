@@ -1,7 +1,6 @@
-"""native CUDA producer-fused quantization backend 的加载与包装。
+"""原生 CUDA producer-fused INT8/FP8 量化 backend 的加载与包装。
 
-与 `operators.mini_flash_attention.cuda` 同一套约束：import 不编译、缺 CUDA 显式报错、不静默
-fallback 到 Triton。区别是这里不依赖 CUTLASS，只用 CUDA runtime 与 ATen，所以构建快得多。
+导入不构建 extension；CUDA 不可用时显式报错，且不回退到 Triton。
 """
 
 from __future__ import annotations

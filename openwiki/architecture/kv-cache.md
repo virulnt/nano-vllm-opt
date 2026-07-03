@@ -17,7 +17,7 @@ openwiki:
 
 `kv_quant.py` 是配置名与执行模式的唯一事实源，`kv_layout.py` 只管理物理张量，`BlockManager` 管理宿主块引用和前缀索引，[算子子系统](../operators/overview.md)实现实际写读，`PagedEvictionRunner` 只从序列块表移除完整物理页。这些职责不能互相替代。
 
-> **当前契约说明：** 已确认的 `.superpowers/specs/2026-08-18-kv-quant-contract-refactor-design.md`、当前代码、测试和 `results/kv-cache/scale-only-contract/report.md` 均表明，原来的 per-token-per-KV-head 非对称 `uint8 + [scale,zero]` 已被替换。当前正式 INT8 是 **scale-only 对称 signed `torch.int8` + FP32 scale**；旧非对称 `uint8` 不属于引擎执行路径。
+> **当前契约说明：** 已确认的 feature spec、当前代码、测试和 `docs/optimization-report.md` 均表明，原来的 per-token-per-KV-head 非对称 `uint8 + [scale,zero]` 已被替换。当前正式 INT8 是 **scale-only 对称 signed `torch.int8` + FP32 scale**；旧非对称 `uint8` 不属于引擎执行路径。
 
 ## 模式与配置边界
 
@@ -36,12 +36,12 @@ openwiki:
 ```text
 payload:     [2, L, B, S, Hkv, D]
 scale_cache: [2, L, B, S, Hkv]
-score_sum:   [B]
+score_sum:   [B, S, Hkv]
 ```
 
-首维 `2` 表示 K/V。FP16 只分配模型 dtype 的 `payload`；8-bit 模式分配一字节 payload 和 FP32 `scale_cache`。`score_sum` 仅在启用驱逐时分配，否则为 `None`，使写入核以 `HAS_SCORE=False` 跳过范数归约与 `atomic_add`。
+首维 `2` 表示 K/V。FP16 只分配模型 dtype 的 `payload`；8-bit 模式分配一字节 payload 和 FP32 `scale_cache`。`score_sum` 仅在启用驱逐时分配，否则为 `None`，使写入核跳过逐物理槽、逐 KV head 的范数归约与写入。它与 payload dtype 独立，但共享物理块重用周期。
 
-量化单位是**在线、逐 token、逐 KV head**。同一 `(K/V, layer, physical_block, block_offset, kv_head)` 同时定位 payload 向量和一个 scale，反量化为 `payload * scale`。二者共享物理槽、分配、前缀复用、驱逐、释放和覆盖周期；scale 不得脱离 payload 跨槽复用。`bind_kv_cache_to_modules()` 将同一层切片绑定到 `Attention`，所有层共享同一个物理块维度及可选 `score_sum[B]`。
+量化单位是**在线、逐 token、逐 KV head**。同一 `(K/V, layer, physical_block, block_offset, kv_head)` 同时定位 payload 向量和一个 scale，反量化为 `payload * scale`。二者共享物理槽、分配、前缀复用、驱逐、释放和覆盖周期；scale 不得脱离 payload 跨槽复用。`bind_kv_cache_to_modules()` 将同一层切片绑定到 `Attention`，所有层共享同一个物理块维度及可选 `score_sum[B,S,Hkv]`。
 
 INT8 与 FP8 都是一字节 payload 加 FP32 scale；对当前 scale-only 两种模式而言逐字节足迹相同。更重要的是，INT8 从退役的非对称 `uint8` 契约改为 signed `int8` 加单个 FP32 scale 后，与旧 `uint8 + [scale,zero]` 的模型 dtype 元数据布局**逐字节等大，没有元数据显存收益**。容量和质量的实测边界见[质量门禁](../profiling/evaluation.md)，不得从布局公式直接外推性能收益。
 
@@ -124,4 +124,4 @@ uv run pytest tests/kernels/test_paged_prefill_quantized_cuda.py tests/kernels/t
 # 条件性质量入口已归档；当前工作树不提供对应的评测命令。
 ```
 
-无需因普通块管理改动默认运行真实模型矩阵；只有跨越量化数学、consumer 或性能声明边界时，才执行对应 GPU、质量和端到端实验。
+无需因普通块管理改动默认运行真实模型矩阵；只有跨越量化数学、consumer 或性能声明边界时，才执行对应 GPU、质量和端到端实验。�时，才执行对应 GPU、质量和端到端实验。�时，才执行对应 GPU、质量和端到端实验。

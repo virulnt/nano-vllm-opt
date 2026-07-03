@@ -1,11 +1,7 @@
-// W8A8 INT8 GEMM 的 launch 配置与 host 侧校验。
-//
-// kernel 本体在 kernels/dp4a_blocktiling.cuh；本文件只负责校验输入契约、按 out_dtype
-// 分派、按 M 选 block tile 形状后发射。
-//
-// 为什么 launcher 用 pybind 而不是 extern "C" + ctypes：ctypes 只能传裸指针，拿不到
-// PyTorch 的当前 CUDA stream，kernel 会跑在默认流上——既违反"使用当前 CUDA
-// stream"的约定，也让 CUDA graph 捕获直接失败（捕获中的流上不能有默认流操作）。
+// W8A8 INT8 GEMM 的手写 dp4a launcher 与输入校验。
+// 仅复用 kernels/dp4a_blocktiling.cuh，不调用 CuTe 或 CUTLASS backend。
+// 按 M 选择 block tile，并在调用方当前 CUDA stream 上发射 A[M,K] @ B[N,K]^T。
+// 非 CUDA int8 输入、非法 K 连续布局、scale 或输出 dtype 由入口显式拒绝。
 
 #include "common.cuh"
 #include "kernels/dp4a_blocktiling.cuh"

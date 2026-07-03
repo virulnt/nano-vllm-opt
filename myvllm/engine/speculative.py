@@ -1,22 +1,6 @@
-"""投机解码：验证规则 + 两种 drafter（ngram、EAGLE-3）+ worker 侧 draft 生命周期。
+"""提供投机验证、ngram 提案及 worker 侧 EAGLE-3 draft 状态管理。
 
-``rejection_verify`` 是与 drafter 实现无关的通用验证规则，ngram 与 eagle3 共用。
-``NgramProposer`` / ``SharedNgramCorpus`` 是无状态的 prompt-lookup drafter，纯 CPU、
-每次直接读传入的 token_ids，在 ``Scheduler.schedule()`` 里调用。
-
-``Eagle3SeqState`` / ``Eagle3Proposer`` 是 EAGLE-3 专属的 draft 提案与持久 KV 管理，
-与 ``NgramProposer`` 的根本差异是它有跨 step 的状态：
-draft 需要上一次目标前向的融合特征和一份自己的持久 KV，两者都只存在于 worker 进程，
-因此提案时机从 ``Scheduler.schedule()`` 迁到 ``ModelRunner.run_speculative()``
-（Stage B 设计 §4.1）。
-
-位置约定固定为：``fused[p]`` 是
-target 处理完绝对位置 ``p`` 之后的 tap，draft 以 ``(fused[p-1], token[p])`` 在 RoPE
-位置 ``p`` 上预测 ``token[p+1]``。因此 draft 自己的 KV 从位置 1 起步——位置 0 没有
-"前一个 tap"可用，这不是可省的边界，而是该配对关系的直接后果。
-
-``Eagle3Proposer`` 不接入 ``BlockManager``：draft KV 是每序列的普通张量，按
-``release()`` 显式回收（见其 docstring 说明为什么不能靠 GC）。
+EAGLE-3 的持久 KV 不接入 ``BlockManager``，只能在 worker 中使用并通过 ``release()`` 显式回收；其位置配对固定为 ``(fused[p-1], token[p])`` 预测 ``token[p+1]``。
 """
 
 from collections import OrderedDict
