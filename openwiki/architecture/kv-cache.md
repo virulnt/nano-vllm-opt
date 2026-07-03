@@ -43,7 +43,7 @@ score_sum:   [B]
 
 量化单位是**在线、逐 token、逐 KV head**。同一 `(K/V, layer, physical_block, block_offset, kv_head)` 同时定位 payload 向量和一个 scale，反量化为 `payload * scale`。二者共享物理槽、分配、前缀复用、驱逐、释放和覆盖周期；scale 不得脱离 payload 跨槽复用。`bind_kv_cache_to_modules()` 将同一层切片绑定到 `Attention`，所有层共享同一个物理块维度及可选 `score_sum[B]`。
 
-INT8 与 FP8 都是一字节 payload 加 FP32 scale，逐字节足迹相同；这次从旧 `[scale,zero]` 模型 dtype 元数据改为单个 FP32 scale **没有元数据显存收益**。容量和质量的实测边界见[质量门禁](../profiling/evaluation.md)，不得从布局公式直接外推性能收益。
+INT8 与 FP8 都是一字节 payload 加 FP32 scale；对当前 scale-only 两种模式而言逐字节足迹相同。更重要的是，INT8 从退役的非对称 `uint8` 契约改为 signed `int8` 加单个 FP32 scale 后，与旧 `uint8 + [scale,zero]` 的模型 dtype 元数据布局**逐字节等大，没有元数据显存收益**。容量和质量的实测边界见[质量门禁](../profiling/evaluation.md)，不得从布局公式直接外推性能收益。
 
 ## 单次 attention 的写读顺序
 

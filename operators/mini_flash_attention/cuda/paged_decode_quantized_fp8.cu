@@ -1,25 +1,10 @@
-// Native CUDA FP8 E4M3FN scale-only paged decode (correctness-first Ada v1).
+// FP8 E4M3FN scale-only paged decode 的 correctness-first V1.
 //
-// This file deliberately does not reuse the FP16/BF16 CuTe decode pipeline: FP8
-// payloads need per-token-per-KV-head FP32 scales, whereas that pipeline copies
-// `Element` payloads directly to shared memory. The implementation consumes the
-// paged payload and scale pages in place; it never materializes dense K/V.
-//
-// Single kernel grid=(batch, q_head, ceil(head_dim/128)). Each thread owns one
-// output element and independently evaluates online softmax. That repeats QK
-// reductions for each output lane, so it is a correctness-first implementation,
-// not a performance claim. The split-K phase uses the same mapping and emits
-// [batch, splits, q_heads, head_dim] partial outputs plus FP32 LSE; the existing
-// paged_decode_quantized_merge kernel performs the second phase. All launches use
-// the caller's current stream and contain no host synchronization, so extension
-// calls are CUDA-graph capturable after the extension is built.
+// payload 与 per-token-per-KV-head FP32 scale 原地参与 online softmax, 不物化 dense KV.
+// grid=(batch,q_head,ceil(head_dim/128)), 一线程一个输出元素; 重复 QK 归约换取可审查的
+// 量化回读语义. split-K 沿用该映射并输出 partial out + FP32 LSE 给第二阶段归并.
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cuda_fp8.h>
-#include <torch/types.h>
 
-#include <tuple>
 
 namespace mfa_fp8 {
 namespace {
@@ -82,21 +67,24 @@ DecodeShape check_decode_inputs(
     };
 }
 
+// V1: 每线程计算一个输出维度, 直接扫描带 scale 的分页 FP8 K/V.
+// 以重复 QK 计算换取不物化 dense KV 的正确性基线.
 template <typename scalar_t>
 __global__ void decode_fp8_kernel(
-    const scalar_t* __restrict__ q,                   // (batch, q_heads, head_dim)
-    const __nv_fp8_e4m3* __restrict__ kc,             // (blocks, block, kv_heads, head_dim)
-    const __nv_fp8_e4m3* __restrict__ vc,             // same as kc
+    const scalar_t* __restrict__ q,                   // [batch, q_heads, head_dim]
+    const __nv_fp8_e4m3* __restrict__ kc,             // [blocks, block, kv_heads, head_dim]
+    const __nv_fp8_e4m3* __restrict__ vc,             // 同 kc
     const float* __restrict__ ks,                      // payload.shape[:-1]
-    const float* __restrict__ vs,                      // same as ks
-    scalar_t* __restrict__ out,                        // (batch, q_heads, head_dim)
-    const int32_t* __restrict__ table,                 // (batch, max_blocks)
-    const int32_t* __restrict__ lens,                  // (batch,)
+    const float* __restrict__ vs,                      // 同 ks
+    scalar_t* __restrict__ out,                        // [batch, q_heads, head_dim]
+    const int32_t* __restrict__ table,                 // [batch, max_blocks]
+    const int32_t* __restrict__ lens,                  // [batch]
     int64_t qbs, int64_t qhs, int64_t kbs, int64_t kts, int64_t khs,
     int64_t vbs, int64_t vts, int64_t vhs, int64_t ksbs, int64_t ksts, int64_t kshs,
     int64_t vsbs, int64_t vsts, int64_t vshs, int64_t obs, int64_t ohs,
     int64_t table_bs, int q_heads, int kv_heads, int head_dim, int block_size,
     float softmax_scale) {
+    // 阶段 1: 每 lane 负责一个 (batch, q_head) 输出维度.
     const int batch = blockIdx.x;
     const int qh = blockIdx.y;
     const int d = blockIdx.z * kThreads + threadIdx.x;
@@ -108,6 +96,7 @@ __global__ void decode_fp8_kernel(
     float m = kEmptyLse;
     float l = 0.f;
     float acc = 0.f;
+    // 阶段 2: 扫描分页 token, 维护 online-softmax 的 (m, l, acc).
     const int length = lens[batch];
     for (int token = 0; token < length; ++token) {
         const int pos = token % block_size;
@@ -128,13 +117,13 @@ __global__ void decode_fp8_kernel(
         l = l * correction + p;
         m = next_m;
     }
+    // 阶段 3: 空上下文 l=0 时写零, 避免 NaN.
     out[int64_t(batch) * obs + int64_t(qh) * ohs + d] = static_cast<scalar_t>(acc / (l > 0.f ? l : 1.f));
 }
 
-// Each CTA handles one (batch, q_head, split, output-dimension tile). Every
-// output lane independently carries the split's online-softmax state; thread 0
-// writes its identical LSE. Empty splits retain the finite kEmptyLse sentinel
-// and write zero, matching the INT8/Triton merge contract.
+// split-K V1: 每个 CTA 处理一个 (batch, q_head, split, 输出维度 tile).
+// 各 lane 独立维护该 split 的 online-softmax 状态, thread 0 写相同的 LSE;
+// 空 split 保留有限 kEmptyLse 哨兵并写零, 与 INT8/Triton 归并契约一致.
 template <typename scalar_t>
 __global__ void decode_fp8_splitk_kernel(
     const scalar_t* __restrict__ q, const __nv_fp8_e4m3* __restrict__ kc,
@@ -244,7 +233,6 @@ at::Tensor paged_decode_fp8_cuda(
 
 /// \brief Run FP8 split-K phase, returning partial [batch,splits,q_heads,head_dim] and FP32 LSE.
 /// \param kv_per_split Positive multiple of the physical block size; prevents a split boundary
-///     from bisecting a paged KV block.
 /// \param num_splits Number of split intervals. Empty intervals use finite -1e38 LSE and zero output.
 std::tuple<at::Tensor, at::Tensor> paged_decode_fp8_splitk_cuda(
     const at::Tensor& q, const at::Tensor& kc, const at::Tensor& vc, const at::Tensor& ks,

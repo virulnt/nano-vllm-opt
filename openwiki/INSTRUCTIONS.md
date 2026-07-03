@@ -12,8 +12,10 @@
    - `kvcache_block_size` 默认 16，合法值必须是 2 的幂且 >= 16，这是 Triton tile 对齐的硬约束，不是可自由调节的调度参数
    - 项目不允许 silent fallback：目标 kernel/量化格式/执行路径不可用时必须显式报错或由 Config 字段明确选择
    - 不要把 nano-vLLM 原有的前缀哈希、引用计数、空闲队列表述为本项目原创
-   - W4A16 只有项目内 Triton 实现（`operators/w4a16/triton/`，`myvllm/layers/linear.py` 硬导入并断言 tp=1）；Marlin 已整体删除，`pyproject.toml` 也没有 `marlin` extra，`Config` 中不存在 `w4a16_backend` 字段。现存的 `architecture/overview.md`「Marlin 是可选 W4A16 后端」与 `quantization/other-paths.md`「`w4a16_backend` 仅允许 `triton`/`marlin`」是过期口径，重新生成时必须纠正
+   - W4A16 只有项目内 Triton 实现（`operators/w4a16/triton/`，`myvllm/layers/linear.py` 硬导入并断言 tp=1）；Marlin 已整体删除，`pyproject.toml` 也没有 `marlin` extra，`Config` 中不存在 `w4a16_backend` 字段
+   - `results/system/speculative/report.md` 中「Stage B 未启动」是 EAGLE-3 接入调度器之前的历史门禁结论，只证明当时的 top-1 探针与 AngelSlim 对齐修正，不包含当前引擎性能；重新生成投机解码相关页面时不得把这句历史结论当作当前状态引用，也不得因此把 EAGLE-3 写回「未接入」口径
    - `attention_backend="cuda"` 下的 scale-only INT8 与 FP8 分页 KV 已覆盖写入、prefix/chunked paged prefill 与 decode 三条路径；量化 paged prefill 直接读取 payload、FP32 scale 页和 block table，不物化 dense KV，也不回落 Triton。它们均为 correctness-first 实现，只有算子/引擎 correctness 与 standalone kernel CUDA graph capture/replay 证据，不能写成性能收益或端到端结论
+   - 投机解码：`speculative_method` 支持 `"ngram"` 与 `"eagle3"`；EAGLE-3 已从 worker 侧（`Eagle3Proposer`、`ModelRunner.run_speculative()`）接入调度器槽位预留，不再是仅有 Stage A 探针、调度器抛 `NotImplementedError` 的旧口径。硬约束：`tensor_parallel_size==1`；draft 状态必须在 finish/abort/preempt 时经 `dead_seq_ids` 显式 release，不能依赖 GC；前缀缓存命中序列显式禁用投机（不使用缺失的融合特征）；`temperature==0` 时投机与非投机逐 token 输出必须严格一致。当前只有生命周期与正确性证据，接受长度、TTFT/TPOT、吞吐与 W8A8/INT8 KV 组合的端到端收益仍无 `results/` 支撑，不得外推为性能结论
 
 3. 事实源优先级（写文档时按此裁决冲突）
    用户当前任务要求 > 已确认 feature spec（.superpowers/specs/，本地保留、未公开） > results/ 下的实测证据 > 当前代码/测试/配置 > README 与本 wiki 等说明文档

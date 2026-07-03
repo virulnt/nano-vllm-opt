@@ -1,16 +1,10 @@
-// CUDA quantized paged KV materialization baseline.
+// 量化分页 KV materialization 的 CUDA correctness baseline.
 //
-// 一维 grid 覆盖输出 [table_row, block_token, kv_head, head_dim]。每个元素根据
-// block_table 找物理块并在寄存器完成 payload * FP32 scale；-1 padding 映射到物理块 0，
-// 与 Triton 乙档语义一致。该算子只服务 benchmark/correctness，不接生产 attention。
+// K/V_out[row,t,h,d] = payload[table[row],t,h,d] * scale[table[row],t,h]. 一维 grid
+// 覆盖输出, 线程在寄存器完成回读. -1 padding 映射物理块 0, 与 Triton 对拍语义一致.
+// 这是不复用 scale, 不融合 attention 的 V1, 只服务 benchmark/correctness.
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cuda_fp8.h>
-#include <torch/types.h>
 
-#include <tuple>
-#include <vector>
 
 namespace nano_kv_cache {
 namespace {
@@ -18,6 +12,8 @@ constexpr int kMaterializeThreads = 256;
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3), "E4M3FN ABI must be one byte");
 
+// V1: 每线程反量化一个分页 KV 元素, 用同一物理页读取 payload 与 scale.
+// 该基线不缓存 scale, 用于独立检查 block_table 回读语义.
 template <typename payload_t, typename out_t>
 __global__ void materialize_kernel(
     const payload_t* __restrict__ k_src, const payload_t* __restrict__ v_src,
@@ -28,13 +24,16 @@ __global__ void materialize_kernel(
     const int64_t scale_block = int64_t(block_size) * kv_heads;
     for (int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; index < total;
          index += int64_t(blockDim.x) * gridDim.x) {
+        // 阶段 1: 从线性输出索引还原逻辑表行和页内位置.
         const int64_t row = index / payload_block;
         const int64_t in_block = index - row * payload_block;
         const int64_t token_head = in_block / head_dim;
+        // 阶段 2: payload 与 scale 必须索引同一物理页, -1 padding 映射页 0.
         const int32_t src_block = max(table[row], 0);
         const int64_t scale_index = int64_t(src_block) * scale_block + token_head;
         const float k = static_cast<float>(k_src[int64_t(src_block) * payload_block + in_block]) * ks[scale_index];
         const float v = static_cast<float>(v_src[int64_t(src_block) * payload_block + in_block]) * vs[scale_index];
+        // 阶段 3: 仅反量化当前元素, 不暂存整页 dense KV.
         k_dst[index] = static_cast<out_t>(k);
         v_dst[index] = static_cast<out_t>(v);
     }

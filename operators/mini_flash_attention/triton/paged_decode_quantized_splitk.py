@@ -20,8 +20,6 @@ from .paged_decode_quantized import DECODE_NUM_WARPS, MAX_SPLITS
 from .paged_decode_quantized_merge import merge_paged_decode_quantized_splits
 
 # A second launch plus workspace is not worthwhile below this context length.
-# This is a policy threshold, not an implicit fallback: callers can pass an
-# explicit ``num_splits`` to benchmark or force either implementation.
 SPLIT_K_MIN_CONTEXT = 2048
 
 
@@ -49,8 +47,6 @@ def auto_quantized_decode_num_splits(
     if sm_count is None:
         sm_count = _sm_count(torch.cuda.current_device())
     target = math.ceil(sm_count / (batch * num_q_heads))
-    # Keep at least 256 tokens in a split: smaller partitions pay the reduction
-    # launch/workspace cost without enough independent KV work to amortize it.
     max_by_context = max(1, max_context_len // 256)
     return max(1, min(target, max_by_context, MAX_SPLITS))
 
@@ -117,7 +113,6 @@ def _paged_decode_quantized_split_kernel(
     table_base = block_table_ptr + batch_idx * stride_btb
 
     # ``kv_per_split`` is aligned to BLOCK_SIZE, therefore all BLOCK_N tiles
-    # begin in a single physical page and retain the paged-kernel invariant.
     for block_start in range(split_start, split_end, BLOCK_N):
         physical_block = tl.load(table_base + block_start // BLOCK_SIZE).to(tl.int64)
         offsets_n = block_start + tl.arange(0, BLOCK_N)
@@ -210,7 +205,6 @@ def paged_decode_quantized_splitk(
     batch, num_q_heads, head_dim = q.shape
     _, block_size, num_kv_heads, _ = k_cache.shape
     block_n = min(64, block_size)
-    # Align the split boundary to pages so a tile cannot index two physical blocks.
     kv_per_split = math.ceil(max_context_len / num_splits / block_size) * block_size
     num_splits = math.ceil(max_context_len / kv_per_split)
 
@@ -248,8 +242,5 @@ def paged_decode_quantized_splitk(
         num_warps=DECODE_NUM_WARPS,
     )
 
-    # Log-sum-exp is the independently reduced softmax state.  Empty splits use
     # a finite -1e38 sentinel LSE (see _paged_decode_quantized_split_kernel
-    # above) and therefore receive uniform, harmless weight without a special
-    # host branch; merge kernel preserves this exactly (T6, spec §3.5).
     return merge_paged_decode_quantized_splits(partial_out, partial_lse)

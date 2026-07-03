@@ -1,7 +1,7 @@
 {
-  "updatedAt": "2026-08-19T17:36:07.462Z",
+  "updatedAt": "2026-08-21T11:53:49.538Z",
   "command": "update",
-  "gitHead": "0f794c05f6160b885eb77cc0c0b3fcbf6b00ca04",
+  "gitHead": "7bdb0303e5d8cc79a8f9772869530fb527c99653",
   "model": "gpt-5.6-sol",
   "status": "complete",
   "language": "zh-CN"

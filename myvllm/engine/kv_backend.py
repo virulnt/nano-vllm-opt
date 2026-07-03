@@ -446,9 +446,7 @@ class QuantizedKVBackend:
         self._store(k, v, storage, metadata)
         if self.attention_backend == "cuda":
             if self.mode is KVQuantMode.FP8_PER_TOKEN_HEAD:
-                # This correctness-first route directly consumes E4M3FN payload and
                 # FP32 scale pages, and selects its explicit split-K path from host
-                # scheduling metadata. It has no implicit INT8/Triton substitute.
                 from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_fp8_cuda_auto
 
                 return paged_decode_quantized_fp8_cuda_auto(
@@ -478,8 +476,6 @@ class QuantizedKVBackend:
                 metadata.block_tables,
                 metadata.context_lens,
                 softmax_scale=softmax_scale,
-                # Decode scheduler already knows this host integer.  Passing it
-                # avoids a per-layer device→host sync merely to choose split-K.
                 max_context_len=getattr(metadata, "max_seqlen_k", 0) or None,
             )
         return paged_decode_quantized(
@@ -491,8 +487,6 @@ class QuantizedKVBackend:
             metadata.block_tables,
             metadata.context_lens,
             scale=softmax_scale,
-            # Decode scheduler already knows this host integer.  Passing it
-            # avoids a per-layer device→host sync merely to choose split-K.
             max_context_len=getattr(metadata, "max_seqlen_k", 0) or None,
         )
 

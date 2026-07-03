@@ -13,9 +13,6 @@ from operators.mini_flash_attention.pytorch import varlen_attention_ref
 
 pytestmark = pytest.mark.gpu
 
-# Every supported page size covers B-1/B/B+1 and therefore tail, exact-page, and
-# second-physical-page addressing under a scrambled block table. The two head
-# layouts cover GQA and MHA; D=128 is the native CUDA decode production width.
 _CASES = [
     (16, [1, 15, 16, 17], [1, 2, 3, 4], 64, 8, 2),
     (32, [31, 32, 33], [3, 4, 5], 64, 2, 2),
@@ -58,9 +55,6 @@ def _case(
     torch.manual_seed(521)
     fp_k = torch.randn(num_blocks, block_size, kv_heads, head_dim, device="cuda", dtype=dtype)
     fp_v = torch.randn_like(fp_k)
-    # Exercise scale-only edge vectors in pages selected by the scrambled table:
-    # zero (minimum scale), constant, and an outlier. The oracle retains FP32
-    # payload*scale products until varlen_attention_ref converts its final output.
     fp_k[table_rows[0][0], 0, 0].zero_()
     fp_v[table_rows[0][0], 0, 0].zero_()
     fp_k[table_rows[1][0], 0, 1].fill_(0.03125)
@@ -111,10 +105,6 @@ def test_cuda_paged_prefill_quantized_matches_independent_oracle(payload_dtype, 
 def test_cuda_paged_prefill_quantized_is_cuda_graph_capturable(payload_dtype, dtype):
     from operators.mini_flash_attention.cuda import paged_prefill_quantized_cuda
 
-    # Keep all captured input allocations and shapes fixed, then overwrite every
-    # dynamic paged metadata tensor and the referenced page contents before replay.
-    # This proves graph replay reads current block-table/prefix-sum values rather
-    # than treating the captured prefix/chunked mapping as static.
     primary = _case(payload_dtype, dtype, *_CASES[0], table_offset=0)
     alternate = _case(payload_dtype, dtype, *_CASES[0], table_offset=1)
     q, kc, vc, ks, vs, table, cu_q, cu_k, _ = primary

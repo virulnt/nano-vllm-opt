@@ -18,12 +18,7 @@
 //   gate 与 up 在同一行内相距 k 个元素，所以 `row + k` 的 16 字节对齐由 k % 8 == 0 保证，
 //   不需要对 up 单独放宽条件。
 
-#include "reduce.cuh"
 
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
 namespace nano_fused_quant {
 

@@ -17,3 +17,16 @@
 - 外部研究先搜本地代码；确有未知点时按 `rules/tools.md` 使用官方文档或 Exa。
 - `results/` 与 `openwiki/` 是保留的只读历史资料，不手改生成页面；`data/`、`logs/`、缓存与 IDE
   文件是本地生成物，不是版本化事实源。
+
+<!-- OPENWIKI:START -->
+
+## OpenWiki
+
+This repository has a generated `openwiki/` evidence index. It is optional just-in-time context, not required startup reading.
+
+- Treat source code and tests as authoritative. A brief's unknowns and review items are verification gaps, not automatic requirements.
+- Prefer the narrowest quiet validation that proves the changed behavior. Preserve complete failure output.
+
+The scheduled OpenWiki GitHub Actions workflow refreshes the repository wiki. Do not hand-edit generated OpenWiki pages unless explicitly asked; prefer updating source code/docs and letting OpenWiki regenerate.
+
+<!-- OPENWIKI:END -->

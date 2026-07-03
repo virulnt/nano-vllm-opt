@@ -145,8 +145,6 @@ def test_standalone_triton_producers_match_independent_fp32_reference(dtype):
     gate_up = torch.randn(m, 2 * k, device="cuda", dtype=dtype)
     actual_silu = silu_and_mul_standalone(gate_up)
     expected_silu = _compiled_silu_and_mul_reference(gate_up)
-    # exp instruction lowering can differ by one FP16 ulp from torch.compile's
-    # reference even though both use FP32 opmath before the final cast.
     torch.testing.assert_close(actual_silu, expected_silu, rtol=1e-3, atol=5e-5)
 
 

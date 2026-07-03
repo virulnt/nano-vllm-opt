@@ -7,7 +7,6 @@
 // WMITER x WNITER x TM x TN 的寄存器计算循环，任何一处笔误都会让三个 kernel
 // 在同一个 bug 上各自错一次而互相发现不了。
 
-#include "../common.cuh"
 
 namespace nano_gemm {
 

@@ -9,13 +9,13 @@ openwiki:
   source_paths: [operators/_harness.py, operators/mini_flash_attention/__init__.py, operators/kv_cache/__init__.py, operators/fused_quant/__init__.py, operators/gemm/__init__.py, operators/quant_fp8/__init__.py, myvllm/engine/kv_backend.py, myvllm/quant/backend.py, myvllm/layers/w4a16_triton.py]
   symbols: [Case, Report, QuantizedKVBackend, paged_prefill_quantized_cuda, paged_decode_quantized_cuda_auto, fp8_gemm_triton_epilogue, w4a16_gemm]
   test_paths: [operators/mini_flash_attention/test.py, operators/fused_quant/test.py, operators/gemm/test.py, operators/kv_cache/test.py, tests/engine/kv_cache/test_backend_capability_matrix.py, tests/kernels/test_paged_prefill_quantized_cuda.py, tests/kernels/test_paged_decode_quantized_cuda.py, tests/kernels/test_fp8_gemm.py]
-  invariants: [后端由调用方或明确 Config 字段选择，算子包不提供自动 fallback。, 8-bit KV payload 与逐 token 逐 KV head 的 FP32 scale 同槽绑定。, CUDA 量化分页 KV 只有正确性与 standalone CUDA graph 证据，不构成端到端性能结论。, W4A16 当前不属于 operators 多后端目录。]
+  invariants: [后端由调用方或明确 Config 字段选择，算子包不提供自动 fallback。, 8-bit KV payload 与逐 token 逐 KV head 的 FP32 scale 同槽绑定。, CUDA 量化分页 KV 只有正确性与 standalone CUDA graph 证据，不构成端到端性能结论。, W4A16 当前只有项目内 Triton 实现且不属于 operators 多后端目录。]
   validation_commands: [uv run python operators/mini_flash_attention/test.py --backends pytorch,triton]
 ---
 
 # 算子抽象、后端实现与生产接线
 
-`operators/` 是注意力、producer-fused/逐 token 量化、INT8/FP8 GEMM 与 KV Cache 写入/反量化的实现事实源；`myvllm/` 通过 [KV backend](../architecture/kv-cache.md)、[量化方案解析](../quantization/w8a8.md)和[模型层](../model/layers.md)把这些实现接入引擎。当前源码中的 W4A16 是例外：唯一实现仍在 `myvllm/layers/w4a16_triton.py`，不属于 `operators/` 后端目录。
+`operators/` 是注意力、producer-fused/逐 token 量化、INT8/FP8 GEMM 与 KV Cache 写入/反量化的实现事实源；`myvllm/` 通过 [KV backend](../architecture/kv-cache.md)、[量化方案解析](../quantization/w8a8.md)和[模型层](../model/layers.md)把这些实现接入引擎。W4A16 是同级算子族，但当前 checkout 的唯一 kernel 位于 `myvllm/layers/w4a16_triton.py`，由 `linear.py` 直接消费，尚未迁入 `operators/` 后端目录。
 
 ## 三层结构：契约、后端、kernel
 
@@ -23,7 +23,7 @@ openwiki:
 2. **后端包**：`pytorch/`、`triton/`、`cuda/` 以及部分 GEMM 的 `cutlass/`、`cute/` 是平级实现。PyTorch 通常担当独立数学 oracle；Triton 是主要生产实现；CUDA 只有在调用方或 `Config` 明确选择时可达。目录存在不等于已被引擎消费，也不表示性能优先级。
 3. **具体 kernel**：后端包中的 `kernel.py`、Triton JIT 函数和 `csrc`/`.cu` 文件拥有 launch、tile、对齐与硬件约束。CUDA extension 延迟到首次调用才构建；仅导入算子族不应触发 nvcc。
 
-`operators/_harness.py` 的 `Case`、`Report`、`time_op()` 为算子本地 `test.py`/`benchmark.py` 提供薄框架。默认存在跳过项时返回非零，只有显式 `--allow-skip` 才允许跳过后成功，避免缺 GPU 或缺 extension 被误报为通过。该框架证明算子实现间的数值关系；`tests/` 仍负责证明 [引擎执行路径](../architecture/engine.md)确实调用目标后端。
+`operators/_harness.py` 的 `Case`、`Report`、`time_op()` 为算子本地 `test.py` 和其中的计时报告提供薄框架。默认存在跳过项时返回非零，只有显式 `--allow-skip` 才允许跳过后成功，避免缺 GPU 或缺 extension 被误报为通过。该框架证明算子实现间的数值关系；`tests/` 仍负责证明 [引擎执行路径](../architecture/engine.md)确实调用目标后端。
 
 ## 算子族与生产边界
 
@@ -34,6 +34,7 @@ openwiki:
 | `gemm` | `a:int8[M,K]`、`b:int8[N,K]`，逐行/逐输出通道 FP32 scale，INT32 累加 | `operators.gemm.triton.int8_gemm` | PyTorch oracle；CUDA/CUTLASS/CuTe 需直接选择，CUTLASS 对 K 有对齐约束 |
 | `quant_fp8` | `a/b:float8_e4m3fn`，布局为 `[M,K]` 与 `[N,K]`；scale 分别 `[M]`、`[N]` FP32，FP32 累加 | `torch._scaled_mm` 或 Triton 尾声，由 `w8a8_fp8_gemm_backend` 明确选择 | CUDA/CUTLASS/CuTe 不参加引擎 `auto_probe` |
 | `kv_cache` | 单层 payload `[B,S,Hkv,D]`；scale `[B,S,Hkv] float32`；同槽、同生命周期 | Triton 或显式 CUDA 写入；attention consumer 在 `mini_flash_attention` | materialize/dequant 是评测入口，不是生产 attention |
+| W4A16 | `qweight:int32[K/8,N]`、`scales:[K/group_size,N]`、FP16/BF16 激活，固定零点 8 | `LinearBase` 直接调用 `myvllm.layers.w4a16_triton.w4a16_gemm` | 唯一 Triton 实现，packed 权重断言 TP=1；无 Marlin、无后端字段 |
 
 PyTorch、Triton、CUDA 是平级的**显式实现选择**，没有“目标实现失败后换另一个”的分派。算子族本身也不提供自动择优 wrapper；实际生产选择由 `build_kv_backend()`、`resolve_linear_backend()` 或直接 import 决定。
 

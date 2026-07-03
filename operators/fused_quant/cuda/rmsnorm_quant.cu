@@ -15,7 +15,6 @@
 //
 // 访存策略：对齐允许时走 16 字节向量化路径（一次 8 个 16-bit 元素），否则整行退回标量
 //   循环。两条路径由 host 侧的对齐条件静态选择，是同语义实现，不是「kernel 不可用时的
-//   fallback」。
 //   与 silu_mul_quant.cu 不同的是，这里**无法从原理上保证逐位相同**：向量化改变了每个
 //   线程认领的元素集合，sum(x^2) 的 FP32 累加顺序随之改变，variance 原则上可能差最后
 //   一位并经 rsqrt 传到 y（silu 只有 max 归约，对顺序不敏感）。实测在 fp16/bf16 ×
@@ -24,12 +23,7 @@
 //   判据是各自对 pytorch oracle 的 1 LSB / 0.1% 门限（operators/fused_quant/test.py），
 //   而不是互相逐位比对；新增 K 或 dtype 时不要假定这份逐位一致会继续成立。
 
-#include "reduce.cuh"
 
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
 namespace nano_fused_quant {
 

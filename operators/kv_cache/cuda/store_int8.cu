@@ -1,4 +1,3 @@
-// Scale-only symmetric INT8 KV cache fused quantize + paged scatter write.
 //
 // 线程映射有两条同数学、逐位等价的路径，grid 都是 (tokens, kv_heads)：
 //   - warp 路径：每 lane 认领 count = head_dim/32 个连续元素，一个 CTA 恰为一个 warp 负责
@@ -38,16 +37,8 @@
 // 性能取舍: 每 block 写两个 INT8 payload 向量和两个 FP32 scale, 不物化反量化
 // 临时张量；不得由单点冒烟推断端到端性能。
 
-#include "lane_vector.cuh"
-#include "reduce.cuh"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
-#include <cfloat>
-#include <cstdint>
-#include <cmath>
 
 namespace nano_kv_cache {
 
@@ -348,7 +339,6 @@ void store_int8_cuda(
 
 // operators.kv_cache.cuda 的 PyTorch extension 绑定。
 
-#include <torch/extension.h>
 
 namespace nano_kv_cache {
 

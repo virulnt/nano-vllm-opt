@@ -19,8 +19,6 @@
 //   有效计算线程数被砍半；v12 换用 `cuda::memcpy_async` 让全部线程都能算，
 //   搬运工作交给异步拷贝引擎而不是占用计算线程的时间片。
 
-#include "../common.cuh"
-#include "warptile.cuh"
 
 namespace nano_gemm {
 

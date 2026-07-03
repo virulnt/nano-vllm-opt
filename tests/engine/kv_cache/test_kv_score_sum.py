@@ -120,7 +120,6 @@ def test_score_sum_validation():
             key,
             value,
             slots,
-            *cache,
             score_sum=torch.zeros(NUM_BLOCKS, dtype=torch.float16, device="cuda"),
         )
     with pytest.raises(ValueError, match="物理块数"):
@@ -128,7 +127,6 @@ def test_score_sum_validation():
             key,
             value,
             slots,
-            *cache,
             score_sum=torch.zeros(NUM_BLOCKS + 1, dtype=torch.float32, device="cuda"),
         )
 

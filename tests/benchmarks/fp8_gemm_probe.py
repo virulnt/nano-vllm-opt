@@ -36,7 +36,6 @@ DEV = "cuda"
 
 # Qwen3-4B 四类线性层：(projection, N 输出通道, K 输入通道)，与
 # operators/gemm/benchmark.py 的 QWEN3_4B_SHAPES 同一事实源（hidden=2560,
-# intermediate=9728, q=32*128=4096, kv=8*128=1024）。
 QWEN3_4B_SHAPES = (
     ("qkv_proj", 6144, 2560),
     ("o_proj", 2560, 4096),

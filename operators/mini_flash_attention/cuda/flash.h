@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstdint>
-#include <cuda_runtime.h>
 
 namespace mfa {
 
@@ -36,11 +34,11 @@ struct ForwardParams {
     int window_size_left;
     int window_size_right;
 
-    int heads;          // number of heads
-    int kv_heads;       // number of key/value heads
-    int kv_group_size;  // ratio of heads / kv_heads
+    int heads;          // query head 数
+    int kv_heads;       // key/value head 数
+    int kv_group_size;  // heads / kv_heads
 
-    int batch;  // batch size
+    int batch;  // batch 大小
     int seqlen_q;
     int seqlen_k;
 
@@ -50,25 +48,25 @@ struct ForwardParams {
 
     bool is_bf16;
 
-    // For variable-length sequences (continuous batching)
-    int* __restrict__ cu_seqlens_q;  // cumulative sequence lengths for Q [batch+1]
-    int* __restrict__ cu_seqlens_k;  // cumulative sequence lengths for K [batch+1]
-    int max_seqlen_q;  // maximum sequence length in the batch for Q
-    int max_seqlen_k;  // maximum sequence length in the batch for K
+    // varlen/continuous batching 的 Q/K prefix sum, 形状均为 [batch+1].
+    int* __restrict__ cu_seqlens_q;
+    int* __restrict__ cu_seqlens_k;
+    int max_seqlen_q;  // batch 内 Q 的最大序列长
+    int max_seqlen_k;  // batch 内 K 的最大序列长
 
 
-    void * __restrict__ block_table; // optional block table for flash attention with KV caching
+    void * __restrict__ block_table; // 可选 paged-KV block table
     int block_table_batch_stride;
     int page_block_size;
-    size_t k_cache_block_stride; // stride between blocks in the KV cache
+    size_t k_cache_block_stride; // KV cache 相邻物理块的 stride
     size_t v_cache_block_stride;
 
 
     int* __restrict__ seqlens_k;
 
-    int num_splits; // number of splits for KV caching
+    int num_splits; // KV cache 的 split 数
 
-    // The pointer to the softmax sum.
+    // softmax 累加状态的指针.
     void * __restrict__ softmax_lse_ptr;
     void * __restrict__ softmax_lseaccum_ptr;
 

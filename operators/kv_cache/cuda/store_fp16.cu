@@ -1,20 +1,17 @@
-// 原精度分页 KV 的原生 CUDA scatter backend。
+// FP16/BF16 分页 KV scatter 的 CUDA baseline.
 //
-// Grid=(tokens,), block=256。一个 CTA 处理一个输入 token：slot_mapping[token] 给出
-// 目标物理 slot（-1 表示 padding，不读写）；每线程以 grid-stride 覆盖该 token 的
-// contiguous [kv_heads, head_dim] 行。K/V 使用各自 token stride 读取，因而支持 fused
-// QKV 切片；物理 cache 要求 contiguous，目标偏移恒为 slot * (kv_heads * head_dim)。
-// 没有归约、临时存储或同步，且 launch 使用调用方当前 CUDA stream，可 graph capture。
+// cache[slot[token],head,dim] = key/value[token,head,dim]. grid=(tokens,), 一个 CTA
+// 用 grid-stride 搬运一个连续 head row. -1 padding 在读写前退出. 它不量化也不归约,
+// 是 INT8/FP8 写核共用 slot 语义的 V1, 当前 stream 上异步执行.
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/types.h>
 
 namespace nano_kv_cache {
 namespace {
 
 constexpr int kThreads = 256;
 
+// V1: 一个 CTA scatter 一个 token 的完整 KV 行, 不需要跨线程归约或同步.
+// 它是量化写核共享的 slot 映射基线.
 template <typename scalar_t>
 __global__ void store_fp16_kernel(
     const scalar_t* __restrict__ key,       // [tokens, kv_heads, head_dim], token stride supplied
@@ -25,11 +22,13 @@ __global__ void store_fp16_kernel(
     int64_t key_stride_t,
     int64_t value_stride_t,
     int row_width) {
+    // 阶段 1: 一个 CTA 拥有一个 token, padding 在修改 cache 前退出.
     const int token = blockIdx.x;
     const int32_t slot = slot_mapping[token];
     if (slot == -1) {
         return;
     }
+    // 阶段 2: 保留独立输入 stride, 写入连续的目标分页行.
     const int64_t src_k = static_cast<int64_t>(token) * key_stride_t;
     const int64_t src_v = static_cast<int64_t>(token) * value_stride_t;
     const int64_t dst = static_cast<int64_t>(slot) * row_width;

@@ -1,24 +1,9 @@
-// FP8 E4M3 GEMM 的原生 CUDA correctness backend。
+// FP8 E4M3 GEMM 的 CUDA correctness-first V1.
 //
-// 语义与 operators.quant_fp8.triton 一致：A [M, K] 与 B [N, K]（按 [K, N]
-// 解释）先以 FP32 累加，再在 epilogue 乘 per-row A scale 与 per-column B scale。
-// 这是独立 CUDA 实现，不能调用 PyTorch 或 Triton GEMM 充当 backend。
-//
-// 执行映射：grid/block 的二维线程索引一一对应 C [M, N] 的元素；每线程沿 K 标量
-// 累加。这个初始版本优先保证任意 K/N 尾块和非紧密行距的正确性，未承诺吞吐优势，
-// 因而只注册为 study backend。A/B 的 K 维必须连续，行 stride 由 wrapper 显式传入。
-// PyTorch float8_e4m3fn 与 CUDA __nv_fp8_e4m3 都是 NVIDIA E4M3FN 的一个字节编码；
-// static_assert 固定这一 ABI 假设，测试以 PyTorch float64 oracle 覆盖数值结果。
-//
-// kernel 使用调用方当前 CUDA stream，只有 device 侧执行，不含 host 同步，故在 extension
-// 已构建后可被 CUDA graph capture。M/N 尾块由行列边界检查跳过；K 无需 tile mask，
-// 因为每个有效 C 元素完整地循环 [0, K)。
+// C[m,n] = sum_k A[m,k]*B[n,k] * a_scale[m] * b_scale[n]. 每线程处理一个 C 元素,
+// FP32 累加后才应用 scale. 它刻意不用 tile/tensor core, 以最短地址公式覆盖 stride 与尾块;
+// E4M3FN 的一字节 PyTorch/CUDA ABI 由 static_assert 固定, launch 使用当前 stream.
 
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cuda_fp8.h>
-#include <torch/types.h>
 
 namespace nano_quant_fp8 {
 
@@ -30,6 +15,8 @@ constexpr int kTileN = 16;
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "PyTorch and CUDA E4M3 payloads must both occupy one byte");
 
+// V1: 每线程完成一个 C[m,n], 隔离 FP8 payload 到 FP32 累加再反量化的基线语义.
+// 不做 tile 或 tensor core, 让 stride 和尾块行为可直接对拍.
 template <typename scalar_t>
 __global__ void fp8_gemm_kernel(
     const __nv_fp8_e4m3* __restrict__ a,  // [M, K], stride_am elements
@@ -38,18 +25,21 @@ __global__ void fp8_gemm_kernel(
     const float* __restrict__ b_scale,    // [N]
     scalar_t* __restrict__ c,             // [M, N], stride_cm elements
     int m, int n, int k, int64_t stride_am, int64_t stride_bn, int64_t stride_cm) {
+    // 阶段 1: 每线程映射一个输出元素, 提前返回屏蔽 M/N 尾块.
     const int row = blockIdx.y * blockDim.y + threadIdx.y;
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= m || col >= n) {
         return;
     }
 
+    // 阶段 2: 完整 K 行先用 FP32 累加, 两侧 scale 只在尾段应用.
     float acc = 0.0f;
     const __nv_fp8_e4m3* a_row = a + static_cast<int64_t>(row) * stride_am;
     const __nv_fp8_e4m3* b_row = b + static_cast<int64_t>(col) * stride_bn;
     for (int kk = 0; kk < k; ++kk) {
         acc += static_cast<float>(a_row[kk]) * static_cast<float>(b_row[kk]);
     }
+    // 阶段 3: 一次应用逐行/逐列反量化 scale, 与 oracle 尾段一致.
     c[static_cast<int64_t>(row) * stride_cm + col] =
         static_cast<scalar_t>(acc * a_scale[row] * b_scale[col]);
 }
@@ -127,7 +117,6 @@ at::Tensor fp8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Ten
 
 // operators.quant_fp8.cuda 的 PyTorch extension 绑定。
 
-#include <torch/extension.h>
 
 namespace nano_quant_fp8 {
 

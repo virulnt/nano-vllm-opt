@@ -19,9 +19,9 @@ tags: [overview, navigation, qwen3]
 - [其他量化路径](quantization/other-paths.md)：在线 INT8、W4A16 与 RTN/SmoothQuant oracle 边界。
 - [模型与层](model/layers.md)：Qwen3/Llama registry、TP Linear、attention、模型扩展。
 - [算子](operators/overview.md)：后端注册、Triton/CUDA attention、融合量化、INT8/FP8 GEMM、KV 与固定 W4A16 边界。
-- [异步引擎](engine/async.md)、[投机解码](engine/speculative.md)、[PD 原型](engine/pd.md)：三种独立状态所有权和支持面。
+- [异步引擎](engine/async.md)、[投机解码](engine/speculative.md)、[PD 原型](engine/pd.md)：三种独立状态所有权和支持面；投机页覆盖 N-gram 与已接入 worker 的 EAGLE-3。
 - [HTTP 服务](interfaces/server.md)：OpenAI 风格 endpoint、SSE、错误契约。
-- [历史质量资料](profiling/evaluation.md) 与 [历史性能资料](profiling/benchmarks.md)：归档结果的适用边界。
+- [质量门禁](profiling/evaluation.md) 与 [三层性能分析](profiling/benchmarks.md)：PPL/logits/Recovery 门禁，以及算子→引擎→端到端的归因方法。
 
 ## 任务路由
 
@@ -33,10 +33,10 @@ tags: [overview, navigation, qwen3]
 | attention、融合量化或 GEMM backend | [算子](operators/overview.md) | `operators._harness.Report`、各算子族 `__init__.py`、`paged_prefill_quantized_cuda`、`fp8_gemm_triton_epilogue` | `operators/*/test.py`、`test_paged_prefill_quantized_cuda.py`、`test_fp8_gemm.py` | `uv run python operators/mini_flash_attention/test.py --backends pytorch,triton` |
 | 模型结构或新增 architecture | [模型与层](model/layers.md) | `MODEL_REGISTRY`、模型类、`packed_modules_mapping` | `test_model_runner_spec.py` | `uv run pytest tests/engine/test_model_runner_spec.py -q` |
 | HTTP/流式取消 | [HTTP 服务](interfaces/server.md)、[异步引擎](engine/async.md) | `create_app`、`AsyncLLMEngine.generate` | `test_server_protocol.py`、`test_async_engine.py` | `uv run pytest tests/entrypoints/test_server_protocol.py -q` |
-| 投机或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `NgramProposer`、`rejection_verify`、`PDEngine` | `tests/speculative/`、`tests/distributed/pd/` | `uv run pytest tests/speculative/test_ngram_proposer.py tests/speculative/test_rejection_verify.py -q` |
+| N-gram/EAGLE-3 投机或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `NgramProposer`、`Eagle3Proposer`、`ModelRunner.run_speculative`、`rejection_verify`、`PDEngine` | `test_rejection_verify.py`、`test_eagle3_proposer.py`、`test_scheduler_spec.py`、`tests/distributed/pd/` | `uv run pytest tests/speculative/test_rejection_verify.py tests/speculative/test_eagle3_proposer.py tests/engine/test_scheduler_spec.py -q` |
 | W4A16 权重布局或 GEMM | [其他量化路径](quantization/other-paths.md)、[算子](operators/overview.md) | `LinearBase`、`myvllm.layers.w4a16_triton.w4a16_gemm` | `test_w4a16_linear.py`、`test_w4a16.py` | `uv run pytest tests/quantization/test_w4a16_linear.py tests/kernels/test_w4a16.py -q` |
-| 历史 serving、容量与用户指标 | [历史性能资料](profiling/benchmarks.md) | 已归档 | 已归档 | 不可在当前工作树重跑 |
-| 历史数值/性能结论 | [历史质量资料](profiling/evaluation.md)、[历史性能资料](profiling/benchmarks.md) | 已归档 | 已归档 | 不可在当前工作树重跑 |
+| 性能测量、TTFT/TPOT、容量或归因 | [三层性能分析](profiling/benchmarks.md) | `run_with_latency`、`op_serving_cell`、`op_perf`、`write_result_document` | `test_bench_serving.py`、`test_perf_matrix.py`、`test_steploop.py`、`test_protocol.py` | `uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_perf_matrix.py tests/benchmarks/test_steploop.py tests/benchmarks/test_protocol.py -q` |
+| PPL、logits fidelity、Recovery 或 adapter | [质量门禁](profiling/evaluation.md) | `compute_ppl_chunked`、`compute_fidelity`、`recovery_pct`、`NanoVLLMLM` | `test_fidelity_gate.py`、`test_quality_utils.py`、`test_baselines.py` | `uv run pytest tests/benchmarks/test_fidelity_gate.py tests/benchmarks/test_quality_utils.py tests/benchmarks/test_baselines.py -q` |
 
 ## 先检查的硬约束
 
@@ -59,4 +59,4 @@ uv run pytest tests -q
 
 ## Backlog
 
-无已知因证据不足而延后的重大系统。EAGLE-3 被源码明确限定为 Stage A，尚未接入 `Scheduler`；这不是文档缺口，详见[投机解码](engine/speculative.md)。
+无已知因证据不足而延后的重大系统。EAGLE-3 已接入 scheduler 槽位预留与 worker 侧提案，但接受长度、W8A8/INT8 KV 组合和端到端性能仍无当前 `results/` 证据；这是明确的验证边界而非未记录系统，详见[投机解码](engine/speculative.md)。

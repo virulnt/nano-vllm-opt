@@ -1,30 +1,18 @@
-// Native CUDA fused INT8/FP8 scale-only paged prefill (correctness-first v1).
+// INT8/FP8 scale-only paged prefill 的 correctness-first V1.
 //
-// Grid=(total_q, q_heads, ceil(head_dim/128)). A thread owns one output element
-// and independently evaluates the causal, right-aligned online softmax over the
-// paged K/V payload. This directly consumes payload plus per-token-per-KV-head
-// FP32 scale pages; it intentionally never materializes a dense FP16/BF16 cache.
-// Unlike decode, scales are applied per element before QK/PV accumulation: prefill
-// must not use decode's scale-folding order. The repeated QK reduction per output lane is correctness-first, not a throughput
-// claim. Current-stream launches have no host readback and are CUDA-graph safe
-// after extension build. Static layout is checked by the wrapper; device-side
-// checks trap on invalid prefix sums or block-table entries before dereferencing
-// them, retaining graph safety without a host readback. The wrapper validates
-// INT8/FP8 storage explicitly and never substitutes the Triton backend.
+// grid=(total_q,q_head,ceil(head_dim/128)), 一线程计算一个输出元素的右对齐 causal online
+// softmax. payload 与 per-token-per-KV-head FP32 scale 原地读取, 不物化 dense KV. prefill
+// 在 QK/PV 累加前逐元素反量化, 不能复用 decode 的 scale-folding 顺序; 无 host readback,
+// 非法 device metadata 在解引用前 trap, 保留 CUDA graph capture.
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cuda_fp8.h>
-#include <torch/types.h>
 
 namespace mfa_prefill_quant {
 namespace {
 
 constexpr int kThreads = 128;
 
-// Metadata is CUDA-resident in production and may be replayed under a CUDA graph.
-// Trap rather than read it on the host: malformed prefix sums or page IDs fail
-// explicitly before an out-of-bounds dereference without adding synchronization.
+// metadata 常驻 CUDA, 可在 CUDA graph 下重放. 非法 prefix sum 或 page ID 在越界
+// 解引用前 trap, 不通过 host readback 校验而引入同步.
 __device__ __forceinline__ void require_valid_metadata(bool condition) {
     if (!condition) asm volatile("trap;");
 }
@@ -81,6 +69,8 @@ Shape check_inputs(
             static_cast<int>(kc.size(0)), static_cast<int>(table.size(1))};
 }
 
+// V1: 每线程计算一个 prefill 输出维度, 逐元素反量化分页 K/V.
+// 与 decode 的 scale-folding 不同, 这里保持 prefill 的 FP32 累加顺序.
 template <typename scalar_t, typename payload_t>
 __global__ void paged_prefill_quantized_kernel(
     const scalar_t* __restrict__ q, const payload_t* __restrict__ kc, const payload_t* __restrict__ vc,
@@ -90,14 +80,15 @@ __global__ void paged_prefill_quantized_kernel(
     int64_t vhs, int64_t ksbs, int64_t ksts, int64_t kshs, int64_t vsbs, int64_t vsts, int64_t vshs,
     int64_t ots, int64_t ohs, int64_t table_bs, int total_q, int num_seqs, int q_heads, int kv_heads,
     int head_dim, int block_size, int num_blocks, int max_blocks, float softmax_scale) {
+    // 阶段 1: 每 lane 负责一个 query/head 的输出维度.
     const int q_index = blockIdx.x;
     const int q_head = blockIdx.y;
     const int d = blockIdx.z * kThreads + threadIdx.x;
     if (d >= head_dim) return;
 
-    // cu_seqlens is device-resident. A bounded scan avoids any host synchronization;
-    // v1 favours correctness and supports arbitrary continuous-batch sequence counts.
+    // cu_seqlens 常驻设备. 有界扫描避免 host 同步, 支持任意 continuous-batch 序列数.
     require_valid_metadata(cuq[0] == 0 && cuk[0] == 0 && cuq[num_seqs] == total_q);
+    // 阶段 2: 直接解析 CUDA 上的 prefix sum, 不做 host readback.
     int sequence = 0;
     while (sequence + 1 < num_seqs && q_index >= cuq[sequence + 1]) ++sequence;
     const int q_start = cuq[sequence];
@@ -121,6 +112,7 @@ __global__ void paged_prefill_quantized_kernel(
     float m = -1e38f;
     float l = 0.f;
     float acc = 0.f;
+    // 阶段 3: 扫描可见分页 K/V, 更新一组 online-softmax 状态.
     for (int token = 0; token < visible_k; ++token) {
         const int pos = token % block_size;
         const int logical_block = token / block_size;
@@ -131,8 +123,8 @@ __global__ void paged_prefill_quantized_kernel(
         const float k_scale = ks[physical_block * ksbs + int64_t(pos) * ksts + int64_t(kv_head) * kshs];
         float dot = 0.f;
         for (int j = 0; j < head_dim; ++j) {
-            // Prefill deliberately does not use decode's K scale folding: each
-            // payload element is first dequantized in FP32 inside the QK sum.
+            // prefill 不使用 decode 的 K scale folding: 每个 payload 元素先在 QK 累加中
+            // 反量化到 FP32.
             dot += static_cast<float>(q_row[j]) * (k_scale * static_cast<float>(kc[k_base + j]));
         }
         const float score = dot * softmax_scale;
@@ -141,12 +133,12 @@ __global__ void paged_prefill_quantized_kernel(
         const float p = __expf(score - next_m);
         const int64_t v_base = physical_block * vbs + int64_t(pos) * vts + int64_t(kv_head) * vhs;
         const float v_scale = vs[physical_block * vsbs + int64_t(pos) * vsts + int64_t(kv_head) * vshs];
-        // Likewise dequantize V before its weighted PV contribution rather
-        // than folding the scale into p as the decode kernel intentionally does.
+        // V 也在加权 PV 前反量化, 不像 decode 那样把 scale 折叠进 p.
         acc = acc * correction + p * (v_scale * static_cast<float>(vc[v_base + d]));
         l = l * correction + p;
         m = next_m;
     }
+    // 阶段 4: 保护分母, 保持空行输出为零.
     out[int64_t(q_index) * ots + int64_t(q_head) * ohs + d] = static_cast<scalar_t>(acc / (l > 0.f ? l : 1.f));
 }
 
@@ -174,7 +166,6 @@ void launch(
 /// \param ks/vs contiguous FP32 [blocks,block,kv_heads] scale pages indexed with the payload.
 /// \param table CUDA int32 [batch,max_blocks] physical block table; its rows may be strided.
 /// \param cuq/cuk contiguous CUDA int32 [batch+1] new-query and total-KV prefix sums; the first
-///        entries must be zero, cuq's final entry total_q, and every active row needs 0 < q_len <= k_len.
 /// \param scale softmax scale; this entry neither synchronizes nor writes any input.
 /// \returns CUDA [total_q,q_heads,head_dim] with q's dtype and a right-aligned causal mask for cached prefixes.
 /// \throws CUDA error asynchronously if device-resident prefix sums or physical block IDs are invalid.

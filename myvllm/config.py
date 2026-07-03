@@ -80,8 +80,6 @@ class Config:
     w8a8_dispatch_profile: str | None = None
     w8a8_dispatch_strict: bool = False
     w8a8_producer_fusion: bool = True
-    # INT8 producer-fused quantization backend. Default keeps existing reproducible Triton
-    # execution; ``cuda`` is opt-in and never selected as an availability fallback.
     w8a8_int8_producer_backend: str = "triton"
     w8a8_execution_profile: "W8A8ExecutionProfile | None" = field(
         init=False, default=None, repr=False

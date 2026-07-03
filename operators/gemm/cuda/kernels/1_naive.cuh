@@ -13,7 +13,6 @@
 // 与上游 SGEMM_CUDA 的 k1 对应，改动：FP32->INT8、B 由 [K,N] 变 [N,K]、
 // alpha/beta epilogue 换成 per-row x per-col 反量化。
 
-#include "../common.cuh"
 
 namespace nano_gemm {
 

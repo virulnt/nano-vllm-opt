@@ -14,7 +14,6 @@ import triton
 import triton.language as tl
 
 # ---------------------------------------------------------------------------
-# Triton JIT Kernel
 # ---------------------------------------------------------------------------
 
 @triton.jit
@@ -27,7 +26,6 @@ def _decode_attn_kernel(
     stride_kb, stride_kn, stride_kh, stride_kd,
     # V strides: (batch, seq_len, num_kv_heads, head_dim)
     stride_vb, stride_vn, stride_vh, stride_vd,
-    # Out strides: (batch, 1, num_q_heads, head_dim)
     stride_ob, stride_oh, stride_od,
     # 运行时标量
     seq_len,
@@ -102,7 +100,6 @@ def _decode_attn_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Python Wrappers
 # ---------------------------------------------------------------------------
 
 def triton_decode_attention(
@@ -161,10 +158,8 @@ def _paged_decode_attn_kernel(
     BlockTable_ptr, ContextLens_ptr,
     # Q strides: (batch, num_q_heads, head_dim)
     stride_qb, stride_qh, stride_qd,
-    # cache strides: (num_blocks, block_size, num_kv_heads, head_dim)
     stride_kb, stride_kn, stride_kh, stride_kd,
     stride_vb, stride_vn, stride_vh, stride_vd,
-    # Out strides: (batch, num_q_heads, head_dim)
     stride_ob, stride_oh, stride_od,
     # block table 行 stride: (batch, max_blocks)
     stride_btb,

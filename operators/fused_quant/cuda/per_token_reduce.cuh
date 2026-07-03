@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cuda_runtime.h>
 
 // 独立 per-token 版本只需要 block 级 max 归约，故本文件比 producer-fused 版本的
 // reduce.cuh 精简：不带算子模板，也不做 sum。两个版本各自持有归约实现，避免任一方
@@ -57,7 +56,6 @@ __device__ __forceinline__ float block_reduce_max(float value, float* scratch) {
 }
 
 // 对称 per-token INT8 的量化口径，三个 backend 必须完全一致：
-//   scale = absmax == 0 ? 1.0 : absmax / 127
 //   q     = clamp(rint(x * (1/scale)), -127, 127)
 // 全零行取 scale=1.0 而不是某个 epsilon——FP16 下 1e-8 会下溢成 0，之后除法产生 inf。
 // 乘倒数（而非做除法）是为了和 Triton backend 同口径；与 PyTorch oracle 的精确除法

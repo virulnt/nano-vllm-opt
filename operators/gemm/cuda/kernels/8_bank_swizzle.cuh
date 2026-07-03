@@ -16,7 +16,6 @@
 // 的算术开销；padding 不需要额外运算但浪费 smem 带宽（多搬一列）。两者谁更快
 // 是实现细节问题，不能仅靠代码推断。
 
-#include "../common.cuh"
 
 namespace nano_gemm {
 
