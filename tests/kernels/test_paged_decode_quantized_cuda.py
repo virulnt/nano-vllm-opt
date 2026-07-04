@@ -163,8 +163,13 @@ def test_cuda_fp8_decode_long_context_matches_triton_single_and_splitk(dtype):
     assert torch.isfinite(actual_split).all()
 
 
-def test_cuda_fp8_decode_accepts_contiguous_unaligned_storage_view():
-    """定长 memcpy widening 不得把 contiguity 错当成 4-byte 指针对齐。"""
+def test_cuda_fp8_decode_rejects_unaligned_storage_view():
+    """contiguity 不蕴含 4-byte 指针对齐，入口必须显式拒绝而不是退回逐字节读取。
+
+    kernel 每 lane 做一次 128 位向量载入。曾经用定长 memcpy 兼容错位视图，
+    代价是 nvcc 编不出向量载入、每个 payload 变成 4 条 LDG.E.U8，真实推理路径上
+    恒定多付成倍的访存指令；引擎侧的 KV cache 又必然对齐，因此改为显式契约。
+    """
     case = _make_case([65], torch.float16, seed=461, quantizer=quantize_symmetric_fp8)
     q, kc, vc, ks, vs, block_tables, context_lens = case
     raw_k = torch.empty(kc.numel() + 1, dtype=kc.dtype, device=kc.device)
@@ -176,22 +181,61 @@ def test_cuda_fp8_decode_accepts_contiguous_unaligned_storage_view():
     assert unaligned_k.is_contiguous() and unaligned_k.data_ptr() % 4 == 1
     assert unaligned_v.is_contiguous() and unaligned_v.data_ptr() % 4 == 1
 
-    expected = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
-    actual = _cuda_fp8_kernel()(q, unaligned_k, unaligned_v, ks, vs, block_tables, context_lens)
-
-    assert torch.equal(actual, expected)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        _cuda_fp8_kernel()(q, unaligned_k, unaligned_v, ks, vs, block_tables, context_lens)
 
 
-def test_cuda_fp8_auto_split_policy_is_bounded():
-    from operators.mini_flash_attention.cuda.kernel import (
-        _fp8_cuda_decode_num_splits,
+def test_engine_kv_payload_layer_views_satisfy_alignment_contract():
+    """引擎的 KV payload 按层切片后仍满足入口的 4 字节对齐契约。
+
+    这是上一条测试所建契约的前提：`build_kv_cache` 分配单块
+    (2, num_layers, num_blocks, block_size, num_kv_heads, head_dim) payload，
+    每层切片的 storage offset 是 block_size*num_kv_heads*head_dim 的倍数，
+    因此永远对齐。契约成立与否取决于这个布局，布局若改需要一起复核。
+    """
+    num_layers, num_blocks, block_size, num_kv_heads, head_dim = 4, 8, 16, 8, 128
+    payload = torch.empty(
+        2,
+        num_layers,
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_dim,
+        dtype=torch.int8,
+        device="cuda",
+    )
+    for kv in range(2):
+        for layer in range(num_layers):
+            view = payload[kv, layer]
+            assert view.is_contiguous()
+            assert view.data_ptr() % 16 == 0
+
+
+def test_cuda_fp8_auto_split_policy_shares_the_neutral_heuristic():
+    """FP8 路径不再自带 split 启发式：它与 INT8、Triton 共用同一个 kernel，
+    因此也共用 ``auto_quantized_decode_num_splits``。"""
+    from operators.mini_flash_attention.cuda import kernel as cuda_kernel  # noqa: PLC0415
+    from operators.mini_flash_attention.quantized_decode import (  # noqa: PLC0415
+        auto_quantized_decode_num_splits,
     )
 
-    assert _fp8_cuda_decode_num_splits(16) == 1
-    assert _fp8_cuda_decode_num_splits(32) == 1
-    assert _fp8_cuda_decode_num_splits(33) == 2
-    assert _fp8_cuda_decode_num_splits(256) == 8
-    assert _fp8_cuda_decode_num_splits(8192) == 8
+    assert not hasattr(cuda_kernel, "_fp8_cuda_decode_num_splits")
+
+    case = _make_case([2048], torch.float16, seed=77, quantizer=quantize_symmetric_fp8)
+    q, kc, vc, ks, vs, block_tables, context_lens = case
+    expected = _cuda_fp8_kernel_auto()(
+        q,
+        kc,
+        vc,
+        ks,
+        vs,
+        block_tables,
+        context_lens,
+        max_context_len=2048,
+        num_splits=auto_quantized_decode_num_splits(2048, NUM_Q_HEADS, 1),
+    )
+    actual = _cuda_fp8_kernel_auto()(q, kc, vc, ks, vs, block_tables, context_lens, max_context_len=2048)
+    assert torch.equal(actual, expected)
 
 
 def test_cuda_fp8_decode_splitk_is_cuda_graph_capturable():
@@ -317,17 +361,16 @@ def test_cuda_decode_splitk_matches_oracle_and_single_kernel(dtype, num_splits, 
 
 
 def test_cuda_decode_auto_route_long_context_crossover():
-    """长上下文交叉点成立：auto 路由在短 context 选单核，在长 context 选
-    split-K（复用 backend-neutral 的 auto_quantized_decode_num_splits 启发式）。
+    """auto 路由的交叉点成立：高并发短 context 走单核，长 context 走 split-K，
+    两侧都与 FP32 oracle 一致（复用 backend-neutral 的启发式）。
     """
-    from operators.mini_flash_attention.quantized_decode import (
-        SPLIT_K_MIN_CONTEXT,
+    from operators.mini_flash_attention.quantized_decode import (  # noqa: PLC0415
         auto_quantized_decode_num_splits,
     )
 
-    short_ctx = SPLIT_K_MIN_CONTEXT - 1
-    long_ctx = SPLIT_K_MIN_CONTEXT * 4
-    assert auto_quantized_decode_num_splits(short_ctx, NUM_Q_HEADS, 1) == 1
+    short_ctx, long_ctx = 128, 8192
+    # batch 取 32 才落在「占用率已饱和」一侧；batch=1 时短 context 也应当切分。
+    assert auto_quantized_decode_num_splits(short_ctx, NUM_Q_HEADS, 32) == 1
     assert auto_quantized_decode_num_splits(long_ctx, NUM_Q_HEADS, 1) > 1
 
     for ctx in (short_ctx, long_ctx):

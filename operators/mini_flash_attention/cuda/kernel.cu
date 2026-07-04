@@ -409,7 +409,20 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char *op_name, co
     TORCH_CHECK(k_cache.sizes() == v_cache.sizes() && k_cache.dim() == 4, op_name,
                 ": K/V payload must share shape and be [num_blocks, block_size, num_kv_heads, head_dim]");
     TORCH_CHECK(k_cache.is_contiguous() && v_cache.is_contiguous(), op_name,
-                " requires contiguous K/V payload (32-bit vectorized load needs 4-byte alignment)");
+                " requires contiguous K/V payload");
+    // decode kernel 每 lane 做一次 128 位向量载入（LDG.E.128）。页内所有偏移都是
+    // head_dim=128 的倍数、段内偏移是 16 的倍数，因此基址 16 字节对齐即全程对齐。
+    // contiguous 不蕴含这一点：非零 storage_offset 的 1-byte payload view 可以是错位的。
+    // 这里显式拒绝而不是退回窄载入——后者会让每个 payload 退化成多条 LDG，在真实推理
+    // 路径上恒定付出成倍的访存指令。引擎侧的 KV cache 由单块分配切片而来，必然满足。
+    constexpr int64_t kPayloadAlignBytes = 16;
+    const auto check_payload_alignment = [&](const torch::Tensor &payload, const char *name) {
+        const auto misalign = reinterpret_cast<uintptr_t>(payload.data_ptr()) % kPayloadAlignBytes;
+        TORCH_CHECK(misalign == 0, op_name, ": ", name, " must be 16-byte aligned (got data_ptr offset ", misalign,
+                    "); 用连续且对齐的 KV cache 视图");
+    };
+    check_payload_alignment(k_cache, "k_cache");
+    check_payload_alignment(v_cache, "v_cache");
 
     const int block_size = k_cache.size(1);
     const int num_kv_heads = k_cache.size(2);

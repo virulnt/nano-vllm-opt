@@ -9,10 +9,7 @@ from pathlib import Path
 
 import torch
 
-from operators.mini_flash_attention.quantized_decode import (
-    MAX_QUANTIZED_DECODE_SPLITS,
-    auto_quantized_decode_num_splits,
-)
+from operators.mini_flash_attention.quantized_decode import auto_quantized_decode_num_splits
 
 __all__ = [
     "flash_attn_func_cuda",
@@ -32,11 +29,6 @@ _NATIVE_DIR = _THIS_DIR
 _REPO_ROOT = _THIS_DIR.parents[2]
 
 _EXTENSION_NAME = "nano_operators_mini_flash_attention_cuda"
-
-# FP8 warp kernel 的单 CTA critical path 随 context 线性增长；默认以 32 token 为
-# split 目标（末段可更短），并用公共上限约束 partial workspace 与 merge 成本。
-_FP8_CUDA_TOKENS_PER_SPLIT = 32
-_FP8_CUDA_MAX_SPLITS = MAX_QUANTIZED_DECODE_SPLITS
 
 # extension 是进程级单例：torch.utils.cpp_extension.load 自带磁盘缓存，但并发首次调用仍
 # 可能重复进入编译，用锁把它收敛成一次。
@@ -266,10 +258,14 @@ def paged_prefill_quantized_cuda(
 ) -> torch.Tensor:
     """Fused scale-only INT8/FP8 paged prefill CUDA kernel.
 
-    This correctness-first implementation directly dereferences physical block
-    table and FP32 scale pages; it neither materializes dense K/V nor substitutes
-    another backend. The causal mask is right-aligned for cached-prefix/chunked
-    prefill and the call is graph-capturable after the extension is built.
+    Directly dereferences physical block table and FP32 scale pages; it neither
+    materializes dense K/V nor substitutes another backend. One CTA computes one
+    ``(query_row, q_head)`` output with four warps scanning interleaved token
+    subsets, so a mixed batch's ``q_len == 1`` rows cost about the same as the
+    fused decode kernel. Query rows do not share K/V reads, so long
+    chunked-prefill runs stay well behind the tiled Triton path. The causal mask
+    is right-aligned for cached-prefix/chunked prefill and the call is
+    graph-capturable after the extension is built.
 
     Args:
         q: FP16/BF16 ``[total_q, q_heads, head_dim]`` query rows.
@@ -344,8 +340,9 @@ def paged_decode_quantized_fp8_cuda_auto(
 ) -> torch.Tensor:
     """FP8 CUDA decode，按显式 host 元数据在单核与 split-K 之间路由。
 
-    默认按 host-side ``max_context_len`` 给每个 split 至少 32 token，并把 split 数限制在
-    8 以内；原生 CUDA split-K/merge 与 INT8 共用，不读取 device ``context_lens`` 做同步。
+    split 数由 backend-neutral 的 ``auto_quantized_decode_num_splits`` 决定，与 INT8 和
+    Triton 路径同一套——三者共用同一个 kernel 与线程映射。原生 CUDA split-K/merge 与
+    INT8 共用，不读取 device ``context_lens`` 做同步。
 
     Raises:
         TypeError: K/V 不是匹配的 E4M3FN payload。
@@ -353,8 +350,6 @@ def paged_decode_quantized_fp8_cuda_auto(
     """
     if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
         raise TypeError("FP8 CUDA decode requires float8_e4m3fn K/V payload")
-    if num_splits is None and max_context_len is not None:
-        num_splits = _fp8_cuda_decode_num_splits(max_context_len)
     return paged_decode_quantized_cuda_auto(
         q,
         k_cache,
@@ -366,17 +361,6 @@ def paged_decode_quantized_fp8_cuda_auto(
         softmax_scale,
         max_context_len=max_context_len,
         num_splits=num_splits,
-    )
-
-
-def _fp8_cuda_decode_num_splits(max_context_len: int) -> int:
-    """按 FP8 CUDA 单 CTA 的 token critical path 选择有界 split 数。"""
-    return max(
-        1,
-        min(
-            _FP8_CUDA_MAX_SPLITS,
-            -(-max_context_len // _FP8_CUDA_TOKENS_PER_SPLIT),
-        ),
     )
 
 
@@ -398,7 +382,9 @@ def paged_decode_quantized_cuda(
     Args:
         q: ``[batch, num_q_heads, head_dim]``，fp16/bf16，最后一维连续。
         k_cache/v_cache: ``[num_blocks, block_size, num_kv_heads, head_dim]``，
-            signed ``torch.int8`` 或 ``torch.float8_e4m3fn``，必须连续（32-bit 向量读取）。
+            signed ``torch.int8`` 或 ``torch.float8_e4m3fn``，必须连续，且基址 16 字节对齐——
+            kernel 每 lane 做一次 128 位向量载入，连续性不蕴含对齐（非零
+            ``storage_offset`` 的 1-byte 视图可能错位），错位输入显式报错而非退回窄载入。
         k_scales/v_scales: ``payload.shape[:-1]``，``float32``，必须连续。
         block_table: ``[batch, max_blocks]``，int32。
         context_lens: ``[batch]``，int32。
@@ -408,7 +394,8 @@ def paged_decode_quantized_cuda(
         ``[batch, num_q_heads, head_dim]``，与 ``q`` 同 dtype。
 
     Raises:
-        RuntimeError: shape/dtype 不满足 v1 冻结工作点，或 CUDA 不可用/extension 编译失败。
+        RuntimeError: shape/dtype 不满足 v1 冻结工作点、payload 未 16 字节对齐，或
+            CUDA 不可用/extension 编译失败。
     """
     return load_extension().paged_decode_quantized(
         q,

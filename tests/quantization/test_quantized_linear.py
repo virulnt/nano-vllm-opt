@@ -1,5 +1,6 @@
 """QuantizedLinear 的权重存储、weight loader 量化与 forward 数值正确性测试。"""
 
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))

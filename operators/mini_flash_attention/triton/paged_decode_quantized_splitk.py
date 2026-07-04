@@ -12,10 +12,7 @@ import triton.language as tl
 from operators.mini_flash_attention.quantized_decode import (
     MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
 )
-from operators.mini_flash_attention.quantized_decode import (
-    SPLIT_K_MIN_CONTEXT,
-    auto_quantized_decode_num_splits,
-)
+from operators.mini_flash_attention.quantized_decode import auto_quantized_decode_num_splits
 
 from .paged_decode_quantized import DECODE_NUM_WARPS
 from .paged_decode_quantized_merge import merge_paged_decode_quantized_splits

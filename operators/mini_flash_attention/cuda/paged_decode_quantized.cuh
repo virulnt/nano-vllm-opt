@@ -1,7 +1,7 @@
 #pragma once
 
-// 原生 CUDA 融合 INT8/FP8 scale-only paged decode 的参数、warp 映射常量与入口声明。
-// 它独立于上游 CuTe M=1 decode；INT8/FP8 共用 4-byte payload 访存和归约，仅 widening 不同。
+// 原生 CUDA 融合 INT8/FP8 scale-only paged decode 的参数、线程映射常量与入口声明。
+// 它独立于上游 CuTe M=1 decode；INT8/FP8 共用 16-byte payload 访存和归约，仅 widening 不同。
 // 参数描述 Q、分页 payload/FP32 scale、block table 与输出布局；不为其他量化格式提供替代路径。
 
 #include <cuda_fp8.h>
@@ -12,31 +12,135 @@
 namespace mfa_quant {
 
 // 线程映射常量，paged_decode_quantized.cu 与 paged_decode_quantized_splitk.cu
-// 共用（单核与 split-K 第一阶段用同一套 warp/lane 划分，见前者文件头）。
+// 共用（单核与 split-K 第一阶段用同一套划分，见前者文件头）。
 inline constexpr int kThreadsPerWarp = 32;
 inline constexpr int kNumWarps = 4;
 inline constexpr int kThreadsPerBlock = kThreadsPerWarp * kNumWarps;  // 128
 inline constexpr int kHeadDim = 128;                                  // v1 冻结值
-inline constexpr int kElemsPerThread = kHeadDim / kThreadsPerWarp;    // 4，一次 32-bit 读入
+inline constexpr int kBlockSize = 16;                                 // v1 冻结页长
 
-// 每 lane 读取连续 4-byte payload。FP8 用 CUDA 的 x4 widening，一次转换成 float4；
-// INT8 保持同一访存粒度，确保两种格式只有转换指令不同，线程映射与 scale 数学相同。
+// token 组映射：kLanesPerToken 个 lane 分摊一个 token 的整行 head_dim，每 lane 一次
+// 16 字节向量载入。之前是「一个 warp 算一个 token」——32 个 lane 各读 4 字节、做 5 步
+// XOR 归约，访存指令与归约步数都按 token 线性增长。改成 8 lane 一组后，一个 warp 一次
+// 覆盖 4 个 token，归约降到 3 步，且一条 LDG.E.128 就喂满 4 个 token 的 K 或 V。
+inline constexpr int kElemsPerThread = 16;                                // 16 字节 payload
+inline constexpr int kLanesPerToken = kHeadDim / kElemsPerThread;         // 8
+inline constexpr int kTokensPerBlock = kThreadsPerBlock / kLanesPerToken;  // 16
+
+static_assert(kLanesPerToken * kElemsPerThread == kHeadDim, "token 组必须正好覆盖 head_dim");
+static_assert(kThreadsPerWarp % kLanesPerToken == 0, "token 组不得跨 warp，否则归约要过 shared memory");
+// 一个 CTA 一步正好吃掉一整页，页内不再有 token 循环；尾页从主循环剥出来单独带谓词，
+// 理由见 accumulate_quantized_page。
+static_assert(kTokensPerBlock == kBlockSize, "CTA 的 token 组数必须等于页长");
+
+// 每 lane 一次 16 字节对齐向量载入（一条 LDG.E.128），再按 4 字节分组 widening。
+// 分组是为了控制寄存器压力：16 个 float 同时活跃会把 q_reg/acc 挤出寄存器；uint4 只占
+// 4 个寄存器，消费方逐 word 展开即可。widening 输入是寄存器里的 32-bit 立即值，
+// 这里的 memcpy 不产生访存指令，只是避免类型双关。
+//
+// 调用方必须保证 payload 基址 16 字节对齐（由 kernel.cu 的
+// check_paged_decode_quantized_inputs 显式断言；页内所有偏移都是 head_dim=128 的倍数，
+// 段内偏移是 kElemsPerThread=16 的倍数，因此基址对齐即全程对齐）。早期版本用定长 memcpy
+// 从指针读，nvcc 无法证明对齐，每个 payload 被编成 4 条 LDG.E.U8。
+__device__ __forceinline__ uint4 load_payload16(const void *ptr) {
+    return *reinterpret_cast<const uint4 *>(ptr);
+}
+
 template <typename payload_t>
-__device__ __forceinline__ float4 load_payload4(const payload_t *ptr);
+__device__ __forceinline__ float4 widen_payload4(uint32_t packed);
 
 template <>
-__device__ __forceinline__ float4 load_payload4<int8_t>(const int8_t *ptr) {
-    char4 packed;
-    memcpy(&packed, ptr, sizeof(packed));
-    return make_float4(static_cast<float>(packed.x), static_cast<float>(packed.y), static_cast<float>(packed.z),
-                       static_cast<float>(packed.w));
+__device__ __forceinline__ float4 widen_payload4<int8_t>(uint32_t packed) {
+    char4 bytes;
+    memcpy(&bytes, &packed, sizeof(bytes));
+    return make_float4(static_cast<float>(bytes.x), static_cast<float>(bytes.y), static_cast<float>(bytes.z),
+                       static_cast<float>(bytes.w));
 }
 
 template <>
-__device__ __forceinline__ float4 load_payload4<__nv_fp8_e4m3>(const __nv_fp8_e4m3 *ptr) {
-    __nv_fp8x4_e4m3 packed;
-    memcpy(&packed.__x, ptr, sizeof(packed.__x));
-    return static_cast<float4>(packed);
+__device__ __forceinline__ float4 widen_payload4<__nv_fp8_e4m3>(uint32_t packed) {
+    __nv_fp8x4_e4m3 quad;
+    quad.__x = static_cast<__nv_fp8x4_storage_t>(packed);
+    return static_cast<float4>(quad);
+}
+
+// 页内线程不变的寻址常量：只有 physical_block 逐页变化，其余在 kernel 开头算一次。
+struct PagedDecodeQuantizedPageOffsets {
+    int64_t k_block_stride, k_thread_offset;
+    int64_t v_block_stride, v_thread_offset;
+    int64_t ks_block_stride, ks_thread_offset;
+    int64_t vs_block_stride, vs_thread_offset;
+};
+
+// 一个物理页对 (m, l, acc) 的在线 softmax 累加，单核与 split-K 共用。
+//
+// kPredicated 是编译期的，决定这一页要不要带 active 谓词：
+//   false —— 整页 token 都有效的主循环。循环体里没有分支，ptxas 才会把 K/V payload 与
+//            两个 scale 四条载入排到页首一起发，它们的延迟互相重叠。
+//   true  —— 只有尾页。非活跃 slot 读到的是同一物理页内的未初始化字节（始终在张量界内），
+//            载入寄存器无害，但 E4M3FN 的 NaN 字节不能进 widening 与累加，故在归约之后
+//            按 active 提前返回。
+//
+// 谓词必须只留在尾页：整个页循环都带谓词时，ptxas 会把被谓词覆盖的三条载入沉回分支内部
+// （实测 SASS：V 与两个 scale 落在 `@P0 BRA` 之后），每页只剩一路访存并发，多暴露一次
+// 完整访存延迟。剥离后主循环 BSSY/BSYNC 归零，五条 LDG 全在页首发出。
+//
+// 组内 XOR-shuffle 归约必须在提前返回之前完成：一个 token 组的 8 个 lane 共享 token_slot，
+// 整组同时活跃或同时不活跃，所以归约本身不会把尾页的 NaN 传给其他组。
+template <typename payload_t, bool kPredicated>
+__device__ __forceinline__ void accumulate_quantized_page(
+    const PagedDecodeQuantizedPageOffsets &off, const payload_t *__restrict__ k_cache,
+    const payload_t *__restrict__ v_cache, const float *__restrict__ k_scales,
+    const float *__restrict__ v_scales, int64_t physical_block, bool active,
+    const float (&q_reg)[kElemsPerThread], float softmax_scale, float &m, float &l,
+    float (&acc)[kElemsPerThread]) {
+    const uint4 k_raw = load_payload16(k_cache + physical_block * off.k_block_stride + off.k_thread_offset);
+    const uint4 v_raw = load_payload16(v_cache + physical_block * off.v_block_stride + off.v_thread_offset);
+    // scale 地址在组内一致，由 8 个 lane 读同一地址（一次广播请求）。
+    const float k_scale = k_scales[physical_block * off.ks_block_stride + off.ks_thread_offset];
+    const float v_scale = v_scales[physical_block * off.vs_block_stride + off.vs_thread_offset];
+
+    const uint32_t k_words[4] = {k_raw.x, k_raw.y, k_raw.z, k_raw.w};
+    float partial = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const float4 k_values = widen_payload4<payload_t>(k_words[w]);
+        partial += q_reg[w * 4 + 0] * k_values.x + q_reg[w * 4 + 1] * k_values.y +
+                   q_reg[w * 4 + 2] * k_values.z + q_reg[w * 4 + 3] * k_values.w;
+    }
+    // 组内归约：kLanesPerToken=8 只需 3 步；组不跨 warp，所以一条指令里 4 个组各自归约，
+    // 掩码恒为全 warp。
+#pragma unroll
+    for (int offset = kLanesPerToken / 2; offset > 0; offset >>= 1)
+        partial += __shfl_xor_sync(0xffffffffu, partial, offset);
+
+    if (kPredicated && !active)
+        return;
+
+    // K 侧 scale folding：Q·(s_k K) = s_k (Q·K)，折叠到点积之后。
+    const float score = partial * k_scale * softmax_scale;
+
+    const float new_m = fmaxf(m, score);
+    const float correction = __expf(m - new_m);
+    const float p = __expf(score - new_m);
+    l = l * correction + p;
+#pragma unroll
+    for (int i = 0; i < kElemsPerThread; ++i)
+        acc[i] *= correction;
+
+    const uint32_t v_words[4] = {v_raw.x, v_raw.y, v_raw.z, v_raw.w};
+    // V 侧 scale folding：P·(s_v V) = (P·s_v)·V，折叠进概率权重。
+    const float weight = p * v_scale;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const float4 v_values = widen_payload4<payload_t>(v_words[w]);
+        acc[w * 4 + 0] += weight * v_values.x;
+        acc[w * 4 + 1] += weight * v_values.y;
+        acc[w * 4 + 2] += weight * v_values.z;
+        acc[w * 4 + 3] += weight * v_values.w;
+    }
+
+    m = new_m;
 }
 
 struct PagedDecodeQuantizedParams {
