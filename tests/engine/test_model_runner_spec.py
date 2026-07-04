@@ -5,6 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from myvllm.engine.model_runner import ModelRunner
@@ -28,6 +29,31 @@ def peaked_logits(rows_argmax, v):
     for r, idx in enumerate(rows_argmax):
         out[r, idx] = 10.0
     return out
+
+
+def test_model_runner_syncs_sequence_block_size_before_worker_setup(monkeypatch):
+    class StopInitialization(Exception):
+        pass
+
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(),
+        kvcache_block_size=32,
+        enforce_eager=True,
+        tensor_parallel_size=2,
+    )
+
+    def stop_initialization(self):
+        raise StopInitialization
+
+    monkeypatch.setattr(ModelRunner, "_init_distributed", stop_initialization)
+    previous_block_size = Sequence.block_size
+    Sequence.block_size = 16
+    try:
+        with pytest.raises(StopInitialization):
+            ModelRunner(config, rank=1, event=SimpleNamespace())
+        assert Sequence.block_size == 32
+    finally:
+        Sequence.block_size = previous_block_size
 
 
 def test_partial_prefill_returns_empty():

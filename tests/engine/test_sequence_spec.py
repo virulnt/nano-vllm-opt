@@ -3,12 +3,28 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import myvllm.engine.sequence as sequence_module
 from myvllm.engine.sequence import Sequence
 from myvllm.sampling_params import SamplingParams
 
 
 def make_seq(tokens):
     return Sequence(tokens, SamplingParams(temperature=1.0, ignore_eos=True))
+
+
+def test_default_sampling_params_are_created_per_sequence(monkeypatch):
+    created = []
+
+    def make_params():
+        params = SamplingParams()
+        created.append(params)
+        return params
+
+    monkeypatch.setattr(sequence_module, "SamplingParams", make_params)
+    Sequence([1])
+    Sequence([2])
+    assert len(created) == 2
+    assert created[0] is not created[1]
 
 
 def test_stage_then_drop_restores_state():

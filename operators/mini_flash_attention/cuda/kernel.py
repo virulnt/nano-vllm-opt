@@ -12,16 +12,16 @@ import torch
 from operators.mini_flash_attention.quantized_decode import auto_quantized_decode_num_splits
 
 __all__ = [
+    "cutlass_include_dir",
     "flash_attn_func_cuda",
     "flash_attn_varlen_func_cuda",
     "flash_attn_with_kvcache_cuda",
-    "paged_prefill_quantized_cuda",
+    "load_extension",
     "paged_decode_quantized_cuda",
     "paged_decode_quantized_cuda_auto",
     "paged_decode_quantized_fp8_cuda",
     "paged_decode_quantized_fp8_cuda_auto",
-    "cutlass_include_dir",
-    "load_extension",
+    "paged_prefill_quantized_cuda",
 ]
 
 _THIS_DIR = Path(__file__).resolve().parent

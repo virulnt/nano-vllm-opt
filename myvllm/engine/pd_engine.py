@@ -92,6 +92,7 @@ class _PDWorkerBase(ModelRunner):
         self.config = config
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
+        Sequence.block_size = self.block_size
         self.enforce_eager = config.enforce_eager
         self.pd_num_blocks = pd_num_blocks
         set_attention_backend(config.attention_backend)

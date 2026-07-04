@@ -4,7 +4,6 @@ import pytest
 import torch
 
 from operators.quant_fp8.cuda import fp8_gemm as fp8_gemm_cuda
-from operators.quant_fp8.cute import fp8_gemm as fp8_gemm_cute
 from operators.quant_fp8.cutlass import fp8_gemm as fp8_gemm_cutlass
 from operators.quant_fp8.pytorch import fp8_gemm_scaled_mm, reference_fp8_gemm
 from operators.quant_fp8.triton import fp8_gemm_triton_epilogue, m_bucket
@@ -110,33 +109,6 @@ def test_cutlass_backend_is_cudagraph_capturable_after_build():
     torch.testing.assert_close(captured.float(), ref.float(), atol=0.5, rtol=0.15)
 
 
-@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize(("m", "n", "k"), [(64, 64, 64), (128, 128, 128), (64, 128, 256)])
-def test_cute_sm89_tensor_op_matches_oracle(m, n, k, out_dtype):
-    """CuTe backend 直接发射 SM89 E4M3 MMA，v1 仅接受 64 对齐 tile。"""
-    _assert_matches_oracle(fp8_gemm_cute, m, n, k, out_dtype=out_dtype)
-
-
-def test_cute_backend_is_cudagraph_capturable_after_build():
-    a, b, a_scale, b_scale = _make_operands(64, 64, 64)
-    fp8_gemm_cute(a, b, a_scale, b_scale)  # extension 构建不进入 capture
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = fp8_gemm_cute(a, b, a_scale, b_scale)
-    graph.replay()
-    ref = reference_fp8_gemm(a, b, a_scale, b_scale)
-    torch.testing.assert_close(captured.float(), ref.float(), atol=0.5, rtol=0.15)
-
-
-@pytest.mark.parametrize(("m", "n", "k"), [(65, 64, 64), (64, 65, 64), (64, 64, 65)])
-def test_cute_rejects_unaligned_fixed_tile_shapes(m, n, k):
-    a, b, a_scale, b_scale = _make_operands(m, n, k)
-    with pytest.raises(RuntimeError, match="divisible by 64"):
-        fp8_gemm_cute(a, b, a_scale, b_scale)
-
-
 def test_triton_epilogue_out_dtype_variants():
     """后端 B 两种输出 dtype 都已验证正确（不同于后端 A，见下）。"""
     for out_dtype in (torch.bfloat16, torch.float16):
@@ -170,14 +142,13 @@ def test_scaled_mm_rejects_fp16_output_instead_of_returning_wrong_numbers():
         fp8_gemm_scaled_mm(a, b, a_scale, b_scale, out_dtype=torch.float16)
 
 
-@pytest.mark.parametrize("backend_name", ["scaled_mm", "triton_epilogue", "cuda", "cutlass", "cute"])
+@pytest.mark.parametrize("backend_name", ["scaled_mm", "triton_epilogue", "cuda", "cutlass"])
 def test_m_zero_returns_empty_without_kernel_launch(backend_name):
     gemm_fn = {
         "scaled_mm": fp8_gemm_scaled_mm,
         "triton_epilogue": fp8_gemm_triton_epilogue,
         "cuda": fp8_gemm_cuda,
         "cutlass": fp8_gemm_cutlass,
-        "cute": fp8_gemm_cute,
     }[backend_name]
     a = torch.empty(0, 256, dtype=torch.float8_e4m3fn, device="cuda")
     b = torch.empty(128, 256, dtype=torch.float8_e4m3fn, device="cuda")

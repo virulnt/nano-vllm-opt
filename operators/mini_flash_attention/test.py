@@ -525,6 +525,28 @@ def check_cuda_backend(report: Report) -> None:
                 0.0,
             )
 
+        # seqlens_k=None 的契约是"用满整个 cache"：kernel 回退到 host 侧的标量 seqlen_k。
+        # 曾经两条分支都无条件解引用这个可选指针，省略它会在设备端读空指针。
+        qd = torch.randn(2, 1, 16, 128, device=DEV, dtype=torch.float16)
+        dense_k = torch.randn(2, 64, 4, 128, device=DEV, dtype=torch.float16)
+        dense_v = torch.randn_like(dense_k)
+        dense_full = torch.tensor([64, 64], dtype=torch.int32, device=DEV)
+        bt_full = _shuffled_block_table([page * 3, page * 3], page, num_blocks)
+        paged_full = torch.tensor([page * 3, page * 3], dtype=torch.int32, device=DEV)
+        for splits in (1, 4):
+            for label, k, v, table, explicit in (
+                ("dense", dense_k, dense_v, None, dense_full),
+                ("paged", kc, vc, bt_full, paged_full),
+            ):
+                report.add(
+                    f"flash_attn_with_kvcache_cuda seqlens_k=None {label} splits={splits}",
+                    relative_error(
+                        flash_attn_with_kvcache_cuda(qd, k, v, None, table, False, None, splits),
+                        flash_attn_with_kvcache_cuda(qd, k, v, explicit, table, False, None, splits),
+                    ),
+                    0.0,
+                )
+
     with report.guard("cuda 错误路径（必须报错而不是 fallback）"):
         page, num_blocks = 16, 64
         kc_u8 = torch.zeros(num_blocks, page, 4, 128, device=DEV, dtype=torch.uint8)

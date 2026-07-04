@@ -27,19 +27,24 @@ class Context {
             split_idx = blockIdx.x;
             head_idx = blockIdx.y;
             batch_idx = blockIdx.z;
-
-            actual_seqlen_k = params.seqlens_k[batch_idx];
-            const int n_blocks_per_split = cute::ceil_div(cute::ceil_div(actual_seqlen_k, kBlockN), params.num_splits);
-
-            n_block_min = split_idx * n_blocks_per_split;
-            n_block_max = std::min(cute::ceil_div(actual_seqlen_k, kBlockN), (split_idx + 1) * n_blocks_per_split);
         } else {
             head_idx = blockIdx.x;
             batch_idx = blockIdx.y;
-            actual_seqlen_k = params.seqlens_k[batch_idx];
+        }
 
+        // seqlens_k 是可选入参：省略时契约是"用满整个 cache"，host 侧只填了标量
+        // params.seqlen_k 而把指针留成 nullptr，两条分支都必须先判空再解引用。
+        actual_seqlen_k = params.seqlens_k != nullptr ? params.seqlens_k[batch_idx] : params.seqlen_k;
+        const int n_blocks = cute::ceil_div(actual_seqlen_k, kBlockN);
+
+        if (params.num_splits > 1) {
+            const int n_blocks_per_split = cute::ceil_div(n_blocks, params.num_splits);
+
+            n_block_min = split_idx * n_blocks_per_split;
+            n_block_max = std::min(n_blocks, (split_idx + 1) * n_blocks_per_split);
+        } else {
             n_block_min = 0;
-            n_block_max = cute::ceil_div(actual_seqlen_k, kBlockN);
+            n_block_max = n_blocks;
         }
     }
 

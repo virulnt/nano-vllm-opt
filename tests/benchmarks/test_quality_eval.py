@@ -3,6 +3,8 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 from tests.benchmarks.quality_eval import (
     CEVAL_EXPECTED_SUBJECTS,
     GSM8K_DATASET_CONFIG,
@@ -15,6 +17,8 @@ from tests.benchmarks.quality_eval import (
     extract_ceval_choice,
     extract_gsm8k_answer,
     load_jsonl,
+    main,
+    max_sequence_tokens,
     op_quality_eval,
 )
 
@@ -93,19 +97,12 @@ def test_ceval_rows_have_stable_unique_ids():
     assert json.dumps(ids, ensure_ascii=False) == json.dumps(sorted(ids), ensure_ascii=False)
 
 
-def test_quality_eval_submits_each_task_as_one_continuous_batch(tmp_path, monkeypatch):
-    gsm8k_path = tmp_path / "gsm8k.jsonl"
-    gsm8k_path.write_text(
-        "\n".join(json.dumps({"question": f"q{i}", "answer": "42"}) for i in range(2)),
-        encoding="utf-8",
-    )
-    fewshot_path = tmp_path / "fewshot.json"
-    fewshot_path.write_text("[]", encoding="utf-8")
-    ceval_path = tmp_path / "ceval.jsonl"
-    ceval_path.write_text(
-        "\n".join(json.dumps({**_sample(), "id": f"computer_network:{i:04d}"}) for i in range(3)),
-        encoding="utf-8",
-    )
+def _install_fake_myvllm(monkeypatch, *, budget_tokens=None, evicted_blocks=0):
+    """装一份假 myvllm，让 op_quality_eval 在无 GPU 下可跑，并可注入驱逐计数。
+
+    驱逐遥测读的是引擎侧 `llm.config` 与 `llm.eviction.stats`，假件必须提供这两处，
+    否则测的是假件形状而不是遥测逻辑。
+    """
 
     class FakeSamplingParams:
         def __init__(self, **kwargs):
@@ -125,6 +122,20 @@ def test_quality_eval_submits_each_task_as_one_continuous_batch(tmp_path, monkey
             self.kwargs = kwargs
             self.tokenizer = FakeTokenizer()
             self.generate_calls = []
+            self.config = SimpleNamespace(
+                kv_eviction_budget_tokens=kwargs.get("kv_eviction_budget_tokens", budget_tokens),
+                kv_eviction_strategy=kwargs.get("kv_eviction_strategy", "score"),
+                kv_eviction_recent_window=kwargs.get("kv_eviction_recent_window", 32),
+                kvcache_block_size=16,
+            )
+            self.eviction = SimpleNamespace(
+                stats=SimpleNamespace(
+                    evicted_blocks=evicted_blocks,
+                    freed_blocks=evicted_blocks,
+                    prefill_evictions=1 if evicted_blocks else 0,
+                    decode_evictions=0,
+                )
+            )
             FakeLLM.instance = self
 
         def generate(self, prompts, params, use_tqdm):
@@ -137,6 +148,51 @@ def test_quality_eval_submits_each_task_as_one_continuous_batch(tmp_path, monkey
     fake_myvllm.LLM = FakeLLM
     fake_myvllm.SamplingParams = FakeSamplingParams
     monkeypatch.setitem(sys.modules, "myvllm", fake_myvllm)
+    return FakeLLM
+
+
+def _gsm8k_request(tmp_path, engine_kwargs):
+    """只跑 GSM8K 的最小 WorkerRequest，用于驱逐遥测用例。"""
+    gsm8k_path = tmp_path / "gsm8k.jsonl"
+    gsm8k_path.write_text(json.dumps({"question": "q0", "answer": "42"}), encoding="utf-8")
+    fewshot_path = tmp_path / "fewshot.json"
+    fewshot_path.write_text("[]", encoding="utf-8")
+    return SimpleNamespace(
+        model_path="unused",
+        quantization=None,
+        kvcache_dtype="fp16",
+        config={
+            "tasks": ["gsm8k"],
+            "limit": None,
+            "gsm8k_fewshot_path": fewshot_path,
+            "gsm8k_samples_path": gsm8k_path,
+            "gpu_memory_utilization": 0.9,
+            "max_model_len": 40960,
+            "max_num_batched_tokens": 4096,
+            "max_num_seqs": 8,
+            "enforce_eager": True,
+            "show_progress": False,
+            "engine_kwargs": engine_kwargs,
+            "seed": 0,
+        },
+    )
+
+
+def test_quality_eval_submits_each_task_as_one_continuous_batch(tmp_path, monkeypatch):
+    gsm8k_path = tmp_path / "gsm8k.jsonl"
+    gsm8k_path.write_text(
+        "\n".join(json.dumps({"question": f"q{i}", "answer": "42"}) for i in range(2)),
+        encoding="utf-8",
+    )
+    fewshot_path = tmp_path / "fewshot.json"
+    fewshot_path.write_text("[]", encoding="utf-8")
+    ceval_path = tmp_path / "ceval.jsonl"
+    ceval_path.write_text(
+        "\n".join(json.dumps({**_sample(), "id": f"computer_network:{i:04d}"}) for i in range(3)),
+        encoding="utf-8",
+    )
+
+    FakeLLM = _install_fake_myvllm(monkeypatch)
     warmed_batch_sizes = []
     monkeypatch.setattr(
         "tests.benchmarks.quality_eval._warm_ceval_sampling_runtime",
@@ -179,3 +235,123 @@ def test_quality_eval_submits_each_task_as_one_continuous_batch(tmp_path, monkey
     assert result["ceval"]["num_samples"] == 3
     assert result["ceval"]["execution"]["submission"] == "offline_continuous_batching"
     assert result["ceval"]["execution"]["sampler_precompiled_before_seed"] is True
+
+
+def test_eviction_defaults_to_off_and_is_recorded_as_such(tmp_path, monkeypatch):
+    _install_fake_myvllm(monkeypatch)
+    cell = op_quality_eval(_gsm8k_request(tmp_path, {}))["cell"]
+    assert cell["eviction"] == {"status": "off", "budget_tokens": None}
+
+
+def test_eviction_telemetry_reports_observed_counts_when_triggered(tmp_path, monkeypatch):
+    _install_fake_myvllm(monkeypatch, evicted_blocks=7)
+    engine_kwargs = {
+        "kv_eviction_budget_tokens": 256,
+        "kv_eviction_strategy": "oldest",
+        "kv_eviction_recent_window": 8,
+    }
+    cell = op_quality_eval(_gsm8k_request(tmp_path, engine_kwargs))["cell"]
+
+    eviction = cell["eviction"]
+    assert eviction["status"] == "triggered"
+    assert eviction["budget_tokens"] == 256
+    assert eviction["strategy"] == "oldest"
+    assert eviction["recent_window"] == 8
+    assert eviction["evicted_blocks"] == 7
+    assert eviction["freed_blocks"] == 7
+    # 假件每题 32 个 prompt token + 2 个生成 token
+    assert eviction["max_sequence_tokens_observed"] == 34
+    assert cell["gsm8k"]["records"][0]["num_prompt_tokens"] == 32
+
+
+def test_eviction_telemetry_flags_a_run_where_nothing_was_evicted(tmp_path, monkeypatch):
+    _install_fake_myvllm(monkeypatch, evicted_blocks=0)
+    engine_kwargs = {
+        "kv_eviction_budget_tokens": 2048,
+        "kv_eviction_strategy": "score",
+        "kv_eviction_recent_window": 32,
+    }
+    cell = op_quality_eval(_gsm8k_request(tmp_path, engine_kwargs))["cell"]
+
+    assert cell["eviction"]["status"] == "no-op:no_evictions_observed"
+    assert cell["eviction"]["evicted_blocks"] == 0
+    assert cell["eviction"]["max_sequence_tokens_observed"] == 34
+
+
+def test_max_sequence_tokens_ignores_tasks_without_records():
+    result = {
+        "gsm8k": {"records": [{"num_prompt_tokens": 900, "num_generated_tokens": 120}]},
+        "ceval": {"records": [{"num_prompt_tokens": 300, "num_generated_tokens": 8}]},
+        "eviction": {"status": "off", "budget_tokens": None},
+    }
+    assert max_sequence_tokens(result) == 1020
+    assert max_sequence_tokens({"eviction": {"status": "off"}}) is None
+
+
+def test_eviction_knobs_reach_the_engine_and_only_when_a_budget_is_given(monkeypatch):
+    captured = {}
+
+    def fake_run_worker(req, _droot, stream_output=False):
+        captured["engine_kwargs"] = req.config["engine_kwargs"]
+        return {
+            "cell": {
+                "eviction": {
+                    "status": "triggered",
+                    "budget_tokens": 256,
+                    "strategy": "oldest",
+                    "recent_window": 32,
+                    "evicted_blocks": 12,
+                    "freed_blocks": 12,
+                    "max_sequence_tokens_observed": 1668,
+                }
+            }
+        }
+
+    monkeypatch.setattr("tests.benchmarks.subprocess_quant.run_worker", fake_run_worker)
+
+    base = ["--model", "unused", "--tasks", "gsm8k", "--gsm8k-samples", "/nonexistent.jsonl"]
+    assert main(base) == 0
+    assert "kv_eviction_budget_tokens" not in captured["engine_kwargs"]
+
+    assert main([*base, "--kv-eviction-budget-tokens", "256", "--kv-eviction-strategy", "oldest"]) == 0
+    assert captured["engine_kwargs"] == {
+        "kv_eviction_budget_tokens": 256,
+        "kv_eviction_strategy": "oldest",
+        "kv_eviction_recent_window": 32,
+    }
+
+
+def test_run_that_never_evicts_is_rejected_instead_of_passing_as_lossless(monkeypatch):
+    def fake_run_worker(_req, _droot, stream_output=False):
+        return {
+            "cell": {
+                "gsm8k": {"exact_match": 0.89, "num_samples": 1319},
+                "eviction": {
+                    "status": "no-op:no_evictions_observed",
+                    "budget_tokens": 2048,
+                    "strategy": "score",
+                    "recent_window": 32,
+                    "evicted_blocks": 0,
+                    "freed_blocks": 0,
+                    "max_sequence_tokens_observed": 1668,
+                },
+            }
+        }
+
+    monkeypatch.setattr("tests.benchmarks.subprocess_quant.run_worker", fake_run_worker)
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(
+            [
+                "--model",
+                "unused",
+                "--tasks",
+                "gsm8k",
+                "--gsm8k-samples",
+                "/nonexistent.jsonl",
+                "--kv-eviction-budget-tokens",
+                "2048",
+            ]
+        )
+    message = str(excinfo.value)
+    assert "1668" in message and "2048" in message

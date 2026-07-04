@@ -271,6 +271,21 @@ def _warm_ceval_sampling_runtime(llm, max_num_seqs: int) -> None:
     torch.cuda.synchronize()
 
 
+def max_sequence_tokens(result: Mapping[str, Any]) -> int | None:
+    """实测最长序列长度（prompt + 生成）。
+
+    驱逐没触发时，它是唯一能把「预算大于整条序列」和「驱逐路径没接上」分开的证据；
+    质量任务逐题长度不同，这个数只能跑完后从记录里取，不能像固定 workload 那样预估。
+    """
+    lengths = [
+        record["num_prompt_tokens"] + record["num_generated_tokens"]
+        for task in result.values()
+        if isinstance(task, Mapping)
+        for record in task.get("records", ())
+    ]
+    return max(lengths) if lengths else None
+
+
 def op_quality_eval(req) -> dict:
     """子进程：建一份 LLM，跑 GSM8K + C-Eval，返回结果。"""
     from myvllm import LLM, SamplingParams
@@ -320,22 +335,25 @@ def op_quality_eval(req) -> dict:
             samples = samples[:limit]
         prompts = []
         params = []
+        prompt_tokens_by_sample = []
         for sample in samples:
             messages = build_gsm8k_messages(fewshot, sample["question"])
             # enable_thinking=False：C-Eval 的怪癖不适用于 generate_until 任务——
             # 这里必须走 chat template，且必须显式关闭 thinking，否则思考痕迹会在
             # `max_tokens` 预算内把真正的答案挤出去（模块 docstring 有出处）。
-            prompts.append(
-                tok.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
-                )
+            prompt = tok.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
             )
+            prompts.append(prompt)
+            prompt_tokens_by_sample.append(len(tok.encode(prompt)))
             params.append(SamplingParams(temperature=0.0, max_tokens=768))
         # 一次提交整个离线 workload；引擎按 max_num_seqs/KV 容量持续调度，避免逐题
         # generate 把 continuous batching 退化成 batch=1。返回顺序与输入顺序一致。
         outputs = llm.generate(prompts, params, use_tqdm=show_progress) if prompts else []
         records = []
-        for sample, output in zip(samples, outputs, strict=True):
+        for sample, output, num_prompt_tokens in zip(
+            samples, outputs, prompt_tokens_by_sample, strict=True
+        ):
             # `generate()` 实际返回 `[{"text": ..., "token_ids": ...}]`，与其
             # `-> list[str]` 标注不符（myvllm 既有行为，非本脚本引入）。
             predicted = extract_gsm8k_answer(output["text"])
@@ -348,6 +366,7 @@ def op_quality_eval(req) -> dict:
                     "predicted": predicted,
                     "correct": correct,
                     "generated_text": output["text"],
+                    "num_prompt_tokens": num_prompt_tokens,
                     "num_generated_tokens": len(output["token_ids"]),
                     "max_tokens": 768,
                     "hit_max_tokens": len(output["token_ids"]) >= 768,
@@ -385,6 +404,7 @@ def op_quality_eval(req) -> dict:
         prompts = []
         params = []
         max_tokens_by_sample = []
+        prompt_tokens_by_sample = []
         for sample in samples:
             messages = build_ceval_messages(sample)
             prompt = tok.apply_chat_template(
@@ -406,10 +426,11 @@ def op_quality_eval(req) -> dict:
                 )
             )
             max_tokens_by_sample.append(max_tokens)
+            prompt_tokens_by_sample.append(prompt_tokens)
         outputs = llm.generate(prompts, params, use_tqdm=show_progress) if prompts else []
         records = []
-        for index, (sample, output, max_tokens) in enumerate(
-            zip(samples, outputs, max_tokens_by_sample, strict=True)
+        for index, (sample, output, max_tokens, num_prompt_tokens) in enumerate(
+            zip(samples, outputs, max_tokens_by_sample, prompt_tokens_by_sample, strict=True)
         ):
             predicted = extract_ceval_choice(output["text"], sample)
             correct = predicted == sample["answer"]
@@ -421,6 +442,7 @@ def op_quality_eval(req) -> dict:
                     "predicted": predicted,
                     "correct": correct,
                     "generated_text": output["text"],
+                    "num_prompt_tokens": num_prompt_tokens,
                     "num_generated_tokens": len(output["token_ids"]),
                     "max_tokens": max_tokens,
                     "hit_max_tokens": len(output["token_ids"]) >= max_tokens,
@@ -447,6 +469,26 @@ def op_quality_eval(req) -> dict:
                 "requested_max_tokens": 32768,
             },
             "records": records,
+        }
+
+    # 能否触发只认实测计数：预算大于最长序列时驱逐一次都不发生，而那种「与关驱逐
+    # 逐题相同」是没运行，不是没代价——父进程据此判废，不让它冒充无损结论。
+    budget = llm.config.kv_eviction_budget_tokens
+    if budget is None:
+        result["eviction"] = {"status": "off", "budget_tokens": None}
+    else:
+        stats = llm.eviction.stats
+        result["eviction"] = {
+            "status": "triggered" if stats.evicted_blocks > 0 else "no-op:no_evictions_observed",
+            "budget_tokens": budget,
+            "strategy": llm.config.kv_eviction_strategy,
+            "recent_window": llm.config.kv_eviction_recent_window,
+            "block_size": llm.config.kvcache_block_size,
+            "evicted_blocks": stats.evicted_blocks,
+            "freed_blocks": stats.freed_blocks,
+            "prefill_evictions": stats.prefill_evictions,
+            "decode_evictions": stats.decode_evictions,
+            "max_sequence_tokens_observed": max_sequence_tokens(result),
         }
 
     return {"cell": result}
@@ -493,6 +535,14 @@ def _parser() -> argparse.ArgumentParser:
         default="0",
         help="0=CUDA Graph decode（本机 12GB、并发 8 的 FP16/W8A8 默认）；1=eager 排障档",
     )
+    parser.add_argument(
+        "--kv-eviction-budget-tokens",
+        type=int,
+        default=None,
+        help="每序列绝对保留 token 预算；缺省不开驱逐。开启后若整批没触发任何驱逐则判废",
+    )
+    parser.add_argument("--kv-eviction-strategy", default="score", choices=("score", "oldest"))
+    parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--json", default=None)
     return parser
@@ -518,6 +568,13 @@ def format_report(cell: Mapping[str, Any]) -> str:
         )
         for subj, acc in sorted(c["per_subject"].items()):
             lines.append(f"  - {subj}: {acc * 100:.1f}%")
+    ev = cell.get("eviction")
+    if ev and ev.get("status") != "off":
+        lines.append(
+            f"驱逐 {ev['status']}：预算 {ev['budget_tokens']} token／{ev['strategy']}／"
+            f"窗口 {ev['recent_window']}，实测最长序列 {ev['max_sequence_tokens_observed']} token，"
+            f"逐出 {ev['evicted_blocks']} 块（回收 {ev['freed_blocks']}）"
+        )
     return "\n".join(lines)
 
 
@@ -536,6 +593,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     engine_kwargs: dict[str, Any] = {}
     if args.attention_backend != "triton":
         engine_kwargs["attention_backend"] = args.attention_backend
+    if args.kv_eviction_budget_tokens is not None:
+        engine_kwargs["kv_eviction_budget_tokens"] = args.kv_eviction_budget_tokens
+        engine_kwargs["kv_eviction_strategy"] = args.kv_eviction_strategy
+        engine_kwargs["kv_eviction_recent_window"] = args.kv_eviction_recent_window
 
     cfg = {
         "tasks": tasks,
@@ -627,6 +688,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             "ceval_dataset_id": CEVAL_DATASET_ID if "ceval" in tasks else None,
             "ceval_dataset_revision": CEVAL_DATASET_REVISION if "ceval" in tasks else None,
+            "kv_eviction_budget_tokens": args.kv_eviction_budget_tokens,
+            "kv_eviction_strategy": args.kv_eviction_strategy,
+            "kv_eviction_recent_window": args.kv_eviction_recent_window,
         }
         artifact_path = args.model if quantization in ("w8a8", "w8a8_fp8") else None
         result, manifest = write_result_document(
@@ -638,6 +702,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"# 结果 {result}")
         print(f"# manifest {manifest}")
+
+    eviction = cell.get("eviction", {})
+    if str(eviction.get("status", "off")).startswith("no-op"):
+        raise SystemExit(
+            f"驱逐预算 {eviction['budget_tokens']} token 一次都没触发："
+            f"实测最长序列 {eviction['max_sequence_tokens_observed']} token 未超预算。"
+            "本次结果与关驱逐等价，不能作为驱逐的质量证据"
+        )
     return 0
 
 

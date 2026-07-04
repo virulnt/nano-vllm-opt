@@ -7,14 +7,17 @@ from myvllm.layers.linear import (
     get_w8a8_int8_producer_backend,
 )
 from myvllm.quant.scheme import ExecutionPlan
-from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_quantized_cuda
-from operators.fused_quant.cuda import rmsnorm_quantized_fp8 as rmsnorm_quantized_fp8_cuda
 
 
 def _rmsnorm_quantized_impl(plan: ExecutionPlan, backend: str):
-    """只导入显式选择的 producer backend，CUDA 主线不加载 Triton 模块。"""
+    """只导入显式选择的 producer backend。"""
     if backend == "cuda":
-        return rmsnorm_quantized_cuda if plan is ExecutionPlan.W8A8_INT8 else rmsnorm_quantized_fp8_cuda
+        from operators.fused_quant.cuda import (
+            rmsnorm_quantized,
+            rmsnorm_quantized_fp8,
+        )
+
+        return rmsnorm_quantized if plan is ExecutionPlan.W8A8_INT8 else rmsnorm_quantized_fp8
     if backend != "triton":
         raise ValueError(f"未知 fused RMSNorm producer backend: {backend!r}")
     from operators.fused_quant.triton import (

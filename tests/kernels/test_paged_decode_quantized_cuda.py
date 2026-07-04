@@ -67,6 +67,31 @@ def _make_case(
     return q, k_cache, v_cache, k_scales, v_scales, block_tables, context_lens
 
 
+def _fp8_decode_oracle(q, k_cache, v_cache, k_scales, v_scales, block_tables, context_lens):
+    """FP8 paged decode 的独立 PyTorch oracle：按块表展开 payload 并乘 per-token 缩放页。
+
+    不复用 paged_attention_int8_reference：那个函数同时是 kv_backend 的 PyTorch 生产
+    decode 路径，入口用 _require_int8_storage 门控，为测试把它放宽到 E4M3FN 等于拆掉
+    生产路径的 payload dtype 边界。
+    """
+    block_size, heads, dim = k_cache.shape[1], k_cache.shape[2], k_cache.shape[3]
+    rows = []
+    for row, length in enumerate(int(x) for x in context_lens.tolist()):
+        physical = block_tables[row, : (length + block_size - 1) // block_size].long()
+        key = (
+            k_cache[physical].reshape(-1, heads, dim)[:length].float()
+            * k_scales[physical].reshape(-1, heads)[:length, :, None]
+        ).to(q.dtype)
+        value = (
+            v_cache[physical].reshape(-1, heads, dim)[:length].float()
+            * v_scales[physical].reshape(-1, heads)[:length, :, None]
+        ).to(q.dtype)
+        rows.append(
+            decode_attention_ref(q[row : row + 1].unsqueeze(1), key.unsqueeze(0), value.unsqueeze(0)).squeeze(1)
+        )
+    return torch.cat(rows)
+
+
 CONTEXT_LENS = [1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 512, 2048, 4096, 8192]
 
 
@@ -82,19 +107,7 @@ def test_cuda_fp8_decode_matches_fp32_oracle_on_scrambled_blocks(dtype):
     vc, vs = quantize_symmetric_fp8(fp_v)
     # 两行分别覆盖不同乱序物理块；上下文 17/33 需要 2/3 个逻辑 block。
     block_tables = torch.tensor([[5, 1, -1], [2, 6, 0]], dtype=torch.int32, device="cuda")
-    expected_rows = []
-    for row, length in enumerate(context_lens.cpu().tolist()):
-        physical = block_tables[row, : (length + BLOCK_SIZE - 1) // BLOCK_SIZE].long()
-        key = (
-            kc[physical].reshape(-1, heads, dim)[:length].float() * ks[physical].reshape(-1, heads)[:length, :, None]
-        ).to(dtype)
-        value = (
-            vc[physical].reshape(-1, heads, dim)[:length].float() * vs[physical].reshape(-1, heads)[:length, :, None]
-        ).to(dtype)
-        expected_rows.append(
-            decode_attention_ref(q[row : row + 1].unsqueeze(1), key.unsqueeze(0), value.unsqueeze(0)).squeeze(1)
-        )
-    expected = torch.cat(expected_rows)
+    expected = _fp8_decode_oracle(q, kc, vc, ks, vs, block_tables, context_lens)
     actual = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
     tolerance = 1.2e-2 if dtype == torch.float16 else 5e-2
     error = (actual.float() - expected.float()).abs().max().item()
@@ -114,19 +127,7 @@ def test_cuda_fp8_decode_splitk_matches_single_kernel_and_oracle(dtype):
     vc, vs = quantize_symmetric_fp8(fp_v)
     block_tables = torch.tensor([[5, 1, -1], [2, 6, 0]], dtype=torch.int32, device="cuda")
     context_lens = torch.tensor([17, 33], dtype=torch.int32, device="cuda")
-    expected_rows = []
-    for row, length in enumerate((17, 33)):
-        physical = block_tables[row, : (length + BLOCK_SIZE - 1) // BLOCK_SIZE].long()
-        key = (
-            kc[physical].reshape(-1, heads, dim)[:length].float() * ks[physical].reshape(-1, heads)[:length, :, None]
-        ).to(dtype)
-        value = (
-            vc[physical].reshape(-1, heads, dim)[:length].float() * vs[physical].reshape(-1, heads)[:length, :, None]
-        ).to(dtype)
-        expected_rows.append(
-            decode_attention_ref(q[row : row + 1].unsqueeze(1), key.unsqueeze(0), value.unsqueeze(0)).squeeze(1)
-        )
-    expected = torch.cat(expected_rows)
+    expected = _fp8_decode_oracle(q, kc, vc, ks, vs, block_tables, context_lens)
     single = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
     splitk = _cuda_fp8_kernel_auto()(q, kc, vc, ks, vs, block_tables, context_lens, max_context_len=33, num_splits=2)
     tolerance = 1.2e-2 if dtype == torch.float16 else 5e-2
