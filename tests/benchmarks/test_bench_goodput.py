@@ -273,6 +273,29 @@ def test_open_loop_measures_ttft_from_planned_arrival_not_from_actual_submit():
     assert records[0]["ttft_s"] == pytest.approx(1.0)
 
 
+def test_open_loop_accumulates_every_step_prefill_and_decode_count():
+    """实际 prefill 量必须逐 step 累计，而不是从 oracle 与命中量推导。
+
+    prefix cache 评测的因果链后半段（丢失复用 → 额外 prefill）此前没有任何实测量，
+    这里钉住 `engine.step()` 的两个返回值确实被收进 `OpenLoopRun` 而不是丢掉。
+    """
+    clock = _FakeClock()
+    engine = _FakeEngine(clock, step_s=1.0, max_tokens=2)
+    run = run_open_loop(
+        engine,
+        prompts=[[1], [2]],
+        sampling_params=[None, None],
+        arrival_offsets_s=[0.0, 0.5],
+        clock=clock,
+        sleep=lambda delta: clock.advance(delta),
+    )
+    # 三步：t0 收第一条（prefill=1，剩 1 条在跑）、t1 收第二条（prefill=1，第一条
+    # 收尾后剩 1 条）、t2 无新到达（prefill=0，第二条收尾后剩 0 条）
+    assert run.num_steps == 3
+    assert run.prefill_tokens == 2
+    assert run.decode_tokens == 2
+
+
 def test_open_loop_waits_for_future_arrivals_instead_of_finishing_early():
     clock = _FakeClock()
     engine = _FakeEngine(clock, step_s=0.1, max_tokens=1)

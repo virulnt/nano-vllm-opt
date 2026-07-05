@@ -34,7 +34,7 @@ class FreeBlockQueue(Protocol):
     - ``append(block_id)``     ``ref_count`` 归零时回收；
     - ``remove(block_id)``     前缀命中复活，块必须原子离开队列；
     - ``touch(block_id)``      前缀命中一个**仍在用**的共享块，队列外的复用信号；
-    - ``pop_victim() -> int``  分配时选一个块覆盖，可能牺牲其 prefix cache 内容；
+    - ``pop_victim(hash)``     分配时选一个块覆盖，可能牺牲其 prefix cache 内容；
     - ``reset(block_ids)``     重建整个池（``BlockManager.reset_prefix_cache``）；
     - ``stats() -> dict``      benchmark 侧读取的机制计数器，不参与决策；
     - ``__len__`` / ``__contains__``  与 ``can_allocate`` 的容量判据和测试断言绑定。
@@ -45,9 +45,18 @@ class FreeBlockQueue(Protocol):
     方法名刻意用 ``pop_victim`` 而不是 ``popleft``：FIFO 只是 ``legacy`` 的实现
     细节，接口层不应暗示顺序语义。
 
+    ``pop_victim`` 的 ``content_hash`` 是**即将写进这个物理块的那份内容**的身份，
+    未知时传 ``-1``（未封闭尾块、decode 期间新增的块、驱逐后哈希链已断的序列）。
+    它同时是策略唯一的学习点：淘汰谁与「这次 miss 的是什么」绑定在同一次调用里，
+    因此每个块各学一次，而不是整条请求只上报第一个 miss。这是按论文作者的
+    allocator 接线复刻的（``prefix_caching_block.py:311-357`` →
+    ``evictor.evict(content_hash=…)``）；容量预检查不再有副作用。纯 recency 策略
+    忽略该参数。
+
     ``touch`` 与 ``remove`` 分开是必要的：命中一个 ``ref_count > 0`` 的块不经过
-    队列，但「另一个请求又复用了它」同样是 frequency 信号。只靠 ``deallocate``
-    推断冷热会漏掉全部共享命中。
+    队列。作者的 allocator 在这条路径上**不通知策略**（``_incr_refcount_cached_block``
+    只在 ``refcount == 1`` 时调 ``evictor.remove``），复用信号靠 ``last_accessed``
+    被刷新来体现；``touch`` 因此保留为钩子，但按作者语义默认不改变分区归属。
     """
 
     def append(self, block_id: int) -> None: ...
@@ -56,7 +65,7 @@ class FreeBlockQueue(Protocol):
 
     def touch(self, block_id: int) -> None: ...
 
-    def pop_victim(self) -> int: ...
+    def pop_victim(self, content_hash: int = -1) -> int: ...
 
     def reset(self, block_ids: Iterable[int]) -> None: ...
 
@@ -89,7 +98,7 @@ class LegacyFreeBlockQueue:
     def touch(self, block_id: int) -> None:
         """legacy 不记录任何复用历史，共享命中对它不可见。"""
 
-    def pop_victim(self) -> int:
+    def pop_victim(self, content_hash: int = -1) -> int:
         return self._block_ids.popleft()
 
     def reset(self, block_ids: Iterable[int]) -> None:
@@ -125,9 +134,9 @@ class _IndexedFreeBlockQueue:
     留下一个沉在堆里的死条目，长跑会线性累积。因此 ``_cached_live`` 记录仍然有效
     的已缓存条目数，死条目占比过半时整体重建（``_compact_cached``）。
 
-    需要**精确**排序容器规模的策略（例如 ARC 的 ``|T1| >= p`` 判据）覆盖
+    需要**精确**分区规模的策略（例如 ARC 的 ``|T1| + |T1_active| > p`` 判据）覆盖
     ``_remove_cached`` 做真删除，并让 ``_cached_entries`` 返回真实条目数，
-    compaction 于是永不触发。
+    compaction 于是永不触发（ARC 自己按作者的阈值重建堆）。
     """
 
     # 死条目占比超过一半、且绝对数量超过这个下限时才重建，避免小队列频繁 O(N) 重建。
@@ -156,8 +165,12 @@ class _IndexedFreeBlockQueue:
     def _push_cached(self, block: "Block", gen: int) -> None:
         raise NotImplementedError
 
-    def _pop_cached_victim(self) -> int:
-        """返回一个仍然有效的已缓存块；没有则抛 IndexError。"""
+    def _pop_cached_victim(self, content_hash: int = -1) -> int:
+        """返回一个仍然有效的已缓存块；没有则抛 IndexError。
+
+        ``content_hash`` 是即将覆盖进来的那份内容的身份（未知为 ``-1``）。纯
+        recency 策略忽略它；ARC 用它做 ghost 判定与 ``target_t1`` 学习。
+        """
         raise NotImplementedError
 
     def _remove_cached(self, block_id: int) -> None:
@@ -184,6 +197,7 @@ class _IndexedFreeBlockQueue:
         self._free_gen[block_id] = gen
         block = self._blocks[block_id]
         if block.hash == -1:
+            self._on_uncached_append(block_id)
             self._uncached.append((block_id, gen))
         else:
             self._cached_live += 1
@@ -191,6 +205,15 @@ class _IndexedFreeBlockQueue:
 
     def touch(self, block_id: int) -> None:
         """共享命中一个仍在用的块；只有记录复用历史的策略才需要覆盖。"""
+
+    def _on_uncached_append(self, block_id: int) -> None:
+        """块带着 ``hash == -1`` 回池：策略在分配时做的登记必须在这里作废。
+
+        分配时策略可能已经为这个块记下了「将来回来该进哪个分区」（ARC 的 active
+        归属）。但这块的内容最终没有被发布——序列在 ``hash_blocks`` 之前就结束、
+        被中止，或它始终是未封闭尾块。此时登记再也不会被兑现，不清掉就会永久
+        泄漏，并在这个物理块被下一份内容复用时给出错误的分区归属（I4）。
+        """
 
     def _on_revive(self, block_id: int) -> None:
         """块因前缀命中离开队列时的统计钩子。"""
@@ -212,7 +235,7 @@ class _IndexedFreeBlockQueue:
         self.revivals += 1
         self._on_revive(block_id)
 
-    def pop_victim(self) -> int:
+    def pop_victim(self, content_hash: int = -1) -> int:
         while self._uncached:
             block_id, gen = self._uncached.popleft()
             if self._is_live(block_id, gen):
@@ -222,7 +245,7 @@ class _IndexedFreeBlockQueue:
                 return block_id
         # 在用块数 = 总块数 - 当前空闲块数，此刻 free_gen 尚未摘除本次 victim
         used = len(self._blocks) - len(self._free_gen)
-        block_id = self._pop_cached_victim()
+        block_id = self._pop_cached_victim(content_hash)
         del self._free_gen[block_id]
         self._cached_live -= 1
         self.prefix_evictions += 1
@@ -288,7 +311,7 @@ class LruFreeBlockQueue(_IndexedFreeBlockQueue):
             (block.last_accessed, -block.num_hashed_tokens, block.block_id, gen),
         )
 
-    def _pop_cached_victim(self) -> int:
+    def _pop_cached_victim(self, content_hash: int = -1) -> int:
         while self._heap:
             _, _, block_id, gen = heapq.heappop(self._heap)
             if self._is_live(block_id, gen):
@@ -307,153 +330,251 @@ class LruFreeBlockQueue(_IndexedFreeBlockQueue):
 
 
 class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
-    """Adaptive Replacement Cache（Megiddo & Modha, FAST '03）在空闲前缀块池上的适配。
+    """Adaptive Replacement Cache 在空闲前缀块池上的适配，按论文作者的实现移植。
 
-    只管理 ``ref_count == 0 且 hash != -1`` 的**空闲缓存块**；纯空块的绝对优先级
-    由基类保证（I3），ARC 只在纯空块耗尽后才被问到。
+    参照对象是 Yang Shen 等人 *Recency/Frequency Adaptive KV Caching for LLM
+    Serving*（arXiv 2606.21238v1）的公开 fork ``Y-aang/vllm-ARC``，分支 ``arc``、
+    revision ``8e1267b`` 的 ``CustomizedARCEvictor`` 及其在
+    ``PrefixCachingBlockAllocator`` 里的接线。原样参照与逐事件对拍见
+    ``tests/helpers/prefix_arc_reference.py`` 与
+    ``tests/engine/kv_cache/test_prefix_arc_reference.py``。
+    **这不是 FAST'03 的直接实现**：作者的 GPU 适配在下面「与 FAST'03 的差异」三条上
+    刻意偏离经典 ARC，本类跟随作者，不跟随论文伪码。
 
-    - ``T1``：进过池子但尚未证明重复复用的块，按进入顺序（LRU 端在前）；
-    - ``T2``：已经发生过前缀复用的块；
-    - ``B1`` / ``B2``：从 T1 / T2 淘汰掉的内容的 **hash**（ghost），不占 KV；
-    - ``target_t1``（论文的 p）：ARC 希望分给 T1 的容量。
+    只管理 ``ref_count == 0 且 hash != -1`` 的**空闲缓存块**；纯空块的绝对优先级由
+    基类保证（I3），ARC 只在纯空块耗尽后才被问到。作者的 allocator 同样是先取
+    hashless block 再问 evictor，这条一致。
 
-    ``B1`` 命中说明「刚看过就被淘汰」的内容还会回来，recency 分区太小，``target_t1``
-    上调；``B2`` 命中说明重复热点保护不够，下调。两者都把块路由进 T2。
+    ## 状态
 
-    ## 三处与经典 ARC 不同的适配，以及各自的代价
+    - ``_t1`` / ``_t2``：空闲缓存块，按 ``(last_accessed, -num_hashed_tokens,
+      block_id, hash)`` 排序。表存精确成员、堆定序，堆里的陈旧条目在弹出时按
+      ``last_accessed`` 校验丢弃，条目数超过表的 ``_CLEANUP_THRESHOLD`` 倍时整体重建。
+    - ``_t1_active`` / ``_t2_active``：**在用块**（``ref_count > 0``）的分区归属。
+      它们不是 victim 候选，但**计入分区大小判断与 ghost 裁剪**——这是作者与
+      FAST'03 的第一处差异，也是本类相对旧实现最实质的改动。
+    - ``_b1`` / ``_b2``：被淘汰内容的 **hash**（ghost），不占 KV。以内容哈希为键，
+      因为物理块号在被覆盖后就不再代表那份内容（I4）。
+    - ``target_t1``（论文的 p）：ARC 希望分给 T1 的容量，**整数**。
 
-    **1. ghost hit 在 insert 时检测，不在 lookup 时。** 引擎没有「查前缀未命中」的
-    回调点，块是在 ``ref_count`` 归零回到池子时才带着 hash 出现在策略面前。因此
-    反馈滞后一整个「miss → 重算 → 请求结束」周期。这与 vLLM PR #40270
-    （``sjmshsh/vllm`` head ``6fc9ccc``，open/未合并，本仓库 2026-09-04 核对）的
-    GPU 适配一致；``p`` 的更新公式也取该 PR 与 vLLM 已合入的 CPU offload 实现
-    （``vllm/v1/kv_offload/cpu/policies/arc.py``）的 ``max(1, |B_other|/|B_hit|)``。
-    **不宣称逐字复现**，且该 PR 未合入上游，不构成版本化 API。ghost 的裁剪界刻意
-    **不**跟随那两处实现，理由见 ``_trim_ghosts``。
+    ## 生命周期：两段式的 active 归属
 
-    **2. capacity 取物理块总数。** 经典 ARC 假设缓存常满（``|T1| + |T2| = c``）。这里
-    淘汰只在纯空块耗尽时发生，此刻 ``|T1| + |T2| = c - |在用块|``。**active KV 很深
-    时 ``target_t1`` 的量纲会与实际可分配份额脱节**，``|T1| >= p`` 长期为假而退化成
-    「总是淘汰 T2」。基类的 ``used_blocks_at_eviction_*`` 就是为了让这个前提可被
-    benchmark 证伪，不允许默认成立。
+    ```text
+    pop_victim(hash) ─→ 选出 victim，并按本次 miss 的类型登记新内容的归属
+                        B1/B2 命中 → _t2_active     cold miss → _t1_active
+    ...forward 写 KV、请求结束、ref_count 归零...
+    append(block_id) ─→ 按登记的归属兑现成 _t1 / _t2 的正式成员
+    ```
 
-    **3. 不用惰性删除。** 替换判据 ``|T1| >= p`` 要求 ``|T1|`` 精确，堆里的死条目会直接
-    污染决策，因此用 ``OrderedDict`` 做 O(1) 精确摘除（``_remove_cached``），
-    compaction 永不触发。LRU 那档仍是 heap + lazy deletion。
+    「先登记后兑现」不能拆开：登记发生在分配时（那时才知道这次 miss 是什么类型），
+    兑现发生在回池时（那时块才重新成为 victim 候选）。经由 ``remove()`` 离开队列的
+    块（前缀命中复活）登记为 ``_t2_active``，这正是「命中过 → 回来进 T2」。
 
-    ## 复用信号的两个来源
+    ## 与 FAST'03 的三处差异（跟随作者，不跟随论文伪码）
 
-    块离开池子的方式只有两种，只有一种算复用：``remove()`` 是前缀命中复活（算），
-    ``pop_victim()`` 是被覆盖（不算，且必须清除历史，见 I4）。此外命中一个
-    ``ref_count > 0`` 的共享块根本不经过池子，靠 ``touch()`` 显式补上——漏掉它等于
-    把全部共享命中当成没发生过。
+    **1. 分区大小计入在用块。** ``_replace`` 的判据是 ``|T1| + |T1_active| > p``，
+    ghost 裁剪也计 active。经典 ARC 里缓存常满、没有「在用」这个状态。
+
+    **2. 学习率取整。** ``p`` 的增量是 ``max(1, |B_other| // max(1, |B_hit|))``，
+    整数除法。FAST'03 用实数比值：``|B1| = 3``、``|B2| = 5`` 时论文给 1.667，作者给 1。
+
+    **3. ghost 裁剪的实际界是总量 ≤ 2c，不是每条 ≤ c。** ``_prune_ghosts`` 自称守住
+    ``|T1| + |T1_active| + |B1| <= c`` 与 L2 的对称式，但它只在「全新块」分支被调用；
+    池子捂热后回池的块必定已被登记进某个 active 集合，那条分支再也走不到，此后
+    ghost 只剩 ``pop_victim`` 里两个窄条件在裁。实测 L2 稳定在 2c
+    （``test_author_ghost_bound_is_the_total_not_the_per_list_one``）。本类**原样跟随
+    作者的触发时机**，不改成更紧的界——口径 B 要的是与作者逐事件等价，不是与论文等价。
+
+    ## 尚未对齐的一处：recency 时钟
+
+    作者的 ``last_accessed`` 由 scheduler 每步对每条运行序列刷新
+    （``scheduler.py:1529`` → ``mark_blocks_as_accessed``），本项目取
+    ``Sequence.cache_access_time``（请求到达时刻）。改成 per-step 刷新要动 scheduler，
+    属于本轮的停止条件，因此保留差异并记录：**分区内序的口径已对齐（都按
+    last-access 而非回池序），但时钟本身仍是请求粒度**。
+
+    ## 共享命中不通知策略
+
+    命中一个 ``ref_count > 0`` 的块在作者路径上不触及 evictor
+    （``_incr_refcount_cached_block`` 只在 ``refcount == 1`` 时调 ``remove``），
+    复用信号靠 ``BlockManager.allocate`` 刷新 ``block.last_accessed`` 体现——在
+    last-access 定序下这个刷新是真的会改变 victim 的。因此 ``touch`` 不再改变分区
+    归属；旧实现在这里额外把块记成「已复用」，与作者不等价。
     """
 
     _POLICY_NAME = "arc"
+    # 堆条目数超过表大小这个倍数时整体重建，与作者的 CLEANUP_THRESHOLD 一致
+    _CLEANUP_THRESHOLD = 50
 
     def __init__(self, blocks: "list[Block]", capacity: int | None = None):
-        # 论文的 c。target_t1 以它为上界，ghost 的界见 _trim_ghosts。
+        # 论文的 c。作者用 make_evictor(..., num_blocks=num_blocks)，即物理块总数。
         self._capacity = len(blocks) if capacity is None else capacity
-        self._t1: OrderedDict[int, None] = OrderedDict()
-        self._t2: OrderedDict[int, None] = OrderedDict()
-        # ghost 以内容 hash 为键：淘汰后物理块会被覆盖，block_id 不再代表那份内容
+        # block_id -> (last_accessed, num_hashed_tokens, hash)；入队时抓拍，
+        # 在队期间不变，因此堆条目可用 last_accessed 相等来校验是否陈旧
+        self._t1: dict[int, tuple[float, int, int]] = {}
+        self._t2: dict[int, tuple[float, int, int]] = {}
+        self._t1_heap: list[tuple[float, int, int, int]] = []
+        self._t2_heap: list[tuple[float, int, int, int]] = []
         self._b1: OrderedDict[int, None] = OrderedDict()
         self._b2: OrderedDict[int, None] = OrderedDict()
-        # 已证明复用过的块；清除点只有 pop_victim（I4）与 reset（I7）
-        self._reused: set[int] = set()
-        self.target_t1 = 0.0
+        self._t1_active: set[int] = set()
+        self._t2_active: set[int] = set()
+        self.target_t1 = 0
         self.b1_ghost_hits = 0
         self.b2_ghost_hits = 0
         super().__init__(blocks)
 
+    # ---- 分区容器 ----
+
+    def _add_to(self, table: dict, heap: list, block_id: int,
+                entry: tuple[float, int, int]) -> None:
+        last_accessed, num_hashed_tokens, block_hash = entry
+        table[block_id] = entry
+        heapq.heappush(heap, (last_accessed, -num_hashed_tokens, block_id, block_hash))
+        if len(heap) > self._CLEANUP_THRESHOLD * max(1, len(table)):
+            self._rebuild(table, heap)
+
+    @staticmethod
+    def _rebuild(table: dict, heap: list) -> None:
+        """丢掉全部陈旧堆条目。表是精确的，重建后堆与表一一对应。"""
+        heap[:] = [
+            (last_accessed, -num_hashed_tokens, block_id, block_hash)
+            for block_id, (last_accessed, num_hashed_tokens, block_hash) in table.items()
+        ]
+        heapq.heapify(heap)
+
+    @staticmethod
+    def _pop_from(table: dict, heap: list) -> tuple[int, int]:
+        """弹出分区里 last-access 最旧的块，返回 ``(block_id, hash)``。"""
+        while heap:
+            last_accessed, _, block_id, block_hash = heapq.heappop(heap)
+            entry = table.get(block_id)
+            # 陈旧条目：块已不在表里，或表里的抓拍换了一份（块被覆盖后重新入队）
+            if entry is not None and entry[0] == last_accessed:
+                del table[block_id]
+                return block_id, block_hash
+        raise IndexError("分区已空，无法选出 victim")
+
+    # ---- 自适应 ----
+
     def _adapt(self, *, grow: bool) -> None:
-        """按经典 ARC 的 delta 调整 target_t1；必须在把 key 移出 ghost 之前调用。"""
+        """按作者的整数学习率调整 ``target_t1``；必须在把 key 移出 ghost 之前调用。"""
         hit, other = (self._b1, self._b2) if grow else (self._b2, self._b1)
-        delta = max(1.0, len(other) / max(1, len(hit)))
+        delta = max(1, len(other) // max(1, len(hit)))
         if grow:
-            self.target_t1 = min(self.target_t1 + delta, float(self._capacity))
+            self.target_t1 = min(self.target_t1 + delta, self._capacity)
         else:
-            self.target_t1 = max(self.target_t1 - delta, 0.0)
+            self.target_t1 = max(self.target_t1 - delta, 0)
+
+    # ---- 基类钩子 ----
 
     def _push_cached(self, block: "Block", gen: int) -> None:
-        block_id, h = block.block_id, block.hash
-        if h in self._b1:
+        """块回到空闲池：按分配时登记的 active 归属兑现成 T1 / T2 成员。"""
+        block_id = block.block_id
+        entry = (block.last_accessed, block.num_hashed_tokens, block.hash)
+        if block_id in self._t1_active:
+            self._t1_active.discard(block_id)
+            self._add_to(self._t1, self._t1_heap, block_id, entry)
+        elif block_id in self._t2_active:
+            self._t2_active.discard(block_id)
+            self._add_to(self._t2, self._t2_heap, block_id, entry)
+        else:
+            # 从纯空块池直接拿到的块，第一次带内容回来：作者的「全新块」分支。
+            # 它是 _prune_ghosts 唯一的触发点，见类 docstring 差异 3。
+            self._add_to(self._t1, self._t1_heap, block_id, entry)
+            self._prune_ghosts()
+
+    def _pop_cached_victim(self, content_hash: int = -1) -> int:
+        """作者 ``CustomizedARCEvictor.evict(content_hash)`` 的移植。
+
+        三件事在同一次调用里完成，缺一不可：ghost 判定并更新 ``target_t1``、按更新后的
+        ``target_t1`` 选 victim、把**新内容**登记进对应的 active 分区。
+        """
+        if content_hash != -1 and content_hash in self._b1:
             self._adapt(grow=True)
             self.b1_ghost_hits += 1
-            destination = self._t2
-        elif h in self._b2:
+            block_id = self._replace(content_hash)
+            del self._b1[content_hash]
+            self._t2_active.add(block_id)
+            return block_id
+        if content_hash != -1 and content_hash in self._b2:
             self._adapt(grow=False)
             self.b2_ghost_hits += 1
-            destination = self._t2
+            block_id = self._replace(content_hash)
+            del self._b2[content_hash]
+            self._t2_active.add(block_id)
+            return block_id
+
+        l1 = len(self._t1) + len(self._t1_active) + len(self._b1)
+        if l1 >= self._capacity:
+            if len(self._t1) + len(self._t1_active) < self._capacity:
+                self._b1.popitem(last=False)
+                block_id = self._replace(content_hash)
+            else:
+                # L1 全被真实块占满：直接淘汰 T1 最旧的，且**不建 ghost**。
+                # 用「统一 pop 后 trim」替代这个分支会凭空多出一条 B1 记录。
+                block_id, _ = self._pop_from(self._t1, self._t1_heap)
         else:
-            destination = self._t2 if block_id in self._reused else self._t1
-        # 同一份内容可能被两个并发请求各写进一个物理块，于是同一 hash 会先后进
-        # B1 和 B2；两边都摘干净，避免残留条目日后再触发一次 ghost hit
-        self._b1.pop(h, None)
-        self._b2.pop(h, None)
-        destination[block_id] = None
-        self._trim_ghosts()
-
-    def _trim_ghosts(self) -> None:
-        """按 FAST'03 的两条界裁剪 ghost：``|T1| + |B1| <= c`` 且 ``|L1| + |L2| <= 2c``。
-
-        **不是**「B1、B2 各自裁到 c」。后者是 vLLM 那两处实现的写法，但它让 B1 在
-        ``|T1|`` 很小时仍能留住 c 条陈旧 hash；这些过期 ghost 会持续触发 B1 命中，
-        把 ``target_t1`` 单向推高并把不该长留的内容塞进 T2。实测（Qwen3 无关的纯
-        CPU 重放，`tests/benchmarks/prefix_sim.py`）：改用本界后 session 4x 的重复
-        prefill 从 30,832 降到 21,424 token，且 B2 命中数从恒为 0 变为非零——
-        自适应这才是双向的。
-        """
-        capacity = self._capacity
-        while self._b1 and len(self._t1) + len(self._b1) > capacity:
-            self._b1.popitem(last=False)
-        while self._b2 and len(self._t1) + len(self._b1) + len(self._t2) + len(self._b2) > 2 * capacity:
-            self._b2.popitem(last=False)
-
-    def _pop_cached_victim(self) -> int:
-        if self._t1 and len(self._t1) >= int(self.target_t1):
-            block_id, ghost = self._t1.popitem(last=False)[0], self._b1
-        elif self._t2:
-            block_id, ghost = self._t2.popitem(last=False)[0], self._b2
-        elif self._t1:
-            # T2 已空但 target_t1 > |T1|：仍要给出 victim，否则分配路径会假死
-            block_id, ghost = self._t1.popitem(last=False)[0], self._b1
-        else:
-            raise IndexError("空闲块池已空，无法选出 victim")
-        # 物理块即将被新内容覆盖，旧的复用历史一律不继承（I4）
-        self._reused.discard(block_id)
-        h = self._blocks[block_id].hash
-        if h != -1:
-            ghost[h] = None
-            ghost.move_to_end(h)
-            self._trim_ghosts()
+            total = (len(self._t1) + len(self._t2) + len(self._t1_active)
+                     + len(self._t2_active) + len(self._b1) + len(self._b2))
+            if total == 2 * self._capacity and self._b2:
+                self._b2.popitem(last=False)
+            block_id = self._replace(content_hash)
+        self._t1_active.add(block_id)
         return block_id
 
+    def _replace(self, content_hash: int) -> int:
+        """作者的 ``_replace``：``n1`` 计入在用块，等号分支只对 B2 命中成立。"""
+        n1 = len(self._t1) + len(self._t1_active)
+        if self._t1 and (n1 > self.target_t1
+                         or (content_hash in self._b2 and n1 == self.target_t1)):
+            block_id, block_hash = self._pop_from(self._t1, self._t1_heap)
+            self._b1[block_hash] = None
+            return block_id
+        if self._t2:
+            block_id, block_hash = self._pop_from(self._t2, self._t2_heap)
+            self._b2[block_hash] = None
+            return block_id
+        if self._t1:
+            # 边界：target_t1 顶到 c 且 T2 里只剩在用块
+            block_id, block_hash = self._pop_from(self._t1, self._t1_heap)
+            self._b1[block_hash] = None
+            return block_id
+        raise IndexError("空闲块池已空，无法选出 victim")
+
+    def _prune_ghosts(self) -> None:
+        """作者的 ``_prune_ghosts``：分区大小计入 active。触发时机见类 docstring 差异 3。"""
+        while self._b1 and len(self._t1) + len(self._t1_active) + len(self._b1) > self._capacity:
+            self._b1.popitem(last=False)
+        while self._b2 and len(self._t2) + len(self._t2_active) + len(self._b2) > self._capacity:
+            self._b2.popitem(last=False)
+
     def _remove_cached(self, block_id: int) -> None:
-        if self._t1.pop(block_id, None) is None:
-            self._t2.pop(block_id, None)
+        """前缀命中把块捞出空闲池：作者的 ``remove()``，两个分区都登记成 T2_active。"""
+        if self._t1.pop(block_id, None) is not None or self._t2.pop(block_id, None) is not None:
+            self._t2_active.add(block_id)
 
-    def touch(self, block_id: int) -> None:
-        self._reused.add(block_id)
-
-    def _on_revive(self, block_id: int) -> None:
-        # 从空闲池被前缀命中捞走 = 这份内容被重复使用了
-        self._reused.add(block_id)
+    def _on_uncached_append(self, block_id: int) -> None:
+        self._t1_active.discard(block_id)
+        self._t2_active.discard(block_id)
 
     def _clear_cached(self) -> None:
         self._t1.clear()
         self._t2.clear()
+        self._t1_heap.clear()
+        self._t2_heap.clear()
         self._b1.clear()
         self._b2.clear()
-        self._reused.clear()
-        self.target_t1 = 0.0
+        self._t1_active.clear()
+        self._t2_active.clear()
+        self.target_t1 = 0
 
     def _cached_entries(self) -> int:
-        # 精确值：没有死条目，因此基类的 compaction 判据恒不成立
+        # 表是精确的，基类的 compaction 判据因此恒不成立；堆的重建由 _add_to 自理
         return len(self._t1) + len(self._t2)
 
     def _compact_cached(self) -> None:
-        """精确摘除下不存在死条目，compaction 无事可做。"""
+        """精确成员表下基类 compaction 无事可做，堆重建走 ``_rebuild``。"""
 
     def stats(self) -> dict:
         return {
@@ -462,6 +583,8 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
             "capacity": self._capacity,
             "t1_size": len(self._t1),
             "t2_size": len(self._t2),
+            "t1_active": len(self._t1_active),
+            "t2_active": len(self._t2_active),
             "b1_size": len(self._b1),
             "b2_size": len(self._b2),
             "b1_ghost_hits": self.b1_ghost_hits,

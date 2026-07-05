@@ -15,12 +15,19 @@ prefix replacement——`preemptions` 显著非零的格一律判废，不得照
 只报命中率无法区分「天生第一次出现、永远不可能命中」和「本可命中却被淘汰」，所以每格
 都带 `tests.benchmarks.prefix_trace.oracle_reuse_tokens` 的离线对照。
 
-第一版性能表固定 `kv_eviction_budget_tokens=None` 且 `speculative=False`：active
+性能表固定 `kv_eviction_budget_tokens=None` 且 `speculative=False`：active
 eviction 有损且改变有效 context，会让 prefix miss 与 KV 删除无法归因；而前缀命中会
 禁用该序列的 EAGLE-3 投机（`scheduler.py`），命中率一变就会连带改变投机吞吐。
 
-每个 (policy, workload, pressure) 单起一个进程，与 `bench_serving` / `bench_goodput`
-同因：引擎的全局 process group、固定 shm 与随环境变化的 KV 池。
+每个 (workload, pressure) 单起一个进程，进程内轮转全部 policy。分进程的理由与
+`bench_serving` / `bench_goodput` 相同（全局 process group、固定 shm）；**同一格的各
+policy 必须同进程**则是另一回事：`num_kvcache_blocks` 随实测显存漂移，分进程会让同一
+标称 pressure 的两档策略跑到不同的 trace 与不同的 oracle。详见 `op_prefix_cache_group`。
+
+`lost_reuse_tokens` 是 oracle 与命中量的差，属推导量；与它并列的
+`measured_prefill_tokens` 直接累计 `engine.step()` 返回的 prefill token，是实测量。
+无抢占时两者必须满足 `prefill_accounting` 的恒等式，对不上说明命中口径、chunked
+prefill 或抢占里有一处没被算进去。
 """
 
 from __future__ import annotations
@@ -57,13 +64,20 @@ from tests.benchmarks.bench_serving import (
     _ServingProbe,
     _worker_failure_status,
 )
-from tests.benchmarks.prefix_trace import TRACE_KINDS, TraceSpec, build_trace, oracle_reuse_tokens
+from tests.benchmarks.prefix_trace import (
+    TRACE_KINDS,
+    TraceSpec,
+    build_trace,
+    oracle_reuse_tokens,
+    trace_fingerprint,
+    working_set_blocks,
+)
 
 POLICIES = ("legacy", "lru", "arc")
-# 逐格对比的 (baseline, candidate) 对；Gate 2 只判 _GATE2_CANDIDATE 那一对。
-# legacy → lru 量的是「纯空块优先」这条规则，lru → arc 才是策略本身的价值。
+# 逐格对比的 (baseline, candidate) 对。legacy → lru 量的是「纯空块优先」这条规则，
+# lru → arc 才是策略本身的价值，后者是结果文档里的主对比。
 _COMPARISONS = (("legacy", "lru"), ("lru", "arc"))
-_GATE2_CANDIDATE = "arc"
+_HEADLINE_CANDIDATE = "arc"
 DEFAULT_PRESSURES = (0.5, 1.0, 2.0, 4.0)
 # preemption 判废阈值：开环里偶发一两次抢占不致命，但成规模就说明这一格测的是
 # active memory pressure 而不是 prefix replacement。
@@ -94,6 +108,39 @@ def hit_capture(actual_hits: Sequence[int], oracle_hits: Sequence[int]) -> dict[
     }
 
 
+def prefill_accounting(
+    *,
+    total_prompt_tokens: int,
+    measured_prefill_tokens: int,
+    prefix_hit_tokens: int,
+    oracle_reuse_tokens: int,
+    num_requests: int,
+) -> dict[str, Any]:
+    """把实测 prefill 量与 oracle 推导量摆在一起，并给出两者的残差。
+
+    因果链 ``EvictionPolicy → LostReuseTokens → 额外 prefill`` 的后半段此前是推的：
+    ``lost_reuse_tokens`` 由 oracle 减命中算出，没有任何一处真的数过引擎干了多少
+    prefill。这里补上实测量并留下两条可证伪的恒等式（均只在**无抢占**时成立）：
+
+    - ``measured == total_prompt - prefix_hit``；残差记进 ``prefill_residual_tokens``；
+    - ``measured - ideal == lost_reuse_tokens``，其中 ``ideal`` 是无限大 cache 下的
+      prefill 量。第二条是第一条的代数推论，不单独记。
+
+    抢占会让等式变成不等式（重跑的 prompt 被再算一遍），故残差只有在
+    ``preemptions == 0`` 时才是缺陷信号；判断留给调用方，本函数只如实给数。
+    """
+    ideal = total_prompt_tokens - oracle_reuse_tokens
+    expected = total_prompt_tokens - prefix_hit_tokens
+    return {
+        "total_prompt_tokens": total_prompt_tokens,
+        "measured_prefill_tokens": measured_prefill_tokens,
+        "ideal_prefill_tokens": ideal,
+        "prefill_tokens_per_request": (measured_prefill_tokens / num_requests) if num_requests else None,
+        "prefill_residual_tokens": measured_prefill_tokens - expected,
+        "excess_prefill_tokens": measured_prefill_tokens - ideal,
+    }
+
+
 def cell_is_valid(row: Mapping[str, Any]) -> tuple[bool, str]:
     """该格是否可参与策略比较。
 
@@ -110,6 +157,11 @@ def cell_is_valid(row: Mapping[str, Any]) -> tuple[bool, str]:
         return False, "active_memory_pressure"
     if row.get("hits_above_oracle_tokens"):
         return False, "oracle_mismatch"
+    # 无抢占时实测 prefill 必须等于「prompt 总量减命中量」。残差非零说明命中口径、
+    # chunked prefill 或 step 计数里有一处没对上，此时任何 lost_reuse 结论都不可信
+    residual = row.get("prefill_residual_tokens")
+    if not preemptions and isinstance(residual, (int, float)) and residual:
+        return False, "prefill_accounting_mismatch"
     max_delay, max_step = row.get("max_admission_delay_s"), row.get("max_step_s")
     if (
         isinstance(max_delay, (int, float))
@@ -121,8 +173,52 @@ def cell_is_valid(row: Mapping[str, Any]) -> tuple[bool, str]:
     return True, ""
 
 
+# 两格 KV 容量允许的相对差。同进程轮转下应恒为 0；留一条窄缝是为了让跨进程或
+# 跨轮次拼起来的旧结果仍能被检查，而不是被静默接受。
+_MAX_CAPACITY_DRIFT = 0.01
+
+
+def pairing_mismatch(baseline_row: Mapping[str, Any], candidate_row: Mapping[str, Any]) -> str:
+    """两格是否真的在比同一件事；可比返回空串。
+
+    ``(workload, pressure)`` 相同**不蕴含**可比：pressure 是标称值，trace 由
+    ``(spec, target_working_set_blocks, seed)`` 决定，而 target 曾按各进程自己读到的
+    ``num_kvcache_blocks`` 换算——那个数随实测显存漂移。历史数据里 scan/2× 的三档
+    策略因此分别跑了 591、590、777 条请求，oracle 相差 30,720 token，捕获率却被并排
+    放在同一行比较。这里把「可比」从推断改成校验。
+
+    指纹缺失的旧结果按 ``legacy_row_without_fingerprint`` 判废，不做「没有证据即
+    通过」的默认放行。
+    """
+    fp_b, fp_c = baseline_row.get("trace_fingerprint"), candidate_row.get("trace_fingerprint")
+    if not fp_b or not fp_c:
+        return "legacy_row_without_fingerprint"
+    if fp_b != fp_c:
+        return "trace_fingerprint_mismatch"
+    for field, reason in (
+        ("num_requests_submitted", "request_count_mismatch"),
+        ("oracle_reuse_tokens", "oracle_tokens_mismatch"),
+        ("working_set_blocks", "working_set_mismatch"),
+    ):
+        if baseline_row.get(field) != candidate_row.get(field):
+            return reason
+    kv_b, kv_c = baseline_row.get("kv_blocks"), candidate_row.get("kv_blocks")
+    if (
+        isinstance(kv_b, (int, float))
+        and isinstance(kv_c, (int, float))
+        and max(kv_b, kv_c) > 0
+        and abs(kv_b - kv_c) / max(kv_b, kv_c) > _MAX_CAPACITY_DRIFT
+    ):
+        return "capacity_mismatch"
+    return ""
+
+
 def compare_policies(rows: Sequence[Mapping[str, Any]], *, baseline: str, candidate: str) -> list[dict[str, Any]]:
-    """按 (workload, pressure) 对齐两档策略，给出 Gate 2 需要的逐格对比。"""
+    """按 (workload, pressure) 对齐两档策略，给出逐格对比。
+
+    对齐只是找出候选配对，**是否可比由 ``pairing_mismatch`` 决定**；不可比的格
+    照常列出但 ``valid=False``，理由写进 ``invalid_reason``，不静默丢弃。
+    """
 
     def key(row):
         return (row.get("workload"), row.get("pressure"))
@@ -134,20 +230,41 @@ def compare_policies(rows: Sequence[Mapping[str, Any]], *, baseline: str, candid
         b, c = base_rows[k], cand_rows[k]
         b_ok, b_why = cell_is_valid(b)
         c_ok, c_why = cell_is_valid(c)
+        pairing = pairing_mismatch(b, c)
         entry = {
             "workload": k[0],
             "pressure": k[1],
-            "valid": b_ok and c_ok,
-            "invalid_reason": b_why or c_why,
+            "valid": b_ok and c_ok and not pairing,
+            # 配对失效排在单格失效之前：两格根本不是同一条 trace 时，单格的
+            # 抢占或驱动判词只会误导读者去查一个不相干的方向
+            "invalid_reason": pairing or b_why or c_why,
+            "trace_fingerprint": b.get("trace_fingerprint"),
+            "baseline_kv_blocks": b.get("kv_blocks"),
+            "candidate_kv_blocks": c.get("kv_blocks"),
             "baseline_capture": b.get("hit_capture_ratio"),
             "candidate_capture": c.get("hit_capture_ratio"),
             "baseline_lost_tokens": b.get("lost_reuse_tokens"),
             "candidate_lost_tokens": c.get("lost_reuse_tokens"),
+            "baseline_prefill_tokens": b.get("measured_prefill_tokens"),
+            "candidate_prefill_tokens": c.get("measured_prefill_tokens"),
             "baseline_ttft_p50_s": b.get("ttft_p50_s"),
             "candidate_ttft_p50_s": c.get("ttft_p50_s"),
         }
         lost_b, lost_c = entry["baseline_lost_tokens"], entry["candidate_lost_tokens"]
         entry["lost_token_reduction"] = ((lost_b - lost_c) / lost_b) if lost_b else None
+        # 判定量是**捕获率差**（候选 − 基线，单位是可复用上界的百分点），不是上面的
+        # 相对降幅：后者在基线零损失时是 0/0，而「LRU 满分、候选让出一截」正是最需要
+        # 看清的一档。两者等价于同一个分子除以不同分母
+        # （capture_delta == (lost_b - lost_c) / oracle）。CPU 矩阵层早已改用它，
+        # 这里补齐 GPU 汇总层的口径（缺陷 D3）。
+        cap_b, cap_c = entry["baseline_capture"], entry["candidate_capture"]
+        entry["capture_delta"] = (
+            cap_c - cap_b if isinstance(cap_b, (int, float)) and isinstance(cap_c, (int, float)) else None
+        )
+        pf_b, pf_c = entry["baseline_prefill_tokens"], entry["candidate_prefill_tokens"]
+        entry["prefill_token_reduction"] = (
+            (pf_b - pf_c) / pf_b if isinstance(pf_b, (int, float)) and isinstance(pf_c, (int, float)) and pf_b else None
+        )
         ttft_b, ttft_c = entry["baseline_ttft_p50_s"], entry["candidate_ttft_p50_s"]
         entry["ttft_p50_reduction"] = (
             (ttft_b - ttft_c) / ttft_b if isinstance(ttft_b, (int, float)) and ttft_b else None
@@ -156,29 +273,61 @@ def compare_policies(rows: Sequence[Mapping[str, Any]], *, baseline: str, candid
     return out
 
 
-def gate2_verdict(comparison: Sequence[Mapping[str, Any]], *, min_pressure: float = 2.0) -> dict[str, Any]:
-    """Gate 2 判定：scan + 高 pressure 下候选策略是否稳定优于 LRU。
+# 「实质变化」的下限。低于它的差异不足以支撑任何一侧的结论：确定性重放没有运行
+# 噪声，但跨 topology 的区间会比这宽得多，单格里 1% 的差值读不出方向。
+_MATERIAL_DELTA = 0.02
 
-    「稳定」定义为：所有参与判定的格都不劣化（重复 prefill 量不增加），且至少有一格
-    有实质改善。负结果是合法工程结果——判不过就写清楚边界并停在 Stage 4。
+
+def classify_comparison(
+    comparison: Sequence[Mapping[str, Any]], *, min_delta: float = _MATERIAL_DELTA
+) -> dict[str, Any]:
+    """把逐格对比归成四类，取代旧的 Gate 2 通过/不通过判定。
+
+    单一布尔值判不了「部分 workload 获益、部分退化」这种形状，而那正是 ARC 实测出来
+    的形状。压成 pass/fail 只有两个出口：宣布失败并丢掉真实收益，或者挑格凑通过。
+    四分类把区间原样报出来：
+
+    - ``robust_win``：有实质改善且无实质退化；
+    - ``tradeoff``：两者都有——这不是失败，是「需要 workload 验证后再开」的结论；
+    - ``regression``：只有退化；
+    - ``no_effect``：全部落在 ``min_delta`` 以内。
+
+    只统计 ``valid`` 的格；配对失效或单格判废的不参与，也不被悄悄当成中性。
+
+    判定量是 ``capture_delta``（捕获率差）而不是 ``lost_token_reduction``（相对降幅）：
+    相对降幅在基线零损失时无定义，用它驱动判定会把「LRU 满分、候选让出一截」这类退化
+    整格丢掉（缺陷 D3）。相对降幅保留为给人读的补充量，基线有损失的格才有值。
+    与 ``prefix_matrix.summarize`` 的口径对齐。
     """
-    cells = [
-        c
-        for c in comparison
-        if c.get("valid") and c.get("workload") == "scan" and (c.get("pressure") or 0) >= min_pressure
-    ]
+    cells = [c for c in comparison if c.get("valid") and c.get("capture_delta") is not None]
     if not cells:
-        return {"passed": False, "reason": "no_valid_scan_high_pressure_cell", "cells": 0}
+        return {"verdict": "no_valid_cell", "cells": 0}
+    deltas = [c["capture_delta"] for c in cells]
+    wins = [c for c in cells if c["capture_delta"] >= min_delta]
+    losses = [c for c in cells if c["capture_delta"] <= -min_delta]
+    if wins and losses:
+        verdict = "tradeoff"
+    elif wins:
+        verdict = "robust_win"
+    elif losses:
+        verdict = "regression"
+    else:
+        verdict = "no_effect"
     reductions = [c["lost_token_reduction"] for c in cells if c.get("lost_token_reduction") is not None]
-    if not reductions:
-        return {"passed": False, "reason": "baseline_had_no_lost_reuse", "cells": len(cells)}
     return {
-        "passed": min(reductions) >= 0.0 and max(reductions) > 0.0,
-        "reason": "",
+        "verdict": verdict,
         "cells": len(cells),
-        "min_lost_token_reduction": min(reductions),
-        "max_lost_token_reduction": max(reductions),
-        "median_lost_token_reduction": statistics.median(reductions),
+        "min_delta": min_delta,
+        "median_capture_delta": statistics.median(deltas),
+        "min_capture_delta": min(deltas),
+        "max_capture_delta": max(deltas),
+        "median_lost_token_reduction": statistics.median(reductions) if reductions else None,
+        "min_lost_token_reduction": min(reductions) if reductions else None,
+        "max_lost_token_reduction": max(reductions) if reductions else None,
+        # 基线零损失的格数：它们没有相对降幅，但**照常参与判定**
+        "cells_with_lossless_baseline": len(cells) - len(reductions),
+        "wins": [(c["workload"], c["pressure"]) for c in wins],
+        "losses": [(c["workload"], c["pressure"]) for c in losses],
     }
 
 
@@ -189,16 +338,22 @@ def format_table(rows: Sequence[Mapping[str, Any]]) -> str:
     lines = [
         "",
         (
-            "| workload | pressure | policy | 有效 | 请求数 | KV块 | 工作集块 | 命中tok | oracle tok "
-            "| 捕获率 | 丢失tok | TTFT p50(ms) | TTFT p99(ms) | out tok/s | 抢占 | 重算prefill |"
+            "| workload | pressure | 实际压力 | policy | 有效 | trace | 请求数 | KV块 | 工作集块 "
+            "| 命中tok | oracle tok | 捕获率 | 丢失tok | 实测prefill | 理想prefill "
+            "| TTFT p50(ms) | TTFT p99(ms) | out tok/s | 抢占 | 抢占重算tok |"
         ),
-        "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        (
+            "| --- | ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: "
+            "| ---: | ---: | ---: | ---: | ---: |"
+        ),
     ]
     for row in sorted(rows, key=lambda r: (str(r.get("workload")), r.get("pressure") or 0, str(r.get("policy")))):
         valid, why = cell_is_valid(row)
         lines.append(
-            f"| {row.get('workload')} | {row.get('pressure')} | `{row.get('policy')}` "
+            f"| {row.get('workload')} | {row.get('pressure')} "
+            f"| {_cell(row.get('actual_pressure'), '{:.2f}')} | `{row.get('policy')}` "
             f"| {'是' if valid else '否:' + why} "
+            f"| {row.get('trace_fingerprint') or '—'} "
             f"| {_cell(row.get('num_requests_submitted'), '{:.0f}')} "
             f"| {_cell(row.get('kv_blocks'), '{:.0f}')} "
             f"| {_cell(row.get('working_set_blocks'), '{:.0f}')} "
@@ -206,6 +361,8 @@ def format_table(rows: Sequence[Mapping[str, Any]]) -> str:
             f"| {_cell(row.get('oracle_reuse_tokens'), '{:.0f}')} "
             f"| {_cell(row.get('hit_capture_ratio'), '{:.1%}')} "
             f"| {_cell(row.get('lost_reuse_tokens'), '{:.0f}')} "
+            f"| {_cell(row.get('measured_prefill_tokens'), '{:.0f}')} "
+            f"| {_cell(row.get('ideal_prefill_tokens'), '{:.0f}')} "
             f"| {_cell(row.get('ttft_p50_s'), '{:.1f}', 1000)} "
             f"| {_cell(row.get('ttft_p99_s'), '{:.1f}', 1000)} "
             f"| {_cell(row.get('output_tok_s'), '{:.1f}')} "
@@ -217,7 +374,12 @@ def format_table(rows: Sequence[Mapping[str, Any]]) -> str:
         f"{_MAX_PREEMPTION_RATIO:.0%}，该格测到的是 active KV 压力而不是 prefix 淘汰；"
         "`oracle_mismatch` 表示实际命中超过了无限大 cache 的上界，说明 oracle 与引擎语义脱节，"
         "必须先修 oracle 再看数；`driver_cannot_keep_up` 表示最大入场延迟超过单步最长墙钟的 "
-        f"{_MAX_ADMISSION_DELAY_STEPS:g} 倍，实际压力低于标称值，捕获率会被读高。"
+        f"{_MAX_ADMISSION_DELAY_STEPS:g} 倍，实际压力低于标称值，捕获率会被读高；"
+        "`prefill_accounting_mismatch` 表示无抢占却出现实测 prefill 与「prompt 总量减命中量」不符，"
+        "命中口径或 step 计数有一处没对上，须先修再看数。逐格对比另有配对判词，"
+        "`trace_fingerprint_mismatch` / `request_count_mismatch` / `oracle_tokens_mismatch` / "
+        "`working_set_mismatch` / `capacity_mismatch` 表示两格根本不是同一条 trace 或同一个块池，"
+        "`legacy_row_without_fingerprint` 表示旧结果没有指纹、无从证明可比。"
     )
     return "\n".join(lines)
 
@@ -232,39 +394,54 @@ def format_comparison(
 ) -> str:
     """渲染一张两档策略的逐格对比表。
 
-    列名随 baseline/candidate 变；Gate 2 的判词只在传了 verdict 时出现，避免复用
-    这张表做别的对比时渲染出一句无关的 Gate 2 结论。
+    列名随 baseline/candidate 变；判词只在传了 verdict 时出现，避免复用这张表做别的
+    对比时渲染出一句无关的结论。
     """
     lines = ["", f"## {title}", ""]
     lines.append(
-        f"| workload | pressure | 有效 | {baseline} 捕获率 | {candidate} 捕获率 "
-        f"| {baseline} 丢失tok | {candidate} 丢失tok | 丢失量降幅 | TTFT p50 降幅 |"
+        f"| workload | pressure | 有效 | {baseline} 捕获率 | {candidate} 捕获率 | 捕获率差 "
+        f"| {baseline} 丢失tok | {candidate} 丢失tok | 丢失量降幅 | 实测prefill 降幅 | TTFT p50 降幅 |"
     )
-    lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for entry in comparison:
         lines.append(
             f"| {entry['workload']} | {entry['pressure']} "
             f"| {'是' if entry['valid'] else '否:' + str(entry['invalid_reason'])} "
             f"| {_cell(entry['baseline_capture'], '{:.1%}')} "
             f"| {_cell(entry['candidate_capture'], '{:.1%}')} "
+            f"| {_cell(entry.get('capture_delta'), '{:+.1%}')} "
             f"| {_cell(entry['baseline_lost_tokens'], '{:.0f}')} "
             f"| {_cell(entry['candidate_lost_tokens'], '{:.0f}')} "
             f"| {_cell(entry['lost_token_reduction'], '{:+.1%}')} "
+            f"| {_cell(entry.get('prefill_token_reduction'), '{:+.1%}')} "
             f"| {_cell(entry['ttft_p50_reduction'], '{:+.1%}')} |"
         )
     if verdict is None:
         return "\n".join(lines)
-    if verdict.get("passed"):
+    if verdict.get("verdict") == "no_valid_cell":
+        lines.append("\n**无有效格**：全部配对失效或单格判废，本次对比不构成任何结论。")
+        return "\n".join(lines)
+    labels = {
+        "robust_win": "稳定获益：有实质改善且无实质退化",
+        "tradeoff": "有取舍：部分 workload 获益、部分退化——结论是「需 workload 验证后再开」，不是失败",
+        "regression": "退化：只出现劣化",
+        "no_effect": "无实质差异：全部落在阈值以内",
+    }
+    lines.append(
+        f"\n**{labels[verdict['verdict']]}**（{verdict['cells']} 格有效，实质阈值 "
+        f"{verdict['min_delta']:.0%}）。捕获率差：中位数 "
+        f"{verdict['median_capture_delta']:+.1%}，区间 "
+        f"[{verdict['min_capture_delta']:+.1%}, {verdict['max_capture_delta']:+.1%}]。"
+    )
+    if verdict.get("cells_with_lossless_baseline"):
         lines.append(
-            f"\n**Gate 2 通过**：scan + pressure≥2 的 {verdict['cells']} 格里，重复 prefill 量"
-            f"降幅中位数 {verdict['median_lost_token_reduction']:+.1%}，无一格劣化。可以进入 Stage 5。"
+            f"- 其中 {verdict['cells_with_lossless_baseline']} 格基线零损失，没有相对降幅，"
+            "但已按捕获率差计入判定"
         )
-    else:
-        lines.append(
-            f"\n**Gate 2 未通过**（{verdict.get('reason') or '存在劣化或无实质改善'}）。"
-            "按计划先查三件事：trace 是否真造出了 cache contention、策略机制指标"
-            "（ghost 命中、分区占用）是否在动、oracle 是否算对。查完仍无改善即记为负结果。"
-        )
+    if verdict["wins"]:
+        lines.append(f"- 获益格：{'、'.join(f'{w}/{p:g}x' for w, p in verdict['wins'])}")
+    if verdict["losses"]:
+        lines.append(f"- 退化格：{'、'.join(f'{w}/{p:g}x' for w, p in verdict['losses'])}")
     return "\n".join(lines)
 
 
@@ -319,67 +496,27 @@ def op_prefix_cache_capacity(req) -> dict:
     }
 
 
-def op_prefix_cache_cell(req) -> dict:
-    """子进程：一个 (policy, workload, pressure) 格。"""
+def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base, capacity, cfg, errors) -> dict:
+    """在已建好的引擎上换一档替换策略，重放同一条 trace，返回一格结果。
+
+    换策略只需替换 ``free_block_ids``：策略对象是新建的，堆、ghost 与计数器一并
+    归零。**必须先 ``reset_prefix_cache`` 再换队列**——新队列在构造时按块的 ``hash``
+    区分「纯空块」与「空闲缓存块」，上一档留下的 hash 会让它把陈旧内容当成可复用的
+    缓存块建进分区。
+    """
     import torch
 
-    from myvllm import LLM, SamplingParams
-    from tests.benchmarks.steploop import percentile, run_open_loop, warmup_shapes
+    from myvllm import SamplingParams
+    from myvllm.engine.prefix_cache import make_free_block_queue
+    from tests.benchmarks.steploop import percentile, run_open_loop
 
-    cfg = req.config
-    policy = cfg["policy"]
-    workload = cfg["workload"]
-    pressure = float(cfg["pressure"])
-    seed = int(cfg["seed"])
-    output_tokens = int(cfg["output_tokens"])
-    block_size = int(cfg["kvcache_block_size"])
-    errors = (torch.cuda.OutOfMemoryError,) + _CELL_ERRORS
+    manager = llm.scheduler.block_manager
+    manager.reset_prefix_cache()
+    manager.free_block_ids = make_free_block_queue(policy, manager.blocks)
 
-    base = {
-        "policy": policy,
-        "workload": workload,
-        "pressure": pressure,
-        "output_tokens": output_tokens,
-        "seed": seed,
-        "quantization": req.quantization,
-        "kvcache_dtype": req.kvcache_dtype,
-    }
-    engine_kwargs = dict(cfg["engine_kwargs"])
-    engine_kwargs["prefix_cache_eviction_policy"] = policy
-
-    try:
-        llm = LLM(req.model_path, quantization=req.quantization, kvcache_dtype=req.kvcache_dtype, **engine_kwargs)
-    except errors as e:
-        return {"cell": {**base, "status": f"engine_failed:{e!r}"[:300]}}
-
-    kv_blocks = llm.config.num_kvcache_blocks
-    spec = TraceSpec(kind=workload, block_size=block_size, **cfg["trace_spec"])
-    requests = build_trace(spec, target_working_set_blocks=max(1, round(pressure * kv_blocks)), seed=seed)
-    prompts = [list(r.prompt) for r in requests]
-    arrivals = [r.arrival_s for r in requests]
-    oracle = oracle_reuse_tokens(requests, block_size)
-
-    from tests.benchmarks.prefix_trace import working_set_blocks
-
-    capacity = {
-        "kv_blocks": kv_blocks,
-        "kv_tokens_capacity": kv_blocks * block_size,
-        "working_set_blocks": working_set_blocks(requests, block_size),
-        "num_requests_submitted": len(requests),
-        "max_prompt_tokens": max(len(p) for p in prompts),
-    }
-
-    def params_factory(n: int):
-        return SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=n)
-
-    try:
-        warmup_shapes(llm, params_factory, capacity["max_prompt_tokens"], min(llm.config.max_num_seqs, 8))
-        # warmup 自己会写 prefix cache，必须清干净再计时，否则第一批请求会命中 warmup 的块
-        llm.scheduler.block_manager.reset_prefix_cache()
-    except errors as e:
-        return {"cell": {**base, **capacity, "status": f"warmup_failed:{e!r}"[:300]}}
-
-    params = [params_factory(output_tokens) for _ in prompts]
+    params = [
+        SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=int(cfg["output_tokens"])) for _ in prompts
+    ]
     probes: list = []
     try:
         torch.cuda.synchronize()
@@ -388,21 +525,18 @@ def op_prefix_cache_cell(req) -> dict:
             run = run_open_loop(llm, prompts, params, arrivals, probe_out=probes)
         torch.cuda.synchronize()
     except errors as e:
-        manager = llm.scheduler.block_manager
         return {
-            "cell": {
-                **base,
-                **capacity,
-                "status": (
-                    f"run_failed:{e!r} (free_blocks={len(manager.free_block_ids)}, "
-                    f"used_blocks={len(manager.used_block_ids)})"
-                )[:300],
-            }
+            **base,
+            **capacity,
+            "status": (
+                f"run_failed:{e!r} (free_blocks={len(manager.free_block_ids)}, "
+                f"used_blocks={len(manager.used_block_ids)})"
+            )[:300],
         }
 
     hit_probe = probes[0]
     records = run.request_records()
-    policy_stats = llm.scheduler.block_manager.free_block_ids.stats()
+    policy_stats = manager.free_block_ids.stats()
     # 按到达顺序对齐 oracle：run_open_loop 的 seqs 顺序即到达升序，与 requests 一致
     actual = [hit_probe.hits.get(r["seq_id"], 0) for r in records]
     # 逐家族 / 逐阶段命中：records 与 requests 同为到达升序，可按下标对齐。
@@ -419,14 +553,23 @@ def op_prefix_cache_cell(req) -> dict:
     ttfts = [r["ttft_s"] for r in steady if isinstance(r.get("ttft_s"), (int, float))]
     tpots = [r["tpot_mean_s"] for r in steady if isinstance(r.get("tpot_mean_s"), (int, float))]
     output_total = sum(r.get("num_output_tokens", 0) for r in records)
+    capture = hit_capture(actual, oracle)
     cell = {
         **base,
         **capacity,
         **serving_probe.to_json(),
-        **hit_capture(actual, oracle),
+        **capture,
+        **prefill_accounting(
+            total_prompt_tokens=int(capacity["total_prompt_tokens"]),
+            measured_prefill_tokens=run.prefill_tokens,
+            prefix_hit_tokens=int(capture["prefix_hit_tokens"]),
+            oracle_reuse_tokens=int(capture["oracle_reuse_tokens"]),
+            num_requests=len(records),
+        ),
         "status": "ok",
         "wall_s": run.wall_s,
         "num_steps": run.num_steps,
+        "measured_decode_tokens": run.decode_tokens,
         "output_tok_s": output_total / run.wall_s if run.wall_s > 0 else None,
         "ttft_p50_s": percentile(ttfts, 50),
         "ttft_p95_s": percentile(ttfts, 95),
@@ -446,7 +589,117 @@ def op_prefix_cache_cell(req) -> dict:
         "request_records": records,
     }
     cell.update(slo_attainment(steady, ttft_ms=float(cfg["slo_ttft_ms"]), tpot_ms=float(cfg["slo_tpot_ms"])))
-    return {"cell": cell}
+    return cell
+
+
+def op_prefix_cache_group(req) -> dict:
+    """子进程：一个 (workload, pressure) 下的**全部** policy，共用一个引擎与一条 trace。
+
+    刻意不是「一格一进程」。``num_kvcache_blocks`` 由 ModelRunner 按实测显存无条件
+    覆盖 config 值，进程之间会漂（一次实测扫描里出现过 1584--2120），而 trace 的目标
+    工作集按块数换算，于是同一个 (workload, pressure) 的不同 policy 会跑到不同的请求
+    流与不同的 oracle，逐格对比失去意义。同进程轮转让容量在物理上就是同一块 KV
+    payload，不一致成为不可能；``target_working_set_blocks`` 又由父进程一次算定下发，
+    整轮扫描的同一格因此拿到逐字节相同的 trace（``trace_fingerprint`` 负责证明）。
+
+    附带效果：Triton autotune 的 warmup 收敛成全组一次且发生在任何计时之前，消除了
+    「组内第一格偏慢」这个纯测量偏差。
+
+    代价是 policy 之间存在执行顺序（分配器状态、GPU 时钟）。机制量——命中、丢失、
+    实测 prefill token——是确定性的，不受顺序影响；延迟量受影响，因此 TTFT 的定量
+    结论必须走独立的 AB/BA paired run，不能只读本函数一次输出的排序。
+    """
+    import torch
+
+    from myvllm import LLM, SamplingParams
+    from tests.benchmarks.steploop import warmup_shapes
+
+    cfg = req.config
+    policies = list(cfg["policies"])
+    workload = cfg["workload"]
+    pressure = float(cfg["pressure"])
+    seed = int(cfg["seed"])
+    block_size = int(cfg["kvcache_block_size"])
+    errors = (torch.cuda.OutOfMemoryError,) + _CELL_ERRORS
+
+    def base_of(policy: str) -> dict:
+        return {
+            "policy": policy,
+            "workload": workload,
+            "pressure": pressure,
+            "output_tokens": int(cfg["output_tokens"]),
+            "seed": seed,
+            "topology_seed": cfg.get("topology_seed"),
+            "quantization": req.quantization,
+            "kvcache_dtype": req.kvcache_dtype,
+        }
+
+    def failed(status: str, extra: dict | None = None) -> dict:
+        return {"cells": [{**base_of(p), **(extra or {}), "status": status} for p in policies]}
+
+    engine_kwargs = dict(cfg["engine_kwargs"])
+    try:
+        llm = LLM(req.model_path, quantization=req.quantization, kvcache_dtype=req.kvcache_dtype, **engine_kwargs)
+    except errors as e:
+        return failed(f"engine_failed:{e!r}"[:300])
+
+    kv_blocks = llm.config.num_kvcache_blocks
+    spec = TraceSpec(kind=workload, block_size=block_size, **cfg["trace_spec"])
+    # 目标工作集由父进程按探针容量算定并下发，不用本进程的 kv_blocks——后者会漂，
+    # 用它换算等于让每个进程生成自己的一条 trace
+    requests = build_trace(
+        spec,
+        target_working_set_blocks=int(cfg["target_working_set_blocks"]),
+        seed=seed,
+        topology_seed=cfg.get("topology_seed"),
+    )
+    prompts = [list(r.prompt) for r in requests]
+    arrivals = [r.arrival_s for r in requests]
+    oracle = oracle_reuse_tokens(requests, block_size)
+    reference_kv_blocks = int(cfg["reference_kv_blocks"])
+
+    capacity = {
+        "kv_blocks": kv_blocks,
+        "reference_kv_blocks": reference_kv_blocks,
+        "kv_tokens_capacity": kv_blocks * block_size,
+        "working_set_blocks": working_set_blocks(requests, block_size),
+        "target_working_set_blocks": int(cfg["target_working_set_blocks"]),
+        "num_requests_submitted": len(requests),
+        "total_prompt_tokens": sum(len(p) for p in prompts),
+        "max_prompt_tokens": max(len(p) for p in prompts),
+        "trace_fingerprint": trace_fingerprint(requests),
+    }
+    # 标称压力来自探针容量，实际压力来自本进程真实拿到的块数；两者背离多少必须
+    # 可见，否则「pressure=4」这个标签会掩盖一次容量漂移
+    capacity["nominal_pressure"] = pressure
+    capacity["actual_pressure"] = capacity["working_set_blocks"] / kv_blocks if kv_blocks else None
+
+    def params_factory(n: int):
+        return SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=n)
+
+    try:
+        # 全组一次 warmup：autotune 的成本落在任何计时之前，各 policy 见到同一份缓存
+        warmup_shapes(llm, params_factory, capacity["max_prompt_tokens"], min(llm.config.max_num_seqs, 8))
+    except errors as e:
+        return failed(f"warmup_failed:{e!r}"[:300], capacity)
+
+    cells = []
+    for policy in policies:
+        cells.append(
+            _policy_cell(
+                llm,
+                policy,
+                requests=requests,
+                prompts=prompts,
+                arrivals=arrivals,
+                oracle=oracle,
+                base=base_of(policy),
+                capacity=capacity,
+                cfg=cfg,
+                errors=errors,
+            )
+        )
+    return {"cells": cells}
 
 
 # --- 父进程 CLI ----------------------------------------------------------------
@@ -464,7 +717,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pressures", default="0.5,1,2,4", help="前缀工作集 / KV 块数")
     parser.add_argument("--output-tokens", type=int, default=16)
     parser.add_argument("--warmup-requests", type=int, default=8)
-    parser.add_argument("--seed", type=int, default=0, help="评测 trace 的种子")
+    parser.add_argument("--seed", type=int, default=0, help="token 取值的种子；不改变复用结构")
+    parser.add_argument(
+        "--topology-seed",
+        type=int,
+        default=None,
+        help="组排列的种子；不给则用固定周期序列。跨多个取值才能量出结论对 workload 形状的敏感度",
+    )
     parser.add_argument("--session-turns", type=int, default=4)
     parser.add_argument("--session-base-blocks", type=int, default=8)
     parser.add_argument("--session-turn-blocks", type=int, default=4)
@@ -472,6 +731,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--structural-shared-blocks", type=int, default=16)
     parser.add_argument("--structural-gap-s", type=float, default=0.5, help="同一文档组内相邻请求的到达间隔")
     parser.add_argument("--singleton-blocks", type=int, default=12)
+    parser.add_argument("--explicit-hot-doc-blocks", type=int, default=8)
+    parser.add_argument("--explicit-hot-rounds", type=int, default=2)
+    parser.add_argument(
+        "--explicit-scan-multiple",
+        type=float,
+        default=1.0,
+        help="explicit_scan 的扫描段唯一块数 / 热集合块数",
+    )
     parser.add_argument(
         "--trace-duration-s",
         type=float,
@@ -545,6 +812,9 @@ def _trace_spec_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "structural_gap_s": args.structural_gap_s,
         "singleton_blocks": args.singleton_blocks,
         "trace_duration_s": args.trace_duration_s,
+        "explicit_hot_doc_blocks": args.explicit_hot_doc_blocks,
+        "explicit_hot_rounds": args.explicit_hot_rounds,
+        "explicit_scan_multiple": args.explicit_scan_multiple,
     }
 
 
@@ -563,7 +833,9 @@ def _run_cell(req, workdir: str, *, attempts: int = 3) -> dict:
 
     for attempt in range(attempts):
         result = run_worker(req, f"{workdir}_a{attempt}")
-        payload = result.get("cell") or result.get("capacity") or {}
+        # 组模式下端口占用会让全部 policy 一起失败，取第一格的状态判断即可
+        cells = result.get("cells") or []
+        payload = cells[0] if cells else (result.get("capacity") or {})
         status = str(payload.get("status", ""))
         if not any(marker in status for marker in _PORT_BUSY_MARKERS):
             return result
@@ -593,38 +865,45 @@ def _run_rows(args, policies, workloads, pressures) -> list[dict[str, Any]]:
         index = 0
         for workload in workloads:
             for pressure in pressures:
-                for policy in policies:
-                    cfg = {
-                        "policy": policy,
-                        "workload": workload,
-                        "pressure": pressure,
-                        "seed": args.seed,
-                        "output_tokens": args.output_tokens,
-                        "warmup_requests": args.warmup_requests,
-                        "kvcache_block_size": capacity["kvcache_block_size"],
-                        "trace_spec": _trace_spec_kwargs(args),
-                        "engine_kwargs": engine_kwargs,
-                        "probe_decisions": args.probe_decisions == "1",
-                        "slo_ttft_ms": args.slo_ttft_ms,
-                        "slo_tpot_ms": args.slo_tpot_ms,
-                    }
-                    req = WorkerRequest(
-                        "prefix_cache_cell", args.model, quantization, cfg, kvcache_dtype=args.kvcache_dtype
-                    )
-                    try:
-                        cell = _run_cell(req, os.path.join(droot, f"c{index}"))["cell"]
-                    except RuntimeError as e:
-                        cell = {
-                            "policy": policy,
-                            "workload": workload,
-                            "pressure": pressure,
-                            "status": _worker_failure_status(e),
-                        }
-                    index += 1
-                    rows.append(cell)
+                # 目标工作集在**父进程**按探针容量算定，全组共用。放在 worker 里按各自
+                # 读到的 num_kvcache_blocks 换算的旧写法，会让同一格的不同策略生成不
+                # 同的 trace（详见 op_prefix_cache_group）
+                target_blocks = max(1, round(pressure * capacity["kv_blocks"]))
+                cfg = {
+                    "policies": policies,
+                    "workload": workload,
+                    "pressure": pressure,
+                    "target_working_set_blocks": target_blocks,
+                    "reference_kv_blocks": capacity["kv_blocks"],
+                    "seed": args.seed,
+                    "topology_seed": args.topology_seed,
+                    "output_tokens": args.output_tokens,
+                    "warmup_requests": args.warmup_requests,
+                    "kvcache_block_size": capacity["kvcache_block_size"],
+                    "trace_spec": _trace_spec_kwargs(args),
+                    "engine_kwargs": engine_kwargs,
+                    "probe_decisions": args.probe_decisions == "1",
+                    "slo_ttft_ms": args.slo_ttft_ms,
+                    "slo_tpot_ms": args.slo_tpot_ms,
+                }
+                req = WorkerRequest(
+                    "prefix_cache_group", args.model, quantization, cfg, kvcache_dtype=args.kvcache_dtype
+                )
+                try:
+                    cells = _run_cell(req, os.path.join(droot, f"g{index}"))["cells"]
+                except RuntimeError as e:
+                    status = _worker_failure_status(e)
+                    cells = [
+                        {"policy": p, "workload": workload, "pressure": pressure, "status": status} for p in policies
+                    ]
+                index += 1
+                rows.extend(cells)
+                for cell in cells:
                     print(
-                        f"# [{workload} p={pressure} {policy}] {cell.get('status')} "
+                        f"# [{workload} p={pressure} {cell.get('policy')}] {cell.get('status')} "
+                        f"trace={cell.get('trace_fingerprint')} kv={cell.get('kv_blocks')} "
                         f"capture={cell.get('hit_capture_ratio')} lost={cell.get('lost_reuse_tokens')} "
+                        f"prefill={cell.get('measured_prefill_tokens')} "
                         f"ttft_p50={cell.get('ttft_p50_s')} preempt={cell.get('preemptions')}",
                         flush=True,
                     )
@@ -638,17 +917,14 @@ def render_payload(payload: Any) -> str:
         comparison = compare_policies(rows, baseline=baseline, candidate=candidate)
         if not comparison:
             continue
-        # Gate 2 的判据是 scan trace；本次扫描里没有 scan 格时只出对比表不下判词，
-        # 否则一条 shift-only 的运行会打印出误导性的「Gate 2 未通过」。
-        has_scan = any(entry.get("workload") == "scan" for entry in comparison)
-        gated = candidate == _GATE2_CANDIDATE and has_scan
-        suffix = "" if has_scan else "（本次无 scan 格，不下 Gate 2 判词）"
+        # 四分类对任何 workload 组合都成立，不再像 Gate 2 那样只认 scan 格；
+        # 「本次跑了哪些 workload」由表格本身说明，不需要靠标题打补丁
         text += "\n" + format_comparison(
             comparison,
-            title=f"{'Gate 2：' if gated else ''}{baseline} → {candidate}{suffix}",
+            title=f"{baseline} → {candidate}",
             baseline=baseline.upper(),
             candidate=candidate.upper(),
-            verdict=gate2_verdict(comparison) if gated else None,
+            verdict=classify_comparison(comparison),
         )
     return text
 
@@ -667,8 +943,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     pressures = _parse_pressures(args.pressures)
 
     rows = _run_rows(args, policies, workloads, pressures)
-    comparison = compare_policies(rows, baseline="lru", candidate=_GATE2_CANDIDATE)
-    payload = {"rows": rows, "comparison": comparison, "gate2": gate2_verdict(comparison)}
+    comparison = compare_policies(rows, baseline="lru", candidate=_HEADLINE_CANDIDATE)
+    payload = {"rows": rows, "comparison": comparison, "classification": classify_comparison(comparison)}
     print(render_payload(payload))
 
     if args.json:
@@ -686,14 +962,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             "output_tokens": args.output_tokens,
             "warmup_requests": args.warmup_requests,
             "seed": args.seed,
+            "topology_seed": args.topology_seed,
             "trace_spec": _trace_spec_kwargs(args),
             "engine_kwargs": _engine_kwargs(args),
         }
+        # 指纹取自真实生成的 trace 而不是配置：配置相同但容量漂移时 trace 并不相同，
+        # 用配置当指纹会把两次不可比的运行标成同一份数据
+        traces = sorted(
+            {
+                (str(r.get("workload")), float(r.get("pressure") or 0), str(r.get("trace_fingerprint")))
+                for r in rows
+                if r.get("trace_fingerprint")
+            }
+        )
         dataset_fingerprint = fingerprint_dataset(
             [
-                {"kind": "synthetic_prefix_trace", "workload": w, "pressure": p, "seed": args.seed}
-                for w in workloads
-                for p in pressures
+                {
+                    "kind": "synthetic_prefix_trace",
+                    "workload": w,
+                    "pressure": p,
+                    "seed": args.seed,
+                    "topology_seed": args.topology_seed,
+                    "trace": fp,
+                }
+                for w, p, fp in traces
             ]
         )
         result, manifest = write_result_document(

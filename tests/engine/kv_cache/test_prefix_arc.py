@@ -1,11 +1,13 @@
 """ARC 前缀缓存替换策略的算法与生命周期测试（纯 CPU，不起模型）。
 
-覆盖 T1/T2 路由、B1/B2 ghost 记账、``target_t1``（论文的 p）的自适应方向与增量、
-ghost 有界、纯空块优先（I3）、``ref_count>0`` 不入队（I2）、物理块覆盖后不继承旧
-状态（I4）、``reset`` 清空全部策略状态（I7），以及 scan resistance。
+覆盖 T1/T2 路由与 active 分区归属、B1/B2 ghost 记账、``target_t1``（论文的 p）的
+自适应方向与增量、ghost 的界、纯空块优先（I3）、``ref_count>0`` 不入队（I2）、
+物理块覆盖后不继承旧状态（I4）、``reset`` 清空全部策略状态（I7），以及 scan resistance。
 
-``p`` 的增量按经典 ARC 手算对照，不写成「只要变大就行」：方向对而幅度错的实现
-在合成 trace 上照样能出好看的命中率，只有钉住公式才能把它区分出来。
+本档实现按论文作者的 ``CustomizedARCEvictor`` 及其 allocator 接线移植，**不是 FAST'03
+的直接实现**。逐事件对拍与作者原样参照在 ``test_prefix_arc_reference.py``；这里只钉住
+移植后的行为。``p`` 的增量按作者的**整数**公式手算对照，不写成「只要变大就行」：方向对
+而幅度错的实现在合成 trace 上照样能出好看的命中率，只有钉住公式才能把它区分出来。
 """
 
 import sys
@@ -34,33 +36,33 @@ def _queue(n: int) -> tuple[ArcFreeBlockQueue, list[Block]]:
     return ArcFreeBlockQueue(blocks), blocks
 
 
-def _fill(queue: ArcFreeBlockQueue, blocks: list[Block], hashes: list[int]) -> list[int]:
-    """把纯空块逐个取出、写上内容、再放回池子，返回分配到的 block_id。
+def _write(queue: ArcFreeBlockQueue, blocks: list[Block], h: int, now: float) -> int:
+    """引擎的一次完整分配周期：取块 → 写内容 → 用完归还。
 
-    复刻引擎的真实顺序：``pop_victim`` → 写 hash（``hash_blocks``）→
-    ``ref_count`` 归零后 ``append``。
+    复刻真实顺序与真实参数：``pop_victim`` 带上**即将写进去的那份内容**的身份
+    （``BlockManager._allocate_block`` 就是这么传的），``_allocate_block`` 随后把
+    ``last_accessed`` 置为请求的 ``cache_access_time``——分区内序依赖这个时间戳，
+    helper 不给它就会让所有块的排序键撞在一起，测不出 recency。
     """
-    ids = []
-    for h in hashes:
-        block_id = queue.pop_victim()
-        blocks[block_id].hash = h
-        queue.append(block_id)
-        ids.append(block_id)
-    return ids
-
-
-def _recycle(queue: ArcFreeBlockQueue, blocks: list[Block], h: int) -> int:
-    """引擎的一次完整分配周期：淘汰一个 victim，写入内容 ``h``，用完归还。
-
-    池子大小保持不变，因此可以连续调用而不会耗尽——这正是运行期的稳态。
-    """
-    block_id = queue.pop_victim()
+    block_id = queue.pop_victim(h)
     blocks[block_id].hash = h
+    blocks[block_id].last_accessed = now
     queue.append(block_id)
     return block_id
 
 
-# --- T1 / T2 路由 --------------------------------------------------------------
+def _fill(queue: ArcFreeBlockQueue, blocks: list[Block], hashes: list[int],
+          start: float = 1.0) -> list[int]:
+    return [_write(queue, blocks, h, start + i) for i, h in enumerate(hashes)]
+
+
+def _promote(queue: ArcFreeBlockQueue, block_id: int) -> None:
+    """前缀命中复活再归还：块因此进入 T2。"""
+    queue.remove(block_id)
+    queue.append(block_id)
+
+
+# --- T1 / T2 路由与 active 归属 --------------------------------------------------
 
 
 def test_first_cached_block_goes_to_t1():
@@ -77,107 +79,165 @@ def test_prefix_hit_promotes_the_block_to_t2_on_return():
 
     queue.remove(block_id)  # 前缀命中，块离开空闲池
     assert queue.stats()["t1_size"] == 0, "复活的块必须原子离开队列"
+    assert queue.stats()["t2_active"] == 1, "归属先登记，回池时才兑现"
     queue.append(block_id)  # 请求结束，ref_count 归零
 
     assert queue.stats()["t2_size"] == 1
     assert queue.stats()["t1_size"] == 0
+    assert queue.stats()["t2_active"] == 0
 
 
-def test_touch_on_a_shared_in_use_block_also_promotes_to_t2():
-    """命中一个 ref_count>0 的块不经过队列，只能靠 touch() 记账。"""
+def test_allocation_registers_the_active_partition_and_return_redeems_it():
+    """两段式归属：cold miss 登记 T1_active，ghost 命中登记 T2_active。"""
     queue, blocks = _queue(4)
-    (block_id,) = _fill(queue, blocks, [101])
-    queue.remove(block_id)  # 第一个请求持有它
+    _fill(queue, blocks, [101, 202, 303, 404])
+    queue._b1[901] = None
 
-    queue.touch(block_id)  # 第二个请求共享命中同一块
+    cold = queue.pop_victim(-1)
+    assert cold in queue._t1_active and cold not in queue._t2_active
+    blocks[cold].hash, blocks[cold].last_accessed = 555, 10.0
+    queue.append(cold)
+    assert cold in queue._t1
+
+    ghost = queue.pop_victim(901)  # B1 命中
+    assert ghost in queue._t2_active, "ghost 命中的内容值得长期保留，登记进 T2"
+    blocks[ghost].hash, blocks[ghost].last_accessed = 901, 11.0
+    queue.append(ghost)
+    assert ghost in queue._t2
+
+
+def test_a_shared_hit_alone_does_not_change_partition_ownership():
+    """作者的 allocator 在共享命中路径上不通知策略；``touch`` 因此不得改归属。
+
+    复用信号走的是 ``BlockManager.allocate`` 刷新 ``last_accessed``（见
+    ``test_shared_hit_refreshes_the_recency_key_through_block_manager``），不是 touch。
+    旧实现在这里把块记成「已复用」并路由进 T2，与作者不等价。
+    """
+    queue, blocks = _queue(4)
+    _fill(queue, blocks, [101, 202, 303, 404])
+    block_id = queue.pop_victim(-1)  # cold miss → 登记 T1_active
+
+    queue.touch(block_id)
+
+    assert block_id in queue._t1_active and block_id not in queue._t2_active
+    blocks[block_id].hash, blocks[block_id].last_accessed = 555, 20.0
     queue.append(block_id)
-    assert queue.stats()["t2_size"] == 1
+    assert block_id in queue._t1, "touch 不应把块推进 T2"
 
 
-# --- ghost 记账与 p 自适应 ------------------------------------------------------
+def test_a_block_returning_without_a_hash_drops_its_active_registration():
+    """内容最终没发布（中止 / 尾块）时，分配期的归属登记必须作废，否则永久泄漏。"""
+    queue, blocks = _queue(4)
+    _fill(queue, blocks, [101, 202, 303, 404])
+    block_id = queue.pop_victim(-1)
+    assert block_id in queue._t1_active
+
+    blocks[block_id].hash = -1  # Block.reset() 之后一直没走到 hash_blocks
+    queue.append(block_id)
+
+    assert block_id not in queue._t1_active and block_id not in queue._t2_active
+    assert block_id in queue, "它回到的是纯空块段"
+
+
+# --- ghost 记账与 target_t1 自适应 ----------------------------------------------
 
 
 def test_t1_victim_hash_goes_to_b1_and_t2_victim_hash_goes_to_b2():
-    queue, blocks = _queue(2)
-    a, b = _fill(queue, blocks, [101, 202])
-    # b 证明过复用 → 回来时进 T2；a 留在 T1
-    queue.remove(b)
-    queue.append(b)
-    assert (queue.stats()["t1_size"], queue.stats()["t2_size"]) == (1, 1)
+    queue, blocks = _queue(4)
+    ids = _fill(queue, blocks, [101, 202, 303, 404])
+    _promote(queue, ids[1])
+    _promote(queue, ids[2])
+    assert (queue.stats()["t1_size"], queue.stats()["t2_size"]) == (2, 2)
 
-    # target_t1 = 0 且 |T1| = 1 >= 0 → 先淘汰 T1
-    assert queue.pop_victim() == a
+    # |T1| + |T1_active| = 2 > target_t1 = 0 → 淘汰 T1 里 last_accessed 最小的（内容 101）
+    victim = _write(queue, blocks, 900, now=5.0)
+    assert victim == ids[0]
     assert list(queue._b1) == [101] and list(queue._b2) == []
-    # T1 空了，转而淘汰 T2
-    assert queue.pop_victim() == b
+
+    queue.target_t1 = 4  # 顶到 c：|T1| > target_t1 不再成立，_replace 只能挑 T2
+    victim = _write(queue, blocks, 901, now=6.0)
+    assert victim == ids[1], "T2 的 victim 也按 last_accessed 选"
     assert list(queue._b2) == [202]
 
 
-def test_b1_ghost_hit_raises_target_t1_by_the_arc_delta():
-    """B1 命中 → p += max(1, |B2|/|B1|)，且块路由到 T2。
+def test_b1_ghost_hit_raises_target_t1_by_the_authors_integer_delta():
+    """B1 命中 → ``p += max(1, |B2| // max(1, |B1|))``，整数除法，且块路由到 T2。"""
+    queue, blocks = _queue(16)
+    _fill(queue, blocks, list(range(101, 117)))
+    queue._b1.update(dict.fromkeys((901, 902)))
+    queue._b2.update(dict.fromkeys(range(910, 917)))  # |B2| = 7
+    assert queue.target_t1 == 0
 
-    先把大部分块推进 T2 再造 ghost：``|T1| + |B1| <= c`` 意味着 T1 占满时 B1 只能
-    是空的，ghost 根本留不住（这正是 ``_trim_ghosts`` 的界在起作用）。
-    """
-    queue, blocks = _queue(8)
-    ids = _fill(queue, blocks, list(range(101, 109)))
-    for block_id in ids[:6]:  # 6 块证明过复用 → T2；T1 只剩 2 块，B1 因此有空间
-        queue.remove(block_id)
-        queue.append(block_id)
-    assert (queue.stats()["t1_size"], queue.stats()["t2_size"]) == (2, 6)
-    assert queue.target_t1 == 0.0
+    block_id = _write(queue, blocks, 901, now=100.0)
 
-    _recycle(queue, blocks, 901)  # 淘汰 T1 的 LRU 端（内容 107）→ B1
-    assert list(queue._b1) == [107]
-
-    # 内容 107 被重算并写进某个物理块，用完归还 → 此时才发现它在 B1 里。
-    # 本次淘汰先把 108 也送进 B1，因此命中时 |B1| = 2。
-    _recycle(queue, blocks, 107)
-
-    # delta = max(1, |B2| / |B1|) = max(1, 0 / 2) = 1
-    assert queue.target_t1 == pytest.approx(1.0)
+    # delta = max(1, 7 // 2) = 3；FAST'03 的实数比值会给 3.5
+    assert queue.target_t1 == 3
     assert queue.stats()["b1_ghost_hits"] == 1
-    assert queue.stats()["t2_size"] == 7, "ghost 命中的内容值得长期保留，进 T2"
-    assert 107 not in queue._b1, "命中后必须把 key 移出 ghost"
+    assert 901 not in queue._b1, "命中后必须把 key 移出 ghost"
+    assert block_id in queue._t2, "ghost 命中的内容值得长期保留，进 T2"
 
 
-def test_b2_ghost_hit_lowers_target_t1_by_the_arc_delta():
-    """B2 命中 → p -= max(1, |B1|/|B2|)，说明重复热点保护不够。"""
-    queue, blocks = _queue(2)
-    ids = _fill(queue, blocks, [101, 202])
-    for block_id in ids:  # 两块都证明过复用 → 都进 T2，T1 清空
-        queue.remove(block_id)
-        queue.append(block_id)
-    assert (queue.stats()["t1_size"], queue.stats()["t2_size"]) == (0, 2)
+def test_b2_ghost_hit_lowers_target_t1_by_the_authors_integer_delta():
+    queue, blocks = _queue(16)
+    _fill(queue, blocks, list(range(101, 117)))
+    queue._b1.update(dict.fromkeys(range(901, 908)))  # |B1| = 7
+    queue._b2.update(dict.fromkeys((910, 911)))
+    queue.target_t1 = 9  # 从非零起点出发，降幅才不会被 0 下界吃掉
 
-    _recycle(queue, blocks, 303)  # T1 空 → 淘汰 T2 的 LRU 端，101 → B2
-    assert list(queue._b2) == [101]
-    _recycle(queue, blocks, 404)  # 现在 T1 有块，淘汰 303 → B1
-    assert list(queue._b1) == [303]
+    block_id = _write(queue, blocks, 910, now=100.0)
 
-    # 从一个非零起点出发，才能观察到真实降幅而不是被 0 下界吃掉
-    queue.target_t1 = 5.0
-    _recycle(queue, blocks, 101)  # 101 在 B2 里
-
-    # delta = max(1, |B1| / |B2|)，命中时 |B1| 与 |B2| 都为 1
-    assert queue.target_t1 == pytest.approx(4.0)
+    assert queue.target_t1 == 9 - max(1, 7 // 2) == 6
     assert queue.stats()["b2_ghost_hits"] == 1
-    assert 101 not in queue._b2
+    assert 910 not in queue._b2
+    assert block_id in queue._t2
+
+
+def test_replace_prefers_t1_on_the_equality_branch_only_for_a_b2_miss():
+    """``n1 == target_t1`` 时：miss 在 B2 才选 T1，否则选 T2。等号分支的全部内容。"""
+
+    def build():
+        queue, blocks = _queue(4)
+        ids = _fill(queue, blocks, [101, 202, 303, 404])
+        for block_id in ids[1:]:
+            _promote(queue, block_id)  # T1 只剩 ids[0]
+        queue.target_t1 = 1  # n1 = |T1| + |T1_active| = 1，正好相等
+        return queue, ids
+
+    in_b2, ids = build()
+    in_b2._b2[777] = None
+    assert in_b2._replace(777) == ids[0]
+
+    not_in_b2, ids = build()
+    assert not_in_b2._replace(777) != ids[0], "非 B2 miss 在等号处应挑 T2"
+
+
+def test_a_full_l1_cold_miss_evicts_t1_without_creating_a_ghost():
+    """``L1 == c`` 且 ``|T1| + |T1_active| == c``：直接淘汰 T1，且不建 B1。
+
+    用「统一 pop 后 trim」替代这个分支会凭空多出一条 B1 记录，进而多出一次假的
+    ghost 命中。
+    """
+    queue, blocks = _queue(4)
+    _fill(queue, blocks, [101, 202, 303, 404])
+    assert queue.stats()["t1_size"] == 4 and not queue._b1
+
+    _write(queue, blocks, 900, now=90.0)
+
+    assert list(queue._b1) == [], "T1 已占满 c，victim 的哈希不进 B1"
 
 
 def test_target_t1_is_clamped_to_capacity_and_zero():
     queue, _ = _queue(4)
-    queue.target_t1 = 0.0
-    queue._b2.update(dict.fromkeys(range(1000, 1000 + 50)))
+    queue._b2.update(dict.fromkeys(range(1000, 1050)))
     queue._b1[101] = None
-    queue._adapt(grow=True)  # delta = 50 / 1
-    assert queue.target_t1 == 4.0, "上界是 capacity（物理块总数）"
+    queue._adapt(grow=True)  # delta = 50 // 1
+    assert queue.target_t1 == 4, "上界是 capacity（物理块总数）"
 
     queue._b1.clear()
-    queue._b1.update(dict.fromkeys(range(2000, 2000 + 50)))
+    queue._b1.update(dict.fromkeys(range(2000, 2050)))
     queue._b2 = type(queue._b2)({202: None})
     queue._adapt(grow=False)
-    assert queue.target_t1 == 0.0, "下界是 0"
+    assert queue.target_t1 == 0, "下界是 0"
 
 
 def test_adapt_does_not_divide_by_zero_on_an_empty_ghost_list():
@@ -186,23 +246,24 @@ def test_adapt_does_not_divide_by_zero_on_an_empty_ghost_list():
     queue._b2.clear()
     queue._adapt(grow=True)
     queue._adapt(grow=False)
-    assert queue.target_t1 == 0.0
+    assert queue.target_t1 == 0
 
 
-def test_ghost_lists_obey_the_paper_bounds_not_a_flat_per_list_cap():
-    """FAST'03 的两条界：``|T1| + |B1| <= c`` 且 ``|L1| + |L2| <= 2c``。
+def test_ghost_lists_obey_the_authors_total_bound():
+    """作者实际守住的是**总量** ``|L1| + |L2| <= 2c``，不是每列各 ≤ c。
 
-    **不是**「B1、B2 各自裁到 c」。后者会让 B1 在 |T1| 很小时留住 c 条陈旧 hash，
-    持续触发 B1 命中并把 target_t1 单向推高（实测差异见 ``_trim_ghosts``），
-    因此这里必须钉住紧的那条界，光断言 ``<= c`` 抓不到这个回归。
+    ``_prune_ghosts`` 自称守每列 ≤ c，但它只在「全新块」分支被调用，池子捂热后
+    再也走不到（缺陷 A8，原样复现见 ``test_prefix_arc_reference.py``）。这里钉住
+    真正成立的那条界；断言每列 ≤ c 会假失败，断言 ≤ 4c 又抓不到回归。
     """
     capacity = 8
     queue, blocks = _queue(capacity)
-    for h in range(100, 200):
-        _recycle(queue, blocks, h)
+    for i, h in enumerate(range(100, 200)):
+        _write(queue, blocks, h, now=float(i))
         stats = queue.stats()
-        assert stats["t1_size"] + stats["b1_size"] <= capacity, stats
-        assert stats["t1_size"] + stats["b1_size"] + stats["t2_size"] + stats["b2_size"] <= 2 * capacity, stats
+        total = stats["t1_size"] + stats["t2_size"] + stats["t1_active"] \
+            + stats["t2_active"] + stats["b1_size"] + stats["b2_size"]
+        assert total <= 2 * capacity, stats
 
 
 # --- 与基类不变式的交互 ---------------------------------------------------------
@@ -234,14 +295,13 @@ def test_len_matches_free_blocks_on_every_path():
     assert len(queue) == 6
 
 
-def test_reset_clears_t1_t2_ghosts_and_p():
+def test_reset_clears_partitions_ghosts_active_sets_and_p():
     """I7：只清 block 字段不够，策略内部状态必须一起重建。"""
     queue, blocks = _queue(4)
     ids = _fill(queue, blocks, [101, 202])
-    queue.remove(ids[0])
-    queue.append(ids[0])
+    _promote(queue, ids[0])
     queue.pop_victim()
-    queue.target_t1 = 3.0
+    queue.target_t1 = 3
 
     for block in blocks:
         block.hash = -1
@@ -249,27 +309,25 @@ def test_reset_clears_t1_t2_ghosts_and_p():
 
     stats = queue.stats()
     assert (stats["t1_size"], stats["t2_size"], stats["b1_size"], stats["b2_size"]) == (0, 0, 0, 0)
-    assert stats["target_t1"] == 0.0
-    assert queue._reused == set()
+    assert (stats["t1_active"], stats["t2_active"]) == (0, 0)
+    assert stats["target_t1"] == 0
 
 
 def test_overwritten_block_does_not_inherit_its_reuse_history():
-    """I4：物理块被新内容覆盖后，旧的 T2 归属与 touched 标记一律不继承。"""
+    """I4：物理块被新内容覆盖后，旧的 T2 归属一律不继承。"""
     queue, blocks = _queue(2)
     a, b = _fill(queue, blocks, [101, 202])
-    queue.remove(a)
-    queue.append(a)  # a 进 T2
+    _promote(queue, a)  # a 进 T2
     assert (queue.stats()["t1_size"], queue.stats()["t2_size"]) == (1, 1)
 
-    # 先掏空 T1，再把 a 从 T2 里淘汰出来（不归还，模拟它被一条长请求占住）
+    # 掏空 T1，再把 a 从 T2 里淘汰出来（不归还，模拟它被一条长请求占住）
     assert queue.pop_victim() == b
     assert queue.pop_victim() == a
-    blocks[a].hash = 999  # 从未出现过的新内容
+    blocks[a].hash, blocks[a].last_accessed = 999, 50.0  # 从未出现过的新内容
     queue.append(a)
 
-    assert a not in queue._t2, "被覆盖的块不得凭旧历史直接进 T2"
+    assert a not in queue._t2, "被覆盖的块不得凭旧归属直接进 T2"
     assert a in queue._t1
-    assert a not in queue._reused
 
 
 # --- scan resistance -----------------------------------------------------------
@@ -284,14 +342,13 @@ def test_hot_block_in_t2_survives_a_flood_of_one_shot_blocks():
     capacity = 8
     queue, blocks = _queue(capacity)
     (hot,) = _fill(queue, blocks, [777])
-    queue.remove(hot)
-    queue.append(hot)  # hot 证明过复用 → T2
+    _promote(queue, hot)  # hot 证明过复用 → T2
 
-    # 冲刷：反复分配一次性内容，每块只用一次
-    for h in range(1000, 1000 + 200):
-        block_id = queue.pop_victim()
-        assert block_id != hot, f"热块在第 {h - 1000} 次冲刷时就被淘汰"
+    for i, h in enumerate(range(1000, 1200)):
+        block_id = queue.pop_victim(h)
+        assert block_id != hot, f"热块在第 {i} 次冲刷时就被淘汰"
         blocks[block_id].hash = h
+        blocks[block_id].last_accessed = 100.0 + i
         queue.append(block_id)
 
     assert hot in queue._t2
@@ -330,32 +387,86 @@ def test_referenced_blocks_are_never_victim_candidates():
     assert taken & held == set(), f"在用块 {taken & held} 被选为 victim"
 
 
-def test_shared_hit_on_an_in_use_block_reaches_touch_through_block_manager():
-    """共享命中的 touch 接线必须端到端可证。
+def test_allocate_passes_each_new_blocks_content_hash_to_the_policy():
+    """学习点接线：每个**完整**新块都带着它自己将要注册的哈希去取块。
 
-    队列层的 ``touch()`` 单测不覆盖「``BlockManager.allocate()`` 到底有没有调它」。
-    命中一个 ``ref_count > 0`` 的块不经过空闲队列，接线一断就是**静默**退化成
-    「共享命中完全不可见」，命中率照常好看，只有 T1/T2 归属会错。
+    接线一断就是静默退化成「策略永远收不到 miss 身份」，ghost 判定全部失效而命中率
+    照常好看。未封闭尾块必须传 -1：内容还没定，伪造身份会把不存在的内容记进 ghost。
     """
     bm = BlockManager(16, BS, "arc")
-    queue = bm.free_block_ids
+    seen: list[int] = []
+    original = bm.free_block_ids.pop_victim
+    bm.free_block_ids.pop_victim = lambda content_hash=-1: (
+        seen.append(content_hash), original(content_hash))[1]
+
+    seq = _seq(range(2 * BS + 5))  # 2 个完整块 + 一个 5 token 的尾块
+    bm.allocate(seq, bm.can_allocate(seq))
+
+    expected = []
+    h = -1
+    for i in range(2):
+        h = BlockManager.compute_hash(seq.block(i), h)
+        expected.append(h)
+    assert seen == expected + [-1], f"实际收到 {seen}"
+
+    bm.free_block_ids.pop_victim = original
+    seq.num_scheduled_tokens = seq.num_tokens
+    bm.hash_blocks(seq)
+    assert [bm.blocks[bid].hash for bid in seq.block_table[:2]] == expected, (
+        "预测的身份必须与 hash_blocks 真正注册的一致"
+    )
+
+
+def test_can_allocate_has_no_side_effect_on_the_policy():
+    """D1 关闭：容量预检查不再学习，重试因此天然幂等。
+
+    历史实现在这里上报 ``on_lookup_miss``；块池不足时调用方会重试，同一次 miss 被
+    重复计账，而同哈希多副本还会让重试做出方向相反的两次学习。
+    """
+    bm = BlockManager(16, BS, "arc")
+    donor = _seq(range(4 * BS))
+    _prefill(bm, donor)
+    bm.deallocate(donor)
+
+    probe = _seq(range(9_000, 9_000 + 4 * BS), access_time=200.0)
+    before = bm.free_block_ids.stats()
+    for _ in range(5):
+        bm.can_allocate(probe)
+    assert bm.free_block_ids.stats() == before
+
+
+def test_shared_hit_refreshes_the_recency_key_through_block_manager():
+    """共享命中的复用信号是 ``last_accessed`` 被推前——在 last-access 定序下它真会改 victim。
+
+    命中一个 ``ref_count > 0`` 的块不经过空闲队列，作者的 allocator 也不通知 evictor；
+    唯一留下的痕迹就是这个时间戳。接线一断，共享命中对策略完全不可见。
+    """
+    bm = BlockManager(16, BS, "arc")
     shared = list(range(4 * BS))
 
     holder = _seq(shared, access_time=10.0)
-    _prefill(bm, holder)  # holder 一直持有这些块，它们不在空闲池里
-    assert not (set(holder.block_table) & set(queue._t1) | set(holder.block_table) & set(queue._t2))
+    _prefill(bm, holder)
+    hit_blocks = holder.block_table[:3]
+    assert all(bm.blocks[bid].last_accessed == 10.0 for bid in hit_blocks)
 
     follower = _seq(shared + [777], access_time=20.0)
     num_cached = bm.can_allocate(follower)
     assert num_cached > 0, "应命中 holder 仍在用的前缀"
     bm.allocate(follower, num_cached)
-    hit_blocks = follower.block_table[:num_cached]
-    assert all(bm.blocks[bid].ref_count > 1 for bid in hit_blocks), "这一条测的就是共享命中"
-    assert set(hit_blocks) <= queue._reused, "共享命中未传达给策略：touch 接线断了"
+    assert all(bm.blocks[bid].ref_count > 1 for bid in follower.block_table[:num_cached]), (
+        "这一条测的就是共享命中"
+    )
+
+    assert all(bm.blocks[bid].last_accessed == 20.0 for bid in follower.block_table[:num_cached]), (
+        "共享命中未刷新 last_accessed：复用信号丢失"
+    )
 
     bm.deallocate(holder)
     bm.deallocate(follower)
-    assert set(hit_blocks) <= set(queue._t2), "证明过复用的块回池后必须落 T2"
+    queue = bm.free_block_ids
+    assert set(follower.block_table[:num_cached]) <= set(queue._t2) | set(queue._t1), (
+        "块必须回到某个分区"
+    )
 
 
 def test_block_manager_arc_end_to_end_prefers_evicting_one_shot_content():
