@@ -345,6 +345,7 @@ def run_open_loop(
     *,
     clock=perf_counter,
     sleep=None,
+    probe_out=None,
 ) -> OpenLoopRun:
     """按给定到达时刻表提交请求并驱动 step 循环，返回逐请求观测。
 
@@ -365,6 +366,8 @@ def run_open_loop(
         arrival_offsets_s: 各请求相对起点的到达时刻（秒），无需预先排序。
         clock: 计时函数，测试注入假时钟用。
         sleep: 空闲等待函数；默认 `time.sleep`，假时钟测试传入推进时钟的桩。
+        probe_out: 传入一个 list 时，内部的 `_PrefixHitProbe` 会追加进去，供调用方
+            读取逐请求命中量与标签。不改延迟统计，也不改返回类型。
 
     Returns:
         OpenLoopRun，seqs 顺序与到达时刻升序一致（不是 prompts 的原始顺序）。
@@ -389,6 +392,8 @@ def run_open_loop(
     max_step_s = 0.0
 
     with _PrefixHitProbe(engine) as probe:
+        if probe_out is not None:
+            probe_out.append(probe)
         while pending < len(schedule) or not engine.is_finished():
             now = clock() - start
             while pending < len(schedule) and schedule[pending][0] <= now:
