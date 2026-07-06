@@ -4,6 +4,9 @@
 // 用 grid-stride 搬运一个连续 head row. -1 padding 在读写前退出. 它不量化也不归约,
 // 是 INT8/FP8 写核共用 slot 语义的 V1, 当前 stream 上异步执行.
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/types.h>
 
 namespace nano_kv_cache {
 namespace {

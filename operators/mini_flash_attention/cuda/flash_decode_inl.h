@@ -1,5 +1,11 @@
 #pragma once
 
+#include "decode.cuh"
+#include "dispatch.h"
+#include "flash.h"
+#include "flash_dtype_entry.h"
+#include "static_switch.h"
+#include "traits.h"
 
 namespace mfa {
 

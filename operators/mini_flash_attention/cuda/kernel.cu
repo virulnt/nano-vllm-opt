@@ -5,8 +5,18 @@
 // [blocks,page,Hkv,D] + int32 block_table；量化 paged 路径在专属翻译单元，不经此处回退。
 // 全部 launch 使用 PyTorch 当前 stream，无 host 同步，可 CUDA graph capture。
 
+#include "dispatch.h"
+#include "flash.h"
+#include "paged_decode_quantized.cuh"
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/extension.h>
+#include <torch/types.h>
 
+#include <cmath>
+#include <limits>
+#include <tuple>
 
 namespace mfa_fp8 {
 at::Tensor paged_decode_fp8_cuda(
@@ -28,7 +38,10 @@ at::Tensor paged_prefill_quantized_cuda(
 namespace mfa {
 namespace {
 
+#define CHECK_DEVICE(x) TORCH_CHECK((x).is_cuda(), #x " must be on CUDA")
+#define CHECK_SHAPE(x, ...)                                                                                            \
     TORCH_CHECK((x).sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
+#define CHECK_LAST_DIM_CONTIG(x) TORCH_CHECK((x).stride(-1) == 1, #x " must have a contiguous last dimension")
 
 // 只支持 FP16/BF16。INT8 paged KV 由 Triton backend 负责，这里必须显式报错而不是转换或
 // 回退——静默 fallback 会让"CUDA backend 通过 INT8 用例"的结论变成假的。
@@ -366,6 +379,7 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Ten
 }
 
 // paged_decode_quantized 系列（T9/T10/T11）共用的 v1 冻结工作点校验：
+// payload=int8、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16；
 // 其余组合（含 FP8）在此显式拒绝，不做静默降级或近似档位替代。
 struct DecodeQuantizedShape {
     int batch;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_runtime.h>
 namespace mfa {
 
 template<typename T, int THREADS>

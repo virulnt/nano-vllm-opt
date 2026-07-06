@@ -49,6 +49,17 @@ def test_eagle3_checkpoint_matching_shape_accepted(tmp_path):
     }))
     config = Config(MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path))
     assert config.eagle3_model == str(tmp_path)
+    for kvcache_dtype in ("int8", "fp8_per_token_head"):
+        combined = Config(
+            MODEL,
+            speculative=True,
+            speculative_method="eagle3",
+            eagle3_model=str(tmp_path),
+            kvcache_dtype=kvcache_dtype,
+            kv_eviction_budget_tokens=2048,
+        )
+        assert combined.speculative
+        assert combined.tensor_parallel_size == 1
 
 
 def test_default_ngram_method_unaffected():

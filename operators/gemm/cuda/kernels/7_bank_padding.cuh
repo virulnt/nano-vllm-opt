@@ -19,6 +19,7 @@
 // upstream 的 v7/v8（会破坏 float4 向量化）风险更低，但仍需 benchmark 验证，
 // 不能假设它一定赢：README 记录过 upstream 在 A6000 上 k7/k8 反而比 k6 慢。
 
+#include "../common.cuh"
 
 namespace nano_gemm {
 

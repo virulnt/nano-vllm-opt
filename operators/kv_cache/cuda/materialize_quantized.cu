@@ -4,6 +4,14 @@
 // 覆盖输出, 线程在寄存器完成回读. -1 padding 映射物理块 0, 与 Triton 对拍语义一致.
 // 这是不复用 scale, 不融合 attention 的 V1, 只服务 benchmark/correctness.
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_fp8.h>
+#include <torch/types.h>
+
+#include <tuple>
+#include <vector>
+
 
 
 namespace nano_kv_cache {

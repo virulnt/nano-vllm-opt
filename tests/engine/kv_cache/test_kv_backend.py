@@ -133,6 +133,46 @@ def test_fp16_backend_rejects_unknown_attention_backend():
         Fp16KVBackend("unknown")
 
 
+@pytest.mark.parametrize(
+    ("formal_score", "query_delta", "expected_target", "expected_by_query"),
+    [
+        (True, False, "formal", False),
+        (True, True, "delta", True),
+        (False, False, None, False),
+    ],
+)
+def test_quantized_store_dispatches_score_target_three_states(
+    monkeypatch, formal_score, query_delta, expected_target, expected_by_query
+):
+    storage = _int8_storage(torch.float16, heads=2, head_dim=64)
+    storage.score_sum = torch.zeros(2) if formal_score else None
+    delta = torch.zeros(2) if query_delta else None
+    metadata = SimpleNamespace(
+        slot_mapping=torch.tensor([0, 1], dtype=torch.int32),
+        kv_score_delta=delta,
+    )
+    calls = []
+
+    monkeypatch.setattr(
+        kv_backend,
+        "quantize_and_scatter_per_token_head",
+        lambda *args, **kwargs: calls.append(kwargs),
+    )
+    key = torch.randn(2, 2, 64, dtype=torch.float16)
+    QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD)._store(
+        key, key, storage, metadata
+    )
+
+    target = calls[0]["score_target"]
+    if expected_target == "formal":
+        assert target is storage.score_sum
+    elif expected_target == "delta":
+        assert target is delta
+    else:
+        assert target is None
+    assert calls[0]["by_query"] is expected_by_query
+
+
 def test_quantized_backend_rejects_unknown_attention_backend():
     with pytest.raises(ValueError, match="triton 或 cuda"):
         QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "flash_attn")

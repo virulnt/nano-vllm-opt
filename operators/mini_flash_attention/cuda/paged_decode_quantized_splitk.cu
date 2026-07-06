@@ -10,17 +10,18 @@
 // 保证一个 warp 循环内的物理块查找不会让同一个 split 内的 tile 跨两个物理页；
 // 这个约束与 Triton 版 paged_decode_quantized_splitk.py 完全一致。
 
+#include "paged_decode_quantized.cuh"
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/types.h>
 
+#include <cstdint>
 
 namespace mfa_quant {
 
 namespace {
 
-// split-K 第一阶段：一个 CTA 负责一个 (batch, q_head, split)，四个 warp 交错扫描该 split 的 token。
-// 每 lane 持有 D=128 中连续四维，warp 内完成 QK 归约和 online softmax；CTA 仅归并本 split。
-// 输出为 [B, split, H, D] partial_out 和 [B, split, H] FP32 partial_lse，供第二阶段重标定归并。
-// kv_per_split 已由 host 对齐到物理 page，故 token 区间内的 block_table 寻址不跨页。
 template <typename scalar_t>
 __global__ void paged_decode_quantized_splitk_kernel(
     const scalar_t* __restrict__ q,
@@ -54,7 +55,6 @@ __global__ void paged_decode_quantized_splitk_kernel(
     const int split_start = split_idx * kv_per_split;
     const int split_end = min(split_start + kv_per_split, context_len);
 
-    // 阶段 1: 每 lane 将其连续四维 Q 常驻寄存器，后续 token 循环复用。
     const scalar_t* q_row =
         q + static_cast<int64_t>(batch_idx) * q_batch_stride + static_cast<int64_t>(q_head_idx) * q_head_stride;
     float q_reg[kElemsPerThread];
@@ -71,7 +71,6 @@ __global__ void paged_decode_quantized_splitk_kernel(
 
     const int32_t* table_row = block_table + static_cast<int64_t>(batch_idx) * block_table_batch_stride;
 
-    // 阶段 2: 各 warp 在自己的交错 token 子集内更新 online softmax 和 FP32 PV 累加器。
     for (int token = split_start + warp_id; token < split_end; token += kNumWarps) {
         const int logical_block = token / 16;  // v1 冻结 block_size=16
         const int pos_in_block = token % 16;
@@ -82,6 +81,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
                               static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
         int32_t k_packed = *reinterpret_cast<const int32_t*>(k_ptr);
         int8_t k_i8[kElemsPerThread];
+        *reinterpret_cast<int32_t*>(k_i8) = k_packed;
 
         float partial = 0.0f;
 #pragma unroll
@@ -116,6 +116,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
                               static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
         int32_t v_packed = *reinterpret_cast<const int32_t*>(v_ptr);
         int8_t v_i8[kElemsPerThread];
+        *reinterpret_cast<int32_t*>(v_i8) = v_packed;
 
         float v_scale = 0.0f;
         if (lane_id == 0) {
@@ -135,7 +136,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
         m = new_m;
     }
 
-    // 阶段 3: 将四个 warp 的局部状态写入 shared memory，归并成本 split 的 (m, l, acc)。
+    // CTA 内四路合并成本 split 自己的 (m, l, acc)；数学同单核路径，只是不是最终输出。
     __shared__ float smem_m[kNumWarps];
     __shared__ float smem_l[kNumWarps];
     __shared__ float smem_acc[kNumWarps][kHeadDim];
@@ -148,7 +149,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
     for (int i = 0; i < kElemsPerThread; ++i) {
         smem_acc[warp_id][lane_id * kElemsPerThread + i] = acc[i];
     }
-    __syncthreads();  // warp 0 读取前等待其余 warp 的 m/l/acc 分片全部对 CTA 可见。
+    __syncthreads();
 
     if (warp_id == 0) {
         float final_m = -1e38f;
@@ -170,8 +171,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
             }
         }
 
-        // 阶段 4: 写出可重标定的 split 部分结果；空 split（split_start >= context_len）时，
-        // final_l==0，partial_out 写 0，
+        // 空 split（split_start >= context_len）：final_l==0，partial_out 写 0，
         // lse 写 -1e38 有限哨兵（不是 -inf）——与 Triton 版 paged_decode_quantized_
         // splitk.py 的空 split 约定完全一致，第二阶段归并按同一数学处理它。
         const bool split_empty = final_l <= 0.0f;

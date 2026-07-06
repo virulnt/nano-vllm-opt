@@ -171,12 +171,25 @@ class LLMEngine:
         # dead_seq_ids（eagle3 的 draft 状态回收要用），不排空会让该表无限增长。
         dead_seq_ids = self.scheduler.drain_dead_seq_ids()
         if self.scheduler.speculative:
-            accepted = self.model_runner.call("run_speculative", seqs, dead_seq_ids)
-            self.scheduler.postprocess_speculative(seqs, accepted)
+            try:
+                accepted = self.model_runner.call("run_speculative", seqs, dead_seq_ids)
+                commit_rows = self.scheduler.postprocess_speculative(seqs, accepted)
+                if self.eviction is not None:
+                    self.model_runner.call("commit_speculative_scores", commit_rows)
+                finished_seq_ids = self.scheduler.drain_dead_seq_ids()
+                if finished_seq_ids:
+                    self.model_runner.call(
+                        "release_speculative_states", finished_seq_ids
+                    )
+            except Exception:
+                if self.eviction is not None:
+                    self.model_runner.call("discard_speculative_scores")
+                raise
         else:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
         if self.eviction is not None:
+            self.model_runner.call("assert_no_pending_speculative_scores")
             self.eviction.step(seqs)
         outputs = []
         for seq, before in zip(seqs, befores):

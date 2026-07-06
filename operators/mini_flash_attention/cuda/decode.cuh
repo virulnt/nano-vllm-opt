@@ -5,6 +5,9 @@
 // paged_decode_quantized*.cu 实现，禁止把它回退到这里。
 #pragma once
 
+#include "flash.h"
+#include "utils.cuh"
+#include <cute/tensor.hpp>
 
 using namespace cute;
 
@@ -181,6 +184,7 @@ class Key {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
+            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -242,6 +246,7 @@ struct Value {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
             
+            // Check boundary: only copy if within valid range
             bool valid = (row_offset + row) < max_row;
             
             auto dst_ptr = reinterpret_cast<int4*>(&smem(row, col));
@@ -470,8 +475,11 @@ struct Output {
             }
 
             if constexpr (Split) {
+                *reinterpret_cast<float2*>(&gmem(idx)) = *reinterpret_cast<const float2*>(&smem(idx));
             } else if constexpr (std::is_same_v<Element, half_t>) {
+                *reinterpret_cast<half2*>(&gmem(idx)) = __float22half2_rn(*reinterpret_cast<const float2*>(&smem(idx)));
             } else if constexpr (std::is_same_v<Element, bfloat16_t>) {
+                *reinterpret_cast<nv_bfloat162*>(&gmem(idx)) = __float22bfloat162_rn(*reinterpret_cast<const float2*>(&smem(idx)));
             }
         }
     }
@@ -596,6 +604,7 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
     }
 
 
+    // After processing all blocks, we need to do a block-wide reduction to find the global max and exp sum for the softmax normalization.
     ElementAccum * score_smem = reinterpret_cast<ElementAccum*>(smem_data);
     float *warp_max_val = reinterpret_cast<float*>(score_smem); // reuse score_smem for storing per-warp max values
     float *warp_expsum_val = warp_max_val + KernelTraits::kNWarps;
@@ -603,11 +612,14 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
     const int warp_idx = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     if (lane == 0) {
+        // Each warp writes its local max and exp sum to shared memory
         warp_max_val[warp_idx] = softmax.rowmax();
         warp_expsum_val[warp_idx] = softmax.expsum();
     }
     __syncthreads();
 
+    // get global max and exp sum across warps
+    // Only include warps that have valid data (i.e., their max is not -INFINITY)
     float gloabl_max_val = -INFINITY;
     for (int i = 0; i < KernelTraits::kNWarps; i++) {
         gloabl_max_val = max(gloabl_max_val, warp_max_val[i]);
@@ -615,13 +627,17 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
     
     float gloabl_expsum_val = 0.f;
     for (int i = 0; i < KernelTraits::kNWarps; i++) {
+        // Only include this warp if it has valid data (max is not -INFINITY)
         if (warp_max_val[i] != -INFINITY) {
+            // Need to rescale each warp's exp sum by the difference between its local max and the global max
             const float rescale = exp2f((warp_max_val[i] - gloabl_max_val) * params.softmax_scale_log2);
             gloabl_expsum_val +=  warp_expsum_val[i] * rescale;
         }
     }
 
+    // Only normalize if this warp has valid data
     if (softmax.rowmax() != -INFINITY) {
+        // Now we have the global max and exp sum, we can normalize the output.
         const float rescale = exp2f((softmax.rowmax() - gloabl_max_val) * params.softmax_scale_log2);
         O.normalize(gloabl_expsum_val, rescale);
     } else {
@@ -637,6 +653,7 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
     // 结果偏差 1e-1、换个配置又正常"——只跑单一配置或只检查 finite 的测试看不出来。
     __syncthreads();
 
+    // Copy the normalized output from register to shared memory for reduction
     using WarpOutLayout = Layout<Shape<Int<KernelTraits::kNWarps>, Int<kHeadDim>>, Stride<Int<kHeadDim>, _1>>;
     Tensor warp_output = make_tensor(make_smem_ptr<float>(smem_data), WarpOutLayout{});
     O.copy_rmem_to_smem(warp_output);
@@ -644,6 +661,7 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
     __syncthreads();
 
 
+    // Perform a rueduce sum across warps to get the final output for this block
     using ReduceSumLayout = Layout<Shape<Int<kHeadDim>>, Stride<_1>>;
     Tensor reduce_sum_output = make_tensor(
         make_smem_ptr<float>(smem_data + size(WarpOutLayout{}) * sizeof(float)),
@@ -653,8 +671,10 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
     __syncthreads();
 
 
+    // Copy the reduced output from shared memory to global memory
     O.copy_smem_to_gmem(ctx, params, reduce_sum_output);
 
+    // write the LSE value to global memory for this split, batch, head
     if (threadIdx.x == 0) {
         float lse = gloabl_max_val * params.softmax_scale + __logf(gloabl_expsum_val);
         if constexpr (Split) {
@@ -685,6 +705,7 @@ __global__ void flash_attention_fwd_split_kv_combine_kernel(__grid_constant__ co
     int num_splits = params.num_splits;
 
     
+    // Pointers to accumulated outputs and LSE values from each split
     float* lse_accum = static_cast<float*>(params.softmax_lseaccum_ptr);
     float* o_accum = static_cast<float*>(params.oaccum_ptr);
     float* o_output = static_cast<float*>(params.o_ptr);
@@ -702,6 +723,7 @@ __global__ void flash_attention_fwd_split_kv_combine_kernel(__grid_constant__ co
     auto lse_smem_layout = make_layout(make_shape(num_splits), make_stride(_1{}));
     auto lse_smem_tensor = make_tensor(make_smem_ptr<float>(smem_ + KernelTraits::kHeadDim * num_splits), lse_smem_layout);
 
+    // copy accumulated outputs from global memory to shared memory for reduction
     for (int i = 0; i < num_splits * kHeadDim; i += KernelTraits::kBlockSize * 4) {
         auto idx = i + threadIdx.x * 4;
         const auto row = idx / kHeadDim;
@@ -726,6 +748,7 @@ __global__ void flash_attention_fwd_split_kv_combine_kernel(__grid_constant__ co
     float global_lse = 0;
     for (int split = 0; split < num_splits; split++) {
         float split_lse = lse_smem_tensor(split);
+        // Only include splits that actually processed data (LSE != -INFINITY)
         if (split_lse != -INFINITY) {
             global_lse += expf(split_lse);
         }
@@ -733,6 +756,7 @@ __global__ void flash_attention_fwd_split_kv_combine_kernel(__grid_constant__ co
     global_lse = __logf(global_lse);
 
 
+    // compute the final output by summing over splits and applying the softmax normalization using the global LSE
     auto output_layout = make_layout(make_shape(params.batch, params.heads, params.head_dim), make_stride(params.heads * params.head_dim, params.head_dim, 1));
     auto output_tensor = make_tensor(make_gmem_ptr<Element>(o_output), output_layout);
     
@@ -743,6 +767,7 @@ __global__ void flash_attention_fwd_split_kv_combine_kernel(__grid_constant__ co
             for (int split = 0; split < num_splits; split++) {
                 const int row = split;
                 float split_lse = lse_smem_tensor(split);
+                // Only include splits that actually processed data (LSE != -INFINITY)
                 if (split_lse != -INFINITY) {
                     o_accum_sum += o_accum_smem_tensor(row, col) * expf(split_lse - global_lse);
                 }
@@ -751,6 +776,7 @@ __global__ void flash_attention_fwd_split_kv_combine_kernel(__grid_constant__ co
         }
     }
 
+    // save global LSE to global memory for potential use in backward pass
     if (threadIdx.x == 0 && params.softmax_lse_ptr) {
         auto lse_output_layout = make_layout(make_shape(params.batch, params.heads), make_stride(params.heads, _1{}));
         auto lse_output_tensor = make_tensor(make_gmem_ptr<float>(params.softmax_lse_ptr), lse_output_layout);

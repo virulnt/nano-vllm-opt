@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash.h"
 
 namespace mfa {
 

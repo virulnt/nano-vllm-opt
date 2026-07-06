@@ -19,6 +19,7 @@
 //   把 As/Bs 转置成 k-major 之后，固定 dot、变 m/n 的读才能连续，
 //   才谈得上用 int32 打包 4 个 k 做向量化 + dp4a。
 
+#include "../common.cuh"
 
 namespace nano_gemm {
 

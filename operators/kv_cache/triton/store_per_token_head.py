@@ -97,7 +97,7 @@ def _quantize_and_scatter_per_token_head_kernel(
     v_cache_ptr,                # 同 k_cache
     k_scales_ptr,               # (num_blocks, block_size, kv_heads) fp32
     v_scales_ptr,               # 同 k_scales
-    score_sum_ptr,              # (num_blocks,) fp32，HAS_SCORE=False 时不解引用
+    score_sum_ptr,              # (num_blocks,) 或 (tokens,) fp32，HAS_SCORE=False 时不解引用
     stride_kt,
     stride_kh,
     stride_vt,
@@ -109,6 +109,7 @@ def _quantize_and_scatter_per_token_head_kernel(
     QMAX: tl.constexpr,
     CACHE_BLOCK: tl.constexpr,
     HAS_SCORE: tl.constexpr,
+    SCORE_BY_QUERY: tl.constexpr,
     INTEGER_PAYLOAD: tl.constexpr,
 ):
     token = tl.program_id(0)
@@ -144,8 +145,9 @@ def _quantize_and_scatter_per_token_head_kernel(
             & (value_norm != float("inf"))
         )
         score = value_norm / (key_norm + _SCORE_EPS)
+        score_index = token if SCORE_BY_QUERY else slot // CACHE_BLOCK
         tl.atomic_add(
-            score_sum_ptr + slot // CACHE_BLOCK,
+            score_sum_ptr + score_index,
             tl.where(score_valid, score, 0.0),
         )
 
@@ -181,6 +183,9 @@ def quantize_and_scatter_per_token_head(
     k_scales: torch.Tensor,
     v_scales: torch.Tensor,
     score_sum: torch.Tensor | None = None,
+    *,
+    score_target: torch.Tensor | None = None,
+    by_query: bool = False,
 ) -> None:
     """融合量化 K/V 并写入共享 physical slot 的 8-bit payload 与缩放页。
 
@@ -190,8 +195,10 @@ def quantize_and_scatter_per_token_head(
         k_cache/v_cache: ``(num_blocks, block_size, kv_heads, head_dim)``，dtype 同为
             signed int8 或 FP8 E4M3FN。
         k_scales/v_scales: ``payload.shape[:-1]`` 的 float32 缩放页。
-        score_sum: ``(num_blocks,)`` float32；非 None 时旁挂驱逐分数；None 时
-            ``HAS_SCORE=False``，省掉两次范数归约与一次 atomic_add。
+        score_sum: 兼容的正式 ``(num_blocks,)`` float32 分数表。
+        score_target: 显式分数目标；``by_query=False`` 时为 ``(num_blocks,)``，
+            ``by_query=True`` 时为 ``(tokens,)``。不能与 ``score_sum`` 同时提供。
+        by_query: 是否按 flattened query 行聚合；None 目标仍走 ``HAS_SCORE=False``。
 
     Raises:
         TypeError: dtype 不满足 scale-only 对称 8-bit 契约。
@@ -237,17 +244,18 @@ def quantize_and_scatter_per_token_head(
         raise ValueError("K/V 缩放页必须连续")
     if slot_mapping.dtype != torch.int32 or slot_mapping.numel() != key.shape[0]:
         raise ValueError("slot_mapping 必须为长度等于 token 数的 int32 tensor")
-    if score_sum is not None:
-        if score_sum.dtype != torch.float32:
-            raise TypeError("score_sum 必须为 float32")
-        if (
-            score_sum.ndim != 1
-            or not score_sum.is_contiguous()
-            or score_sum.numel() != k_cache.shape[0]
-        ):
-            raise ValueError("score_sum 必须为长度等于物理块数的一维连续 tensor")
-        if score_sum.device != key.device:
-            raise ValueError("score_sum 必须与输入位于同一 CUDA device")
+    if score_sum is not None and score_target is not None:
+        raise ValueError("score_sum 与 score_target 不能同时提供")
+    target = score_target if score_target is not None else score_sum
+    if target is not None:
+        if target.dtype != torch.float32:
+            raise TypeError("score_target 必须为 float32")
+        expected = key.shape[0] if by_query else k_cache.shape[0]
+        if target.ndim != 1 or not target.is_contiguous() or target.numel() != expected:
+            kind = "query 行数" if by_query else "物理块数"
+            raise ValueError(f"score_target 必须为长度等于{kind}的一维连续 tensor")
+        if target.device != key.device:
+            raise ValueError("score_target 必须与输入位于同一 CUDA device")
 
     num_tokens, num_kv_heads, head_dim = key.shape
     if not num_tokens:
@@ -266,7 +274,7 @@ def quantize_and_scatter_per_token_head(
         v_cache,
         k_scales,
         v_scales,
-        score_sum if score_sum is not None else k_scales,
+        target if target is not None else k_scales,
         key.stride(0),
         key.stride(1),
         value.stride(0),
@@ -277,7 +285,8 @@ def quantize_and_scatter_per_token_head(
         QMIN=qmin,
         QMAX=qmax,
         CACHE_BLOCK=k_cache.shape[1],
-        HAS_SCORE=score_sum is not None,
+        HAS_SCORE=target is not None,
+        SCORE_BY_QUERY=by_query,
         INTEGER_PAYLOAD=integer_payload,
         num_warps=4,
     )
@@ -292,10 +301,22 @@ def quantize_and_scatter_int8(
     k_scales: torch.Tensor,
     v_scales: torch.Tensor,
     score_sum: torch.Tensor | None = None,
+    *,
+    score_target: torch.Tensor | None = None,
+    by_query: bool = False,
 ) -> None:
     """INT8 兼容入口；新调用方应使用泛化的 per-token-head 写入函数。"""
     if k_cache.dtype != torch.int8 or v_cache.dtype != torch.int8:
         raise TypeError("INT8 兼容入口只接受 signed torch.int8 payload")
     quantize_and_scatter_per_token_head(
-        key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, score_sum
+        key,
+        value,
+        slot_mapping,
+        k_cache,
+        v_cache,
+        k_scales,
+        v_scales,
+        score_sum,
+        score_target=score_target,
+        by_query=by_query,
     )

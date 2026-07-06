@@ -25,6 +25,23 @@ from dataclasses import dataclass
 import torch
 
 
+def max_speculative_drafts_before_eviction_boundary(
+    retained_tokens: int, block_size: int, configured_k: int
+) -> int:
+    """返回在下一个 PagedEviction closure 前可暂存的最大 draft 数。
+
+    query 包含最后一个已提交 token，因此 draft 上限比到边界的 token 距离少一。
+    到达边界的 step 退化为单 token target decode，避免验证跨过本应先执行的驱逐。
+    """
+    assert retained_tokens >= 1
+    assert block_size >= 1
+    assert configured_k >= 1
+    distance = block_size - retained_tokens % block_size
+    if distance == 0:  # 取模定义下不可达，保留为边界公式的防御。
+        distance = block_size
+    return min(configured_k, max(0, distance - 1))
+
+
 def rejection_verify(
     draft_tokens: list[int], probs: torch.Tensor, sampler, temperature: float = 1.0
 ) -> list[int]:
@@ -196,17 +213,22 @@ class Eagle3Proposer:
         return seq_id in self.states
 
     def propose(self, seq) -> list[int]:
-        """为一条已完成 prefill 的序列产出 ``k`` 个 draft token。
+        """为一条已完成 prefill 的序列产出本步预留数量的 draft token。
 
         Args:
-            seq: worker 侧的序列对象，需已 ``reserve_draft_slots(k)``。
+            seq: worker 侧的序列对象，需已预留 ``1..self.k`` 个 draft 槽。
 
         Returns:
-            长度为 ``k`` 的真实词表 token id。
+            长度与 ``seq.draft_tokens`` 相同的真实词表 token id。
 
         Raises:
             KeyError: 该序列没有 draft 状态（调用方应先确认 ``has_state``）。
+            AssertionError: 本步预留长度不在 ``[1, self.k]``。
         """
+        k = len(seq.draft_tokens)
+        assert 1 <= k <= self.k, (
+            f"seq {seq.seq_id} 的本步 draft 数必须在 [1, {self.k}]，收到 {k}"
+        )
         state = self.states[seq.seq_id]
         assert state.fused_last is not None, (
             f"seq {seq.seq_id} 的 draft 状态没有融合特征，说明 prefill 侧漏了 observe()"
@@ -216,7 +238,7 @@ class Eagle3Proposer:
         drafts, _ = self.model.forward_chain(
             state.fused_last,
             seq.last_committed_token(),
-            self.k,
+            k,
             state.next_position,
             state.kv,
         )

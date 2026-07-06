@@ -4,6 +4,11 @@
 // FP32 累加后才应用 scale. 它刻意不用 tile/tensor core, 以最短地址公式覆盖 stride 与尾块;
 // E4M3FN 的一字节 PyTorch/CUDA ABI 由 static_assert 固定, launch 使用当前 stream.
 
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_fp8.h>
+#include <torch/types.h>
 
 namespace nano_quant_fp8 {
 
@@ -117,6 +122,7 @@ at::Tensor fp8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Ten
 
 // operators.quant_fp8.cuda 的 PyTorch extension 绑定。
 
+#include <torch/extension.h>
 
 namespace nano_quant_fp8 {
 

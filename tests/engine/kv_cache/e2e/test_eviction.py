@@ -37,7 +37,7 @@ MAX_TOKENS_B = 64
 
 def _sample_tokens(engine, n: int) -> list[int]:
     sample = (
-        Path(__file__).resolve().parents[4] / "benchmarks" / "wikitext_sample.txt"
+        Path(__file__).resolve().parents[3] / "benchmarks" / "wikitext_sample.txt"
     )
     tokens = engine.tokenizer.encode(sample.read_text(encoding="utf-8"))
     assert tokens, "wikitext 样本为空"

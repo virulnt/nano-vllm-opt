@@ -4,7 +4,12 @@
 // grid=(batch,q_head,ceil(head_dim/128)), 一线程一个输出元素; 重复 QK 归约换取可审查的
 // 量化回读语义. split-K 沿用该映射并输出 partial out + FP32 LSE 给第二阶段归并.
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_fp8.h>
+#include <torch/types.h>
 
+#include <tuple>
 
 namespace mfa_fp8 {
 namespace {
@@ -233,6 +238,7 @@ at::Tensor paged_decode_fp8_cuda(
 
 /// \brief Run FP8 split-K phase, returning partial [batch,splits,q_heads,head_dim] and FP32 LSE.
 /// \param kv_per_split Positive multiple of the physical block size; prevents a split boundary
+///     from bisecting a paged KV block.
 /// \param num_splits Number of split intervals. Empty intervals use finite -1e38 LSE and zero output.
 std::tuple<at::Tensor, at::Tensor> paged_decode_fp8_splitk_cuda(
     const at::Tensor& q, const at::Tensor& kc, const at::Tensor& vc, const at::Tensor& ks,

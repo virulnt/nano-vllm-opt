@@ -16,6 +16,9 @@ EAGLE3_TARGET_MODEL = os.environ.get(
 EAGLE3_DRAFT_MODEL = os.environ.get(
     "EAGLE3_DRAFT_MODEL", os.path.expanduser("~/huggingface/Qwen3-4B_eagle3")
 )
+EVICTION_SPEC_MODEL = os.environ.get(
+    "EVICTION_SPEC_MODEL", os.path.expanduser("~/huggingface/Qwen3-4B")
+)
 
 
 @pytest.mark.gpu
@@ -69,3 +72,63 @@ def test_eagle3_greedy_output_matches_non_speculative():
     close_engine(spec)
 
     assert spec_out[0]["token_ids"] == baseline_out[0]["token_ids"]
+
+
+@pytest.mark.gpu
+@pytest.mark.optional
+@pytest.mark.parametrize("method", ["ngram", "eagle3"])
+@pytest.mark.parametrize("kvcache_dtype", ["int8", "fp8_per_token_head"])
+@pytest.mark.parametrize("strategy", ["score", "oldest"])
+def test_speculative_eviction_greedy_matches_tokenwise_eviction(
+    method, kvcache_dtype, strategy
+):
+    model = EVICTION_SPEC_MODEL if method == "ngram" else EAGLE3_TARGET_MODEL
+    draft = None if method == "ngram" else EAGLE3_DRAFT_MODEL
+    if not os.path.isdir(model) or (draft is not None and not os.path.isdir(draft)):
+        pytest.skip(f"缺少 {method} 端到端测试所需的本地模型")
+
+    common = {
+        "enforce_eager": True,
+        "tensor_parallel_size": 1,
+        "kvcache_dtype": kvcache_dtype,
+        "kv_eviction_budget_tokens": 64,
+        "kv_eviction_recent_window": 0,
+        "kv_eviction_protect_sink": False,
+        "kv_eviction_strategy": strategy,
+        "gpu_memory_utilization": 0.9,
+        "max_model_len": 256,
+        "max_num_batched_tokens": 256,
+    }
+    sampling = SamplingParams(temperature=0.0, max_tokens=32, ignore_eos=True)
+    text = (
+        "The history of computing hardware spans centuries, from the abacus "
+        "to modern electronic systems. " * 20
+    )
+
+    baseline = LLM(model, **common)
+    try:
+        prompt = baseline.tokenizer.encode(text)[:96]
+        expected = baseline.generate([prompt], sampling, use_tqdm=False)[0][
+            "token_ids"
+        ]
+    finally:
+        close_engine(baseline)
+
+    spec_kwargs = {
+        "speculative": True,
+        "speculative_method": method,
+        "num_speculative_tokens": 4,
+    }
+    if draft is not None:
+        spec_kwargs["eagle3_model"] = draft
+    speculative = LLM(model, **common, **spec_kwargs)
+    try:
+        actual = speculative.generate([prompt], sampling, use_tqdm=False)[0][
+            "token_ids"
+        ]
+        stats = speculative.eviction.stats
+        assert actual == expected
+        assert stats.prefill_evictions > 0
+        assert stats.decode_evictions > 0
+    finally:
+        close_engine(speculative)

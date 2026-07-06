@@ -252,6 +252,7 @@ class TorchReferenceKVBackend:
     ) -> None:
         _require_int8_storage(storage)
         if _has_storage(storage):
+            score_delta = getattr(metadata, "kv_score_delta", None)
             scatter_int8_reference(
                 k,
                 v,
@@ -260,7 +261,8 @@ class TorchReferenceKVBackend:
                 storage.v_cache,
                 storage.k_scale_cache,
                 storage.v_scale_cache,
-                score_sum=storage.score_sum,
+                score_target=score_delta if score_delta is not None else storage.score_sum,
+                by_query=score_delta is not None,
             )
 
     def prefill(
@@ -355,6 +357,9 @@ class QuantizedKVBackend:
         _require_int8_storage(storage, self.payload_dtype)
         if not _has_storage(storage):
             return
+        score_delta = getattr(metadata, "kv_score_delta", None)
+        score_target = score_delta if score_delta is not None else storage.score_sum
+        by_query = score_delta is not None
         if self.attention_backend == "cuda":
             if self.mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
                 from operators.kv_cache.cuda import store_int8 as store_cuda
@@ -369,7 +374,8 @@ class QuantizedKVBackend:
                 storage.v_cache,
                 storage.k_scale_cache,
                 storage.v_scale_cache,
-                score_sum=storage.score_sum,
+                score_target=score_target,
+                by_query=by_query,
             )
             return
         quantize_and_scatter_per_token_head(
@@ -380,7 +386,8 @@ class QuantizedKVBackend:
             storage.v_cache,
             storage.k_scale_cache,
             storage.v_scale_cache,
-            score_sum=storage.score_sum,
+            score_target=score_target,
+            by_query=by_query,
         )
 
     def prefill(

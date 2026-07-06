@@ -12,7 +12,7 @@
 // 布局: key/value=(tokens, kv_heads, head_dim) fp16/bf16, head_dim 连续;
 // k_cache/v_cache=(num_blocks, block_size, kv_heads, head_dim) signed int8, 连续;
 // k_scales/v_scales=payload.shape[:-1] float32; slot_mapping=(tokens,) int32, -1
-// 表示不写入 padding token; score_sum 可选为 (num_blocks,) float32。
+// 表示不写入 padding token；score target 可选为 (num_blocks,) 或 (tokens,) float32。
 //
 // 访存与同步: warp fast path 的 K/V 只从 global memory 读一次到 lane-local
 // 寄存器，纯 shuffle 完成 absmax 和可选 sumsq，整个 kernel 没有 shared memory 或
@@ -37,6 +37,17 @@
 // 性能取舍: 每 block 写两个 INT8 payload 向量和两个 FP32 scale, 不物化反量化
 // 临时张量；不得由单点冒烟推断端到端性能。
 
+#include "lane_vector.cuh"
+#include "reduce.cuh"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/types.h>
+
+#include <cfloat>
+#include <cstdint>
+#include <cmath>
+
 
 
 
@@ -52,7 +63,7 @@ constexpr int kMaxPerWarpLane = 32;
 // warp 路径：一个满 warp 负责一个 (token, kv_head)，归约全部是 warp shuffle，因此既不需要
 // shared memory 也不需要 CTA barrier。max 重排不改变 absmax，payload 与缩放页对标量路径
 // 逐位相等；score_sum 沿用既有的浮点容差判据——它的归约次序与 atomic 次序本就不是逐位契约。
-template <typename scalar_t>
+template <typename scalar_t, bool ScoreByQuery>
 __global__ void store_int8_warp_kernel(
     const scalar_t* __restrict__ key, const scalar_t* __restrict__ value,
     const int32_t* __restrict__ slot_mapping, int8_t* __restrict__ k_cache,
@@ -100,7 +111,8 @@ __global__ void store_int8_warp_kernel(
         key_sumsq = warp_reduce(key_sumsq, SumOp{});
         value_sumsq = warp_reduce(value_sumsq, SumOp{});
         if (lane == 0) {
-            atomicAdd(&score_sum[slot / cache_block], sqrtf(value_sumsq) / (sqrtf(key_sumsq) + score_eps));
+            const int score_index = ScoreByQuery ? token : slot / cache_block;
+            atomicAdd(&score_sum[score_index], sqrtf(value_sumsq) / (sqrtf(key_sumsq) + score_eps));
         }
     }
 
@@ -127,7 +139,7 @@ __global__ void store_int8_warp_kernel(
 
 // 标量/尾部路径：head_dim 不是 32 的倍数时 lane 无法均分（典型是 head_dim=17）。
 // 它逐字保留改造前的 block 级映射与尾部处理。
-template <typename scalar_t>
+template <typename scalar_t, bool ScoreByQuery>
 __global__ void store_int8_scalar_kernel(
     const scalar_t* __restrict__ key, const scalar_t* __restrict__ value,
     const int32_t* __restrict__ slot_mapping, int8_t* __restrict__ k_cache,
@@ -165,7 +177,10 @@ __global__ void store_int8_scalar_kernel(
     if (has_score && !key_invalid && !value_invalid) {
         key_sumsq = block_reduce(key_sumsq, 0.0f, scratch, SumOp{});
         value_sumsq = block_reduce(value_sumsq, 0.0f, scratch, SumOp{});
-        if (threadIdx.x == 0) atomicAdd(&score_sum[slot / cache_block], sqrtf(value_sumsq) / (sqrtf(key_sumsq) + score_eps));
+        if (threadIdx.x == 0) {
+            const int score_index = ScoreByQuery ? token : slot / cache_block;
+            atomicAdd(&score_sum[score_index], sqrtf(value_sumsq) / (sqrtf(key_sumsq) + score_eps));
+        }
     }
     const int64_t payload_base = (static_cast<int64_t>(slot) * num_kv_heads + kv_head) * head_dim;
     const int64_t scale_offset = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
@@ -193,7 +208,7 @@ __global__ void store_int8_scalar_kernel(
 /// \param v_cache 同 k_cache 的 shape/dtype/连续性要求。
 /// \param k_scales payload.shape[:-1] float32, 连续。
 /// \param v_scales 同 k_scales 的 shape/dtype/连续性要求。
-/// \param score_sum 可选 (num_blocks) float32; 非空时原子累加驱逐分数。
+/// \param score_sum 可选 float32 分数目标；score_by_query 决定其为 (tokens) 或 (num_blocks)。
 /// \param qmin 逻辑量化区间下界, 必须与 Triton/PyTorch oracle 同源
 ///     (myvllm.engine.kv_quant.quant_bounds)。
 /// \param qmax 逻辑量化区间上界, 同上。
@@ -215,7 +230,8 @@ void store_int8_cuda(
     double qmin,
     double qmax,
     double score_eps,
-    double scale_min) {
+    double scale_min,
+    bool score_by_query) {
     const at::cuda::CUDAGuard guard(key.device());
 
     TORCH_CHECK(
@@ -273,10 +289,11 @@ void store_int8_cuda(
     if (has_score) {
         score_sum_tensor = score_sum.value();
         TORCH_CHECK(score_sum_tensor.scalar_type() == at::kFloat, "score_sum 必须为 float32");
+        const int64_t expected_scores = score_by_query ? key.size(0) : k_cache.size(0);
         TORCH_CHECK(
             score_sum_tensor.dim() == 1 && score_sum_tensor.is_contiguous() &&
-                score_sum_tensor.size(0) == k_cache.size(0),
-            "score_sum 必须为长度等于物理块数的一维连续 tensor");
+                score_sum_tensor.size(0) == expected_scores,
+            "score target 必须为长度等于 query 行数或物理块数的一维连续 tensor");
         TORCH_CHECK(score_sum_tensor.device() == key.device(), "score_sum 必须与输入位于同一 CUDA device");
     }
     if (num_tokens == 0) {
@@ -313,22 +330,30 @@ void store_int8_cuda(
                 head_dim % kWarpThreads == 0 && count >= 2 && (count & (count - 1)) == 0 &&
                 load_bytes >= lane_vector_required_bytes(count, static_cast<int>(sizeof(scalar_t))) &&
                 store_bytes >= lane_vector_required_bytes(count, 1);
+            auto launch_warp = [&](auto score_by_query_tag) {
+                constexpr bool kScoreByQuery = decltype(score_by_query_tag)::value;
+                store_int8_warp_kernel<scalar_t, kScoreByQuery><<<grid, kWarpThreads, 0, stream>>>(
+                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
+                    k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
+                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr,
+                    num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
+                    cache_block, static_cast<float>(qmin), static_cast<float>(qmax),
+                    static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+            };
+            auto launch_scalar = [&](auto score_by_query_tag) {
+                constexpr bool kScoreByQuery = decltype(score_by_query_tag)::value;
+                store_int8_scalar_kernel<scalar_t, kScoreByQuery><<<grid, kScalarThreads, 0, stream>>>(
+                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
+                    k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
+                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr,
+                    num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
+                    cache_block, static_cast<float>(qmin), static_cast<float>(qmax),
+                    static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+            };
             if (use_warp_vector_path) {
-                store_int8_warp_kernel<scalar_t><<<grid, kWarpThreads, 0, stream>>>(
-                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
-                    k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
-                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr,
-                    num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
-                    cache_block, static_cast<float>(qmin), static_cast<float>(qmax),
-                    static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+                score_by_query ? launch_warp(std::true_type{}) : launch_warp(std::false_type{});
             } else {
-                store_int8_scalar_kernel<scalar_t><<<grid, kScalarThreads, 0, stream>>>(
-                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
-                    k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
-                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr,
-                    num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
-                    cache_block, static_cast<float>(qmin), static_cast<float>(qmax),
-                    static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+                score_by_query ? launch_scalar(std::true_type{}) : launch_scalar(std::false_type{});
             }
         }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -338,6 +363,8 @@ void store_int8_cuda(
 
 
 // operators.kv_cache.cuda 的 PyTorch extension 绑定。
+
+#include <torch/extension.h>
 
 
 namespace nano_kv_cache {
@@ -363,14 +390,14 @@ void store_fp8_cuda(
     const at::Tensor& key, const at::Tensor& value, const at::Tensor& slot_mapping,
     at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& k_scales, at::Tensor& v_scales,
     const c10::optional<at::Tensor>& score_sum, double qmin, double qmax,
-    double score_eps, double scale_min);
+    double score_eps, double scale_min, bool score_by_query);
 
 /// \brief 融合量化 K/V 到 scale-only 对称 INT8 分页 KV cache。
 /// \param key/value (tokens, kv_heads, head_dim) fp16/bf16。
 /// \param slot_mapping (tokens) int32, -1 表示不写入。
 /// \param k_cache/v_cache (num_blocks, block_size, kv_heads, head_dim) signed int8。
 /// \param k_scales/v_scales payload.shape[:-1] float32。
-/// \param score_sum 可选 (num_blocks) float32 驱逐分数旁挂表。
+/// \param score_sum 可选 float32 驱逐分数目标。
 /// \param qmin 逻辑量化区间下界，由 Python 侧 myvllm.engine.kv_quant.quant_bounds()
 ///     传入，本文件不重复硬编码。
 /// \param qmax 逻辑量化区间上界，同上。
@@ -388,7 +415,8 @@ void store_int8_cuda(
     double qmin,
     double qmax,
     double score_eps,
-    double scale_min);
+    double scale_min,
+    bool score_by_query);
 
 }  // namespace nano_kv_cache
 
@@ -403,10 +431,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "store_fp8", &nano_kv_cache::store_fp8_cuda, py::arg("key"), py::arg("value"),
         py::arg("slot_mapping"), py::arg("k_cache"), py::arg("v_cache"), py::arg("k_scales"),
         py::arg("v_scales"), py::arg("score_sum") = py::none(), py::arg("qmin"), py::arg("qmax"),
-        py::arg("score_eps"), py::arg("scale_min"));
+        py::arg("score_eps"), py::arg("scale_min"), py::arg("score_by_query") = false);
     m.def(
         "store_int8", &nano_kv_cache::store_int8_cuda, py::arg("key"), py::arg("value"),
         py::arg("slot_mapping"), py::arg("k_cache"), py::arg("v_cache"), py::arg("k_scales"),
         py::arg("v_scales"), py::arg("score_sum") = py::none(), py::arg("qmin"), py::arg("qmax"),
-        py::arg("score_eps"), py::arg("scale_min"));
+        py::arg("score_eps"), py::arg("scale_min"), py::arg("score_by_query") = false);
 }

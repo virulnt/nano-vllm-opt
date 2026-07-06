@@ -18,11 +18,15 @@
 // 距离 int32 上限 2.1e9 还有一个数量级，不会溢出。反量化只在 epilogue 做一次，
 // int32 中间结果不落 HBM。
 
+#include <cuda_runtime.h>
 
+#include <ATen/ATen.h>
 
+#include <cstdint>
 
 namespace nano_gemm {
 
+#define NANO_CEIL_DIV(x, y) (((x) + (y) - 1) / (y))
 
 constexpr int kWarpSize = 32;
 

@@ -195,15 +195,27 @@ def test_config_rejects_invalid_eviction_combinations():
     # 在 16 下已整除，改用不整除 16 的值）
     with pytest.raises(AssertionError):
         Config(model, kvcache_dtype="int8", kv_eviction_budget_tokens=2001)
-    # 与投机解码互斥
-    with pytest.raises(AssertionError, match="投机"):
+    # tp>1 仍缺少跨卡 score transaction 聚合，必须明确拒绝。
+    with pytest.raises(AssertionError, match="tp=1"):
         Config(
             model,
             kvcache_dtype="int8",
             kv_eviction_budget_tokens=2048,
-            speculative=True,
+            tensor_parallel_size=2,
         )
-    # 合法组合可构造
+    # 单卡 ngram 组合对两种 8-bit KV 和两种 victim strategy 都显式放行。
+    for kvcache_dtype in ("int8", "fp8_per_token_head"):
+        for strategy in ("score", "oldest"):
+            combined = Config(
+                model,
+                kvcache_dtype=kvcache_dtype,
+                kv_eviction_budget_tokens=2048,
+                kv_eviction_strategy=strategy,
+                speculative=True,
+                speculative_method="ngram",
+            )
+            assert combined.speculative
+            assert combined.tensor_parallel_size == 1
     config = Config(model, kvcache_dtype="int8", kv_eviction_budget_tokens=2048)
     assert config.kv_eviction_budget_tokens == 2048
     fp8_config = Config(

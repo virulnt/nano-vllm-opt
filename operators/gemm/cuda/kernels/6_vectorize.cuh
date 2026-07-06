@@ -18,6 +18,7 @@
 // 同步不变式：两次 __syncthreads；越界填 0（pack_int8x4 逐字节判断），全 block 无分支。
 // 非整除边界：K 不是 4 的倍数、M/N 不是 tile 整数倍都由 pack_int8x4 的逐字节 mask 处理。
 
+#include "../common.cuh"
 
 namespace nano_gemm {
 

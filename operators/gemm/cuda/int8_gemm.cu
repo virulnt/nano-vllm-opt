@@ -11,7 +11,22 @@
 // 文件头；v9"Autotuned"不新增机制，是 v6 模板换一套 tile 参数的实例化，
 // 因此没有独立的 .cuh 文件，直接在下面用不同模板参数调用 v6 的 kernel。
 
+#include "common.cuh"
+#include "kernels/10_warptiling.cuh"
+#include "kernels/11_double_buffer_split.cuh"
+#include "kernels/12_double_buffer_async.cuh"
+#include "kernels/1_naive.cuh"
+#include "kernels/2_coalesce.cuh"
+#include "kernels/3_smem.cuh"
+#include "kernels/4_blocktiling_1d.cuh"
+#include "kernels/5_blocktiling_2d.cuh"
+#include "kernels/6_vectorize.cuh"
+#include "kernels/7_bank_padding.cuh"
+#include "kernels/8_bank_swizzle.cuh"
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/types.h>
 
 namespace nano_gemm {
 
@@ -235,6 +250,7 @@ int64_t default_version() { return kDefaultVersion; }
 
 // operators.gemm.cuda 的 PyTorch extension 绑定。
 
+#include <torch/extension.h>
 
 namespace nano_gemm {
 

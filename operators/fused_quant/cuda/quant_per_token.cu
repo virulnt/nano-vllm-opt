@@ -23,8 +23,14 @@
 //
 // 数值口径：见 per_token_reduce.cuh 顶部；oracle 是 operators/fused_quant/pytorch/per_token.py。
 
+#include "per_token_reduce.cuh"
 
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/types.h>
 
+#include <cstdint>
 
 namespace nano_quant {
 
@@ -163,6 +169,8 @@ std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor& x) {
 // 三个 kernel 都返回 vector<at::Tensor>，Python wrapper 再拆成元组——pybind 对
 // std::vector<at::Tensor> 的转换是现成的，比在 C++ 侧拼 tuple 少一层模板。
 
+#include <torch/extension.h>
+#include <vector>
 
 namespace nano_fused_quant {
 

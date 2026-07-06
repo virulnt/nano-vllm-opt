@@ -1,11 +1,17 @@
+// INT8 scale-only paged decode — correctness-first V1.
 //
 // 固定 FP16/BF16 Q、D=128、GQA 32:8、page=16；其它组合显式拒绝。grid=(batch,q_head)，
 // 四个 warp 交错扫描 token：每 lane 读取 4 个 int8，warp 内完成 QK 归约与 online softmax，
 // 最后由 warp 0 合并四路 LSE。K scale 在 QK 后折叠，V scale 折叠进概率权重；空子序列用
 // 有限 -1e38 哨兵收敛到零输出。该 V1 关注可审查的量化语义和 graph capture，不作延迟承诺。
 
+#include "paged_decode_quantized.cuh"
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/types.h>
 
+#include <cstdint>
 
 namespace mfa_quant {
 
@@ -68,6 +74,7 @@ __global__ void paged_decode_quantized_kernel(
                               static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
         int32_t k_packed = *reinterpret_cast<const int32_t*>(k_ptr);
         int8_t k_i8[kElemsPerThread];
+        *reinterpret_cast<int32_t*>(k_i8) = k_packed;
 
         float partial = 0.0f;
 #pragma unroll
@@ -104,6 +111,7 @@ __global__ void paged_decode_quantized_kernel(
                               static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
         int32_t v_packed = *reinterpret_cast<const int32_t*>(v_ptr);
         int8_t v_i8[kElemsPerThread];
+        *reinterpret_cast<int32_t*>(v_i8) = v_packed;
 
         float v_scale = 0.0f;
         if (lane_id == 0) {
