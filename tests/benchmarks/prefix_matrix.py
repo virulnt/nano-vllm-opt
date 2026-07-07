@@ -166,7 +166,6 @@ def run_matrix(spec: MatrixSpec) -> list[dict[str, Any]]:
                             "capture_ratio": result.capture_ratio,
                             # 推导量，不是实测量：CPU 侧没有引擎（见模块 docstring）
                             "required_prefill_tokens": shared["total_prompt_tokens"] - result.hit_tokens,
-                            "ideal_prefill_tokens": shared["total_prompt_tokens"] - result.oracle_tokens,
                             "prefill_tokens_per_request": (
                                 (shared["total_prompt_tokens"] - result.hit_tokens) / len(requests)
                             ),
@@ -235,7 +234,6 @@ def compare_across_topologies(
         b_ok, b_why = cell_is_valid(b)
         c_ok, c_why = cell_is_valid(c)
         pairing = pairing_mismatch(b, c) if b_ok and c_ok else ""
-        lost_b, lost_c = b.get("lost_reuse_tokens"), c.get("lost_reuse_tokens")
         entry = {
             "topology_seed": topology_seed,
             "trace_fingerprint": b.get("trace_fingerprint"),
@@ -243,15 +241,10 @@ def compare_across_topologies(
             "invalid_reason": pairing or b_why or c_why,
             "baseline_capture": b.get("capture_ratio"),
             "candidate_capture": c.get("capture_ratio"),
-            "baseline_lost_tokens": lost_b,
-            "candidate_lost_tokens": lost_c,
             "baseline_prefill_tokens": b.get("required_prefill_tokens"),
             "candidate_prefill_tokens": c.get("required_prefill_tokens"),
         }
-        entry["lost_token_reduction"] = ((lost_b - lost_c) / lost_b) if lost_b else None
-        # 判定用捕获率差（等价于 (lost_b - lost_c) / oracle），因为它**恒有定义**。
-        # 相对降幅在 baseline 零损失时是 0/0——而那恰恰是最需要看清的一档：LRU 满分、
-        # 候选策略却让出一截。用相对降幅驱动判定会把这种退化整个吞掉。
+        # 判定用捕获率差，因为它在 LRU 满分、候选策略让出一截时仍有定义。
         cap_b, cap_c = entry["baseline_capture"], entry["candidate_capture"]
         entry["capture_delta"] = (
             cap_c - cap_b if isinstance(cap_b, (int, float)) and isinstance(cap_c, (int, float)) else None
@@ -268,14 +261,11 @@ def compare_across_topologies(
 def summarize(entries: Sequence[Mapping[str, Any]], *, min_delta: float = MATERIAL_DELTA) -> dict[str, Any]:
     """把一格里跨拓扑的逐条配对压成四分类与区间。
 
-    判定量是**捕获率差**（候选 − 基线，单位是可复用上界的百分点），不是相对降幅：
-    后者在基线零损失时是 0/0，而「LRU 满分、候选让出一截」正是最需要看清的一档，
-    用相对降幅会把它整个吞掉。两者等价于同一个分子除以不同分母
-    （``capture_delta == (lost_baseline - lost_candidate) / oracle``）。
+    判定量是**捕获率差**（候选 − 基线，单位是可复用上界的百分点）。它在 LRU
+    满分、候选让出一截时仍有定义。
 
-    统计前先按 trace 指纹去重：单家族 workload 下所有 topology_seed 生成同一条 trace，
-    不去重会把一个样本数成 N 个「独立确认」。``valid_topologies`` 保留原始格数，
-    ``distinct_traces`` 才是实际的样本量。
+    统计前按 trace 指纹去重，防止退化配置把同一条 trace 数成 N 个独立确认。
+    ``valid_topologies`` 保留原始格数，``distinct_traces`` 才是实际样本量。
 
     四类的边界：
 
@@ -316,23 +306,16 @@ def summarize(entries: Sequence[Mapping[str, Any]], *, min_delta: float = MATERI
         verdict = "regression"
     else:
         verdict = "no_effect"
-    # 相对降幅只在 baseline 真有损失时有意义；它是给人读的补充量，不参与判定
-    reductions = [e["lost_token_reduction"] for e in shapes if e.get("lost_token_reduction") is not None]
     return {
         "verdict": verdict,
         "valid_topologies": len(usable),
         "invalid_topologies": len(entries) - len(usable),
-        # 实际有几份**不同**的 trace。单家族 workload（session / structural /
-        # explicit_scan）没有组排列可打乱，N 个 topology_seed 会生成同一条 trace，
-        # 于是区间宽度恒为 0——那是构造使然，不是稳健性证据，必须与真正跨形状的
-        # 区间区分开
+        # 实际有几份不同的 trace；生成器会给单家族 workload 施加逐组 topology jitter。
         "distinct_traces": len(shapes),
         "min_delta": min_delta,
         "median_capture_delta": statistics.median(deltas),
         "min_capture_delta": min(deltas),
         "max_capture_delta": max(deltas),
-        "median_lost_token_reduction": statistics.median(reductions) if reductions else None,
-        "shapes_with_lossless_baseline": len(shapes) - len(reductions),
         "median_baseline_capture": statistics.median(e["baseline_capture"] for e in shapes),
         "median_candidate_capture": statistics.median(e["candidate_capture"] for e in shapes),
         "wins": wins,
@@ -414,9 +397,9 @@ def format_comparison(comparison: Sequence[Mapping[str, Any]], *, baseline: str,
         "",
         (
             f"| workload | pressure | 有效拓扑 | 独立形状 | {baseline.upper()} 捕获率 "
-            f"| {candidate.upper()} 捕获率 | 捕获率差 中位数 | 跨拓扑区间 | 丢失量降幅 | 获益/退化 | 判定 |"
+            f"| {candidate.upper()} 捕获率 | 捕获率差 中位数 | 跨拓扑区间 | 获益/退化 | 判定 |"
         ),
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |",
     ]
     for cell in comparison:
         verdict = str(cell.get("verdict"))
@@ -434,17 +417,14 @@ def format_comparison(comparison: Sequence[Mapping[str, Any]], *, baseline: str,
             f"| {_pct(cell.get('median_candidate_capture'), '{:.1%}')} "
             f"| {_pct(cell.get('median_capture_delta'))} "
             f"| {span} "
-            f"| {_pct(cell.get('median_lost_token_reduction'))} "
             f"| {len(cell.get('wins', []))}/{len(cell.get('losses', []))} "
             f"| {_VERDICT_LABELS.get(verdict, verdict)} |"
         )
     lines.append(
         "\n**「独立形状」= 该格实际用到的不同 trace 数。** 它等于 1 时区间宽度必然为 0，"
-        "那是构造使然不是稳健性：单家族 workload（session / structural / explicit_scan）没有"
-        "组排列可打乱，全部 topology_seed 生成同一条 trace；只有 scan / shift 这类混合家族"
-        "才真正跨形状。**独立形状为 1 的格只能当单点读。**\n\n"
-        "判定量是**捕获率差**（候选 − 基线，单位是可复用上界的百分点），它恒有定义；"
-        "「丢失量降幅」只在基线真有损失时可算，基线满分那几档是 `—`，不代表没有差异。"
+        "说明 topology 配置没有产生形状差异，**只能当单点读**。当前生成器也会对单家族"
+        "workload 的逐组参数或访问顺序施加 topology jitter。\n\n"
+        "判定量是**捕获率差**（候选 − 基线，单位是可复用上界的百分点），它恒有定义。"
         "区间是**跨拓扑**的，读作「结论对 workload 形状有多敏感」，不是置信区间："
         "CPU 重放确定性，同一条 trace 重跑逐字节一致。「获益/退化」计的是超过实质阈值的拓扑数；"
         "`无实质差异` 可能藏着少数获益拓扑，必须连这两个计数一起读。"

@@ -10,6 +10,11 @@ class PrefillGroup:
     ``query_start:query_end`` 覆盖展平 token 维；fresh 组的 ``block_tables`` 为
     ``None``，cache-backed 组携带仅属于本组序列的分页表。组内 cumulative lengths
     从 0 重新起算，可直接传给 varlen/paged prefill kernel。
+
+    ``context_lens`` 非 ``None`` 表示本组每条序列本步只有 1 个 query token，即混批里的
+    decode 行；此时组的形状同时满足 decode kernel 的入参约定（每序列一行 query），
+    backend 可以直接改走 decode 路径。它是**性能提示而非语义**：``cu_seqlens_q/k`` 始终
+    完整描述本组，忽略该字段走通用 paged prefill 仍然得到相同结果。
     """
 
     query_start: int
@@ -19,6 +24,7 @@ class PrefillGroup:
     max_seqlen_q: int
     max_seqlen_k: int
     block_tables: torch.Tensor | None
+    context_lens: torch.Tensor | None = None
 
 
 @dataclass(slots=True)

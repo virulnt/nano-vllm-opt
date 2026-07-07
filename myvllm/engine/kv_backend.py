@@ -589,6 +589,24 @@ class QuantizedKVBackend:
                 metadata.max_seqlen_q,
                 scale=softmax_scale,
             )
+        # 组内每条序列只有 1 个 query token（混批里的 decode 行）时改走 decode kernel。
+        # tiled paged prefill 的一个 CTA 不管 q_len 多少都要串完整条可见 KV，实测 q_len=1
+        # 时是 decode kernel 的 5 倍（247us vs 49us，RTX 4070 SUPER，16 序列 x 512 context，
+        # INT8 payload）；ncu 显示瓶颈是 48KB shared memory 把占用率压到 2 block/SM 后
+        # 延迟盖不住，不是某个单元打满，因此调 tile 尺寸解决不了。
+        # 分组由 ModelRunner 在 host 侧切好，这里只读 host 侧字段，不引入设备同步。
+        decode_context_lens = getattr(metadata, "context_lens", None)
+        if decode_context_lens is not None:
+            # 该分支的前提是「每条序列恰好一行 query」——decode kernel 按这个形状寻址。
+            # 形状对不上时显式报错，不退回 prefill kernel：静默换路径会让这条优化在别的
+            # 调用方手里变成难以察觉的性能悬崖或错误结果。
+            if q.size(0) != decode_context_lens.numel():
+                raise ValueError(
+                    "带 context_lens 的 prefill 组必须每条序列恰好一行 query："
+                    f"{q.size(0)} 行 vs {decode_context_lens.numel()} 条序列"
+                )
+            return self.decode_cached(q, storage, metadata, softmax_scale)
+
         # decode/prefix/chunked：可见 KV 位于分页量化 cache，走 consumer-fused read。
         if self.attention_backend == "cuda":
             from operators.mini_flash_attention.cuda import paged_prefill_quantized_cuda

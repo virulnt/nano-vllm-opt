@@ -1,8 +1,19 @@
+from dataclasses import dataclass
+
 import numpy as np
 import xxhash
 
 from myvllm.engine.prefix_cache import FreeBlockQueue, make_free_block_queue
 from myvllm.engine.sequence import Sequence
+
+
+@dataclass
+class BlockManagerStats:
+    """Level 1 Prefix Cache replacement 的分配结果统计。"""
+
+    prefix_cached_blocks_reused: int = 0
+    prefix_cached_blocks_overwritten: int = 0
+    pure_free_blocks_allocated: int = 0
 
 
 class Block:
@@ -50,14 +61,28 @@ class BlockManager:
     block 时才移除其旧哈希注册，避免前缀缓存指向已被覆盖的内容。
     """
 
-    def __init__(self, num_blocks: int, block_size: int, policy: str = "lru"):
+    def __init__(self, num_blocks: int, block_size: int, policy: str = "arc"):
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
-        self.hash_to_block_id: dict[int, int] = dict()
+        self.hash_to_block_id: dict[int, int] = {}
         # 空闲块池即 Prefix Cache 替换策略对象；对外仍以 free_block_ids 暴露，
         # len() / in / remove() 三种既有用法不变（见 myvllm/engine/prefix_cache.py）。
         self.free_block_ids: FreeBlockQueue = make_free_block_queue(policy, self.blocks)
         self.used_block_ids: set[int] = set()
+        self.stats = BlockManagerStats()
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.blocks)
+
+    @property
+    def num_free_blocks(self) -> int:
+        return len(self.free_block_ids)
+
+    @property
+    def kv_utilization(self) -> float:
+        total = self.num_blocks
+        return 0.0 if total == 0 else len(self.used_block_ids) / total
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
@@ -88,6 +113,10 @@ class BlockManager:
         block_id = self.free_block_ids.pop_victim(content_hash)
         block = self.blocks[block_id]
         assert block.ref_count == 0
+        if block.hash == -1:
+            self.stats.pure_free_blocks_allocated += 1
+        else:
+            self.stats.prefix_cached_blocks_overwritten += 1
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
             del self.hash_to_block_id[block.hash]
         block.reset()
@@ -169,6 +198,7 @@ class BlockManager:
                 block.ref_count = 1
                 self.free_block_ids.remove(block_id)
                 self.used_block_ids.add(block_id)
+            self.stats.prefix_cached_blocks_reused += 1
             seq.block_table.append(block_id)
         # h 此刻正是第 num_cached_blocks-1 块的哈希，链继续往下算即可
         for i in range(num_cached_blocks, seq.num_blocks):
@@ -229,8 +259,43 @@ class BlockManager:
         while len(seq.block_table) < target:
             seq.block_table.append(self._allocate_block(seq))
 
+    def _merge_duplicate_block(self, seq: Sequence, index: int, canonical_id: int) -> None:
+        """把本轮重复计算的 block 合并到已发布的同内容物理块。
+
+        同一 scheduler batch 内的相同前缀会在任何一方完成 forward 前都判为 miss，
+        因而必须各用一块临时 KV 完成本轮计算。发布时内容已经可用，可以安全改绑到
+        先发布的 canonical block，并把临时块作为纯空块归还。若不合并，单个 hash
+        会在 T1/T2 中占多份容量，随后还能同时进入 B1/B2，向 ARC 注入方向相反的
+        学习信号。
+        """
+        duplicate_id = seq.block_table[index]
+        if duplicate_id == canonical_id:
+            return
+        duplicate = self.blocks[duplicate_id]
+        canonical = self.blocks[canonical_id]
+        assert duplicate.ref_count == 1, (
+            f"尚未发布的 duplicate block {duplicate_id} 应只有当前序列一个引用，"
+            f"实际 ref_count={duplicate.ref_count}"
+        )
+
+        duplicate.ref_count = 0
+        duplicate.hash = -1
+        duplicate.token_ids = []
+        duplicate.num_hashed_tokens = 0
+        duplicate.last_accessed = 0.0
+        self._deallocate_block(duplicate_id)
+
+        if canonical_id in self.used_block_ids:
+            canonical.ref_count += 1
+        else:
+            self.free_block_ids.claim_for_merge(canonical_id)
+            canonical.ref_count = 1
+            self.used_block_ids.add(canonical_id)
+        canonical.last_accessed = max(canonical.last_accessed, seq.cache_access_time)
+        seq.block_table[index] = canonical_id
+
     def hash_blocks(self, seq: Sequence):
-        """注册本轮刚写满的 blocks；未封闭尾块留到后续轮次再注册。"""
+        """注册本轮刚写满的 blocks；同内容并发副本在发布时合并。"""
         # 驱逐删中间块后哈希链前缀断裂，任何后续注册都会污染前缀缓存。
         if seq.eviction_dirty:
             return
@@ -243,6 +308,16 @@ class BlockManager:
             block = self.blocks[seq.block_table[i]]
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
+            canonical_id = self.hash_to_block_id.get(h)
+            if canonical_id is not None and canonical_id != block.block_id:
+                canonical = self.blocks[canonical_id]
+                if canonical.token_ids != token_ids:
+                    raise RuntimeError(
+                        f"prefix hash collision: hash={h}, existing_block={canonical_id}, "
+                        f"new_block={block.block_id}"
+                    )
+                self._merge_duplicate_block(seq, i, canonical_id)
+                continue
             block.update(h, token_ids)
             block.num_hashed_tokens = (i + 1) * self.block_size
             self.hash_to_block_id[h] = block.block_id

@@ -128,7 +128,7 @@ def _jitter_int(rng: "Random | None", value: int, spread: float, *, minimum: int
 def oracle_reuse_tokens(requests: Sequence[PrefixRequest], block_size: int) -> list[int]:
     """若 prefix cache 无限大，每条请求最多能复用的整块 prefix token 数。
 
-    必须与引擎语义逐条对齐，否则 ``hit_capture_ratio`` 会带上一个恒定偏差：
+    必须与引擎语义逐条对齐，否则 ``reuse_capture_ratio`` 会带上一个恒定偏差：
 
     - 块对齐 + 链式哈希（同 ``BlockManager.compute_hash``）；
     - **尾块不参与共享**：``can_allocate`` 的循环是 ``range(num_blocks - 1)``，

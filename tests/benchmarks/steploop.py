@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass, field
 from time import perf_counter
+from typing import Self
 
 
 @dataclass(slots=True)
@@ -26,6 +27,7 @@ class SeqLatency:
     num_output_tokens: int
     num_cached_tokens: int  # 前缀命中的 prompt token 数
     finish_reason: str | None
+    end_offset_s: float | None  # 相对本轮起点的请求完成时刻
 
 
 @dataclass(slots=True)
@@ -53,6 +55,7 @@ class RunLatency:
                 "num_output_tokens": s.num_output_tokens,
                 "num_cached_tokens": s.num_cached_tokens,
                 "finish_reason": s.finish_reason,
+                "end_offset_s": s.end_offset_s,
             }
             for s in self.seqs
         ]
@@ -101,20 +104,21 @@ def percentile(values: list[float], q: float) -> float | None:
 class SeqRecorder:
     """单序列的时间戳记账。
 
-    一次性提交场景统一使用这套时间戳归属口径，避免 TTFT/ITL 的统计漂移。
+    一次性提交场景统一使用这套时间戳归属口径，避免 TTFT/TPOT 的统计漂移。
     """
 
     __slots__ = (
+        "end_t",
+        "finish_reason",
+        "first_token_t",
+        "intervals",
+        "last_token_t",
+        "mark_t",
+        "num_cached_tokens",
+        "num_tokens",
         "seq_id",
         "submit_t",
-        "mark_t",
-        "last_token_t",
-        "first_token_t",
         "ttft",
-        "intervals",
-        "num_tokens",
-        "num_cached_tokens",
-        "finish_reason",
     )
 
     def __init__(self, seq_id: int, submit_t: float):
@@ -130,6 +134,7 @@ class SeqRecorder:
         self.num_tokens = 0
         self.num_cached_tokens = 0
         self.finish_reason: str | None = None
+        self.end_t: float | None = None
 
     def observe(self, now: float, num_tokens: int, contaminated: bool = False) -> None:
         """把本步产出的 num_tokens 个 token 均匀铺在 (mark_t, now] 上。
@@ -154,7 +159,7 @@ class SeqRecorder:
         self.mark_t = now
         self.num_tokens += num_tokens
 
-    def finalize(self, steady_from: float | None) -> SeqLatency:
+    def finalize(self, steady_from: float | None, *, origin_t: float) -> SeqLatency:
         deltas = [dt for _, dt, _ in self.intervals]
         steady = (
             [dt for token_t, dt, contaminated in self.intervals if token_t >= steady_from and not contaminated]
@@ -172,6 +177,7 @@ class SeqRecorder:
             num_output_tokens=self.num_tokens,
             num_cached_tokens=self.num_cached_tokens,
             finish_reason=self.finish_reason,
+            end_offset_s=(self.end_t - origin_t) if self.end_t is not None else None,
         )
 
 
@@ -207,7 +213,7 @@ class _PrefixHitProbe:
         self._manager = getattr(getattr(engine, "scheduler", None), "block_manager", None)
         self._original = None
 
-    def __enter__(self) -> "_PrefixHitProbe":
+    def __enter__(self) -> Self:
         manager = self._manager
         if manager is None:
             return self
@@ -287,6 +293,7 @@ def run_with_latency(engine, prompts, sampling_params, clock=perf_counter) -> Ru
                 recorder.observe(now, len(delta), contaminated=step_had_prefill)
                 if finish is not None:
                     recorder.finish_reason = finish
+                    recorder.end_t = now
     for seq_id, hit in probe.hits.items():
         recorder = by_id.get(seq_id)
         if recorder is not None:
@@ -297,7 +304,7 @@ def run_with_latency(engine, prompts, sampling_params, clock=perf_counter) -> Ru
     steady_from = max(first_tokens) if first_tokens else None
 
     return RunLatency(
-        seqs=[r.finalize(steady_from) for r in recorders],
+        seqs=[r.finalize(steady_from, origin_t=start) for r in recorders],
         wall_s=clock() - start,
         num_steps=num_steps,
     )
@@ -337,7 +344,9 @@ class OpenLoopRun:
                 "tpot_mean_s": s.tpot_mean_s,
                 "tpot_steady_mean_s": s.tpot_steady_mean_s,
                 "num_output_tokens": s.num_output_tokens,
+                "num_cached_tokens": s.num_cached_tokens,
                 "finish_reason": s.finish_reason,
+                "end_offset_s": s.end_offset_s,
             }
             for s, arrival, delay in zip(self.seqs, self.arrival_offsets_s, self.admission_delays_s)
         ]
@@ -434,6 +443,7 @@ def run_open_loop(
                 recorder.observe(now, len(delta), contaminated=step_had_prefill)
                 if finish is not None:
                     recorder.finish_reason = finish
+                    recorder.end_t = now
 
     for seq_id, hit in probe.hits.items():
         recorder = by_id.get(seq_id)
@@ -443,7 +453,7 @@ def run_open_loop(
     # 开环下请求持续入场，任何时刻都可能混有别人的预填充；没有全局稳态起点这个
     # 概念，稳态 TPOT 只由逐 token 的污染标记过滤（steady_from 取起点即全程）。
     return OpenLoopRun(
-        seqs=[r.finalize(start) for r in recorders],
+        seqs=[r.finalize(start, origin_t=start) for r in recorders],
         arrival_offsets_s=arrivals,
         admission_delays_s=delays,
         wall_s=clock() - start,
@@ -484,6 +494,7 @@ class OfflineBatchRun:
     num_steps: int = 0
     prefill_tokens: int = 0
     decode_tokens: int = 0
+    prefill_tokens_by_batch: list[int] = field(default_factory=list)
     max_step_s: float = 0.0
 
     def request_records(self) -> list[dict]:
@@ -495,10 +506,28 @@ class OfflineBatchRun:
                 "ttft_s": s.ttft_s,
                 "tpot_mean_s": s.tpot_mean_s,
                 "num_output_tokens": s.num_output_tokens,
+                "num_cached_tokens": s.num_cached_tokens,
                 "finish_reason": s.finish_reason,
+                "end_offset_s": s.end_offset_s,
             }
             for s, batch in zip(self.seqs, self.batch_index)
         ]
+
+    def measured_prefill_tokens(self, *, skip_requests: int = 0) -> int:
+        """返回裁掉完整 warmup batches 后的实测 prefill token 数。
+
+        一个 batch 的 ``engine.step`` 只返回批级总量，无法把 warmup 边界切在 batch
+        中间后仍声称是实测逐请求值。因此边界未对齐时显式报错，不做比例摊分。
+        """
+        if not 0 <= skip_requests <= len(self.seqs):
+            raise ValueError(f"skip_requests={skip_requests} 超出 0..{len(self.seqs)}")
+        if skip_requests == 0:
+            return self.prefill_tokens
+        if skip_requests == len(self.seqs):
+            return 0
+        if self.batch_index[skip_requests - 1] == self.batch_index[skip_requests]:
+            raise ValueError("warmup_requests 必须落在 offline batch 边界")
+        return sum(self.prefill_tokens_by_batch[self.batch_index[skip_requests] :])
 
     def mean_ttft_s(self, *, skip_requests: int = 0) -> float | None:
         """论文的主延迟口径：请求级 TTFT 的**均值**，p50/p95 只作补充。
@@ -520,6 +549,7 @@ def run_offline_batches(
     batch_size: int = 1,
     clock=perf_counter,
     probe_out=None,
+    on_batch_complete=None,
 ) -> OfflineBatchRun:
     """离线批驱动：提交一批 → 跑到全部结束 → 再提交下一批。
 
@@ -536,6 +566,8 @@ def run_offline_batches(
         clock: 计时函数，测试注入假时钟用。
         probe_out: 传入一个 list 时，把内部的 `_PrefixHitProbe` 追加进去，供调用方
             读逐请求命中量。整轮共用一个 probe，因此跨批的 seq_id 不会互相覆盖。
+        on_batch_complete: 可选回调，在每批完全结束后以 ``batch_no`` 调用；论文机制
+            轨迹用它抓取策略状态，不介入调度决策。
 
     Returns:
         OfflineBatchRun，`seqs` 顺序与 prompts 一致。
@@ -556,6 +588,7 @@ def run_offline_batches(
     num_steps = 0
     total_prefill_tokens = 0
     total_decode_tokens = 0
+    prefill_tokens_by_batch: list[int] = []
     max_step_s = 0.0
 
     # 整轮一个 probe：命中量按 seq_id 记，跨批不会串。
@@ -565,6 +598,7 @@ def run_offline_batches(
             chunk_params = sampling_params[offset : offset + batch_size]
             submitted = _submit(engine, chunk, chunk_params, clock)
             by_id = {r.seq_id: r for r in submitted}
+            batch_prefill_tokens = 0
             while not engine.is_finished():
                 step_start = clock()
                 outputs, prefill_tokens, decode_tokens = engine.step()
@@ -572,6 +606,7 @@ def run_offline_batches(
                 num_steps += 1
                 max_step_s = max(max_step_s, now - step_start)
                 total_prefill_tokens += prefill_tokens
+                batch_prefill_tokens += prefill_tokens
                 total_decode_tokens += decode_tokens
                 step_had_prefill = prefill_tokens > 0
                 for seq_id, delta, finish in outputs:
@@ -581,8 +616,12 @@ def run_offline_batches(
                     recorder.observe(now, len(delta), contaminated=step_had_prefill)
                     if finish is not None:
                         recorder.finish_reason = finish
+                        recorder.end_t = now
             recorders.extend(submitted)
             batch_index.extend([batch_no] * len(submitted))
+            prefill_tokens_by_batch.append(batch_prefill_tokens)
+            if on_batch_complete is not None:
+                on_batch_complete(batch_no)
     if probe_out is not None:
         probe_out.append(probe)
 
@@ -595,11 +634,12 @@ def run_offline_batches(
     # 每条请求的计时起点就是它自己那批的提交时刻，批与批之间不重叠，因此
     # steady_from 取各自的提交时刻即可，没有「等别人预填充完」这段。
     return OfflineBatchRun(
-        seqs=[r.finalize(r.submit_t) for r in recorders],
+        seqs=[r.finalize(r.submit_t, origin_t=start) for r in recorders],
         batch_index=batch_index,
         wall_s=clock() - start,
         num_steps=num_steps,
         prefill_tokens=total_prefill_tokens,
         decode_tokens=total_decode_tokens,
+        prefill_tokens_by_batch=prefill_tokens_by_batch,
         max_step_s=max_step_s,
     )

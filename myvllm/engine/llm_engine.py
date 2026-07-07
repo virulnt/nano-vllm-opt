@@ -26,7 +26,8 @@ class LLMEngine:
     """串联调度器、rank-0 runner 与 tensor-parallel workers 的同步引擎。
 
     引擎拥有请求状态与 worker 生命周期；每次 ``step`` 先调度一个批次，再提交
-    模型结果和可选驱逐决策。多进程 worker 只执行 rank-local 模型计算，不修改
+    模型结果。KV active reclaim 发生在 scheduler 分配失败路径；多进程 worker
+    只执行 rank-local 模型计算，不修改
     scheduler 的主机侧状态。
     """
 
@@ -50,20 +51,22 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         self.eos = config.eos
         self.scheduler = Scheduler(config)
-        # 块级 PagedEviction：决策在引擎侧（调度进程 = rank0 runner 同进程），
-        # 分数张量由 allocate_kv_cache 构造，经闭包晚绑定。
+        # Scheduler 持有 CRITICAL 状态和触发决策；engine 只把 rank0 score tensor
+        # 与同一个 BlockManager 绑定成 reclaim 执行器。
         self.eviction = (
             PagedEvictionRunner(
                 self.scheduler.block_manager,
                 config.kvcache_block_size,
-                config.kv_eviction_budget_tokens,
+                config.kv_eviction_min_retained_tokens,
                 config.kv_eviction_recent_window,
                 lambda: self.model_runner.kv_score_sum,
-                strategy=config.kv_eviction_strategy,
+                stats=self.scheduler.stats,
             )
-            if config.kv_eviction_budget_tokens is not None
+            if config.kv_eviction_min_retained_tokens is not None
             else None
         )
+        if self.eviction is not None:
+            self.scheduler.set_eviction_runner(self.eviction)
         atexit.register(self.exit)
 
     def exit(self):
@@ -151,7 +154,7 @@ class LLMEngine:
             bm.deallocate(seq)
 
     def step(self):
-        """调度并执行一个批次，然后提交模型结果和可选驱逐决策。
+        """调度并执行一个批次，然后提交模型结果。
 
         Returns:
             ``(outputs, prefill_tokens, decode_tokens)``；每个 output 为
@@ -178,8 +181,6 @@ class LLMEngine:
         else:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        if self.eviction is not None:
-            self.eviction.step(seqs)
         outputs = []
         for seq, before in zip(seqs, befores):
             delta = seq.completion_token_ids[before:]

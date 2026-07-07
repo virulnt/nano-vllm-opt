@@ -44,7 +44,7 @@ def budget_cell(llm, probe: dict) -> dict:
         config.hf_config,
         config.kvcache_block_size,
         config.kvcache_dtype,
-        enable_eviction_score=(config.kv_eviction_budget_tokens is not None and config.kv_eviction_strategy == "score"),
+        enable_eviction_score=config.kv_eviction_min_retained_tokens is not None,
     )
     # 与 model_runner.allocate_kv_cache 的表达式逐字一致，避免两处各算各的。
     budget = int(

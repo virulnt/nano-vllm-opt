@@ -168,14 +168,14 @@ def test_reset_prefix_cache_leaves_no_stale_entry(policy):
     assert all(bm.blocks[bid].hash == -1 for bid in range(NUM_BLOCKS))
 
 
-def test_default_policy_is_lru():
+def test_default_policy_is_arc():
     """默认值是执行路径的事实源：改默认必须有用例钉住，不能靠读代码推断。"""
     import dataclasses
 
     field = next(f for f in dataclasses.fields(Config) if f.name == "prefix_cache_eviction_policy")
-    assert field.default == "lru"
+    assert field.default == "arc"
     # BlockManager 的同名参数默认值必须与 Config 一致，否则两条构造路径行为分叉
-    assert BlockManager(NUM_BLOCKS, BS).free_block_ids.stats()["policy"] == "lru"
+    assert BlockManager(NUM_BLOCKS, BS).free_block_ids.stats()["policy"] == "arc"
 
 
 def test_fresh_pool_allocation_order_is_identical_to_legacy():

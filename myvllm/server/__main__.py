@@ -17,7 +17,7 @@ _SKIP_FIELDS = {"model", "hf_config", "eos", "num_kvcache_blocks"}
 def _cli_arg_type(f):
     """从字段类型标注推导 argparse type，而不是从可能为 None 的默认值推导。
 
-    `int | None` 字段（如 kv_eviction_budget_tokens）默认值是 None，
+    `int | None` 字段（如 kv_eviction_min_retained_tokens）默认值是 None，
     `type(None)` 会误判成 str；改为拆 Union 取非 None 分支的真实类型。
     """
     tp = f.type

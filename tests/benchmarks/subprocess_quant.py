@@ -11,7 +11,7 @@ import sys
 class WorkerRequest:
     operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell" | "goodput_cell"
     #                | "prefix_cache_capacity" | "prefix_cache_group" | "paper_cell_group"
-    #                | "quality_eval"
+    #                | "quality_eval" | "retention_cell"
     model_path: str
     quantization: str | None
     config: dict
@@ -88,6 +88,10 @@ def worker_main(req_path: str, res_path: str) -> None:
         from tests.benchmarks.quality_eval import op_quality_eval
 
         result = op_quality_eval(req)
+    elif req.operation == "retention_cell":
+        from tests.benchmarks.eviction_retention import op_retention_cell
+
+        result = op_retention_cell(req)
     else:
         raise ValueError(f"未知 operation：{req.operation}")
     with open(res_path, "w", encoding="utf-8") as f:

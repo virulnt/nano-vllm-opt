@@ -250,8 +250,8 @@ def test_arc_recovers_lost_reuse_under_scan_pollution(topology_seed):
     其实是 10/10 退化——旧的「胜利」是一个形状产生的假象。ARC 稳定赢的只有它被
     设计来解决的那一类。
 
-    机制断言与结果断言一起写：只看丢失量下降无法区分「ARC 起作用」和「碰巧」，
-    ghost 双向命中 + p 落在 [0, capacity) 才说明自适应确实在工作。
+    机制断言与结果断言一起写：这一格的收益来自 T1/T2 分区本身，按当前作者语义
+    不应发生 ghost 学习；若 B1/B2 开始命中，说明收益来源已经变化，必须重新解释。
     """
     requests = build_trace(
         TraceSpec(kind="explicit_scan", block_size=BS),
@@ -271,8 +271,8 @@ def test_arc_recovers_lost_reuse_under_scan_pollution(topology_seed):
     )
 
     stats = arc.stats
-    assert stats["b1_ghost_hits"] > 0 and stats["b2_ghost_hits"] > 0, "自适应必须是双向的"
-    assert 0 <= stats["target_t1"] < stats["capacity"], stats
+    assert (stats["b1_ghost_hits"], stats["b2_ghost_hits"]) == (0, 0)
+    assert stats["target_t1"] == 0
     assert arc.retirements == 0
 
 

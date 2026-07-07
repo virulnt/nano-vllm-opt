@@ -106,26 +106,31 @@ class Config:
     # 矩阵内解析为 "cuda"，其他配置解析为 "unfused"；这是调用方明确选定的默认
     # 策略，而非运行时 fallback。显式 "cuda" 不支持时一律报错。
     decode_qkv_preprocess_backend: str = "auto"
-    # 块级 PagedEviction：每序列绝对保留 token 预算（None=关闭）；驱逐语义见
-    # __post_init__ 对应校验处的注释。
-    kv_eviction_budget_tokens: int | None = None
+    # Active KV eviction 是严重压力下的最后一级回收；该字段是有损驱逐不可突破的
+    # context retention floor（None=关闭），不是每序列固定预算或常规压缩目标。
+    kv_eviction_min_retained_tokens: int | None = None
+    kv_eviction_high_watermark: float = 0.95
+    kv_eviction_low_watermark: float = 0.90
+    # 最近多少 scheduler step 内至少发生多少次 preemption，才证明系统已在付
+    # recompute 代价并允许进入 CRITICAL。
+    kv_eviction_preemption_window: int = 32
+    kv_eviction_preemption_threshold: int = 2
     # 近期窗口：保护最近 W 个已封闭块。默认 32（对应 32*16=512 token），保护的是
     # "最近约 512 token"这个 token 数语义；不是"保护最近 2 个块"这个块数语义——
     # 后者在 16 粒度下只等价 32 token，保护强度形同虚设。
     kv_eviction_recent_window: int = 32
-    # 受害者选择："score" 按 V/K 范数比的 page mean 选最低者；"oldest" 只作为
-    # 滑动窗口对照基线。生产策略不再叠加 sink、top-q 或混合系数。
+    # 生产路径只保留 V/K page-mean score，不再携带滑动窗口等多策略分支。
     kv_eviction_strategy: str = "score"
     # Prefix Cache 替换策略：决定 ref_count 归零的空闲块被覆盖的顺序。与
     # kv_eviction_*（active KV 的有损驱逐）是两套独立机制，不共享 victim 分数，
     # 命名空间也刻意分开。取值见 myvllm/engine/prefix_cache.py：
     #   "legacy" 空闲块 FIFO 复用（抽象化之前的历史行为，回归基线）
-    #   "lru"    严格 last-access LRU（默认）
-    #   "arc"    Adaptive Replacement Cache，用 ghost history 在线平衡 recency 与
-    #            frequency；label-free，不需要上游打 workload 标签
-    # 默认取 lru 而不是 legacy：legacy 不区分纯空块与缓存块，实测在高 cache
-    # pressure 下会先覆盖仍可命中的内容。
-    prefix_cache_eviction_policy: str = "lru"
+    #   "lru"    严格 last-access LRU（显式基线）
+    #   "arc"    Adaptive Replacement Cache（默认），用 ghost history 在线平衡 recency
+    #            与 frequency；label-free，不需要上游打 workload 标签
+    # 默认取 arc：它保留 lru 的纯空块优先语义，并把已观测的高压前缀复用收益用于
+    # 常规请求；需要固定 recency 基线时必须显式传 "lru"。
+    prefix_cache_eviction_policy: str = "arc"
     # 量化模式（默认 None=fp16）：
     #   "int8"      在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
     #   "w8a8_int8" 离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
@@ -284,21 +289,27 @@ class Config:
         assert self.attention_backend in ("flash_attn", "triton", "cuda")
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.kv_eviction_recent_window >= 0
-        if self.kv_eviction_budget_tokens is not None:
+        if not 0.0 <= self.kv_eviction_low_watermark < self.kv_eviction_high_watermark <= 1.0:
+            raise ValueError("KV eviction watermark 必须满足 0 <= low < high <= 1")
+        if self.kv_eviction_preemption_window < 1:
+            raise ValueError("KV eviction preemption window 必须 >= 1")
+        if self.kv_eviction_preemption_threshold < 1:
+            raise ValueError("KV eviction preemption threshold 必须 >= 1")
+        if self.kv_eviction_strategy != "score":
+            raise ValueError("KV eviction 生产策略只支持 score")
+        if self.kv_eviction_min_retained_tokens is not None:
             # score 页与 payload 解耦：原精度及两种量化 KV 都按同一物理 slot/head
             # 生命周期统计 V/K 范数比，不能因 payload dtype 而改变驱逐语义。
             # speculative 路径保持 block-boundary draft 限长；rejected 槽的静态分数
             # 随后续物理重写幂等覆盖，开放尾块在封闭前不进入 eviction 候选。
             # 决策读 rank0 的分数分片，tp>1 的跨卡聚合未实现，显式拒绝
             assert self.tensor_parallel_size == 1, "KV 驱逐仅支持 tp=1"
-            assert self.kv_eviction_budget_tokens % self.kvcache_block_size == 0
-            budget_blocks = self.kv_eviction_budget_tokens // self.kvcache_block_size
-            # prefill 收口时最后一页可能仍开放；预算至少要容纳 recent 后缀与该尾页，
-            # 否则保护规则会让固定预算永久无法收敛。
-            assert budget_blocks >= self.kv_eviction_recent_window + 1, (
-                "KV 驱逐预算必须至少容纳 recent window 与一个开放尾块"
+            assert self.kv_eviction_min_retained_tokens >= self.kvcache_block_size, (
+                "KV eviction retention floor 必须至少为一个 block size"
             )
-            assert self.kv_eviction_strategy in ("score", "oldest")
+            assert self.kv_eviction_min_retained_tokens % self.kvcache_block_size == 0, (
+                "KV eviction retention floor 必须对齐 block size"
+            )
         if self.prefix_cache_eviction_policy not in ("legacy", "lru", "arc"):
             raise ValueError(
                 "prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'，"

@@ -34,6 +34,7 @@ class FreeBlockQueue(Protocol):
     - ``append(block_id)``     ``ref_count`` 归零时回收；
     - ``remove(block_id)``     前缀命中复活，块必须原子离开队列；
     - ``touch(block_id)``      前缀命中一个**仍在用**的共享块，队列外的复用信号；
+    - ``claim_for_merge(id)``  同批重复内容发布时取回 canonical block，不计 cache hit；
     - ``pop_victim(hash)``     分配时选一个块覆盖，可能牺牲其 prefix cache 内容；
     - ``reset(block_ids)``     重建整个池（``BlockManager.reset_prefix_cache``）；
     - ``stats() -> dict``      benchmark 侧读取的机制计数器，不参与决策；
@@ -64,6 +65,8 @@ class FreeBlockQueue(Protocol):
     def remove(self, block_id: int) -> None: ...
 
     def touch(self, block_id: int) -> None: ...
+
+    def claim_for_merge(self, block_id: int) -> None: ...
 
     def pop_victim(self, content_hash: int = -1) -> int: ...
 
@@ -97,6 +100,9 @@ class LegacyFreeBlockQueue:
 
     def touch(self, block_id: int) -> None:
         """legacy 不记录任何复用历史，共享命中对它不可见。"""
+
+    def claim_for_merge(self, block_id: int) -> None:
+        self._block_ids.remove(block_id)
 
     def pop_victim(self, content_hash: int = -1) -> int:
         return self._block_ids.popleft()
@@ -174,7 +180,11 @@ class _IndexedFreeBlockQueue:
         raise NotImplementedError
 
     def _remove_cached(self, block_id: int) -> None:
-        """已缓存块被摘除时的真删除钩子；默认惰性删除，什么都不做。"""
+        """缓存命中摘除块的钩子；默认惰性删除。"""
+
+    def _claim_cached_for_merge(self, block_id: int) -> None:
+        """发布期合并副本时摘除 canonical block，不把它误记为 prefix hit。"""
+        self._remove_cached(block_id)
 
     def _clear_cached(self) -> None:
         raise NotImplementedError
@@ -234,6 +244,15 @@ class _IndexedFreeBlockQueue:
             self._compact_if_needed()
         self.revivals += 1
         self._on_revive(block_id)
+
+    def claim_for_merge(self, block_id: int) -> None:
+        """取回空闲 canonical block，保留原分区归属且不增加 revival 计数。"""
+        if self._free_gen.pop(block_id, None) is None:
+            raise ValueError(f"block {block_id} 不在空闲队列中")
+        if self._blocks[block_id].hash != -1:
+            self._cached_live -= 1
+            self._claim_cached_for_merge(block_id)
+            self._compact_if_needed()
 
     def pop_victim(self, content_hash: int = -1) -> int:
         while self._uncached:
@@ -447,10 +466,11 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
     def _pop_from(table: dict, heap: list) -> tuple[int, int]:
         """弹出分区里 last-access 最旧的块，返回 ``(block_id, hash)``。"""
         while heap:
-            last_accessed, _, block_id, block_hash = heapq.heappop(heap)
+            last_accessed, neg_tokens, block_id, block_hash = heapq.heappop(heap)
             entry = table.get(block_id)
-            # 陈旧条目：块已不在表里，或表里的抓拍换了一份（块被覆盖后重新入队）
-            if entry is not None and entry[0] == last_accessed:
+            # 只比时间戳不够：同批请求可能共享同一个 access time，物理块覆盖后会让
+            # 旧堆条目误删新内容。完整抓拍相等才是当前 live entry。
+            if entry == (last_accessed, -neg_tokens, block_hash):
                 del table[block_id]
                 return block_id, block_hash
         raise IndexError("分区已空，无法选出 victim")
@@ -529,15 +549,20 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
         if self._t1 and (n1 > self.target_t1
                          or (content_hash in self._b2 and n1 == self.target_t1)):
             block_id, block_hash = self._pop_from(self._t1, self._t1_heap)
+            # 正常 allocator 下同一内容只有一个 canonical block，B1/B2 天然互斥。
+            # 这里仍防御性清理另一侧，避免旧状态或集成缺陷制造一次 miss 的双向学习。
+            self._b2.pop(block_hash, None)
             self._b1[block_hash] = None
             return block_id
         if self._t2:
             block_id, block_hash = self._pop_from(self._t2, self._t2_heap)
+            self._b1.pop(block_hash, None)
             self._b2[block_hash] = None
             return block_id
         if self._t1:
             # 边界：target_t1 顶到 c 且 T2 里只剩在用块
             block_id, block_hash = self._pop_from(self._t1, self._t1_heap)
+            self._b2.pop(block_hash, None)
             self._b1[block_hash] = None
             return block_id
         raise IndexError("空闲块池已空，无法选出 victim")
@@ -553,6 +578,16 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
         """前缀命中把块捞出空闲池：作者的 ``remove()``，两个分区都登记成 T2_active。"""
         if self._t1.pop(block_id, None) is not None or self._t2.pop(block_id, None) is not None:
             self._t2_active.add(block_id)
+
+    def _claim_cached_for_merge(self, block_id: int) -> None:
+        """同批副本合并不是 cache hit，canonical 回池时仍落回原分区。"""
+        if self._t1.pop(block_id, None) is not None:
+            self._t1_active.add(block_id)
+            return
+        if self._t2.pop(block_id, None) is not None:
+            self._t2_active.add(block_id)
+            return
+        raise ValueError(f"block {block_id} 不在 ARC 空闲分区中")
 
     def _on_uncached_append(self, block_id: int) -> None:
         self._t1_active.discard(block_id)
@@ -589,6 +624,7 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
             "b2_size": len(self._b2),
             "b1_ghost_hits": self.b1_ghost_hits,
             "b2_ghost_hits": self.b2_ghost_hits,
+            "ghost_overlap": len(self._b1.keys() & self._b2.keys()),
         }
 
 

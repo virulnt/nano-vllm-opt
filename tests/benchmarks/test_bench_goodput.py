@@ -15,12 +15,13 @@ import pytest
 from tests.benchmarks.bench_goodput import (
     format_goodput_summary,
     format_goodput_table,
-    goodput_capacity,
     load_is_valid,
     parse_float_list,
     poisson_arrivals,
     slo_attainment,
     steady_records,
+    steady_window,
+    sustainable_rate_interval,
     ttft_trend_ratio,
 )
 from tests.benchmarks.steploop import run_open_loop
@@ -113,6 +114,21 @@ def test_driver_check_is_skipped_without_step_timing():
     )
 
 
+def test_steady_window_uses_arrival_to_last_completion_and_counts_steady_output():
+    records = [
+        {"arrival_offset_s": 1.0, "end_offset_s": 3.5, "num_output_tokens": 7},
+        {"arrival_offset_s": 2.0, "end_offset_s": 4.0, "num_output_tokens": 5},
+    ]
+    window = steady_window(records)
+    assert window == {
+        "steady_start_s": 1.0,
+        "steady_end_s": 4.0,
+        "steady_duration_s": 3.0,
+        "steady_output_tokens": 12.0,
+    }
+    assert steady_window([{"arrival_offset_s": 1.0, "num_output_tokens": 1}])["steady_duration_s"] is None
+
+
 def test_ttft_trend_detects_a_growing_queue_and_ignores_a_stationary_one():
     # 前半段中位数 median(0.10, 0.12, 0.11) = 0.11；后半段 median(0.13, 0.10, 0.12) = 0.12。
     stable = [{"ttft_s": t} for t in (0.10, 0.12, 0.11, 0.13, 0.10, 0.12)]
@@ -162,25 +178,25 @@ def _rate_row(rate, attainment, **extra):
     return base
 
 
-def test_goodput_capacity_reports_boundary_interval():
+def test_sustainable_rate_interval_reports_boundary_interval():
     rows = [_rate_row(1, 1.0), _rate_row(2, 1.0), _rate_row(4, 0.80), _rate_row(8, 0.30)]
-    assert goodput_capacity(rows, attainment_target=0.99) == {
-        "goodput_req_s": 2.0,
-        "first_failing_req_s": 4.0,
+    assert sustainable_rate_interval(rows, attainment_target=0.99) == {
+        "sustainable_rate_req_s": 2.0,
+        "first_failing_rate_req_s": 4.0,
     }
 
 
-def test_goodput_capacity_ignores_cells_whose_load_was_not_actually_applied():
+def test_sustainable_rate_interval_ignores_cells_whose_load_was_not_actually_applied():
     # 4 req/s 达成率看着满分，但驱动跟不上，实际施加的并不是 4 req/s，不能计入容量。
     rows = [_rate_row(1, 1.0), _rate_row(4, 1.0, max_admission_delay_s=0.5, max_step_s=0.01)]
-    assert goodput_capacity(rows, attainment_target=0.99)["goodput_req_s"] == 1.0
+    assert sustainable_rate_interval(rows, attainment_target=0.99)["sustainable_rate_req_s"] == 1.0
 
 
-def test_goodput_capacity_without_any_passing_rate():
+def test_sustainable_rate_interval_without_any_passing_rate():
     rows = [_rate_row(4, 0.5), _rate_row(8, 0.2)]
-    assert goodput_capacity(rows, attainment_target=0.99) == {
-        "goodput_req_s": None,
-        "first_failing_req_s": 4.0,
+    assert sustainable_rate_interval(rows, attainment_target=0.99) == {
+        "sustainable_rate_req_s": None,
+        "first_failing_rate_req_s": 4.0,
     }
 
 
@@ -271,6 +287,7 @@ def test_open_loop_measures_ttft_from_planned_arrival_not_from_actual_submit():
     # 若以实际提交时刻为起点会读成 1.0s，正好抹掉开环要测的那段排队。
     assert records[1]["ttft_s"] == pytest.approx(1.5)
     assert records[0]["ttft_s"] == pytest.approx(1.0)
+    assert [record["end_offset_s"] for record in records] == pytest.approx([2.0, 3.0])
 
 
 def test_open_loop_accumulates_every_step_prefill_and_decode_count():
@@ -339,7 +356,13 @@ def test_open_loop_run_exposes_every_field_the_goodput_cell_reads():
     run = run_open_loop(engine, [[1]], [None], [0.0], clock=clock, sleep=lambda delta: clock.advance(delta))
     for attribute in ("seqs", "arrival_offsets_s", "admission_delays_s", "wall_s", "num_steps", "max_step_s"):
         assert hasattr(run, attribute), attribute
-    assert set(run.request_records()[0]) >= {"ttft_s", "tpot_mean_s", "arrival_offset_s", "num_output_tokens"}
+    assert set(run.request_records()[0]) >= {
+        "ttft_s",
+        "tpot_mean_s",
+        "arrival_offset_s",
+        "end_offset_s",
+        "num_output_tokens",
+    }
 
 
 def test_open_loop_rejects_mismatched_input_lengths():

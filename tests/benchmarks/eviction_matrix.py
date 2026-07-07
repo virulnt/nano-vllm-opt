@@ -1,4 +1,4 @@
-"""块驱逐策略在长上下文与固定显存并发场景下的评测矩阵。报告回收与解引用块数及保护块占预算比例，以区分共享前缀生命周期和实际回收。"""
+"""Critical-pressure active KV 在长上下文与固定显存并发场景下的评测矩阵。"""
 
 import argparse
 import json
@@ -9,21 +9,20 @@ import tempfile
 # 对照组 → 引擎驱逐旋钮（full 不开驱逐）
 MODES = {
     "full": None,
-    "sliding": {"kv_eviction_strategy": "oldest"},
     "paged": {"kv_eviction_strategy": "score"},
 }
-# 场景 → 解码长度：A 短输出（收口驱逐主导）；B 长输出（解码期驱逐主导）
+# 场景 → 解码长度：A 短输出；B 长输出；C 按完整上下文估算并发起点。
 SCENARIO_DECODE = {"A": 128, "B": 1536}
 PROMPT_MARGIN = 64
 _OOM_ERRORS = (RuntimeError, AssertionError, MemoryError)
 
 
-def engine_kwargs_for(mode: str, budget_tokens: int) -> dict:
+def engine_kwargs_for(mode: str, min_retained_tokens: int) -> dict:
     """按对照组构造 kv_eviction_* 引擎参数。"""
     knobs = MODES[mode]
     if knobs is None:
         return {}
-    return {"kv_eviction_budget_tokens": budget_tokens, **knobs}
+    return {"kv_eviction_min_retained_tokens": min_retained_tokens, **knobs}
 
 
 class _BlockUsageProbe:
@@ -66,13 +65,19 @@ def op_eviction_matrix(req) -> dict:
     mode = cfg["mode"]
     scenario = cfg["scenario"]
     length = cfg["length"]
-    budget_tokens = cfg["budget_tokens"]
+    min_retained_tokens = cfg["min_retained_tokens"]
     base_seed = cfg.get("seed", 0)
     repeat = cfg.get("repeat", 0)
     decode_tokens = cfg.get("decode_tokens", SCENARIO_DECODE.get(scenario, 128))
     max_len = length + decode_tokens + PROMPT_MARGIN
     oom_errors = (torch.cuda.OutOfMemoryError,) + _OOM_ERRORS
-    base = {"mode": mode, "scenario": scenario, "length": length, "budget_tokens": budget_tokens, "repeat": repeat}
+    base = {
+        "mode": mode,
+        "scenario": scenario,
+        "length": length,
+        "min_retained_tokens": min_retained_tokens,
+        "repeat": repeat,
+    }
 
     try:
         llm = LLM(
@@ -84,24 +89,18 @@ def op_eviction_matrix(req) -> dict:
             gpu_memory_utilization=0.9,
             max_model_len=max_len,
             max_num_batched_tokens=max_len,
-            **engine_kwargs_for(mode, budget_tokens),
+            **engine_kwargs_for(mode, min_retained_tokens),
         )
     except oom_errors as e:
         return {"cell": {**base, "status": f"oom:{e!r}"[:300]}}
 
     block_size = llm.config.kvcache_block_size
     kv_blocks = llm.config.num_kvcache_blocks
-    budget_blocks = budget_tokens // block_size
+    min_retained_blocks = min_retained_tokens // block_size
     if scenario == "C":
-        # 固定池最大并发：驱逐档单序列瞬时需要「预算 + 2」块——新块先开启、
-        # 在同一 step 内封闭后立即驱逐（Runner.step 在 scheduler.postprocess
-        # 之后同步执行），真实瞬时峰值只比预算多 1 块，+2 留 1 块安全余量，
-        # 与 block_size 无关（不是"按 token 等价缩放"的量，见
-        # .superpowers/specs/2026-07-28-kvcache-block-size-16-design.md
-        # §4.4 的更正说明——2026-07-28 曾误判为容量公式随 block_size 缩放不足，
-        # 实测重新核实后确认真正问题在 TPOT 统计口径，见 tests/benchmarks/steploop.py
-        # 的 contaminated 过滤与 docs/optimization-report.md 的固定池结论边界）。
-        per_seq = budget_blocks + 2 if mode != "full" else -(-(length + decode_tokens) // block_size)
+        # Active eviction 只在 preemption 已发生后按需回收，不能再用 retention floor
+        # 当成稳定态单序列 KV 封顶；并发起点统一按完整上下文计算。
+        per_seq = -(-(length + decode_tokens) // block_size)
         batch = max(1, min(kv_blocks // per_seq, llm.config.max_num_seqs))
     else:
         batch = cfg.get("batch", 1)
@@ -109,7 +108,7 @@ def op_eviction_matrix(req) -> dict:
     prompt_len = max(1, length - PROMPT_MARGIN)
     # base_seed 参与哈希使正式重跑可控且可复现；repeat 偏移让同一格的多次重复
     # 使用不同 prompt，避免重复测量同一条 prompt 掩盖真实方差。
-    seed(base_seed * 1_000_003 + length * 7 + budget_tokens + repeat)
+    seed(base_seed * 1_000_003 + length * 7 + min_retained_tokens + repeat)
     prompts = [[randint(0, 10000) for _ in range(prompt_len)] for _ in range(batch)]
     params = [SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=decode_tokens) for _ in range(batch)]
     try:
@@ -121,11 +120,16 @@ def op_eviction_matrix(req) -> dict:
             prompt_len,
             batch,
         )
-        # warmup 序列同样会触发驱逐：清零统计，只记正式运行的收益
+        # warmup 的 preemption 不能给正式 workload 提前取得 CRITICAL 资格；统计与
+        # 历史状态都必须隔离，否则正式样本会出现零 preemption 却发生 reclaim 的假证据。
         if llm.eviction is not None:
+            from dataclasses import fields
+
             from myvllm.engine.eviction import EvictionStats
 
-            llm.eviction.stats = EvictionStats()
+            for field in fields(EvictionStats):
+                setattr(llm.eviction.stats, field.name, 0)
+            llm.scheduler.clear_kv_pressure_history()
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         with _BlockUsageProbe(llm) as probe:
@@ -142,23 +146,30 @@ def op_eviction_matrix(req) -> dict:
             "status": "ok",
             "batch": batch,
             "kv_blocks": kv_blocks,
-            "budget_blocks": budget_blocks,
+            "min_retained_blocks": min_retained_blocks,
             "peak_pool_blocks": probe.peak_pool_blocks,
             "peak_seq_blocks": probe.peak_seq_blocks,
             "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
             # 收益分列（spec 3.3）：解引用只削带宽，归零回收才省显存
             "evicted_blocks": stats.evicted_blocks if stats else 0,
             "freed_blocks": stats.freed_blocks if stats else 0,
-            "prefill_evictions": stats.prefill_evictions if stats else 0,
-            "decode_evictions": stats.decode_evictions if stats else 0,
-            # 保护块占预算比例：近期窗口 + 未封闭尾块
-            "protected_ratio": (round(protected / budget_blocks, 3) if mode != "full" else None),
+            "critical_entries": stats.critical_entries if stats else 0,
+            "critical_steps": stats.critical_steps if stats else 0,
+            "lossy_reclaim_attempts": stats.lossy_reclaim_attempts if stats else 0,
+            "lossy_reclaim_successes": stats.lossy_reclaim_successes if stats else 0,
+            "preemptions": stats.preemptions if stats else 0,
+            "recomputed_prefill_tokens": stats.recomputed_prefill_tokens if stats else 0,
+            "preemptions_avoided": stats.preemptions_avoided if stats else 0,
+            # 仅作配置解释：近期保护窗口相对 retention floor 的比例。
+            "protected_to_floor_ratio": (
+                round(protected / min_retained_blocks, 3) if mode != "full" else None
+            ),
             **run.summary(),
         }
     }
 
 
-def _perf_rows(model, scenario, modes, lengths, budget, decode_tokens, droot, seed=0, repeats=1):
+def _perf_rows(model, scenario, modes, lengths, min_retained_tokens, decode_tokens, droot, seed=0, repeats=1):
     """跑性能矩阵，每格重复 `repeats` 次。
 
     repeat 循环在最外层、mode 循环在给定 `modes` 顺序下居中：同一顺序内的
@@ -175,7 +186,7 @@ def _perf_rows(model, scenario, modes, lengths, budget, decode_tokens, droot, se
                     "mode": mode,
                     "scenario": scenario,
                     "length": length,
-                    "budget_tokens": budget,
+                    "min_retained_tokens": min_retained_tokens,
                     "seed": seed,
                     "repeat": repeat,
                 }
@@ -200,7 +211,7 @@ def _perf_rows(model, scenario, modes, lengths, budget, decode_tokens, droot, se
                         "mode": mode,
                         "scenario": scenario,
                         "length": length,
-                        "budget_tokens": budget,
+                        "min_retained_tokens": min_retained_tokens,
                         "repeat": repeat,
                         "status": f"worker_failed:{e}"[:300],
                     }
@@ -274,7 +285,7 @@ def main() -> int:
     p.add_argument("--scenario", choices=("A", "B", "C"), required=True)
     p.add_argument("--modes", default=None, help="逗号分隔对照组子集")
     p.add_argument("--lengths", default="4096,8192")
-    p.add_argument("--budget", type=int, default=2048)
+    p.add_argument("--min-retained-tokens", type=int, default=2048)
     p.add_argument("--decode-tokens", type=int, default=None)
     p.add_argument("--seed", type=int, default=0, help="prompt 生成种子，写入 manifest 供正式结果复现")
     p.add_argument("--repeats", type=int, default=1, help="每格重复次数")
@@ -290,7 +301,7 @@ def main() -> int:
             args.scenario,
             modes,
             lengths,
-            args.budget,
+            args.min_retained_tokens,
             args.decode_tokens,
             droot,
             seed=args.seed,
@@ -315,12 +326,12 @@ def main() -> int:
                 "scenario": args.scenario,
                 "modes": modes,
                 "lengths": lengths,
-                "budget": args.budget,
+                "min_retained_tokens": args.min_retained_tokens,
                 "decode_tokens": args.decode_tokens,
                 "model": args.model,
                 "seed": args.seed,
             },
-            dataset_fingerprint=sha256(f"synthetic-seed-{args.seed}".encode("utf-8")).hexdigest(),
+            dataset_fingerprint=sha256(f"synthetic-seed-{args.seed}".encode()).hexdigest(),
             repeats=args.repeats,
         )
         print(f"# 结果 {result}")

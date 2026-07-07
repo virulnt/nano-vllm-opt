@@ -116,12 +116,12 @@ def test_config_rejects_unknown_kvcache_dtype():
         Config(model, kvcache_dtype="fp8")
 
 
-def test_eviction_budget_accepts_all_supported_kv_payload_modes():
+def test_active_eviction_accepts_all_supported_kv_payload_modes():
     from myvllm.config import Config
 
     model = local_model_or_skip()
     for name, canonical in (("fp16", "fp16"), ("int8", INT8), (INT8, INT8), (FP8, FP8)):
-        config = Config(model, kvcache_dtype=name, kv_eviction_budget_tokens=2048)
+        config = Config(model, kvcache_dtype=name, kv_eviction_min_retained_tokens=2048)
         assert config.kvcache_dtype == canonical
 
 

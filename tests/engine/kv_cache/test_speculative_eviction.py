@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
+from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import PagedEvictionRunner
 from myvllm.engine.llm_engine import LLMEngine
 from myvllm.engine.scheduler import Scheduler
@@ -72,13 +73,15 @@ def test_rejected_physical_tail_score_is_overwritten_by_later_write():
 
 
 def test_open_tail_is_not_an_eviction_candidate():
+    Sequence.block_size = 16
+    block_manager = BlockManager(8, 16)
     seq = Sequence([1] * 33)
-    seq.block_table = [4, 5, 6]
+    block_manager.allocate(seq, 0)
     seq.num_cached_tokens = 33
     runner = PagedEvictionRunner(
-        block_manager=object(),
+        block_manager=block_manager,
         block_size=16,
-        budget_tokens=16,
+        min_retained_tokens=16,
         recent_window=0,
         score_provider=lambda: torch.zeros(8, 16, 2),
     )
@@ -100,7 +103,7 @@ def test_partial_rejection_tail_is_unhashed_until_closure_then_prefix_shareable(
         ngram_max=3,
         ngram_min=2,
         ngram_corpus_max_entries=128,
-        kv_eviction_budget_tokens=64,
+        kv_eviction_min_retained_tokens=64,
     )
     scheduler = Scheduler(config)
     params = SamplingParams(temperature=1.0, max_tokens=100, ignore_eos=True)
@@ -129,15 +132,6 @@ def test_partial_rejection_tail_is_unhashed_until_closure_then_prefix_shareable(
     assert scheduler.block_manager.hash_to_block_id[first_block.hash] == first_block.block_id
     assert scheduler.block_manager.blocks[seq.block_table[1]].hash == -1
 
-    runner = PagedEvictionRunner(
-        scheduler.block_manager,
-        16,
-        16,
-        0,
-        lambda: torch.zeros(16, 16, 1),
-    )
-    assert runner.candidates(seq) == [0]
-
     prefix = Sequence(seq.token_ids[:16] + [777], params)
     cached_blocks = scheduler.block_manager.can_allocate(prefix)
     assert cached_blocks == 1
@@ -146,7 +140,7 @@ def test_partial_rejection_tail_is_unhashed_until_closure_then_prefix_shareable(
     assert first_block.ref_count == 2
 
 
-def test_engine_runs_scheduler_commit_then_eviction_without_score_transaction():
+def test_engine_has_no_post_step_eviction_after_scheduler_commit():
     events = []
     seq = Sequence([1])
     seq.is_prefill = False
@@ -175,17 +169,12 @@ def test_engine_runs_scheduler_commit_then_eviction_without_score_transaction():
                 return [[2]]
             return None
 
-    class FakeEviction:
-        @staticmethod
-        def step(seqs):
-            events.append("eviction")
-
     engine = LLMEngine.__new__(LLMEngine)
     engine.scheduler = FakeScheduler()
     engine.model_runner = FakeRunner()
-    engine.eviction = FakeEviction()
+    engine.eviction = None
     engine.eos = -1
 
     engine.step()
 
-    assert events == ["run_speculative", "scheduler_commit", "eviction"]
+    assert events == ["run_speculative", "scheduler_commit"]

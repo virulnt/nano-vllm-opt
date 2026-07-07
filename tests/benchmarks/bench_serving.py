@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import statistics
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from random import Random
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
 from tests.benchmarks.kv_cache_memory import kv_cache_memory_report
@@ -25,7 +27,7 @@ _QUANT_CHOICES = ("none", "int8", "w8a8", "w8a8_fp8", "w4a16")
 _KV_DTYPE_CHOICES = ("fp16", "int8", "int8_per_token_head", "fp8_per_token_head")
 _ATTENTION_CHOICES = ("triton", "flash_attn", "cuda")
 _OPERATOR_CHOICES = ("cutlass", "cuda", "triton")
-_EVICTION_CHOICES = ("score", "oldest")
+_EVICTION_CHOICES = ("score",)
 
 # MLPerf Inference v5.1 Llama3.1-8B 的两档延迟约束。借的是阈值口径，不是合规声明：
 # MLPerf 提交还要求 LoadGen 驱动、精度门槛与 early-stopping 判定，本入口都不具备。
@@ -94,7 +96,7 @@ class StageSpec:
     kvcache_dtype: str
     attention_backend: str
     operator_backend: str
-    kv_eviction_budget_tokens: int | None
+    kv_eviction_min_retained_tokens: int | None
     kv_eviction_strategy: str
     kv_eviction_recent_window: int
 
@@ -108,9 +110,9 @@ def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
         "attention_backend": stage.attention_backend,
         "operator_backend": stage.operator_backend,
     }
-    if stage.kv_eviction_budget_tokens is not None:
+    if stage.kv_eviction_min_retained_tokens is not None:
         kwargs.update(
-            kv_eviction_budget_tokens=stage.kv_eviction_budget_tokens,
+            kv_eviction_min_retained_tokens=stage.kv_eviction_min_retained_tokens,
             kv_eviction_strategy=stage.kv_eviction_strategy,
             kv_eviction_recent_window=stage.kv_eviction_recent_window,
         )
@@ -163,7 +165,7 @@ _STAGE_FIELDS: dict[str, str] = {
     "attention_backend": "attention_backend",
     "op": "operator_backend",
     "operator_backend": "operator_backend",
-    "evict": "kv_eviction_budget_tokens",
+    "evict": "kv_eviction_min_retained_tokens",
     "evict_strategy": "kv_eviction_strategy",
     "evict_window": "kv_eviction_recent_window",
 }
@@ -176,7 +178,7 @@ _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
     "kv_eviction_strategy": _EVICTION_CHOICES,
 }
 
-_STAGE_INT_FIELDS = ("kv_eviction_budget_tokens", "kv_eviction_recent_window")
+_STAGE_INT_FIELDS = ("kv_eviction_min_retained_tokens", "kv_eviction_recent_window")
 
 
 def parse_stage_spec(text: str, defaults: StageSpec) -> StageSpec:
@@ -205,8 +207,8 @@ def parse_stage_spec(text: str, defaults: StageSpec) -> StageSpec:
         if field in _STAGE_ENUMS and raw not in _STAGE_ENUMS[field]:
             raise argparse.ArgumentTypeError(f"--stage {label!r} 的 {key}={raw!r} 不在 {_STAGE_ENUMS[field]}")
         if field in _STAGE_INT_FIELDS:
-            # 只有驱逐预算允许显式关掉：阶梯里「上一级开了驱逐、这一级要关」必须写得出来。
-            if field == "kv_eviction_budget_tokens" and raw in ("none", ""):
+            # 只有 active eviction retention floor 允许显式关掉。
+            if field == "kv_eviction_min_retained_tokens" and raw in ("none", ""):
                 values[field] = None
                 continue
             try:
@@ -473,13 +475,13 @@ def next_refinement_concurrency(rows: Sequence[Mapping[str, Any]], *, ttft_ms: f
 def interactivity_tok_s(row: Mapping[str, Any]) -> float | None:
     """单用户出词速率 tok/s/user = 1 / 观测到的 token 间隔均值。
 
-    口径对齐 vLLM `benchmark serve` 的 ITL 与 NVIDIA AIPerf 的 interactivity：用
+    口径对齐 vLLM `benchmark serve` 所报告的 ITL（此处指标名为 TPOT）与 NVIDIA AIPerf 的 interactivity：用
     **全部**间隔，不剔除被他人预填充污染的那些步——用户感知到的就是这个速率。
     `tpot_steady_mean_s` 剔除污染后是纯解码速率，那是归因用的量，两者在表里分列，
     不互相替代。
 
     本入口一次性提交全部请求（闭环定并发），预填充集中在开头，与持续到达的线上负载
-    分布不同：跨配置横比有效，不能当作线上 ITL 的预测值。
+    分布不同：跨配置横比有效，不能当作线上 TPOT 的预测值。
     """
     tpot = row.get("tpot_mean_s")
     if not isinstance(tpot, (int, float)) or isinstance(tpot, bool) or tpot <= 0:
@@ -518,7 +520,7 @@ def iso_interactivity_throughput(rows: Sequence[Mapping[str, Any]], target_tok_s
         return {"throughput": None, "reason": "need_two_ok_concurrency_points", "bracket": None}
 
     best: tuple[float, tuple[int, int]] | None = None
-    for (c_a, i_a, t_a), (c_b, i_b, t_b) in zip(points, points[1:]):
+    for (c_a, i_a, t_a), (c_b, i_b, t_b) in itertools.pairwise(points):
         if not min(i_a, i_b) <= target_tok_s_per_user <= max(i_a, i_b):
             continue
         if i_a == i_b:
@@ -687,8 +689,15 @@ _MAX_AGGREGATED_FIELDS = frozenset(
         "mixed_prefill_steps",
         "evicted_blocks",
         "freed_blocks",
-        "prefill_evictions",
-        "decode_evictions",
+        "critical_entries",
+        "critical_steps",
+        "lossy_reclaim_attempts",
+        "lossy_reclaim_successes",
+        "preemptions_avoided",
+        "max_kv_utilization",
+        "prefix_cached_blocks_reused",
+        "prefix_cached_blocks_overwritten",
+        "pure_free_blocks_allocated",
         "peak_mem_gb",
     }
 )
@@ -749,8 +758,8 @@ def format_kv_dashboard(rows: Sequence[Mapping[str, Any]]) -> str:
     """渲染 KV memory dashboard；所有数字来自真实引擎配置或纯 layout 公式。"""
     lines = [
         "\n## KV cache dashboard",
-        "| 并发 | 状态 | KV bytes/token | KV 容量 token | 同负载理论容量 seq | "
-        "KV 块数 | KV block bytes | 预算 MiB | 权重 MiB | 环境占用 MiB |",
+        ("| 并发 | 状态 | KV bytes/token | KV 容量 token | 同负载理论容量 seq | "
+        "KV 块数 | KV block bytes | 预算 MiB | 权重 MiB | 环境占用 MiB |"),
         "|---:|---|--:|--:|--:|--:|--:|--:|--:|--:|",
     ]
     for row in rows:
@@ -776,8 +785,10 @@ def format_serving_table(rows: Sequence[Mapping[str, Any]]) -> str:
     """渲染 serving 指标表；OOM/失败格保留 status，不留空。"""
     lines = [
         "\n## Serving concurrency ladder",
-        "| 并发 | 状态 | 样本数 | TTFT p50 ms | TTFT p95 ms | TTFT p99 ms | ITL p50 ms | ITL p99 ms | "
-        "稳态 TPOT ms | 输出 tok/s | 最大 forward seq | preemptions | 墙钟 s | 峰值显存 GB |",
+        (
+            "| 并发 | 状态 | 样本数 | TTFT p50 ms | TTFT p95 ms | TTFT p99 ms | TPOT p50 ms | TPOT p99 ms | "
+            "稳态 TPOT ms | 输出 tok/s | 最大 forward seq | preemptions | 墙钟 s | 峰值显存 GB |"
+        ),
         "|---:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
     ]
     for row in rows:
@@ -814,13 +825,15 @@ def format_bottleneck_table(rows: Sequence[Mapping[str, Any]]) -> str:
     """渲染瓶颈遥测表：每格被什么资源卡住，由固定判据机械得出。"""
     lines = [
         "\n## Bottleneck telemetry",
-        "| 并发 | 状态 | KV 利用率 | token budget 利用率 | preemptions | 重算 prefill token | "
-        "单步 query token 峰值 | 最大驻留 seq | 判定 |",
-        "|---:|---|--:|--:|--:|--:|--:|--:|---|",
+        (
+            "| 并发 | 状态 | KV 利用率 | token budget 利用率 | preemptions | 重算 prefill token | "
+            "CRITICAL 进入 | reclaim 成功 | 避免 preemption | 单步 query token 峰值 | 最大驻留 seq | 判定 |"
+        ),
+        "|---:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|",
     ]
     for row in rows:
         if row.get("status") != "ok":
-            lines.append(f"| {row.get('concurrency')} | `{row.get('status')}` " + "| — " * 7 + "|")
+            lines.append(f"| {row.get('concurrency')} | `{row.get('status')}` " + "| — " * 10 + "|")
             continue
         lines.append(
             f"| {row.get('concurrency')} | `ok` "
@@ -828,6 +841,9 @@ def format_bottleneck_table(rows: Sequence[Mapping[str, Any]]) -> str:
             f"| {_cell(row.get('token_budget_utilization_peak'), '{:.1%}')} "
             f"| {_cell(row.get('preemptions'), '{:.0f}')} "
             f"| {_cell(row.get('recomputed_prefill_tokens'), '{:.0f}')} "
+            f"| {_cell(row.get('critical_entries'), '{:.0f}')} "
+            f"| {_cell(row.get('lossy_reclaim_successes'), '{:.0f}')} "
+            f"| {_cell(row.get('preemptions_avoided'), '{:.0f}')} "
             f"| {_cell(row.get('max_total_scheduled_tokens'), '{:.0f}')} "
             f"| {_cell(row.get('max_forward_seqs'), '{:.0f}')} "
             f"| {classify_bottleneck(row)} |"
@@ -841,8 +857,39 @@ def format_bottleneck_table(rows: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def format_eviction_decision_scaling(rows: Sequence[Mapping[str, Any]]) -> str:
+    """按候选页数聚合显式启用的驱逐决策探针，渲染 candidate-scaling 曲线。"""
+    from tests.benchmarks.steploop import percentile
+
+    groups: dict[int, list[float]] = {}
+    for row in rows:
+        for sample in row.get("eviction_decision_samples", []):
+            candidates, elapsed = sample.get("candidates"), sample.get("elapsed_us")
+            if isinstance(candidates, int) and isinstance(elapsed, (int, float)):
+                groups.setdefault(candidates, []).append(float(elapsed))
+    if not groups:
+        return ""
+    lines = [
+        "\n## Eviction decision candidate scaling",
+        "| 候选页数 | decision p50 µs | decision p99 µs | 样本数 |",
+        "|---:|---:|---:|---:|",
+    ]
+    for candidates, elapsed in sorted(groups.items()):
+        lines.append(
+            f"| {candidates} | {_cell(percentile(elapsed, 50), '{:.1f}')} "
+            f"| {_cell(percentile(elapsed, 99), '{:.1f}')} | {len(elapsed)} |"
+        )
+    lines.append("\n仅在 `--probe-eviction-decisions=1` 时产生：每个样本在选择前后同步，测的是决策端到端墙钟；"
+                 "探针会扰动 serving 热路径，不能与吞吐/延迟表混读。")
+    return "\n".join(lines)
+
+
 def format_report(rows: Sequence[Mapping[str, Any]]) -> str:
-    return "\n".join((format_kv_dashboard(rows), format_serving_table(rows), format_bottleneck_table(rows)))
+    parts = [format_kv_dashboard(rows), format_serving_table(rows), format_bottleneck_table(rows)]
+    scaling = format_eviction_decision_scaling(rows)
+    if scaling:
+        parts.append(scaling)
+    return "\n".join(parts)
 
 
 def format_ablation_table(summaries: Sequence[Mapping[str, Any]], *, slo_ttft_ms: float, slo_tpot_ms: float) -> str:
@@ -909,7 +956,7 @@ def format_ablation_table(summaries: Sequence[Mapping[str, Any]], *, slo_ttft_ms
     )
     lines.append(
         f"辅助等交互性截面：{iso_target:g} tok/s/user 处吞吐按相邻并发格线性插值，不外推；"
-        "单用户速率取 1/tpot_mean（含预填充串扰，与 vLLM ITL 同口径）。"
+        "单用户速率取 1/tpot_mean（含预填充串扰；测量口径对应 vLLM 所报告的 ITL）。"
     )
     for summary in summaries:
         if summary.get("iso_reason"):
@@ -919,9 +966,9 @@ def format_ablation_table(summaries: Sequence[Mapping[str, Any]], *, slo_ttft_ms
                 f"- `{summary.get('label')}` 辅助 iso 吞吐 "
                 f"{_cell(summary.get('iso_output_tok_s'), '{:.1f}')} tok/s，插值自并发 {summary['iso_bracket']}"
             )
-        if summary.get("eviction_status") == "no-op:workload_within_budget":
+        if summary.get("eviction_status") == "no-op:workload_within_retention_floor":
             lines.append(
-                f"- `{summary.get('label')}` 的 workload 长度未超过驱逐预算；"
+                f"- `{summary.get('label')}` 的 workload 长度未超过 retention floor；"
                 "该级只测到启用元数据的开销，没有发生页级驱逐"
             )
         if not summary.get("slo_contiguous", True):
@@ -973,20 +1020,25 @@ def _clear_prefix_cache_metadata(engine) -> None:
     engine.scheduler.block_manager.reset_prefix_cache()
 
 
+def _clear_kv_pressure_history(engine) -> None:
+    """隔离 warmup/repeat，避免上一波 preemption 让下一波从 CRITICAL 起跑。"""
+    scheduler = engine.scheduler
+    scheduler.clear_kv_pressure_history()
+    scheduler.stats.max_kv_utilization = 0.0
+
+
 class _ServingProbe:
     """一次 serving run 的调度压力观测。"""
 
-    def __init__(self, engine):
+    def __init__(self, engine, *, probe_eviction_decisions: bool = False):
         self.scheduler = engine.scheduler
         self.eviction = engine.eviction
+        self.probe_eviction_decisions = probe_eviction_decisions
+        self.eviction_decision_samples: list[dict[str, float | int]] = []
         self.max_forward_seqs = 0
         self.max_waiting_before = 0
         self.max_running_before = 0
         self.max_used_blocks = 0
-        self.preemptions = 0
-        # 抢占后整段重新预填充的 token 数。抢占次数只说明"发生了"，重算量才说明
-        # "代价多大"；两者要分列，否则 1 次抢占 4K token 会和 4 次抢占 16 token 同看。
-        self.recomputed_prefill_tokens = 0
         # 所有 step（不只 mixed step）的单步 query token 峰值：token budget 利用率的分子。
         # 纯预填充波恰恰是 TTFT 的成因，只统计 mixed step 会漏掉它。
         self.max_total_scheduled_tokens = 0
@@ -998,28 +1050,59 @@ class _ServingProbe:
         self.max_mixed_total_query_tokens = 0
         self.max_mixed_query_tokens_per_seq = 0
         self.max_mixed_query_lengths: list[int] = []
-        self.evicted_blocks = 0
-        self.freed_blocks = 0
-        self.prefill_evictions = 0
-        self.decode_evictions = 0
-        self._eviction_before = None
+        self._stats_before = None
+        self._block_stats_before = None
         self._schedule = None
-        self._preempt = None
+        self._reclaim_one_page = None
 
     def __enter__(self):
         self._schedule = self.scheduler.schedule
-        self._preempt = self.scheduler.preempt
-        if self.eviction is not None:
-            stats = self.eviction.stats
-            self._eviction_before = {
-                name: getattr(stats, name)
-                for name in (
-                    "evicted_blocks",
-                    "freed_blocks",
-                    "prefill_evictions",
-                    "decode_evictions",
+        stats = self.scheduler.stats
+        self._stats_before = {
+            name: getattr(stats, name)
+            for name in (
+                "evicted_blocks",
+                "freed_blocks",
+                "critical_entries",
+                "critical_steps",
+                "lossy_reclaim_attempts",
+                "lossy_reclaim_successes",
+                "preemptions",
+                "recomputed_prefill_tokens",
+                "preemptions_avoided",
+            )
+        }
+        block_stats = self.scheduler.block_manager.stats
+        self._block_stats_before = {
+            name: getattr(block_stats, name)
+            for name in (
+                "prefix_cached_blocks_reused",
+                "prefix_cached_blocks_overwritten",
+                "pure_free_blocks_allocated",
+            )
+        }
+        if self.eviction is not None and self.probe_eviction_decisions:
+            from time import perf_counter
+
+            import torch
+
+            synchronize = torch.cuda.synchronize if torch.cuda.is_available() else (lambda: None)
+            self._reclaim_one_page = self.eviction.reclaim_one_page
+
+            def reclaim_one_page(seqs, _original=self._reclaim_one_page):
+                # 该探针只为驱逐微路径归因服务：同步让 CUDA score gather/argmin 真正落入
+                # 单次决策样本，但会破坏正常的异步 serving 时间线，故必须显式开启。
+                candidates = sum(len(self.eviction.candidates(seq)) for seq in seqs)
+                synchronize()
+                started = perf_counter()
+                freed = _original(seqs)
+                synchronize()
+                self.eviction_decision_samples.append(
+                    {"candidates": candidates, "elapsed_us": (perf_counter() - started) * 1e6}
                 )
-            }
+                return freed
+
+            self.eviction.reclaim_one_page = reclaim_one_page
 
         def schedule(_original=self._schedule):
             self.max_waiting_before = max(self.max_waiting_before, len(self.scheduler.waiting))
@@ -1042,34 +1125,33 @@ class _ServingProbe:
                     self.max_mixed_query_lengths = query_lengths
             return seqs, is_prefill
 
-        def preempt(seq, _original=self._preempt):
-            self.preemptions += 1
-            # 必须在 _original 之前读：BlockManager.deallocate 会把 num_cached_tokens
-            # 清零，此刻它正好等于抢占后需要重新预填充的 token 数。这是上界——重新
-            # 入场时可能命中它自己刚写下的块（deallocate 保留块内容元数据）。
-            self.recomputed_prefill_tokens += seq.num_cached_tokens
-            return _original(seq)
-
         self.scheduler.schedule = schedule
-        self.scheduler.preempt = preempt
         return self
 
     def __exit__(self, *exc) -> None:
         self.scheduler.schedule = self._schedule
-        self.scheduler.preempt = self._preempt
-        if self.eviction is not None and self._eviction_before is not None:
-            stats = self.eviction.stats
-            for name, before in self._eviction_before.items():
-                setattr(self, name, getattr(stats, name) - before)
+        if self.eviction is not None and self._reclaim_one_page is not None:
+            self.eviction.reclaim_one_page = self._reclaim_one_page
 
     def to_json(self) -> dict[str, Any]:
+        from tests.benchmarks.steploop import percentile
+
+        decision_elapsed = [sample["elapsed_us"] for sample in self.eviction_decision_samples]
+        decision_candidates = [sample["candidates"] for sample in self.eviction_decision_samples]
+        stats = self.scheduler.stats
+        deltas = {name: getattr(stats, name) - before for name, before in self._stats_before.items()}
+        block_stats = self.scheduler.block_manager.stats
+        block_deltas = {
+            name: getattr(block_stats, name) - before for name, before in self._block_stats_before.items()
+        }
         return {
             "max_forward_seqs": self.max_forward_seqs,
             "max_waiting_before": self.max_waiting_before,
             "max_running_before": self.max_running_before,
             "max_used_blocks": self.max_used_blocks,
-            "preemptions": self.preemptions,
-            "recomputed_prefill_tokens": self.recomputed_prefill_tokens,
+            **deltas,
+            **block_deltas,
+            "max_kv_utilization": stats.max_kv_utilization,
             "max_total_scheduled_tokens": self.max_total_scheduled_tokens,
             "mixed_prefill_steps": self.mixed_prefill_steps,
             "max_mixed_prefill_seqs": self.max_mixed_prefill_seqs,
@@ -1077,10 +1159,11 @@ class _ServingProbe:
             "max_mixed_total_query_tokens": self.max_mixed_total_query_tokens,
             "max_mixed_query_tokens_per_seq": self.max_mixed_query_tokens_per_seq,
             "max_mixed_query_lengths": self.max_mixed_query_lengths,
-            "evicted_blocks": self.evicted_blocks,
-            "freed_blocks": self.freed_blocks,
-            "prefill_evictions": self.prefill_evictions,
-            "decode_evictions": self.decode_evictions,
+            "eviction_decision_samples": self.eviction_decision_samples,
+            "eviction_decision_p50_us": percentile(decision_elapsed, 50),
+            "eviction_decision_p99_us": percentile(decision_elapsed, 99),
+            "eviction_decision_candidate_p50": percentile(decision_candidates, 50),
+            "eviction_decision_candidate_p99": percentile(decision_candidates, 99),
         }
 
 
@@ -1099,6 +1182,7 @@ def op_serving_cell(req) -> dict:
     warmup_runs = int(cfg.get("warmup_runs", 1))
     repeats = int(cfg.get("repeats", 3))
     seed = int(cfg.get("seed", 0))
+    probe_eviction_decisions = bool(cfg.get("probe_eviction_decisions", False))
     max_model_len = int(cfg["max_model_len"])
     errors = (torch.cuda.OutOfMemoryError,) + _CELL_ERRORS
 
@@ -1148,7 +1232,7 @@ def op_serving_cell(req) -> dict:
     kv_blocks = llm.config.num_kvcache_blocks
     eviction_kwargs = cfg.get("engine_kwargs", {})
     enable_eviction_score = (
-        eviction_kwargs.get("kv_eviction_budget_tokens") is not None
+        eviction_kwargs.get("kv_eviction_min_retained_tokens") is not None
         and eviction_kwargs.get("kv_eviction_strategy", "score") == "score"
     )
     memory = kv_cache_memory_report(
@@ -1163,16 +1247,21 @@ def op_serving_cell(req) -> dict:
         KVQuantMode.INT8_PER_TOKEN_HEAD: memory["int8_bytes_per_token"],
         KVQuantMode.FP8_PER_TOKEN_HEAD: memory["fp8_bytes_per_token"],
     }
-    eviction_budget = llm.config.kv_eviction_budget_tokens
+    min_retained_tokens = llm.config.kv_eviction_min_retained_tokens
     workload_tokens = prompt_tokens + output_tokens
     # 最后一个采样 token 触发 finish 后不会再作为下一步 query 写入 KV。
     max_cached_tokens = prompt_tokens + output_tokens - 1
-    if eviction_budget is None:
+    required_blocks = concurrency * -(-max_cached_tokens // block_size)
+    reclaim_eligible = min_retained_tokens is not None and max_cached_tokens > min_retained_tokens
+    pressure_possible = required_blocks > kv_blocks
+    if min_retained_tokens is None:
         eviction_status = "off"
-    elif max_cached_tokens <= eviction_budget:
-        eviction_status = "no-op:workload_within_budget"
+    elif not reclaim_eligible:
+        eviction_status = "no-op:workload_within_retention_floor"
+    elif not pressure_possible:
+        eviction_status = "no-op:workload_fits_kv_pool"
     else:
-        eviction_status = "eligible:no_evictions_observed"
+        eviction_status = "eligible:no_critical_reclaim_observed"
     capacity = {
         "block_size": block_size,
         "kv_blocks": kv_blocks,
@@ -1182,9 +1271,9 @@ def op_serving_cell(req) -> dict:
         "int8_kv_bytes_per_token": memory["int8_bytes_per_token"],
         "fp8_kv_bytes_per_token": memory["fp8_bytes_per_token"],
         "workload_sequence_capacity": _workload_sequence_capacity(kv_tokens_capacity, block_size, workload_tokens),
-        "eviction_enabled": eviction_budget is not None,
-        "eviction_triggerable": (eviction_budget is not None and max_cached_tokens > eviction_budget),
-        "eviction_budget_tokens": eviction_budget,
+        "eviction_enabled": min_retained_tokens is not None,
+        "eviction_triggerable": reclaim_eligible and pressure_possible,
+        "eviction_min_retained_tokens": min_retained_tokens,
         "max_cached_tokens_per_sequence": max_cached_tokens,
         "eviction_status": eviction_status,
         "allocated_after_build_gb": round(torch.cuda.memory_allocated() / 1e9, 3),
@@ -1218,7 +1307,8 @@ def op_serving_cell(req) -> dict:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             _clear_prefix_cache_metadata(llm)
-            with _ServingProbe(llm) as probe:
+            _clear_kv_pressure_history(llm)
+            with _ServingProbe(llm, probe_eviction_decisions=probe_eviction_decisions) as probe:
                 run = run_with_latency(llm, prompts, params)
             torch.cuda.synchronize()
             sample = run.summary()
@@ -1244,6 +1334,22 @@ def op_serving_cell(req) -> dict:
         }
 
     merged = _merge_repeat_samples(samples)
+    decision_samples = [
+        decision
+        for sample in samples
+        for decision in sample.get("eviction_decision_samples", [])
+        if isinstance(decision, dict)
+    ]
+    if decision_samples:
+        from tests.benchmarks.steploop import percentile
+
+        decision_elapsed = [float(decision["elapsed_us"]) for decision in decision_samples]
+        decision_candidates = [float(decision["candidates"]) for decision in decision_samples]
+        merged["eviction_decision_samples"] = decision_samples
+        merged["eviction_decision_p50_us"] = percentile(decision_elapsed, 50)
+        merged["eviction_decision_p99_us"] = percentile(decision_elapsed, 99)
+        merged["eviction_decision_candidate_p50"] = percentile(decision_candidates, 50)
+        merged["eviction_decision_candidate_p99"] = percentile(decision_candidates, 99)
     # 分位数一律由汇合后的逐请求样本覆盖：wave 级分位数在 N=并发 时等于该波最大值，
     # 对它再做任何跨 wave 聚合都不会重新变成分位数。
     merged.update(pooled_latency_stats(records))
@@ -1340,7 +1446,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     parser.add_argument("--enforce-eager", default="1", help="1=eager；0=允许 CUDA graph decode")
-    parser.add_argument("--kv-eviction-budget-tokens", type=int, default=None)
+    parser.add_argument(
+        "--probe-eviction-decisions",
+        default="0",
+        choices=("0", "1"),
+        help="1 时逐次同步测 score 驱逐决策 p50/p99 与候选页数；会扰动热路径，不能与 serving 延迟混读",
+    )
+    parser.add_argument("--kv-eviction-min-retained-tokens", type=int, default=None)
     parser.add_argument("--kv-eviction-strategy", default="score", choices=_EVICTION_CHOICES)
     parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
     parser.add_argument(
@@ -1380,7 +1492,7 @@ def _stage_from_args(args: argparse.Namespace) -> StageSpec:
         kvcache_dtype=args.kvcache_dtype,
         attention_backend=args.attention_backend,
         operator_backend=args.operator_backend,
-        kv_eviction_budget_tokens=args.kv_eviction_budget_tokens,
+        kv_eviction_min_retained_tokens=args.kv_eviction_min_retained_tokens,
         kv_eviction_strategy=args.kv_eviction_strategy,
         kv_eviction_recent_window=args.kv_eviction_recent_window,
     )
@@ -1455,6 +1567,7 @@ def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int], stage: Sta
                 "gpu_memory_utilization": args.gpu_memory_utilization,
                 "kvcache_block_size": args.kvcache_block_size,
                 "enforce_eager": args.enforce_eager == "1",
+                "probe_eviction_decisions": args.probe_eviction_decisions == "1",
                 "engine_kwargs": engine_kwargs,
                 **knobs,
             }
@@ -1543,7 +1656,8 @@ def _config_for_manifest(
         **knobs,
         "kvcache_block_size": args.kvcache_block_size,
         "enforce_eager": args.enforce_eager == "1",
-        "kv_eviction_budget_tokens": args.kv_eviction_budget_tokens,
+        "probe_eviction_decisions": args.probe_eviction_decisions == "1",
+        "kv_eviction_min_retained_tokens": args.kv_eviction_min_retained_tokens,
         "kv_eviction_strategy": args.kv_eviction_strategy,
         "kv_eviction_recent_window": args.kv_eviction_recent_window,
     }

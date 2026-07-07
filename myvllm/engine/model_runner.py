@@ -270,9 +270,9 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        # 只有 score 策略消费旁挂表；关闭驱逐或运行 oldest 对照时不分配，写入核
-        # 随之走 HAS_SCORE=False。预算除法与真实分配必须使用同一个开关。
-        enable_eviction_score = config.kv_eviction_budget_tokens is not None and config.kv_eviction_strategy == "score"
+        # 只有 active KV eviction 消费旁挂 score；关闭时不分配，写入核随之走
+        # HAS_SCORE=False。预算除法与真实分配必须使用同一个开关。
+        enable_eviction_score = config.kv_eviction_min_retained_tokens is not None
         block_bytes = kv_block_bytes(
             hf_config,
             self.block_size,
@@ -356,17 +356,26 @@ class ModelRunner:
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
 
+        # 分组键决定 attention 的读取语义：fresh 读原精度 K/V，cache-backed 读分页 cache，
+        # 而 cache-backed 且本步只有 1 个 query token 的行就是混批里的 decode 序列——它们
+        # 的形状满足 decode kernel 的入参约定，单独成组后可以避开 tiled paged prefill
+        # 「一个 CTA 串完整条 KV」的固定开销。投机解码下 decode 行的 q_len 是 1+draft>1，
+        # 不落进这一支，仍走 prefill kernel。
+        group_keys = [
+            (fresh, not fresh and length == 1) for fresh, length in zip(fresh_flags, query_lengths, strict=True)
+        ]
+
         prefill_groups = None
-        if block_tables is not None and any(fresh_flags):
+        if block_tables is not None and len(set(group_keys)) > 1:
             # mixed batch 仍保持一次 model forward；这里只把 attention metadata 按
-            # fresh/cache-backed 的连续 run 切开。量化 backend 会先全批写 cache，
-            # 再让 fresh run 读原精度 K/V、其余 run 读分页 payload/scale。
+            # 分组键的连续 run 切开。量化 backend 会先全批写 cache，再让 fresh run 读
+            # 原精度 K/V、其余 run 读分页 payload/scale。
             groups = []
             run_start = 0
             while run_start < len(seqs):
-                run_fresh = fresh_flags[run_start]
+                run_fresh, run_decode = group_keys[run_start]
                 run_end = run_start + 1
-                while run_end < len(seqs) and fresh_flags[run_end] == run_fresh:
+                while run_end < len(seqs) and group_keys[run_end] == group_keys[run_start]:
                     run_end += 1
                 q_start = cu_seqlens_q_host[run_start]
                 q_end = cu_seqlens_q_host[run_end]
@@ -389,6 +398,13 @@ class ModelRunner:
                         max_seqlen_q=max(query_lengths[run_start:run_end]),
                         max_seqlen_k=max(key_lengths[run_start:run_end]),
                         block_tables=(None if run_fresh else block_tables[run_start:run_end].contiguous()),
+                        context_lens=(
+                            torch.tensor(
+                                key_lengths[run_start:run_end], dtype=torch.int32, pin_memory=True
+                            ).cuda(non_blocking=True)
+                            if run_decode
+                            else None
+                        ),
                     )
                 )
                 run_start = run_end

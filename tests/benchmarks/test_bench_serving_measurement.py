@@ -17,6 +17,7 @@ from tests.benchmarks.bench_serving import (
     _worker_failure_status,
     capacity_consistency,
     classify_bottleneck,
+    format_eviction_decision_scaling,
     next_refinement_concurrency,
     pooled_latency_stats,
     repeat_spread,
@@ -162,6 +163,22 @@ def test_peak_metrics_take_max_while_latency_takes_median():
     assert merged["max_used_blocks"] == 300
     assert merged["peak_mem_gb"] == 11.0
     assert merged["wall_s"] == 2.0
+
+
+# --- 驱逐决策候选规模 ------------------------------------------------------------
+
+
+def test_eviction_decision_scaling_groups_samples_by_candidate_count():
+    report = format_eviction_decision_scaling(
+        [
+            {"eviction_decision_samples": [{"candidates": 4, "elapsed_us": 10.0}, {"candidates": 4, "elapsed_us": 30.0}]},
+            {"eviction_decision_samples": [{"candidates": 12, "elapsed_us": 50.0}]},
+        ]
+    )
+
+    assert "| 4 | 10.0 | 30.0 | 2 |" in report
+    assert "| 12 | 50.0 | 50.0 | 1 |" in report
+    assert format_eviction_decision_scaling([{}]) == ""
 
 
 # --- 瓶颈判定 ------------------------------------------------------------------

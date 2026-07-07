@@ -2,8 +2,8 @@
 
 > **结论：** 本项目在 RTX 4070 SUPER 12 GB 上围绕 Qwen3-4B 完成 W8A8 推理、
 > scale-only INT8/FP8 KV Cache、融合 paged attention 与页级 KV 驱逐。W8A8 在实测的两条
-> workload 上都是净赢（SLO 并发上限 8→21 与 3→7，开环 goodput 至少 3×）；8-bit KV 的**并发
-> 上限**收益只在开环压测下兑现（goodput 6..<8 → 10..<11 req/s，靠消掉 W8A8 在阵发下的抢占），
+> workload 上都是净赢（SLO 并发上限 8→21 与 3→7，开环 sustainable offered-rate 至少 3×）；8-bit KV 的**并发
+> 上限**收益只在开环压测下兑现（sustainable offered-rate 6..<8 → 11..<12 req/s，靠消掉 W8A8 在阵发下的抢占），
 > 闭环两条 workload 的 SLO 上限只与 W8A8 持平——那里的约束是单步 token 预算和预填充延迟，
 > 不是 KV 容量；但闭环的**吞吐**是动的，同一上限并发下 INT8 KV 反超 W8A8（短 1,347.7 对
 > 1,163.7、长 293.5 对 232.6 tok/s）。**同一份代码在不同压测方式、不同指标上给出不同结论，
@@ -14,12 +14,13 @@
 > 移植前的 5 个退化格只剩 1 个（session/2×），主场 `explicit_scan`/2× 从 +38.6 增强到
 > +46.4 个百分点。为把「模拟器修复」与「算法移植」分开，另跑了一组对照——模拟器效应中位数
 > 0.00%、最大 0.75%，**一格判词都没改变**，变化全部来自算法。
-> 论文条件的复现只完成一套 workload：QuALITY 原规模 3,072 条、压力 32.8×，`lru → arc` 捕获率
-> +3.3 个百分点、实测 prefill −4.1%，AB/BA 两轮机制量逐位相同。
+> 论文条件的复现只完成一套 workload：QuALITY 原规模 3,072 条、压力 32.25–32.26×；AB/BA
+> 两轮中，`lru → arc` 捕获率 +3.83–3.85 个百分点、实测 prefill −4.79%–−4.82%、mean TTFT
+> −3.55%–−3.90%、p50 TTFT −20.25%–−20.74%，方向一致。
 > **两条旧结论被自己的数据推翻**：「低压退化是分区规则本身、不是实现偏差」不成立（缺 active
 > 记账所致），「要有排队可缩短才看得到 TTFT 收益」也不成立（batch=1 无排队下 p50 仍随 prefill
-> 下降 15%）。**一个未解项如实留着**：ARC 的 mean TTFT 被一批查不出成因的离群请求支配，
-> 四个假设全被实测否掉，因此不给该指标的方向性结论。
+> 下降）。修复前产物里 mean TTFT 被离群请求支配的现象在当前工作树重测中未复现；旧现象的
+> 成因仍未确认，不再用作当前性能结论。
 
 ## 1. 问题与目标
 
@@ -50,11 +51,12 @@ W8A8 和量化 KV 是两个独立显存杠杆：前者减少权重占用，后�
 QK/PV，不构造完整 FP16 K/V。项目同时保留 FP16、物化反量化、Triton fused 与原生 CUDA
 路径，用于区分存储收益和 kernel 收益。
 
-### 2.3 PagedEviction
+### 2.3 三级 KV 风险驱逐
 
-页级驱逐在 KV 写入时累计评分，驱逐时只读取轻量元数据并排序，不回扫、反量化和重算历史
-payload。整页回收保证 block table、payload 与 scale 的生命周期一致，并把单序列稳态占用限制在
-给定预算内。驱逐是有损的，保留哪一页由评分策略决定，其精度代价见 §5.3。
+KV 写入时累计 V/K page score；仅在 CRITICAL 下的 allocation failure，scheduler 才读取这些元数据，
+从符合 closure、recent window、retention floor 和独占引用约束的页中回收一个。整页回收保持 block
+table、payload 与 scale 的生命周期一致。它不是每序列固定预算或常规压缩机制；当前质量与性能证据
+边界见 §5.2–§5.3。
 
 ## 3. 端到端容量与 serving
 
@@ -179,58 +181,58 @@ TTFT 饱和，容量优势在那里直接兑现。能在闭环里把两个约束
 - PD 分离，使 decode 侧不承担 TTFT（`myvllm/engine/pd_engine.py` 已实现，未接入本 benchmark）；
 - 更高的预填充吞吐/KV 容量比，即更大的 GPU 与模型。
 
-### 3.5 开环 goodput（512+256，Interactive 档，泊松到达）
+### 3.5 开环 SLO sustainable offered-rate（512+256，Interactive 档，泊松到达）
 
 上面两节是闭环定并发压测，没有"请求速率"这一维。这里用 `tests/benchmarks/bench_goodput.py`
 按泊松到达率开环加压：每格提交 160 个请求、按到达顺序裁掉前 32 个爬坡样本，逐请求判定
-TTFT ≤ 500 ms 且平均 ITL ≤ 30 ms，goodput 取达成率仍不低于 99% 的最高有效到达率。TTFT 的
+TTFT ≤ 500 ms 且平均 TPOT ≤ 30 ms。顶层结论写为 SLO sustainable offered-rate：达成率仍不低于
+99% 的最高有效到达率及首个失败率组成区间；它采用 DistServe / MLPerf server 所谓 goodput 的定义，
+而每个到达率格另报 `request_goodput_req_s` 以便与 vLLM 的速率读数横比。TTFT 的
 起点是**计划到达时刻**，因此包含等待 scheduler 迭代边界的入场排队——那是迭代级调度的固有
 性质，不是测量误差。
 
-| 配置 | Goodput（达成率 ≥99%） | 首个失败到达率的达成率 | 该点 TTFT p99 | 该点 ITL p50 | 该点抢占 | 该点判定 |
-|---|---|---:|---:|---:|---:|---|
-| FP16 权重 + FP16 KV | **1..<2 req/s** | 2 req/s → 96.9% | 851.4 ms | 24.1 ms | 6 | `kv_bound` |
-| W8A8-INT8 权重 + FP16 KV | **6..<8 req/s** | 8 req/s → 96.1% | 760.4 ms | 25.1 ms | 5 | `kv_bound` |
-| W8A8-INT8 权重 + INT8 KV | **10..<11 req/s** | 11 req/s → 88.3% | 816.7 ms | 24.7 ms | 0 | `unsaturated` |
+| 配置 | Sustainable offered-rate（达成率 ≥99%） | 通过格请求 goodput | 首个失败到达率的达成率 / 请求 goodput | 该点 TTFT p99 | 该点 TPOT p50 | 该点抢占 | 该点判定 |
+|---|---|---:|---:|---:|---:|---:|---|
+| FP16 权重 + FP16 KV | **1..<2 req/s** | 0.91 req/s | 2 req/s → 96.9% / 1.70 req/s | 811.6 ms | 24.0 ms | 4 | `kv_bound` |
+| W8A8-INT8 权重 + FP16 KV | **6..<8 req/s** | 4.81 req/s | 8 req/s → 93.0% / 5.35 req/s | 907.6 ms | 25.4 ms | 4 | `kv_bound` |
+| W8A8-INT8 权重 + INT8 KV | **11..<12 req/s** | 7.70 req/s | 12 req/s → 91.4% / 7.22 req/s | 713.0 ms | 22.8 ms | 0 | `unsaturated` |
 
-三行全部来自 §4.5 之后的同一次运行（阶梯 1,2,3,4,6,8,9,10,11,12 req/s）。前两行逐格复现了
-§4.1 之后那次运行：FP16 基线仍是 1..<2、2 req/s 达成率 96.9%；W8A8 对照线仍是 6..<8、
-8 req/s 达成率 96.1% 对 95.3%、判定同为 `kv_bound`。**对照线不动而 INT8 KV 那行从 8..<9 移到
-10..<11**，因此这次移动来自 §4.2–§4.5 的 decode 修复，不是机器漂移。
+三行全部来自当前工作树的同一次正式运行（阶梯 1,2,3,4,6,8,9,10,11,12 req/s；每格 160 请求、
+裁掉前 32 个）。`请求 goodput` 的分母是首个稳态请求计划到达至最后一个稳态请求完成的窗口，
+故它是该有限窗口内 SLO 达标请求的实际完成速率，不能与 offered rate 或整段输出吞吐互换。
 
-完成速率的封顶随之抬高：FP16 基线约 2.2 req/s，W8A8 + FP16 KV 约 6.4 req/s，
-W8A8 + INT8 KV 约 7.8 req/s（§4.1 之后那次是 6.3–6.8）。INT8 KV 的首个 `queue_unbounded`
-格推到 12 req/s；11 req/s 那格判定仍是 `unsaturated`、零抢占，失败原因是入场排队推高 TTFT，
-**不是 KV**。
+完成速率的封顶随之抬高：FP16 基线约 2.26 req/s，W8A8 + FP16 KV 约 6.36 req/s，
+W8A8 + INT8 KV 约 8.14 req/s。INT8 KV 的 12 req/s 首次不达 SLO，但仍是零抢占、
+`unsaturated`；TTFT p99 为 713.0 ms，因此失败是排队尾延迟，**不是 KV**。
 
 开环揭示了两件闭环看不到的事：
 
 **一、FP16 基线在开环下是真正的 KV-bound。** 闭环里它的 SLO 上限那格判定为 `unsaturated`
 （§3.2），因为整波请求在 t=0 一次提交、KV 占用只到 57%。开环下泊松到达的阵发让驻留请求数
-超过池容量：2 req/s 即出现 5 次抢占，3 req/s 起 60 次抢占、TTFT p99 涨到 10.7 s、完成速率
-封顶 2.2 req/s。**同一套权重与 KV 配置，压测方式换掉之后瓶颈判定就变了**——这正是不能拿闭环
+超过池容量：2 req/s 即出现 4 次抢占，3 req/s 有 52 次抢占、TTFT p99 涨到 10.5 s、完成速率
+封顶 2.26 req/s。**同一套权重与 KV 配置，压测方式换掉之后瓶颈判定就变了**——这正是不能拿闭环
 读数外推线上行为的直接证据。
 
-**二、开环是三套压测里唯一让 8-bit KV 的容量兑现的一套。** 8 req/s 那格两级同样完成约
-5.88 req/s，但 W8A8 的 fp16 KV 池已经被阵发挤爆：6 次抢占、判定 `kv_bound`、TTFT p99
-715.6 ms，达成率跌到 95.3%；INT8 KV 在同一格零抢占、判定 `unsaturated`、TTFT p99 只有
-104.6 ms，达成率 100%。它的失败点在 9 req/s，且失败原因**仍不是 KV**（那一格也是零抢占、
-`unsaturated`）——到那里 offered 负载已超过系统约 6.2 req/s 的完成上限，队列本身在增长。
+**二、开环是三套压测里唯一让 8-bit KV 的容量兑现的一套。** 8 req/s 那格 W8A8 + FP16 KV
+完成 5.84 req/s，已被阵发挤爆：4 次抢占、判定 `kv_bound`、TTFT p99 907.6 ms，达成率跌到
+93.0%；INT8 KV 在同一格零抢占、判定 `unsaturated`、TTFT p99 81.7 ms，达成率 100%，完成
+6.25 req/s。INT8 KV 直到 12 req/s 才首次不达 SLO；该格仍零抢占、`unsaturated`，故失败原因
+**仍不是 KV**，而是有限到达窗口中的 TTFT 尾延迟。
 
 也就是说：闭环里 8-bit KV 的容量优势被 token 预算和预填充挡在门外（§3.2/§3.3 上限都与
 W8A8 持平），开环里它换来了 W8A8 拿不到的那一格。
 
 **三、§4.2–§4.5 之后，"8-bit KV 用解码变慢换容量"这条不再成立。** §4.1 之后那次运行里
-8 req/s 的 ITL p50 是 26.1（INT8 KV）对 25.0 ms（W8A8 + FP16 KV），解码略慢是当时的定论。
-本次同口径重测下 INT8 KV 在**每一个到达率上 ITL 都更低**：
+8 req/s 的 TPOT p50 是 26.1（INT8 KV）对 25.0 ms（W8A8 + FP16 KV），解码略慢是当时的定论。
+本次同口径重测下 INT8 KV 在**每一个到达率上 TPOT 都更低**：
 
 | 到达率 req/s | 1 | 2 | 4 | 6 | 8 |
 |---|---:|---:|---:|---:|---:|
-| W8A8 + INT8 KV | 11.5 | 12.2 | 13.8 | 16.1 | **18.9** |
-| W8A8 + FP16 KV | 13.0 | 13.7 | 16.5 | 20.3 | 25.1 |
+| W8A8 + INT8 KV | 11.5 | 12.2 | 13.6 | 15.4 | **17.7** |
+| W8A8 + FP16 KV | 13.2 | 13.7 | 16.0 | 20.2 | 25.4 |
 
 1–6 req/s 两条线都是零抢占，所以这个差是纯解码速度而不是 KV 容量的间接效果，与 §4.5 末尾
-按唯一 KV 字节折算的 0.545–0.564 比值一致。8 req/s 那格 FP16 KV 已有 5 次抢占，其 ITL 还含
+按唯一 KV 字节折算的 0.545–0.564 比值一致。8 req/s 那格 FP16 KV 已有 4 次抢占，其 TPOT 还含
 重算成本，不宜单独引用。
 
 闭环同向：§3.2/§3.3 已按同一轮代码重跑，短请求 c=21 的稳态 TPOT 是 13.7（INT8 KV）对
@@ -239,10 +241,10 @@ W8A8 持平），开环里它换来了 W8A8 拿不到的那一格。
 
 ### 3.6 可支持的结论
 
-- W8A8 是三套压测下都成立的净赢项：闭环 SLO 并发上限 8→21（短）与 3→7（长），开环 goodput
-  <2 → 6..<8 req/s（至少 3 倍），KV 容量同时扩大约 3.3 倍。
-- 8-bit KV 的**并发上限**收益只在开环下兑现：goodput 6..<8 → 10..<11 req/s，靠的是在
-  8 req/s 那格把 W8A8 的 5 次抢占消到 0，并把完成速率上限从约 6.4 抬到约 7.8 req/s。闭环两条
+- W8A8 是三套压测下都成立的净赢项：闭环 SLO 并发上限 8→21（短）与 3→7（长），开环 sustainable
+  offered-rate <2 → 6..<8 req/s（至少 3 倍），KV 容量同时扩大约 3.3 倍。
+- 8-bit KV 的**并发上限**收益只在开环下兑现：sustainable offered-rate 6..<8 → 11..<12 req/s，靠的是在
+  8 req/s 那格把 W8A8 的 4 次抢占消到 0，并把完成速率上限从约 6.36 抬到约 8.14 req/s。闭环两条
   workload 的 SLO 上限都与 W8A8 持平（21 与 7），因为那里的约束是单步 token 预算与预填充
   延迟，不是 KV 容量——上限那格 KV 只用掉 23.1%（短）与 41.4%（长）。
   **"容量扩大 1.94 倍"不能直接表述为 serving 收益，要指明是哪种压测下的哪一格。**
@@ -255,7 +257,7 @@ W8A8 持平），开环里它换来了 W8A8 拿不到的那一格。
   容量"这个此前成立的取舍已经不再成立。
 - 「SLO 最大并发」在闭环这套配置下是预填充吞吐的代理量而不是 KV 容量的度量。跨配置比较该
   数字前必须先核对两端的瓶颈判定：判定不同的两格相减没有单一物理含义。
-- §3.2/§3.3 是闭环定并发读数，不是 goodput；开环 goodput 见 §3.5。两者对同一配置可能给出
+- §3.2/§3.3 是闭环定并发读数，不是开环 sustainable offered-rate；开环读数见 §3.5。两者对同一配置可能给出
   不同的瓶颈判定（FP16 基线闭环 `unsaturated`、开环 `kv_bound`），互相不能替代。
 - **这是一个小规模 testbed，不是生产 serving 配置**：4B dense 单卡、eager（无 CUDA graph）、
   饱和并发只有个位数到二十几、消费级显存带宽、无前缀复用。生产路径是多卡 TP/PP 上的
@@ -646,74 +648,40 @@ Qwen3-4B GQA 形状、batch=8、context=16K 的历史 kernel 微基准如下，*
 原生 CUDA 与 Triton 还呈现 batch crossover：batch=1 时 CUDA v1 较慢，batch≥16 的已测格
 CUDA 快约 28%–34%。该现象未完成全矩阵 profiler 归因，不作为通用架构结论。
 
-## 5. 页级驱逐
+## 5. 三级 KV 风险驱逐
 
-### 5.1 决策开销
+### 5.1 生产契约
 
-`kvcache_block_size=16` 时，融合评分只 gather `score_sum` 并排序；rescan 对照需要回读、
-反量化并重算候选 KV。
+固定预算驱逐已移除。当前生产路径把机制分为三层：Level 1 是 `BlockManager` 对空闲 prefix-cache
+block 的无损 replacement；Level 2 在 decode allocation failure 时 preempt，并记录重算的 prefill
+token；Level 3 是有损的最后一级，只在 KV pool utilization ≥95% 且最近 32 个 scheduler step 内
+至少已有 2 次 preemption 时进入 CRITICAL。
 
-| 候选页数 | Fused | Rescan | 加速比 |
-|---:|---:|---:|---:|
-| 4 | 29.2 µs | 198.6 µs | 6.8× |
-| 12 | 29.6 µs | 996.3 µs | 33.7× |
-| 28 | 28.9 µs | 2,436.4 µs | 84.4× |
+CRITICAL 内，scheduler 在发生 allocation failure 的位置调用 `reclaim_one_page()`：它从全部
+active decode sequence 中选择一个 closed、recent window 以外、retention floor 以上、且
+`ref_count == 1` 的最低 V/K page-mean score page。一次成功必然真正释放一个物理 block；利用率降至
+90% 后退出 CRITICAL。未满足门槛时没有 post-step 驱逐，也不会把 retention floor 当作每序列稳定
+容量上限。
 
-### 5.2 长上下文 serving 的饱和点
+Serving telemetry 分列 `critical_entries`、`lossy_reclaim_successes`、`preemptions_avoided` 与
+Level 1 replacement 计数。warmup 的 pressure history 在正式测量前清除，避免它为正式 workload
+提前取得 CRITICAL 资格。
 
-§3 两条 workload 的上限都由 TTFT 决定，测不到驱逐。8K 输入才让 KV 重新成为约束资源：
-W8A8 + INT8 KV 下 KV 池 4,350 块，单序列 8,448 token 占 528 块，理论只装得下 8 条。
+### 5.2 8K 主实验：没有可报告收益
 
-闭环定并发，8192 输入 + 256 输出，eager，每格 1 次：
+Qwen3-4B W8A8 + INT8 KV、8192+256 的单波实验给出负结果：90% pool 时 KV utilization 约 95.8%，
+但没有 preemption；87% pool 时 utilization 达到 100%，但只发生 1 次 preemption。二者都未满足
+默认的 32-step/2-preemption 门槛，因此 Level 3 正确保持休眠。
 
-| 并发 | 关驱逐 KV | 并行 seq | 输出 tok/s | TTFT p99 | +Score KV | 并行 seq | 输出 tok/s | TTFT p99 |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4 | 0.49 | 4 | 138.8 | 3.03 s | 0.21 | 4 | 167.4 | 2.95 s |
-| 8 | 0.97 | 8 | 169.1 | 6.23 s | 0.33 | 8 | 214.5 | 6.00 s |
-| 12 | 0.97 | 8 | 157.4 | 15.16 s | 0.44 | 12 | 235.6 | 9.10 s |
-| 16 | 0.97 | 8 | 168.8 | 18.39 s | 0.56 | 16 | 247.3 | 12.27 s |
-| 20 | 0.97 | 8 | 161.8 | 27.28 s | 0.68 | 20 | 252.9 | 15.57 s |
+Baseline/Critical 吞吐分别约为 **158.16 / 157.54 tok/s**，没有可宣称的收益。原因是一次 8K request
+preemption 会释放约 512 pages，足以立即解除该单波 8192+256 workload 的压力。验证真实 Level 3
+收益需要持续到达/open-loop 压力或更长 decode；本轮没有降低生产阈值来制造正结果。
 
-驱逐预算 2,048 token、recent window 32，单序列常驻从 528 块降到 129 块（预算 128 块加一个
-未封闭尾块）。关驱逐时 KV 在并发 8 打满，此后并行 seq 数钉死在 8，多出的请求只能排队，吞吐
-在 169 tok/s 封顶而 TTFT p99 一路涨到 27.3 s；开驱逐后并发 20 时 20 条仍全部常驻、KV 利用率
-只有 0.68，本轮阶梯没有扫到新的饱和点。并发 20 上吞吐 +56%、TTFT p99 −43%。
+### 5.3 质量与历史结果边界
 
-两点必须分开读：
-
-- 同并发 8 的 TPOT 从 43.9 ms 降到 34.1 ms，此时两档并行度相同，收益来自 attention 读长度
-  从 8,448 token 缩到约 2,100；并发 12 以上 TPOT 回升是并行度从 8 涨到 20 的结果，不是驱逐
-  让单个 decode token 更贵。
-- 全程 `preemptions = 0`。该调度器的 KV 饱和表现为入场阻塞——`can_allocate` 直接拒绝装不下的
-  新序列，代价转成排队 TTFT，而不是抢占后重算。用抢占或重算 token 计数衡量驱逐收益，在这条
-  workload 上测不到任何东西。
-
-在这个固定输出长度（256 token）的 serving workload 中，`oldest` 与 `score` 每格的
-`evicted_blocks` 完全相同（1,596 / 3,192 / 4,788 / 6,384 / 7,980）：驱逐**数量**由预算决定，
-策略只决定驱逐**哪一块**。这个结论不外推到会因策略改变生成长度的质量 workload。
-
-### 5.3 驱逐的精度代价与策略差异
-
-GSM8K 全量 1,319 题，W8A8 + INT8 KV，eager，seed 0，同一批次。GSM8K 单条序列约 1,200 token，
-用 §5.2 的 2,048 预算一次都不会触发驱逐，因此按**保留比例**而非绝对预算对齐：预算 256 token、
-recent window 8，保留约 20%，与 §5.2 的 129/528 = 24% 同量级。
-
-| 档 | exact match | 逐出块 | 回收块 | 撞 `max_tokens` 的题数 |
-|---|---:|---:|---:|---:|
-| 关驱逐 | 88.9% | — | — | 0 |
-| Oldest（滑动窗口） | 2.2% | 84,099 | 76,811 | 569 |
-| Score（融合打分） | 67.7% | 82,193 | 77,882 | 456 |
-
-两档的累计驱逐/回收块数不同，是因为保留策略改变了生成长度：滑动窗口在解码期把题干本身滑出
-保留窗，模型失去问题后更多请求持续生成到上限（1,319 题中 569 题撞 `max_tokens`），准确率塌到
-2.2%；按注意力累计分数保留则守住 67.7%。因此这张质量表不能据累计块数宣称两种策略系统层等价；
-只有在 §5.2 的固定输出长度 workload 中，驱逐数量才由预算单独决定。
-
-同时，驱逐不是无损的：即使用打分策略，20% 保留率仍比不驱逐低 21.2 个百分点。
-
-边界：GSM8K 的上下文全部相关且题干位于 prompt 末尾，对驱逐是较苛刻的形状；8K 长文档场景的
-真实精度代价没有测，不能用这张表外推。三档为单次运行，未做重复；关驱逐档的 88.9% 与 §6 历史
-表中同配置的 89.2%（Triton backend、CUDA graph）相差 0.3 个百分点，作为跨轮一致性的旁证。
+本轮没有形成可报告的 long-context quality-loss 样本。旧的固定预算、Oldest 对照、GSM8K quality
+表、needle retention 表和“并发 29 / 吞吐 +56%”均来自已移除的 post-step 固定预算实现，只保留在
+历史产物中，不得用于描述当前生产行为或推断当前质量/性能。
 
 ## 6. Prefix Cache 替换策略
 
@@ -775,13 +743,15 @@ per-token-head KV + CUDA Graph、TP=1、block size 16、关 PagedEviction、关�
 **作者参照层**（`tests/helpers/prefix_arc_reference.py`）：把作者的 evictor 与 allocator 接线
 原样喂同一条事件流，用于逐事件对拍。它判的是「移植是否等价」，不产出任何性能数字。
 
-判定量一律取**捕获率差**（候选 − 基线，单位是可复用上界的百分点），不取丢失量相对降幅：
-后者在基线零损失时是 0/0，而「LRU 满分、ARC 让出一截」正是最需要看清的一档，用相对降幅会把
-整格丢掉。两者等价于同一分子除以不同分母（`capture_delta == (lost_b − lost_c) / oracle`）。
+判定量取**复用捕获率**差（候选 − 基线，字段 `reuse_capture_ratio`，单位是可复用上界的百分点）。
+它表示「无限缓存下本可复用的 token，有多少被实际缓存保住」，在「LRU 满分、ARC 让出一截」时
+仍有定义。W8A8 + INT8 KV、CUDA、`explicit_scan`/2× 单格校验中，legacy / LRU / ARC 的
+`reuse_capture_ratio` 为 0.0% / 50.0% / 100.0%；结果与 manifest 在
+`data/quality-eval-local/prefix-explicit-scan-p2-ratio-schema.json`。这是字段与配对语义的单格
+验证，不替代 §6.4 的跨 topology 矩阵结论。
 
 ```
-LostReuseTokens = Σ (OracleReuse - ActualHit)     # 因淘汰导致的重复 prefill
-EvictionPolicy → LostReuseTokens → 实测 prefill token → TTFT
+EvictionPolicy → ReuseCapture → 实测 prefill tok/req → TTFT
 ```
 
 ### 6.2 ARC 按论文作者实现移植
@@ -804,7 +774,12 @@ EvictionPolicy → LostReuseTokens → 实测 prefill token → TTFT
 **等价性证据**：同一条随机事件流（10 块池、25 个内容哈希、500 步、seed 1–5）喂给作者参照与
 本项目队列，**每一步**比较空闲块计数、`p`、T1/T2 的逻辑 recency 序、active 归属、B1/B2 顺序，
 五个 seed × 500 步逐字段相同（`test_project_arc_matches_the_author_step_by_step`）。对拍用的
-allocator 两侧逐字相同，因此差异只可能来自策略。
+allocator 两侧逐字相同，因此它证明的是 policy 层等价，不自动覆盖生产 `BlockManager` 接线。
+
+并发相同前缀的生产接线已补一条额外安全适配：同批请求在 KV 发布前都会 miss，各自需要临时块；
+`hash_blocks` 发布时把重复内容合并到先发布的 canonical block，临时块以纯空块回收。ARC 同时强制
+B1/B2 的内容身份互斥，避免同 hash 多副本产生方向相反的两次学习。该修复有 CPU 生命周期用例；
+§6.5 已重跑 batch=1 GPU 主实验，但并发同前缀路径仍没有专门的 GPU 压测。
 
 **仍未对齐的一处**：作者的 `last_accessed` 由 scheduler 每步刷新，本项目取
 `Sequence.cache_access_time`（请求到达时刻）。改成 per-step 刷新要动 scheduler，超出本轮范围，
@@ -839,8 +814,8 @@ pressure ≤ 2 的三个 workload 上 `legacy` 与 `lru` **都是 100% 捕获、
 CPU 机制层复现不出这个差异——`hold_jitter=0` 时两档逐格精确相等（见 §6.1）。真实引擎里请求的
 持有时长本就不齐，差异因此更大。**这一档只能以 GPU 数据为准，CPU 层不构成证据。**
 
-高压端的补充证据：§6.5 的 QuALITY（压力 32.8×）实测 `legacy → lru` 捕获率差仅 **+0.1 个百分
-点**，判为无实质差异。**纯空块优先在高压端带不来什么**——池子早就没有纯空块了。
+修复前的 QuALITY 历史运行曾观察到 `legacy → lru` 捕获率差仅 +0.1 个百分点；当前 §6.5
+主实验不再包含 legacy，因此该数字只用于解释历史默认值迁移，不作为当前性能证据。
 
 ### 6.4 lru → arc：CPU 全矩阵（移植后重算）
 
@@ -888,63 +863,56 @@ session/2× 一个**，同时主场变强。
 低压下长期为假，victim 被路由进 T2——已经证明会被复用的那个分区。把在用块计进 `n1` 之后，
 scan/2× 与 shift/2× 的自适应根本不再启动（B1、B2 命中都是 0），让步随之消失。
 
-准确的说法是：**低压让步的成因是单向自适应**（B1 有命中而 B2 恒为 0，`target_t1` 只能单调
-增长），而移植前的实现因为缺 active 记账，把本来不该启动自适应的格也拖了进去。这条相关性
-已钉进用例，阈值被顶破就必须重新解释。
+准确的说法是：**低压让步伴随 B1 主导的偏单向自适应**。当前 `session`/2× 重测中 B1 命中
+中位数 222.5、B2 中位数 0；8/10 topology 的 B2 为 0，另两条分别为 9 和 93，不能再表述成
+“B2 恒为 0”。移植前的实现因为缺 active 记账，把更多本不该启动自适应的格拖了进去。
 
 同时被推翻的还有「`explicit_scan` 的收益来自双向 ghost 反馈」：移植后该格 ARC 全捕获而 LRU
 只捕获一半，**B1、B2 命中都是 0、`target_t1` 全程为 0**——收益纯粹来自 T1/T2 分区本身。
 
-ARC 因此仍是显式 opt-in，默认仍是 `lru`：它在 session/2× 上仍有 10/10 的退化。
+ARC 现为默认策略，`lru` 保留为显式 recency 基线；session/2× 上仍有 10/10 的退化，使用该类 workload 时应显式选择 `lru` 并单独评估。
 
-### 6.5 论文方法 + 本机条件：QuALITY（Figure 3）
+### 6.5 论文 workload + 本机条件：QuALITY（Figure 3，部分复现）
 
-按论文的实验结构跑，硬件与模型换成本机——**不与论文数字并列**。照做的是：QuALITY v1.0.1
-HTML-stripped 语料、`doc + " " + question` 模板、每窗口 512 请求、Zipf exponent 1.0、每窗口
-原地重排文档热度、离线 batch=1、每请求输出 1 token、请求级 mean TTFT 为主延迟量。
+按论文的 QuALITY workload 与驱动跑，硬件与模型换成本机——**不与论文数字并列**。照做的是：
+QuALITY v1.0.1 HTML-stripped 语料、`doc + " " + question` 模板、每窗口 512 请求、Zipf
+exponent 1.0、每窗口原地重排文档热度、离线 batch=1、每请求输出 1 token、请求级 mean TTFT
+为主延迟量。
+
+本次主实验只比较 `lru/arc`，**没有论文用于隔离固定分区与自适应的 DBL 对照**；主命中指标
+也是 oracle capture，不是论文的 block-query hit rate。因此本节只算 QuALITY 单 workload 的
+项目侧对照，不算完整论文方法复现。
 
 **3,072 条 = 论文原规模（6 窗口 × 512），未缩减。** 运行身份：`max_model_len=12288`
 （24 条 prompt 超 8,192，最长 8,458；按「提上限而不是截断」处理）、`gpu_memory_utilization=0.9`。
-实测 KV 池 **4,084 块 = 65,344 token**，工作集 **133,769 块**，**压力 32.8×**——长文档 workload
-在本机天然落在论文容量轴的高压端。三档均 **抢占 0、prefill 恒等式残差 0**。
+两轮实测 KV 池 **4,147–4,148 块 = 66,352–66,368 token**，工作集 **133,769 块**，**压力
+32.25–32.26×**——长文档 workload 在本机天然落在论文容量轴的高压端。两档策略在两轮中均
+**抢占 0、prefill 恒等式残差 0**，同轮共享 token fingerprint 与物理 KV 容量。
 
-| 策略 | 捕获率 | 丢失 token | 实测 prefill | mean TTFT | p50 TTFT |
-|---|---:|---:|---:|---:|---:|
-| legacy | 33.479% | 10,549,360 | 12,713,670 | 0.4168 s | 0.3345 s |
-| lru | 33.536% | 10,540,320 | 12,704,630 | 0.4203 s | 0.3349 s |
-| arc | **36.795%** | **10,023,504** | **12,187,814** | 0.5022 s | **0.2849 s** |
+| 策略 | 可复用前缀捕获率 ↑ | 实测 prefill tok/req ↓ | mean TTFT ↓ | p50 TTFT ↓ |
+|---|---:|---:|---:|---:|
+| LRU | 33.84%–33.85% | 4,119.5–4,119.8 | 313.55–313.63 ms | 307.77–308.49 ms |
+| ARC | 37.67%–37.70% | 3,920.8–3,922.2 | 301.34–302.51 ms | 243.95–246.01 ms |
+| ARC vs LRU | **+3.83–3.85 pp** | **−4.79%–−4.82%** | **−3.55%–−3.90%** | **−20.25%–−20.74%** |
 
-`lru → arc`：捕获率差 **+3.3 个百分点**，丢失量 −4.9%，实测 prefill −4.1%，判词**稳定获益**。
+捕获率指「无限缓存参考中本可复用的 token，有多少被实际缓存捕获」。
 
-AB（legacy→lru→arc）与 BA（arc→lru→legacy）两轮，**机制量逐位相同**——捕获率、丢失 token、
-实测 prefill 三项在两种执行顺序下完全一致。
+`lru → arc`：两轮内部配对的捕获率差均约 **+3.8 个百分点**，实测 prefill tok/req 均
+约 −4.8%，mean 与 p50 TTFT 也同向下降。它支持在该目标负载中默认使用 ARC，但不是跨
+workload / 压力的稳定获益判定。
 
-**一条被推翻的旧结论**：先前报告称「要看到 TTFT 收益需要系统接近饱和 / 有排队可缩短」。
-**这条不成立。** 本实验 batch=1、每请求输出 1 token、批与批不重叠，**完全没有排队**，而
-p50 TTFT 仍随 prefill 减少而下降：LRU 的中位 prefill 4,653 token、ARC 4,047 token（−13%），
-对应 p50 TTFT 0.3349 → 0.2849 s（−15%）。真正的变量是**每请求省下的 prefill 绝对量**，
-不是系统是否饱和。
+AB（LRU→ARC）与 BA（ARC→LRU）两轮结果方向一致。两轮物理容量相差 1 块，capture、
+prefill 与延迟均按各自轮内配对报告范围，不把它们伪装成完全相同。
 
-### 6.6 未解项：mean TTFT 的离群机制
+本实验 batch=1、每请求输出 1 token、批与批不重叠，**完全没有排队**；TTFT 改善来自减少
+实际 prefill，而不是缩短 queueing。prefill 减少不保证 TTFT 按比例变化，固定开销、缓存命中
+后的 attention 和执行路径仍会影响延迟。
 
-ARC 的 mean TTFT（0.5022 s）比 LRU（0.4203 s）差 19%，但 p50 最好、实测 prefill 更少。差异
-全部来自 87 条 >1.2 s 的离群请求（LRU 48 条、legacy 44 条），占 ARC 总 TTFT 的 39.6%。
+### 6.6 修复后重测：旧 mean TTFT 离群未复现
 
-**成因未查明。** 四个假设都实测否掉了：
-
-| 假设 | 证伪方式 | 结果 |
-|---|---|---|
-| ARC 的主机侧策略开销 | 用真实 QuALITY token 流跑 `BlockManager`（纯 CPU） | ARC 单请求最慢 **4.4 ms**；GPU 侧离群值是 **14,000 ms**，占比 0.03% |
-| ARC 的堆退化 | 合成高 churn 微基准（池 4,084、30 万次） | ARC 每次 **2.0 µs**、LRU 7.4 µs，ARC 反而快 3.7 倍；堆峰值 4,133 无堆积 |
-| autotune 缓存按执行顺序共享 | BA 反序重复 | 离群数与位次**无关**：44/44、48/48、87/87 |
-| prefill 长度的二次代价 | 逐请求 M 分布 | ARC 的 ΣM² 比 legacy **少 4.5%**，线性与二次口径都更少工作量 |
-
-补充否证：离群值与缓存长度无一致关系——legacy 的离群请求缓存更多，ARC 的更少，方向相反。
-
-去掉离群值后 **ARC 最快**：0.3124 s，对 LRU 0.3224、legacy 0.3237。
-
-**因此不给出「ARC 的 mean TTFT 更好或更差」的定量结论。** 论文的主延迟口径是请求级 mean
-TTFT，而该口径在本技术栈上被一个未查明的离群机制支配。两个数都如实报出，不挑其中一个。
+修复前产物曾出现 mean TTFT 与 p50 方向相反，并由 >1.2 s 的离群请求支配；其成因没有得到
+确认。本次当前工作树的 AB/BA 两轮中没有 >1.2 s 请求，ARC 的 mean 与 p50 TTFT 都优于 LRU。
+因此当前性能结论使用 §6.5 的新结果；旧离群现象只作为历史测量异常保留，不再代表当前实现。
 
 ### 6.7 移植前实现的历史结果（不描述当前代码）
 
@@ -963,10 +931,10 @@ TTFT，而该口径在本技术栈上被一个未查明的离群机制支配。�
 - §6.4 的 CPU 矩阵每格 10 个独立访问拓扑，区间是**跨形状**的敏感度，不是置信区间——CPU 重放
   确定性，同一条 trace 重跑逐字节一致。单家族 workload（session / structural / explicit_scan）
   没有组顺序可打乱，其形状差异来自逐组参数抖动；
-- §6.5 的 QuALITY 是**单格**：一套 workload、一个压力点（32.8×）、AB/BA 两轮。机制量有两轮
-  一致性支撑，延迟量带着 §6.6 的未解项；
+- §6.5 的 QuALITY 是**单格**：一套 workload、一个压力区间（32.25–32.26×）、AB/BA 两轮。
+  两轮 capture、prefill 与 TTFT 方向一致；区间表示两次执行顺序结果，不是置信区间；
 - ARC 把 capacity `c` 取作物理块总数，其前提是淘汰时刻绝大多数块都在缓存里。QuALITY 实测淘汰
-  时刻在用块均值约 200 块 / 峰值 528 块，相对 4,084 块的池只占 5%–13%，**前提在该格成立**；
+  时刻 active 块远少于 4,147–4,148 块的物理池，**前提在该格成立**；
   active KV 更深的部署下必须重新验证，不能外推。
 
 **未测，本轮空缺：**
@@ -978,9 +946,8 @@ TTFT，而该口径在本技术栈上被一个未查明的离群机制支配。�
   warmup 6,083），CPU 全量重放（43,058 条）也未做。附带确认一处独立于本机硬件的复现缺口：
   Trace A 有 16 条请求超过 40,960 token 的模型位置上限，即便按作者 `Qwen14B_wild` 的
   `max_model_len=25000` 也有 36 条装不下，**作者那一轮同样不可能跑完整条 trace**；
-- **论文 Figure 6（batch 轴）、Figure 7（分区时间序列）未做**。QuALITY 的 `policy_stats`
-  终值已随结果落盘（`target_t1=19`、T1 488 / T2 3,595、B1 3,596 / B2 489、B1 命中 53,185 /
-  B2 命中 31,859），但没有时间序列；
+- **论文 Figure 6（batch 轴）、Figure 7（分区时间序列）未做**。QuALITY 结果带有策略终态，
+  但没有时间序列；
 - **移植后的 ARC 未在 `explicit_scan` / pressure 2 的 GPU 格复测**（§6.7）；
 - **CPU 矩阵判为退化的格未上真机**，「ARC 在 session/2× 这类格上在 4B 真机会退化多少」未测；
 - **小规模真实 KV/logits 数值对照未做**。当前 GPU 证据只证明记账自洽（prefill 恒等式、抢占
@@ -1027,15 +994,14 @@ TTFT，而该口径在本技术栈上被一个未查明的离群机制支配。�
   1..<2、2 req/s 达成率 96.9% 对 96.9%。长请求的"最大抢占/最大重算 token"两列是沿阶梯累积的
   峰值，本轮阶梯只扫到并发 12，与扫得更高的历史运行不可直接比；
 - §4.2 的 kernel 表整表为修复前数据，不与 §4.1 并列；
-- §5.2 的 8K 阶梯每格只跑 1 次，个位数百分比差异按噪声读取；开驱逐档在本轮最高并发 20 仍未
-  饱和，其新的饱和点没有测；
-- §5.2 与 §5.3 是两套驱逐参数（2,048/窗口 32 对 256/窗口 8），只有保留比例可比，绝对预算不可
-  横向拼读；§5.3 用 GSM8K 作长上下文代价的代用测试，长文档场景未测；
-- 驱逐与 CUDA graph decode 的组合没有测试覆盖，本报告全部驱逐数据在 eager 下取得；
+- §5.2 的 8K 主实验只覆盖单波闭环 workload，尚未验证持续到达/open-loop 压力或更长 decode；
+- 当前实现没有可报告的 long-context quality-loss 样本，不能用旧固定预算实现的 GSM8K 或 needle
+  结果替代；
+- 驱逐与 CUDA graph decode 的组合没有测试覆盖；当前 8K 结论在 eager 下取得；
 - §6 的原始 JSON 与 manifest 在本地 `data/prefix_cache/`（按 `.gitignore` 不入库）。
   **移植后**（§6.2 起）的产物：CPU 全矩阵 `cpu_matrix_p4.json`、用于分离模拟器效应的
-  「旧算法 + 新模拟器」对照 `cpu_matrix_p4_oldarc.json`、QuALITY 的 AB/BA 两轮
-  `paper_reproduction/paper_quality{,_ba}.json`。
+  「旧算法 + 新模拟器」对照 `cpu_matrix_p4_oldarc.json`、QuALITY 的当前 AB/BA 两轮
+  `paper_reproduction/paper_quality_stable_{ab,ba}.json`。
   **移植前**（§6.3、§6.7）的产物：`cpu_matrix.json`、4B 三次配对 `phase5_4b_run{1,2,3}.json`、
   探路运行 `scout_4b_lru.json`、Qwen3-0.6B 27 格扫描 `gate2_arc_qwen3_0.6b.json`。后者的
   scan/2× 一格三档策略 KV 容量分别为 1,589 / 1,584 / 2,099 块，跑的不是同一条 trace，
