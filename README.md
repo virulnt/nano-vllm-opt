@@ -6,7 +6,7 @@
 
 核心贡献：
 
-1. 量化推理链路：打通 INT8/FP8 W8A8 与 per-token-per-KV-head 8-bit KV Cache；开环请求压测中，以 99% 请求满足 TTFT≤500 ms、平均 TPOT≤30 ms 为服务目标，最高稳定到达率由 FP16 基线的 1 req/s 提升至 INT8 W8A8 的 6 req/s，叠加 INT8 KV 后达到 10 req/s；C-Eval 与 GSM8K 未观察到显著量化精度退化。
+1. 量化推理链路：打通 INT8/FP8 W8A8 与 per-token-per-KV-head 8-bit KV Cache；开环请求压测中，以 99% 请求满足 TTFT≤500 ms、平均 TPOT≤30 ms 为服务目标，最高稳定到达率由 FP16 基线的 1 req/s 提升至 INT8 W8A8 的 6 req/s，叠加 INT8 KV 后达到 10 req/s；固定 WikiText-2 raw PPL 作为日常量化质量观测门禁，C-Eval/GSM8K 保留为按需 task validation。
 2. CUDA 算子融合：为 RMSNorm、SiLU 实现 per-token 动态量化融合算子，避免中间激活写回与回读；并将 KV 反量化融合进 Attention 计算路径，相比先反量化再计算的两阶段路径延迟由 3.11 ms 降至 1.26 ms，同时在 16K 上下文、batch=8 下避免物化约 512 MiB FP16 KV 中间张量。
 3. 三级 KV 风险驱逐：以真实 KV pool utilization 和近期 preemption 作为 CRITICAL 门槛；仅在严重压力下按 V/K page-mean score 回收一个独占页，避免把有损 reclaim 当成常规压缩。当前 8K 单波实验未达到默认门槛，尚无可宣称吞吐或长上下文质量收益。
 
@@ -82,9 +82,44 @@ uv run python tests/benchmarks/run_paper_experiments.py --workload quality --win
 uv run python tests/benchmarks/run_paper_experiments.py --workload quality --windows 6 --policies arc,lru --batch-size 1 --output-tokens 1 --tag stable_ba
 ```
 
-### 完整质量评测
+### 日常 PPL 质量门禁
 
-完整 C-Eval（1,346 题）与 GSM8K（1,319 题），CUDA Graph，seed 0：
+固定 WikiText-2 raw test（299,078 tokenizer tokens）的 teacher-forced、cache-aware PPL 是日常
+量化质量观测入口。协议使用 `context_length=2048`、`stride=512`、`cache_chunk_size=256`、eager，
+不加 BOS/chat template、不生成文本；所有 PPL 以全局 token-weighted NLL 聚合。RTX 4070 SUPER
+12 GB 的完整四配置结果如下，`Δmean NLL` 只与表中指定 reference 配对：
+
+| 配置 | mean NLL | PPL | reference | Δmean NLL |
+|---|---:|---:|---|---:|
+| FP16 权重 + FP16 KV | 2.428460 | 11.341404 | — | — |
+| W8A8 权重 + FP16 KV | 2.423051 | 11.280226 | FP16 + FP16 KV | −0.005409 |
+| W8A8 权重 + INT8 KV | 2.424764 | 11.299559 | W8A8 + FP16 KV | +0.001712 |
+| W8A8 权重 + FP8 KV | 2.425828 | 11.311589 | W8A8 + FP16 KV | +0.002776 |
+
+FP16 重跑的 `Δmean NLL=0.000000`。64K-token regression profile 保留了三种 W8A8 KV 配置的
+排序（FP16 KV < INT8 KV < FP8 KV）；16K profile 未保留该排序，不能用于日常回归。当前仅报告
+指标，不设阻断阈值。原始 JSON 与 manifest 位于本地 ignored 的 `data/ppl/`。
+
+复现一格：
+
+```bash
+uv run python tests/benchmarks/ppl_eval.py \
+  --model "$HOME/huggingface/w8a8-community/llmc-a0.8" \
+  --quantization w8a8 \
+  --kvcache-dtype int8_per_token_head \
+  --mode cache_aware \
+  --context-length 2048 --stride 512 --cache-chunk-size 256 \
+  --reference-json data/ppl/w8a8-fp16-cache-aware-full.json \
+  --json data/ppl/w8a8-int8-cache-aware-full.json
+```
+
+PPL 评价 next-token distribution，不能换算为 task accuracy，也不是 active eviction 质量证据；
+后者仍由 `tests/benchmarks/eviction_retention.py` 的 scheduler-driven retention workload 验证。
+
+### 按需 task validation（历史）
+
+完整 C-Eval（1,346 题）与 GSM8K（1,319 题）的历史 CUDA Graph、seed 0 结果保留用于按需 task
+validation，而不再是日常量化门禁：
 
 | 配置 | C-Eval macro acc | GSM8K EM |
 |---|---:|---:|
