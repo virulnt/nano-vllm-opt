@@ -9,7 +9,7 @@ import sys
 
 @dataclasses.dataclass
 class WorkerRequest:
-    operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell" | "goodput_cell"
+    operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell"
     #                | "prefix_cache_capacity" | "prefix_cache_group" | "paper_cell_group"
     #                | "quality_eval" | "retention_cell" | "ppl_eval"
     model_path: str
@@ -68,10 +68,6 @@ def worker_main(req_path: str, res_path: str) -> None:
         from tests.benchmarks.bench_serving import op_serving_cell
 
         result = op_serving_cell(req)
-    elif req.operation == "goodput_cell":
-        from tests.benchmarks.bench_goodput import op_goodput_cell
-
-        result = op_goodput_cell(req)
     elif req.operation == "prefix_cache_capacity":
         from tests.benchmarks.bench_prefix_cache import op_prefix_cache_capacity
 

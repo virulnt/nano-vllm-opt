@@ -20,7 +20,7 @@ eviction 有损且改变有效 context，会让 prefix miss 与 KV 删除无法�
 禁用该序列的 EAGLE-3 投机（`scheduler.py`），命中率一变就会连带改变投机吞吐。
 
 每个 (workload, pressure) 单起一个进程，进程内轮转全部 policy。分进程的理由与
-`bench_serving` / `bench_goodput` 相同（全局 process group、固定 shm）；**同一格的各
+唯一 serving benchmark 相同（全局 process group、固定 shm）；**同一格的各
 policy 必须同进程**则是另一回事：`num_kvcache_blocks` 随实测显存漂移，分进程会让同一
 标称 pressure 的两档策略跑到不同的 trace 与不同的 oracle。详见 `op_prefix_cache_group`。
 
@@ -38,6 +38,7 @@ import statistics
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,18 +48,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.benchmarks.bench_goodput import (
-    _MAX_ADMISSION_DELAY_STEPS,
-    slo_attainment,
-    steady_records,
-    ttft_trend_ratio,
-)
-from tests.benchmarks.bench_serving import (
+from tests.benchmarks.serving_common import (
     _CELL_ERRORS,
     _DEFAULT_MAX_NUM_BATCHED_TOKENS,
     _DEFAULT_MAX_NUM_SEQS,
-    _DEFAULT_SLO_TPOT_MS,
-    _DEFAULT_SLO_TTFT_MS,
     _cell,
     _ServingProbe,
     _worker_failure_status,
@@ -81,9 +74,24 @@ DEFAULT_PRESSURES = (0.5, 1.0, 2.0, 4.0)
 # preemption 判废阈值：开环里偶发一两次抢占不致命，但成规模就说明这一格测的是
 # active memory pressure 而不是 prefix replacement。
 _MAX_PREEMPTION_RATIO = 0.02
+# 驱动自身跟不上时的判废阈值：最大入场延迟相对**单步最长墙钟**的倍数。不拿「到达
+# 间隔」做分母：迭代级调度下请求本来就只能在 scheduler 迭代边界入场，单步耗时较长
+# 的系统在高 pressure 档必然出现同量级的入场延迟——那是被测系统的性质，不是驱动
+# 的缺陷。真正的驱动缺陷表现为延迟显著超过单步时长，取 2 倍作阈值。
+_MAX_ADMISSION_DELAY_STEPS = 2.0
 
 
 # --- 纯函数 --------------------------------------------------------------------
+
+
+def steady_records(records: Sequence[Mapping[str, Any]], *, warmup_requests: int) -> list[Mapping[str, Any]]:
+    """按到达顺序裁掉爬坡窗口，只留稳态样本，供 TTFT/TPOT 报告使用。
+
+    按**到达顺序**裁而不是按完成顺序：完成顺序已经被延迟本身污染，用它裁会优先
+    裁掉快的那些，把结论往坏的方向偏。
+    """
+    ordered = sorted(records, key=lambda record: record.get("arrival_offset_s", 0.0))
+    return ordered[warmup_requests:]
 
 
 def hit_capture(actual_hits: Sequence[int], oracle_hits: Sequence[int]) -> dict[str, Any]:
@@ -137,7 +145,7 @@ def cell_is_valid(row: Mapping[str, Any]) -> tuple[bool, str]:
 
     三种失效：抢占把实验变成 active KV 压力测量；oracle 与引擎语义脱节；驱动线程
     跟不上设定的到达密度——最后一种在高 pressure 档尤其要命，因为到达被拖慢等于
-    **实际压力低于标称值**，会把捕获率读高。判据沿用 `bench_goodput.load_is_valid`
+    **实际压力低于标称值**，会把捕获率读高。判据与 serving 的 step-boundary
     的口径：等一个 step 边界是迭代级调度的固有行为，超过单步最长墙钟数倍才算失效。
     """
     if row.get("status") != "ok":
@@ -427,6 +435,139 @@ def op_prefix_cache_capacity(req) -> dict:
     }
 
 
+@dataclass(slots=True)
+class _OpenLoopTrace:
+    """一轮按到达时刻表加压的 step 循环观测，只服务本文件的 trace 重放。
+
+    prefix cache 评测按手工构造的 trace（`prefix_trace.build_trace`）驱动，不是
+    `serving_runner` 的 duration 驱动泊松到达；两者的到达生成语义不同，因此不复用
+    `serving_runner.run_open_loop_session`（其 warmup/measurement/drain 阶段划分与
+    request-record schema 是为新 serving SLO 协议设计的，这里不需要也不应该引入）。
+    它保留在此处是因为 prefix trace 的 arrival 与新 serving 的泊松 duration 协议
+    不同；两条驱动不得为了复用而混淆统计语义。
+    """
+
+    seqs: list = None
+    arrival_offsets_s: list = None
+    admission_delays_s: list = None
+    wall_s: float = 0.0
+    num_steps: int = 0
+    prefill_tokens: int = 0
+    decode_tokens: int = 0
+    max_step_s: float = 0.0
+
+    def __post_init__(self):
+        if self.seqs is None:
+            self.seqs = []
+        if self.arrival_offsets_s is None:
+            self.arrival_offsets_s = []
+        if self.admission_delays_s is None:
+            self.admission_delays_s = []
+
+    def request_records(self) -> list[dict]:
+        return [
+            {
+                "seq_id": s.seq_id,
+                "arrival_offset_s": arrival,
+                "admission_delay_s": delay,
+                "ttft_s": s.ttft_s,
+                "diagnostic_interval_mean_s": s.diagnostic_interval_mean_s,
+                "num_output_tokens": s.num_output_tokens,
+                "num_cached_tokens": s.num_cached_tokens,
+                "finish_reason": s.finish_reason,
+                "end_offset_s": s.end_offset_s,
+            }
+            for s, arrival, delay in zip(self.seqs, self.arrival_offsets_s, self.admission_delays_s)
+        ]
+
+
+def _run_open_loop_trace(engine, prompts, sampling_params, arrival_offsets_s, *, clock=None, sleep=None, probe_out=None):
+    """按给定到达时刻表提交请求并驱动 step 循环，返回逐请求观测。
+
+    TTFT 的起点是**计划到达时刻**而不是实际 `add_request` 时刻，理由与
+    `serving_runner.run_open_loop_session` 相同：驱动线程与 `engine.step()` 在同一
+    线程里，落在某一步执行期间的到达只能等该步结束才被接纳，这段入场排队属于
+    被测系统，必须留在 TTFT 里。
+    """
+    from time import perf_counter
+
+    from tests.benchmarks.steploop import SeqRecorder, _PrefixHitProbe, _submit_one
+
+    if clock is None:
+        clock = perf_counter
+    if not isinstance(sampling_params, list):
+        sampling_params = [sampling_params] * len(prompts)
+    if len(sampling_params) != len(prompts) or len(arrival_offsets_s) != len(prompts):
+        raise ValueError("prompts、sampling_params 与 arrival_offsets_s 长度必须一致")
+    if sleep is None:
+        from time import sleep as _sleep
+
+        sleep = _sleep
+
+    schedule = sorted(zip(arrival_offsets_s, range(len(prompts))))
+    start = clock()
+    recorders: list[SeqRecorder] = []
+    by_id: dict[int, SeqRecorder] = {}
+    arrivals: list[float] = []
+    delays: list[float] = []
+    pending = 0
+    num_steps = 0
+    max_step_s = 0.0
+    total_prefill_tokens = 0
+    total_decode_tokens = 0
+
+    with _PrefixHitProbe(engine) as probe:
+        if probe_out is not None:
+            probe_out.append(probe)
+        while pending < len(schedule) or not engine.is_finished():
+            now = clock() - start
+            while pending < len(schedule) and schedule[pending][0] <= now:
+                offset, index = schedule[pending]
+                recorder = _submit_one(engine, prompts[index], sampling_params[index], clock)
+                recorder.submit_t = start + offset
+                recorder.mark_t = recorder.submit_t
+                recorders.append(recorder)
+                by_id[recorder.seq_id] = recorder
+                arrivals.append(offset)
+                delays.append(now - offset)
+                pending += 1
+            if engine.is_finished():
+                sleep(max(0.0, schedule[pending][0] - (clock() - start)))
+                continue
+            step_started = clock()
+            outputs, prefill_tokens, step_decode_tokens = engine.step()
+            now = clock()
+            num_steps += 1
+            max_step_s = max(max_step_s, now - step_started)
+            total_prefill_tokens += prefill_tokens
+            total_decode_tokens += step_decode_tokens
+            step_had_prefill = prefill_tokens > 0
+            for seq_id, delta, finish in outputs:
+                recorder = by_id.get(seq_id)
+                if recorder is None:
+                    continue
+                recorder.observe(now, len(delta), contaminated=step_had_prefill)
+                if finish is not None:
+                    recorder.finish_reason = finish
+                    recorder.end_t = now
+
+    for seq_id, hit in probe.hits.items():
+        recorder = by_id.get(seq_id)
+        if recorder is not None:
+            recorder.num_cached_tokens = hit
+
+    return _OpenLoopTrace(
+        seqs=[r.finalize(start, origin_t=start) for r in recorders],
+        arrival_offsets_s=arrivals,
+        admission_delays_s=delays,
+        wall_s=clock() - start,
+        num_steps=num_steps,
+        prefill_tokens=total_prefill_tokens,
+        decode_tokens=total_decode_tokens,
+        max_step_s=max_step_s,
+    )
+
+
 def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base, capacity, cfg, errors) -> dict:
     """在已建好的引擎上换一档替换策略，重放同一条 trace，返回一格结果。
 
@@ -439,7 +580,7 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
 
     from myvllm import SamplingParams
     from myvllm.engine.prefix_cache import make_free_block_queue
-    from tests.benchmarks.steploop import percentile, run_open_loop
+    from tests.benchmarks.steploop import percentile
 
     manager = llm.scheduler.block_manager
     manager.reset_prefix_cache()
@@ -453,7 +594,7 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         with _ServingProbe(llm) as serving_probe:
-            run = run_open_loop(llm, prompts, params, arrivals, probe_out=probes)
+            run = _run_open_loop_trace(llm, prompts, params, arrivals, probe_out=probes)
         torch.cuda.synchronize()
     except errors as e:
         return {
@@ -468,7 +609,7 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
     hit_probe = probes[0]
     records = run.request_records()
     policy_stats = manager.free_block_ids.stats()
-    # 按到达顺序对齐 oracle：run_open_loop 的 seqs 顺序即到达升序，与 requests 一致
+    # 按到达顺序对齐 oracle：_run_open_loop_trace 的 seqs 顺序即到达升序，与 requests 一致
     actual = [hit_probe.hits.get(r["seq_id"], 0) for r in records]
     # 逐家族 / 逐阶段命中：records 与 requests 同为到达升序，可按下标对齐。
     # family 是 trace 侧的构造标签，引擎看不到，只用于解释结果。
@@ -482,7 +623,11 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
 
     steady = steady_records(records, warmup_requests=int(cfg["warmup_requests"]))
     ttfts = [r["ttft_s"] for r in steady if isinstance(r.get("ttft_s"), (int, float))]
-    tpots = [r["tpot_mean_s"] for r in steady if isinstance(r.get("tpot_mean_s"), (int, float))]
+    diagnostic_intervals = [
+        r["diagnostic_interval_mean_s"]
+        for r in steady
+        if isinstance(r.get("diagnostic_interval_mean_s"), (int, float))
+    ]
     output_total = sum(r.get("num_output_tokens", 0) for r in records)
     capture = hit_capture(actual, oracle)
     cell = {
@@ -505,18 +650,16 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
         "ttft_p50_s": percentile(ttfts, 50),
         "ttft_p95_s": percentile(ttfts, 95),
         "ttft_p99_s": percentile(ttfts, 99),
-        "tpot_p50_s": percentile(tpots, 50),
-        "tpot_p99_s": percentile(tpots, 99),
+        "diagnostic_interval_p50_s": percentile(diagnostic_intervals, 50),
+        "diagnostic_interval_p99_s": percentile(diagnostic_intervals, 99),
         "max_admission_delay_s": max(run.admission_delays_s) if run.admission_delays_s else None,
         "max_step_s": run.max_step_s,
-        "ttft_trend_ratio": ttft_trend_ratio(steady),
         "hit_tokens_by_family": hits_by_family,
         "hit_tokens_by_family_by_phase": hits_by_phase,
         "policy_stats": policy_stats,
         "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
         "request_records": records,
     }
-    cell.update(slo_attainment(steady, ttft_ms=float(cfg["slo_ttft_ms"]), tpot_ms=float(cfg["slo_tpot_ms"])))
     return cell
 
 
@@ -540,7 +683,7 @@ def op_prefix_cache_group(req) -> dict:
     import torch
 
     from myvllm import LLM, SamplingParams
-    from tests.benchmarks.steploop import warmup_shapes
+    from tests.benchmarks.serving_common import warmup_shapes
 
     cfg = req.config
     policies = list(cfg["policies"])
@@ -679,8 +822,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     parser.add_argument("--enforce-eager", default="1")
-    parser.add_argument("--slo-ttft-ms", type=float, default=_DEFAULT_SLO_TTFT_MS)
-    parser.add_argument("--slo-tpot-ms", type=float, default=_DEFAULT_SLO_TPOT_MS)
     parser.add_argument("--json", default=None)
     parser.add_argument("--from-json", default=None)
     return parser
@@ -809,8 +950,6 @@ def _run_rows(args, policies, workloads, pressures) -> list[dict[str, Any]]:
                     "kvcache_block_size": capacity["kvcache_block_size"],
                     "trace_spec": _trace_spec_kwargs(args),
                     "engine_kwargs": engine_kwargs,
-                    "slo_ttft_ms": args.slo_ttft_ms,
-                    "slo_tpot_ms": args.slo_tpot_ms,
                 }
                 req = WorkerRequest(
                     "prefix_cache_group", args.model, quantization, cfg, kvcache_dtype=args.kvcache_dtype

@@ -1,14 +1,9 @@
 # nano-vllm-opt 优化报告
 
 > **结论：** 本项目在 RTX 4070 SUPER 12 GB 上围绕 Qwen3-4B 完成 W8A8 推理、
-> scale-only INT8/FP8 KV Cache、融合 paged attention 与页级 KV 驱逐。W8A8 在实测的两条
-> workload 上都是净赢（SLO 并发上限 8→21 与 3→7，开环 sustainable offered-rate 至少 3×）；8-bit KV 的**并发
-> 上限**收益只在开环压测下兑现（sustainable offered-rate 6..<8 → 11..<12 req/s，靠消掉 W8A8 在阵发下的抢占），
-> 闭环两条 workload 的 SLO 上限只与 W8A8 持平——那里的约束是单步 token 预算和预填充延迟，
-> 不是 KV 容量；但闭环的**吞吐**是动的，同一上限并发下 INT8 KV 反超 W8A8（短 1,347.7 对
-> 1,163.7、长 293.5 对 232.6 tok/s）。**同一份代码在不同压测方式、不同指标上给出不同结论，
-> 这本身就是结果的一部分。** 不能把容量倍数直接当作 serving 收益，也不能只报一个指标。
-> 这些数字都建立在 §4.1–§4.5 的 kernel 修复之上：§4.1 修复前 8-bit KV 在三套压测里都是净损。
+> scale-only INT8/FP8 KV Cache、融合 paged attention 与页级 KV 驱逐。Serving 已切换至
+> open-loop 的 request-level 协议，旧 serving 数字和由它们导出的端到端结论均已删除，待按新
+> 多-seed 协议重测。KV 容量倍数、kernel microbenchmark 与 serving 收益是不同层级，不能互换。
 > Prefix Cache 侧（§6）这一轮做的是**按论文作者的公开实现重新移植 ARC**，并用逐事件对拍
 > 证明等价（5 个 seed × 500 步逐字段相同）。移植改变了结论：CPU 全矩阵 600 次重放里，
 > 移植前的 5 个退化格只剩 1 个（session/2×），主场 `explicit_scan`/2× 从 +38.6 增强到
@@ -58,220 +53,31 @@ KV 写入时累计 V/K page score；仅在 CRITICAL 下的 allocation failure，
 table、payload 与 scale 的生命周期一致。它不是每序列固定预算或常规压缩机制；当前质量与性能证据
 边界见 §5.2–§5.3。
 
-## 3. 端到端容量与 serving
+## 3. Serving 测量协议（待重测）
 
-### 3.1 测量口径
+旧的 closed-loop 并发阶梯与有限请求 goodput 结果已随指标协议删除。本节不保留旧表、旧数字或由它们推导的端到端结论；历史证据由版本控制与实施计划保存，不能换名写入新 schema。
 
-Qwen3-4B、原生 CUDA attention、eager、`kvcache_block_size=16`、每格 2–3 次重复。所有对比
-运行固定 `max_num_batched_tokens=8192`、`max_num_seqs=64`、`gpu_memory_utilization=0.9`，
-**这两个旋钮不随并发阶梯变化**：它们同时决定启动 profiling 的批形状，而 KV 池大小由那次
-profiling 的 activation 峰值反算，让它们跟着 `--concurrency` 走会在阶梯中途换掉被测系统。
-本次运行中同一级各并发格的 KV 容量因此逐字节相同。
+### 3.1 当前契约
 
-延迟分位数由该级该格全部 wave 的逐请求样本汇合后统一计算（样本数 = 并发 × wave 数），不对
-wave 级分位数做二次聚合；抢占次数、重算 token、KV 与 token 预算的峰值占用等峰值语义指标
-跨 wave 取最大值。SLO 上限用二分补测夹到相邻整数，同时报出最低失败并发，使上限的精度由
-系统而非阶梯粗细决定。
+唯一入口是 `tests/benchmarks/bench_serving.py`。每个 `(stage, offered rate, seed)` 在独立子进程中运行连续的 engine warmup → traffic warmup → measurement → drain 会话。traffic warmup 和 measurement 从同一个泊松到达过程采样，measurement cohort 由计划到达时刻归属；drain 停止新到达，但继续追踪该 cohort 至完成或 timeout。
 
-两条 workload 各用 MLPerf Inference v5.1 Llama3.1-8B 的一档阈值口径（借阈值，不是合规
-声明）：短请求用 Interactive 档（TTFT p99 ≤ 500 ms、TPOT p99 ≤ 30 ms），长请求用 Server 档
-（2000 ms / 100 ms）。长请求不用 Interactive 档是因为 4096-token 的单次预填充本身就要
-240–520 ms，该档下没有任何配置能通过，测不出配置间差异。
+- TTFT 从计划到达到首 token 可见时刻计时；request TPOT 是同一请求首末 token 的平均间隔；E2E/TTLT 从计划到达至完成。
+- token-level ITL 只取真实交付事件的相邻时刻。同一步的多 token 记录同一可见时刻与 burst/chunk size，绝不均匀插值。
+- offered、admitted、completed、request goodput 与 output throughput 使用各自的事件计数，measurement duration 是共同分母。completed 与 output 只统计 measurement window 内的真实事件；drain 的完成仍参与 E2E 和 SLO，不混入窗口吞吐。
+- 联合 SLO 逐请求判定：短 workload（512+256）为 TTFT ≤500 ms、request TPOT ≤30 ms，长 workload（4096+256）为 2000 ms、100 ms，目标达成率为 99%。单 token 请求只判 TTFT；timeout、未首 token 与未完成请求留在分母并失败。
+- 每个 rate 保存 request records、nearest-rank p50/p95/p99、Wilson 95% interval，以及 queue、KV utilization、preemption、recomputed prefill token 与 step 时长时间序列。
 
-W8A8-FP8 权重与 FP8 KV 两档未在本口径下重测。它们的历史数字来自 `max_num_seqs=48`、
-未汇合分位数、未夹紧边界的旧运行，与下面两张表不可并列比较。
+### 3.2 结果发布门槛
 
-### 3.2 短请求（512 输入 + 256 输出，Interactive 档）
+当前没有可引用的 serving headline。quick scan 只用于定位边界；正式 confirmation 至少 3 个 seed、每个 seed 至少 100 条 measurement 请求、聚合至少 1,000 条且每 seed measurement duration 不少于 120 s。满足门槛后才报告“有限测量窗口内最高确认 SLO 通过到达率”；若未测到失败点，只能报告最高已测通过 rate，不能外推右边界。
 
-| 配置 | KV 容量 | 同负载理论驻留 seq | SLO 并发上限 | 最低失败并发 | 上限处判定 | 上限处 KV 利用率 | 该点输出吞吐 |
-|---|---:|---:|---:|---:|---|---:|---:|
-| FP16 权重 + FP16 KV | 11,056 | 14 | 8 | 9（511 ms） | `unsaturated` | 55.6% | 360.1 tok/s |
-| W8A8-INT8 权重 + FP16 KV | 36,064（3.26×） | 46 | 21 | 22（513 ms） | `token_budget_bound` | 44.7% | 1,163.7 tok/s |
-| W8A8-INT8 权重 + INT8 KV | 69,952（1.94×） | 91 | 21 | 22（514 ms） | `token_budget_bound` | 23.1% | **1,347.7 tok/s** |
-
-三行来自 §4.5 之后的同一次运行（阶梯 1,4,8,12,16,20,24 加二分补测，每格 2 次）。前两行逐格
-复现了 §4.1 之后那次：FP16 基线上限仍是 8、c=8 输出 360.1 对 359.5 tok/s；W8A8 对照线上限仍是
-21、c=21 输出 1,163.7 对 1,161.7 tok/s、TTFT p99 491.4 对 491.7 ms。**三级的 SLO 上限一格未动，
-变的是同并发下的吞吐**：INT8 KV 在上限处从 1,061.1 抬到 1,347.7 tok/s（+27%），并反超了
-W8A8 + FP16 KV。
-
-三级的上限都由 TTFT 决定，且都不是 KV 容量造成的：
-
-- FP16 基线在上限那格 KV 只用了 57.2%、token 预算 50%、零抢占，两种资源都没打满，上限
-  纯粹是预填充算力。
-- W8A8 把上限从 8 抬到 21（2.62×），与同并发下的预填充延迟比一致（c=8 时 454.4 ms 对
-  173.4 ms，2.62×）。SLO 上限在这条 workload 上就是预填充吞吐的代理量。
-- INT8 KV 与 W8A8 同为 21，两者的失败格都是 22。它的容量再涨 1.94 倍但只用掉 23.1%，在
-  这条 workload 上仍然用不上——上限被 token 预算和预填充夹住，与 KV 无关。**但解码不再是
-  代价**：c=8 输出吞吐 636.4 对 579.6 tok/s、稳态 TPOT 11.9 对 13.2 ms，c=21 是 1,347.7 对
-  1,163.7 tok/s、13.7 对 16.2 ms，两个截面上 INT8 KV 都更快。§4.1 之后那次这里还是反的
-  （c=8 输出 534.0 对 579.8 tok/s、TPOT 14.4 对 13.2 ms），扭转它的是 §4.2–§4.5。
-  §4.1 修复前这一行是上限 16、c=8 输出吞吐 481.3 tok/s、稳态 TPOT 16.0 ms。
-
-FP16 基线的 KV 墙确实存在，但落在 SLO 之外：并发 16 起 KV 占用 98.4%、出现 3 次抢占、
-重算 2,112 个 prefill token，TTFT p50 仍是 910 ms 而 p99 已到 7.7 s。这个 p50/p99 劈叉是
-汇合分位数才看得见的——按 wave 各算 p99 再取中位数会把它抹平。
-
-### 3.3 长请求（4096 输入 + 256 输出，Server 档）
-
-| 配置 | KV 容量 | 同负载理论驻留 seq | SLO 并发上限 | 最低失败并发 | 上限处判定 | 该点输出吞吐 |
-|---|---:|---:|---:|---:|---|---:|
-| FP16 权重 + FP16 KV | 13,008 | 2 | 3 | 4（9,153 ms） | `kv_and_token_budget_bound` | 86.0 tok/s |
-| W8A8-INT8 权重 + FP16 KV | 37,888 | 8 | 7 | 8（2,143 ms） | `token_budget_bound` | 232.6 tok/s |
-| W8A8-INT8 权重 + INT8 KV | 73,504 | 16 | 7 | 8（2,191 ms） | `token_budget_bound` | **293.5 tok/s** |
-
-三行来自 §4.5 之后的同一次运行（阶梯 1,2,3,4,6,7,8,10,12 加二分补测，每格 2 次）。W8A8 对照线
-逐格复现：c=7 的 TTFT p99 1,862.4 对 1,865.8 ms、输出吞吐 232.6 对 232.4 tok/s，失败格同为
-8（2,143.0 ms）。**上限仍是 3/7/7 一格未动，INT8 KV 在上限处的吞吐从 170.8 抬到
-293.5 tok/s（+72%），同样反超了 W8A8。**
-
-| 配置 | 最大同时驻留 seq | 最大抢占次数 | 最大重算 prefill token |
-|---|---:|---:|---:|
-| FP16 权重 + FP16 KV | 3 | 4 | 17,265 |
-| W8A8-INT8 权重 + FP16 KV | 9 | 1 | 4,201 |
-| W8A8-INT8 权重 + INT8 KV | 12（等于阶梯上限，未被池子挡住） | 0 | 0 |
-
-抢占与重算 token 是沿阶梯累积的峰值，其绝对值随阶梯上界变化（本轮扫到并发 12，§4.1 之后
-那轮扫得更高，故 FP16 行是 4 次/17,265 对 9 次/37,467）；可比的是同一轮内三级之间的关系。
-
-即：INT8 KV 消除了长上下文下的抢占与重预填充（17K → 0 个重算 token），SLO 上限与 W8A8 持平
-（都是 7，都被 token 预算和 TTFT 夹住）。容量差别要越过 SLO 上限才看得见：并发 12 时 W8A8 的
-KV 池打满（利用率 100%、1 次抢占、4,201 个重算 token），TTFT p99 9.41 s、输出吞吐回落到
-206.4 tok/s；同一格 INT8 KV 的 KV 利用率只有 71.0%、零抢占，TTFT p99 3.33 s、输出吞吐
-364.5 tok/s（§4.1 之后那轮同格是 252.4 tok/s）。§4.1 修复前这一行是上限 4、c=8 稳态
-TPOT 44.7 ms。
-
-### 3.4 为什么闭环定并发下 8-bit KV 等不到主场
-
-一个容易走的弯路是「把上下文再拉长就能测出 KV 收益」。在这台卡上走不通，原因不是规模不够，
-而是两个约束同比例缩放。设预填充吞吐 R、TTFT 阈值 T、prompt 长度 L、输出长度 O：
-
-```
-C_ttft = T·R / L              TTFT 允许的并发
-C_kv   = KV_cap / (L + O)     KV 池允许的并发
-
-C_ttft / C_kv = T·R·(1 + O/L) / KV_cap  ──L≫O──►  T·R / KV_cap
-```
-
-**L 被消掉了**：长 prompt 下这个比值与上下文长度无关，把 4K 换成 16K 不会改变谁先撞墙。
-代入本次实测的常数（Server 档 T=2 s；R 由 §3.2 的预填充延迟反推：W8A8 约 22–24 K tok/s、
-FP16 约 9 K tok/s）：
-
-| 配置 | C_ttft / C_kv | 含义 | 与实测是否一致 |
-|---|---:|---|---|
-| FP16 权重 + FP16 KV | 1.42 | KV 明确先撞 | 一致：上限 3，该点 KV 100.0%、1 次抢占 |
-| W8A8 + FP16 KV | 1.17 | 恰好在交叉点 | 一致：上限 7 时 KV 80.4%，下一格 91.9% |
-| W8A8 + INT8 KV | 0.60 | TTFT 领先约 40% 撞墙 | 一致：上限 7 时 KV 仅 41.4% |
-
-这是对实测常数做的算术，不是新的测量；它忽略了单步 token 预算与解码干扰，所以只解释
-"谁先撞墙"，不预测上限的具体数值。§4.1–§4.5 的 kernel 修复都没有改变这张表：式中只有预填充
-吞吐 R 与 KV 容量，两者都不受 decode 影响。INT8 KV 的预填充延迟与 W8A8 始终同档
-（§4.5 之后 c=7 是 1,908.7 对 1,862.4 ms），§4.1 只是让实测上限回到该式预期的位置（4 → 7），
-§4.2–§4.5 抬高的是同并发下的吞吐而不是上限，比值仍是 0.60。
-
-结论：**只要每个请求都付全额预填充，闭环定并发下 8-bit KV 拿不到主场**——它的上限与
-W8A8 持平而不是更高。开环（§3.5）是例外：泊松阵发会让驻留请求数超过池容量，KV 于是先于
-TTFT 饱和，容量优势在那里直接兑现。能在闭环里把两个约束分开的只有四类手段，其中只有
-第一类既接近真实 serving 又能在本硬件上复现：
-
-- **前缀复用 / 多轮对话**：共享 system prompt 与历史使预填充被摊薄，`C_ttft` 发散而 `C_kv`
-  不变。本报告的 serving 入口刻意关闭了前缀缓存（每轮清哈希元数据）以隔离容量与调度效应，
-  因此**没有覆盖这个区间**；
-- 放松 TTFT 阈值（T ≥ 4 s 时 KV 才明确先撞）——但那等于自选一个有利的阈值；
-- PD 分离，使 decode 侧不承担 TTFT（`myvllm/engine/pd_engine.py` 已实现，未接入本 benchmark）；
-- 更高的预填充吞吐/KV 容量比，即更大的 GPU 与模型。
-
-### 3.5 开环 SLO sustainable offered-rate（512+256，Interactive 档，泊松到达）
-
-上面两节是闭环定并发压测，没有"请求速率"这一维。这里用 `tests/benchmarks/bench_goodput.py`
-按泊松到达率开环加压：每格提交 160 个请求、按到达顺序裁掉前 32 个爬坡样本，逐请求判定
-TTFT ≤ 500 ms 且平均 TPOT ≤ 30 ms。顶层结论写为 SLO sustainable offered-rate：达成率仍不低于
-99% 的最高有效到达率及首个失败率组成区间；它采用 DistServe / MLPerf server 所谓 goodput 的定义，
-而每个到达率格另报 `request_goodput_req_s` 以便与 vLLM 的速率读数横比。TTFT 的
-起点是**计划到达时刻**，因此包含等待 scheduler 迭代边界的入场排队——那是迭代级调度的固有
-性质，不是测量误差。
-
-| 配置 | Sustainable offered-rate（达成率 ≥99%） | 通过格请求 goodput | 首个失败到达率的达成率 / 请求 goodput | 该点 TTFT p99 | 该点 TPOT p50 | 该点抢占 | 该点判定 |
-|---|---|---:|---:|---:|---:|---:|---|
-| FP16 权重 + FP16 KV | **1..<2 req/s** | 0.91 req/s | 2 req/s → 96.9% / 1.70 req/s | 811.6 ms | 24.0 ms | 4 | `kv_bound` |
-| W8A8-INT8 权重 + FP16 KV | **6..<8 req/s** | 4.81 req/s | 8 req/s → 93.0% / 5.35 req/s | 907.6 ms | 25.4 ms | 4 | `kv_bound` |
-| W8A8-INT8 权重 + INT8 KV | **11..<12 req/s** | 7.70 req/s | 12 req/s → 91.4% / 7.22 req/s | 713.0 ms | 22.8 ms | 0 | `unsaturated` |
-
-三行全部来自当前工作树的同一次正式运行（阶梯 1,2,3,4,6,8,9,10,11,12 req/s；每格 160 请求、
-裁掉前 32 个）。`请求 goodput` 的分母是首个稳态请求计划到达至最后一个稳态请求完成的窗口，
-故它是该有限窗口内 SLO 达标请求的实际完成速率，不能与 offered rate 或整段输出吞吐互换。
-
-完成速率的封顶随之抬高：FP16 基线约 2.26 req/s，W8A8 + FP16 KV 约 6.36 req/s，
-W8A8 + INT8 KV 约 8.14 req/s。INT8 KV 的 12 req/s 首次不达 SLO，但仍是零抢占、
-`unsaturated`；TTFT p99 为 713.0 ms，因此失败是排队尾延迟，**不是 KV**。
-
-开环揭示了两件闭环看不到的事：
-
-**一、FP16 基线在开环下是真正的 KV-bound。** 闭环里它的 SLO 上限那格判定为 `unsaturated`
-（§3.2），因为整波请求在 t=0 一次提交、KV 占用只到 57%。开环下泊松到达的阵发让驻留请求数
-超过池容量：2 req/s 即出现 4 次抢占，3 req/s 有 52 次抢占、TTFT p99 涨到 10.5 s、完成速率
-封顶 2.26 req/s。**同一套权重与 KV 配置，压测方式换掉之后瓶颈判定就变了**——这正是不能拿闭环
-读数外推线上行为的直接证据。
-
-**二、开环是三套压测里唯一让 8-bit KV 的容量兑现的一套。** 8 req/s 那格 W8A8 + FP16 KV
-完成 5.84 req/s，已被阵发挤爆：4 次抢占、判定 `kv_bound`、TTFT p99 907.6 ms，达成率跌到
-93.0%；INT8 KV 在同一格零抢占、判定 `unsaturated`、TTFT p99 81.7 ms，达成率 100%，完成
-6.25 req/s。INT8 KV 直到 12 req/s 才首次不达 SLO；该格仍零抢占、`unsaturated`，故失败原因
-**仍不是 KV**，而是有限到达窗口中的 TTFT 尾延迟。
-
-也就是说：闭环里 8-bit KV 的容量优势被 token 预算和预填充挡在门外（§3.2/§3.3 上限都与
-W8A8 持平），开环里它换来了 W8A8 拿不到的那一格。
-
-**三、§4.2–§4.5 之后，"8-bit KV 用解码变慢换容量"这条不再成立。** §4.1 之后那次运行里
-8 req/s 的 TPOT p50 是 26.1（INT8 KV）对 25.0 ms（W8A8 + FP16 KV），解码略慢是当时的定论。
-本次同口径重测下 INT8 KV 在**每一个到达率上 TPOT 都更低**：
-
-| 到达率 req/s | 1 | 2 | 4 | 6 | 8 |
-|---|---:|---:|---:|---:|---:|
-| W8A8 + INT8 KV | 11.5 | 12.2 | 13.6 | 15.4 | **17.7** |
-| W8A8 + FP16 KV | 13.2 | 13.7 | 16.0 | 20.2 | 25.4 |
-
-1–6 req/s 两条线都是零抢占，所以这个差是纯解码速度而不是 KV 容量的间接效果，与 §4.5 末尾
-按唯一 KV 字节折算的 0.545–0.564 比值一致。8 req/s 那格 FP16 KV 已有 4 次抢占，其 TPOT 还含
-重算成本，不宜单独引用。
-
-闭环同向：§3.2/§3.3 已按同一轮代码重跑，短请求 c=21 的稳态 TPOT 是 13.7（INT8 KV）对
-16.2 ms（W8A8 + FP16 KV），长请求 c=7 是 16.5 对 23.0 ms，输出吞吐也分别反超
-（1,347.7 对 1,163.7、293.5 对 232.6 tok/s）。三套压测在这一点上给出同一个方向。
-
-### 3.6 可支持的结论
-
-- W8A8 是三套压测下都成立的净赢项：闭环 SLO 并发上限 8→21（短）与 3→7（长），开环 sustainable
-  offered-rate <2 → 6..<8 req/s（至少 3 倍），KV 容量同时扩大约 3.3 倍。
-- 8-bit KV 的**并发上限**收益只在开环下兑现：sustainable offered-rate 6..<8 → 11..<12 req/s，靠的是在
-  8 req/s 那格把 W8A8 的 4 次抢占消到 0，并把完成速率上限从约 6.36 抬到约 8.14 req/s。闭环两条
-  workload 的 SLO 上限都与 W8A8 持平（21 与 7），因为那里的约束是单步 token 预算与预填充
-  延迟，不是 KV 容量——上限那格 KV 只用掉 23.1%（短）与 41.4%（长）。
-  **"容量扩大 1.94 倍"不能直接表述为 serving 收益，要指明是哪种压测下的哪一格。**
-- 但闭环的**吞吐**是动的：同一个 SLO 上限并发下，INT8 KV 短请求 1,061.1 → 1,347.7 tok/s、
-  长请求 170.8 → 293.5 tok/s，两条都反超了 W8A8 + FP16 KV。所以"收益只在开环兑现"这句话
-  要限定在"并发上限"这一个指标上，不适用于吞吐与 TPOT。
-- 这些数字都建立在 §4.1–§4.5 的 kernel 修复之上。§4.1 修复前 8-bit KV 在三套压测里都是净损
-  （闭环 21→16、7→4，开环 6..<8→1..<2），而根因是 kernel 缺陷，不是量化 KV 的固有代价；
-  §4.2–§4.5 之后它在**三套压测里的解码延迟与吞吐都优于 W8A8 + FP16 KV**，"用解码变慢换
-  容量"这个此前成立的取舍已经不再成立。
-- 「SLO 最大并发」在闭环这套配置下是预填充吞吐的代理量而不是 KV 容量的度量。跨配置比较该
-  数字前必须先核对两端的瓶颈判定：判定不同的两格相减没有单一物理含义。
-- §3.2/§3.3 是闭环定并发读数，不是开环 sustainable offered-rate；开环读数见 §3.5。两者对同一配置可能给出
-  不同的瓶颈判定（FP16 基线闭环 `unsaturated`、开环 `kv_bound`），互相不能替代。
-- **这是一个小规模 testbed，不是生产 serving 配置**：4B dense 单卡、eager（无 CUDA graph）、
-  饱和并发只有个位数到二十几、消费级显存带宽、无前缀复用。生产路径是多卡 TP/PP 上的
-  70B+/MoE、CUDA graph、数百并发与大量前缀命中。因此本节的**绝对数字与"某个模块是否有用"
-  的判定都不外推**；可迁移的是 §3.4 的比值判据与"先确认哪种资源饱和再归因"的方法。
-- §3.4 指出前缀复用是本硬件上唯一能让 KV 在闭环里先于 TTFT 饱和的现实手段；§3.5 补了一条：
-  开环阵发本身就能做到这件事，不必先去找一个 KV 更紧的 workload。
+完整结果必须随 JSON 与 manifest 落盘，并列出 duration、seed、样本数、TTFT/request TPOT/E2E/ITL 的 p50/p95/p99、五种速率、timeout、SLO attainment/Wilson interval 及 queue/KV/preemption/recompute 压力证据。它是单卡有限窗口 benchmark，不是生产长期稳定性承诺或 MLPerf 合规声明。
 
 ## 4. 融合 decode 的算子归因
 
 ### 4.1 混批步里的量化 paged prefill kernel（已修复）
 
-§3.5 的开环压测暴露出一个 kernel 缺陷：INT8 KV 在 1 req/s 就有 189 ms 的单步墙钟，而同配置
-的 W8A8 是 47.6 ms。逐 kernel 归因（`torch.profiler`，Qwen3-4B、36 层、12 条驻留序列、
+一次混批异常的 kernel 归因（`torch.profiler`，Qwen3-4B、36 层、12 条驻留序列、
 一个 512 token 的新预填充混批）显示 88.6% 的 GPU 时间落在
 `mfa_prefill_quant::paged_prefill_quantized_kernel`，每层 5.57 ms。
 
@@ -368,8 +174,7 @@ SASS 计数（`cuobjdump -sass`，INT8/fp16 变体全函数）：
 
 INT8 提速 1.19–1.28 倍，FP8 1.12–1.19 倍。两列取自同一脚本、同一台机器的两次构建，
 只有上述 device 侧改动不同。**这些绝对值与 §4.1 的表不可并列**：这里强制冲刷 L2 且只测
-`num_splits=1` 的单核入口，口径更保守，可比的是同表内的前后比值。端到端读数见 §3（全部五轮
-之后的重测）。
+`num_splits=1` 的单核入口，口径更保守，可比的是同表内的前后比值；它不替代新的 serving 重测。
 
 lane 分组（每 token 一个 warp 全归约 → thread-group 分组 + 16 字节载入）见 §4.4，
 GQA 组内共享 K/V 读取见 §4.5（实测不必做）。split 路由见 §4.3。
@@ -433,7 +238,7 @@ page 16、fp16 Q，各自的 auto 路由，冷 L2 50 样本中位数）：
 device `context_lens`，CUDA graph 路径仍可传显式 split 数。**按唯一 KV 字节折算的效率仍未
 追平**：batch=64/ctx=768 这格 FP16 是 370 GB/s，INT8 只有 224 GB/s——它读一半字节只快 19%，
 §4.2 末尾列的 lane 分组与 GQA 组内共享 K/V 当时被视为这部分的唯一出路——前者见 §4.4，
-后者已由 §4.5 的 ncu 实测否定。端到端读数见 §3。
+后者已由 §4.5 的 ncu 实测否定。
 
 ### 4.4 token 组映射与 128 位向量载入（已修复）
 
@@ -509,7 +314,7 @@ Qwen3-4B 同配置）的 decode ITL 斜率比：H100 + FlashAttention-3 是 0.54
 合计约每 token 6 条，是把 32 位 word 拆成 4 个字节的代价（旧版本靠 `LDG.E.S8` 免费拿到符号
 扩展）。CUTLASS/Marlin 式的 int8→half2 位运算转换或 MMA 路径可以再压，但会改变累加精度口径。
 GQA 组内共享 K/V 读取（FlashInfer 的 `bdy = GROUP_SIZE`）当时也列为出路，**§4.5 用 ncu 实测
-否定了它**。端到端读数见 §3。
+否定了它**。
 
 ### 4.5 页尾谓词挡住访存并发（已修复）
 
@@ -1017,20 +822,14 @@ PPL 只测平均 next-token distribution 变化，不能换算 task accuracy，�
 ## 8. 结论边界
 
 - 仅覆盖 Qwen3-4B 与一张 RTX 4070 SUPER 12 GB，不能外推到其它 GPU 或模型；
-- 开环 goodput 的驱动线程与 `engine.step()` 同线程，请求只能在 scheduler 迭代边界入场；
-  这段延迟已计入 TTFT（与 vLLM async engine 同口径），但驱动本身的开销未与引擎分离；
+- open-loop runner 与 `engine.step()` 同线程，请求只能在 scheduler 迭代边界入场；这段延迟已计入 TTFT，驱动开销仍未与引擎分离；
 - serving workload 以固定长度 synthetic 请求为主，不代表真实在线到达分布；
-- 「SLO 最大并发」是否等于 KV 容量取决于哪种资源先饱和，必须对照瓶颈遥测判读；本报告
-  §3 两条 workload 的上限都由 TTFT 决定，不是 KV 容量的度量；
+- serving 结果须结合 queue、KV、preemption 与 recompute 时间序列判读；没有新的 confirmation 结果前，不对 KV 容量推导 serving 收益；
 - kernel 加速、KV 容量和端到端吞吐是三个不同层级，不应互相替代；
 - 不同 `max_num_seqs`、`max_num_batched_tokens`、CUDA graph 状态、KV block size 或运行批次的
   绝对容量不可横向拼表——后两个旋钮会经启动 profiling 的 activation 峰值改变 KV 池大小；
 - 部分微基准只有少量重复，个位数百分比差异应按噪声读取；
-- §3.2/§3.3/§3.5 三张表的全部九行来自 §4.5 之后的同一批运行，每格 2 次重复（§3.1 口径是
-  2–3 次）。跨轮可信度的依据是对照线逐格复现：短请求 W8A8 上限 21、c=21 输出 1,163.7 对
-  1,161.7 tok/s；长请求 W8A8 上限 7、失败格 8（2,143.0 对 2,143 ms）；开环 FP16 基线
-  1..<2、2 req/s 达成率 96.9% 对 96.9%。长请求的"最大抢占/最大重算 token"两列是沿阶梯累积的
-  峰值，本轮阶梯只扫到并发 12，与扫得更高的历史运行不可直接比；
+- serving 旧协议的 JSON 与结论不与新 schema 兼容；正式结果必须保留新 JSON 和 manifest，并满足 §3.2 的样本门槛；
 - §4.2 的 kernel 表整表为修复前数据，不与 §4.1 并列；
 - §5.2 的 8K 主实验只覆盖单波闭环 workload，尚未验证持续到达/open-loop 压力或更长 decode；
 - 当前实现没有可报告的 long-context quality-loss 样本，不能用旧固定预算实现的 GSM8K 或 needle

@@ -59,7 +59,8 @@ def op_eviction_matrix(req) -> dict:
     import torch
 
     from myvllm import LLM, SamplingParams
-    from tests.benchmarks.steploop import run_with_latency, warmup_shapes
+    from tests.benchmarks.serving_common import warmup_shapes
+    from tests.benchmarks.steploop import run_decode_diagnostic
 
     cfg = req.config
     mode = cfg["mode"]
@@ -133,7 +134,7 @@ def op_eviction_matrix(req) -> dict:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         with _BlockUsageProbe(llm) as probe:
-            run = run_with_latency(llm, prompts, params)
+            run = run_decode_diagnostic(llm, prompts, params)
         torch.cuda.synchronize()
     except oom_errors as e:
         return {"cell": {**base, "status": f"oom:{e!r}"[:300]}}
@@ -219,7 +220,7 @@ def _perf_rows(model, scenario, modes, lengths, min_retained_tokens, decode_toke
                 print(
                     f"# {scenario}/{mode} ctx={length} repeat={repeat}: "
                     f"{cell.get('status')} "
-                    f"tpot={cell.get('tpot_steady_mean_s')} "
+                    f"tpot={cell.get('decode_interval_mean_s')} "
                     f"evicted={cell.get('evicted_blocks')} "
                     f"freed={cell.get('freed_blocks')}",
                     flush=True,
@@ -236,7 +237,7 @@ def format_perf(rows: list[dict], modes: list[str], lengths: list[int]) -> str:
         groups.setdefault((row["mode"], row["length"]), []).append(row)
     lines = []
     for title, key, scale, fmt in (
-        ("稳态逐 token 延迟（ms）", "tpot_steady_mean_s", 1000, "{:.1f}"),
+        ("稳态逐 token 延迟（ms）", "decode_interval_mean_s", 1000, "{:.1f}"),
         ("单序列块表峰值（块）", "peak_seq_blocks", 1, "{:d}"),
         ("池占用峰值（块）", "peak_pool_blocks", 1, "{:d}"),
         ("驱逐块数（解引用口径）", "evicted_blocks", 1, "{:d}"),
