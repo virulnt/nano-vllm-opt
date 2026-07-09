@@ -23,6 +23,8 @@ _KV_DTYPE_CHOICES = ("fp16", "int8", "int8_per_token_head", "fp8_per_token_head"
 _ATTENTION_CHOICES = ("triton", "flash_attn", "cuda")
 _OPERATOR_CHOICES = ("cutlass", "cuda", "triton")
 _EVICTION_CHOICES = ("score",)
+# Level 2 抢占后的恢复方式；hybrid_swap 只有 Qwen3.5 text-only + eager + TP=1 可选。
+_RECOVERY_CHOICES = ("recompute", "hybrid_swap")
 
 # 引擎旋钮的固定默认值。**不得改成由到达率/并发阶梯推导**：`max_num_batched_tokens`
 # 同时决定 `ModelRunner.warmup_model` 的探测批形状，而 `allocate_kv_cache` 用那次
@@ -116,6 +118,11 @@ class StageSpec:
     kv_eviction_min_retained_tokens: int | None
     kv_eviction_strategy: str
     kv_eviction_recent_window: int
+    preemption_recovery: str = "recompute"
+    hybrid_swap_max_checkpoints: int = 1
+    # pinned host KV chunk 池的字节预算；None 表示按最坏情况配足。pinned 内存不可
+    # 换出，最坏情况配额在多 checkpoint 下会直接触发主机 OOM，必须能显式钳制。
+    hybrid_swap_host_bytes: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -133,6 +140,13 @@ def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
             kv_eviction_strategy=stage.kv_eviction_strategy,
             kv_eviction_recent_window=stage.kv_eviction_recent_window,
         )
+    # 抢占恢复方式是消融轴本身，两级都必须显式传，否则「另一级用的是 Config 默认」
+    # 会让对照失去意义。prefix cache 不在这里关：Qwen3.5 两档都要求它为 False，
+    # 把它挂成某一档的副作用会让两级相差两个变量，正是 stage 机制要防的事。
+    kwargs["preemption_recovery"] = stage.preemption_recovery
+    kwargs["hybrid_swap_max_checkpoints"] = stage.hybrid_swap_max_checkpoints
+    if stage.hybrid_swap_host_bytes is not None:
+        kwargs["hybrid_swap_host_bytes"] = stage.hybrid_swap_host_bytes
     return kwargs
 
 
@@ -185,6 +199,12 @@ _STAGE_FIELDS: dict[str, str] = {
     "evict": "kv_eviction_min_retained_tokens",
     "evict_strategy": "kv_eviction_strategy",
     "evict_window": "kv_eviction_recent_window",
+    "recovery": "preemption_recovery",
+    "preemption_recovery": "preemption_recovery",
+    "swap_checkpoints": "hybrid_swap_max_checkpoints",
+    "hybrid_swap_max_checkpoints": "hybrid_swap_max_checkpoints",
+    "swap_host_bytes": "hybrid_swap_host_bytes",
+    "hybrid_swap_host_bytes": "hybrid_swap_host_bytes",
 }
 
 _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
@@ -193,9 +213,15 @@ _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
     "attention_backend": _ATTENTION_CHOICES,
     "operator_backend": _OPERATOR_CHOICES,
     "kv_eviction_strategy": _EVICTION_CHOICES,
+    "preemption_recovery": _RECOVERY_CHOICES,
 }
 
-_STAGE_INT_FIELDS = ("kv_eviction_min_retained_tokens", "kv_eviction_recent_window")
+_STAGE_INT_FIELDS = (
+    "kv_eviction_min_retained_tokens",
+    "kv_eviction_recent_window",
+    "hybrid_swap_max_checkpoints",
+    "hybrid_swap_host_bytes",
+)
 
 
 def parse_stage_spec(text: str, defaults: StageSpec) -> StageSpec:
@@ -497,6 +523,11 @@ class _ServingProbe:
                 "preemptions",
                 "recomputed_prefill_tokens",
                 "preemptions_avoided",
+                "swap_preemptions",
+                "swap_out_bytes",
+                "swap_in_bytes",
+                "swap_overflow_recompute",
+                "swap_failures",
             )
         }
         block_stats = self.scheduler.block_manager.stats

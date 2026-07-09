@@ -30,10 +30,13 @@ def hybrid_state_bytes(hf_config, capacity: int, world_size: int = 1) -> int:
 
 
 class HybridStatePool:
-    """固定容量 GDN state pool，并可按物理 KV block 保存 prefix 边界快照。
+    """固定容量 GDN state pool，slot 归请求所有。
 
-    active slot 属于请求；prefix slot 与物理 KV block 同编号、同生命周期。prefix
-    快照保持原始 dtype，不做额外量化，否则命中与完整 prefill 会产生新的数值契约。
+    recurrent state 的身份是「到第 N 个 token 为止的全部历史」这一个前缀点，而 KV
+    block 的身份是「这一段 token」这一个区间。按物理 block 逐一保存 state 快照是把
+    前缀点身份塞进区间身份，既是范畴错误，代价也不可行（每份 state 与上下文无关地
+    恒为 49.5 MiB）。GDN prefix 复用因此走独立的 ``HybridStateCheckpointPool``，
+    间隔由 ``Config.hybrid_state_cache_interval`` 单独给定，与 KV page size 解耦。
     """
 
     def __init__(self, hf_config, capacity: int, device: torch.device, world_size: int = 1) -> None:
@@ -62,9 +65,6 @@ class HybridStatePool:
         )
         self._sequence_to_slot: dict[int, int] = {}
         self._free_slots = deque(range(capacity))
-        self.prefix_conv_states: torch.Tensor | None = None
-        self.prefix_recurrent_states: torch.Tensor | None = None
-        self._prefix_hashes: list[int] = []
 
     def slots_for_with_new(self, sequence_ids: list[int]) -> tuple[torch.Tensor, tuple[bool, ...]]:
         """取得批次 state slots，并标出本次新建、已清零的 slot。"""
@@ -93,55 +93,6 @@ class HybridStatePool:
         """取得批次 state slots；新分配或复用的 slot 在暴露前整层清零。"""
         slots, _ = self.slots_for_with_new(sequence_ids)
         return slots
-
-    def allocate_prefix_cache(self, num_blocks: int) -> None:
-        """按物理 KV block 一一分配原始 GDN state 快照页。"""
-        if num_blocks < 1:
-            raise ValueError("GDN prefix state cache 至少需要一个 block")
-        if self.prefix_conv_states is not None:
-            raise RuntimeError("GDN prefix state cache 已分配")
-        self.prefix_conv_states = torch.empty(
-            self.conv_states.shape[0],
-            num_blocks,
-            *self.conv_states.shape[2:],
-            dtype=self.conv_states.dtype,
-            device=self.conv_states.device,
-        )
-        self.prefix_recurrent_states = torch.empty(
-            self.recurrent_states.shape[0],
-            num_blocks,
-            *self.recurrent_states.shape[2:],
-            dtype=self.recurrent_states.dtype,
-            device=self.recurrent_states.device,
-        )
-        self._prefix_hashes = [-1] * num_blocks
-
-    def capture_prefix(self, sequence_id: int, block_id: int, content_hash: int) -> None:
-        """把请求当前 GDN state 保存到同编号 KV block 的 prefix 快照页。"""
-        if self.prefix_conv_states is None or self.prefix_recurrent_states is None:
-            raise RuntimeError("GDN prefix state cache 未分配")
-        if not 0 <= block_id < len(self._prefix_hashes):
-            raise IndexError(f"GDN prefix block_id 越界: {block_id}")
-        slot = self.slot_for(sequence_id)
-        self.prefix_conv_states[:, block_id].copy_(self.conv_states[:, slot], non_blocking=True)
-        self.prefix_recurrent_states[:, block_id].copy_(self.recurrent_states[:, slot], non_blocking=True)
-        self._prefix_hashes[block_id] = content_hash
-
-    def restore_prefix(self, sequence_id: int, block_id: int, content_hash: int) -> None:
-        """把命中 block 的 GDN state 恢复到刚分配的请求 slot。"""
-        if self.prefix_conv_states is None or self.prefix_recurrent_states is None:
-            raise RuntimeError("GDN prefix state cache 未分配")
-        if not 0 <= block_id < len(self._prefix_hashes):
-            raise IndexError(f"GDN prefix block_id 越界: {block_id}")
-        actual_hash = self._prefix_hashes[block_id]
-        if actual_hash != content_hash:
-            raise RuntimeError(
-                f"GDN prefix state 与 KV 内容身份不一致：block={block_id}, "
-                f"期望 hash={content_hash}, 实际 hash={actual_hash}"
-            )
-        slot = self.slot_for(sequence_id)
-        self.conv_states[:, slot].copy_(self.prefix_conv_states[:, block_id], non_blocking=True)
-        self.recurrent_states[:, slot].copy_(self.prefix_recurrent_states[:, block_id], non_blocking=True)
 
     def slot_for(self, sequence_id: int) -> int:
         """返回已绑定请求的 slot；swap 不得隐式新建空 state。"""
@@ -180,6 +131,46 @@ class HybridStatePool:
             slot = self._sequence_to_slot.get(sequence_id)
             if slot is not None:
                 self.release_slot(sequence_id, slot)
+
+
+class HybridStateCheckpointPool:
+    """GDN 前缀检查点的设备侧存储；槽位身份由 ``HybridStateIndex`` 在主机侧持有。
+
+    geometry 与 ``HybridStatePool`` 完全相同——一个检查点就是某个 active slot 在
+    某一步前向之后的完整快照。这里不做任何 dtype 转换：conv 保持模型 dtype、
+    recurrent 保持 FP32，载入后必须与「一路算过来」逐位一致，否则命中前缀的输出
+    会与未命中时不同，缓存就不再是纯粹的性能优化。
+    """
+
+    def __init__(self, hf_config, capacity: int, device: torch.device, world_size: int = 1) -> None:
+        if capacity < 1:
+            raise ValueError("HybridStateCheckpointPool capacity 必须 >= 1")
+        layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config, world_size)
+        if layers == 0:
+            raise ValueError("HybridStateCheckpointPool 只适用于包含 linear_attention 的模型")
+        self.capacity = capacity
+        self.conv_states = torch.empty(layers, capacity, conv_dim, kernel, dtype=hf_config.dtype, device=device)
+        self.recurrent_states = torch.empty(
+            layers, capacity, value_heads, key_dim, value_dim, dtype=torch.float32, device=device
+        )
+
+    def _check_slot(self, checkpoint_slot: int) -> None:
+        if not 0 <= checkpoint_slot < self.capacity:
+            raise IndexError(f"GDN 检查点槽位 {checkpoint_slot} 越界，容量 {self.capacity}")
+
+    def save_from(self, pool: HybridStatePool, sequence_id: int, checkpoint_slot: int) -> None:
+        """把请求当前的 active state 整层快照到检查点槽位。"""
+        self._check_slot(checkpoint_slot)
+        slot = pool.slot_for(sequence_id)
+        self.conv_states[:, checkpoint_slot].copy_(pool.conv_states[:, slot])
+        self.recurrent_states[:, checkpoint_slot].copy_(pool.recurrent_states[:, slot])
+
+    def load_into(self, pool: HybridStatePool, sequence_id: int, checkpoint_slot: int) -> None:
+        """把检查点整层写进请求的 active slot，覆盖 ``slots_for`` 刚清零的内容。"""
+        self._check_slot(checkpoint_slot)
+        slot = pool.slot_for(sequence_id)
+        pool.conv_states[:, slot].copy_(self.conv_states[:, checkpoint_slot])
+        pool.recurrent_states[:, slot].copy_(self.recurrent_states[:, checkpoint_slot])
 
 
 def bind_hybrid_state_to_modules(model, pool: HybridStatePool) -> int:

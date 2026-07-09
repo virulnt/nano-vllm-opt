@@ -80,7 +80,11 @@ def _cell_config(args: argparse.Namespace, stage: StageSpec, rate: float, seed: 
         "enforce_eager": args.enforce_eager == "1",
         "slo_ttft_ms": args.slo_ttft_ms,
         "slo_tpot_ms": args.slo_tpot_ms,
-        "engine_kwargs": _engine_kwargs_for_stage(stage),
+        "engine_kwargs": {
+            **_engine_kwargs_for_stage(stage),
+            # 跨级恒定的共享设置在这里合入，保持 stage 之间只差消融轴本身。
+            "enable_prefix_cache": args.enable_prefix_cache == "1",
+        },
         **knobs,
     }
 
@@ -273,6 +277,17 @@ def _pressure_summary(seed_cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         "preemptions": sum(cell.get("preemptions", 0) for cell in seed_cells),
         "recomputed_prefill_tokens": sum(cell.get("recomputed_prefill_tokens", 0) for cell in seed_cells),
         "max_step_s": max(steps) if steps else None,
+        # swap 档的读法：swap_preemptions 是实际走 checkpoint 的次数，
+        # swap_overflow_recompute 是资源不足退回重算的次数。后者不为零时，
+        # 该格的 recompute/swap 对照已被污染，不能当作纯 swap 结果引用。
+        "swap_preemptions": sum(cell.get("swap_preemptions", 0) for cell in seed_cells),
+        "swap_overflow_recompute": sum(cell.get("swap_overflow_recompute", 0) for cell in seed_cells),
+        "swap_failures": sum(cell.get("swap_failures", 0) for cell in seed_cells),
+        "swap_out_bytes": sum(cell.get("swap_out_bytes", 0) for cell in seed_cells),
+        "swapped_requests_peak": max(
+            (row["swapped_requests_max"] for row in measurement_rows if "swapped_requests_max" in row),
+            default=0,
+        ),
     }
 
 
@@ -385,13 +400,14 @@ def format_pressure_table(stage_label: str, rate_entries: Sequence[Mapping[str, 
     """渲染 queue/KV/preemption/recompute 的 measurement-window 摘要。"""
     lines = [
         f"\n### Pressure evidence: stage {stage_label}",
-        "| rate req/s | queue p50/p95/end | KV peak | preemptions | recomputed prefill tok | max step ms | failed |",
-        "|---:|---|---:|---:|---:|---:|---:|",
+        "| rate req/s | queue p50/p95/end | KV peak | preemptions | recomputed prefill tok "
+        "| swap preempt | swap overflow | swapped peak | max step ms | failed |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for entry in rate_entries:
         aggregate = entry.get("aggregate")
         if aggregate is None:
-            lines.append(f"| {entry['offered_rate_req_s']:g} | — | — | — | — | — | — |")
+            lines.append(f"| {entry['offered_rate_req_s']:g} | — | — | — | — | — | — | — | — | — |")
             continue
         lines.append(
             f"| {entry['offered_rate_req_s']:g} | "
@@ -400,6 +416,8 @@ def format_pressure_table(stage_label: str, rate_entries: Sequence[Mapping[str, 
             f"{_cell(aggregate.get('queue_end'), '{:.1f}')} "
             f"| {_cell(aggregate.get('kv_utilization_peak'), '{:.1%}')} "
             f"| {aggregate.get('preemptions', 0)} | {aggregate.get('recomputed_prefill_tokens', 0)} "
+            f"| {aggregate.get('swap_preemptions', 0)} | {aggregate.get('swap_overflow_recompute', 0)} "
+            f"| {aggregate.get('swapped_requests_peak', 0)} "
             f"| {_cell(aggregate.get('max_step_s'), '{:.1f}', 1000)} | {aggregate.get('num_failed', 0)} |"
         )
     return "\n".join(lines)
@@ -461,6 +479,24 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--kv-eviction-strategy", default="score", choices=_EVICTION_CHOICES)
     parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
     parser.add_argument(
+        "--preemption-recovery",
+        default="recompute",
+        choices=("recompute", "hybrid_swap"),
+        help="Level 2 抢占后的恢复方式；对照两级请用 --stage 而不是改这个默认值",
+    )
+    parser.add_argument("--hybrid-swap-max-checkpoints", type=int, default=1)
+    parser.add_argument(
+        "--hybrid-swap-host-bytes",
+        type=int,
+        default=None,
+        help="pinned host KV chunk 池的字节预算；缺省按最坏情况配足，多 checkpoint 时可能触发主机 OOM",
+    )
+    parser.add_argument(
+        "--enable-prefix-cache",
+        default="1",
+        help="1=开启；0=关闭。跨级共享，不是消融轴——Qwen3.5 两档都要求关闭",
+    )
+    parser.add_argument(
         "--slo-ttft-ms", type=float, default=None, help="缺省按 workload 取 §4.3 阈值表（short=500ms，long=2000ms）"
     )
     parser.add_argument("--slo-tpot-ms", type=float, default=None, help="缺省按 workload 取 §4.3 阈值表")
@@ -480,6 +516,9 @@ def _stage_from_args(args: argparse.Namespace) -> StageSpec:
         kv_eviction_min_retained_tokens=args.kv_eviction_min_retained_tokens,
         kv_eviction_strategy=args.kv_eviction_strategy,
         kv_eviction_recent_window=args.kv_eviction_recent_window,
+        preemption_recovery=args.preemption_recovery,
+        hybrid_swap_max_checkpoints=args.hybrid_swap_max_checkpoints,
+        hybrid_swap_host_bytes=args.hybrid_swap_host_bytes,
     )
 
 

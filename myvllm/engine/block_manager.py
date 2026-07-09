@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 import xxhash
 
+from myvllm.engine.hybrid_prefix import HybridStateIndex
 from myvllm.engine.prefix_cache import FreeBlockQueue, make_free_block_queue
 from myvllm.engine.sequence import Sequence
 
@@ -61,9 +62,19 @@ class BlockManager:
     block 时才移除其旧哈希注册，避免前缀缓存指向已被覆盖的内容。
     """
 
-    def __init__(self, num_blocks: int, block_size: int, policy: str = "arc", enable_prefix_cache: bool = True):
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int,
+        policy: str = "arc",
+        enable_prefix_cache: bool = True,
+        hybrid_state_index: HybridStateIndex | None = None,
+    ):
         self.block_size = block_size
         self.enable_prefix_cache = enable_prefix_cache
+        # 非 None 表示模型含 linear_attention 层：KV 前缀命中还要被 GDN 检查点边界
+        # 二次夹紧（见 can_allocate）。纯 attention 模型恒为 None，路径不变。
+        self.hybrid_state_index = hybrid_state_index
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = {}
         # 空闲块池即 Prefix Cache 替换策略对象；对外仍以 free_block_ids 暴露，
@@ -142,6 +153,8 @@ class BlockManager:
         assert not self.used_block_ids, (
             f"reset_prefix_cache 只能在所有序列结束后调用，当前仍有 {len(self.used_block_ids)} 个在用块"
         )
+        if self.hybrid_state_index is not None:
+            self.hybrid_state_index.reset()
         self.hash_to_block_id.clear()
         for block in self.blocks:
             block.hash = -1
@@ -164,16 +177,28 @@ class BlockManager:
         if not self.enable_prefix_cache:
             return 0 if len(self.free_block_ids) >= seq.num_blocks else -1
         h = -1
-        num_cached_blocks = 0
-        num_new_blocks = seq.num_blocks
+        block_hashes: list[int] = []
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id.get(h, -1)
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
                 break
-            num_cached_blocks += 1
-            if block_id in self.used_block_ids:
+            block_hashes.append(h)
+        num_cached_blocks = len(block_hashes)
+        if self.hybrid_state_index is not None:
+            # 记录内容分叉点。这是对 seq 的**幂等**写入，不是替换策略的学习信号：
+            # 容量不足时调用方会重试 can_allocate，重复写同一个值无副作用，因此
+            # 不会重蹈 on_lookup_miss 被重复计账的缺陷 D1。
+            seq.hybrid_state_junction_tokens = num_cached_blocks * self.block_size if num_cached_blocks else -1
+            # GDN recurrent state 不能从序列中途起算：跳过的 token 必须有一份覆盖到
+            # 该位置的 state 快照，否则 linear-attention 层拿不到历史。因此可复用
+            # 前缀是「KV 全命中」与「末尾正好是检查点边界」的下确界，通常严格短于
+            # 纯 attention 模型的命中长度。
+            num_cached_blocks = self.hybrid_state_index.longest_checkpointed_prefix(block_hashes)
+        num_new_blocks = seq.num_blocks
+        for i in range(num_cached_blocks):
+            if self.hash_to_block_id[block_hashes[i]] in self.used_block_ids:
                 num_new_blocks -= 1
         if len(self.free_block_ids) < num_new_blocks:
             return -1
@@ -203,6 +228,19 @@ class BlockManager:
                 self.used_block_ids.add(block_id)
             self.stats.prefix_cached_blocks_reused += 1
             seq.block_table.append(block_id)
+        if self.hybrid_state_index is not None:
+            # 分叉点位置即 KV 侧命中长度；两者之差是被稀疏保留夹掉的部分。
+            junction = seq.hybrid_state_junction_tokens
+            kv_hit_blocks = junction // self.block_size if junction > 0 else 0
+            self.hybrid_state_index.record_allocation(kv_hit_blocks, num_cached_blocks)
+        if self.hybrid_state_index is not None and num_cached_blocks > 0:
+            # h 是第 num_cached_blocks-1 块的哈希，而 can_allocate 已保证该块正好落在
+            # 检查点边界上，所以这次 acquire 必定命中。两次调用之间没有任何淘汰时机
+            # （reserve 只在本轮全部 allocate 之后进行），命中不了说明目录被并发改动。
+            slot = self.hybrid_state_index.acquire(h)
+            if slot == -1:
+                raise RuntimeError(f"seq {seq.seq_id} 的 GDN 检查点在 allocate 前消失，前缀命中不可兑现")
+            seq.hybrid_state_load_slot = slot
         # h 此刻正是第 num_cached_blocks-1 块的哈希，链继续往下算即可
         for i in range(num_cached_blocks, seq.num_blocks):
             content_hash = self._predicted_hash(seq, i, h)
@@ -340,9 +378,22 @@ class BlockManager:
         canonical.last_accessed = max(canonical.last_accessed, seq.cache_access_time)
         seq.block_table[index] = canonical_id
 
+    def hybrid_checkpoint_hash(self, seq: Sequence, prefix_tokens: int) -> int:
+        """返回覆盖前 ``prefix_tokens`` 个 token 的最后一个块的链式哈希，不可用返回 -1。
+
+        这是 GDN 检查点的身份：只有当该边界正好是一个**已注册**的封闭块末尾时，
+        检查点才能被别的请求以同一套链式哈希寻址到。必须在 ``hash_blocks`` 之后调用，
+        否则本步刚写满的块还没拿到哈希。
+        """
+        if seq.eviction_dirty or prefix_tokens <= 0 or prefix_tokens % self.block_size:
+            return -1
+        index = prefix_tokens // self.block_size - 1
+        if index >= len(seq.block_table):
+            return -1
+        return self.blocks[seq.block_table[index]].hash
+
     def hash_blocks(self, seq: Sequence):
         """注册本轮刚写满的 blocks；同内容并发副本在发布时合并。"""
-        # Hybrid 首阶段关闭 prefix reuse，因为 block metadata 尚未携带 GDN state。
         if not self.enable_prefix_cache:
             return
         # 驱逐删中间块后哈希链前缀断裂，任何后续注册都会污染前缀缓存。

@@ -344,3 +344,19 @@ class Qwen3_5ForCausalLM(nn.Module):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)
+
+    def producer_fusion_capability(self) -> dict[str, bool]:
+        """报告实际接线的 producer fusion，而不是配置意图。
+
+        Qwen3.5 只融合了 GDN 的 gated RMSNorm -> FP8 quant -> out_proj 一段。
+        attention 走分离的 q/k/v_proj（无 merged QKV），MLP 走未融合的
+        down_proj(act_fn(gate_up_proj))，两者都还没有 producer 融合路径。
+        """
+        gdn = [layer.linear_attn for layer in self.model.layers if layer.layer_type == "linear_attention"]
+        return {
+            "gdn_norm_out_proj": all(module.gdn_fp8_fused for module in gdn) if gdn else False,
+            "rmsnorm_qkv": False,
+            "rmsnorm_gate_up": False,
+            "silu_mul_down": False,
+            "o_proj": False,
+        }

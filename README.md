@@ -44,8 +44,10 @@ BF16 最后一个 prompt token 的 logits 与 Transformers BF16 baseline 对拍�
 
 Qwen3.5 的显存回收链路分三级，**不含 active KV eviction**（capability matrix 显式拒绝它）：
 
-1. **Level 1 Prefix Reclaim**——回收 `ref_count == 0` 的 inactive prefix block；本轮 Qwen3.5
-   强制 `enable_prefix_cache=False`，该级不参与；
+1. **Level 1 Prefix Reclaim**——回收 `ref_count == 0` 的 inactive prefix block。Qwen3.5 上
+   前缀复用还要额外一份 GDN state 检查点（`hybrid_state_cache_*`），可复用前缀因此被夹在
+   「KV 全命中」与「末尾正好是检查点边界」之间；`preemption_recovery="hybrid_swap"` 仍要求
+   `enable_prefix_cache=False`；
 2. **Level 2 Request Preemption**——显存不足时暂停 running request，默认恢复方式是释放状态
    后重新 prefill（`preemption_recovery="recompute"`）；
 3. **Level 3 Hybrid-State Swap**——`preemption_recovery="hybrid_swap"` 时，把该请求的 KV

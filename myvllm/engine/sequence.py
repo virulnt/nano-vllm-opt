@@ -69,6 +69,16 @@ class Sequence:
         # 的二选一，这里取"显式禁用该序列的投机"，而不是拿残缺历史继续投机。
         # 由 Scheduler 在分配 block 时写入（它是 Sequence 状态的唯一写入者）。
         self.speculation_disabled = False
+        # GDN 前缀检查点槽位，-1 表示无。load 由 BlockManager 在前缀命中时写入、
+        # ModelRunner 在本次前向前消费；save 由 Scheduler 在本步末尾正好落在检查点
+        # 边界时预留、ModelRunner 在前向后写回。两者都由 Scheduler 在 postprocess
+        # 里清零并归还 pin——Sequence 状态的唯一写入者仍是 Scheduler。
+        self.hybrid_state_load_slot = -1
+        self.hybrid_state_save_slot = -1
+        # 内容驱动放置：本请求与已缓存内容分叉的位置（token 数，块对齐），-1 表示
+        # 未检测到。它是「未来共享同一前缀的请求想从哪里恢复」的直接证据，比固定
+        # 间隔更贴 workload，因此除 interval 边界外还要在这里额外落一份检查点。
+        self.hybrid_state_junction_tokens = -1
         self.temperature = sampling_params.temperature
         self.top_p = sampling_params.top_p
         self.top_k = sampling_params.top_k
@@ -218,6 +228,8 @@ class Sequence:
             self.num_scheduled_tokens,
             self.num_evicted_tokens,
             self.block_table,
+            self.hybrid_state_load_slot,
+            self.hybrid_state_save_slot,
             tokens,
         )
 
@@ -231,6 +243,8 @@ class Sequence:
             self.num_scheduled_tokens,
             self.num_evicted_tokens,
             self.block_table,
+            self.hybrid_state_load_slot,
+            self.hybrid_state_save_slot,
             tokens,
         ) = state
         self.draft_tokens = []

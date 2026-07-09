@@ -374,3 +374,45 @@ def test_aggregate_seed_cells_rejects_nonpositive_duration():
         aggregate_seed_cells(
             [{"records": [_record()], "measurement_duration_s": 0.0}], ttft_ms=500.0, tpot_ms=1000.0
         )
+
+
+def test_bin_timeline_takes_peak_for_transient_swap_queues_and_last_for_counters():
+    """transient 队列取 bin 内峰值：它们衡量「同时有多少请求不可调度」，均值会抹平尖峰。"""
+    rows = bin_timeline(
+        [
+            _timeline_sample(
+                timestamp_s=0.1,
+                swapping_out_requests=3,
+                swapped_requests=1,
+                restoring_requests=0,
+                swap_preemptions_cumulative=3,
+                swap_overflow_recompute_cumulative=0,
+            ),
+            _timeline_sample(
+                timestamp_s=0.9,
+                swapping_out_requests=0,
+                swapped_requests=4,
+                restoring_requests=2,
+                swap_preemptions_cumulative=5,
+                swap_overflow_recompute_cumulative=1,
+            ),
+        ],
+        bin_s=1.0,
+    )
+    assert len(rows) == 1
+    assert rows[0]["swapping_out_requests_max"] == 3
+    assert rows[0]["swapped_requests_max"] == 4
+    assert rows[0]["restoring_requests_max"] == 2
+    # 累计量取 bin 内最后一个样本，与既有 preemptions_cumulative 同口径。
+    assert rows[0]["swap_preemptions_cumulative"] == 5
+    assert rows[0]["swap_overflow_recompute_cumulative"] == 1
+
+
+def test_bin_timeline_defaults_swap_gauges_for_timelines_recorded_before_the_axis():
+    """recompute 档与历史 JSON 没有这些键；缺省为 0 而不是 KeyError。"""
+    rows = bin_timeline([_timeline_sample(timestamp_s=0.0)], bin_s=1.0)
+    assert rows[0]["swapping_out_requests_max"] == 0
+    assert rows[0]["swapped_requests_max"] == 0
+    assert rows[0]["restoring_requests_max"] == 0
+    assert rows[0]["swap_preemptions_cumulative"] == 0
+    assert rows[0]["swap_overflow_recompute_cumulative"] == 0

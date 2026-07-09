@@ -138,7 +138,47 @@ def test_stage_engine_kwargs_always_include_requested_backends():
     assert _engine_kwargs_for_stage(_DEFAULTS) == {
         "attention_backend": "triton",
         "operator_backend": "cutlass",
+        "preemption_recovery": "recompute",
+        "hybrid_swap_max_checkpoints": 1,
     }
+
+
+def test_recovery_stage_carries_only_the_ablation_axis():
+    """stage kwargs 只带抢占恢复轴；共享设置由顶层 CLI 合入。"""
+    from dataclasses import replace
+
+    stage = replace(_DEFAULTS, preemption_recovery="hybrid_swap", hybrid_swap_max_checkpoints=4)
+    kwargs = _engine_kwargs_for_stage(stage)
+    assert kwargs["preemption_recovery"] == "hybrid_swap"
+    assert kwargs["hybrid_swap_max_checkpoints"] == 4
+    # prefix cache 是跨级共享设置（Qwen3.5 两档都要求关闭），不能挂成某一档的副作用，
+    # 否则两级相差两个变量。
+    assert "enable_prefix_cache" not in kwargs
+    assert "enable_prefix_cache" not in _engine_kwargs_for_stage(_DEFAULTS)
+
+
+def test_host_budget_reaches_the_engine_only_when_set():
+    """pinned 内存不可换出，最坏情况配额在多 checkpoint 下会触发主机 OOM。
+
+    预算必须能显式钳制；不设时不得凭空塞一个值进 engine kwargs，否则会覆盖掉
+    HybridSwapManager 「按最坏情况配足」这条既有语义。
+    """
+    from dataclasses import replace
+
+    assert "hybrid_swap_host_bytes" not in _engine_kwargs_for_stage(_DEFAULTS)
+    stage = replace(_DEFAULTS, preemption_recovery="hybrid_swap", hybrid_swap_host_bytes=2 * 2**30)
+    assert _engine_kwargs_for_stage(stage)["hybrid_swap_host_bytes"] == 2 * 2**30
+
+
+def test_recovery_axis_is_settable_per_stage_and_rejects_unknown_values():
+    stage = parse_stage_spec(
+        "+swap:recovery=hybrid_swap,swap_checkpoints=8,swap_host_bytes=2147483648", _DEFAULTS
+    )
+    assert stage.preemption_recovery == "hybrid_swap"
+    assert stage.hybrid_swap_max_checkpoints == 8
+    assert stage.hybrid_swap_host_bytes == 2147483648
+    with pytest.raises(argparse.ArgumentTypeError, match="recovery"):
+        parse_stage_spec("+bad:recovery=swap", _DEFAULTS)
 
 
 def test_resolved_backend_fields_come_from_actual_config():
@@ -292,6 +332,11 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
                 recomputed_prefill_tokens=768,
                 preemptions_avoided=1,
                 max_kv_utilization=0.97,
+                swap_preemptions=2,
+                swap_out_bytes=1024,
+                swap_in_bytes=1024,
+                swap_overflow_recompute=1,
+                swap_failures=0,
             )
             self.calls = 0
 

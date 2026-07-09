@@ -8,8 +8,14 @@ import torch
 import torch.distributed as dist
 
 from myvllm.config import Config
-from myvllm.engine.hybrid_state import HybridStatePool, bind_hybrid_state_to_modules, hybrid_state_bytes
-from myvllm.engine.hybrid_swap import HybridSwapManager
+from myvllm.engine.hybrid_prefix import is_hybrid_model
+from myvllm.engine.hybrid_state import (
+    HybridStateCheckpointPool,
+    HybridStatePool,
+    bind_hybrid_state_to_modules,
+    hybrid_state_bytes,
+)
+from myvllm.engine.hybrid_swap import HybridSwapManager, chunk_blocks_for_budget, kv_chunk_bytes
 from myvllm.engine.kv_backend import (
     build_kv_backend,
     set_kv_backend,
@@ -142,6 +148,7 @@ class ModelRunner:
         # KV/GDN state 在 allocate_kv_cache 才存在；warmup 不持久化 cache。
         self.kv_score_sum = None
         self.hybrid_state_pool = None
+        self.hybrid_state_checkpoints = None
         self.hybrid_swap_manager = None
         self.warmup_model()
         self.allocate_kv_cache()
@@ -190,12 +197,12 @@ class ModelRunner:
                     "artifact_path": metadata.path if metadata else self.config.model,
                     "artifact_triple": artifact_triple,
                     "producer_fusion_enabled": self.w8a8_producer_fusion,
-                    "producer_fusion_capability": {
-                        "rmsnorm_qkv": self.w8a8_producer_fusion,
-                        "rmsnorm_gate_up": self.w8a8_producer_fusion,
-                        "silu_mul_down": self.w8a8_producer_fusion,
-                        "o_proj": False,
-                    },
+                    # 由模型报告实际接线的融合路径。开关为真不等于每条 producer 都
+                    # 融合（Qwen3.5 只融合 GDN 一段），把开关当能力会让 benchmark
+                    # 日志与报告引用到并不存在的融合。模型没实现该接口时报 null。
+                    "producer_fusion_capability": (
+                        capability() if (capability := getattr(self.model, "producer_fusion_capability", None)) else None
+                    ),
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -272,16 +279,21 @@ class ModelRunner:
     def allocate_kv_cache(self):
         config = self.config
         hf_config = config.hf_config
-        if "linear_attention" in (getattr(hf_config, "layer_types", None) or []):
-            required = hybrid_state_bytes(hf_config, config.max_num_seqs, self.world_size)
+        if is_hybrid_model(hf_config):
+            # 检查点池与 active pool 同 geometry，一起从 cache budget 里扣：两者都是
+            # 前向必须常驻的显存，KV block 数只能用剩下的部分去除。
+            checkpoint_slots = config.hybrid_state_cache_slots if config.enable_prefix_cache else 0
+            required = hybrid_state_bytes(hf_config, config.max_num_seqs + checkpoint_slots, self.world_size)
             free, total = torch.cuda.mem_get_info()
             peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
             current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
             available = int(total * config.gpu_memory_utilization) - (total - free) - max(0, peak - current)
             if required >= available:
                 raise MemoryError(
-                    f"GDN state pool 需要 {required / 2**20:.1f} MiB，但当前 cache budget 仅剩 "
-                    f"{max(0, available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs}"
+                    f"GDN state pool 需要 {required / 2**20:.1f} MiB（active {config.max_num_seqs} + "
+                    f"checkpoint {checkpoint_slots} 槽位），但当前 cache budget 仅剩 "
+                    f"{max(0, available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs} "
+                    f"或 hybrid_state_cache_slots={config.hybrid_state_cache_slots}"
                 )
             self.hybrid_state_pool = HybridStatePool(
                 hf_config,
@@ -290,6 +302,13 @@ class ModelRunner:
                 self.world_size,
             )
             bind_hybrid_state_to_modules(self.model, self.hybrid_state_pool)
+            if checkpoint_slots:
+                self.hybrid_state_checkpoints = HybridStateCheckpointPool(
+                    hf_config,
+                    checkpoint_slots,
+                    torch.device("cuda", self.rank),
+                    self.world_size,
+                )
 
         free, total = torch.cuda.mem_get_info()
         used = total - free
@@ -325,19 +344,66 @@ class ModelRunner:
         if config.preemption_recovery == "hybrid_swap":
             if self.hybrid_state_pool is None:
                 raise RuntimeError("hybrid_swap 需要 Qwen3.5 GDN state pool")
+            max_blocks_per_checkpoint = (config.max_model_len + self.block_size - 1) // self.block_size
+            chunk_blocks = chunk_blocks_for_budget(
+                payload, scale_cache, config.hybrid_swap_chunk_bytes, max_blocks_per_checkpoint
+            )
+            host_chunk_capacity = None
+            if config.hybrid_swap_host_bytes is not None:
+                host_chunk_capacity = config.hybrid_swap_host_bytes // kv_chunk_bytes(
+                    payload, scale_cache, chunk_blocks
+                )
             self.hybrid_swap_manager = HybridSwapManager(
                 payload,
                 scale_cache,
                 self.hybrid_state_pool,
                 config.hybrid_swap_max_checkpoints,
-                (config.max_model_len + self.block_size - 1) // self.block_size,
+                max_blocks_per_checkpoint,
+                chunk_blocks,
+                host_chunk_capacity,
             )
+            self.hybrid_swap_chunk_blocks = chunk_blocks
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
+
+    def _hybrid_state_slots(self, seqs: list[Sequence]) -> "torch.Tensor | None":
+        """绑定本批的 GDN active slot，并把命中的前缀检查点载入新建的 slot。
+
+        载入必须发生在本次前向之前，且只对本次新建（``slots_for_with_new`` 已清零）
+        的 slot 生效：已在跑的请求 slot 里是它自己一路算过来的历史，覆盖它等于把
+        序列的状态回拨到别的前缀。
+        """
+        pool = getattr(self, "hybrid_state_pool", None)
+        if pool is None:
+            return None
+        slots, newly_allocated = pool.slots_for_with_new([seq.seq_id for seq in seqs])
+        for seq, is_new in zip(seqs, newly_allocated, strict=True):
+            checkpoint_slot = getattr(seq, "hybrid_state_load_slot", -1)
+            if checkpoint_slot == -1:
+                continue
+            if self.hybrid_state_checkpoints is None:
+                raise RuntimeError(f"seq {seq.seq_id} 命中 GDN 检查点，但本 worker 没有检查点池")
+            if not is_new:
+                raise RuntimeError(f"seq {seq.seq_id} 已持有 GDN state slot，不能再载入前缀检查点")
+            self.hybrid_state_checkpoints.load_into(pool, seq.seq_id, checkpoint_slot)
+        return slots
+
+    def _save_hybrid_checkpoints(self, seqs: list[Sequence]) -> None:
+        """把本步末尾正好落在检查点边界的请求状态写回预留槽位。
+
+        只做设备侧拷贝；这份内容要等 Scheduler 在 postprocess 里发布哈希后才可被
+        别的请求命中，中途失败的槽位由 ``HybridStateIndex.abort`` 回收。
+        """
+        if self.hybrid_state_checkpoints is None:
+            return
+        for seq in seqs:
+            checkpoint_slot = getattr(seq, "hybrid_state_save_slot", -1)
+            if checkpoint_slot != -1:
+                self.hybrid_state_checkpoints.save_from(self.hybrid_state_pool, seq.seq_id, checkpoint_slot)
 
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
@@ -447,12 +513,7 @@ class ModelRunner:
                 run_start = run_end
             prefill_groups = tuple(groups)
 
-        hybrid_state_pool = getattr(self, "hybrid_state_pool", None)
-        state_slots = (
-            hybrid_state_pool.slots_for([seq.seq_id for seq in seqs])
-            if hybrid_state_pool is not None
-            else None
-        )
+        state_slots = self._hybrid_state_slots(seqs)
         set_context(
             True,
             cu_seqlens_q,
@@ -490,12 +551,7 @@ class ModelRunner:
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
         cu_seqlens_q = torch.arange(len(seqs) + 1, dtype=torch.int32, device=input_ids.device)
-        hybrid_state_pool = getattr(self, "hybrid_state_pool", None)
-        state_slots = (
-            hybrid_state_pool.slots_for([seq.seq_id for seq in seqs])
-            if hybrid_state_pool is not None
-            else None
-        )
+        state_slots = self._hybrid_state_slots(seqs)
         set_context(
             False,
             cu_seqlens_q=cu_seqlens_q,
@@ -575,6 +631,7 @@ class ModelRunner:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         sampling = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
+        self._save_hybrid_checkpoints(seqs)
         if self.rank == 0:
             temperatures, filters = sampling
             logits = self.apply_presence_penalty(logits, seqs)
@@ -676,6 +733,7 @@ class ModelRunner:
                 logits, fused = self.run_model(input_ids, positions, True, return_eagle_features=True)
             else:
                 logits = self.run_model(input_ids, positions, True)
+            self._save_hybrid_checkpoints(seqs)
             accepted_lists = None
             if self.rank == 0:
                 chunks = torch.split(logits, kept, dim=0)
