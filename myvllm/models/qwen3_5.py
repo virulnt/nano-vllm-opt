@@ -1,5 +1,7 @@
 """Qwen3.5 dense text backbone for the initial BF16 hybrid-model bring-up."""
 
+from typing import ClassVar
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -8,8 +10,16 @@ from transformers import Qwen3_5TextConfig
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.attention import Attention
 from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
-from myvllm.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
+from myvllm.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+    get_execution_plan,
+    get_quant_mode,
+    get_w8a8_fp8_producer_backend,
+)
 from myvllm.layers.rotary_embedding import get_rope
+from myvllm.quant.scheme import ExecutionPlan
 from myvllm.utils.context import get_context
 
 
@@ -45,11 +55,29 @@ class Qwen3_5RMSNormGated(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(head_dim))
+        # 与通用 RMSNorm producer 一致，构造期捕获执行方案；ModelRunner 构造模型后会
+        # 重置进程级 quant mode，forward 时再读取会丢失真实 dispatch。
+        self.execution_plan = get_execution_plan()
+        self.fp8_producer_backend = (
+            get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
+        )
+        self.fp8_quantized_output = (
+            self.execution_plan is ExecutionPlan.W8A8_FP8 and self.fp8_producer_backend == "cuda"
+        )
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         normalized = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
         normalized = self.weight * normalized.to(x.dtype)
         return (normalized * F.silu(gate.float())).to(x.dtype)
+
+    def forward_quantized(self, x: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """对 ``[M, H, K]`` 直接产生供 GDN out_proj 消费的 per-token FP8 A8。"""
+        assert self.fp8_quantized_output, (
+            "Qwen3.5 GDN forward_quantized 仅支持构造期选择 W8A8_FP8 CUDA producer backend"
+        )
+        from operators.gdn.cuda import gated_rmsnorm_quantized_fp8
+
+        return gated_rmsnorm_quantized_fp8(x, gate, self.weight, self.eps)
 
 
 class Qwen3_5Attention(nn.Module):
@@ -113,10 +141,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.conv_dim = self.key_dim * 2 + self.value_dim
         self.conv_kernel_size = config.linear_conv_kernel_dim
 
-        self.in_proj_qkv = ColumnParallelLinear(config.hidden_size, self.conv_dim, bias=False)
-        self.in_proj_z = ColumnParallelLinear(config.hidden_size, self.value_dim, bias=False)
-        self.in_proj_b = ColumnParallelLinear(config.hidden_size, self.num_value_heads, bias=False)
-        self.in_proj_a = ColumnParallelLinear(config.hidden_size, self.num_value_heads, bias=False)
+        # RedHatAI INT8 工件把全部 linear-attention projections 留为 BF16；Shashwat42
+        # FP8_DYNAMIC 工件则量化这五类 Linear。构造布局必须逐产物血缘匹配，不能把
+        # FP8 的 in_proj_a/b 当成普通浮点权重加载。
+        quantize_gdn_projections = get_quant_mode() != "w8a8_int8"
+        self.in_proj_qkv = ColumnParallelLinear(
+            config.hidden_size, self.conv_dim, bias=False, quantize=quantize_gdn_projections
+        )
+        self.in_proj_z = ColumnParallelLinear(
+            config.hidden_size, self.value_dim, bias=False, quantize=quantize_gdn_projections
+        )
+        self.in_proj_b = ColumnParallelLinear(
+            config.hidden_size, self.num_value_heads, bias=False, quantize=quantize_gdn_projections
+        )
+        self.in_proj_a = ColumnParallelLinear(
+            config.hidden_size, self.num_value_heads, bias=False, quantize=quantize_gdn_projections
+        )
         self.conv1d = nn.Conv1d(
             self.conv_dim,
             self.conv_dim,
@@ -127,7 +167,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.dt_bias = nn.Parameter(torch.ones(self.num_value_heads))
         self.A_log = nn.Parameter(torch.empty(self.num_value_heads, dtype=torch.float32))
         self.norm = Qwen3_5RMSNormGated(self.value_head_dim, config.rms_norm_eps)
-        self.out_proj = RowParallelLinear(self.value_dim, config.hidden_size, bias=False)
+        self.out_proj = RowParallelLinear(
+            self.value_dim, config.hidden_size, bias=False, quantize=quantize_gdn_projections
+        )
+        # GDN kernel 只实现 CUDA FP8 producer；Triton producer、关闭 fusion 及非 FP8 模式
+        # 保持 norm 后由 Linear 自行量化的既有路径，不能暗中换 backend。
+        self.gdn_fp8_fused = (
+            self.out_proj.producer_fused
+            and self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8
+            and self.norm.fp8_quantized_output
+        )
 
         # 空张量表示 warmup/no-cache；正式请求前由 hybrid state layout 绑定。
         self.conv_state_cache = torch.tensor([])
@@ -161,6 +210,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if has_cache:
             self.conv_state_cache.index_copy_(0, context.state_slots, torch.stack(next_states))
         return torch.cat(outputs, dim=0)
+
+    def _project_output(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """按构造期 dispatch 将 per-head GDN 输出投影回 hidden size。"""
+        output = output.view(-1, self.num_value_heads, self.value_head_dim)
+        gate = gate.view(-1, self.num_value_heads, self.value_head_dim)
+        if self.gdn_fp8_fused:
+            output_q, output_scale = self.norm.forward_quantized(output, gate)
+            return self.out_proj.forward_quantized(output_q.flatten(1), output_scale)
+        output = self.norm(output, gate)
+        return self.out_proj(output.flatten(1))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         context = get_context()
@@ -199,8 +258,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         if has_cache:
             self.recurrent_state_cache.index_copy_(0, context.state_slots, final_state.float())
-        output = self.norm(output.reshape(-1, self.value_head_dim), z)
-        return self.out_proj(output.view(-1, self.value_dim))
+        return self._project_output(output, z)
 
 
 class Qwen3_5MLP(nn.Module):
@@ -258,7 +316,7 @@ class Qwen3_5Model(nn.Module):
 class Qwen3_5ForCausalLM(nn.Module):
     """只加载官方 multimodal checkpoint 的 language model 权重。"""
 
-    packed_modules_mapping = {
+    packed_modules_mapping: ClassVar[dict[str, tuple[str, int]]] = {
         "gate_proj": ("gate_up_proj", 0),
         "up_proj": ("gate_up_proj", 1),
     }
@@ -274,7 +332,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     @staticmethod
     def map_checkpoint_weight_name(name: str) -> str | None:
         """把 conditional-generation checkpoint 映射到 text-only module tree。"""
-        if name.startswith("model.visual.") or name.startswith("mtp."):
+        if name.startswith(("model.visual.", "mtp.")):
             return None
         prefix = "model.language_model."
         if name.startswith(prefix):

@@ -11,6 +11,8 @@ dependencies = [
     # 仅用于 benchmark/测试对比（flash_attn 对比后端与对照组），引擎默认 triton 后端不依赖。
     # 官方暂未提供 Torch 2.10 + CUDA 12 的 x86_64 wheel；该社区 wheel 的构建环境与项目一致。
     "flash-attn @ https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
+    # Qwen3.5 的 Gated DeltaNet recurrence；模型路径缺包时显式报错，不走 Torch fallback。
+    "flash-linear-attention[cuda]==0.5.2",
     "xxhash==3.7.0",
     # 固定数值栈，避免量化校准结果随 NumPy 次版本漂移。
     "numpy==2.2.6",

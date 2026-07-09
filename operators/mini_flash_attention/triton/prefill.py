@@ -212,8 +212,13 @@ def varlen_prefill_triton(
         scale = head_dim ** -0.5
 
     num_seqs = cu_seqlens_q.numel() - 1
-    out  = torch.empty_like(q)
-    grid = (triton.cdiv(max_seqlen_q, BLOCK_M), num_seqs, num_q_heads)
+    out = torch.empty_like(q)
+    # head_dim=256 时 BN=64/stages=2 需要 147456 B shared memory，超过 Ada
+    # 每 block 的 101376 B 上限；缩小 N tile，而不是在运行期切换 attention backend。
+    block_m = 64 if head_dim >= 256 else BLOCK_M
+    block_n = 32 if head_dim >= 256 else BLOCK_N
+    num_warps = 4 if head_dim >= 256 else NUM_WARPS
+    grid = (triton.cdiv(max_seqlen_q, block_m), num_seqs, num_q_heads)
 
     _varlen_prefill_kernel[grid](
         q, k, v, out,
@@ -228,11 +233,11 @@ def varlen_prefill_triton(
         0, 0, 0, 0, 0, 0,             # 缩放页 strides 占位
         num_kv_heads, num_q_heads, scale,
         BLOCK_SIZE=256,
-        BM=BLOCK_M, BN=BLOCK_N,
+        BM=block_m, BN=block_n,
         HEAD_DIM=head_dim,
         PAGED=False,
         QUANT_KV=False,
-        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+        num_warps=num_warps, num_stages=NUM_STAGES,
     )
     return out
 

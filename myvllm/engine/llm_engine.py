@@ -51,6 +51,8 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         self.eos = config.eos
         self.scheduler = Scheduler(config)
+        if config.preemption_recovery == "hybrid_swap":
+            self.scheduler.set_hybrid_swap_hooks(self)
         # Scheduler 持有 CRITICAL 状态和触发决策；engine 只把 rank0 score tensor
         # 与同一个 BlockManager 绑定成 reclaim 执行器。
         self.eviction = (
@@ -127,6 +129,7 @@ class LLMEngine:
             return self.model_runner.call("_prefill_logits", seq)
         finally:
             bm.deallocate(seq)
+            self.model_runner.call("release_sequence_states", [seq.seq_id])
 
     def forward_logits_chunked(self, token_ids: list[int], chunk_size: int) -> torch.Tensor:
         """以分块 KV 回读计算 cache-aware teacher-forced logits。
@@ -152,6 +155,7 @@ class LLMEngine:
             return self.model_runner.call("_prefill_logits_chunked", seq, chunk_size)
         finally:
             bm.deallocate(seq)
+            self.model_runner.call("release_sequence_states", [seq.seq_id])
 
     def step(self):
         """调度并执行一个批次，然后提交模型结果。
@@ -161,6 +165,10 @@ class LLMEngine:
             ``(seq_id, token_ids, finish_reason)``，仅包含本步可见增量。
         """
         seqs, is_prefill = self.scheduler.schedule()
+        if not seqs:
+            # CUDA D2H/H2D 正在飞行时没有 sequence 可安全执行；下一轮 schedule
+            # 会先 poll event。这里不能调用 ModelRunner.run([])。
+            return [], 0, 0
         # 增量基线：schedule 已把 draft 暂存进 token_ids（stage_drafts），须扣回
         befores = [seq.num_completion_tokens - len(seq.draft_tokens) for seq in seqs]
         # num_scheduled_tokens 在 postprocess 中会清零，须在此之前统计
@@ -172,15 +180,19 @@ class LLMEngine:
         # 无论是否投机都要排空：finish/abort/preempt 在 Scheduler 里无条件登记
         # dead_seq_ids（eagle3 的 draft 状态回收要用），不排空会让该表无限增长。
         dead_seq_ids = self.scheduler.drain_dead_seq_ids()
+        if dead_seq_ids:
+            # preempted 请求可能在同一 schedule 末尾重新入场；必须在 prepare_* 为它
+            # 重新分配 state slot 之前释放旧状态。
+            self.model_runner.call("release_sequence_states", dead_seq_ids)
         if self.scheduler.speculative:
-            accepted = self.model_runner.call("run_speculative", seqs, dead_seq_ids)
+            accepted = self.model_runner.call("run_speculative", seqs, None)
             self.scheduler.postprocess_speculative(seqs, accepted)
-            finished_seq_ids = self.scheduler.drain_dead_seq_ids()
-            if finished_seq_ids:
-                self.model_runner.call("release_speculative_states", finished_seq_ids)
         else:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        finished_seq_ids = self.scheduler.drain_dead_seq_ids()
+        if finished_seq_ids:
+            self.model_runner.call("release_sequence_states", finished_seq_ids)
         outputs = []
         for seq, before in zip(seqs, befores):
             delta = seq.completion_token_ids[before:]
@@ -189,9 +201,40 @@ class LLMEngine:
                 outputs.append((seq.seq_id, delta, finish))
         return outputs, prefill_tokens, decode_tokens
 
+    def start_hybrid_swap_out(self, seq: Sequence) -> None:
+        bytes_by_part = self.model_runner.call(
+            "start_hybrid_swap_out", seq.seq_id, seq.swap_generation, list(seq.block_table)
+        )
+        self.scheduler.stats.swap_out_bytes += bytes_by_part["total"]
+
+    def poll_hybrid_swap_out(self, seq: Sequence) -> bool:
+        return self.model_runner.call("poll_hybrid_swap_out", seq.seq_id, seq.swap_generation)
+
+    def release_hybrid_swap_source(self, seq: Sequence) -> None:
+        self.model_runner.call("release_hybrid_swap_source", seq.seq_id, seq.swap_generation)
+
+    def start_hybrid_restore(self, seq: Sequence) -> None:
+        self.model_runner.call("start_hybrid_restore", seq.seq_id, seq.swap_generation, list(seq.block_table))
+
+    def poll_hybrid_restore(self, seq: Sequence) -> bool:
+        return self.model_runner.call("poll_hybrid_restore", seq.seq_id, seq.swap_generation)
+
+    def finish_hybrid_restore(self, seq: Sequence) -> None:
+        self.model_runner.call("finish_hybrid_restore", seq.seq_id, seq.swap_generation)
+
+    def discard_hybrid_checkpoint(self, seq: Sequence) -> None:
+        self.model_runner.call("discard_hybrid_checkpoint", seq.seq_id, seq.swap_generation)
+
+    def discard_failed_hybrid_checkpoint(self, seq: Sequence) -> None:
+        self.model_runner.call("discard_failed_hybrid_checkpoint", seq.seq_id, seq.swap_generation)
+
     def abort_request(self, seq_id: int) -> bool:
-        """中止指定请求并回收其资源；不存在或已完成时返回 ``False``。"""
-        return self.scheduler.abort(seq_id)
+        """中止指定请求并回收其 block、draft 与 GDN state。"""
+        aborted = self.scheduler.abort(seq_id)
+        if aborted:
+            dead_seq_ids = self.scheduler.drain_dead_seq_ids()
+            self.model_runner.call("release_sequence_states", dead_seq_ids)
+        return aborted
 
     def is_finished(self):
         """返回 scheduler 是否已没有等待或运行中的请求。"""

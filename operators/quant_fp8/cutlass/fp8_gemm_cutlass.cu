@@ -4,10 +4,12 @@
 // K 维未按 16 个 FP8 元素对齐、输入/输出不合法或 can_implement 失败均显式报错，不换 backend。
 
 #include "cutlass/cutlass.h"
-#include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
-#include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/gemm.h"
 #include "cutlass/gemm/kernel/default_gemm_universal_with_visitor.h"
+#include "cutlass/gemm/device/gemm_universal_adapter.h"
+// CUTLASS 3.x 的 2.x EVT 聚合头依赖上述 GEMM 头先声明 GemmCoord、NumericConverter
+// 与 FloatRoundStyle；它不是可按字典序提前的 self-contained header。
+#include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

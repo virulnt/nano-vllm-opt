@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -102,7 +101,21 @@ def _validate_quantization_config(
     """
     _require_equal(config, "quant_method", "compressed-tensors")
     _require_equal(config, "quantization_status", "compressed")
-    _require_equal(config, "ignore", ["lm_head"])
+    ignore_raw = config.get("ignore")
+    if not isinstance(ignore_raw, list) or "lm_head" not in ignore_raw or not all(
+        isinstance(name, str) for name in ignore_raw
+    ):
+        raise QuantArtifactError("quantization_config.ignore 必须是包含 'lm_head' 的字符串列表")
+    if ignore_raw != ["lm_head"]:
+        qwen35_allowed = all(
+            name == "lm_head"
+            or name == "re:^mtp.*"
+            or name.startswith("model.visual.")
+            or (name.startswith("model.language_model.layers.") and ".linear_attn." in name)
+            for name in ignore_raw
+        )
+        if not qwen35_allowed:
+            raise QuantArtifactError(f"quantization_config.ignore 不受支持: {ignore_raw!r}")
 
     top_format = config.get("format")
     if top_format not in FORMAT_TO_EXECUTION_PLAN:
@@ -138,16 +151,30 @@ def _validate_quantization_config(
         raise QuantArtifactError(
             f"quantization_config.format={top_format!r} 与 {base} 量化语义匹配出的方案 {plan.value!r} 不一致"
         )
-    return ("Linear",), ("lm_head",), plan
+    return ("Linear",), tuple(ignore_raw), plan
 
 
-def _expected_quantized_modules(model_config: Mapping) -> dict[str, tuple[int, int]]:
-    """由受支持架构的 Linear 契约生成模块集合，禁止从 scale 张量反推。"""
+def _expected_quantized_modules(
+    model_config: Mapping,
+    ignored: tuple[str, ...],
+) -> dict[str, tuple[int, int]]:
+    """由架构与产物 ``ignore`` 生成量化 Linear 集合，禁止从 scale 张量反推。"""
     architectures = model_config.get("architectures")
     if not isinstance(architectures, list) or len(architectures) != 1:
         raise QuantArtifactError("config.json.architectures 必须包含一个受支持架构")
-    if architectures[0] not in {"Qwen3ForCausalLM", "LlamaForCausalLM"}:
+    architecture = architectures[0]
+    if architecture == "Qwen3_5ForConditionalGeneration":
+        text_config = model_config.get("text_config")
+        if not isinstance(text_config, Mapping):
+            raise QuantArtifactError("Qwen3.5 config.json.text_config 必须是 object")
+        config = text_config
+        checkpoint_prefix = "model.language_model."
+    elif architecture in {"Qwen3ForCausalLM", "LlamaForCausalLM"}:
+        config = model_config
+        checkpoint_prefix = "model."
+    else:
         raise QuantArtifactError(f"config.json.architectures 不支持 {architectures!r}")
+
     required = (
         "hidden_size",
         "intermediate_size",
@@ -157,33 +184,74 @@ def _expected_quantized_modules(model_config: Mapping) -> dict[str, tuple[int, i
     )
     values: dict[str, int] = {}
     for name in required:
-        value = model_config.get(name)
+        value = config.get(name)
         if not isinstance(value, int) or value <= 0:
-            raise QuantArtifactError(f"config.json.{name} 必须是正整数")
+            raise QuantArtifactError(f"text config.{name} 必须是正整数")
         values[name] = value
     hidden = values["hidden_size"]
-    head_dim = model_config.get("head_dim", hidden // values["num_attention_heads"])
+    head_dim = config.get("head_dim", hidden // values["num_attention_heads"])
     if not isinstance(head_dim, int) or head_dim <= 0:
-        raise QuantArtifactError("config.json.head_dim 必须是正整数")
+        raise QuantArtifactError("text config.head_dim 必须是正整数")
     q_size = values["num_attention_heads"] * head_dim
     kv_size = values["num_key_value_heads"] * head_dim
     intermediate = values["intermediate_size"]
+    layer_types = config.get("layer_types")
+    if architecture == "Qwen3_5ForConditionalGeneration" and (
+        not isinstance(layer_types, list) or len(layer_types) != values["num_hidden_layers"]
+    ):
+        raise QuantArtifactError("Qwen3.5 text_config.layer_types 与 num_hidden_layers 不匹配")
 
     expected: dict[str, tuple[int, int]] = {}
     for layer in range(values["num_hidden_layers"]):
-        prefix = f"model.layers.{layer}."
+        prefix = f"{checkpoint_prefix}layers.{layer}."
+        if architecture != "Qwen3_5ForConditionalGeneration" or layer_types[layer] == "full_attention":
+            expected.update(
+                {
+                    prefix + "self_attn.q_proj": (
+                        q_size * (2 if architecture == "Qwen3_5ForConditionalGeneration" else 1),
+                        hidden,
+                    ),
+                    prefix + "self_attn.k_proj": (kv_size, hidden),
+                    prefix + "self_attn.v_proj": (kv_size, hidden),
+                    prefix + "self_attn.o_proj": (hidden, q_size),
+                }
+            )
+        elif layer_types[layer] == "linear_attention":
+            gdn_fields = (
+                "linear_num_key_heads",
+                "linear_key_head_dim",
+                "linear_num_value_heads",
+                "linear_value_head_dim",
+            )
+            gdn_values = {name: config.get(name) for name in gdn_fields}
+            if not all(isinstance(value, int) and value > 0 for value in gdn_values.values()):
+                raise QuantArtifactError(f"Qwen3.5 GDN 维度必须是正整数: {gdn_values!r}")
+            key_dim = gdn_values["linear_num_key_heads"] * gdn_values["linear_key_head_dim"]
+            value_dim = gdn_values["linear_num_value_heads"] * gdn_values["linear_value_head_dim"]
+            conv_dim = key_dim * 2 + value_dim
+            expected.update(
+                {
+                    prefix + "linear_attn.in_proj_qkv": (conv_dim, hidden),
+                    prefix + "linear_attn.in_proj_z": (value_dim, hidden),
+                    prefix + "linear_attn.in_proj_b": (gdn_values["linear_num_value_heads"], hidden),
+                    prefix + "linear_attn.in_proj_a": (gdn_values["linear_num_value_heads"], hidden),
+                    prefix + "linear_attn.out_proj": (hidden, value_dim),
+                }
+            )
+        else:
+            raise QuantArtifactError(f"Qwen3.5 layer_types[{layer}] 不受支持: {layer_types[layer]!r}")
         expected.update(
             {
-                prefix + "self_attn.q_proj": (q_size, hidden),
-                prefix + "self_attn.k_proj": (kv_size, hidden),
-                prefix + "self_attn.v_proj": (kv_size, hidden),
-                prefix + "self_attn.o_proj": (hidden, q_size),
                 prefix + "mlp.gate_proj": (intermediate, hidden),
                 prefix + "mlp.up_proj": (intermediate, hidden),
                 prefix + "mlp.down_proj": (hidden, intermediate),
             }
         )
-    return expected
+
+    # compressed-tensors 的 ignore 以 checkpoint module 名为准。当前允许的 text
+    # 项都是精确 Linear 名；visual/MTP 不在 text-only expected 集合中，无需特殊占位。
+    ignored_set = set(ignored)
+    return {name: shape for name, shape in expected.items() if name not in ignored_set}
 
 
 def _artifact_files(path: Path) -> tuple[Path, ...]:
@@ -285,21 +353,19 @@ def inspect_quant_artifact(path: str | Path, *, tensor_parallel_size: int = 1) -
     if not isinstance(quant_config, Mapping):
         raise QuantArtifactError("config.json.quantization_config 缺失")
     targets, ignore, plan = _validate_quantization_config(quant_config)
-    expected = _expected_quantized_modules(model_config)
+    expected = _expected_quantized_modules(model_config, ignore)
     files = _artifact_files(root)
     headers = _read_tensor_headers(files)
     _validate_tensor_headers(headers, expected, TENSOR_DTYPE_TAG[plan])
 
     manifest_path = root / ARTIFACT_MANIFEST_FILENAME
-    if manifest_path.is_file():
-        manifest = load_artifact_manifest(manifest_path)
-        validate_artifact_files(root, manifest)
-    else:
-        warnings.warn(
-            f"{root} 缺少 {ARTIFACT_MANIFEST_FILENAME}；加载契约有效，但本次产物不可完整回放",
-            UserWarning,
-            stacklevel=2,
+    if not manifest_path.is_file():
+        raise QuantArtifactError(
+            f"正式 compressed-tensors W8A8 产物缺少 {ARTIFACT_MANIFEST_FILENAME}；"
+            "拒绝加载不可完整回放的量化血缘"
         )
+    manifest = load_artifact_manifest(manifest_path)
+    validate_artifact_files(root, manifest)
     return QuantArtifactMetadata(
         path=str(root),
         quant_method=str(quant_config["quant_method"]),

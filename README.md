@@ -16,6 +16,62 @@
 uv sync --extra dev
 ```
 
+### Qwen3.5-4B text-only bring-up
+
+已支持单卡 text-only：官方 BF16 权重，以及 compressed-tensors 的 INT8 W8A8（RedHatAI）与
+FP8 W8A8（Shashwat42）产物；三档权重各自可搭配 BF16 KV 或运行时 FP8 per-token-head KV。
+全部使用 eager，vision tower、MTP、prefix cache、KV eviction 与 speculative decoding 暂不接入。
+原精度 KV 使用 FlashAttention，且 paged decode 要求 `kvcache_block_size` 是 256 的倍数；
+运行时 FP8 KV 使用现有 Triton consumer-fused 路径和 16-token page。
+
+```bash
+# 官方 BF16 权重 + BF16 KV
+uv run python example_qwen35.py
+
+# INT8 W8A8 权重 + 运行时 FP8 KV
+uv run python example_qwen35.py \
+  --model "$HOME/huggingface/Qwen3.5-4B-W8A8" --fp8-kv
+```
+
+该路径只为 8 层 full-attention 分配 paged KV，并为 24 层 Gated DeltaNet 按 active sequence
+维护 conv/recurrent state；序列结束、abort 或 preempt 时回收 state slot。RTX 4070 SUPER 上，
+BF16 最后一个 prompt token 的 logits 与 Transformers BF16 baseline 对拍为 `max_abs=0.125`、
+`mean_abs=0.02263`，同一 chat prompt 的 16 个 greedy token 完全一致；INT8 W8A8 + BF16 KV
+和 INT8 W8A8 + FP8 KV 在该 smoke prompt 上也都产生同一组 16 个 greedy token；六格
+（三档权重 × 两档 KV）的 16 个 greedy token 与 SHA256 完全一致。
+
+### Qwen3.5 混合状态抢占恢复
+
+Qwen3.5 的显存回收链路分三级，**不含 active KV eviction**（capability matrix 显式拒绝它）：
+
+1. **Level 1 Prefix Reclaim**——回收 `ref_count == 0` 的 inactive prefix block；本轮 Qwen3.5
+   强制 `enable_prefix_cache=False`，该级不参与；
+2. **Level 2 Request Preemption**——显存不足时暂停 running request，默认恢复方式是释放状态
+   后重新 prefill（`preemption_recovery="recompute"`）；
+3. **Level 3 Hybrid-State Swap**——`preemption_recovery="hybrid_swap"` 时，把该请求的 KV
+   payload（及量化 KV 的 scale 页）与 24 层 GDN conv/FP32 recurrent state 作为**同一个
+   generation、同一个 token boundary 的 checkpoint** 异步换出到 pinned host memory；恢复时
+   重新租用物理页与 state slot，`SWAPPED → RESTORING → RUNNING` 只在 KV 与 GDN 的 H2D
+   completion event 都完成后发生。搬运的是 raw stored bytes，不额外量化或近似。
+
+Level 3 是 Level 2 的另一条恢复路径，不是新的 prefix tier，也不是 eviction policy。既有的
+Qwen3 实验性 active KV eviction 属于另一条线（见下文「三级 KV 风险驱逐」），不是 Qwen3.5 的
+Level 3。
+
+固定 trace 四档对照（A 无抢占上界 / B recompute / C 同步 swap / D 异步 swap）的复现入口：
+
+```bash
+uv run python -m tests.benchmarks.hybrid_swap_bench \
+  --contexts 1024,4096,8192 --kv fp16 --weights bf16 --arms A,B,C,D \
+  --json data/hybrid_swap/context-sweep.json
+```
+
+RTX 4070 SUPER、Qwen3.5-4B BF16 + BF16 KV、两条请求的固定 trace 上：decode 中段抢占后恢复到
+同一逻辑边界，8K context 下 recompute 需 1484.4 ms，同步 swap 57.1 ms、异步 swap 84.3 ms；
+整条 trace 的完成时间 recompute 为无抢占上界的 1.56×，两档 swap 均在 1.04× 以内。四档、三个
+context 的 greedy token 输出逐 token 相同；三档权重 × 两档 KV 的六格支持组合同样逐 token
+一致。口径、边界与原始数据见[优化报告](docs/optimization-report.md) §7。
+
 ## 实测结果
 
 ### Serving（待新协议重测）
@@ -114,6 +170,10 @@ validation，而不再是日常量化门禁：
 能力提升或退化。
 
 ### 三级 KV 风险驱逐
+
+本节描述 Qwen3-4B 实验线的三级链路，其 Level 3 是有损的 active KV eviction；Qwen3.5 的
+capability matrix 显式拒绝 active eviction，它的 Level 3 是上文的 hybrid-state swap，两条链路
+不共享 victim 选择，也不能互相引用结论。
 
 生产路径把有损 reclaim 限制为最后一级：Level 1 是无损的 prefix-cache replacement；Level 2 在
 KV allocation failure 时 preempt 并记录重算代价；仅当 KV pool utilization 达到 95%，且最近 32 个

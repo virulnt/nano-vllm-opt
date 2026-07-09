@@ -61,8 +61,9 @@ class BlockManager:
     block 时才移除其旧哈希注册，避免前缀缓存指向已被覆盖的内容。
     """
 
-    def __init__(self, num_blocks: int, block_size: int, policy: str = "arc"):
+    def __init__(self, num_blocks: int, block_size: int, policy: str = "arc", enable_prefix_cache: bool = True):
         self.block_size = block_size
+        self.enable_prefix_cache = enable_prefix_cache
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = {}
         # 空闲块池即 Prefix Cache 替换策略对象；对外仍以 free_block_ids 暴露，
@@ -160,6 +161,8 @@ class BlockManager:
         调用方会重试，同一次 miss 因此被重复计账；同哈希多副本还会让重试做出方向相反
         的两次学习（缺陷 D1）。
         """
+        if not self.enable_prefix_cache:
+            return 0 if len(self.free_block_ids) >= seq.num_blocks else -1
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
@@ -215,10 +218,53 @@ class BlockManager:
             block.ref_count -= 1
             if block.ref_count == 0:
                 self._deallocate_block(block_id)
+        seq.block_table.clear()
         seq.num_cached_tokens = 0
         # 抢占后整段重新 prefill，保留长度回到全长；eviction_dirty 保守不复位
         seq.num_evicted_tokens = 0
+
+    def release_for_swap(self, seq: Sequence) -> list[int]:
+        """归还独占物理页但保留逻辑 cached boundary，供 lossless swap restore 使用。"""
+        block_ids = list(seq.block_table)
+        invalid = [block_id for block_id in block_ids if self.blocks[block_id].ref_count != 1]
+        if invalid:
+            block_id = invalid[0]
+            raise RuntimeError(
+                f"hybrid swap 要求独占 KV block，block {block_id} ref_count={self.blocks[block_id].ref_count}"
+            )
+        for block_id in reversed(block_ids):
+            self.blocks[block_id].ref_count = 0
+            self._deallocate_block(block_id)
         seq.block_table.clear()
+        return block_ids
+
+    def restore_swap_source_ownership(self, seq: Sequence, block_ids: list[int]) -> None:
+        """在 GDN source release 失败时回滚尚未被重新分配的 KV ownership。"""
+        if seq.block_table:
+            raise RuntimeError("hybrid swap source rollback 要求 sequence block table 为空")
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            if block.ref_count != 0 or block_id in self.used_block_ids:
+                raise RuntimeError(f"hybrid swap source block {block_id} 已被复用，不能回滚")
+        for block_id in block_ids:
+            self.free_block_ids.remove(block_id)
+            self.blocks[block_id].ref_count = 1
+            self.used_block_ids.add(block_id)
+        seq.block_table.extend(block_ids)
+
+    def allocate_for_swap_restore(self, seq: Sequence, num_blocks: int) -> list[int]:
+        """为完整 checkpoint 租新页且不重置其 cached-token boundary。"""
+        if self.enable_prefix_cache:
+            raise RuntimeError("hybrid swap restore 要求 prefix cache 关闭")
+        if seq.block_table:
+            raise RuntimeError("restore 前 sequence block table 必须为空")
+        if num_blocks != seq.swap_num_blocks:
+            raise ValueError(f"restore block 数应为 checkpoint 的 {seq.swap_num_blocks}，实际 {num_blocks}")
+        if len(self.free_block_ids) < num_blocks:
+            raise RuntimeError("KV blocks 不足，不能开始 hybrid restore")
+        for _ in range(num_blocks):
+            seq.block_table.append(self._allocate_block(seq))
+        return list(seq.block_table)
 
     def evict(self, seq: Sequence, table_indices: list[int]) -> int:
         """按块表下标整页驱逐，返回真实回收（引用归零）的块数。
@@ -296,6 +342,9 @@ class BlockManager:
 
     def hash_blocks(self, seq: Sequence):
         """注册本轮刚写满的 blocks；同内容并发副本在发布时合并。"""
+        # Hybrid 首阶段关闭 prefix reuse，因为 block metadata 尚未携带 GDN state。
+        if not self.enable_prefix_cache:
+            return
         # 驱逐删中间块后哈希链前缀断裂，任何后续注册都会污染前缀缓存。
         if seq.eviction_dirty:
             return

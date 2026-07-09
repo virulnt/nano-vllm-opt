@@ -49,6 +49,10 @@ class Context:
     # mixed batch 同时含 fresh 与 cache-backed 序列时按连续 run 分组。None 表示
     # 全批共享现有 block_tables 语义，不增加普通 prefill/decode 的派发开销。
     prefill_groups: tuple[PrefillGroup, ...] | None = None
+    # Hybrid GDN 使用同一 packed token 顺序；query_lengths 给出 host 侧分段，
+    # state_slots 把每条序列映射到 persistent conv/recurrent state pool。
+    query_lengths: tuple[int, ...] | None = None
+    state_slots: torch.Tensor | None = None
 
 
 _CONTEXT = Context()
@@ -70,6 +74,8 @@ def set_context(
     block_tables=None,
     logits_indices=None,
     prefill_groups=None,
+    query_lengths=None,
+    state_slots=None,
 ):
     """用 runner 准备好的批次元数据替换当前上下文。"""
     global _CONTEXT
@@ -84,6 +90,8 @@ def set_context(
         block_tables=block_tables,
         logits_indices=logits_indices,
         prefill_groups=prefill_groups,
+        query_lengths=query_lengths,
+        state_slots=state_slots,
     )
 
 

@@ -11,7 +11,7 @@ import sys
 class WorkerRequest:
     operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell"
     #                | "prefix_cache_capacity" | "prefix_cache_group" | "paper_cell_group"
-    #                | "quality_eval" | "retention_cell" | "ppl_eval"
+    #                | "quality_eval" | "retention_cell" | "ppl_eval" | "hybrid_swap_cell"
     model_path: str
     quantization: str | None
     config: dict
@@ -88,6 +88,10 @@ def worker_main(req_path: str, res_path: str) -> None:
         from tests.benchmarks.eviction_retention import op_retention_cell
 
         result = op_retention_cell(req)
+    elif req.operation == "hybrid_swap_cell":
+        from tests.benchmarks.hybrid_swap_bench import op_hybrid_swap_cell
+
+        result = op_hybrid_swap_cell(req)
     elif req.operation == "ppl_eval":
         from tests.benchmarks.ppl_eval import op_ppl_eval
 

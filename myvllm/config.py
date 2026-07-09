@@ -131,6 +131,14 @@ class Config:
     # 默认取 arc：它保留 lru 的纯空块优先语义，并把已观测的高压前缀复用收益用于
     # 常规请求；需要固定 recency 基线时必须显式传 "lru"。
     prefix_cache_eviction_policy: str = "arc"
+    # Qwen3.5 首阶段没有可随 prefix block 一起保存/恢复的 GDN recurrent state，
+    # 因此必须显式关闭；Qwen3/Llama 保持原有默认行为。
+    enable_prefix_cache: bool = True
+    # Request preemption 的恢复策略。hybrid_swap 只为 Qwen3.5 text-only 的完整
+    # Attention KV + GDN persistent state checkpoint 开放；不会悄悄退化为 recompute。
+    preemption_recovery: str = "recompute"
+    hybrid_swap_max_checkpoints: int = 1
+    hybrid_swap_overflow: str = "recompute"
     # 量化模式（默认 None=fp16）：
     #   "int8"      在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
     #   "w8a8_int8" 离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
@@ -315,6 +323,12 @@ class Config:
                 "prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'，"
                 f"实际 {self.prefix_cache_eviction_policy!r}"
             )
+        if self.preemption_recovery not in ("recompute", "hybrid_swap"):
+            raise ValueError("preemption_recovery 必须是 'recompute' 或 'hybrid_swap'")
+        if self.hybrid_swap_max_checkpoints < 1:
+            raise ValueError("hybrid_swap_max_checkpoints 必须 >= 1")
+        if self.hybrid_swap_overflow not in ("recompute", "reject"):
+            raise ValueError("hybrid_swap_overflow 必须是 'recompute' 或 'reject'")
         assert self.speculative_method in ("ngram", "eagle3")
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
@@ -376,7 +390,47 @@ class Config:
             assert self.quant_artifact_metadata.execution_plan == self.quantization
         elif not self.w8a8_producer_fusion:
             raise ValueError("w8a8_producer_fusion 只能与 quantization='w8a8_int8'/'w8a8_fp8' 同时使用")
-        self.hf_config = AutoConfig.from_pretrained(self.model)
+        loaded_hf_config = AutoConfig.from_pretrained(self.model)
+        if getattr(loaded_hf_config, "model_type", None) == "qwen3_5":
+            # 官方 4B checkpoint 是 multimodal wrapper；本阶段只实例化 language_model，
+            # 下游统一消费扁平的 text config，避免各模块分别判断嵌套结构。
+            self.hf_config = loaded_hf_config.text_config
+            self.hf_config.architectures = ["Qwen3_5ForCausalLM"]
+        else:
+            self.hf_config = loaded_hf_config
+        if type(self.enable_prefix_cache) is not bool:
+            raise TypeError("enable_prefix_cache 必须是 bool")
+        if "Qwen3_5ForCausalLM" in (getattr(self.hf_config, "architectures", None) or []):
+            unsupported = []
+            if self.tensor_parallel_size != 1:
+                unsupported.append("tensor_parallel_size 必须为 1")
+            if self.kvcache_dtype == "fp16":
+                if self.attention_backend != "flash_attn":
+                    unsupported.append("原精度 KV 要求 attention_backend='flash_attn'")
+                if self.kvcache_block_size % 256 != 0:
+                    unsupported.append("flash-attn paged decode 要求 kvcache_block_size 是 256 的倍数")
+            elif self.kvcache_dtype == "fp8_per_token_head":
+                if self.attention_backend != "triton":
+                    unsupported.append("FP8 KV 要求 attention_backend='triton'")
+            else:
+                unsupported.append("kvcache_dtype 仅支持 'fp16' 或 'fp8_e4m3fn'")
+            if self.enable_prefix_cache:
+                unsupported.append("enable_prefix_cache 必须为 False")
+            if self.quantization not in (None, "w8a8_int8", "w8a8_fp8"):
+                unsupported.append("权重量化仅支持 compressed-tensors W8A8 INT8/FP8")
+            if self.kv_eviction_min_retained_tokens is not None:
+                unsupported.append("暂不支持 KV eviction")
+            if self.speculative:
+                unsupported.append("暂不支持 speculative decoding")
+            if self.preemption_recovery == "hybrid_swap":
+                if not self.enforce_eager:
+                    unsupported.append("hybrid_swap 要求 enforce_eager=True")
+                if self.enable_prefix_cache:
+                    unsupported.append("hybrid_swap 要求 enable_prefix_cache=False")
+            if unsupported:
+                raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
+        elif self.preemption_recovery == "hybrid_swap":
+            raise ValueError("hybrid_swap 仅支持 Qwen3.5 text-only")
         cuda_preprocess_error = _cuda_decode_qkv_preprocess_error(self)
         if self.decode_qkv_preprocess_backend == "auto":
             # auto 是配置期、可审计的默认策略：只按静态能力矩阵选择，不在 ModelRunner

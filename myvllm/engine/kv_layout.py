@@ -14,10 +14,20 @@ from myvllm.engine.kv_quant import (
 
 
 def _kv_dims(hf_config, world_size: int) -> tuple[int, int, int]:
-    """从 hf_config 解出 (num_layers, num_kv_heads_本卡, head_dim)。"""
+    """解出需要 paged KV 的层数、每卡 KV heads 与 head_dim。
+
+    Hybrid 模型只有 ``full_attention`` 层拥有 K/V payload；linear-attention
+    recurrent state 由独立 state pool 管理，不能伪装成 KV layer。
+    """
     num_kv_heads = hf_config.num_key_value_heads // world_size
     head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-    return hf_config.num_hidden_layers, num_kv_heads, head_dim
+    layer_types = getattr(hf_config, "layer_types", None)
+    num_layers = (
+        sum(layer_type == "full_attention" for layer_type in layer_types)
+        if layer_types is not None
+        else hf_config.num_hidden_layers
+    )
+    return num_layers, num_kv_heads, head_dim
 
 
 def kv_block_bytes(

@@ -1,10 +1,12 @@
 import logging
 from collections import deque
 from dataclasses import dataclass
+from typing import Protocol
 
 from myvllm.config import Config
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
+from myvllm.engine.hybrid_swap import HybridTransferQuarantined
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.speculative import (
     NgramProposer,
@@ -21,6 +23,19 @@ class PreemptionEvent:
 
     step: int
     recompute_tokens: int
+
+
+class HybridSwapHooks(Protocol):
+    """Scheduler 与 rank-0 CUDA transfer owner 之间的窄接口。"""
+
+    def start_hybrid_swap_out(self, seq: Sequence) -> None: ...
+    def poll_hybrid_swap_out(self, seq: Sequence) -> bool: ...
+    def release_hybrid_swap_source(self, seq: Sequence) -> None: ...
+    def start_hybrid_restore(self, seq: Sequence) -> None: ...
+    def poll_hybrid_restore(self, seq: Sequence) -> bool: ...
+    def finish_hybrid_restore(self, seq: Sequence) -> None: ...
+    def discard_hybrid_checkpoint(self, seq: Sequence) -> None: ...
+    def discard_failed_hybrid_checkpoint(self, seq: Sequence) -> None: ...
 
 
 class Scheduler:
@@ -40,9 +55,18 @@ class Scheduler:
             config.num_kvcache_blocks,
             config.kvcache_block_size,
             getattr(config, "prefix_cache_eviction_policy", "arc"),
+            getattr(config, "enable_prefix_cache", True),
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.preemption_recovery = getattr(config, "preemption_recovery", "recompute")
+        self.hybrid_swap_overflow = getattr(config, "hybrid_swap_overflow", "recompute")
+        self.swapping_out: deque[Sequence] = deque()
+        self.swapped: deque[Sequence] = deque()
+        self.restoring: deque[Sequence] = deque()
+        self._swap_aborted: set[tuple[int, int]] = set()
+        self._hybrid_swap_hooks: HybridSwapHooks | None = None
+        self._hybrid_swap_fatal_error: HybridTransferQuarantined | None = None
         self.speculative = getattr(config, "speculative", False)
         self.speculative_method = getattr(config, "speculative_method", "ngram")
         self.num_speculative_tokens = getattr(config, "num_speculative_tokens", 4)
@@ -122,7 +146,13 @@ class Scheduler:
             self._last_critical_step = self.step_id
 
     def is_finished(self):
-        return not self.waiting and not self.running
+        return not self.waiting and not self.running and not self.swapping_out and not self.swapped and not self.restoring
+
+    def set_hybrid_swap_hooks(self, hooks: HybridSwapHooks) -> None:
+        """绑定唯一可持有 CUDA tensor/stream 的 ModelRunner owner。"""
+        if self.preemption_recovery != "hybrid_swap":
+            raise ValueError("recompute 配置不能绑定 hybrid swap hooks")
+        self._hybrid_swap_hooks = hooks
 
     def add(self, seq: Sequence):
         self.waiting.append(seq)
@@ -138,6 +168,22 @@ class Scheduler:
                     self.dead_seq_ids.append(seq.seq_id)
                     seq.status = SequenceStatus.FINISHED
                     return True
+        for q in (self.swapping_out, self.restoring):
+            for seq in q:
+                if seq.seq_id == seq_id:
+                    # In-flight CUDA copy still reads/writes this lease.  Completion polling
+                    # performs the actual release, so abort cannot expose it for reuse early.
+                    seq.status = SequenceStatus.FINISHED
+                    self._swap_aborted.add((seq.seq_id, seq.swap_generation))
+                    return True
+        for seq in list(self.swapped):
+            if seq.seq_id == seq_id:
+                self.swapped.remove(seq)
+                assert self._hybrid_swap_hooks is not None
+                self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
+                self.dead_seq_ids.append(seq.seq_id)
+                seq.status = SequenceStatus.FINISHED
+                return True
         return False
 
     def schedule(self) -> tuple[list[Sequence], bool]:
@@ -147,6 +193,10 @@ class Scheduler:
         不足，调度器会从队尾抢占较新的 running 序列以释放 blocks。
         """
         self.step_id += 1
+        if self._hybrid_swap_fatal_error is not None:
+            raise RuntimeError("hybrid swap CUDA stream 已隔离，engine 不能继续调度") from self._hybrid_swap_fatal_error
+        self.poll_hybrid_transfers()
+        self._start_one_hybrid_restore()
         self._update_pressure_state()
         scheduled_seqs = []
         num_batched_tokens = 0
@@ -210,6 +260,10 @@ class Scheduler:
 
         # ---- 用剩余 budget 排 prefill（chunked）：不早退，与 decode 同批 ----
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+            if self.preemption_recovery == "hybrid_swap" and (self.swapped or self.restoring):
+                # FIFO restore 尚未取得/写完 destination 时不接纳新请求，否则它可抢走
+                # 刚释放的 KV/GDN capacity，使最老 checkpoint 永久无法恢复。
+                break
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
@@ -246,22 +300,162 @@ class Scheduler:
             num_prefill_seqs += 1
 
         self._update_pressure_state()
+        if not scheduled_seqs and (self.swapping_out or self.swapped or self.restoring):
+            return [], False
         assert scheduled_seqs
         return scheduled_seqs, num_prefill_seqs > 0
 
     def preempt(self, seq: Sequence):
-        """释放序列的 KV blocks，并把它放回 waiting 队首重新 prefill。"""
+        """按显式配置走 recompute baseline 或完整 hybrid-state swap。"""
+        if self.preemption_recovery == "hybrid_swap":
+            self.preempt_hybrid_swap(seq)
+        else:
+            self.preempt_recompute(seq)
+
+    def preempt_recompute(self, seq: Sequence) -> None:
+        """释放 KV/GDN state 并把请求放回 waiting 队首重新 prefill。"""
         recompute_tokens = seq.num_cached_tokens
         self.recent_preemptions.append(PreemptionEvent(self.step_id, recompute_tokens))
         self.stats.preemptions += 1
         self.stats.recomputed_prefill_tokens += recompute_tokens
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
+        seq.swap_num_blocks = 0
         self.block_manager.deallocate(seq)
         # 目标 KV 已作废、序列将重新 prefill，draft 侧的 KV 与位置一并失效。
         self.dead_seq_ids.append(seq.seq_id)
         seq.drop_drafts()
         self.waiting.appendleft(seq)
+
+    def preempt_hybrid_swap(self, seq: Sequence) -> None:
+        """冻结一个完整 KV+GDN checkpoint；D2H 前绝不归还 source resource。"""
+        if self._hybrid_swap_hooks is None:
+            raise RuntimeError("hybrid_swap 已启用但没有 ModelRunner transfer hooks")
+        if seq.draft_tokens:
+            raise RuntimeError("hybrid_swap 不支持带未决 draft 的 sequence")
+        if not seq.block_table:
+            raise RuntimeError("hybrid_swap 需要已分配的 KV block table")
+        if any(self.block_manager.blocks[block_id].ref_count != 1 for block_id in seq.block_table):
+            raise RuntimeError("hybrid_swap 只支持 ref_count == 1 的独占 KV blocks")
+        seq.begin_hybrid_swap()
+        try:
+            self._hybrid_swap_hooks.start_hybrid_swap_out(seq)
+        except RuntimeError:
+            if self.hybrid_swap_overflow == "recompute":
+                self.stats.swap_overflow_recompute += 1
+                self.preempt_recompute(seq)
+                return
+            raise
+        seq.status = SequenceStatus.SWAPPING_OUT
+        self.swapping_out.append(seq)
+        self.stats.swap_preemptions += 1
+
+    def _fail_hybrid_transfer(self, seq: Sequence, queue: deque[Sequence]) -> None:
+        """在失败 copy 已停止后回收该 generation 的全部 GPU/host ownership。"""
+        queue.remove(seq)
+        self.block_manager.deallocate(seq)
+        try:
+            assert self._hybrid_swap_hooks is not None
+            self._hybrid_swap_hooks.discard_failed_hybrid_checkpoint(seq)
+        finally:
+            self._swap_aborted.discard((seq.seq_id, seq.swap_generation))
+            seq.status = SequenceStatus.FINISHED
+            self.dead_seq_ids.append(seq.seq_id)
+
+    def poll_hybrid_transfers(self) -> None:
+        """Commit transfer completion at scheduler boundaries, never in a CUDA callback."""
+        if self.preemption_recovery != "hybrid_swap":
+            return
+        assert self._hybrid_swap_hooks is not None
+        for seq in list(self.swapping_out):
+            try:
+                done = self._hybrid_swap_hooks.poll_hybrid_swap_out(seq)
+            except HybridTransferQuarantined as error:
+                self.stats.swap_failures += 1
+                self._hybrid_swap_fatal_error = error
+                raise
+            except RuntimeError:
+                self.stats.swap_failures += 1
+                self._fail_hybrid_transfer(seq, self.swapping_out)
+                raise
+            if not done:
+                continue
+            released_blocks = self.block_manager.release_for_swap(seq)
+            try:
+                self._hybrid_swap_hooks.release_hybrid_swap_source(seq)
+            except RuntimeError:
+                self.block_manager.restore_swap_source_ownership(seq, released_blocks)
+                self.stats.swap_failures += 1
+                self._fail_hybrid_transfer(seq, self.swapping_out)
+                raise
+            self.swapping_out.remove(seq)
+            key = (seq.seq_id, seq.swap_generation)
+            if key in self._swap_aborted:
+                self._swap_aborted.remove(key)
+                self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
+                self.dead_seq_ids.append(seq.seq_id)
+                continue
+            seq.status = SequenceStatus.SWAPPED
+            self.swapped.append(seq)
+            self.stats.swapped_requests_peak = max(self.stats.swapped_requests_peak, len(self.swapped))
+
+        for seq in list(self.restoring):
+            try:
+                done = self._hybrid_swap_hooks.poll_hybrid_restore(seq)
+            except HybridTransferQuarantined as error:
+                self.stats.swap_failures += 1
+                self._hybrid_swap_fatal_error = error
+                raise
+            except RuntimeError:
+                self.stats.swap_failures += 1
+                self._fail_hybrid_transfer(seq, self.restoring)
+                raise
+            if not done:
+                continue
+            self.restoring.remove(seq)
+            key = (seq.seq_id, seq.swap_generation)
+            if key in self._swap_aborted:
+                self._swap_aborted.remove(key)
+                self.block_manager.deallocate(seq)
+                self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
+                self.dead_seq_ids.append(seq.seq_id)
+                continue
+            # An explicit wait_event retains the stream dependency even if a future
+            # implementation polls readiness from a different host thread.
+            self._hybrid_swap_hooks.finish_hybrid_restore(seq)
+            seq.swap_num_blocks = 0
+            if seq.num_cached_tokens < seq.num_prompt_tokens:
+                # 只有未缓存 prompt suffix 才是 chunked prefill。完整 prefill 刚产出首个
+                # token 时 is_prefill 仍可能滞后为 True，按该标志恢复会跳过新页分配。
+                seq.is_prefill = True
+                seq.status = SequenceStatus.WAITING
+                self.waiting.appendleft(seq)
+            else:
+                seq.is_prefill = False
+                seq.status = SequenceStatus.RUNNING
+                self.running.append(seq)
+
+    def _start_one_hybrid_restore(self) -> None:
+        if self.preemption_recovery != "hybrid_swap" or not self.swapped:
+            return
+        assert self._hybrid_swap_hooks is not None
+        seq = self.swapped[0]
+        # 为现有 decode 和 restored request 的未缓存逻辑尾 token 留页；否则 FIFO restore
+        # 会吃光刚释放的 pool，让两个 boundary request 在 swap/restore 间永久乒乓。
+        running_headroom = sum(max(0, running.num_blocks - len(running.block_table)) for running in self.running)
+        restored_headroom = max(0, seq.num_blocks - seq.swap_num_blocks)
+        required_free = seq.swap_num_blocks + restored_headroom + running_headroom
+        if len(self.block_manager.free_block_ids) < required_free:
+            return
+        self.block_manager.allocate_for_swap_restore(seq, seq.swap_num_blocks)
+        try:
+            self._hybrid_swap_hooks.start_hybrid_restore(seq)
+        except Exception:
+            self.block_manager.deallocate(seq)
+            raise
+        self.swapped.popleft()
+        seq.status = SequenceStatus.RESTORING
+        self.restoring.append(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         """提交普通解码结果并同步缓存进度、停止状态与 block 引用。"""
