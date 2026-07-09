@@ -46,10 +46,12 @@ class _FakeScheduler:
     def __init__(self):
         self.waiting: list[SimpleNamespace] = []
         self.running: list[SimpleNamespace] = []
-        # 真实 Scheduler 无条件建这三个 transient 队列，与 preemption_recovery 无关。
+        # 真实 Scheduler 无条件建这四个 transient 队列，与 preemption_recovery、
+        # hybrid_state_host_bytes 都无关。
         self.swapping_out: list[SimpleNamespace] = []
         self.swapped: list[SimpleNamespace] = []
         self.restoring: list[SimpleNamespace] = []
+        self.prefix_restoring: list[SimpleNamespace] = []
         self.block_manager = _FakeBlockManager()
         self.stats = _FakeStats()
 

@@ -1,20 +1,4 @@
-"""Prefix Cache 的空闲物理块池与替换策略。
-
-与 ``eviction.py`` 在文件层面分开是刻意的：两者都会挑「牺牲哪一页 KV」，但语义
-互斥且分数不可复用。
-
-- ``eviction.py`` 的 ``PagedEvictionRunner`` 处理 **active KV**（``ref_count > 0``）：
-  有损、按 V/K importance、每序列预算；
-- 本模块处理 **free prefix KV**（``ref_count == 0``）：无损（丢的只是重算机会）、
-  按未来复用概率、全局共享池。
-
-两者共享分页与 block 生命周期，但 victim 分数互不复用；混用会让「命中率下降」既
-可能来自前缀淘汰、也可能来自 active KV 被删，无法归因。
-
-本模块的策略一律 **label-free**：只看 block 元数据与访问历史，不读任何上游标注的
-workload 标签。曾经实现过的 workload-aware 打分依赖「每请求带 workload tag + 离线
-profile」，该前提在本 serving 链路不成立，已下线。
-"""
+"""Prefix Cache 的空闲物理块池与替换策略。"""
 
 import heapq
 from collections import OrderedDict, deque
@@ -445,8 +429,7 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
 
     # ---- 分区容器 ----
 
-    def _add_to(self, table: dict, heap: list, block_id: int,
-                entry: tuple[float, int, int]) -> None:
+    def _add_to(self, table: dict, heap: list, block_id: int, entry: tuple[float, int, int]) -> None:
         last_accessed, num_hashed_tokens, block_hash = entry
         table[block_id] = entry
         heapq.heappush(heap, (last_accessed, -num_hashed_tokens, block_id, block_hash))
@@ -535,8 +518,14 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
                 # 用「统一 pop 后 trim」替代这个分支会凭空多出一条 B1 记录。
                 block_id, _ = self._pop_from(self._t1, self._t1_heap)
         else:
-            total = (len(self._t1) + len(self._t2) + len(self._t1_active)
-                     + len(self._t2_active) + len(self._b1) + len(self._b2))
+            total = (
+                len(self._t1)
+                + len(self._t2)
+                + len(self._t1_active)
+                + len(self._t2_active)
+                + len(self._b1)
+                + len(self._b2)
+            )
             if total == 2 * self._capacity and self._b2:
                 self._b2.popitem(last=False)
             block_id = self._replace(content_hash)
@@ -546,8 +535,7 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
     def _replace(self, content_hash: int) -> int:
         """作者的 ``_replace``：``n1`` 计入在用块，等号分支只对 B2 命中成立。"""
         n1 = len(self._t1) + len(self._t1_active)
-        if self._t1 and (n1 > self.target_t1
-                         or (content_hash in self._b2 and n1 == self.target_t1)):
+        if self._t1 and (n1 > self.target_t1 or (content_hash in self._b2 and n1 == self.target_t1)):
             block_id, block_hash = self._pop_from(self._t1, self._t1_heap)
             # 正常 allocator 下同一内容只有一个 canonical block，B1/B2 天然互斥。
             # 这里仍防御性清理另一侧，避免旧状态或集成缺陷制造一次 miss 的双向学习。

@@ -40,6 +40,25 @@ BF16 最后一个 prompt token 的 logits 与 Transformers BF16 baseline 对拍�
 和 INT8 W8A8 + FP8 KV 在该 smoke prompt 上也都产生同一组 16 个 greedy token；六格
 （三档权重 × 两档 KV）的 16 个 greedy token 与 SHA256 完全一致。
 
+### Qwen3.5 CUDA producer fusion
+
+设置 `quantization="w8a8_fp8"`、`w8a8_fp8_producer_backend="cuda"` 和
+`w8a8_producer_fusion=True` 后，两条 producer 直接生成量化 Linear 所需的 FP8 A8 + FP32 scale：
+
+- `operators/gdn/`：per-head RMSNorm → weight → SiLU gate → per-token quant → `out_proj`。
+- `operators/fused_quant/cuda/attention_gate_quant.cu`：sigmoid gate → multiply → per-token quant →
+  `o_proj`；直接读取 Q/G split 的 strided gate，不额外物化连续 gate 或 FP gated activation。
+
+两者均保留模型的 dtype 舍入位置，scale 覆盖整个 token，而不是每个 head。GDN 的 NaN/Inf
+oracle、极小 BF16 scale 倒数溢出和 shared-memory 容量边界有回归测试；算子支持预热后的
+CUDA graph capture，但这不等于整模型 graph / PPL / 性能验证。INT8 GDN projections 在当前
+工件中保留为 BF16，不启用该 FP8 fusion；Qwen3.5 的 MLP producer、Q/K norm + partial RoPE
+融合仍未接入，FLA recurrence 不变。运行状态以 `producer_fusion_capability()` 为准。
+
+```bash
+uv run pytest tests/kernels/test_gdn_gated_rmsnorm_quant.py tests/kernels/test_attention_gate_quant.py -q
+```
+
 ### Qwen3.5 混合状态抢占恢复
 
 Qwen3.5 的显存回收链路分三级，**不含 active KV eviction**（capability matrix 显式拒绝它）：
@@ -47,7 +66,8 @@ Qwen3.5 的显存回收链路分三级，**不含 active KV eviction**（capabil
 1. **Level 1 Prefix Reclaim**——回收 `ref_count == 0` 的 inactive prefix block。Qwen3.5 上
    前缀复用还要额外一份 GDN state 检查点（`hybrid_state_cache_*`），可复用前缀因此被夹在
    「KV 全命中」与「末尾正好是检查点边界」之间；`preemption_recovery="hybrid_swap"` 仍要求
-   `enable_prefix_cache=False`；
+   `enable_prefix_cache=False`。检查点池在 HBM 里，容量有限，回访型 workload 会把它整体
+   冲刷掉——`hybrid_state_host_bytes` 因此可选地再加一层 CPU 检查点（见下）；
 2. **Level 2 Request Preemption**——显存不足时暂停 running request，默认恢复方式是释放状态
    后重新 prefill（`preemption_recovery="recompute"`）；
 3. **Level 3 Hybrid-State Swap**——`preemption_recovery="hybrid_swap"` 时，把该请求的 KV
@@ -64,6 +84,25 @@ Level 3。
 host 页池总预算，`index_host` 也从中扣除；`hybrid_swap_max_checkpoints` 只限制同时持有的
 checkpoint 数，不再按该上限自动预留多份 GDN host state。预算不足以容纳一个满长度
 checkpoint 时启动直接失败，不会静默扩大分配。
+
+### GDN 检查点的 CPU 层（可选，默认关闭）
+
+HBM 检查点池的容量竞争来自回访流本身，调大 `hybrid_state_cache_slots` 解决不了；
+`hybrid_state_host_bytes` 给出一份**只装 GDN、不装 KV** 的 pinned host 检查点层。查找时在
+KV 连续命中范围内取 GPU / CPU 两层中最深的有效边界，同边界优先 GPU；CPU 命中走异步 H2D，
+请求在 `PREFIX_RESTORING` 期间持有 KV 引用但不进模型 batch。
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `hybrid_state_host_bytes` | `0`（关闭） | pinned GDN 张量总预算；份数 = 预算 / 单份大小，装不下一份直接启动失败 |
+| `hybrid_state_host_staging_slots` | `1` | 同时在飞的传输份数，**应设为 ≥ `max_num_seqs`**，否则同批请求会互相挤掉写入 |
+| `hybrid_state_host_lookup` | `True` | 测量对照开关，False 只 capture 不回填；生产不要动 |
+
+要求 `enforce_eager=True`、`enable_prefix_cache=True`、`preemption_recovery="recompute"`、
+TP=1，与 `hybrid_swap` 互斥（两者是互不借用的两个 pinned 池）。容量必须覆盖工作集的边界数，
+否则只是多付一趟 D2H。实测证据、三臂性能对照与数值一致性边界见
+[`docs/optimization-report.md`](docs/optimization-report.md) §6.10；复现入口
+`tests/benchmarks/hybrid_prefix_trace.py`。
 
 固定 trace 四档对照（A 无抢占上界 / B recompute / C 同步 swap / D 异步 swap）的复现入口：
 

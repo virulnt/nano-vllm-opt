@@ -160,6 +160,7 @@ std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at
                                                    const std::optional<at::Tensor> &residual);
 
 std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor &x);
+std::vector<at::Tensor> attention_gate_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate);
 
 }  // namespace nano_fused_quant
 
@@ -174,6 +175,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.fused_quant CUDA backend";
     m.def("quant_per_token", &nano_quant::quant_per_token_cuda, py::arg("x"));
     m.def("fp8_quant_per_token", &nano_quant::fp8_quant_per_token_cuda, py::arg("x"));
+    m.def("attention_gate_quantized_fp8", &nano_fused_quant::attention_gate_quantized_fp8_cuda,
+          py::arg("x"), py::arg("gate"));
     m.def("rmsnorm_quantized", &nano_fused_quant::rmsnorm_quantized_cuda, py::arg("x"), py::arg("weight"),
           py::arg("eps"), py::arg("residual") = std::nullopt);
     m.def("silu_and_mul_quantized", &nano_fused_quant::silu_and_mul_quantized_cuda, py::arg("x"));

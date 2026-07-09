@@ -1,8 +1,8 @@
 """``producer_fusion_capability`` 必须报告实际接线，而不是回声配置开关。
 
 这条日志会进 benchmark manifest 与优化报告。把 ``w8a8_producer_fusion`` 开关当能力
-上报，会让报告引用到并不存在的融合——Qwen3.5 的 attention 与 MLP 从未有过 producer
-融合路径。
+上报，会让报告引用到并不存在的融合——Qwen3.5 仅 CUDA FP8 的 GDN norm / attention gate
+接入了 producer fusion，MLP 与 QKV 前置 RMSNorm 尚未接入。
 """
 
 import json
@@ -82,8 +82,8 @@ def _build(model_cls, config, switch):
 
 
 @pytest.mark.parametrize("switch", [False, True])
-def test_qwen35_never_reports_attention_or_mlp_producer_fusion(switch):
-    """开关为真也不能上报 Qwen3.5 结构上不存在的三条融合。"""
+def test_qwen35_reports_no_producer_fusion_without_fp8_weights(switch):
+    """开关为真也不能把 BF16 模型上报成有 FP8 producer 的模型。"""
     capability = _build(Qwen3_5ForCausalLM, _qwen35_config(), switch).producer_fusion_capability()
     assert capability["rmsnorm_qkv"] is False
     assert capability["rmsnorm_gate_up"] is False
@@ -103,6 +103,26 @@ def test_qwen3_reports_false_without_offline_w8a8_weights(switch):
         "silu_mul_down": False,
         "o_proj": False,
     }
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+@pytest.mark.parametrize("switch", [False, True])
+def test_qwen35_fp8_reports_only_wired_producers(monkeypatch, backend, switch):
+    from myvllm.layers import linear
+
+    monkeypatch.setattr(linear, "_QUANT_MODE", "w8a8_fp8")
+    monkeypatch.setattr(linear, "_W8A8_FP8_PRODUCER_BACKEND", backend)
+    monkeypatch.setattr(linear, "_W8A8_PRODUCER_FUSION", switch)
+    monkeypatch.setattr(linear, "resolve_linear_backend", lambda *a, **kw: None)
+    model = Qwen3_5ForCausalLM(_qwen35_config())
+    # 模型构造后全局配置重置，不应改变捕获的 dispatch。
+    monkeypatch.setattr(linear, "_QUANT_MODE", None)
+    monkeypatch.setattr(linear, "_W8A8_FP8_PRODUCER_BACKEND", "triton")
+    capability = model.producer_fusion_capability()
+    expected = switch and backend == "cuda"
+    assert capability["o_proj"] is expected
+    assert capability["gdn_norm_out_proj"] is expected
+    assert not any(capability[key] for key in ("rmsnorm_qkv", "rmsnorm_gate_up", "silu_mul_down"))
 
 
 def test_runtime_log_takes_capability_from_the_model_not_the_switch(capsys):

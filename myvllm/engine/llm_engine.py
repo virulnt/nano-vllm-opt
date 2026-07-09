@@ -53,6 +53,8 @@ class LLMEngine:
         self.scheduler = Scheduler(config)
         if config.preemption_recovery == "hybrid_swap":
             self.scheduler.set_hybrid_swap_hooks(self)
+        if self.scheduler.hybrid_host_index is not None:
+            self.scheduler.set_hybrid_prefix_hooks(self)
         # Scheduler 持有 CRITICAL 状态和触发决策；engine 只把 rank0 score tensor
         # 与同一个 BlockManager 绑定成 reclaim 执行器。
         self.eviction = (
@@ -156,6 +158,34 @@ class LLMEngine:
         finally:
             bm.deallocate(seq)
             self.model_runner.call("release_sequence_states", [seq.seq_id])
+
+    def prefix_capture_available(self) -> bool:
+        return self.model_runner.call("prefix_capture_available")
+
+    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
+        """转发 GDN 检查点 capture；pinned 存储只在 rank 0，不做跨 rank 广播。"""
+        return self.model_runner.call("start_prefix_capture", seq_id, host_slot)
+
+    def poll_prefix_capture(self, host_slot: int) -> bool:
+        return self.model_runner.call("poll_prefix_capture", host_slot)
+
+    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
+        return self.model_runner.call("poll_prefix_restore", seq_id, host_slot)
+
+    def prefix_restore_available(self) -> bool:
+        return self.model_runner.call("prefix_restore_available")
+
+    def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
+        return self.model_runner.call("start_prefix_restore", seq_id, host_slot)
+
+    def finish_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        self.model_runner.call("finish_prefix_restore", seq_id, host_slot)
+
+    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        self.model_runner.call("cancel_prefix_restore", seq_id, host_slot)
+
+    def release_prefix_capture(self, host_slot: int) -> None:
+        self.model_runner.call("release_prefix_capture", host_slot)
 
     def step(self):
         """调度并执行一个批次，然后提交模型结果。

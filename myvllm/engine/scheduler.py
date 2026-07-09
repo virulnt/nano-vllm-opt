@@ -6,7 +6,9 @@ from typing import Protocol
 from myvllm.config import Config
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
-from myvllm.engine.hybrid_prefix import HybridStateIndex, is_hybrid_model
+from myvllm.engine.hybrid_prefix import HostCheckpointIndex, HybridStateIndex, is_hybrid_model
+from myvllm.engine.hybrid_prefix_offload import HybridPrefixTransferQuarantined
+from myvllm.engine.hybrid_state import host_checkpoint_capacity
 from myvllm.engine.hybrid_swap import HybridSwapCapacityError, HybridTransferQuarantined
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.speculative import (
@@ -39,6 +41,27 @@ class HybridSwapHooks(Protocol):
     def discard_failed_hybrid_checkpoint(self, seq: Sequence) -> None: ...
 
 
+class HybridPrefixHooks(Protocol):
+    """Scheduler 与 rank-0 CUDA transfer owner 之间的窄接口（GDN 检查点 CPU 层）。
+
+    与 ``HybridSwapHooks`` 分开是因为两者搬的不是同一种东西：swap 绑定一个被冻结的
+    请求，这里搬的是内容寻址、可被任意请求命中的前缀检查点。scheduler 只认 host
+    槽位号，pinned 张量、stream 与 event 全在 runner 那边。
+    """
+
+    def prefix_capture_available(self) -> bool: ...
+    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool: ...
+    def poll_prefix_capture(self, host_slot: int) -> bool: ...
+    def release_prefix_capture(self, host_slot: int) -> None: ...
+    def prefix_restore_available(self) -> bool: ...
+    def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool: ...
+    # 恢复必须按 (seq_id, host_slot) 寻址：一份 host 检查点可以同时被多个请求读，
+    # 只按槽位号索引会让后来的那趟覆盖前一趟的 event。
+    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool: ...
+    def finish_prefix_restore(self, seq_id: int, host_slot: int) -> None: ...
+    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None: ...
+
+
 class Scheduler:
     """在 token budget 内协调 decode、chunked prefill 与 KV block 生命周期。
 
@@ -62,12 +85,42 @@ class Scheduler:
             if enable_prefix_cache and is_hybrid_model(getattr(config, "hf_config", None))
             else None
         )
+        # CPU 检查点层（V3-A）：容量由字节预算换算，与 HBM 槽位数无关——两者是
+        # 两种价格完全不同的存储，共用一个数量参数会让预算含义不可解释。
+        host_bytes = getattr(config, "hybrid_state_host_bytes", 0)
+        self.hybrid_host_index = (
+            HostCheckpointIndex(
+                host_checkpoint_capacity(config.hf_config, host_bytes),
+                config.hybrid_state_cache_interval,
+                config.kvcache_block_size,
+            )
+            if self.hybrid_state_index is not None and host_bytes
+            else None
+        )
+        self._hybrid_prefix_hooks: HybridPrefixHooks | None = None
+        # host_slot -> content_hash：已排进 copy stream、尚未发布的 capture。
+        self._host_captures: dict[int, int] = {}
+        # 命中 CPU 检查点、等 H2D 落地的请求；它们持有 KV 引用但不进模型 batch。
+        self.prefix_restoring: deque[Sequence] = deque()
+        # 上一次 schedule 里有恢复因为拿不到资源而被推迟。周期性写入据此让位，
+        # 否则连续 write-through 会把 H2D 饿死（staging 是有界的）。
+        self._restore_deferred = False
+        # 传输被隔离后不能确认 DMA 已停，相关 host 存储必须保留到 teardown，
+        # 且引擎不得继续调度——与 hybrid swap 的 fatal 处理同一套原则。
+        self._hybrid_prefix_fatal_error: BaseException | None = None
+        # C 臂对照：命中 CPU 检查点时就地等 H2D，不走异步恢复队列。见 Config 注释。
+        self.host_sync_restore = bool(getattr(config, "hybrid_state_host_sync_restore", False))
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
             getattr(config, "prefix_cache_eviction_policy", "arc"),
             enable_prefix_cache,
             self.hybrid_state_index,
+            self.hybrid_host_index,
+            # 查找可见性与 reset 所有权是两件事：关掉可见性只是让 match 看不见它，
+            # 目录本身仍归 BlockManager 在 reset_prefix_cache 里清空。混在一起会让
+            # 对照组的 reset 漏清 host 层，warmup 之后的写入成本随之消失。
+            getattr(config, "hybrid_state_host_lookup", True),
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -158,13 +211,35 @@ class Scheduler:
             self._last_critical_step = self.step_id
 
     def is_finished(self):
-        return not self.waiting and not self.running and not self.swapping_out and not self.swapped and not self.restoring
+        """引擎是否已无活可干。
+
+        ``prefix_restoring`` 必须算进来：这些请求既不在 waiting 也不在 running，但它们
+        的 H2D 还在飞，漏掉会让 ``generate`` 在请求没跑完时就退出（与 B.5 记的
+        active slot 超发同源——新队列打破了「持有资源的请求一定在某个旧队列里」）。
+
+        在飞的 capture 同样算：请求走完不等于后台写入走完。提前宣告空闲，那份已经
+        付过的 D2H 就再也没人 poll，host 槽位永远停在 CAPTURING，等于白搬一趟还漏掉
+        一份容量。多转几步等它落地是有界的（一份 49.5 MiB 的 D2H）。
+        """
+        return not (
+            self.waiting
+            or self.running
+            or self.swapping_out
+            or self.swapped
+            or self.restoring
+            or self.prefix_restoring
+            or self._host_captures
+        )
 
     def set_hybrid_swap_hooks(self, hooks: HybridSwapHooks) -> None:
         """绑定唯一可持有 CUDA tensor/stream 的 ModelRunner owner。"""
         if self.preemption_recovery != "hybrid_swap":
             raise ValueError("recompute 配置不能绑定 hybrid swap hooks")
         self._hybrid_swap_hooks = hooks
+
+    def set_hybrid_prefix_hooks(self, hooks: HybridPrefixHooks) -> None:
+        """绑定 GDN 检查点 CPU 层的传输执行者；只有 rank 0 拥有 pinned 存储。"""
+        self._hybrid_prefix_hooks = hooks
 
     def add(self, seq: Sequence):
         self.waiting.append(seq)
@@ -181,6 +256,15 @@ class Scheduler:
                     self.dead_seq_ids.append(seq.seq_id)
                     seq.status = SequenceStatus.FINISHED
                     return True
+        for seq in self.prefix_restoring:
+            if seq.seq_id == seq_id:
+                self.prefix_restoring.remove(seq)
+                self._cancel_prefix_restore(seq)
+                self.block_manager.deallocate(seq)
+                self._drop_hybrid_checkpoint(seq)
+                self.dead_seq_ids.append(seq.seq_id)
+                seq.status = SequenceStatus.FINISHED
+                return True
         for q in (self.swapping_out, self.restoring):
             for seq in q:
                 if seq.seq_id == seq_id:
@@ -208,7 +292,15 @@ class Scheduler:
         self.step_id += 1
         if self._hybrid_swap_fatal_error is not None:
             raise RuntimeError("hybrid swap CUDA stream 已隔离，engine 不能继续调度") from self._hybrid_swap_fatal_error
+        if self._hybrid_prefix_fatal_error is not None:
+            raise RuntimeError(
+                "GDN 检查点 CUDA stream 已隔离，engine 不能继续调度"
+            ) from self._hybrid_prefix_fatal_error
         self.poll_hybrid_transfers()
+        self.poll_host_captures()
+        # 每步重新评估：让位只持续到下一次调度真正接纳或放弃那个恢复为止。
+        self._restore_deferred = False
+        self.poll_prefix_restores()
         self._start_one_hybrid_restore()
         self._update_pressure_state()
         scheduled_seqs = []
@@ -219,7 +311,7 @@ class Scheduler:
         decoded = []
         while (
             self.running
-            and len(scheduled_seqs) < self.max_num_seqs
+            and len(scheduled_seqs) < self._state_slot_budget()
             and num_batched_tokens < self.max_num_batched_tokens
         ):
             seq = self.running.popleft()
@@ -272,7 +364,7 @@ class Scheduler:
         self.running.extendleft(reversed(decoded))
 
         # ---- 用剩余 budget 排 prefill（chunked）：不早退，与 decode 同批 ----
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        while self.waiting and len(scheduled_seqs) < self._state_slot_budget():
             if self.preemption_recovery == "hybrid_swap" and (self.swapped or self.restoring):
                 # FIFO restore 尚未取得/写完 destination 时不接纳新请求，否则它可抢走
                 # 刚释放的 KV/GDN capacity，使最老 checkpoint 永久无法恢复。
@@ -285,6 +377,10 @@ class Scheduler:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
                     break
+                if seq.hybrid_prefix_tier == "host" and num_cached_blocks > 0:
+                    if not self._admit_prefix_restore(seq, num_cached_blocks):
+                        break
+                    continue
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
@@ -324,7 +420,19 @@ class Scheduler:
             self._reserve_hybrid_checkpoint(seq)
 
         self._update_pressure_state()
-        if not scheduled_seqs and (self.swapping_out or self.swapped or self.restoring):
+        if not scheduled_seqs and (
+            # 没有任何**可调度**工作时，空步永远是正确结果。本步开头的 poll 恰好完成
+            # 最后一笔在飞传输就会走到这里：引擎的循环条件是 is_finished()，而它在
+            # poll 之前为 False，所以这条路径必然由真实调度入口走到，不是理论情形。
+            not (self.waiting or self.running)
+            or self.swapping_out
+            or self.swapped
+            or self.restoring
+            or self.prefix_restoring
+            or self._host_captures
+            # 队首请求命中了 CPU 检查点但本步拿不到传输资源，它被有意推迟而不是降级。
+            or self._restore_deferred
+        ):
             return [], False
         assert scheduled_seqs
         return scheduled_seqs, num_prefill_seqs > 0
@@ -362,27 +470,38 @@ class Scheduler:
             boundary = min(boundary, frontier)
         return min(num_tokens, boundary - seq.num_cached_tokens)
 
+    def _checkpoint_boundary(self, seq: Sequence) -> int:
+        """本步末尾若正好落在检查点停靠点上则返回该 token 边界，否则返回 0。
+
+        两类停靠点见 ``_align_prefill_chunk``：固定 interval 与 KV 前缀边界。这个判定
+        由 reserve 与 settle 共用——各写一遍的话，GPU 层与 CPU 层迟早在「什么算一个
+        边界」上悄悄分岔，而两层用的必须是同一套身份。
+
+        ``draft_tokens`` 非空时前向覆盖的是全部 draft，真正提交的只有被接受的前缀，
+        槽位里的 state 不对应任何已提交前缀。投机与 hybrid 目前互斥（见 Config），
+        这里显式拒绝而不是赌接受长度，避免将来放开时静默发布错内容。
+        """
+        index = self.hybrid_state_index
+        if index is None or seq.eviction_dirty or seq.draft_tokens:
+            return 0
+        boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
+        if boundary == 0:
+            return 0
+        if boundary % index.interval and boundary != seq.hybrid_state_kv_frontier_tokens:
+            return 0
+        return boundary
+
     def _reserve_hybrid_checkpoint(self, seq: Sequence) -> None:
         """本步末尾正好落在检查点边界时预留一个写回槽位；预留失败只是没缓存成。"""
         index = self.hybrid_state_index
-        if index is None or seq.eviction_dirty:
-            return
-        if seq.draft_tokens:
-            # 前向覆盖的是全部 draft，真正提交的只有被接受的前缀；两者不一致时槽位里
-            # 的 state 不对应任何已提交前缀。投机与 hybrid 目前互斥（见 Config），
-            # 这里显式拒绝而不是赌接受长度，避免将来放开时静默发布错内容。
-            return
-        boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
+        boundary = self._checkpoint_boundary(seq)
         if boundary == 0:
-            return
-        at_frontier = boundary == seq.hybrid_state_kv_frontier_tokens
-        if boundary % index.interval and not at_frontier:
             return
         slot = index.reserve()
         if slot == -1:
             return
         seq.hybrid_state_save_slot = slot
-        if at_frontier and boundary % index.interval:
+        if boundary % index.interval:
             # 只统计「不在间隔网格上、纯粹因 KV 前缀边界才存在」的检查点，否则两类
             # 停靠点重合时会把间隔覆盖的功劳记到内容驱动放置头上。
             index.stats.kv_frontier_reserved += 1
@@ -399,15 +518,223 @@ class Scheduler:
         if seq.hybrid_state_load_slot != -1:
             index.release(seq.hybrid_state_load_slot)
             seq.hybrid_state_load_slot = -1
+        boundary = self._checkpoint_boundary(seq)
+        content_hash = self.block_manager.hybrid_checkpoint_hash(seq, boundary) if boundary else -1
         slot = seq.hybrid_state_save_slot
-        if slot == -1:
+        if slot != -1:
+            seq.hybrid_state_save_slot = -1
+            if content_hash == -1:
+                index.abort(slot)
+            else:
+                index.publish(slot, content_hash)
+        if content_hash != -1:
+            # CPU 层的预留独立于 HBM 槽位：稀缺的是 HBM，容量便宜的是 host，前者满了
+            # 不能连累后者——被 HBM 冲刷掉的那些边界正是 CPU 层存在的理由。
+            self._start_host_capture(seq, content_hash)
+
+    def _start_host_capture(self, seq: Sequence, content_hash: int) -> None:
+        """把这个边界的 GDN state 排进 CPU 缓存；容量不足只是本次不缓存。
+
+        时机是「前向已结束、下一次前向之前」：此刻 active state 正好是这个边界的完整
+        快照，而 ``hash_blocks`` 也已经把身份注册好。两个条件同时满足，去重因此是精确
+        的，不需要在 schedule 时预测边界哈希——预测会多出一套与 ``hash_blocks`` 漂移
+        的事实源。快照本身由 runner 在 compute stream 上定格（见
+        ``hybrid_prefix_offload``），所以下一步前向覆盖 active state 也不影响这一份。
+        """
+        index = self.hybrid_host_index
+        if index is None:
             return
-        seq.hybrid_state_save_slot = -1
-        content_hash = self.block_manager.hybrid_checkpoint_hash(seq, seq.num_cached_tokens + seq.num_scheduled_tokens)
-        if content_hash == -1:
-            index.abort(slot)
-        else:
-            index.publish(slot, content_hash)
+        if self._restore_deferred:
+            # 有请求正等着 H2D 却拿不到资源：写入是 best-effort，恢复不是——
+            # 它已经持着 KV 引用和一个 pin，拖下去两边都亏。
+            return
+        if self._hybrid_prefix_hooks is None:
+            raise RuntimeError("开启 CPU 检查点层必须先绑定 hybrid prefix transfer hooks")
+        if not self._hybrid_prefix_hooks.prefix_capture_available():
+            # **必须早于 reserve_capture**：后者在池满时会淘汰一份 READY checkpoint，
+            # 而这次写入根本不会发生。先淘汰再放弃等于白丢一份已有覆盖，比「少缓存
+            # 一次」严重得多。
+            index.stats.skipped_no_staging += 1
+            return
+        host_slot = index.reserve_capture(content_hash)
+        if host_slot == -1:
+            return
+        if not self._hybrid_prefix_hooks.start_prefix_capture(seq.seq_id, host_slot):
+            # 没有空闲 staging 是正常策略分支，但槽位必须立刻还回去，
+            # 否则目录里会留下一个永远等不到 D2H 的 CAPTURING 僵尸。
+            index.abort(host_slot)
+            return
+        self._host_captures[host_slot] = content_hash
+
+    def _admit_prefix_restore(self, seq: Sequence, num_cached_blocks: int) -> bool:
+        """接纳一个命中 CPU 检查点的请求：领 KV 引用与 active slot，排一趟 H2D。
+
+        拿不到传输资源时**原样推迟，不降级成更浅的命中**：降级会立刻把
+        ``[C_gpu, C*)`` 重算掉，而那一段的 state 下一步就再也换不回来了。推迟只是
+        多等一步，代价可逆。
+        """
+        hooks = self._hybrid_prefix_hooks
+        if hooks is None:
+            raise RuntimeError("开启 CPU 检查点层必须先绑定 hybrid prefix transfer hooks")
+        if self._active_state_holders() >= self.max_num_seqs:
+            # 恢复要独占一个 active slot，而 GDN active pool 的容量就是 max_num_seqs。
+            # 只看 batch size 是不够的：正在恢复的请求和分块 prefill 到一半的请求都
+            # 已经占着 slot 却不在 batch 里，不算进来就会在下一次前向撞上 pool 已满。
+            self._restore_deferred = True
+            return False
+        if not hooks.prefix_restore_available():
+            self._restore_deferred = True
+            return False
+        self.block_manager.allocate(seq, num_cached_blocks)
+        handle = seq.hybrid_prefix_handle
+        assert handle is not None, "host tier 命中必须在 allocate 里 pin 住 handle"
+        if not hooks.start_prefix_restore(seq.seq_id, handle.slot):
+            # 资源在两次调用之间被抢走：完整回滚，绝不留下半份准入状态。
+            self.block_manager.deallocate(seq)
+            self.hybrid_host_index.release(handle)
+            seq.hybrid_prefix_handle = None
+            seq.hybrid_prefix_pending_tokens = 0
+            self._restore_deferred = True
+            return False
+        self.hybrid_host_index.stats.admitted += 1
+        if self.host_sync_restore:
+            # C 臂：就地等 H2D 落地。**阻塞调度线程正是这条对照路径的全部意义**——
+            # 它测的就是「不让出这一步」值多少。请求留在 waiting 队首，下一轮循环按
+            # 普通 prefill 排它（此时 block_table 已绑好、num_cached_tokens 已提交）。
+            while not hooks.poll_prefix_restore(seq.seq_id, handle.slot):
+                pass
+            self._complete_prefix_restore(seq, handle)
+            return True
+        self.waiting.popleft()
+        seq.status = SequenceStatus.PREFIX_RESTORING
+        self.prefix_restoring.append(seq)
+        return True
+
+    def _complete_prefix_restore(self, seq: Sequence, handle) -> None:
+        """H2D 已落地：交还 staging、归还 pin，此刻才提交 num_cached_tokens。
+
+        提交必须晚于 ``finish_prefix_restore``——后者负责让 compute stream 排在 H2D
+        之后，在那之前这一段并不真的可以跳过前向。
+        """
+        assert self._hybrid_prefix_hooks is not None and self.hybrid_host_index is not None
+        self._hybrid_prefix_hooks.finish_prefix_restore(seq.seq_id, handle.slot)
+        self.hybrid_host_index.release(handle)
+        seq.hybrid_prefix_handle = None
+        seq.num_cached_tokens = seq.hybrid_prefix_pending_tokens
+        seq.hybrid_prefix_pending_tokens = 0
+        self.hybrid_host_index.stats.completed += 1
+        self.hybrid_host_index.stats.restored_blocks += seq.num_cached_tokens // self.block_size
+
+    def _state_slot_budget(self) -> int:
+        """本步最多还能让几个请求进 batch。
+
+        GDN active pool 的容量就是 ``max_num_seqs``，而正在恢复的请求**占着 slot 却
+        不在 batch 里**——这是 V3-A 引入的新情况：在此之前每个持有 slot 的请求要么在
+        running 里被 decode 调度、要么是 waiting 队首的分块 prefill，下一步必定进
+        batch，所以「batch 大小 ≤ max_num_seqs」隐含了「slot 不超发」。恢复队列打破
+        了这个隐含关系，必须显式扣除，否则下一次前向会撞上 pool 已满。
+        """
+        return self.max_num_seqs - len(self.prefix_restoring)
+
+    def _active_state_holders(self) -> int:
+        """当前可能持有 GDN active slot 的请求数。
+
+        三类都算：在跑的、正在恢复的、以及分块 prefill 到一半仍留在 waiting 里的
+        （它们已经跑过至少一次前向，slot 已经分出去了）。
+        """
+        return len(self.running) + len(self.prefix_restoring) + sum(1 for seq in self.waiting if seq.block_table)
+
+    def poll_prefix_restores(self) -> None:
+        """把 H2D 已落地的请求放回 waiting，并在此刻才提交 num_cached_tokens。
+
+        提交必须晚于 wait_event：``finish_prefix_restore`` 负责让 compute stream 排在
+        H2D 之后，之后这一段才真的可以跳过前向。
+        """
+        if not self.prefix_restoring:
+            return
+        hooks = self._hybrid_prefix_hooks
+        index = self.hybrid_host_index
+        assert hooks is not None and index is not None
+        pending: deque[Sequence] = deque()
+        resumed: list[Sequence] = []
+        while self.prefix_restoring:
+            seq = self.prefix_restoring.popleft()
+            handle = seq.hybrid_prefix_handle
+            assert handle is not None
+            try:
+                done = hooks.poll_prefix_restore(seq.seq_id, handle.slot)
+            except HybridPrefixTransferQuarantined as error:
+                # 与 capture 同理：不能确认停止就不回收，也不继续调度。这里连
+                # cancel 都不做——cancel 会把 destination slot 还回去，而 DMA 可能
+                # 还在写它。整条队列原样放回，一个资源持有者都不能丢。
+                pending.append(seq)
+                pending.extend(self.prefix_restoring)
+                self.prefix_restoring = pending
+                self._hybrid_prefix_fatal_error = error
+                raise
+            except RuntimeError:
+                index.stats.transfer_failures += 1
+                self._cancel_prefix_restore(seq)
+                self.block_manager.deallocate(seq)
+                self.dead_seq_ids.append(seq.seq_id)
+                seq.status = SequenceStatus.FINISHED
+                raise
+            if not done:
+                pending.append(seq)
+                continue
+            self._complete_prefix_restore(seq, handle)
+            seq.status = SequenceStatus.WAITING
+            resumed.append(seq)
+        self.prefix_restoring = pending
+        # 恢复完成的请求已经等过一轮，放回队首而不是队尾。
+        for seq in reversed(resumed):
+            self.waiting.appendleft(seq)
+
+    def _cancel_prefix_restore(self, seq: Sequence) -> None:
+        """放弃一次在飞的 H2D：归还 host pin 与 runner 侧的 active slot/staging。"""
+        handle = seq.hybrid_prefix_handle
+        if handle is None:
+            return
+        assert self._hybrid_prefix_hooks is not None and self.hybrid_host_index is not None
+        self._hybrid_prefix_hooks.cancel_prefix_restore(seq.seq_id, handle.slot)
+        self.hybrid_host_index.release(handle)
+        seq.hybrid_prefix_handle = None
+        seq.hybrid_prefix_pending_tokens = 0
+
+    def poll_host_captures(self) -> None:
+        """发布已完成的 CPU 检查点传输并交还 staging。
+
+        发布必须晚于 D2H 完成：host 里还是半份内容时被命中，等于把别人的中间态当成
+        完整前缀。传输失败按 fail-stop 处理——先放掉槽位保持目录一致，再把错误抛出去，
+        不伪装成一次 cache miss。
+        """
+        index = self.hybrid_host_index
+        if index is None or not self._host_captures:
+            return
+        hooks = self._hybrid_prefix_hooks
+        assert hooks is not None
+        for host_slot, content_hash in list(self._host_captures.items()):
+            try:
+                done = hooks.poll_prefix_capture(host_slot)
+            except HybridPrefixTransferQuarantined as error:
+                # 隔离意味着**无法确认 DMA 已停止**：那块 host 存储可能还在被写，
+                # 放回空闲池会让下一次 capture 写坏它。槽位保持 CAPTURING 直到
+                # teardown，并且引擎不得继续调度。
+                # 条目**保留**在待发布表里：它让 is_finished() 保持 False，于是
+                # generate 会再走一次 step 并在 schedule 入口响亮失败，而不是静默返回。
+                self._hybrid_prefix_fatal_error = error
+                raise
+            except RuntimeError:
+                # 已确认停止的传输故障：单独计账后原样抛出。调度器不能把设备错误
+                # 当成一次 cache miss 继续跑，那正是不允许的 silent fallback。
+                del self._host_captures[host_slot]
+                index.fail_capture(host_slot)
+                raise
+            if not done:
+                continue
+            hooks.release_prefix_capture(host_slot)
+            del self._host_captures[host_slot]
+            index.publish(host_slot, content_hash)
 
     def _drop_hybrid_checkpoint(self, seq: Sequence) -> None:
         """请求在本步前向之外离场：无条件归还它占住的检查点槽位。"""

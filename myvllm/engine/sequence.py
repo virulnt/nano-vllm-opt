@@ -14,6 +14,9 @@ class SequenceStatus(Enum):
     SWAPPING_OUT = auto()
     SWAPPED = auto()
     RESTORING = auto()
+    # 命中了 CPU 检查点、H2D 尚未落地。与 RESTORING（request swap）不同：那条路径
+    # 恢复的是一个被抢占的完整请求，这条恢复的只是一段共享前缀的 GDN state。
+    PREFIX_RESTORING = auto()
     FINISHED = auto()
 
 
@@ -75,6 +78,14 @@ class Sequence:
         # 里清零并归还 pin——Sequence 状态的唯一写入者仍是 Scheduler。
         self.hybrid_state_load_slot = -1
         self.hybrid_state_save_slot = -1
+        # 两层查找的结论：命中落在哪一层、边界那个块的链式哈希。由 BlockManager 在
+        # can_allocate 里幂等写入（容量不足会重试，重复写同一个值无副作用）。
+        self.hybrid_prefix_tier = "none"
+        # 已 pin 住的 CPU 检查点身份，None 表示本请求不走 host 恢复。
+        self.hybrid_prefix_handle = None
+        # H2D 落地后才会成为 num_cached_tokens 的那个边界。**在此之前它不是**——
+        # num_cached_tokens 的含义是「这一段可以直接跳过前向」，而 state 还没到位。
+        self.hybrid_prefix_pending_tokens = 0
         # 内容驱动放置：本请求的 KV 前缀命中到此为止（token 数，块对齐），-1 表示
         # 一块都没命中。**这不是「内容分叉点」**——`can_allocate` 的链式哈希匹配停在
         # 这里可能有三种原因：真的分叉、该块已被前缀缓存淘汰、或该内容从未被播种过。
