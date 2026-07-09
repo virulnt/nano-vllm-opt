@@ -391,6 +391,11 @@ def _run_arm(llm, arm: str, prompts: list[list[int]], decode_tokens: int) -> dic
         manager = getattr(llm.model_runner, "hybrid_swap_manager", None)
         if manager is not None and sequence.status is SequenceStatus.SWAPPING_OUT:
             event["checkpoint_bytes"] = manager.checkpoint_bytes(sequence.seq_id, sequence.swap_generation)
+            event["host_pool"] = {
+                **manager.host_pool_stats(),
+                "leased_bytes": manager.leased_host_bytes,
+                "leased_pages": manager.leased_page_count,
+            }
         if arm == "C":
             # 同步对照：checkpoint 与 restore 全程在关键路径上，不与任何模型计算重叠。
             blocked_from = perf_counter()
@@ -478,6 +483,7 @@ def op_hybrid_swap_cell(req) -> dict:
         "context": context,
         "decode_tokens": decode_tokens,
         "preemption_recovery": cfg["preemption_recovery"],
+        "hybrid_swap_host_bytes": cfg.get("hybrid_swap_host_bytes"),
         "prompt_fingerprint": prompt_fingerprint(prompts),
     }
     oom_errors = (torch.cuda.OutOfMemoryError, RuntimeError, AssertionError, MemoryError)
@@ -497,6 +503,7 @@ def op_hybrid_swap_cell(req) -> dict:
             preemption_recovery=cfg["preemption_recovery"],
             hybrid_swap_max_checkpoints=cfg.get("hybrid_swap_max_checkpoints", 2),
             hybrid_swap_overflow="reject",
+            hybrid_swap_host_bytes=cfg.get("hybrid_swap_host_bytes"),
             w8a8_producer_fusion="W8A8" not in req.model_path,
         )
     except oom_errors as error:
@@ -564,6 +571,12 @@ def main() -> int:
     parser.add_argument("--arms", default="A,B,C,D")
     parser.add_argument("--decode-tokens", type=int, default=DECODE_TOKENS)
     parser.add_argument("--warmup-passes", type=int, default=1, help="每档测量前空跑整条 trace 的次数")
+    parser.add_argument(
+        "--hybrid-swap-host-bytes",
+        type=int,
+        default=None,
+        help="C/D 档必填：KV 与 GDN 共用的 pinned host 总字节预算",
+    )
     parser.add_argument("--json", default=None, help="结果落盘路径")
     parser.add_argument("--render-json", default=None, help="只渲染已落盘的结果，不跑引擎")
     args = parser.parse_args()
@@ -581,13 +594,16 @@ def main() -> int:
     for arm in arms:
         if arm not in ARM_LABELS:
             raise SystemExit(f"未知档位：{arm}")
-
     if args.render_json:
         with open(args.render_json, encoding="utf-8") as handle:
             payload = json.load(handle)
         rendered_contexts = sorted({cell["context"] for cell in payload["cells"]})
         print(render_report(payload["cells"], rendered_contexts, payload["equality"]))
         return 0
+
+    if any(ARM_RECOVERY[arm] == "hybrid_swap" for arm in arms):
+        if args.hybrid_swap_host_bytes is None or args.hybrid_swap_host_bytes < 1:
+            parser.error("C/D 档必须显式设置正数 --hybrid-swap-host-bytes")
 
     models_root = Path(os.path.expanduser(args.models_root))
     groups = expand_groups(contexts, kv_dtypes, weights, arms)
@@ -604,6 +620,7 @@ def main() -> int:
                     **group,
                     "decode_tokens": args.decode_tokens,
                     "warmup_passes": args.warmup_passes,
+                    "hybrid_swap_host_bytes": args.hybrid_swap_host_bytes,
                 },
             )
             print(
@@ -637,6 +654,7 @@ def main() -> int:
             "arms": arms,
             "decode_tokens": args.decode_tokens,
             "warmup_passes": args.warmup_passes,
+            "hybrid_swap_host_bytes": args.hybrid_swap_host_bytes,
             "seed": PROMPT_SEED,
             "trace_events": trace_events(args.decode_tokens),
             "models_root": str(models_root),

@@ -153,8 +153,8 @@ class Config:
     # 单块字节数要到 hf_config / kvcache_dtype 齐备后才算得出来。
     # GDN state 不参与分块：它沿 token 轴不可分割。
     hybrid_swap_chunk_bytes: int = 16 * 2**20
-    # pinned host KV chunk 池的字节预算。None 表示按最坏情况配足
-    # max_checkpoints 个满长度 checkpoint（保持既有容量语义）。
+    # pinned host 统一页池（KV + GDN）的总字节预算；仅启用 hybrid_swap 时必须
+    # 显式给出正数。index_host 也从该预算扣除，不再按 checkpoint 数自动扩容。
     hybrid_swap_host_bytes: int | None = None
     # 量化模式（默认 None=fp16）：
     #   "int8"      在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
@@ -360,8 +360,15 @@ class Config:
             )
         if self.hybrid_swap_chunk_bytes < 1:
             raise ValueError("hybrid_swap_chunk_bytes 必须 >= 1")
-        if self.hybrid_swap_host_bytes is not None and self.hybrid_swap_host_bytes < 1:
-            raise ValueError("hybrid_swap_host_bytes 必须为正数或 None")
+        if self.hybrid_swap_host_bytes is not None:
+            if type(self.hybrid_swap_host_bytes) is not int:
+                raise TypeError("hybrid_swap_host_bytes 必须为正整数或 None")
+            if self.hybrid_swap_host_bytes < 1:
+                raise ValueError("hybrid_swap_host_bytes 必须为正整数或 None")
+        if self.preemption_recovery == "hybrid_swap" and self.hybrid_swap_host_bytes is None:
+            raise ValueError(
+                "preemption_recovery='hybrid_swap' 必须显式设置正数 hybrid_swap_host_bytes"
+            )
         assert self.speculative_method in ("ngram", "eagle3")
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1

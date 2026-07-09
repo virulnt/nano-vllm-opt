@@ -4,6 +4,8 @@
 单独执行；这里只锁定不依赖引擎的部分。
 """
 
+import pytest
+
 from tests.benchmarks.hybrid_swap_bench import (
     ARM_GROUPS,
     equality_matrix,
@@ -44,6 +46,15 @@ def _cell(arm, *, context=1024, tokens=(1, 2, 3), status="ok", weights="bf16", k
             {"kind": "decode_mid", "resume_ready_s": 0.020, "checkpoint_bytes": None},
         ],
     }
+
+
+def test_cli_requires_explicit_host_budget_for_swap_arms(monkeypatch, capsys):
+    from tests.benchmarks.hybrid_swap_bench import main
+
+    monkeypatch.setattr("sys.argv", ["hybrid_swap_bench", "--arms", "C,D"])
+    with pytest.raises(SystemExit, match="2"):
+        main()
+    assert "--hybrid-swap-host-bytes" in capsys.readouterr().err
 
 
 def test_make_prompts_is_deterministic_and_request_distinct():

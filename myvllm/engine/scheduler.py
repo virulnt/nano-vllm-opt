@@ -7,7 +7,7 @@ from myvllm.config import Config
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
 from myvllm.engine.hybrid_prefix import HybridStateIndex, is_hybrid_model
-from myvllm.engine.hybrid_swap import HybridTransferQuarantined
+from myvllm.engine.hybrid_swap import HybridSwapCapacityError, HybridTransferQuarantined
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.speculative import (
     NgramProposer,
@@ -460,7 +460,7 @@ class Scheduler:
         seq.begin_hybrid_swap()
         try:
             self._hybrid_swap_hooks.start_hybrid_swap_out(seq)
-        except RuntimeError:
+        except HybridSwapCapacityError:
             if self.hybrid_swap_overflow == "recompute":
                 self.stats.swap_overflow_recompute += 1
                 self.preempt_recompute(seq)

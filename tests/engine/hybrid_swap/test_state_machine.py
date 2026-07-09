@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from myvllm.engine.hybrid_swap import HybridTransferQuarantined
+from myvllm.engine.hybrid_swap import HybridSwapCapacityError, HybridTransferQuarantined
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence, SequenceStatus
 
@@ -16,6 +16,7 @@ class FakeTransfer:
         self.ready_in_ids: set[int] = set()
         self.calls = []
         self.fail_start = False
+        self.start_error: RuntimeError | None = None
         self.fail_poll_out = False
         self.fail_poll_in = False
         self.fail_release_source = False
@@ -24,7 +25,9 @@ class FakeTransfer:
     def start_hybrid_swap_out(self, seq):
         self.calls.append(("start_out", seq.swap_generation, seq.seq_id))
         if self.fail_start:
-            raise RuntimeError("checkpoint pool exhausted")
+            raise HybridSwapCapacityError("checkpoint pool exhausted")
+        if self.start_error is not None:
+            raise self.start_error
 
     def poll_hybrid_swap_out(self, seq):
         if self.quarantine_poll_out:
@@ -152,6 +155,23 @@ def test_overflow_recomputes_explicitly_and_counts_only_recompute_tokens():
     assert scheduler.stats.preemptions == 1
     assert scheduler.stats.recomputed_prefill_tokens == 16
     assert not seq.block_table
+
+
+def test_internal_start_error_is_not_disguised_as_capacity_overflow():
+    scheduler, transfer = make_scheduler()
+    scheduler.hybrid_swap_overflow = "recompute"
+    transfer.start_error = RuntimeError("injected internal error")
+    seq = _running_sequence(scheduler, list(range(16)))
+    source = list(seq.block_table)
+    scheduler.running.remove(seq)
+
+    with pytest.raises(RuntimeError, match="injected internal error"):
+        scheduler.preempt(seq)
+
+    assert seq.status is SequenceStatus.RUNNING
+    assert seq.block_table == source
+    assert scheduler.stats.swap_overflow_recompute == 0
+    assert scheduler.stats.recomputed_prefill_tokens == 0
 
 
 def test_restore_queue_is_fifo_across_multiple_completed_checkpoints():

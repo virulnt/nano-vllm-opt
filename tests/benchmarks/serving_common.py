@@ -120,8 +120,7 @@ class StageSpec:
     kv_eviction_recent_window: int
     preemption_recovery: str = "recompute"
     hybrid_swap_max_checkpoints: int = 1
-    # pinned host KV chunk 池的字节预算；None 表示按最坏情况配足。pinned 内存不可
-    # 换出，最坏情况配额在多 checkpoint 下会直接触发主机 OOM，必须能显式钳制。
+    # KV/GDN 共用 pinned host 页池的总字节预算；hybrid_swap 级必须显式设置。
     hybrid_swap_host_bytes: int | None = None
 
     def to_json(self) -> dict[str, Any]:

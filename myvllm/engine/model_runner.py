@@ -15,7 +15,7 @@ from myvllm.engine.hybrid_state import (
     bind_hybrid_state_to_modules,
     hybrid_state_bytes,
 )
-from myvllm.engine.hybrid_swap import HybridSwapManager, chunk_blocks_for_budget, kv_chunk_bytes
+from myvllm.engine.hybrid_swap import HybridSwapManager, chunk_blocks_for_budget
 from myvllm.engine.kv_backend import (
     build_kv_backend,
     set_kv_backend,
@@ -348,11 +348,8 @@ class ModelRunner:
             chunk_blocks = chunk_blocks_for_budget(
                 payload, scale_cache, config.hybrid_swap_chunk_bytes, max_blocks_per_checkpoint
             )
-            host_chunk_capacity = None
-            if config.hybrid_swap_host_bytes is not None:
-                host_chunk_capacity = config.hybrid_swap_host_bytes // kv_chunk_bytes(
-                    payload, scale_cache, chunk_blocks
-                )
+            if config.hybrid_swap_host_bytes is None:
+                raise RuntimeError("hybrid_swap host 预算未通过 Config 校验")
             self.hybrid_swap_manager = HybridSwapManager(
                 payload,
                 scale_cache,
@@ -360,7 +357,12 @@ class ModelRunner:
                 config.hybrid_swap_max_checkpoints,
                 max_blocks_per_checkpoint,
                 chunk_blocks,
-                host_chunk_capacity,
+                config.hybrid_swap_host_bytes,
+            )
+            print(
+                "HYBRID_SWAP_HOST_POOL "
+                + json.dumps(self.hybrid_swap_manager.host_pool_stats(), sort_keys=True),
+                flush=True,
             )
             self.hybrid_swap_chunk_blocks = chunk_blocks
 
