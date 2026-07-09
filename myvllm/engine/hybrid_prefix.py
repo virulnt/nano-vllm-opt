@@ -33,9 +33,16 @@ class HybridStateIndexStats:
 
     lookups: int = 0
     hits: int = 0
+    # 分配时 KV 侧至少能命中一个块的请求数。``hits / lookups`` 的分母混进了「本来就
+    # 没有共享前缀」的请求，看不出检查点有没有兑现；有可复用内容时的命中率要用
+    # ``hits / lookups_with_kv_prefix``。
+    lookups_with_kv_prefix: int = 0
+    # 真正被检查点兑现、跳过前向的块数总和。与检查点池字节数相除即
+    # 「每复用一个 token 摊多少 checkpoint 显存」。
+    reused_blocks: int = 0
     published: int = 0
-    # 在检测到的公共前缀边界（而非固定间隔）上额外落的检查点数。
-    junction_reserved: int = 0
+    # 在检测到的 KV 前缀边界（而非固定间隔）上额外落的检查点数。
+    kv_frontier_reserved: int = 0
     # 「KV 有更长命中、但边界上没有检查点」被迫丢弃的 block 数。区分「本来就没有
     # 共享前缀」与「有共享前缀却因稀疏保留用不上」——两者在 hits 上无法分辨。
     clamped_blocks: int = 0
@@ -100,7 +107,7 @@ class HybridStateIndex:
         hybrid 路径命中率天然低于纯 attention 路径的原因，差额记进 clamped_blocks。
 
         **从右往左逐块回扫**，不假设检查点落在 interval 的整数倍上：内容驱动放置
-        会在检测到的公共前缀边界处额外落检查点，那个位置由 workload 决定。回扫在
+        会在检测到的 KV 前缀边界处额外落检查点，那个位置由 workload 决定。回扫在
         第一个命中处停止，因此常见情形（末尾就有检查点）只做一次字典查找。
 
         **无副作用**：统计由 ``record_allocation`` 在真正分配时记一次。放在这里会随
@@ -118,9 +125,35 @@ class HybridStateIndex:
         真正跳过的块数，两者之差就是「有共享前缀却因稀疏保留用不上」的量。
         """
         self.stats.lookups += 1
+        if kv_hit_blocks > 0:
+            self.stats.lookups_with_kv_prefix += 1
         if cached_blocks > 0:
             self.stats.hits += 1
+        self.stats.reused_blocks += cached_blocks
         self.stats.clamped_blocks += kv_hit_blocks - cached_blocks
+
+    def orphan_slots(self, live_block_hashes) -> int:
+        """已发布但其 KV 块已不在前缀缓存里的槽位数。**是下界，不是精确值。**
+
+        检查点目录与 KV block 池的淘汰完全独立：KV 块被 ARC/LRU 回收时
+        （``BlockManager._allocate_block`` 删掉它的哈希项）没有任何人通知这里，于是
+        一份 49.5 MiB 的 state 可能继续占着 8 个槽位之一，却永远凑不齐
+        ``longest_checkpointed_prefix`` 要求的「KV 全命中」，命中率贡献恒为 0。
+
+        正确性不受影响——查找以 KV 匹配为先，不会拿它错误恢复——所以这只是观测量，
+        用来回答「要不要做 KV-aware 的联合淘汰」。这类槽位有自清理倾向：它们不会被
+        ``acquire`` 触碰，因此会沉到 LRU 最左端，成为 ``_evict_one`` 的第一顺位。
+
+        Args:
+            live_block_hashes: 仍可被前缀命中的链式块哈希集合，即
+                ``BlockManager.hash_to_block_id``。两侧用的是同一套哈希。
+
+        Returns:
+            不可兑现的已发布槽位数下界。哈希自己不在表里可证明不可命中；哈希在、但
+            链上某个祖先块已被淘汰的情形同样不可命中，这里查不出来——要查得回扫整条
+            链，而目录不持有 token。
+        """
+        return sum(1 for content_hash in self._hash_to_slot if content_hash not in live_block_hashes)
 
     def acquire(self, content_hash: int) -> int:
         """钉住并返回命中槽位，保证它在本步载入完成前不被淘汰；未命中返回 -1。"""

@@ -226,10 +226,22 @@ def test_chunk_budget_holds_staging_bytes_steady_across_block_sizes():
         assert staging_bytes == budget, (block_size, blocks, staging_bytes)
 
 
-def test_chunk_budget_never_degenerates_to_zero_or_exceeds_one_checkpoint():
+def test_chunk_budget_rejects_a_budget_smaller_than_one_block():
+    """预算装不下一个 block 时必须报错，不得向上取整成一块。
+
+    搬运的最小单位是一个 block，取整会让实际 staging 超出用户给的字节数，
+    「staging 受 chunk_bytes 严格约束」的契约随之失效。
+    """
     payload = torch.zeros((2, 8, 64, 256, 4, 256), dtype=torch.bfloat16)
-    # 预算小于一个 block：仍必须给出一块，否则无法搬运任何 checkpoint。
-    assert chunk_blocks_for_budget(payload, None, 1, max_blocks_per_checkpoint=64) == 1
+    block_bytes = kv_chunk_bytes(payload, None, 1)
+    with pytest.raises(ValueError, match="装不下一个 KV block"):
+        chunk_blocks_for_budget(payload, None, block_bytes - 1, max_blocks_per_checkpoint=64)
+    # 正好一个 block 是可用的最小预算。
+    assert chunk_blocks_for_budget(payload, None, block_bytes, max_blocks_per_checkpoint=64) == 1
+
+
+def test_chunk_budget_never_exceeds_one_checkpoint():
+    payload = torch.zeros((2, 8, 64, 256, 4, 256), dtype=torch.bfloat16)
     # 预算远大于一个满长度 checkpoint：不超过它。
     assert chunk_blocks_for_budget(payload, None, 2**40, max_blocks_per_checkpoint=7) == 7
 
