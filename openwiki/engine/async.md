@@ -32,8 +32,4 @@ sequenceDiagram
 
 投机请求允许 `temperature=0`。底层 `rejection_verify()` 对贪心采用确定性逐行 argmax 比较：首次不一致时提交此前匹配前缀和 target token，全部一致时附加 bonus token，因此投机与非投机贪心输出必须逐 token 一致。该性质由条件性 GPU 测试覆盖；它是正确性契约，不是性能结论。
 
-```bash
-MYVLLM_TEST_MODEL=/path/to/model uv run pytest tests/engine/test_async_engine.py -q
-```
-
-该 GPU/optional 测试检验同步/异步 token 对齐、并发流完整性、提前关闭后 block 回收和 shutdown/线程故障传播。
+当前测试树未包含 `tests/engine/test_async_engine.py`；不要把该命令当作可执行验证。异步实现在当前树中亦未找到可由 `*async*.py` 直接定位的聚焦测试，因此修改 `AsyncLLMEngine` 前应先补足取消、线程故障、关闭和块回收的可复现测试，再执行相应测试文件。同步调度与块回收的现有窄回归见[引擎执行](../architecture/engine.md)。

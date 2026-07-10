@@ -1,43 +1,54 @@
 ---
 type: 模型组件
-title: Qwen3、Llama 与推理层组件
-description: 说明已注册模型、共享张量并行层、量化 Linear、注意力和采样组件及新增模型的完整改动面。
-tags: [models, layers, qwen3, llama]
+title: Qwen3、Qwen3.5 与 Llama 的模型层组件
+description: 说明已注册模型、张量并行 Linear、量化 Linear、attention、采样与 Qwen3.5 GDN 层的消费边界及新增模型的完整改动面。
+tags: [models, layers, qwen3, qwen35, llama]
+openwiki:
+  roles: [domain, integration]
+  change_kinds: [model, quantization, public-api]
+  source_paths: [myvllm/engine/model_runner.py, myvllm/models/qwen3.py, myvllm/models/qwen3_5.py, myvllm/models/llama.py, myvllm/layers/linear.py]
+  symbols: [MODEL_REGISTRY, get_model_class, LinearBase, Qwen3ForCausalLM, Qwen3_5ForCausalLM, LlamaForCausalLM]
+  test_paths: [tests/engine/test_model_runner_spec.py, tests/basic_correctness/test_lmhead_all_logits.py]
+  invariants: [正式 compressed-tensors W8A8 当前仅支持 tp=1。, 预量化 Linear 输入的 scale 必须为同设备连续 FP32。]
+  validation_commands: [uv run pytest tests/engine/test_model_runner_spec.py tests/basic_correctness/test_lmhead_all_logits.py -q]
 ---
 
-# Qwen3、Llama 与推理层组件
+# Qwen3、Qwen3.5 与 Llama 的模型层组件
 
-`ModelRunner.get_model_class()` 是支持面入口：`MODEL_REGISTRY` 仅注册 `Qwen3ForCausalLM` 与 `LlamaForCausalLM`，checkpoint `architectures` 未命中即 `ValueError`。两者都通过 `utils.loader.load_model()` 加载，Qwen3 的 `packed_modules_mapping` 将 checkpoint 的 q/k/v 合入 `qkv_proj`，gate/up 合入 `gate_up_proj`；新增 architecture 还必须扩展 `quant.compressed_tensors._expected_quantized_modules()`，否则正式 W8A8 工件会在构造前被拒绝。
+`myvllm/engine/model_runner.py:get_model_class()` 是模型支持面的唯一注册入口：`MODEL_REGISTRY` 当前包含 `Qwen3ForCausalLM`、`Qwen3_5ForCausalLM` 和 `LlamaForCausalLM`。未知 checkpoint `architectures` 立即 `ValueError`。所有模型经 `utils.loader.load_model()` 加载；新增模型不仅要注册类，还要同步 loader 映射、KV 绑定、量化工件预检及真实模型测试。
 
-## 共享层约定
+## 共享层与量化 Linear
 
-- `ColumnParallelLinear` 沿输出维分片；`RowParallelLinear` 沿输入维分片并 `all_reduce`。普通/INT8 权重逻辑布局为 `[out_features,in_features]`。
-- W8A8 Linear 由 `ExecutionPlan` 决定 `x_q` 为 `torch.int8` 或 `torch.float8_e4m3fn [M,K]`，`x_scale` 始终为 `float32[M]`；W4A16 保留 `[K/8,N] int32` packed 权重和 `[K/group_size,N]` scale。
-- `Attention` 接收展平 token-major 的 `q:[T,Hq,D]`、`k/v:[T,Hkv,D]`，只经 `Context` 和全局 KV backend 接触缓存；见[分页 KV Cache](../architecture/kv-cache.md)。
-- `RMSNorm`、RoPE、embedding/LM head 与 `Sampler` 组成共享推理基础。`Sampler` 从 logits 和每序列温度取 token；投机采样语义见[投机解码](../engine/speculative.md)。
+- `ColumnParallelLinear` 沿输出维分片；`RowParallelLinear` 沿输入维分片并执行 `all_reduce`。普通和 W8A8 权重的逻辑布局为 `[out_features,in_features]`。
+- `LinearBase` 的正式 W8A8 消费约定是 `(a_q[M,K], b_q[N,K], a_scale[M], b_scale[N], out_dtype) -> [M,N]`。A8/权重 payload 为 INT8 或 `float8_e4m3fn`；两个运行时 scale 都是 FP32。`forward_quantized()` 只消费 producer 已给出的 A8，禁止二次量化。
+- compressed-tensors W8A8 层构造时断言 `tp=1`。在线 `quantization="int8"` 仅是对照路径，不能将其同正式工件血缘混写，详见[正式 W8A8](../quantization/w8a8.md)。
+- `Attention` 接收 token-major `q:[T,Hq,D]`、`k/v:[T,Hkv,D]`，只通过 `Context` 与 KV backend 接触缓存。KV payload/scale/layout 的正本在[分页 KV Cache](../architecture/kv-cache.md)。
+- RoPE、RMSNorm、embedding、LM head 和 `Sampler` 是共享基础；采样与投机验证的关系在[投机解码](../engine/speculative.md)。
 
-## 模型特有行为
+## 模型特有边界
 
-Qwen3 的 GQA `Qwen3Attention` 在无 QKV bias 时对 Q/K 使用 RMSNorm，再施加 RoPE；decoder layer 可消费 RMSNorm/SiLU producer 直接生成的 A8，形成 Qwen3 特有 W8A8 fusion。`return_eagle_features=True` 在三个固定层输入收集融合特征 `[seq,3*hidden_size]`；它与 W8A8 fusion 显式互斥，避免量化中间态被当成 EAGLE 训练时的 FP 特征。
+| 模型 | 特有实现 | 量化与运行时边界 |
+|---|---|---|
+| Qwen3 | GQA、Q/K RMSNorm、RoPE、`packed_modules_mapping` 合并 q/k/v 与 gate/up | Qwen3 的 producer-fused 量化可向 QKV、gate/up、down 提供 A8；`o_proj` 仍走已物化激活的通用动态量化 |
+| Llama | 共享 GQA/RoPE/Linear 基础，但无 Qwen3 Q/K RMSNorm、EAGLE feature 和 Qwen3 producer 语义 | `lm_head` 保持非量化，匹配正式工件 `ignore=["lm_head"]` |
+| Qwen3.5 text-only | full attention 与 `Qwen3_5GatedDeltaNet` 交错；GDN 用 `flash-linear-attention`，每请求维护 conv/recurrent state | 仅 TP=1。FP16 KV 配 FlashAttention/256 对齐块，FP8 KV 配 Triton；不支持 INT8 KV、active KV eviction 或 speculative decoding，详见[Qwen3.5 混合状态](../engine/hybrid-qwen35.md) |
 
-### Qwen3 producer-fused 的量化边界
+Qwen3 的 `return_eagle_features=True` 从固定层输入收集 `[seq,3*hidden_size]` 融合特征；它与 W8A8 producer fusion 互斥，不能把量化中间态当 EAGLE 训练特征。Qwen3.5 的实际 producer fusion 由 `Qwen3_5ForCausalLM.producer_fusion_capability()` 公开：当前 CUDA FP8 仅覆盖 GDN norm 到 `out_proj` 与 attention gate 到 `o_proj`，不覆盖 QKV 或 MLP。
 
-是否走融合路径仅由构造时的 `qkv_proj.producer_fused` 决定，不按 token 数进行逐层路由。首层 `residual is None` 时，`input_layernorm.forward_quantized(hidden_states)` 返回 A8 `hidden_q`/FP32 `hidden_scale`，并令原 `hidden_states` 成为 residual；后续层将 `(hidden_states,residual)` 一起交给 RMSNorm，返回新的 A8 对和合并后的 residual。QKV projection 仅消费这对 producer A8；attention 输出的 `o_proj` 仍走常规 `RowParallelLinear.forward`，它动态量化 FP 输入而不消费上游 producer A8。
+## 新增或修改模型的完整改动面
 
-attention 后的 RMSNorm 同样产生 A8/scale/residual，`Qwen3MLP.forward_quantized()` 让 `gate_up_proj` 消费该 A8，`SiluAndMul.forward_quantized()` 再产生 down-projection 的 A8/scale，最后 `down_proj.forward_quantized()` 消费它。不得在这些边界重算或丢弃 scale，不得让 row-parallel all-reduce 绕过 residual 语义，也不得把 `o_proj` 误改为 producer 输入。
-
-`ModelRunner` 在正式 `quantization="w8a8_int8"` 或 `"w8a8_fp8"` 路径创建 CUDA `int64[2,2]` 的 fused/unfused calls/rows 计数。INT8 可绑定 dispatch profile：兼容或无 profile 才启用 fusion，不兼容非严格 profile 禁用它，严格模式提前失败；FP8 当前不接受该 profile，但默认可启用对应的 FP8 producer-fused kernel。warmup/CUDA graph 后会清零计数，只有 benchmark/诊断结束才读取回主机。
-
-Llama 实现同样使用 GQA、RoPE 和共享层，但没有该 Q/K RMSNorm、Qwen3 producer-fused 与 EAGLE feature 语义。两者 `lm_head` 保持非量化以匹配 W8A8 工件 `ignore=["lm_head"]`。
-
-## 新增模型检查表
-
-1. 在 `MODEL_REGISTRY` 注册 architecture 并实现模型、加载映射和 TP shape。
-2. 若支持 W8A8，同步扩展严格 artifact validator 的模块集合/shape；不要放宽为猜测 scale 张量。
-3. 校验 attention `Hq/Hkv/D`、KV layout 和 block binding；为模型特有 norm/RoPE 写聚焦测试。
-4. 用 loader、模型 logits 与量化路径测试验证，而非只让 config 被接受。
+1. 在 `MODEL_REGISTRY` 注册 checkpoint architecture，并实现模型、权重名映射与 TP shape；注册成功不等于模型可加载。
+2. 若支持正式 W8A8，更新 `quant.compressed_tensors._expected_quantized_modules()`、格式/shape 预检和 packed-module 映射。不要把缺失模块或 scale 变成猜测式兼容。
+3. 校验 `Hq/Hkv/D`、Attention KV binding、block table/Context 元数据及模型特有 norm/RoPE。混合模型还必须验证 GDN state slot 与前缀/抢占恢复。
+4. 需要新的 kernel 时，按[算子子系统](../operators/overview.md)补齐显式后端、oracle、真实 consumer 和测试；不要在层中私自实现失败回退。
+5. 分别运行 loader/工件、模型 logits、量化 Linear 与引擎消费测试。内部 kernel 对拍并不能证明实际 `Config -> ModelRunner -> 模型` 路径可达。
 
 ```bash
+# CPU：注册、模型规格与 logits
 uv run pytest tests/engine/test_model_runner_spec.py tests/basic_correctness/test_lmhead_all_logits.py -q
+
+# W8A8 变更时增加工件和 Linear 检查
 uv run pytest tests/quantization/test_quantized_linear.py tests/quantization/test_w8a8_loader.py -q
 ```
+
+Qwen3.5 state、FLA 调用、host checkpoint 或 swap 的改动还须运行[Qwen3.5 页面](../engine/hybrid-qwen35.md)列出的条件性 GPU 测试；普通 Qwen3/Llama 层改动不需要默认执行长时迁移实验。

@@ -73,6 +73,13 @@ struct MaxOp {
     __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); }
 };
 
+// BF16 subnormal 行（absmax ~1e-38）的 scale 会小到让 FP32 倒数溢出成 inf：此后
+// y*inf 把小值放大到满幅、0*inf 产生的 NaN 又被 clamp 折成下界。倒数不可用时退回
+// 正确舍入的除法，与 operators/gdn/cuda/gated_rmsnorm_quant.cu::quantize_e4m3 同口径。
+__device__ __forceinline__ float quant_ratio(float y, float scale, float inv_scale) {
+    return isfinite(inv_scale) ? y * inv_scale : __fdiv_rn(y, scale);
+}
+
 // 对称 per-token INT8 的公共量化尾段，三个 backend 必须完全一致：
 //   scale = absmax == 0 ? 1.0 : absmax / 127
 //   q     = clamp(rint(y * (1/scale)), -127, 127)
@@ -84,8 +91,8 @@ __device__ __forceinline__ float symmetric_scale(float absmax) {
     return absmax == 0.0f ? 1.0f : absmax / kSymMax;
 }
 
-__device__ __forceinline__ int8_t quantize_symmetric(float y, float inv_scale) {
-    const float q = fminf(fmaxf(rintf(y * inv_scale), -kSymMax), kSymMax);
+__device__ __forceinline__ int8_t quantize_symmetric(float y, float scale, float inv_scale) {
+    const float q = fminf(fmaxf(rintf(quant_ratio(y, scale, inv_scale)), -kSymMax), kSymMax);
     return static_cast<int8_t>(q);
 }
 
@@ -103,7 +110,7 @@ __device__ __forceinline__ float fp8_scale(float absmax) {
     return absmax == 0.0f ? 1.0f : __fdiv_rn(absmax, kFp8Max);
 }
 
-__device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float y, float inv_scale) {
+__device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float y, float scale, float inv_scale) {
     if (y != y) {
         return __nv_fp8_e4m3(y);  // NaN 透传：fminf/fmaxf 遇 NaN 会返回另一个操作数
     }
@@ -113,7 +120,7 @@ __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float y, float inv_scale) 
     if (y == -INFINITY) {
         return __nv_fp8_e4m3(-kFp8Max);
     }
-    return __nv_fp8_e4m3(fminf(fmaxf(y * inv_scale, -kFp8Max), kFp8Max));
+    return __nv_fp8_e4m3(fminf(fmaxf(quant_ratio(y, scale, inv_scale), -kFp8Max), kFp8Max));
 }
 
 }  // namespace nano_fused_quant

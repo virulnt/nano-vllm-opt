@@ -235,6 +235,11 @@ def paged_decode_triton(
     assert num_q_heads % num_kv_heads == 0, "num_q_heads 必须是 num_kv_heads 的整数倍"
     assert q.dtype in (torch.float16, torch.bfloat16), f"仅支持 fp16/bf16，收到 {q.dtype}"
     assert block_tables.stride(1) == 1, "block_tables 需按行连续"
+    # kernel 按元素序读 ContextLens_ptr + batch_idx（不传 stride）：非连续视图会让某条
+    # 序列按相邻元素的长度扫 KV，多读或少读的 token 都不报错。
+    assert context_lens.dtype == torch.int32, f"context_lens 必须为 int32，收到 {context_lens.dtype}"
+    assert context_lens.ndim == 1 and context_lens.stride(0) == 1, "context_lens 必须为连续一维 tensor"
+    assert context_lens.numel() == batch, "context_lens 长度必须等于 batch"
 
     BLOCK_N = min(64, block_size)
     assert block_size % BLOCK_N == 0, f"block_size({block_size}) 必须是 BLOCK_N({BLOCK_N}) 的整数倍"

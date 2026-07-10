@@ -25,13 +25,22 @@ FP8 W8A8（Shashwat42）产物；三档权重各自可搭配 BF16 KV 或运行�
 运行时 FP8 KV 使用现有 Triton consumer-fused 路径和 16-token page。
 
 ```bash
-# 官方 BF16 权重 + BF16 KV
-uv run python example_qwen35.py
+# FP8 W8A8 权重 + 运行时 FP8 KV（默认，启动终端对话）
+uv run python main.py
 
-# INT8 W8A8 权重 + 运行时 FP8 KV
-uv run python example_qwen35.py \
-  --model "$HOME/huggingface/Qwen3.5-4B-W8A8" --fp8-kv
+# 默认关闭 Qwen thinking mode，以流式 Markdown 输出优先展示首 token；需要时显式开启
+uv run python main.py --thinking
+
+# 官方 BF16 权重 + BF16 KV
+uv run python main.py \
+  --model "$HOME/huggingface/Qwen3.5-4B" --no-fp8-kv
 ```
+
+终端对话使用 Rich 的轻量 inline transcript：生成时只刷新当前 assistant 卡片，完成后保留在
+终端 scrollback；每轮显示 input/output tokens、TTFT、TPOT、TTLT 和 prompt/decode/E2E 吞吐，`/stats`
+查看当前会话的 p50/p95/p99 SLI。输入采用简化的 Claude Code 快捷键：`Enter` 发送、`Ctrl+J` 换行，
+可直接粘贴多行代码；生成中按 `Ctrl+C` 强制中止当前请求并继续对话。`/clear` 清空本次上下文，
+`/exit`（或 `/quit`）退出。
 
 该路径只为 8 层 full-attention 分配 paged KV，并为 24 层 Gated DeltaNet 按 active sequence
 维护 conv/recurrent state；序列结束、abort 或 preempt 时回收 state slot。RTX 4070 SUPER 上，
@@ -51,12 +60,17 @@ BF16 最后一个 prompt token 的 logits 与 Transformers BF16 baseline 对拍�
 
 两者均保留模型的 dtype 舍入位置，scale 覆盖整个 token，而不是每个 head。GDN 的 NaN/Inf
 oracle、极小 BF16 scale 倒数溢出和 shared-memory 容量边界有回归测试；算子支持预热后的
-CUDA graph capture，但这不等于整模型 graph / PPL / 性能验证。INT8 GDN projections 在当前
-工件中保留为 BF16，不启用该 FP8 fusion；Qwen3.5 的 MLP producer、Q/K norm + partial RoPE
-融合仍未接入，FLA recurrence 不变。运行状态以 `producer_fusion_capability()` 为准。
+CUDA graph capture，但这不等于整模型 graph / PPL / 性能验证。独立 eager baseline 对照的
+CUDA Event microbenchmark（100 warmup + 1,000 repeats）在 RTX 4070 SUPER 上测得：decode `M=1`
+的 GDN producer 为 **11.53×**（129.9 → 11.3 us），attention gate producer 为 **7.24×**
+（82.9 → 11.5 us）；prefill `M=1024` 分别为 **17.64×** 与 **11.17×**。这些数字不含下游
+FP8 GEMM，完整口径见 `docs/optimization-report.md` §6.10。INT8 GDN projections 在当前工件中
+保留为 BF16，不启用该 FP8 fusion；Qwen3.5 的 MLP producer、Q/K norm + partial RoPE 融合仍未
+接入，FLA recurrence 不变。运行状态以 `producer_fusion_capability()` 为准。
 
 ```bash
 uv run pytest tests/kernels/test_gdn_gated_rmsnorm_quant.py tests/kernels/test_attention_gate_quant.py -q
+uv run python -m tests.benchmarks.gdn_producer_fusion --json .pi/work/gdn-producer-fusion.json
 ```
 
 ### Qwen3.5 混合状态抢占恢复
@@ -97,12 +111,30 @@ KV 连续命中范围内取 GPU / CPU 两层中最深的有效边界，同边界
 | `hybrid_state_host_bytes` | `0`（关闭） | pinned GDN 张量总预算；份数 = 预算 / 单份大小，装不下一份直接启动失败 |
 | `hybrid_state_host_staging_slots` | `1` | 同时在飞的传输份数，**应设为 ≥ `max_num_seqs`**，否则同批请求会互相挤掉写入 |
 | `hybrid_state_host_lookup` | `True` | 测量对照开关，False 只 capture 不回填；生产不要动 |
+| `hybrid_state_host_sync_restore` | `False` | 测量对照开关，True 阻塞等待 H2D；仅 C 臂使用，生产不要动 |
 
 要求 `enforce_eager=True`、`enable_prefix_cache=True`、`preemption_recovery="recompute"`、
 TP=1，与 `hybrid_swap` 互斥（两者是互不借用的两个 pinned 池）。容量必须覆盖工作集的边界数，
-否则只是多付一趟 D2H。实测证据、三臂性能对照与数值一致性边界见
-[`docs/optimization-report.md`](docs/optimization-report.md) §6.10；复现入口
-`tests/benchmarks/hybrid_prefix_trace.py`。
+否则只是多付一趟 D2H。固定 revisit trace 的 A/B/C/D、请求级 TTFT/TPOT/P95 与 interval/slots/
+容量扫描见 [`docs/optimization-report.md`](docs/optimization-report.md) §6.10；它们不是 open-loop
+serving 尾延迟结论。复现入口为 `tests/benchmarks/hybrid_prefix_trace.py` 与
+`tests/benchmarks/hybrid_prefix_sweep.py`。open-loop revisit A/B/C/D 用统一 serving harness：
+
+```bash
+uv run python -m tests.benchmarks.bench_serving \
+  --model <Qwen3.5-4B> --prompt-tokens 2304 --output-tokens 8 \
+  --traffic-pattern revisit --revisit-docs 6 --revisit-prefix-tokens 2048 \
+  --kvcache-dtype fp16 --attention-backend flash_attn --kvcache-block-size 256 \
+  --hybrid-state-cache-interval 512 --hybrid-state-cache-slots 2 \
+  --stage A:host_bytes=0 \
+  --stage B:host_bytes=2147483648,host_staging_slots=2,host_lookup=0 \
+  --stage C:host_bytes=2147483648,host_staging_slots=2,host_lookup=1,host_sync_restore=1 \
+  --stage D:host_bytes=2147483648,host_staging_slots=2,host_lookup=1,host_sync_restore=0
+```
+
+该入口会把 seed 与 measurement 的 host checkpoint 计数、TTFT/request TPOT/E2E/ITL 分位数和
+pressure timeline 一起写入 JSON；按 benchmark protocol 跑够多 seed/样本前，结果只作 exploratory
+诊断，不改变默认配置。
 
 固定 trace 四档对照（A 无抢占上界 / B recompute / C 同步 swap / D 异步 swap）的复现入口：
 

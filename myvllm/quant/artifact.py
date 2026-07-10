@@ -8,11 +8,12 @@ import json
 import math
 import os
 import tempfile
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 # --- 常量：v0.1 支持集 ---------------------------------------------------------
 

@@ -176,7 +176,7 @@ def test_kv_frontier_boundary_off_the_interval_grid_also_captures():
 
     # 256 不是 INTERVAL 的整数倍，这一份完全来自内容驱动放置
     assert len(hooks.started) == started_after_first + 1
-    assert second.hybrid_state_kv_frontier_tokens == 256
+    assert second.gdn.kv_frontier_tokens == 256
 
 
 def test_gpu_reserve_failure_does_not_veto_the_host_capture():
@@ -391,9 +391,10 @@ def test_lookup_can_be_disabled_while_capture_keeps_running():
     index = sched.hybrid_host_index
 
     assert index.stats.published == 2, "capture 必须照常进行"
-    # 查找侧看不见 CPU 层，但目录的所有权仍在 BlockManager 手上（reset 要用）
-    assert sched.block_manager.hybrid_host_lookup is False
-    assert sched.block_manager.hybrid_host_index is index
+    # 查找侧看不见 CPU 层，但目录的所有权仍在约束手上（reset 要用）
+    assert sched.gdn.host_lookup is False
+    assert sched.gdn.host is index
+    assert sched.block_manager.constraint is sched.gdn
     assert index.stats.probes == 0, "关掉可见性时不该记探测"
 
 

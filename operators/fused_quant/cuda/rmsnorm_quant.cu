@@ -137,13 +137,13 @@ __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scala
             __align__(8) int8_t out[kVec];
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
-                out[j] = quantize_symmetric(vals[j], inv_scale);
+                out[j] = quantize_symmetric(vals[j], row_scale, inv_scale);
             }
             q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
-            q_row[i] = quantize_symmetric(row[i], inv_scale);
+            q_row[i] = quantize_symmetric(row[i], row_scale, inv_scale);
         }
     }
 }

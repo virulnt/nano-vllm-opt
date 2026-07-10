@@ -82,9 +82,13 @@ def int8_gemm(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: 
     out_dtype 需与调用方激活 dtype 一致（引擎为 bf16，测试为 fp16）。
     """
     assert a.dtype == torch.int8 and b.dtype == torch.int8
+    # epilogue 直接按元素序读 As_ptr/Bs_ptr（不传 scale stride）：非连续视图会静默读到
+    # 相邻位置的值，结果错得没有任何运行期迹象。这里选择拒绝，而不是支持任意 stride。
+    assert a_scale.is_contiguous() and b_scale.is_contiguous(), "a_scale/b_scale 必须连续；请先 .contiguous()"
     M, K = a.shape
     N, Kb = b.shape
     assert K == Kb, f"K mismatch {K} vs {Kb}"
+    assert a_scale.numel() == M and b_scale.numel() == N, "a_scale/b_scale 元素数必须分别等于 M/N"
     c = torch.empty((M, N), dtype=out_dtype, device=a.device)
     if M == 0 or N == 0:
         return c

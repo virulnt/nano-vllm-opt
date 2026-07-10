@@ -1,4 +1,5 @@
 import json
+import os
 import pickle
 from multiprocessing.shared_memory import SharedMemory
 from multiprocessing.synchronize import Event
@@ -181,7 +182,9 @@ class ModelRunner:
                 self.loop()
 
     def _init_distributed(self):
-        self.dist_url = getattr(self, "dist_url", "tcp://localhost:2333")
+        # Benchmark worker 用独立 rendezvous，避免与另一个活跃的单卡 engine 争用默认
+        # 2333；未设置环境变量的生产/测试路径保持既有固定地址。
+        self.dist_url = getattr(self, "dist_url", os.environ.get("NANO_VLLM_DIST_URL", "tcp://localhost:2333"))
         dist.init_process_group("nccl", self.dist_url, world_size=self.world_size, rank=self.rank)
         torch.cuda.set_device(self.rank)
 
@@ -430,7 +433,7 @@ class ModelRunner:
             return None
         slots, newly_allocated = pool.slots_for_with_new([seq.seq_id for seq in seqs])
         for seq, is_new in zip(seqs, newly_allocated, strict=True):
-            checkpoint_slot = getattr(seq, "hybrid_state_load_slot", -1)
+            checkpoint_slot = seq.gdn.load_slot
             if checkpoint_slot == -1:
                 continue
             if self.hybrid_state_checkpoints is None:
@@ -449,7 +452,7 @@ class ModelRunner:
         if self.hybrid_state_checkpoints is None:
             return
         for seq in seqs:
-            checkpoint_slot = getattr(seq, "hybrid_state_save_slot", -1)
+            checkpoint_slot = seq.gdn.save_slot
             if checkpoint_slot != -1:
                 self.hybrid_state_checkpoints.save_from(self.hybrid_state_pool, seq.seq_id, checkpoint_slot)
 

@@ -51,7 +51,15 @@ def _rmsnorm_quant_kernel(
     absmax = tl.max(tl.abs(output_f32), axis=0)
     scale = tl.where(absmax == 0.0, 1.0, absmax / _SYM_MAX_TL)
     tl.store(scale_ptr + row, scale)
-    quantized = tl.extra.cuda.libdevice.rint(output_f32 * (1.0 / scale))
+    inv_scale = 1.0 / scale
+    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
+    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -127。条件是逐行标量，分支对整个
+    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    if inv_scale < float("inf"):
+        ratio = output_f32 * inv_scale
+    else:
+        ratio = output_f32 / scale
+    quantized = tl.extra.cuda.libdevice.rint(ratio)
     quantized = tl.clamp(quantized, -_SYM_MAX_TL, _SYM_MAX_TL)
     tl.store(
         q_ptr + row * stride_qm + offsets,
@@ -87,7 +95,15 @@ def _silu_and_mul_quant_kernel(
     absmax = tl.max(tl.abs(output_f32), axis=0)
     scale = tl.where(absmax == 0.0, 1.0, absmax / _SYM_MAX_TL)
     tl.store(scale_ptr + row, scale)
-    quantized = tl.extra.cuda.libdevice.rint(output_f32 * (1.0 / scale))
+    inv_scale = 1.0 / scale
+    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
+    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -127。条件是逐行标量，分支对整个
+    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    if inv_scale < float("inf"):
+        ratio = output_f32 * inv_scale
+    else:
+        ratio = output_f32 / scale
+    quantized = tl.extra.cuda.libdevice.rint(ratio)
     quantized = tl.clamp(quantized, -_SYM_MAX_TL, _SYM_MAX_TL)
     tl.store(
         q_ptr + row * stride_qm + offsets,
@@ -145,6 +161,21 @@ def _silu_and_mul_kernel(
     tl.store(out_ptr + row * stride_om + offsets, out, mask=mask)
 
 
+def _validate_rmsnorm_weight(weight: torch.Tensor, x: torch.Tensor, k: int) -> None:
+    """校验 RMSNorm weight 与 ``x`` 同 device/dtype、shape=[K] 且连续。
+
+    kernel 按元素序读 ``weight_ptr + offsets``（不传 weight stride），非连续视图会静默
+    读到相邻元素，输出错得没有任何运行期迹象；这里拒绝而不是支持任意 stride。
+    """
+    if (
+        weight.device != x.device
+        or weight.dtype != x.dtype
+        or tuple(weight.shape) != (k,)
+        or weight.stride(0) != 1
+    ):
+        raise ValueError("RMSNorm weight 必须与 x 同 device/dtype、shape=[K] 且连续")
+
+
 def _validate_fp_input(x: torch.Tensor, name: str) -> None:
     if not x.is_cuda:
         raise ValueError(f"{name} 必须位于 CUDA device")
@@ -163,8 +194,7 @@ def rmsnorm(
     """Standalone optimized RMSNorm for the fair two-kernel fusion baseline."""
     _validate_fp_input(x, "x")
     k = x.shape[-1]
-    if weight.device != x.device or weight.dtype != x.dtype or tuple(weight.shape) != (k,):
-        raise ValueError("RMSNorm weight 必须与 x 同 device/dtype 且 shape=[K]")
+    _validate_rmsnorm_weight(weight, x, k)
     if residual is not None and (
         residual.device != x.device
         or residual.dtype != x.dtype
@@ -218,12 +248,7 @@ def rmsnorm_quantized(
     """融合 RMSNorm、可选 residual add 与 per-token A8。"""
     _validate_fp_input(x, "x")
     k = x.shape[-1]
-    if (
-        weight.device != x.device
-        or weight.dtype != x.dtype
-        or tuple(weight.shape) != (k,)
-    ):
-        raise ValueError("RMSNorm weight 必须与 x 同 device/dtype 且 shape=[K]")
+    _validate_rmsnorm_weight(weight, x, k)
     if residual is not None and (
         residual.device != x.device
         or residual.dtype != x.dtype

@@ -719,15 +719,25 @@ __global__ void flash_attention_fwd_split_kv_combine_kernel(__grid_constant__ co
     cute::cp_async_wait<0>();  // 确保全部数据位于 shared memory 后再计算最终输出。
     __syncthreads();
 
-    float global_lse = 0;
+    // 跨 split 的 log-sum-exp 必须先减去 max_lse 再指数化。直接算 log(sum(exp(lse))) 时,
+    // 只要某个 split 的 LSE 超过约 88 (context 长或 logit 尺度大时很常见) expf 就溢出成 inf,
+    // global_lse 变成 inf, 下面每个 split 的权重 expf(lse - inf) 全部归零, 输出恒为 0。
+    // 非 split 路径没有这一步, 所以同一组输入在 num_splits=1 时正确、num_splits>1 时全零。
+    float max_lse = -INFINITY;
+    for (int split = 0; split < num_splits; split++) {
+        max_lse = max(max_lse, lse_smem_tensor(split));
+    }
+
+    float expsum = 0;
     for (int split = 0; split < num_splits; split++) {
         float split_lse = lse_smem_tensor(split);
         // 仅纳入实际处理过数据的 split（LSE != -INFINITY）。
         if (split_lse != -INFINITY) {
-            global_lse += expf(split_lse);
+            expsum += expf(split_lse - max_lse);
         }
     }
-    global_lse = __logf(global_lse);
+    // 全部 split 都为空时保持 -inf: 下面的归一化循环会跳过所有 split, 输出为零。
+    float global_lse = max_lse == -INFINITY ? -INFINITY : max_lse + logf(expsum);
 
     // 跨 split 求和，并使用 global LSE 进行 softmax 归一化以计算最终输出。
     auto output_layout = make_layout(make_shape(params.batch, params.heads, params.head_dim),

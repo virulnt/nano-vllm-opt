@@ -10,11 +10,11 @@ import triton
 import triton.language as tl
 
 from operators.mini_flash_attention.quantized_decode import (
+    DECODE_NUM_WARPS,
     MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
+    auto_quantized_decode_num_splits,
 )
-from operators.mini_flash_attention.quantized_decode import auto_quantized_decode_num_splits
 
-from .paged_decode_quantized import DECODE_NUM_WARPS
 from .paged_decode_quantized_merge import merge_paged_decode_quantized_splits
 
 
@@ -79,7 +79,8 @@ def _paged_decode_quantized_split_kernel(
     accumulator = tl.zeros([HEAD_DIM], dtype=tl.float32)
     table_base = block_table_ptr + batch_idx * stride_btb
 
-    # ``kv_per_split`` 按 BLOCK_SIZE 对齐，因此所有 BLOCK_N tile
+    # ``kv_per_split`` 按 ``BLOCK_SIZE`` 对齐，且 ``BLOCK_SIZE`` 能整除 ``BLOCK_N``，
+    # 因而每个 tile 都落在一个物理页内。
     for block_start in range(split_start, split_end, BLOCK_N):
         physical_block = tl.load(table_base + block_start // BLOCK_SIZE).to(tl.int64)
         offsets_n = block_start + tl.arange(0, BLOCK_N)
@@ -209,5 +210,5 @@ def paged_decode_quantized_splitk(
         num_warps=DECODE_NUM_WARPS,
     )
 
-    # 有限的 -1e38 哨兵 LSE（见 _paged_decode_quantized_split_kernel
+    # 真实空 split 写有限的 -1e38 LSE；merge 用 -inf 屏蔽 padding，不能混用两者。
     return merge_paged_decode_quantized_splits(partial_out, partial_lse)

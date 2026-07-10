@@ -260,8 +260,10 @@ void store_int8_cuda(const at::Tensor &key, const at::Tensor &value, const at::T
     TORCH_CHECK(k_scales.scalar_type() == at::kFloat && v_scales.scalar_type() == at::kFloat &&
                     k_scales.is_contiguous() && v_scales.is_contiguous(),
                 "K/V 缩放页必须连续且为 float32");
-    TORCH_CHECK(slot_mapping.scalar_type() == at::kInt && slot_mapping.numel() == key.size(0),
-                "slot_mapping 必须为长度等于 token 数的 int32 tensor");
+    // kernel 按元素序索引 slot_mapping（不接受 stride），非连续视图会取到相邻 token 的槽位。
+    TORCH_CHECK(slot_mapping.scalar_type() == at::kInt && slot_mapping.dim() == 1 &&
+                    slot_mapping.numel() == key.size(0) && slot_mapping.is_contiguous(),
+                "slot_mapping 必须为长度等于 token 数的连续 int32 tensor");
     TORCH_CHECK(std::isfinite(score_eps) && score_eps > 0.0, "score_eps 必须是正有限数");
     TORCH_CHECK(std::isfinite(scale_min) && scale_min > 0.0, "scale_min 必须是正有限数");
 

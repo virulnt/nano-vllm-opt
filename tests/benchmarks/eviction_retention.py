@@ -216,7 +216,7 @@ def format_report(rows: Sequence[dict[str, Any]]) -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--quantization", default="w8a8", choices=("none", "int8", "w8a8", "w8a8_fp8", "w4a16"))
+    parser.add_argument("--quantization", default="w8a8", choices=("none", "int8", "w8a8", "w8a8_fp8"))
     parser.add_argument("--kvcache-dtype", default="int8_per_token_head")
     parser.add_argument("--attention-backend", default="cuda", choices=("triton", "cuda"))
     parser.add_argument("--modes", default="full,score")

@@ -20,6 +20,10 @@ geometry 自己的属性（``Config.hybrid_state_cache_interval``），必须是
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from myvllm.engine.sequence import Sequence
 
 
 def is_hybrid_model(hf_config) -> bool:
@@ -303,6 +307,60 @@ class HostCheckpointHandle:
 
 
 @dataclass
+class GDNPrefixState:
+    """一条请求的 GDN 前缀检查点状态。
+
+    这些字段不是彼此独立的：``handle`` 与 ``pending_tokens`` 必须同生同死——前者是
+    被 pin 住的 CPU 检查点身份，后者是它兑现之后才能成为 ``num_cached_tokens`` 的
+    边界，只清掉一个就会留下「有边界没身份」或「pin 归还不掉」的半份状态。散成
+    平铺字段挂在 ``Sequence`` 上时这条约束只能靠每个调用点自觉，所以 host 侧的
+    写入统一收进 ``bind_host`` / ``release_host`` 一对方法。
+
+    load/save 槽位与 ``kv_frontier_tokens`` 没有这种成对关系，仍按字段直接读写。
+    """
+
+    # GDN 检查点槽位，-1 表示无。load 由前缀命中时写入、ModelRunner 在本次前向前
+    # 消费；save 由 Scheduler 在本步末尾正好落在检查点边界时预留、ModelRunner 在
+    # 前向后写回。两者都由 Scheduler 在 postprocess 里清零并归还 pin。
+    load_slot: int = -1
+    save_slot: int = -1
+    # 两层查找的结论：命中落在哪一层。由 ``can_allocate`` 幂等写入（容量不足会重试，
+    # 重复写同一个值无副作用）。
+    tier: str = "none"
+    # 已 pin 住的 CPU 检查点身份，None 表示本请求不走 host 恢复。
+    handle: HostCheckpointHandle | None = None
+    # H2D 落地后才会成为 ``num_cached_tokens`` 的那个边界。**在此之前它不是**——
+    # ``num_cached_tokens`` 的含义是「这一段可以直接跳过前向」，而 state 还没到位。
+    pending_tokens: int = 0
+    # 内容驱动放置：本请求的 KV 前缀命中到此为止（token 数，块对齐），-1 表示一块
+    # 都没命中。**这不是「内容分叉点」**——``can_allocate`` 的链式哈希匹配停在这里
+    # 可能有三种原因：真的分叉、该块已被前缀缓存淘汰、或该内容从未被播种过。但作为
+    # 检查点位置它对三种原因都成立：这一段接下来由本请求自己 prefill 并注册 KV 块，
+    # 前向结束后该位置必定存在完整 KV 前缀，检查点因此可兑现。
+    kv_frontier_tokens: int = -1
+
+    def bind_host(self, handle: HostCheckpointHandle, pending_tokens: int) -> None:
+        """记下一次已 pin 住的 host 命中：身份与它承诺的边界一起写入。"""
+        if pending_tokens <= 0:
+            raise ValueError(f"host 命中的 pending 边界必须为正，实际 {pending_tokens}")
+        if self.handle is not None:
+            raise RuntimeError("已持有 host 检查点 handle，重复 bind 会漏还前一个 pin")
+        self.handle = handle
+        self.pending_tokens = pending_tokens
+
+    def release_host(self) -> int:
+        """交还 host 恢复状态并返回它承诺的边界；是否兑现由调用方决定。
+
+        目录侧的 ``release(handle)`` 必须由调用方在此之前完成——这里只清主机侧字段，
+        不碰目录，避免一个数据类同时成为两处状态的写入者。
+        """
+        pending = self.pending_tokens
+        self.handle = None
+        self.pending_tokens = 0
+        return pending
+
+
+@dataclass
 class HostCheckpointIndexStats:
     """host 层的探测、准入与兑现计数。
 
@@ -516,3 +574,204 @@ class HostCheckpointIndex:
         self._slot_generation = [generation + 1 for generation in self._slot_generation]
         self._lru.clear()
         self._free = deque(range(self.capacity))
+
+
+class GDNCheckpointManager:
+    """GDN 前缀检查点的主机侧管理者：两层目录 + 边界策略。
+
+    对 ``BlockManager`` 它是一个 ``PrefixConstraint``（见 ``block_manager``）：KV 前缀
+    命中要被 GDN 可恢复边界二次夹紧，而 BlockManager 不需要知道夹紧的理由，也不需要
+    认识 linear attention。对 Scheduler 它额外提供「本步该在哪里停、停下之后发布
+    什么」这一套边界策略——这套策略只读写目录与 ``seq.gdn``，与队列无关，所以它属于
+    这里而不是调度循环。
+
+    **不做搬运。** D2H/H2D 的排队、staging 与 CUDA event 归 Scheduler 与
+    ``hybrid_prefix_offload``；这里只决定「哪份 state 对应哪个前缀、还能不能用」。
+    两层目录仍然直接暴露为 ``gpu`` / ``host``，因为传输生命周期里的 pin 归还与发布
+    必须由持有那趟传输的一方调用，包一层只会多一个转发。
+    """
+
+    def __init__(
+        self,
+        gpu: HybridStateIndex,
+        host: HostCheckpointIndex | None,
+        block_size: int,
+        host_lookup: bool = True,
+    ) -> None:
+        self.gpu = gpu
+        # None 表示 CPU 层关闭，此时两层查找退化成与单层逐字一致的 GPU 查找。
+        self.host = host
+        self.block_size = block_size
+        # 查找是否看得见 CPU 层。False 是测量对照（照常 capture、不回填），**只影响
+        # 可见性，不影响所有权**——目录仍然由这里 reset。
+        self.host_lookup = host_lookup
+
+    # ---- PrefixConstraint：KV 前缀命中的夹紧与兑现 ----
+
+    def clamp(self, seq: "Sequence", block_hashes: list[int]) -> int:
+        """在 KV 已全部命中的 ``block_hashes`` 里返回真正可复用的块数。
+
+        GDN recurrent state 不能从序列中途起算：跳过的 token 必须有一份覆盖到该位置的
+        state 快照，否则 linear-attention 层拿不到历史。因此可复用前缀是「KV 全命中」
+        与「末尾正好是检查点边界」的下确界，通常严格短于纯 attention 模型的命中长度。
+        两层里取最深的那个合法边界，同深度优先 GPU（见 ``match_checkpoint_prefix``）。
+
+        **无副作用**（对 ``seq`` 的幂等写入除外）：``can_allocate`` 在物理块不足时会被
+        调用方重试，任何记账都会被重复计数（缺陷 D1）。记账在 ``bind`` 那一次。
+        """
+        # 记录 KV 前缀命中边界。链式哈希停止匹配可能因为真分叉、该块已被淘汰或从未
+        # 播种，三者在这里分辨不出来，所以它是 **KV 命中边界** 而不是内容分叉点。
+        # 作为检查点位置三种原因都成立：这一段接下来由本请求自己 prefill 并注册，
+        # 前向后该位置必有完整 KV 前缀。
+        seq.gdn.kv_frontier_tokens = len(block_hashes) * self.block_size if block_hashes else -1
+        match = match_checkpoint_prefix(block_hashes, self.gpu, self.host if self.host_lookup else None)
+        seq.gdn.tier = match.tier
+        return match.num_blocks
+
+    def bind(self, seq: "Sequence", content_hash: int, num_blocks: int) -> bool:
+        """兑现一次命中：钉住资源并记一笔账。返回这段前缀现在是否就能跳过前向。
+
+        ``content_hash`` 是第 ``num_blocks - 1`` 块的链式哈希，而 ``clamp`` 已保证该块
+        正好落在检查点边界上，所以 acquire 必定命中。两次调用之间没有任何淘汰时机
+        （``reserve`` 只在本轮全部分配之后进行），命中不了说明目录被并发改动。
+
+        host 命中返回 ``False``：H2D 还没落地，那一段还不能跳过前向。
+        """
+        frontier = seq.gdn.kv_frontier_tokens
+        kv_hit_blocks = frontier // self.block_size if frontier > 0 else 0
+        self.gpu.record_allocation(kv_hit_blocks, num_blocks)
+        if self.host is not None and self.host_lookup:
+            # probes/hits 记在真正分配的这一次，不记在查找里：``clamp`` 会随容量重试被
+            # 反复调用，放在查找侧会重复计账（与缺陷 D1 同源）。
+            self.host.stats.probes += 1
+            if seq.gdn.tier == "host":
+                self.host.stats.hits += 1
+        if num_blocks == 0:
+            return True
+        if seq.gdn.tier == "host":
+            handle = self.host.acquire(content_hash)
+            if handle is None:
+                raise RuntimeError(f"seq {seq.seq_id} 的 CPU 检查点在 allocate 前消失，前缀命中不可兑现")
+            seq.gdn.bind_host(handle, num_blocks * self.block_size)
+            return False
+        slot = self.gpu.acquire(content_hash)
+        if slot == -1:
+            raise RuntimeError(f"seq {seq.seq_id} 的 GDN 检查点在 allocate 前消失，前缀命中不可兑现")
+        seq.gdn.load_slot = slot
+        return True
+
+    def reset(self) -> None:
+        """随 ``reset_prefix_cache`` 清空两层目录。"""
+        self.gpu.reset()
+        if self.host is not None:
+            self.host.reset()
+
+    def orphan_slots(self, live_block_hashes) -> int:
+        """已发布但其 KV 块已不在前缀缓存里的槽位数下界；语义见 ``HybridStateIndex``。"""
+        return self.gpu.orphan_slots(live_block_hashes)
+
+    # ---- 边界策略：本步在哪里停、停下之后发布什么 ----
+
+    def chunk_limit(self, seq: "Sequence", num_tokens: int) -> int:
+        """把 prefill chunk 截断到下一个检查点停靠点，使状态落在可寻址边界上。
+
+        GDN state 只在一次前向结束时才是「到某个 token 为止」的完整快照，中途取不到。
+        不做这个截断，chunk 末尾几乎不会正好落在想要的位置上，检查点目录就永远填不满，
+        前缀缓存对 linear-attention 层等于没开。这与上游 vLLM 的 block-aligned
+        scheduling 是同一个手段，代价是长 prompt 多几次前向；attention 侧多出的那几次
+        读的是已写入的分页 KV，走既有 chunked prefill 路径。
+
+        停靠点有两类，缺一不可：
+
+        - **固定 interval**：无条件覆盖，第一条请求就能播种，没有检测延迟；
+        - **KV 前缀边界**：本请求可复用的已缓存内容到此为止的位置。固定 interval 的
+          位置由几何决定，共享前缀短于 interval 时前缀里一个检查点都没有，复用直接
+          归零（vLLM issue #45238 的失败模式）。这个边界由 workload 决定，正好补上
+          这一段。
+
+        这个边界**不是内容分叉点**，理由见 ``clamp``；但作为停靠点三种原因都成立。
+        真正的 content divergence boundary 需要请求级标签，此处拿不到。
+        """
+        if num_tokens <= 0:
+            return num_tokens
+        boundary = (seq.num_cached_tokens // self.gpu.interval + 1) * self.gpu.interval
+        frontier = seq.gdn.kv_frontier_tokens
+        if frontier > seq.num_cached_tokens:
+            # 内容驱动放置：前缀边界通常不在 interval 的整数倍上，必须单独当作一个
+            # 停靠点。取二者中更近的那个，保证每个想要的位置都被精确落到。
+            boundary = min(boundary, frontier)
+        return min(num_tokens, boundary - seq.num_cached_tokens)
+
+    def boundary(self, seq: "Sequence") -> int:
+        """本步末尾若正好落在检查点停靠点上则返回该 token 边界，否则返回 0。
+
+        两类停靠点见 ``chunk_limit``。这个判定由 ``reserve`` 与 ``settle`` 共用——各写
+        一遍的话，GPU 层与 CPU 层迟早在「什么算一个边界」上悄悄分岔，而两层用的必须
+        是同一套身份。
+
+        ``draft_tokens`` 非空时前向覆盖的是全部 draft，真正提交的只有被接受的前缀，
+        槽位里的 state 不对应任何已提交前缀。投机与 hybrid 目前互斥（见 Config），
+        这里显式拒绝而不是赌接受长度，避免将来放开时静默发布错内容。
+        """
+        if seq.eviction_dirty or seq.draft_tokens:
+            return 0
+        boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
+        if boundary == 0:
+            return 0
+        if boundary % self.gpu.interval and boundary != seq.gdn.kv_frontier_tokens:
+            return 0
+        return boundary
+
+    def reserve(self, seq: "Sequence") -> None:
+        """本步末尾正好落在检查点边界时预留一个写回槽位；预留失败只是没缓存成。"""
+        boundary = self.boundary(seq)
+        if boundary == 0:
+            return
+        slot = self.gpu.reserve()
+        if slot == -1:
+            return
+        seq.gdn.save_slot = slot
+        if boundary % self.gpu.interval:
+            # 只统计「不在间隔网格上、纯粹因 KV 前缀边界才存在」的检查点，否则两类
+            # 停靠点重合时会把间隔覆盖的功劳记到内容驱动放置头上。
+            self.gpu.stats.kv_frontier_reserved += 1
+
+    def settle(self, seq: "Sequence", block_hash_at: "Callable[[Sequence, int], int]") -> int:
+        """前向已完成：归还命中 pin，并按本步真实边界发布或放弃写回槽位。
+
+        必须在 KV 块哈希注册之后、``num_cached_tokens`` 推进之前调用——发布用的身份
+        是本步刚注册的那个块的链式哈希，由 ``block_hash_at`` 提供。
+
+        Args:
+            seq: 本步已完成前向的请求。
+            block_hash_at: ``(seq, prefix_tokens) -> 链式块哈希``，不可用时返回 -1。
+                目录不持有 token，身份只能由 KV 侧给。
+
+        Returns:
+            本步形成的可寻址检查点内容哈希；没有则为 -1。调用方据此决定要不要再往
+            CPU 层写一份。
+        """
+        if seq.gdn.load_slot != -1:
+            self.gpu.release(seq.gdn.load_slot)
+            seq.gdn.load_slot = -1
+        boundary = self.boundary(seq)
+        content_hash = block_hash_at(seq, boundary) if boundary else -1
+        slot = seq.gdn.save_slot
+        if slot != -1:
+            seq.gdn.save_slot = -1
+            if content_hash == -1:
+                self.gpu.abort(slot)
+            else:
+                self.gpu.publish(slot, content_hash)
+        return content_hash
+
+    def drop(self, seq: "Sequence") -> None:
+        """请求在本步前向之外离场：无条件归还它占住的检查点槽位。"""
+        if seq.gdn.load_slot != -1:
+            self.gpu.release(seq.gdn.load_slot)
+            seq.gdn.load_slot = -1
+        if seq.gdn.save_slot != -1:
+            self.gpu.abort(seq.gdn.save_slot)
+            seq.gdn.save_slot = -1
+        # 块表已归还，旧的前缀边界不再对应任何缓存内容；重新入场时由 clamp 重测。
+        seq.gdn.kv_frontier_tokens = -1

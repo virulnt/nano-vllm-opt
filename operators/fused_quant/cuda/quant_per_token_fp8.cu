@@ -72,13 +72,13 @@ __global__ void per_token_quant_fp8_kernel(const scalar_t *__restrict__ x, __nv_
             __align__(8) __nv_fp8_e4m3 out[kVecFp8];
 #pragma unroll
             for (int j = 0; j < kVecFp8; ++j) {
-                out[j] = quantize_fp8(static_cast<float>(vals[j]), inv_scale);
+                out[j] = quantize_fp8(static_cast<float>(vals[j]), row_scale, inv_scale);
             }
             q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
-            q_row[i] = quantize_fp8(static_cast<float>(x_row[i]), inv_scale);
+            q_row[i] = quantize_fp8(static_cast<float>(x_row[i]), row_scale, inv_scale);
         }
     }
 }

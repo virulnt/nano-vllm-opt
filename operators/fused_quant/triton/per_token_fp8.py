@@ -54,12 +54,19 @@ def _per_token_quant_fp8_kernel(
     # 一行只算一次倒数，引入的误差远小于 1 LSB。
     # absmax 为 Inf 时 scale=Inf、inv_scale=0，Inf 元素自身会在下面被显式绕开。
     inv_scale = 1.0 / scale
+    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
+    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -448。条件是逐行标量，分支对整个
+    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    reciprocal_ok = inv_scale < float("inf")
     for k0 in range(0, K, BLOCK_K):
         offs = k0 + tl.arange(0, BLOCK_K)
         mask = offs < K
         vals = tl.load(x_row + offs, mask=mask, other=0.0).to(tl.float32)
 
-        scaled = vals * inv_scale
+        if reciprocal_ok:
+            scaled = vals * inv_scale
+        else:
+            scaled = vals / scale
         # Inf 输入：inv_scale 可能已经是 0，vals*0 会产生伪 NaN（IEEE inf*0=nan）；
         # 显式饱和到 ±448——FP8 E4M3 没有 inf 编码，这是该输入在网格里唯一合理的值。
         scaled = tl.where(vals == float("inf"), _FP8_MAX_TL, scaled)

@@ -7,18 +7,20 @@ INT8×INT8→INT32 GEMM，反量化融进 epilogue，是 W8A8 线性层
 
 ## Backend
 
-五方对拍，全部独立对齐 `pytorch/baseline.py` 的 float64 精确整数 oracle，互相不当
+四方对拍，全部独立对齐 `pytorch/baseline.py` 的 float64 精确整数 oracle，互相不当
 oracle。
 
-| Backend    | 实现                                      | 依赖                            |
-| ---------- | ----------------------------------------- | ------------------------------- |
-| `pytorch/` | float64 精确整数                          | torch                           |
-| `triton/`  | Triton DSL + autotune                     | triton                          |
-| `cuda/`    | 手写 `__dp4a` 实现                        | nvcc                            |
-| `cutlass/` | CUTLASS IMMA + EVT epilogue               | `third_party/cutlass` submodule |
-| `cute/`    | C++ CuTe IMMA（SM80+ 固定 64x64x64 tile） | `third_party/cutlass` submodule |
+| Backend    | 实现                        | 依赖                            |
+| ---------- | --------------------------- | ------------------------------- |
+| `pytorch/` | float64 精确整数            | torch                           |
+| `triton/`  | Triton DSL + autotune       | triton                          |
+| `cuda/`    | 手写 `__dp4a` 实现          | nvcc                            |
+| `cutlass/` | CUTLASS IMMA + EVT epilogue | `third_party/cutlass` submodule |
 
-`cuda/`、`cutlass/` 与 `cute/` 是同一数学契约的平级实现，不接入生产 backend 选择面。
+三个 GPU backend 是同一数学契约的平级实现，均可由 `Config.w8a8_int8_gemm_backend`
+（`triton` / `cuda` / `cutlass`）显式选择；`operator_backend` 预设 `cuda`、`cutlass`
+把 INT8 GEMM 指向 `cutlass/`，手写 `cuda/` 需显式指定。选择完全由调用方决定，
+`myvllm/quant/backend.py` 不做静默回退。
 
 ## CUTLASS 约束
 
@@ -33,5 +35,6 @@ uv run python operators/gemm/test.py
 uv run python operators/gemm/test.py --backends pytorch,triton
 ```
 
-`cute/` 不接入 `operators/gemm/test.py` 这个 CLI 入口，其正确性对拍在
-`tests/kernels/test_int8_gemm.py`（oracle 对拍、tile 对齐拒绝、CUDA graph 捕获）。
+`tests/kernels/test_int8_gemm.py` 另外覆盖 Triton backend 的 oracle 对拍、autotune
+分桶与 CUDA graph 捕获；非连续 scale 的入口拒绝在
+`tests/kernels/test_kernel_input_contracts.py`。

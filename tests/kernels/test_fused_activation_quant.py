@@ -335,7 +335,7 @@ def test_qwen3_decoder_w8a8_connects_norm_producers_to_consumers():
 
 @pytest.mark.parametrize(
     ("mode", "expected"),
-    [(None, False), ("int8", False), ("w4a16", False), ("w8a8_int8", True)],
+    [(None, False), ("int8", False), ("w8a8_int8", True)],
 )
 def test_qwen3_decoder_enables_fusion_only_for_formal_w8a8(mode, expected, monkeypatch):
     from transformers import Qwen3Config

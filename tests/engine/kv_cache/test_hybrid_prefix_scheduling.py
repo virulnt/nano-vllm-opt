@@ -83,8 +83,8 @@ def test_checkpoints_published_once_per_boundary_and_slots_cleared():
     # 边界只有 512 与 1024 两个；1500 不是 512 的整数倍
     assert index.stats.published == 2
     assert len(index) == 2
-    assert seq.hybrid_state_load_slot == -1
-    assert seq.hybrid_state_save_slot == -1
+    assert seq.gdn.load_slot == -1
+    assert seq.gdn.save_slot == -1
     assert index._pins == {}, "本步结束后不应残留 pin"
 
 
@@ -101,8 +101,8 @@ def test_shared_prefix_reuse_is_clamped_to_checkpoint_boundary():
     assert num_cached_blocks == 4
     sched.block_manager.allocate(second, num_cached_blocks)
     assert second.num_cached_tokens == 4 * BLOCK_SIZE == 1024
-    assert second.hybrid_state_load_slot != -1
-    assert second.hybrid_state_load_slot == sched.hybrid_state_index.lookup(
+    assert second.gdn.load_slot != -1
+    assert second.gdn.load_slot == sched.hybrid_state_index.lookup(
         sched.block_manager.blocks[second.block_table[3]].hash
     )
 
@@ -123,7 +123,7 @@ def test_prompt_shorter_than_interval_seeds_no_checkpoint_on_first_request():
     assert run_prefill(sched, first) == [400]
     # 400 < interval，且首条请求没有任何已缓存内容可命中，两类停靠点都不产生检查点
     assert len(sched.hybrid_state_index) == 0
-    assert first.hybrid_state_kv_frontier_tokens == -1
+    assert first.gdn.kv_frontier_tokens == -1
 
     second = make_seq(list(range(400)) + list(range(9000, 9010)))
     # block 0 的 KV 是命中的，但此刻还没有任何 GDN 检查点，只能整段重算
@@ -147,7 +147,7 @@ def test_short_shared_prefix_becomes_reusable_after_one_divergence():
     second = make_seq(prefix + list(range(9100, 9140)))
     # KV 前缀边界在 block 0 末尾（256），chunk 必须停在那里才能落下检查点
     assert run_prefill(sched, second) == [256, 184]
-    assert second.hybrid_state_kv_frontier_tokens == 256
+    assert second.gdn.kv_frontier_tokens == 256
     assert index.stats.kv_frontier_reserved == 1
     assert len(index) == 1
 
@@ -167,7 +167,7 @@ def test_kv_frontier_checkpoint_lands_off_the_interval_grid():
     # KV 命中 5 块（1280），检查点只到 4 块（1024）；1280 不是 512 的整数倍
     assert sched.block_manager.can_allocate(second) == 4
     assert run_prefill(sched, second) == [256, 256, 64]
-    assert second.hybrid_state_kv_frontier_tokens == 1280
+    assert second.gdn.kv_frontier_tokens == 1280
     assert index.stats.kv_frontier_reserved == 1
     assert index.lookup(sched.block_manager.blocks[second.block_table[4]].hash) != -1
 
@@ -192,7 +192,7 @@ def test_kv_frontier_is_cache_residency_not_content_divergence():
 
     divergence = 1500
     assert second.token_ids[:divergence] == first.token_ids[:divergence], "1500 之前不存在内容分叉"
-    assert second.hybrid_state_kv_frontier_tokens == 1280 < divergence
+    assert second.gdn.kv_frontier_tokens == 1280 < divergence
 
 
 def test_second_request_hits_checkpoint_and_skips_prefill_chunks():
@@ -229,12 +229,12 @@ def test_preempt_releases_pinned_checkpoint_slots():
 
     second = make_seq(list(range(1500)) + list(range(9000, 9100)))
     sched.block_manager.allocate(second, sched.block_manager.can_allocate(second))
-    assert second.hybrid_state_load_slot != -1
+    assert second.gdn.load_slot != -1
 
     sched.preempt_recompute(second)
 
-    assert second.hybrid_state_load_slot == -1
-    assert second.hybrid_state_save_slot == -1
+    assert second.gdn.load_slot == -1
+    assert second.gdn.save_slot == -1
     assert sched.hybrid_state_index._pins == {}
 
 

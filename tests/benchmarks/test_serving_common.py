@@ -17,6 +17,8 @@ from tests.benchmarks.serving_common import (
     _worker_failure_status,
     capacity_consistency,
     classify_bottleneck,
+    make_revisit_documents,
+    make_revisit_prompt,
     parse_float_list,
     parse_int_list,
     parse_seed_list,
@@ -90,6 +92,18 @@ def test_workload_presets_and_custom_labels():
     assert resolve_workload(_args(prompt_tokens=1024, output_tokens=None)) == ("custom", 1024, 256)
 
 
+def test_revisit_prompt_cycles_shared_prefix_and_keeps_a_unique_tail():
+    docs = make_revisit_documents(7, docs=2, prefix_tokens=16)
+    first = make_revisit_prompt(7, 0, documents=docs, prompt_tokens=24)
+    third = make_revisit_prompt(7, 2, documents=docs, prompt_tokens=24)
+    second = make_revisit_prompt(7, 1, documents=docs, prompt_tokens=24)
+    assert first[:16] == third[:16] == docs[0]
+    assert second[:16] == docs[1]
+    assert first[16:] != third[16:]
+    with pytest.raises(ValueError, match="唯一尾部"):
+        make_revisit_prompt(7, 0, documents=docs, prompt_tokens=16)
+
+
 def test_workload_preset_and_explicit_lengths_are_mutually_exclusive():
     with pytest.raises(SystemExit, match="互斥"):
         resolve_workload(_args(workload="long", prompt_tokens=512))
@@ -140,6 +154,12 @@ def test_stage_engine_kwargs_always_include_requested_backends():
         "operator_backend": "cutlass",
         "preemption_recovery": "recompute",
         "hybrid_swap_max_checkpoints": 1,
+        "hybrid_state_host_bytes": 0,
+        "hybrid_state_host_staging_slots": 2,
+        "hybrid_state_host_lookup": True,
+        "hybrid_state_host_sync_restore": False,
+        "hybrid_state_cache_slots": 8,
+        "hybrid_state_cache_interval": 4096,
     }
 
 
@@ -155,6 +175,18 @@ def test_recovery_stage_carries_only_the_ablation_axis():
     # 否则两级相差两个变量。
     assert "enable_prefix_cache" not in kwargs
     assert "enable_prefix_cache" not in _engine_kwargs_for_stage(_DEFAULTS)
+
+
+def test_stage_parses_host_prefix_controls_as_explicit_measurement_axes():
+    stage = parse_stage_spec(
+        "D:host_bytes=2147483648,host_staging_slots=2,host_lookup=1,host_sync_restore=0", _DEFAULTS
+    )
+    assert stage.hybrid_state_host_bytes == 2 * 2**30
+    assert stage.hybrid_state_host_staging_slots == 2
+    assert stage.hybrid_state_host_lookup is True
+    assert stage.hybrid_state_host_sync_restore is False
+    with pytest.raises(argparse.ArgumentTypeError, match="0 或 1"):
+        parse_stage_spec("bad:host_lookup=yes", _DEFAULTS)
 
 
 def test_host_budget_reaches_the_engine_only_when_set():

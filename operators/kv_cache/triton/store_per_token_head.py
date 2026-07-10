@@ -249,8 +249,15 @@ def quantize_and_scatter_per_token_head(
         raise TypeError("K/V 缩放页必须为 float32")
     if not k_scales.is_contiguous() or not v_scales.is_contiguous():
         raise ValueError("K/V 缩放页必须连续")
-    if slot_mapping.dtype != torch.int32 or slot_mapping.numel() != key.shape[0]:
-        raise ValueError("slot_mapping 必须为长度等于 token 数的 int32 tensor")
+    # kernel 按元素序读 slot_mapping_ptr + token（不传 stride）：非连续视图会把相邻
+    # 元素当成 slot，既可能漏写（读到 -1）也可能写错物理槽，没有任何运行期迹象。
+    if (
+        slot_mapping.dtype != torch.int32
+        or slot_mapping.ndim != 1
+        or slot_mapping.numel() != key.shape[0]
+        or slot_mapping.stride(0) != 1
+    ):
+        raise ValueError("slot_mapping 必须为长度等于 token 数的连续一维 int32 tensor")
     if score_sum is not None:
         if score_sum.dtype != torch.float32:
             raise TypeError("score_sum 必须为 float32")

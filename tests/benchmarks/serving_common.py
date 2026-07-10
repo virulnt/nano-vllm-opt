@@ -18,7 +18,7 @@ _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
 
 # 枚举值由 CLI 与 --stage 解析共用：两处各写一份迟早会漂移，而消融表最怕的就是
 # 某一级悄悄跑了个和标签不符的配置。
-_QUANT_CHOICES = ("none", "int8", "w8a8", "w8a8_fp8", "w4a16")
+_QUANT_CHOICES = ("none", "int8", "w8a8", "w8a8_fp8")
 _KV_DTYPE_CHOICES = ("fp16", "int8", "int8_per_token_head", "fp8_per_token_head")
 _ATTENTION_CHOICES = ("triton", "flash_attn", "cuda")
 _OPERATOR_CHOICES = ("cutlass", "cuda", "triton")
@@ -122,6 +122,14 @@ class StageSpec:
     hybrid_swap_max_checkpoints: int = 1
     # KV/GDN 共用 pinned host 页池的总字节预算；hybrid_swap 级必须显式设置。
     hybrid_swap_host_bytes: int | None = None
+    # V3-A prefix checkpoint 的 host 层是独立预算；四臂对照通过这些字段只改变
+    # capture/restore 机制，不改变 workload、KV pool 或模型执行后端。
+    hybrid_state_host_bytes: int = 0
+    hybrid_state_host_staging_slots: int = 2
+    hybrid_state_host_lookup: bool = True
+    hybrid_state_host_sync_restore: bool = False
+    hybrid_state_cache_slots: int = 8
+    hybrid_state_cache_interval: int = 4096
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -146,6 +154,14 @@ def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
     kwargs["hybrid_swap_max_checkpoints"] = stage.hybrid_swap_max_checkpoints
     if stage.hybrid_swap_host_bytes is not None:
         kwargs["hybrid_swap_host_bytes"] = stage.hybrid_swap_host_bytes
+    kwargs.update(
+        hybrid_state_host_bytes=stage.hybrid_state_host_bytes,
+        hybrid_state_host_staging_slots=stage.hybrid_state_host_staging_slots,
+        hybrid_state_host_lookup=stage.hybrid_state_host_lookup,
+        hybrid_state_host_sync_restore=stage.hybrid_state_host_sync_restore,
+        hybrid_state_cache_slots=stage.hybrid_state_cache_slots,
+        hybrid_state_cache_interval=stage.hybrid_state_cache_interval,
+    )
     return kwargs
 
 
@@ -204,6 +220,18 @@ _STAGE_FIELDS: dict[str, str] = {
     "hybrid_swap_max_checkpoints": "hybrid_swap_max_checkpoints",
     "swap_host_bytes": "hybrid_swap_host_bytes",
     "hybrid_swap_host_bytes": "hybrid_swap_host_bytes",
+    "host_bytes": "hybrid_state_host_bytes",
+    "hybrid_state_host_bytes": "hybrid_state_host_bytes",
+    "host_staging_slots": "hybrid_state_host_staging_slots",
+    "hybrid_state_host_staging_slots": "hybrid_state_host_staging_slots",
+    "host_lookup": "hybrid_state_host_lookup",
+    "hybrid_state_host_lookup": "hybrid_state_host_lookup",
+    "host_sync_restore": "hybrid_state_host_sync_restore",
+    "hybrid_state_host_sync_restore": "hybrid_state_host_sync_restore",
+    "cache_slots": "hybrid_state_cache_slots",
+    "hybrid_state_cache_slots": "hybrid_state_cache_slots",
+    "cache_interval": "hybrid_state_cache_interval",
+    "hybrid_state_cache_interval": "hybrid_state_cache_interval",
 }
 
 _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
@@ -220,7 +248,12 @@ _STAGE_INT_FIELDS = (
     "kv_eviction_recent_window",
     "hybrid_swap_max_checkpoints",
     "hybrid_swap_host_bytes",
+    "hybrid_state_host_bytes",
+    "hybrid_state_host_staging_slots",
+    "hybrid_state_cache_slots",
+    "hybrid_state_cache_interval",
 )
+_STAGE_BOOL_FIELDS = ("hybrid_state_host_lookup", "hybrid_state_host_sync_restore")
 
 
 def parse_stage_spec(text: str, defaults: StageSpec) -> StageSpec:
@@ -248,7 +281,11 @@ def parse_stage_spec(text: str, defaults: StageSpec) -> StageSpec:
         field = _STAGE_FIELDS[key]
         if field in _STAGE_ENUMS and raw not in _STAGE_ENUMS[field]:
             raise argparse.ArgumentTypeError(f"--stage {label!r} 的 {key}={raw!r} 不在 {_STAGE_ENUMS[field]}")
-        if field in _STAGE_INT_FIELDS:
+        if field in _STAGE_BOOL_FIELDS:
+            if raw not in ("0", "1"):
+                raise argparse.ArgumentTypeError(f"--stage {label!r} 的 {key}={raw!r} 必须是 0 或 1")
+            values[field] = raw == "1"
+        elif field in _STAGE_INT_FIELDS:
             # 只有 active eviction retention floor 允许显式关掉。
             if field == "kv_eviction_min_retained_tokens" and raw in ("none", ""):
                 values[field] = None
@@ -432,6 +469,35 @@ def _make_prompts(seed: int, repeat_index: int, count: int, prompt_tokens: int) 
         rng = Random((seed * 1_000_003 + repeat_index) * 1_000_003 + index)
         prompts.append([rng.randrange(0, 10000) for _ in range(prompt_tokens)])
     return prompts
+
+
+def make_revisit_documents(seed: int, *, docs: int, prefix_tokens: int) -> list[list[int]]:
+    """生成可在 serving 前预热的共享前缀文档。"""
+    if docs < 1 or prefix_tokens < 1:
+        raise ValueError(f"docs/prefix_tokens 必须为正，实际 docs={docs}, prefix_tokens={prefix_tokens}")
+    return _make_prompts(seed, repeat_index=0, count=docs, prompt_tokens=prefix_tokens)
+
+
+def make_revisit_prompt(
+    seed: int,
+    request_index: int,
+    *,
+    documents: Sequence[Sequence[int]],
+    prompt_tokens: int,
+) -> list[int]:
+    """生成一条「循环共享文档前缀 + 唯一尾部」的请求。
+
+    尾部必须非空，避免请求完整命中而绕过用于验证 GDN boundary backfill 的前缀边界。
+    """
+    if not documents:
+        raise ValueError("revisit workload 至少需要一篇文档")
+    prefix = documents[request_index % len(documents)]
+    suffix_tokens = prompt_tokens - len(prefix)
+    if suffix_tokens < 1:
+        raise ValueError(
+            f"prompt_tokens={prompt_tokens} 必须大于共享前缀长度 {len(prefix)}，以保留唯一尾部"
+        )
+    return [*prefix, *_make_prompts(seed, request_index + 1, 1, suffix_tokens)[0]]
 
 
 def _clear_prefix_cache_metadata(engine) -> None:

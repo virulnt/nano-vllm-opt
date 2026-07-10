@@ -206,8 +206,10 @@ void check_fp8(const at::Tensor &key, const at::Tensor &value, const at::Tensor 
                     v_scales.sizes() == k_cache.sizes().slice(0, 3) && k_scales.is_contiguous() &&
                     v_scales.is_contiguous(),
                 "store_fp8 scales must be contiguous float32 payload.shape[:-1]");
-    TORCH_CHECK(slots.scalar_type() == at::kInt && slots.dim() == 1 && slots.numel() == key.size(0),
-                "store_fp8 slot_mapping must be int32 [tokens]");
+    // kernel 按元素序索引 slots（不接受 stride），非连续视图会取到相邻 token 的槽位。
+    TORCH_CHECK(slots.scalar_type() == at::kInt && slots.dim() == 1 && slots.numel() == key.size(0) &&
+                    slots.is_contiguous(),
+                "store_fp8 slot_mapping must be contiguous int32 [tokens]");
     TORCH_CHECK(std::isfinite(qmin) && std::isfinite(qmax) && qmin < qmax && std::isfinite(score_eps) &&
                     score_eps > 0 && std::isfinite(scale_min) && scale_min > 0,
                 "store_fp8 received invalid quantization constants");

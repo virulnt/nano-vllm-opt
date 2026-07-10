@@ -351,7 +351,7 @@ def op_ppl_eval(req: Any) -> dict[str, Any]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--quantization", default="none", choices=("none", "int8", "w8a8", "w8a8_fp8", "w4a16"))
+    parser.add_argument("--quantization", default="none", choices=("none", "int8", "w8a8", "w8a8_fp8"))
     parser.add_argument("--kvcache-dtype", default="fp16", choices=("fp16", "int8", "int8_per_token_head", "fp8_per_token_head"))
     parser.add_argument("--attention-backend", default="triton", choices=("triton", "cuda"))
     parser.add_argument("--mode", default="cache_aware", choices=("fresh", "cache_aware"))

@@ -6,16 +6,16 @@ tags: [operators, triton, cuda, attention, gemm, quantization]
 openwiki:
   roles: [architecture, integration]
   change_kinds: [operator-contract, backend, kv-contract]
-  source_paths: [operators/_harness.py, operators/mini_flash_attention/__init__.py, operators/kv_cache/__init__.py, operators/fused_quant/__init__.py, operators/gemm/__init__.py, operators/quant_fp8/__init__.py, myvllm/engine/kv_backend.py, myvllm/quant/backend.py, myvllm/layers/w4a16_triton.py]
-  symbols: [Case, Report, QuantizedKVBackend, paged_prefill_quantized_cuda, paged_decode_quantized_cuda_auto, fp8_gemm_triton_epilogue, w4a16_gemm]
+  source_paths: [operators/_harness.py, operators/mini_flash_attention/__init__.py, operators/kv_cache/__init__.py, operators/fused_quant/__init__.py, operators/gemm/__init__.py, operators/quant_fp8/__init__.py, operators/gdn/__init__.py, myvllm/engine/kv_backend.py, myvllm/quant/backend.py, myvllm/models/qwen3_5.py]
+  symbols: [Case, Report, QuantizedKVBackend, paged_prefill_quantized_cuda, paged_decode_quantized_cuda_auto, fp8_gemm_triton_epilogue, gated_rmsnorm_quantized_fp8]
   test_paths: [operators/mini_flash_attention/test.py, operators/fused_quant/test.py, operators/gemm/test.py, operators/kv_cache/test.py, tests/engine/kv_cache/test_backend_capability_matrix.py, tests/kernels/test_paged_prefill_quantized_cuda.py, tests/kernels/test_paged_decode_quantized_cuda.py, tests/kernels/test_fp8_gemm.py]
-  invariants: [后端由调用方或明确 Config 字段选择，算子包不提供自动 fallback。, 8-bit KV payload 与逐 token 逐 KV head 的 FP32 scale 同槽绑定。, CUDA 量化分页 KV 只有正确性与 standalone CUDA graph 证据，不构成端到端性能结论。, W4A16 当前只有项目内 Triton 实现且不属于 operators 多后端目录。]
+  invariants: [后端由调用方或明确 Config 字段选择，算子包不提供自动 fallback。, 8-bit KV payload 与逐 token 逐 KV head 的 FP32 scale 同槽绑定。, CUDA 量化分页 KV 只有正确性与 standalone CUDA graph 证据，不构成端到端性能结论。, 当前没有可达的 W4A16 或 Marlin 路径。]
   validation_commands: [uv run python operators/mini_flash_attention/test.py --backends pytorch,triton]
 ---
 
 # 算子抽象、后端实现与生产接线
 
-`operators/` 是注意力、producer-fused/逐 token 量化、INT8/FP8 GEMM 与 KV Cache 写入/反量化的实现事实源；`myvllm/` 通过 [KV backend](../architecture/kv-cache.md)、[量化方案解析](../quantization/w8a8.md)和[模型层](../model/layers.md)把这些实现接入引擎。W4A16 是同级算子族，但当前 checkout 的唯一 kernel 位于 `myvllm/layers/w4a16_triton.py`，由 `linear.py` 直接消费，尚未迁入 `operators/` 后端目录。
+`operators/` 是注意力、producer-fused/逐 token 量化、INT8/FP8 GEMM、GDN 量化与 KV Cache 写入/反量化的实现事实源；`myvllm/` 通过 [KV backend](../architecture/kv-cache.md)、[量化方案解析](../quantization/w8a8.md)和[模型层](../model/layers.md)把这些实现接入引擎。当前文件树没有 `operators/w4a16/`、`myvllm/layers/w4a16_triton.py` 或其他 W4A16/Marlin consumer，因此 W4A16 不是当前可达的算子路径。
 
 ## 三层结构：契约、后端、kernel
 
@@ -34,7 +34,7 @@ openwiki:
 | `gemm` | `a:int8[M,K]`、`b:int8[N,K]`，逐行/逐输出通道 FP32 scale，INT32 累加 | `w8a8_int8_gemm_backend` 明确选择 Triton、CUDA 或 CUTLASS；默认 `operator_backend="cutlass"` 解析为 CUTLASS | PyTorch oracle；CUDA 为单一 `__dp4a` block-tiling kernel，host 按 M 选 tile；CuTe 未接入该引擎选择面 |
 | `quant_fp8` | `a/b:float8_e4m3fn`，布局为 `[M,K]` 与 `[N,K]`；scale 分别 `[M]`、`[N]` FP32，FP32 累加 | `w8a8_fp8_gemm_backend` 明确选择；默认 `operator_backend="cutlass"` 解析为 CUTLASS | `auto_probe` 只测 `scaled_mm` 与 Triton 尾声；CUDA/CUTLASS/CuTe 不参加探测，CuTe 未接入引擎选择面 |
 | `kv_cache` | 单层 payload `[B,S,Hkv,D]`；scale `[B,S,Hkv] float32`；同槽、同生命周期 | Triton 或显式 CUDA 写入；attention consumer 在 `mini_flash_attention` | materialize/dequant 是评测入口，不是生产 attention |
-| W4A16 | `qweight:int32[K/8,N]`、`scales:[K/group_size,N]`、FP16/BF16 激活，固定零点 8 | `LinearBase` 直接调用 `myvllm.layers.w4a16_triton.w4a16_gemm` | 唯一 Triton 实现，packed 权重断言 TP=1；无 Marlin、无后端字段 |
+| `gdn` | GDN per-head RMSNorm、gate 与 FP8 per-token 量化；输出 A8 与 FP32 scale | Qwen3.5 的 `Qwen3_5RMSNormGated.forward_quantized()` 显式调用 CUDA 实现 | PyTorch oracle；仅 Qwen3.5 FP8 CUDA producer 的 GDN norm→`out_proj` 已接线，见[Qwen3.5 混合状态](../engine/hybrid-qwen35.md) |
 
 PyTorch、Triton、CUDA、CUTLASS 与 CuTe 在算子层均是平级的**显式实现**；没有在目标实现失败后改走另一个实现的分派。算子族本身不提供自动择优 wrapper。生产选择先由 `Config._resolve_operator_backend()` 在配置期把 `operator_backend`（默认 `"cutlass"`）解析为具体子字段，再由 `build_kv_backend()`、`resolve_linear_backend()` 或固定 direct import 消费：`operator_backend="triton"` 保持 Triton 复现路径；`"cuda"` 和 `"cutlass"` 当前都把 attention/producer 解析为 CUDA、W8A8 GEMM 解析为 CUTLASS。显式传入子字段优先；解析结果写入日志。配置期的声明式默认值不是运行期 fallback，已解析 backend 的 extension、形状或 dtype 不可用仍必须报错。
 
@@ -72,17 +72,17 @@ flowchart TD
 - `W8A8_FP8` 的 `w8a8_fp8_gemm_backend` 可取 `auto_probe`、`scaled_mm`、`triton_epilogue`、`cutlass`、`cuda`。`auto_probe` 只实测 `scaled_mm` 与 `triton_epilogue` 两个候选并缓存按 M bucket 的决策；CUTLASS/CUDA 只能由 Config 显式选择，不会被探测带入默认路径。显式后端不可用时直接报错，`auto_probe` 是用户明确选取的测量型路由，不是失败回退。
 - `scaled_mm` 仅接受 BF16 输出且 K、N 均整除 16；FP16 输出会显式拒绝。Triton 尾声支持 FP16/BF16 输出。CuTe 保留为独立对照，未加入引擎选择面。
 
-## W4A16 的当前边界
+## GDN 与不存在的 W4A16 表面
 
-当前 checkout 中不存在 `operators/w4a16/`。W4A16 唯一生产实现是 `myvllm.layers.w4a16_triton.w4a16_gemm`，由 `myvllm/layers/linear.py` 模块级硬导入。契约为 `qweight:int32[K/8,N]`、`scales:[K/group_size,N]`、FP16/BF16 激活；每个 int32 低位优先保存 8 个 int4，固定零点为 8。packed 权重当前断言 TP=1。Marlin、`w4a16_backend` 与 `marlin` extra 均不存在，详见[其他量化路径](../quantization/other-paths.md)。
+`operators/gdn/` 是 Qwen3.5 的独立算子族，包含 CUDA `gated_rmsnorm_quant` 与 PyTorch baseline。它只在 `Qwen3_5RMSNormGated.forward_quantized()` 的 W8A8 FP8 CUDA producer 条件满足时接线；其他模型、Triton producer 或未融合模式不会自动改走它。该特性与持久 GDN state 的关系由[Qwen3.5 混合状态](../engine/hybrid-qwen35.md)说明。
 
-仓库 brief 提到的 `operators/w4a16/triton/` 与当前文件树不一致，因此不能把该路径写成已交付面；若未来迁移，必须同时改 `linear.py` 的消费 import、打包发现、算子本地对拍与模型层测试，而不是只移动 kernel 文件。
+当前 checkout 中不存在 `operators/w4a16/`、`myvllm/layers/w4a16_triton.py`、`w4a16_backend` 或 `marlin` extra。不要把历史 W4A16/Marlin 路径、shape 或 TP 断言写成当前 API；若未来重新引入，必须同时提供实际 consumer import、Config 合法值、打包发现、oracle、kernel 对拍与模型层接线测试。
 
 ## 失败语义与变更配方
 
 - 未知 backend、格式或 dtype/shape/layout 不符，以及 CUDA 冻结工作点不满足时显式报错，不切换实现。
 - 量化 KV 与 `flash_attn` 的组合由 `build_kv_backend()` 拒绝；CUDA extension 构建依赖缺失也不能被 Triton 掩盖。
-- CUDA INT8 GEMM 的维护点是 `operators/gemm/cuda/int8_gemm.cu` 与 `kernels/dp4a_blocktiling.cuh`：`int8_gemm()` 不接受版本选择参数，launcher 按 M 在 64×64 与 128×128 tile 间选择；不得重新引入面向调用方的教学版本阶梯或自动回落。它要求 CUDA、sm_61+、同设备连续的 int8 `a/b` 与 FP32 scale，输出只支持 FP16/BF16；契约不成立即报错。CUTLASS 实现是另一条显式生产选择，修改其 tile 或性能结论时用 `tests/benchmarks/gemm_backend.py` 的冷 L2 口径先做算子层归因，不能直接宣称引擎收益。
+- CUDA INT8 GEMM 的维护点是 `operators/gemm/cuda/int8_gemm.cu` 与 `operators/gemm/cuda/kernels/dp4a_blocktiling.cuh`：`int8_gemm()` 不接受版本选择参数，launcher 按 M 在 64×64 与 128×128 tile 间选择；不得重新引入面向调用方的教学版本阶梯或自动回落。它要求 CUDA、sm_61+、同设备连续的 int8 `a/b` 与 FP32 scale，输出只支持 FP16/BF16；契约不成立即报错。CUTLASS 实现是另一条显式生产选择；修改 tile 或性能主张时先完成[三层性能归因](../profiling/benchmarks.md)，不能直接宣称引擎收益。
 - 新增后端时，在算子族后端目录实现并由该族 `__init__.py` 惰性暴露，更新直接调用具体 backend 的本地 `test.py`；若需要进入引擎，还必须更新 `Config` 的合法值和 `_OPERATOR_BACKEND_DEFAULTS`（若它应成为默认取向）、`kv_backend.py`、`quant/backend.py` 或模型层的实际 consumer，以及 `tests/` 的接线测试。
 - 内部数学正确不等于交付面正确：算子本地 oracle 对拍验证 kernel；真实 consumer import、配置选路和引擎测试才验证用户可达路径。只有更改性能声明时，才进一步执行[性能分析](../profiling/benchmarks.md)的算子→引擎→端到端链条。
 
@@ -98,4 +98,7 @@ uv run pytest tests/engine/kv_cache/test_backend_capability_matrix.py tests/kern
 
 # 条件性 GPU：INT8/FP8 GEMM
 uv run pytest tests/kernels/test_int8_gemm.py tests/kernels/test_fp8_gemm.py -q
+
+# 条件性 GPU：Qwen3.5 GDN 与 attention gate producer
+uv run pytest tests/kernels/test_gdn_gated_rmsnorm_quant.py tests/kernels/test_attention_gate_quant.py -q
 ```

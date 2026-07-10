@@ -75,6 +75,9 @@ def _cell_config(args: argparse.Namespace, stage: StageSpec, rate: float, seed: 
         "timeline_bin_s": args.timeline_bin_s,
         "prompt_tokens": args.prompt_tokens,
         "output_tokens": args.output_tokens,
+        "traffic_pattern": args.traffic_pattern,
+        "revisit_docs": args.revisit_docs,
+        "revisit_prefix_tokens": args.revisit_prefix_tokens,
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "kvcache_block_size": args.kvcache_block_size,
         "enforce_eager": args.enforce_eager == "1",
@@ -104,6 +107,8 @@ def op_serving_cell(req) -> dict:
         _resolved_backend_fields,
         _ServingProbe,
         _utilization_fields,
+        make_revisit_documents,
+        make_revisit_prompt,
         warmup_shapes,
     )
     from tests.benchmarks.serving_metrics import bin_timeline, cell_metrics, validate_record
@@ -173,8 +178,21 @@ def op_serving_cell(req) -> dict:
     except errors as e:
         return {"cell": {**base, **capacity, "status": f"warmup_failed:{e!r}"[:300]}}
 
+    traffic_pattern = str(cfg.get("traffic_pattern", "unique"))
+    documents = None
+    host_index = None
+    if traffic_pattern == "revisit":
+        documents = make_revisit_documents(
+            seed,
+            docs=int(cfg["revisit_docs"]),
+            prefix_tokens=int(cfg["revisit_prefix_tokens"]),
+        )
+
     def request_factory(index: int):
-        prompt = _make_prompts(seed, index, 1, prompt_tokens)[0]
+        if documents is None:
+            prompt = _make_prompts(seed, index, 1, prompt_tokens)[0]
+        else:
+            prompt = make_revisit_prompt(seed, index, documents=documents, prompt_tokens=prompt_tokens)
         return prompt, params_factory(output_tokens)
 
     planned = build_open_loop_plan(
@@ -189,6 +207,25 @@ def op_serving_cell(req) -> dict:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         _clear_prefix_cache_metadata(llm)
+        seed_stats = None
+        host_traffic_before = None
+        if documents is not None:
+            # 预热只建立共同的 KV/GDN prefix state，不进入 open-loop measurement cohort。
+            # 先让 producer/copy completion drain，避免把 seed 的在飞 capture 误算成
+            # 首个 serving 请求的 H2D 等待。
+            from dataclasses import asdict
+
+            host_index = llm.scheduler.hybrid_host_index
+            before = {} if host_index is None else asdict(host_index.stats)
+            seed_params = params_factory(1)
+            for document in documents:
+                llm.add_request(document, seed_params)
+            while not llm.is_finished():
+                llm.step()
+            after = {} if host_index is None else asdict(host_index.stats)
+            seed_stats = {key: after[key] - before[key] for key in after}
+            host_traffic_before = after
+            torch.cuda.synchronize()
         with _ServingProbe(llm) as probe:
             trace = run_open_loop_session(
                 llm,
@@ -198,6 +235,7 @@ def op_serving_cell(req) -> dict:
                 drain_timeout_s=float(cfg["drain_timeout_s"]),
             )
         torch.cuda.synchronize()
+        host_traffic_after = None if host_index is None else asdict(host_index.stats)
     except errors as e:
         manager = llm.scheduler.block_manager
         return {
@@ -242,6 +280,12 @@ def op_serving_cell(req) -> dict:
             "measurement_end_s": measurement_end_s,
             "records": trace.records,
             "timeline": timeline_rows,
+            "revisit_seed": seed_stats,
+            "revisit_traffic_host_delta": (
+                None
+                if host_traffic_before is None or host_traffic_after is None
+                else {key: host_traffic_after[key] - host_traffic_before[key] for key in host_traffic_after}
+            ),
             "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
         }
     }
@@ -400,8 +444,10 @@ def format_pressure_table(stage_label: str, rate_entries: Sequence[Mapping[str, 
     """渲染 queue/KV/preemption/recompute 的 measurement-window 摘要。"""
     lines = [
         f"\n### Pressure evidence: stage {stage_label}",
-        "| rate req/s | queue p50/p95/end | KV peak | preemptions | recomputed prefill tok "
-        "| swap preempt | swap overflow | swapped peak | max step ms | failed |",
+        (
+            "| rate req/s | queue p50/p95/end | KV peak | preemptions | recomputed prefill tok "
+            "| swap preempt | swap overflow | swapped peak | max step ms | failed |"
+        ),
         "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for entry in rate_entries:
@@ -457,7 +503,7 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         metavar="标签:key=value,...",
         help="消融阶梯的一级，可重复；未写的键继承上面的同名参数。可用键："
-        "model/quant/kv/attn/op/evict/evict_strategy/evict_window",
+        "model/quant/kv/attn/op/evict/evict_strategy/evict_window/recovery/swap_*/host_*",
     )
     parser.add_argument("--rates", default="4,8", help="offered 到达率阶梯（req/s），逗号分隔")
     parser.add_argument("--seeds", default="0", help="seed 阶梯，逗号分隔；confirmation 至少 3 个")
@@ -465,6 +511,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--workload", default=None, choices=tuple(_WORKLOADS))
     parser.add_argument("--prompt-tokens", type=int, default=None)
     parser.add_argument("--output-tokens", type=int, default=None)
+    parser.add_argument(
+        "--traffic-pattern", choices=("unique", "revisit"), default="unique",
+        help="unique 为普通 serving 负载；revisit 在 measurement 前播种循环共享前缀",
+    )
+    parser.add_argument("--revisit-docs", type=int, default=6, help="revisit workload 的共享文档数")
+    parser.add_argument(
+        "--revisit-prefix-tokens", type=int, default=None,
+        help="revisit workload 的共享且 block-aligned 前缀长度；省略时取 prompt-token 减一个 KV block",
+    )
     parser.add_argument("--warmup-duration-s", type=float, default=10.0)
     parser.add_argument("--measurement-duration-s", type=float, default=120.0)
     parser.add_argument("--drain-timeout-s", type=float, default=120.0)
@@ -491,6 +546,12 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="hybrid_swap 必填：KV/GDN 共用 pinned host 页池的总字节预算",
     )
+    parser.add_argument("--hybrid-state-host-bytes", type=int, default=0)
+    parser.add_argument("--hybrid-state-host-staging-slots", type=int, default=2)
+    parser.add_argument("--hybrid-state-host-lookup", default="1", help="1=允许 host lookup；0=B 臂 capture-only")
+    parser.add_argument("--hybrid-state-host-sync-restore", default="0", help="1=C 臂同步 H2D 对照")
+    parser.add_argument("--hybrid-state-cache-slots", type=int, default=8)
+    parser.add_argument("--hybrid-state-cache-interval", type=int, default=4096)
     parser.add_argument(
         "--enable-prefix-cache",
         default="1",
@@ -519,6 +580,12 @@ def _stage_from_args(args: argparse.Namespace) -> StageSpec:
         preemption_recovery=args.preemption_recovery,
         hybrid_swap_max_checkpoints=args.hybrid_swap_max_checkpoints,
         hybrid_swap_host_bytes=args.hybrid_swap_host_bytes,
+        hybrid_state_host_bytes=args.hybrid_state_host_bytes,
+        hybrid_state_host_staging_slots=args.hybrid_state_host_staging_slots,
+        hybrid_state_host_lookup=args.hybrid_state_host_lookup == "1",
+        hybrid_state_host_sync_restore=args.hybrid_state_host_sync_restore == "1",
+        hybrid_state_cache_slots=args.hybrid_state_cache_slots,
+        hybrid_state_cache_interval=args.hybrid_state_cache_interval,
     )
 
 
@@ -544,6 +611,9 @@ def _config_for_manifest(args: argparse.Namespace, stages: Sequence[StageSpec], 
         "workload": args.workload_label,
         "prompt_tokens": args.prompt_tokens,
         "output_tokens": args.output_tokens,
+        "traffic_pattern": args.traffic_pattern,
+        "revisit_docs": args.revisit_docs,
+        "revisit_prefix_tokens": args.revisit_prefix_tokens,
         "warmup_duration_s": args.warmup_duration_s,
         "measurement_duration_s": args.measurement_duration_s,
         "drain_timeout_s": args.drain_timeout_s,
@@ -569,6 +639,22 @@ def _validate_hybrid_swap_budgets(stages: Sequence[StageSpec]) -> None:
             )
 
 
+def _validate_hybrid_prefix_stages(stages: Sequence[StageSpec]) -> None:
+    """拒绝标签看似 B/C/D、实际 host 层根本没有启动的伪对照。"""
+    for stage in stages:
+        if type(stage.hybrid_state_host_bytes) is not int or stage.hybrid_state_host_bytes < 0:
+            raise SystemExit(f"--stage {stage.label!r} 的 host_bytes 必须是非负整数")
+        if type(stage.hybrid_state_host_staging_slots) is not int or stage.hybrid_state_host_staging_slots < 1:
+            raise SystemExit(f"--stage {stage.label!r} 的 host_staging_slots 必须 >= 1")
+        if type(stage.hybrid_state_cache_slots) is not int or stage.hybrid_state_cache_slots < 1:
+            raise SystemExit(f"--stage {stage.label!r} 的 cache_slots 必须 >= 1")
+        if type(stage.hybrid_state_cache_interval) is not int or stage.hybrid_state_cache_interval < 1:
+            raise SystemExit(f"--stage {stage.label!r} 的 cache_interval 必须为正整数")
+        measurement_control = not stage.hybrid_state_host_lookup or stage.hybrid_state_host_sync_restore
+        if measurement_control and stage.hybrid_state_host_bytes == 0:
+            raise SystemExit(f"--stage {stage.label!r} 的 host lookup/sync 对照需要正数 host_bytes")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from tests.benchmarks.protocol import fingerprint_dataset, write_result_document
 
@@ -586,6 +672,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.workload_label, args.prompt_tokens, args.output_tokens = resolve_workload(args)
     if args.prompt_tokens <= 0 or args.output_tokens <= 0:
         raise SystemExit("--prompt-tokens 与 --output-tokens 必须为正整数")
+    if args.hybrid_state_host_lookup not in ("0", "1") or args.hybrid_state_host_sync_restore not in ("0", "1"):
+        raise SystemExit("--hybrid-state-host-lookup/--hybrid-state-host-sync-restore 必须为 0 或 1")
+    if args.traffic_pattern == "revisit":
+        if args.revisit_docs < 1:
+            raise SystemExit("--revisit-docs 必须为正整数")
+        if args.revisit_prefix_tokens is None:
+            args.revisit_prefix_tokens = args.prompt_tokens - args.kvcache_block_size
+        if not 0 < args.revisit_prefix_tokens < args.prompt_tokens:
+            raise SystemExit("--revisit-prefix-tokens 必须在 (0, prompt_tokens) 内")
+        if args.revisit_prefix_tokens % args.kvcache_block_size:
+            raise SystemExit("--revisit-prefix-tokens 必须按 kvcache-block-size 对齐")
+    else:
+        args.revisit_prefix_tokens = None
     if args.warmup_duration_s < 0:
         raise SystemExit("--warmup-duration-s 不能为负")
     if args.measurement_duration_s <= 0 or args.drain_timeout_s <= 0 or args.timeline_bin_s <= 0:
@@ -614,6 +713,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not stage.model:
             raise SystemExit(f"--stage {stage.label!r} 没有 model，且顶层 --model 也为空")
     _validate_hybrid_swap_budgets(stages)
+    _validate_hybrid_prefix_stages(stages)
     expand_cells(stages, rates, seeds)  # 提前校验 (stage, rate, seed) 无重复
 
     payload: dict[str, Any] = {

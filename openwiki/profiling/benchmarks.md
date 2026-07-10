@@ -15,7 +15,7 @@ openwiki:
 
 # 算子、引擎与端到端性能分析
 
-性能分析必须沿 **算子 → 引擎 → 端到端** 三层闭环。算子本地 `operators/*/test.py`（含计时报告）与 `tests/benchmarks/` 生成局部或当前工作树证据；外部可引用的历史数值、实验条件与结论边界集中在 `docs/optimization-report.md`。任何“更快”“更省显存”的公开结论都必须回到该报告中具有明确环境和路径边界的实测，不能从微基准、正确性测试或容量公式直接推出。
+性能分析必须沿 **算子 → 引擎 → 端到端** 三层闭环。算子本地 `operators/*/test.py`（含计时报告）与 `tests/benchmarks/` 生成局部或当前工作树证据；外部可引用的历史数值、实验条件与结论边界集中在 `docs/optimization-report.md`。当前工作树没有 `results/` 目录，故不能以新的 results 实测补充性能结论。任何“更快”“更省显存”的公开结论都必须回到具有明确环境和路径边界的实测，不能从微基准、正确性测试、CUDA graph capture/replay 或容量公式直接推出。
 
 ```mermaid
 flowchart LR

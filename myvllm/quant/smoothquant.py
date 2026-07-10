@@ -3,8 +3,8 @@
 只有输出由唯一 Linear 组消费的 RMSNorm 可以折叠缩放；正式 W8A8 路径只加载 compressed-tensors 产物，不使用本模块。
 """
 
-from datetime import datetime, timezone
-from typing import Iterable, Sequence
+from datetime import datetime, timezone  # noqa: I001
+from collections.abc import Iterable, Sequence
 
 import torch
 

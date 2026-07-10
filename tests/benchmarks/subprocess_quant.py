@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import os
+import socket
 import subprocess
 import sys
 
@@ -26,6 +27,20 @@ class WorkerRequest:
         return WorkerRequest(**json.loads(s))
 
 
+def _worker_env(request: "WorkerRequest") -> dict[str, str] | None:
+    """为隔离 worker 选择不会与现有 engine 冲突的 rendezvous 地址。
+
+    port 在 bind 后须释放才能由子进程的 TCPStore 接管，因此它不是跨进程 reservation；
+    但每个 benchmark cell 顺序启动且只需避开已活跃服务，足以消除固定 2333 的确定冲突。
+    """
+    if request.operation != "serving_cell":
+        return None
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    return {**os.environ, "NANO_VLLM_DIST_URL": f"tcp://127.0.0.1:{port}"}
+
+
 def run_worker(request: "WorkerRequest", workdir: str, *, stream_output: bool = False) -> dict:
     """父进程：写 request.json → spawn 子进程 → 读 result.json。
 
@@ -42,6 +57,7 @@ def run_worker(request: "WorkerRequest", workdir: str, *, stream_output: bool = 
         capture_output=not stream_output,
         text=True,
         check=False,
+        env=_worker_env(request),
     )
     if proc.returncode != 0 or not os.path.exists(res_path):
         if stream_output:

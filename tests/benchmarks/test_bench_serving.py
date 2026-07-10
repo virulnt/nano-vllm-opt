@@ -8,10 +8,11 @@ from tests.benchmarks.bench_serving import (
     SCHEMA_VERSION,
     _cell_config,
     _stage_from_args,
+    _validate_hybrid_prefix_stages,
     _validate_hybrid_swap_budgets,
     expand_cells,
-    main,
     format_rate_table,
+    main,
     render_payload,
 )
 from tests.benchmarks.serving_common import StageSpec
@@ -31,7 +32,16 @@ def _args(**overrides):
         "preemption_recovery": "recompute",
         "hybrid_swap_max_checkpoints": 1,
         "hybrid_swap_host_bytes": None,
+        "hybrid_state_host_bytes": 0,
+        "hybrid_state_host_staging_slots": 2,
+        "hybrid_state_host_lookup": "1",
+        "hybrid_state_host_sync_restore": "0",
+        "hybrid_state_cache_slots": 8,
+        "hybrid_state_cache_interval": 4096,
         "enable_prefix_cache": "1",
+        "traffic_pattern": "unique",
+        "revisit_docs": 6,
+        "revisit_prefix_tokens": None,
         "warmup_duration_s": 10.0,
         "measurement_duration_s": 120.0,
         "drain_timeout_s": 60.0,
@@ -94,6 +104,12 @@ def test_cell_config_passes_every_open_loop_and_engine_value_to_worker():
         "operator_backend": "cutlass",
         "preemption_recovery": "recompute",
         "hybrid_swap_max_checkpoints": 1,
+        "hybrid_state_host_bytes": 0,
+        "hybrid_state_host_staging_slots": 2,
+        "hybrid_state_host_lookup": True,
+        "hybrid_state_host_sync_restore": False,
+        "hybrid_state_cache_slots": 8,
+        "hybrid_state_cache_interval": 4096,
         "enable_prefix_cache": True,
     }
 
@@ -105,6 +121,15 @@ def test_serving_rejects_swap_stage_without_positive_host_budget(budget):
     )
     with pytest.raises(SystemExit, match="swap_host_bytes"):
         _validate_hybrid_swap_budgets([stage])
+
+
+def test_hybrid_prefix_controls_require_a_real_host_pool():
+    from dataclasses import replace
+
+    stage = replace(_stage_from_args(_args()), hybrid_state_host_lookup=False)
+    with pytest.raises(SystemExit, match="需要正数 host_bytes"):
+        _validate_hybrid_prefix_stages([stage])
+    _validate_hybrid_prefix_stages([replace(stage, hybrid_state_host_bytes=2**30)])
 
 
 def test_cell_config_propagates_explicit_swap_host_budget():
