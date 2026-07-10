@@ -224,8 +224,19 @@ std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, co
 
 }  // namespace nano_gdn
 
+namespace nano_gdn {
+// 定义在 causal_conv_update_qkv.cu；两个算子共用同一个 extension，因此整个 module 只能有
+// 一处 PYBIND11_MODULE，新入口在这里前置声明后注册。
+std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
+                                                    const at::Tensor &weight, const at::Tensor &state_slots,
+                                                    int64_t num_key_heads, int64_t head_dim);
+}  // namespace nano_gdn
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.gdn CUDA backend";
     m.def("gated_rmsnorm_quantized_fp8", &nano_gdn::gated_rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("gate"),
           py::arg("weight"), py::arg("eps"));
+    m.def("causal_conv_update_qkv", &nano_gdn::causal_conv_update_qkv_cuda, py::arg("projected_qkv"),
+          py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"), py::arg("num_key_heads"),
+          py::arg("head_dim"));
 }
