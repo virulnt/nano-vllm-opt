@@ -1,8 +1,9 @@
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from helpers import make_scheduler_config
 
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
@@ -11,10 +12,9 @@ from myvllm.sampling_params import SamplingParams
 
 def make_scheduler(max_num_seqs=8, max_num_batched_tokens=1024, num_blocks=64, block_size=256):
     Sequence.block_size = block_size
-    cfg = SimpleNamespace(
+    cfg = make_scheduler_config(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
-        eos=-1,  # -1：永不误命中 eos
         kvcache_block_size=block_size,
         num_kvcache_blocks=num_blocks,
     )

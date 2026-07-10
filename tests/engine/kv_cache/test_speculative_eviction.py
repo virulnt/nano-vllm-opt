@@ -1,8 +1,7 @@
 """PagedEviction + speculative 的幂等 score 与开放尾块边界测试。"""
 
-from types import SimpleNamespace
-
 import torch
+from helpers import make_scheduler_config
 
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import PagedEvictionRunner
@@ -91,18 +90,14 @@ def test_open_tail_is_not_an_eviction_candidate():
 
 def test_partial_rejection_tail_is_unhashed_until_closure_then_prefix_shareable():
     Sequence.block_size = 16
-    config = SimpleNamespace(
+    config = make_scheduler_config(
         max_num_seqs=4,
         max_num_batched_tokens=128,
-        eos=-1,
         kvcache_block_size=16,
         num_kvcache_blocks=16,
         speculative=True,
         speculative_method="eagle3",
         num_speculative_tokens=4,
-        ngram_max=3,
-        ngram_min=2,
-        ngram_corpus_max_entries=128,
         kv_eviction_min_retained_tokens=64,
     )
     scheduler = Scheduler(config)

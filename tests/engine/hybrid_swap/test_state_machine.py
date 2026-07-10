@@ -1,6 +1,5 @@
-from types import SimpleNamespace
-
 import pytest
+from helpers import make_scheduler_config
 
 from myvllm.engine.hybrid_swap import HybridSwapCapacityError, HybridTransferQuarantined
 from myvllm.engine.scheduler import Scheduler
@@ -61,10 +60,13 @@ class FakeTransfer:
 
 def make_scheduler():
     Sequence.block_size = 16
-    cfg = SimpleNamespace(
-        max_num_seqs=2, max_num_batched_tokens=64, eos=-1,
-        kvcache_block_size=16, num_kvcache_blocks=4,
-        preemption_recovery="hybrid_swap", hybrid_swap_overflow="reject",
+    cfg = make_scheduler_config(
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        kvcache_block_size=16,
+        num_kvcache_blocks=4,
+        preemption_recovery="hybrid_swap",
+        hybrid_swap_overflow="reject",
         enable_prefix_cache=False,
     )
     scheduler = Scheduler(cfg)
@@ -490,10 +492,11 @@ def test_reject_overflow_propagates_error_without_touching_source_ownership():
 def test_recompute_default_never_touches_swap_queues_or_hooks():
     """默认 recompute 配置的统计与行为必须与 swap 接线前一致。"""
     Sequence.block_size = 16
-    cfg = SimpleNamespace(
-        max_num_seqs=2, max_num_batched_tokens=64, eos=-1,
-        kvcache_block_size=16, num_kvcache_blocks=4,
-        preemption_recovery="recompute", hybrid_swap_overflow="recompute",
+    cfg = make_scheduler_config(
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        kvcache_block_size=16,
+        num_kvcache_blocks=4,
         enable_prefix_cache=False,
     )
     scheduler = Scheduler(cfg)

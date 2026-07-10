@@ -1,7 +1,5 @@
 """`serving_metrics.py` 的纯函数契约测试：已知时间戳算例、边界输入与记账恒等式。"""
 
-import math
-
 import pytest
 
 from tests.benchmarks.serving_metrics import (

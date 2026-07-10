@@ -16,7 +16,6 @@ def kv_cache_memory_report(
     即单个 token 在整份 KV Cache 中的总占用。
     """
     num_layers, num_kv_heads, head_dim = _kv_dims(hf_config, world_size)
-    itemsize = hf_config.dtype.itemsize
     slots = 2 * num_layers * block_size * num_kv_heads  # 2 = K/V 两路
     payload_bytes = slots * head_dim  # int8 每元素 1 字节
     # 每 token-head 一个 FP32 scale；BF16 模型下与旧非对称契约的 [scale, zero]

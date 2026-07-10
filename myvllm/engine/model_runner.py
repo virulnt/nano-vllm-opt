@@ -60,6 +60,15 @@ MODEL_REGISTRY = {
 }
 
 
+def _to_device(values, dtype: torch.dtype) -> torch.Tensor:
+    return torch.tensor(values, dtype=dtype, pin_memory=True).cuda(non_blocking=True)
+
+
+def _prepare_block_tables(block_tables: list[list[int]]) -> torch.Tensor:
+    max_len = max(map(len, block_tables))
+    return _to_device([table + [-1] * (max_len - len(table)) for table in block_tables], torch.int32)
+
+
 def get_model_class(hf_config):
     """按 checkpoint 声明的 architecture 选择本项目已注册的模型实现。"""
     for arch in getattr(hf_config, "architectures", None) or []:
@@ -420,13 +429,6 @@ class ModelRunner:
                 + json.dumps(self.hybrid_swap_manager.host_pool_stats(), sort_keys=True),
                 flush=True,
             )
-            self.hybrid_swap_chunk_blocks = chunk_blocks
-
-    def prepare_block_tables(self, seqs: list[Sequence]):
-        max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
-        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        return block_tables
 
     def _bind_gdn_decode_frontend(self) -> None:
         """把 Config 选定的 GDN decode frontend 绑定到模型，并在此处完成 GPU 与 extension 检查。
@@ -539,15 +541,16 @@ class ModelRunner:
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
         positions = []
-        cu_seqlens_q = [0]
-        cu_seqlens_k = [0]
+        cu_seqlens_q_host = [0]
+        cu_seqlens_k_host = [0]
         max_seqlen_q = 0
         max_seqlen_k = 0
         slot_mapping = []
-        block_tables = None
+        block_table_rows = []
         query_lengths = []
         key_lengths = []
-        fresh_flags = []
+        group_keys = []
+        has_cached = False
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
@@ -558,13 +561,21 @@ class ModelRunner:
             seqlen_k = end - seq.num_evicted_tokens
             input_ids.extend(seq[start:end])
             positions.extend(range(start, end))
-            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
-            cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
+            cu_seqlens_q_host.append(cu_seqlens_q_host[-1] + seqlen_q)
+            cu_seqlens_k_host.append(cu_seqlens_k_host[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
             query_lengths.append(seqlen_q)
             key_lengths.append(seqlen_k)
-            fresh_flags.append(seq.num_cached_tokens == 0)
+            fresh = start == 0
+            # 分组键决定 attention 的读取语义：fresh 读原精度 K/V，cache-backed 读分页 cache，
+            # 而 cache-backed 且本步只有 1 个 query token 的行就是混批里的 decode 序列——它们
+            # 的形状满足 decode kernel 的入参约定，单独成组后可以避开 tiled paged prefill
+            # 「一个 CTA 串完整条 KV」的固定开销。投机解码下 decode 行的 q_len 是 1+draft>1，
+            # 不落进这一支，仍走 prefill kernel。
+            group_keys.append((fresh, not fresh and seqlen_q == 1))
+            has_cached |= not fresh
+            block_table_rows.append(seq.block_table)
             if not seq.block_table:  # warmup
                 continue
             write_start = start - seq.num_evicted_tokens
@@ -580,25 +591,14 @@ class ModelRunner:
                 else:
                     slot_end = seq.block_table[i] * self.block_size + write_end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if any(not fresh for fresh in fresh_flags):
-            block_tables = self.prepare_block_tables(seqs)
-        cu_seqlens_q_host = cu_seqlens_q
-        cu_seqlens_k_host = cu_seqlens_k
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        block_tables = _prepare_block_tables(block_table_rows) if has_cached else None
+        input_ids = _to_device(input_ids, torch.int64)
+        positions = _to_device(positions, torch.int64)
+        cu_seqlens_q = _to_device(cu_seqlens_q_host, torch.int32)
+        cu_seqlens_k = _to_device(cu_seqlens_k_host, torch.int32)
+        slot_mapping = _to_device(slot_mapping, torch.int32)
 
-        # 分组键决定 attention 的读取语义：fresh 读原精度 K/V，cache-backed 读分页 cache，
-        # 而 cache-backed 且本步只有 1 个 query token 的行就是混批里的 decode 序列——它们
-        # 的形状满足 decode kernel 的入参约定，单独成组后可以避开 tiled paged prefill
-        # 「一个 CTA 串完整条 KV」的固定开销。投机解码下 decode 行的 q_len 是 1+draft>1，
-        # 不落进这一支，仍走 prefill kernel。
-        group_keys = [
-            (fresh, not fresh and length == 1) for fresh, length in zip(fresh_flags, query_lengths, strict=True)
-        ]
-
+        # 下面按 group_keys 的连续 run 切 attention metadata；语义见其构造处的注释。
         prefill_groups = None
         if block_tables is not None and len(set(group_keys)) > 1:
             # mixed batch 仍保持一次 model forward；这里只把 attention metadata 按
@@ -623,22 +623,12 @@ class ModelRunner:
                     PrefillGroup(
                         query_start=q_start,
                         query_end=q_end,
-                        cu_seqlens_q=torch.tensor(local_cu_q, dtype=torch.int32, pin_memory=True).cuda(
-                            non_blocking=True
-                        ),
-                        cu_seqlens_k=torch.tensor(local_cu_k, dtype=torch.int32, pin_memory=True).cuda(
-                            non_blocking=True
-                        ),
+                        cu_seqlens_q=_to_device(local_cu_q, torch.int32),
+                        cu_seqlens_k=_to_device(local_cu_k, torch.int32),
                         max_seqlen_q=max(query_lengths[run_start:run_end]),
                         max_seqlen_k=max(key_lengths[run_start:run_end]),
                         block_tables=(None if run_fresh else block_tables[run_start:run_end].contiguous()),
-                        context_lens=(
-                            torch.tensor(
-                                key_lengths[run_start:run_end], dtype=torch.int32, pin_memory=True
-                            ).cuda(non_blocking=True)
-                            if run_decode
-                            else None
-                        ),
+                        context_lens=(_to_device(key_lengths[run_start:run_end], torch.int32) if run_decode else None),
                     )
                 )
                 run_start = run_end
@@ -665,6 +655,7 @@ class ModelRunner:
         positions = []
         slot_mapping = []
         context_lens = []
+        block_table_rows = []
         for seq in seqs:
             input_ids.append(seq.last_token)
             # RoPE 位置按真实 token 序号增长；物理寻址（槽位、上下文长度）
@@ -672,15 +663,16 @@ class ModelRunner:
             positions.append(len(seq) - 1)
             context_lens.append(seq.retained_tokens)
             slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+            block_table_rows.append(seq.block_table)
+        input_ids = _to_device(input_ids, torch.int64)
+        positions = _to_device(positions, torch.int64)
         # 主机侧列表求最大值，再转张量——`max()` 作用于 CUDA 张量会逐元素
         # 触发设备到主机同步（每个 decode step 同步 batch 次）。与 prepare_prefill
         # 的 max_seqlen_k 算法一致。
         max_seqlen_k = max(context_lens) if context_lens else 0
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(seqs)
+        slot_mapping = _to_device(slot_mapping, torch.int32)
+        context_lens = _to_device(context_lens, torch.int32)
+        block_tables = _prepare_block_tables(block_table_rows)
         cu_seqlens_q = torch.arange(len(seqs) + 1, dtype=torch.int32, device=input_ids.device)
         state_slots = self._hybrid_state_slots(seqs)
         set_context(
@@ -697,15 +689,13 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
-        temperatures = torch.tensor(
-            [seq.temperature for seq in seqs], dtype=torch.float32, pin_memory=True
-        ).cuda(non_blocking=True)
+        temperatures = _to_device([seq.temperature for seq in seqs], torch.float32)
         if not any(seq.top_p < 1 or seq.top_k > 0 or seq.min_p > 0 for seq in seqs):
             return temperatures, None
         filters = (
-            torch.tensor([seq.top_p for seq in seqs], dtype=torch.float32, pin_memory=True).cuda(non_blocking=True),
-            torch.tensor([seq.top_k for seq in seqs], dtype=torch.int64, pin_memory=True).cuda(non_blocking=True),
-            torch.tensor([seq.min_p for seq in seqs], dtype=torch.float32, pin_memory=True).cuda(non_blocking=True),
+            _to_device([seq.top_p for seq in seqs], torch.float32),
+            _to_device([seq.top_k for seq in seqs], torch.int64),
+            _to_device([seq.min_p for seq in seqs], torch.float32),
         )
         return temperatures, filters
 
@@ -1056,10 +1046,6 @@ class ModelRunner:
             self.eagle3_proposer.release(seq_ids)
         if self.hybrid_state_pool is not None:
             self.hybrid_state_pool.release(seq_ids)
-
-    def release_speculative_states(self, seq_ids: list[int]) -> None:
-        """兼容旧调用名；新路径统一释放请求拥有的全部模型侧 state。"""
-        self.release_sequence_states(seq_ids)
 
     @torch.inference_mode()
     def capture_cudagraph(self):

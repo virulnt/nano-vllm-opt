@@ -1,5 +1,7 @@
 import argparse
+import json
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import ceil
@@ -24,12 +26,19 @@ SYSTEM_PROMPT = (
 )
 
 
-def parse_args() -> argparse.Namespace:
-    """解析离线生成示例的运行参数。"""
-    parser = argparse.ArgumentParser(description="myvllm 离线生成示例")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """解析 Claude Code 风格的交互与单次生成入口。"""
+    parser = argparse.ArgumentParser(description="myvllm 本地终端助手")
+    parser.add_argument("prompt", nargs="?", help="初始用户消息；不带 -p 时进入交互会话")
+    parser.add_argument("-p", "--print", dest="print_mode", action="store_true", help="输出一次回复后退出")
+    parser.add_argument(
+        "--output-format",
+        choices=("text", "json"),
+        default="text",
+        help="-p 模式的输出格式（默认 text）",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"本地模型目录，默认 {DEFAULT_MODEL}")
     parser.add_argument("--mode", choices=("qwen35", "llm"), default="qwen35")
-    parser.add_argument("--prompt", action="append", help="单次生成的用户消息；可重复指定")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument(
@@ -44,7 +53,24 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="Qwen3.5 使用 FP8 per-token-head KV（默认启用）",
     )
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.output_format != "text" and not args.print_mode:
+        parser.error("--output-format 仅可与 -p/--print 一起使用")
+    return args
+
+
+def read_piped_input() -> str:
+    """读取非终端 stdin，使管道内容可作为单次或初始请求的上下文。"""
+    return "" if sys.stdin.isatty() else sys.stdin.read()
+
+
+def build_request(prompt: str | None, piped_input: str) -> str | None:
+    """组合命令行消息与管道内容，保留后者的上下文边界。"""
+    if not piped_input:
+        return prompt
+    if not prompt:
+        return piped_input
+    return f"{prompt}\n\n<standard-input>\n{piped_input}\n</standard-input>"
 
 
 def build_llm(path: str, args: argparse.Namespace) -> LLM:
@@ -64,7 +90,7 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
         max_num_batched_tokens=1024,
         max_num_seqs=2,
         gpu_memory_utilization=0.9,
-        operator_backend="cuda",
+        operator_backend="cutlass",
         w8a8_producer_fusion=not "W8A8" in path,
     )
 
@@ -256,11 +282,15 @@ def print_session_metrics(console: Console, metrics: SessionMetrics) -> None:
 
 
 def create_input_key_bindings() -> KeyBindings:
-    """保留 Claude Code 的核心输入语义：Enter 发送，Ctrl+J 换行。"""
+    """实现 Claude Code 的 Enter 发送，Ctrl+J 与 ``\\ + Enter`` 换行。"""
     bindings = KeyBindings()
 
     @bindings.add("enter", eager=True)
     def submit(event) -> None:
+        if event.current_buffer.document.current_line_before_cursor.endswith("\\"):
+            event.current_buffer.delete_before_cursor(count=1)
+            event.current_buffer.insert_text("\n")
+            return
         event.current_buffer.validate_and_handle()
 
     @bindings.add("c-j", eager=True)
@@ -283,27 +313,41 @@ def print_welcome(console: Console, model_path: str, thinking: bool) -> None:
         Panel.fit(
             f"[bold cyan]nano-vllm[/]  [dim]local chat[/]\n"
             f"[dim]{os.path.basename(model_path)} · {mode} · FP8 KV[/]\n"
-            "[dim]Enter 发送  Ctrl+J 换行/粘贴代码  Ctrl+C 强制停止  /stats 查看 SLI[/]",
+            "[dim]Enter 发送  Ctrl+J 或 \\ + Enter 换行  Ctrl+C 强制停止  /stats 查看 SLI[/]",
             border_style="bright_black",
             padding=(0, 2),
         )
     )
 
 
-def run_chat(llm: LLM, tokenizer, sampling_params: SamplingParams, thinking: bool, model_path: str) -> None:
+def run_chat(
+    llm: LLM,
+    tokenizer,
+    sampling_params: SamplingParams,
+    thinking: bool,
+    model_path: str,
+    initial_prompt: str | None = None,
+) -> None:
     """运行带 Markdown 流式渲染的终端对话，并保留本次会话历史。"""
     console = Console()
     input_session = create_input_session()
     messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
     metrics = SessionMetrics()
+    pending_input = initial_prompt
     print_welcome(console, model_path, thinking)
     while True:
         try:
-            user_input = input_session.prompt(
-                "\nYou › ",
-                multiline=True,
-                prompt_continuation=lambda width, *_: "… ".rjust(width),
-            ).strip()
+            if pending_input is None:
+                user_input = input_session.prompt(
+                    "\nYou › ",
+                    multiline=True,
+                    prompt_continuation=lambda width, *_: "… ".rjust(width),
+                ).strip()
+            else:
+                user_input = pending_input.strip()
+                pending_input = None
+                console.print("\nYou › ", end="")
+                console.print(user_input, markup=False)
         except EOFError:
             console.print()
             return
@@ -314,7 +358,7 @@ def run_chat(llm: LLM, tokenizer, sampling_params: SamplingParams, thinking: boo
             return
         if user_input == "/help":
             console.print(
-                "[dim]Enter 发送；Ctrl+J 换行；可直接粘贴多行代码；Ctrl+C 强制停止生成。"
+                "[dim]Enter 发送；Ctrl+J 或 \\ + Enter 换行；可直接粘贴多行代码；Ctrl+C 强制停止生成。"
                 "/stats 查看会话 SLI；/clear 清空上下文；/exit 或 /quit 退出；--thinking 开启思考模式。[/]"
             )
             continue
@@ -356,21 +400,26 @@ def run_chat(llm: LLM, tokenizer, sampling_params: SamplingParams, thinking: boo
 
 def main() -> None:
     args = parse_args()
+    request = build_request(args.prompt, read_piped_input())
+    if args.print_mode and not request:
+        raise SystemExit("main.py: -p/--print 需要 positional prompt 或管道输入")
+
     path = os.path.expanduser(args.model)
     sampling_params = SamplingParams(temperature=args.temperature, max_tokens=args.max_tokens)
     tokenizer = AutoTokenizer.from_pretrained(path)
 
     llm = build_llm(path, args)
     try:
-        if args.prompt:
-            outputs = llm.generate(
-                format_prompts(tokenizer, args.prompt, args.thinking), sampling_params, use_tqdm=False
-            )
-            for prompt, output in zip(args.prompt, outputs):
-                print(f"Prompt: {prompt}")
-                print(f"Completion: {output['text']}")
+        if args.print_mode:
+            output = llm.generate(format_prompts(tokenizer, [request], args.thinking), sampling_params, use_tqdm=False)[
+                0
+            ]["text"]
+            if args.output_format == "json":
+                print(json.dumps({"result": output}, ensure_ascii=False))
+            else:
+                print(output)
         else:
-            run_chat(llm, tokenizer, sampling_params, args.thinking, path)
+            run_chat(llm, tokenizer, sampling_params, args.thinking, path, initial_prompt=request)
     finally:
         llm.exit()
 

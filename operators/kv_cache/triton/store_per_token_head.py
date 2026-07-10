@@ -5,33 +5,12 @@ import torch
 import triton
 import triton.language as tl
 
-from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS
+from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS, KVQuantMode, quant_bounds
 
 # Triton 核内只能访问 constexpr 形式的 backend-neutral 全局量。
 _SCORE_EPS = tl.constexpr(SCORE_EPS)
 _KV_SCALE_MIN = tl.constexpr(KV_SCALE_MIN)
 _FP32_MAX = tl.constexpr(torch.finfo(torch.float32).max)
-
-
-def _payload_dtype_to_mode(payload_dtype: torch.dtype):
-    """payload dtype → `myvllm.engine.kv_quant.KVQuantMode`。延迟导入见 `_quant_bounds`。"""
-    from myvllm.engine.kv_quant import KVQuantMode
-
-    if payload_dtype == torch.int8:
-        return KVQuantMode.INT8_PER_TOKEN_HEAD
-    return KVQuantMode.FP8_PER_TOKEN_HEAD
-
-
-def _quant_bounds(mode) -> tuple[float, float]:
-    """逻辑量化区间的单一事实源是 `myvllm.engine.kv_quant.quant_bounds`。
-
-    延迟到调用期才导入：`operators/` 是 `myvllm/` 的下层依赖，若在模块顶层导入
-    `myvllm`，会在 `myvllm.engine.kv_backend` 反向 import
-    `operators.kv_cache.triton`（本包）时形成循环 import。
-    """
-    from myvllm.engine.kv_quant import quant_bounds
-
-    return quant_bounds(mode)
 
 
 @triton.jit
@@ -272,10 +251,9 @@ def quantize_and_scatter_per_token_head(
     if not num_tokens:
         return
     block_d = triton.next_power_of_2(head_dim)
-    # 逻辑量化区间的单一事实源是 myvllm.engine.kv_quant.quant_bounds（INT8/FP8
-    # 两档同源）；按 payload dtype 映射到 KVQuantMode 后调用它，不再本地推导。
-    mode = _payload_dtype_to_mode(k_cache.dtype)
-    qmin, qmax = _quant_bounds(mode)
+    # payload dtype 映射到后端中立的量化契约，不在 kernel wrapper 重复边界定义。
+    mode = KVQuantMode.INT8_PER_TOKEN_HEAD if k_cache.dtype == torch.int8 else KVQuantMode.FP8_PER_TOKEN_HEAD
+    qmin, qmax = quant_bounds(mode)
     integer_payload = k_cache.dtype == torch.int8
     _quantize_and_scatter_per_token_head_kernel[(num_tokens, num_kv_heads)](
         key,

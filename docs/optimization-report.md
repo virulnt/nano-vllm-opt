@@ -1101,24 +1101,26 @@ block = 2304 token。
 | 字段 | 取值 | 语义 |
 |---|---|---|
 | `hybrid_state_host_bytes` | 非负整数（默认 **0 = 关闭**） | pinned GDN 张量的总字节预算；份数 = `floor(预算 / 49.50 MiB)`，装不下一份直接启动失败 |
-| `hybrid_state_host_staging_slots` | 正整数（默认 1） | 同时在飞的 capture/restore 份数；每份约一份检查点的显存，**在推导 KV block 数之前**扣除 |
+| `hybrid_state_host_staging_slots` | 正整数（默认 2） | 同时在飞的 capture/restore 份数；每份约一份检查点的显存，**在推导 KV block 数之前**扣除 |
 | `hybrid_state_host_lookup` | bool（默认 True） | **测量对照开关**：False 时照常 capture 但查找侧看不见，用来单独量化写入税 |
 | `hybrid_state_host_sync_restore` | bool（默认 False） | **测量对照开关**：True 时命中后在准入点阻塞等待 H2D；只用于 C 臂，生产不要开 |
 
 启用要求 `enforce_eager=True`、`enable_prefix_cache=True`、`preemption_recovery="recompute"`、
 Qwen3.5 text-only、TP=1；与 `hybrid_swap` 互斥（两者是两个互不借用的 pinned 池，语义不同）。
 
-**staging 份数必须 ≥ `max_num_seqs`。** 同一命令只改这一项（6 篇文档、24 个边界、
-`max_num_seqs=2`）：
+**两份 staging 是流水线需要，不是 `max_num_seqs` 的镜像。** capture 在本步
+postprocess 发起，到下一步 schedule 的 `poll_host_captures` 才回收；一份会让相邻边界撞上
+仍在飞的传输而跳过写入。Qwen3.5-4B、6 篇 2048-token 文档的 seed 阶段实测：
 
-| staging 份数 | 每阶段 published | 每阶段 aborted |
-|---|--:|--:|
-| 1（当前默认） | 12 | 12 |
-| 2 | 24 | 0 |
+| interval | staging=1 | staging=2 |
+|---|---:|---:|
+| 512 | 12 / 24（50%） | 24 / 24（100%） |
+| 1024 | 11 / 12（92%） | 12 / 12（100%） |
+| 2048 | 6 / 6（100%） | 6 / 6（100%） |
 
-并发推进的两条请求在同一次 postprocess 落到同一个边界，第二条拿不到 staging，按设计走
-「跳过本次缓存写入」。这是有界 best-effort 的明确契约且丢弃可观测，但**默认值 1 与
-`max_num_seqs` 的默认值不匹配**，并发度大于 1 时写入覆盖率按比例掉。
+该单缓冲损失在 `max_num_seqs=1/2/4` 的同一 trace 上均为 50%，所以不能靠降低并发或调大
+interval 修复；后者只会减少检查点密度。默认值因此为 2。staging 不足时是可观测的
+best-effort 写入跳过，不影响既有可用 checkpoint 的正确性。
 
 **容量必须覆盖工作集的边界数。** 同一条 trace 只改预算：
 
@@ -1202,7 +1204,7 @@ staging 配置，唯一差别是 C 在 admission 处阻塞等 H2D，D 进入 `PR
 GPU slots 1/2/8、host 0.5/1/2/4 GiB、staging 1/2/4、256/2K/4K/8K 共享前缀及
 `max_num_seqs=1/2`。稳定的机制结论是：512/1024/2048 的 4 GiB 档都兑现 48 块；4096 没有
 可用 checkpoint；0.5/1 GiB 覆盖不住工作集而兑现 0 块，2 GiB 开始兑现全部 48 块；slots=1/2/8
-都无法替代 CPU 容量。staging=1 只兑现 36/48 块，staging=2/4 都兑现 48 块；2K/4K/8K 形状分别
+都无法替代 CPU 容量。在该网格的 trace 上，staging=1 只兑现 36/48 块，staging=2/4 都兑现 48 块；2K/4K/8K 形状分别
 兑现 16/32/64 块，256-token（短于 interval）负对照兑现 0。所有格仍是该 synthetic trace，
 不是默认参数推荐。
 

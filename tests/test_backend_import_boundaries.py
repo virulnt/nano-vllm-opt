@@ -32,6 +32,14 @@ def _module_import_targets(path: Path) -> list[str]:
     return targets
 
 
+def test_operators_do_not_import_myvllm():
+    offenders: list[str] = []
+    for path in (ROOT / "operators").rglob("*.py"):
+        if any(target == "myvllm" or target.startswith("myvllm.") for target in _import_targets(path)):
+            offenders.append(str(path.relative_to(ROOT)))
+    assert offenders == []
+
+
 def test_cuda_operator_modules_do_not_import_triton():
     offenders: list[str] = []
     for path in (ROOT / "operators").rglob("*.py"):

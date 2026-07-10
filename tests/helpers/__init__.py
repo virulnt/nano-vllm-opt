@@ -2,5 +2,6 @@
 
 from .engine import close_engine
 from .fp8_grid import fp8_grid, grid_steps, sqnr_db
+from .scheduler_config import make_scheduler_config
 
-__all__ = ["close_engine", "fp8_grid", "grid_steps", "sqnr_db"]
+__all__ = ["close_engine", "fp8_grid", "grid_steps", "make_scheduler_config", "sqnr_db"]

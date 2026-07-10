@@ -31,7 +31,6 @@ def test_active_eviction_config_uses_retention_floor_and_pressure_defaults(tmp_p
     assert config.kv_eviction_preemption_window == 32
     assert config.kv_eviction_preemption_threshold == 2
     assert config.kv_eviction_recent_window == 32
-    assert config.kv_eviction_strategy == "score"
 
 
 @pytest.mark.parametrize(
@@ -65,13 +64,6 @@ def test_active_eviction_config_uses_retention_floor_and_pressure_defaults(tmp_p
                 "kv_eviction_preemption_threshold": 0,
             },
             "preemption threshold",
-        ),
-        (
-            {
-                "kv_eviction_min_retained_tokens": 2048,
-                "kv_eviction_strategy": "oldest",
-            },
-            "score",
         ),
     ],
 )

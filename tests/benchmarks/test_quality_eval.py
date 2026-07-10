@@ -126,7 +126,6 @@ def _install_fake_myvllm(monkeypatch, *, min_retained_tokens=None, evicted_block
                 kv_eviction_min_retained_tokens=kwargs.get(
                     "kv_eviction_min_retained_tokens", min_retained_tokens
                 ),
-                kv_eviction_strategy=kwargs.get("kv_eviction_strategy", "score"),
                 kv_eviction_recent_window=kwargs.get("kv_eviction_recent_window", 32),
                 kvcache_block_size=16,
             )
@@ -252,7 +251,6 @@ def test_eviction_telemetry_reports_observed_counts_when_triggered(tmp_path, mon
     _install_fake_myvllm(monkeypatch, evicted_blocks=7)
     engine_kwargs = {
         "kv_eviction_min_retained_tokens": 256,
-        "kv_eviction_strategy": "score",
         "kv_eviction_recent_window": 8,
     }
     cell = op_quality_eval(_gsm8k_request(tmp_path, engine_kwargs))["cell"]
@@ -273,7 +271,6 @@ def test_eviction_telemetry_flags_a_run_where_nothing_was_evicted(tmp_path, monk
     _install_fake_myvllm(monkeypatch, evicted_blocks=0)
     engine_kwargs = {
         "kv_eviction_min_retained_tokens": 2048,
-        "kv_eviction_strategy": "score",
         "kv_eviction_recent_window": 32,
     }
     cell = op_quality_eval(_gsm8k_request(tmp_path, engine_kwargs))["cell"]
@@ -321,7 +318,6 @@ def test_eviction_knobs_reach_the_engine_only_when_a_retention_floor_is_given(mo
     assert main([*base, "--kv-eviction-min-retained-tokens", "256"]) == 0
     assert captured["engine_kwargs"] == {
         "kv_eviction_min_retained_tokens": 256,
-        "kv_eviction_strategy": "score",
         "kv_eviction_recent_window": 32,
     }
 

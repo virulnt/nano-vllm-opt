@@ -7,7 +7,8 @@ from torch import nn
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.layernorm import RMSNorm
 from myvllm.layers.linear import set_quant_mode
-from myvllm.layers.quant import quant_per_token, quant_per_token_reference
+from myvllm.layers.quant import quant_per_token
+from operators.fused_quant.pytorch import quant_per_token_reference
 from operators.fused_quant.triton import rmsnorm as rmsnorm_standalone
 from operators.fused_quant.triton import silu_and_mul as silu_and_mul_standalone
 

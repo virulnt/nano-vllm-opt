@@ -270,13 +270,6 @@ class CalibrationManifest:
         return cls(**payload)
 
 
-def load_calibration_manifest(path: Path | str) -> CalibrationManifest:
-    """从 JSON 加载并完整校验 calibration manifest。"""
-    path = Path(path)
-    with _reporting_path(path, QuantConfigError):
-        return CalibrationManifest.from_json(load_json_object(path, QuantConfigError), source=str(path))
-
-
 # --- ArtifactManifest ----------------------------------------------------------
 
 

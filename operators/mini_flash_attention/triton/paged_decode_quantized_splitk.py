@@ -11,8 +11,7 @@ import triton.language as tl
 
 from operators.mini_flash_attention.quantized_decode import (
     DECODE_NUM_WARPS,
-    MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
-    auto_quantized_decode_num_splits,
+    MAX_QUANTIZED_DECODE_SPLITS,
 )
 
 from .paged_decode_quantized_merge import merge_paged_decode_quantized_splits
@@ -100,7 +99,7 @@ def _paged_decode_quantized_split_kernel(
             + in_block_offsets * stride_ksn
             + kv_head_idx * stride_ksh
         )
-        # other=0.0：尾部无效行的 score 随后被 mask_n 换成 -1e38，不进 softmax。
+        # other=0.0：语义同单核路径（见 paged_decode_quantized 模块注释）。
         key_scales = tl.load(key_scale_ptrs, mask=mask_n, other=0.0)
         key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
 
@@ -127,7 +126,7 @@ def _paged_decode_quantized_split_kernel(
             + in_block_offsets * stride_vsn
             + kv_head_idx * stride_vsh
         )
-        # other=0.0：无效行的权重归零，等价于不参与 PV 累加。
+        # other=0.0：语义同单核路径（见 paged_decode_quantized 模块注释）。
         value_scales = tl.load(value_scale_ptrs, mask=mask_n, other=0.0)
         value_block = tl.load(value_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
         weights = probabilities * value_scales
@@ -169,12 +168,29 @@ def paged_decode_quantized_splitk(
     num_splits: int,
     scale: float,
 ) -> torch.Tensor:
-    """Run the two-phase split-K path after ``paged_decode_quantized`` validates inputs."""
+    """两阶段 split-K decode：先按 split 各自算 partial 输出，再交给 merge 核按 LSE 归并。
+
+    调用方（``paged_decode_quantized``）已完成全部输入校验；本函数不重复校验。
+
+    Args:
+        max_context_len: host-side 已知的 batch 内最大 context 长度，用于按
+            ``block_size`` 对齐重算实际 ``num_splits``。
+        num_splits: 启发式或调用方给出的目标 split 数，可能被对齐后向下取整。
+        scale: softmax 缩放。
+
+    Returns:
+        ``[batch, num_q_heads, head_dim]``，与 ``q`` 同 dtype。
+    """
     batch, num_q_heads, head_dim = q.shape
     _, block_size, num_kv_heads, _ = k_cache.shape
     block_n = min(64, block_size)
     kv_per_split = math.ceil(max_context_len / num_splits / block_size) * block_size
     num_splits = math.ceil(max_context_len / kv_per_split)
+    if num_splits > MAX_QUANTIZED_DECODE_SPLITS:
+        raise ValueError(
+            f"实际 num_splits={num_splits} 超出归并核上限 "
+            f"{MAX_QUANTIZED_DECODE_SPLITS}"
+        )
 
     partial_out = torch.empty(
         batch, num_splits, num_q_heads, head_dim, dtype=q.dtype, device=q.device

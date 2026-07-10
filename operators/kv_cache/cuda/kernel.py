@@ -8,8 +8,7 @@ from pathlib import Path
 
 import torch
 
-from myvllm.engine.kv_quant import KVQuantMode, quant_bounds
-from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS
+from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS, KVQuantMode, quant_bounds
 
 __all__ = [
     "fused_qk_norm_rope_quant_store",

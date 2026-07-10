@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass, replace
 from random import Random
 from typing import Any
 
+from myvllm.config import Config
+
 _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
 
 # 枚举值由 CLI 与 --stage 解析共用：两处各写一份迟早会漂移，而消融表最怕的就是
@@ -22,7 +24,6 @@ _QUANT_CHOICES = ("none", "int8", "w8a8", "w8a8_fp8")
 _KV_DTYPE_CHOICES = ("fp16", "int8", "int8_per_token_head", "fp8_per_token_head")
 _ATTENTION_CHOICES = ("triton", "flash_attn", "cuda")
 _OPERATOR_CHOICES = ("cutlass", "cuda", "triton")
-_EVICTION_CHOICES = ("score",)
 # Level 2 抢占后的恢复方式；hybrid_swap 只有 Qwen3.5 text-only + eager + TP=1 可选。
 _RECOVERY_CHOICES = ("recompute", "hybrid_swap")
 
@@ -116,7 +117,6 @@ class StageSpec:
     attention_backend: str
     operator_backend: str
     kv_eviction_min_retained_tokens: int | None
-    kv_eviction_strategy: str
     kv_eviction_recent_window: int
     preemption_recovery: str = "recompute"
     hybrid_swap_max_checkpoints: int = 1
@@ -144,7 +144,6 @@ def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
     if stage.kv_eviction_min_retained_tokens is not None:
         kwargs.update(
             kv_eviction_min_retained_tokens=stage.kv_eviction_min_retained_tokens,
-            kv_eviction_strategy=stage.kv_eviction_strategy,
             kv_eviction_recent_window=stage.kv_eviction_recent_window,
         )
     # 抢占恢复方式是消融轴本身，两级都必须显式传，否则「另一级用的是 Config 默认」
@@ -169,6 +168,13 @@ def _resolved_backend_fields(
     config, *, requested_attention_backend: str, requested_operator_backend: str
 ) -> dict[str, Any]:
     """从真实 Config 回填执行路径，并拒绝请求值与解析值漂移。"""
+    # 复用 Config 自己的别名表，不私藏第二份——否则 Config 改别名映射时这里会用旧表
+    # 误判"无漂移"，恰好丢掉这个检测器存在的理由。`config` 允许是测试用的轻量假对象
+    # （见 `test_resolved_backend_fields_come_from_actual_config`），所以按类取表而不是
+    # 按 `config` 的实际类型取。
+    requested_operator_backend = Config._OPERATOR_BACKEND_ALIASES.get(
+        requested_operator_backend, requested_operator_backend
+    )
     mismatches = {
         name: (requested, getattr(config, name))
         for name, requested in (
@@ -212,7 +218,6 @@ _STAGE_FIELDS: dict[str, str] = {
     "op": "operator_backend",
     "operator_backend": "operator_backend",
     "evict": "kv_eviction_min_retained_tokens",
-    "evict_strategy": "kv_eviction_strategy",
     "evict_window": "kv_eviction_recent_window",
     "recovery": "preemption_recovery",
     "preemption_recovery": "preemption_recovery",
@@ -239,7 +244,6 @@ _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
     "kvcache_dtype": _KV_DTYPE_CHOICES,
     "attention_backend": _ATTENTION_CHOICES,
     "operator_backend": _OPERATOR_CHOICES,
-    "kv_eviction_strategy": _EVICTION_CHOICES,
     "preemption_recovery": _RECOVERY_CHOICES,
 }
 

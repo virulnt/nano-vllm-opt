@@ -185,23 +185,19 @@ def test_operator_backend_cutlass_routes_gemm_to_cutlass_and_rest_to_cuda(tmp_pa
     assert config.w8a8_int8_gemm_backend == "cutlass"
 
 
-def test_operator_backend_cuda_routes_gemm_to_cutlass(tmp_path, monkeypatch):
-    """主开关表达性能取向而非实现来源：GEMM 两种实现都有时取实测更快的 CUTLASS。
-
-    手写 CUDA 的两个 GEMM 是数值对拍基线（dp4a 走 CUDA core、FP8 是每线程一个输出
-    元素的 V1），只能由显式子字段选中，见
-    `test_explicit_subfield_selects_handwritten_cuda_gemm`。
-    """
+def test_operator_backend_cuda_is_normalized_to_cutlass(tmp_path, monkeypatch):
+    """兼容的 cuda 输入别名必须落成唯一的性能预设。"""
     config = _config_for_backend(tmp_path, monkeypatch, quantization="w8a8_fp8", operator_backend="cuda")
+    assert config.operator_backend == "cutlass"
     assert config.attention_backend == "cuda"
     assert config.w8a8_fp8_producer_backend == "cuda"
     assert config.w8a8_fp8_gemm_backend == "cutlass"
 
 
-def test_operator_backend_cuda_and_cutlass_resolve_identically(tmp_path, monkeypatch):
-    """两个性能取向值当前逐字段相同；不相同时说明有算子族的实测排序变了。"""
+def test_operator_backend_cuda_and_cutlass_resolve_to_one_plan(tmp_path, monkeypatch):
     as_cuda = _config_for_backend(tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cuda")
     as_cutlass = _config_for_backend(tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cutlass")
+    assert as_cuda.operator_backend == as_cutlass.operator_backend == "cutlass"
     assert {f: getattr(as_cuda, f) for f in _BACKEND_FIELDS} == {f: getattr(as_cutlass, f) for f in _BACKEND_FIELDS}
 
 
@@ -214,8 +210,9 @@ def test_explicit_subfield_selects_handwritten_cuda_gemm(tmp_path, monkeypatch):
         operator_backend="cuda",
         w8a8_int8_gemm_backend="cuda",
     )
+    assert config.operator_backend == "cutlass"
     assert config.w8a8_int8_gemm_backend == "cuda"
-    # 未显式指定的字段仍按主开关解析。
+    # 未显式指定的字段仍按 canonical 性能预设解析。
     assert config.w8a8_int8_producer_backend == "cuda"
 
 

@@ -11,7 +11,6 @@ import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
 
 import torch
 
@@ -28,23 +27,6 @@ _FP8_GEMM_BACKENDS = ("auto_probe", "scaled_mm", "triton_epilogue", "cutlass", "
 # `FP8_AUTO_PROBE_VERSION`，防止旧磁盘决策被新实现误用。
 _FP8_AUTO_PROBE_CANDIDATES = ("scaled_mm", "triton_epilogue")
 _INT8_GEMM_BACKENDS = ("triton", "cuda", "cutlass")
-
-
-class LinearGemm(Protocol):
-    """量化线性层统一调用约定。
-
-    输入为量化激活/权重及其 FP32 scale，返回 ``out_dtype`` 的 ``(M, N)`` 张量；实现
-    必须在不可用时显式报错，不能自行切换到另一个 backend。
-    """
-
-    def __call__(
-        self,
-        a_q: torch.Tensor,
-        b_q: torch.Tensor,
-        a_scale: torch.Tensor,
-        b_scale: torch.Tensor,
-        out_dtype: torch.dtype,
-    ) -> torch.Tensor: ...
 
 
 def resolve_linear_backend(

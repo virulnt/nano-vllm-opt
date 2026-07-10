@@ -13,6 +13,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from helpers import make_scheduler_config
+
 import myvllm.config as config_module
 from myvllm.config import Config
 from myvllm.engine.block_manager import BlockManager
@@ -257,10 +259,8 @@ def test_last_accessed_never_moves_backwards(policy):
 def test_preempt_does_not_rewrite_cache_access_time():
     """抢占是引擎内部重算，不是一次新的外部 prefix 复用，不得刷新逻辑到达时刻。"""
     Sequence.block_size = BS
-    cfg = SimpleNamespace(
-        max_num_seqs=8,
+    cfg = make_scheduler_config(
         max_num_batched_tokens=1024,
-        eos=-1,
         kvcache_block_size=BS,
         num_kvcache_blocks=NUM_BLOCKS,
         prefix_cache_eviction_policy="lru",

@@ -1,28 +1,13 @@
 """scale-only INT8 KV cache 的独立 PyTorch oracle。
 Payload 为 ``torch.int8``，每个 ``(token, kv_head)`` 配一个无零点 FP32 scale；实现不复用 kernel 的 tile 或寻址逻辑。"""
 
-import functools
-
 import torch
 
-from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS
+from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS, KVQuantMode, quant_bounds
 
 # attention 公式的唯一事实源在 operators；这里只负责 INT8 KV 的量化/gather 语义，
 # 不复制一份 softmax 实现。
 from operators.mini_flash_attention.pytorch import decode_attention_ref, varlen_attention_ref
-
-
-@functools.lru_cache(maxsize=1)
-def _int8_quant_bounds() -> tuple[float, float]:
-    """逻辑量化区间的单一事实源是 `myvllm.engine.kv_quant.quant_bounds`。
-
-    延迟到调用期才导入：`operators/` 是 `myvllm/` 的下层依赖，若在模块顶层导入
-    `myvllm`，会在 `myvllm.engine.kv_backend` 反向 import
-    `operators.kv_cache.pytorch`（本包）时形成循环 import。
-    """
-    from myvllm.engine.kv_quant import KVQuantMode, quant_bounds
-
-    return quant_bounds(KVQuantMode.INT8_PER_TOKEN_HEAD)
 
 
 def quantize_symmetric_int8(
@@ -48,7 +33,7 @@ def quantize_symmetric_int8(
     if x.ndim == 0:
         raise ValueError("x 必须至少有一个 head_dim 维度")
 
-    qmin, qmax = _int8_quant_bounds()
+    qmin, qmax = quant_bounds(KVQuantMode.INT8_PER_TOKEN_HEAD)
     values = x.float()
     # 缩放页是 FP32，不再经模型 dtype 舍入，因此不需要旧非对称契约里的"存储后回读"步骤。
     # 除数必须是张量：CUDA 上 `tensor / python_float` 走倒数乘，与 kernel 的

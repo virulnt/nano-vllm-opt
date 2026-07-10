@@ -12,6 +12,12 @@ import pytest
 import torch
 
 from myvllm.engine.kv_layout import build_kv_cache, kv_block_bytes
+from operators.kv_cache.contracts import (
+    KVQuantMode as OperatorKVQuantMode,
+    has_scale_cache as operator_has_scale_cache,
+    payload_dtype as operator_payload_dtype,
+    quant_bounds as operator_quant_bounds,
+)
 from myvllm.engine.kv_quant import (
     CANONICAL_KVCACHE_DTYPES,
     KVQuantMode,
@@ -40,6 +46,15 @@ def local_model_or_skip() -> str:
     if not os.path.isdir(model):
         pytest.skip("需要本地模型目录")
     return model
+
+
+def test_engine_kv_quant_reexports_operator_contract_identity():
+    from myvllm.engine.kv_quant import has_scale_cache, payload_dtype, quant_bounds
+
+    assert KVQuantMode is OperatorKVQuantMode
+    assert payload_dtype is operator_payload_dtype
+    assert quant_bounds is operator_quant_bounds
+    assert has_scale_cache is operator_has_scale_cache
 
 
 def test_canonical_names_are_the_three_documented_ones():

@@ -1,6 +1,5 @@
-from types import SimpleNamespace
-
 import torch
+from helpers import make_scheduler_config
 
 from myvllm.engine.eviction import PagedEvictionRunner
 from myvllm.engine.scheduler import Scheduler
@@ -12,16 +11,12 @@ BS = 16
 
 def make_scheduler(*, num_blocks=20, threshold=1, window=32):
     Sequence.block_size = BS
-    config = SimpleNamespace(
+    config = make_scheduler_config(
         max_num_seqs=16,
         max_num_batched_tokens=256,
-        eos=-1,
         kvcache_block_size=BS,
         num_kvcache_blocks=num_blocks,
-        speculative=False,
         kv_eviction_min_retained_tokens=2 * BS,
-        kv_eviction_high_watermark=0.95,
-        kv_eviction_low_watermark=0.90,
         kv_eviction_preemption_window=window,
         kv_eviction_preemption_threshold=threshold,
         kv_eviction_recent_window=1,

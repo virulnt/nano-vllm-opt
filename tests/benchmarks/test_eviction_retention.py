@@ -75,7 +75,6 @@ def test_engine_kwargs_only_enables_eviction_for_non_full_modes():
     assert engine_kwargs_for("full", None, 32) == {}
     assert engine_kwargs_for("score", 2048, 32) == {
         "kv_eviction_min_retained_tokens": 2048,
-        "kv_eviction_strategy": "score",
         "kv_eviction_recent_window": 32,
     }
     with pytest.raises(ValueError, match="必须提供"):

@@ -8,7 +8,6 @@ import torch
 # 算子实现的唯一事实源在 operators/；这里只做生产入口的选择与转发。
 # 对称 INT8 的正半幅同样只在那边定义一次，避免两处各写一个 127。
 from operators.fused_quant import SYM_MAX as _SYM_MAX
-from operators.fused_quant.pytorch import quant_per_token_reference as _quant_per_token_reference
 
 # INT8 激活量化后端。状态放在本模块而不是复用 linear.py 的 producer backend：
 # linear.py 已经 import 本模块，反向 import 会成环。由 ModelRunner 在模型构造与
@@ -72,14 +71,6 @@ def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     from operators.fused_quant.triton import fp8_quant_per_token as _triton_impl
 
     return _triton_impl(x)
-
-
-def quant_per_token_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """PyTorch 参考实现，仅作数值 oracle 用，不进热路径。
-
-    转发到 `operators.fused_quant.pytorch`，保留这个名字是为了不改既有调用方。
-    """
-    return _quant_per_token_reference(x)
 
 
 def quant_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

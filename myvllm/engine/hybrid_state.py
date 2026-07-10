@@ -52,6 +52,27 @@ def host_checkpoint_capacity(hf_config, host_bytes: int, world_size: int = 1) ->
     return capacity
 
 
+def _alloc_state_tensors(hf_config, capacity: int, device: torch.device, world_size: int, owner: str):
+    """按 GDN geometry 分配 ``(conv_states, recurrent_states)``。
+
+    active pool 与 checkpoint pool 必须逐维相同——一份检查点就是某个 active slot 的
+    完整快照，两边各算一遍就多一个会漂移的事实源。dtype 也在这里定死：conv 跟随模型
+    dtype、recurrent 恒为 FP32，任何一侧改动都会让恢复出来的 state 不再逐位一致。
+    """
+    if capacity < 1:
+        raise ValueError(f"{owner} capacity 必须 >= 1")
+    layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config, world_size)
+    if layers == 0:
+        raise ValueError(f"{owner} 只适用于包含 linear_attention 的模型")
+    # conv_states      (layers, capacity, conv_dim, kernel)
+    # recurrent_states (layers, capacity, value_heads, key_dim, value_dim)
+    conv_states = torch.empty(layers, capacity, conv_dim, kernel, dtype=hf_config.dtype, device=device)
+    recurrent_states = torch.empty(
+        layers, capacity, value_heads, key_dim, value_dim, dtype=torch.float32, device=device
+    )
+    return conv_states, recurrent_states
+
+
 class HybridStatePool:
     """固定容量 GDN state pool，slot 归请求所有。
 
@@ -63,28 +84,9 @@ class HybridStatePool:
     """
 
     def __init__(self, hf_config, capacity: int, device: torch.device, world_size: int = 1) -> None:
-        if capacity < 1:
-            raise ValueError("HybridStatePool capacity 必须 >= 1")
-        layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config, world_size)
-        if layers == 0:
-            raise ValueError("HybridStatePool 只适用于包含 linear_attention 的模型")
         self.capacity = capacity
-        self.conv_states = torch.empty(
-            layers,
-            capacity,
-            conv_dim,
-            kernel,
-            dtype=hf_config.dtype,
-            device=device,
-        )
-        self.recurrent_states = torch.empty(
-            layers,
-            capacity,
-            value_heads,
-            key_dim,
-            value_dim,
-            dtype=torch.float32,
-            device=device,
+        self.conv_states, self.recurrent_states = _alloc_state_tensors(
+            hf_config, capacity, device, world_size, "HybridStatePool"
         )
         self._sequence_to_slot: dict[int, int] = {}
         self._free_slots = deque(range(capacity))
@@ -149,8 +151,7 @@ class HybridStatePool:
         """失败清理只释放身份仍精确匹配的 slot，绝不触碰已被其他请求复用的资源。"""
         if self._sequence_to_slot.get(sequence_id) != expected_slot:
             return False
-        self._sequence_to_slot.pop(sequence_id)
-        self._free_slots.append(expected_slot)
+        self.release_slot(sequence_id, expected_slot)
         return True
 
     def release(self, sequence_ids: list[int]) -> None:
@@ -171,15 +172,9 @@ class HybridStateCheckpointPool:
     """
 
     def __init__(self, hf_config, capacity: int, device: torch.device, world_size: int = 1) -> None:
-        if capacity < 1:
-            raise ValueError("HybridStateCheckpointPool capacity 必须 >= 1")
-        layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config, world_size)
-        if layers == 0:
-            raise ValueError("HybridStateCheckpointPool 只适用于包含 linear_attention 的模型")
         self.capacity = capacity
-        self.conv_states = torch.empty(layers, capacity, conv_dim, kernel, dtype=hf_config.dtype, device=device)
-        self.recurrent_states = torch.empty(
-            layers, capacity, value_heads, key_dim, value_dim, dtype=torch.float32, device=device
+        self.conv_states, self.recurrent_states = _alloc_state_tensors(
+            hf_config, capacity, device, world_size, "HybridStateCheckpointPool"
         )
 
     def _check_slot(self, checkpoint_slot: int) -> None:
