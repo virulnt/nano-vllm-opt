@@ -17,7 +17,7 @@ openwiki:
 
 `kv_quant.py` 是配置名与执行模式的唯一事实源，`kv_layout.py` 只管理物理张量，`BlockManager` 管理宿主块引用和前缀索引，[算子子系统](../operators/overview.md)实现实际写读，`PagedEvictionRunner` 只从序列块表移除完整物理页。这些职责不能互相替代。
 
-> **当前契约说明：** 已确认的 feature spec、当前代码、测试和 `docs/optimization-report.md` 均表明，原来的 per-token-per-KV-head 非对称 `uint8 + [scale,zero]` 已被替换。当前正式 INT8 是 **scale-only 对称 signed `torch.int8` + FP32 scale**；旧非对称 `uint8` 不属于引擎执行路径。
+> **当前契约说明：** 已确认的 feature spec、当前代码和测试表明，原来的 per-token-per-KV-head 非对称 `uint8 + [scale,zero]` 已被替换。当前正式 INT8 是 **scale-only 对称 signed `torch.int8` + FP32 scale**；旧非对称 `uint8` 不属于引擎执行路径。
 
 ## 模式与配置边界
 

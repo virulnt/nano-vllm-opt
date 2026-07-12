@@ -22,7 +22,7 @@ description: >
 prefix reuse / PagedEviction、跨模块公共接口或持久化格式，或者跨模块且有超过 5 个有
 依赖关系的实现任务。文件多或改动行数多本身不构成 L 级。
 
-先检查 `.superpowers/specs/`、已有 acceptance criteria、任务依赖清单和当前任务是否只是
+先检查本地 `.superpowers/plans/`、已有 acceptance criteria、任务依赖清单和当前任务是否只是
 已有计划的一步。若已有仍适用的设计，引用它的章节、补齐过期假设后直接执行；不要重写
 相同的 spec 或重新拆分同一任务。
 

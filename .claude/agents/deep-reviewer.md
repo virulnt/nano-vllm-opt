@@ -11,8 +11,8 @@ model: opus
 检查范围：
 
 - 核心不变式（`CLAUDE.md`「核心不变式」）：compressed-tensors 与 nano-native 量化血缘是否被混用；
-  INT8 KV 的 payload 与 scale/zero 是否始终按同层、同物理块索引绑定；
-  `kvcache_block_size` 约束与 `myvllm/config.py` 的 `__post_init__` 断言是否同步；
+  INT8/FP8 KV 的 payload 与 FP32 scale 是否始终按同层、同物理块索引绑定（无零点）；
+  `kvcache_block_size` 与 Qwen3.5 能力矩阵的约束是否和 `myvllm/preflight.py` 的断言同步；
 - KV 与调度（`.claude/rules/kv-cache.md`）：block 分配、共享、复用、回收的所有权与
   引用计数，驱逐与 prefix hit 路径上的生命周期，逻辑裁剪与物理回收的区分；
 - kernel 与数值正确性（`.claude/rules/kernels.md`）：oracle 独立性、shape/stride/非整除

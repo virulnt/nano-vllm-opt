@@ -6,7 +6,7 @@ tags: [evaluation, quality-gate, ppl, fidelity, recovery]
 openwiki:
   roles: [testing, workflow]
   change_kinds: [quality, evaluation]
-  source_paths: [myvllm/engine/llm_engine.py, tests/benchmarks/quality_eval.py, docs/optimization-report.md]
+  source_paths: [myvllm/engine/llm_engine.py, tests/benchmarks/quality_eval.py]
   symbols: [LLMEngine.forward_logits, LLMEngine.forward_logits_chunked]
   invariants: [fresh PPL 不读取分页量化 KV，量化 KV 质量必须通过 chunked 路径测量。, fp16 存储的 logits fidelity 是回归门禁而非可对外引用的精确 KL。, 性能结论必须在相同模型工件、样本和执行路径下通过质量门禁。]
 ---
@@ -59,4 +59,4 @@ RTN/SmoothQuant 测试只证明公式与 fold 行为，它们是[量化数学参
 - 改生成、采样、量化权重、KV store 或 attention consumer：先运行 `uv run pytest tests/benchmarks/test_quality_eval.py -q` 验证任务协议；如需发表 GSM8K/C-Eval 质量结论，再条件性运行 `uv run python -m tests.benchmarks.quality_eval --help` 查阅真实模型入口并记录运行身份。
 - 当前可执行的最小通用回归是 `uv run pytest tests -q`。真实模型质量实验仍是条件性长检查，必须显式提供模型工件、语料/任务、输出位置和运行身份。
 
-`docs/optimization-report.md` 中的历史数值只在报告写明的样本、环境和路径下成立。当前工作树没有 `results/` 目录；当前工具存在不表示旧实验可直接重跑。缺少对应结构化结果、manifest 或报告条件时，任何性能/质量数字都应标为“未覆盖”。
+`docs/optimization-report.md` 是历史工程材料；即使其中的数字写明样本、环境和路径，也不能代替当前 `results/` 中可复核的质量证据。当前工作树没有 `results/`，当前工具存在也不表示旧实验可直接重跑。缺少同一候选配置的结构化结果、manifest 与 `results/` 归档时，任何性能/质量数字都应标为“未覆盖”。

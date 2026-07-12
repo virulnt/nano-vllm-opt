@@ -42,7 +42,7 @@ working-copy change 和 DAG 为准，不以 Git index 判断工作状态。
 
 ## 已确认 spec：发布到 Git main
 
-对已确认 `.superpowers/specs/` 实施计划的发布，默认保留计划内的 jj 分层 change，另建一条
+对已确认实施计划（本地 `.superpowers/plans/`）的发布，默认保留计划内的 jj 分层 change，另建一条
 平行的 Git-facing 单提交再推送；**不对原栈执行 `jj squash`**，它会移动变更并废弃原
 source change。完整的六步流程（base/top 固定为具体 commit ID、`jj restore` 复制树内容、
 等树验证、`main@origin == <base>` 前置检查、临时 bookmark 清理）见 `jj-publish-spec` skill，

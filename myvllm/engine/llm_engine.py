@@ -178,8 +178,11 @@ class LLMEngine:
     def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
         return self.model_runner.call("start_prefix_restore", seq_id, host_slot)
 
-    def finish_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        self.model_runner.call("finish_prefix_restore", seq_id, host_slot)
+    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
+        self.model_runner.call("order_prefix_restore_before_compute", seq_id, host_slot)
+
+    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        self.model_runner.call("release_prefix_restore", seq_id, host_slot)
 
     def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
         self.model_runner.call("cancel_prefix_restore", seq_id, host_slot)

@@ -17,7 +17,7 @@ openwiki:
 
 本仓库以 `myvllm/` 的同步 `LLMEngine` 为核心，服务 Qwen3-4B 的单卡量化推理，同时已接入 Qwen3.5 text-only 的混合 attention/Gated DeltaNet（GDN）模型。`Config` 在构造期将模型、量化工件、KV 格式、算子后端和可选生命周期特性校验为自洽组合；`Scheduler` 是请求状态和物理块引用的唯一宿主写入者，`ModelRunner` 只执行 rank-local 模型与设备侧缓存。
 
-发生冲突时遵循：当前任务要求 > 已确认 feature spec > `results/` 实测（当前工作树未提供该目录）> 代码、测试与配置 > README 和 wiki。`docs/optimization-report.md` 是历史实测说明而非当前功能开关的事实源；`data/`、`logs/`、`.codegraph/` 不作为架构证据。项目范围和导航由本页与[快速开始](../quickstart.md)承担。
+发生冲突时遵循：当前任务要求 > 已确认 feature spec > `results/` 实测（当前工作树未提供该目录）> 代码、测试与配置 > README 和 wiki。`docs/optimization-report.md` 是历史工程材料，不是 `results/` 的替代品，也不作为当前功能开关的事实源；`data/`、`logs/`、`.codegraph/` 不作为架构证据。项目范围和导航由本页与[快速开始](../quickstart.md)承担。
 
 ## 系统归属
 

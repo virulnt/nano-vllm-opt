@@ -961,13 +961,17 @@ class ModelRunner:
         self._prefix_restores[seq_id, host_slot] = transfer
         return True
 
-    def finish_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        """让 compute stream 排在 H2D 之后，并交还 staging；active slot 归请求所有。"""
+    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
+        """让 compute stream 排在 H2D 之后；不同步 CPU。入队已失败的传输在此抛错。"""
         if self.hybrid_prefix_offload is None:
             raise RuntimeError("hybrid prefix offload pool 未初始化")
-        transfer = self._prefix_restores.pop((seq_id, host_slot))
-        self.hybrid_prefix_offload.wait_on_compute(transfer)
-        self.hybrid_prefix_offload.release(transfer)
+        self.hybrid_prefix_offload.wait_on_compute(self._prefix_restores[seq_id, host_slot])
+
+    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        """DMA 已落地：交还 staging；active slot 归请求所有，随请求结束回收。"""
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        self.hybrid_prefix_offload.release(self._prefix_restores.pop((seq_id, host_slot)))
 
     def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
         """放弃一趟在飞的 H2D：先确认拷贝停了，再回收 staging 与 active slot。

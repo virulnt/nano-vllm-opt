@@ -1,6 +1,6 @@
 ---
 paths:
-  - "configs/benchmarks/**"
+  - "benchmark/**"
   - "tests/benchmarks/**/*.py"
 ---
 
@@ -8,15 +8,24 @@ paths:
 
 性能优化只有在测量方法可信时才算完成。
 
-## 常用入口
+## 入口分工
 
 ```bash
+uv run python -m benchmark.experiments pilot --config benchmark/workload.json --out data/readme-fp8/quick
+uv run python -m benchmark.experiments render --batch data/readme-fp8/quick --phase pilot
 uv run pytest tests/benchmarks -q
 ```
 
-benchmark 辅助模块与其测试统一放在 `tests/benchmarks/`，仅经 pytest 运行；不提供仓库根
-的独立 benchmark 或评测命令。历史结果已收敛为 `docs/optimization-report.md` 的实测摘要；
-不得把其中的数字当作当前工作树可重跑结果，也不得恢复已移除的旧命令。
+- `benchmark/` 是入库的编排层：`experiments.py`（pilot / correctness / confirmation / render）、
+  `workload.json`（最小复现工作点）、`config.py`（五张表的臂、配对键、允许差异字段、样本门槛）、
+  `orchestrator.py`、`correctness.py`、`evidence.py`、`summary.py`。它不含测量逻辑，也不复制。
+- 测量实现与 worker 在本地保留的 `tests/benchmarks/`（`readme_fp8_worker.py`、
+  `bench_serving.py`、`hybrid_swap_bench.py`、`ppl_eval.py`、`steploop.py`、`serving_metrics.py`
+  等），`benchmark/` 通过 `WorkerRequest` 子进程调用它们。改 worker 输出字段时同步改
+  `orchestrator.py` 的 observation 提取与 `summary.py` 的汇总。
+- `pilot` 不做 frozen / source / correctness 指纹复验，样本量门槛只降为 warnings；只有
+  `confirmation` + strict `render` 产出的表可以进 README。README 数字与本地
+  `docs/optimization-report.md` 的历史数字都不是当前工作树可重跑结果。
 
 ## 测量纪律
 

@@ -263,6 +263,8 @@ class HostCheckpointIndexStats:
     completed: int = 0
     # 只在 completed 之后累加，不在 admission 时预记。
     restored_blocks: int = 0
+    # staging 被上一趟恢复占满、准入时忙等它落地的次数：非零说明 staging 份数在限流。
+    lease_waits: int = 0
     published: int = 0
     duplicates_dropped: int = 0
     evictions: int = 0
