@@ -7,7 +7,7 @@ worker 里：worker 只负责跑一遍、回填真实 Config 与机制计数，�
 三个 case 与各自的可证伪问题：
 
 - `fusion`：两条融合轴的判据不同，必须分开。**GDN frontend 轴**（`both_off`↔`gdn_only`、
-  `producer_only`↔`both_on`）是逐位等价替换（`docs/optimization-report.md` §4.7），
+  `producer_only`↔`both_on`）是逐位等价替换（`benchmark/results/optimization-report.md` §4.7），
   因此要求逐 token 相同——接错时输出依然通顺，只有逐 token 比较看得出来。**producer
   融合轴**（`both_off`↔`producer_only`、`gdn_only`↔`both_on`）**不是**逐位等价：融合
   尾声直接从 FP32 累加器量化，未融合路径先落一个 BF16 中间张量再量化，舍入本就不同

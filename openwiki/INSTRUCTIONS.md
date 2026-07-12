@@ -1,53 +1,174 @@
-本仓库（nano-vllm-opt）是基于 nano-vLLM 的推理优化项目，目标是在单张 RTX 4070 SUPER（12 GB）上为 Qwen3-4B 打通 W8A8 量化 + INT8 分页 KV Cache + 融合 Triton 注意力 + 缓存管理与评测的完整链路。生成文档时请重点覆盖：
+# Documentation Goals
 
-1. 架构总览
-   - `myvllm/engine/`：调度器、block manager、KV backend/layout、驱逐策略、PD 分离、投机解码
-   - `operators/`：全部算子（attention、producer-fused quantization、per-token 量化、INT8 GEMM、W4A16、KV cache store/dequant）
-   - `myvllm/quant/`：compressed-tensors 加载、量化格式 dispatch、RTN/SmoothQuant（仅作 oracle，不是生产路径）
-   - `myvllm/layers/`：linear、attention、量化层、sampler 等模型组件
+This repository is an AI inference runtime optimization project derived from nano-vLLM.
 
-2. 关键不变式（务必如实反映，不要弱化或省略）
-   - 真实 W8A8 引擎路径只吃 compressed-tensors 产物；nano-native 量化实现（rtn.py、smoothquant.py）仅做数学对拍，不是生产血缘
-   - INT8 KV 是在线 per-token-per-KV-head symmetric、scale-only：signed int8 payload 与单个 FP32 缩放因子按同层同物理块索引绑定，没有零点，生命周期与物理块一致；缩放因子取 FP32 是硬要求，该布局与退役的非对称 uint8 契约逐字节等大，不得对外叙述成显存收益
-   - `kvcache_block_size` 默认 16，合法值必须是 2 的幂且 >= 16，这是 Triton tile 对齐的硬约束，不是可自由调节的调度参数
-   - 项目不允许 silent fallback：目标 kernel/量化格式/执行路径不可用时必须显式报错或由 Config 字段明确选择
-   - 不要把 nano-vLLM 原有的前缀哈希、引用计数、空闲队列表述为本项目原创
-   - W4A16 只有项目内 Triton 实现（`operators/w4a16/triton/`，`myvllm/layers/linear.py` 硬导入并断言 tp=1）；Marlin 已整体删除，`pyproject.toml` 也没有 `marlin` extra，`Config` 中不存在 `w4a16_backend` 字段
-   - `results/system/speculative/report.md` 中「Stage B 未启动」是 EAGLE-3 接入调度器之前的历史门禁结论，只证明当时的 top-1 探针与 AngelSlim 对齐修正，不包含当前引擎性能；重新生成投机解码相关页面时不得把这句历史结论当作当前状态引用，也不得因此把 EAGLE-3 写回「未接入」口径
-   - `attention_backend="cuda"` 下的 scale-only INT8 与 FP8 分页 KV 已覆盖写入、prefix/chunked paged prefill 与 decode 三条路径；量化 paged prefill 直接读取 payload、FP32 scale 页和 block table，不物化 dense KV，也不回落 Triton。它们均为 correctness-first 实现，只有算子/引擎 correctness 与 standalone kernel CUDA graph capture/replay 证据，不能写成性能收益或端到端结论
-   - 投机解码：`speculative_method` 支持 `"ngram"` 与 `"eagle3"`；EAGLE-3 已从 worker 侧（`Eagle3Proposer`、`ModelRunner.run_speculative()`）接入调度器槽位预留，不再是仅有 Stage A 探针、调度器抛 `NotImplementedError` 的旧口径。硬约束：`tensor_parallel_size==1`；draft 状态必须在 finish/abort/preempt 时经 `dead_seq_ids` 显式 release，不能依赖 GC；前缀缓存命中序列显式禁用投机（不使用缺失的融合特征）；`temperature==0` 时投机与非投机逐 token 输出必须严格一致。当前只有生命周期与正确性证据，接受长度、TTFT/TPOT、吞吐与 W8A8/INT8 KV 组合的端到端收益仍无 `results/` 支撑，不得外推为性能结论
+The wiki should explain the system from an AI infrastructure and systems perspective.
 
-3. 事实源优先级（写文档时按此裁决冲突）
-   用户当前任务要求 > 已确认 feature spec（.superpowers/specs/，本地保留、未公开） > results/ 下的实测证据 > 当前代码/测试/配置 > README 与本 wiki 等说明文档
+Do NOT organize the wiki primarily as file-by-file or class-by-class documentation.
 
-4. 需要跳过/降权的内容
-   - `data/`、`logs/`、`.codegraph/` 视为生成物或索引缓存，不需要当作文档来源
-   - `.superpowers/plans/` 是历史计划，不代表当前状态
-   - `docs/architecture.md` 与 `docs/project-design-report.md` 已从仓库移除，不要再引用或按它们的口径裁决冲突；原本由它们承担的项目范围与架构导航，现在由本 wiki 的 `quickstart.md` 和 `architecture/overview.md` 承担
-   - 未实测的性能或精度数字一律不得写成已验证结论，没有 results/ 佐证时写明“未覆盖”
+Organize documentation around execution paths, state ownership, memory management, scheduling decisions, CPU/GPU data movement, and performance-critical mechanisms.
 
-5. 写作要求
-   - 中文为主，不夹杂散落英文；术语统一译成中文，只保留代码符号、量化记号（如 W8A8、INT8）、专有名词
-   - 涉及 tensor shape/dtype/layout/生命周期的描述必须和代码一致，不要臆测或外推未实测的性能数字
+## Primary Architecture Topics
 
-6. OpenWiki 信息架构约束
-   - 顶层只出现 `operators/` 与 `profiling/`，不再保留 `kernels/` 与 `operations/`
-   - `operators/` 作为算子 subsystem 主入口，必须区分 operator abstraction、backend 与具体 CUDA/Triton kernel implementation
-   - `profiling/` 必须按 operator → engine → end-to-end 三层组织性能分析，明确 TTFT / TPOT / throughput / peak memory 的适用层级
-   - microbenchmark 不得直接外推为 end-to-end 收益；performance claim 必须关联 `results/` 实测
+Prioritize the following topics:
 
-7. Operators 栏目生成意图
-   - 以 `operators/overview.md` 为算子 subsystem 主入口
-   - 明确 PyTorch / Triton / CUDA backend 是平级的显式选择，禁止自动 dispatch 或 silent fallback
-   - 区分 production path（Triton 与显式 `attention_backend="cuda"`）和 oracle/reference path（PyTorch）；CUDA 的量化 paged prefill/FP8 路径只能标为 correctness-first，不能外推性能
-   - attention、quantization、GEMM、W4A16、KV cache store/dequant 作为并列算子族
-   - 必须说明 operator contract：dtype、shape、layout、failure semantics
+1. System overview and differences from the upstream nano-vLLM baseline.
+2. End-to-end request lifecycle:
+   request arrival → admission → prefill → decode → completion.
+3. Scheduler and memory management:
+   admission control, block allocation, memory pressure, preemption, and scheduling state.
+4. Prefix cache:
+   block hashing, refcount lifecycle, reuse, ARC policy, and eviction behavior.
+5. Hybrid model state:
+   Attention KV cache together with GDN recurrent / convolution state.
+6. Hybrid-state checkpoint, preemption, swap, and restore.
+7. CPU/GPU memory ownership:
+   GPU buffers, pinned host memory, asynchronous D2H/H2D transfers, CUDA streams, and CUDA events.
+8. Quantization:
+   weight quantization, activation quantization, KV-cache quantization, scale granularity, and runtime data flow.
+9. CUDA kernels:
+   fused RMSNorm / activation quantization, SiLU-related fusion, attention kernels, and other performance-critical kernels.
+10. Benchmark methodology:
+    TTFT, ITL/TPOT, E2E latency, throughput, goodput, KV-cache utilization, preemptions, swap metrics, and SLO methodology.
 
-8. Profiling 栏目生成意图
-   - 以 `profiling/benchmarks.md` 描述 Performance Profiling 方法论
-   - 以 `profiling/evaluation.md` 描述 performance optimization 的 quality gate（PPL / logits fidelity / recovery / adapter parity）
-   - 必须建立 operator → engine → end-to-end 的测量层级
-   - operator 层关注 kernel latency、memory bandwidth、occupancy / launch overhead
-   - engine 层关注 batch composition、KV capacity、scheduler behavior、cache hit / eviction
-   - end-to-end 层关注 TTFT、TPOT / ITL、throughput、peak GPU memory
-   - 任何 performance claim 必须说明归因路径：operator benchmark → engine attribution → end-to-end confirmation
+## Documentation Rules
+
+Important architectural claims must be grounded in actual source code or tests.
+
+Do not infer behavior only from:
+- filenames,
+- class names,
+- function names,
+- comments,
+- README descriptions.
+
+When possible, trace the real call path and reference concrete source files, classes, and functions.
+
+Clearly distinguish:
+
+- current implementation,
+- intended design,
+- experimental feature,
+- benchmark result,
+- future work.
+
+Do not present planned or experimental behavior as implemented behavior.
+
+## Execution and State Modeling
+
+For important execution paths, document:
+
+- caller and callee,
+- state transition,
+- object or subsystem that owns the state,
+- allocation and deallocation points,
+- CPU/GPU location,
+- synchronous versus asynchronous execution,
+- synchronization mechanism,
+- failure or fallback behavior.
+
+Pay particular attention to:
+
+- request state,
+- KV block ownership,
+- prefix-cache block lifecycle,
+- GDN state ownership,
+- checkpoint lifetime,
+- host swap slot lifetime,
+- CUDA stream/event dependencies.
+
+## Hybrid-State Requirements
+
+The wiki should explicitly explain why restoring Attention KV alone is insufficient for hybrid Attention + GDN models.
+
+Document how a valid reusable token boundary is determined from:
+
+- available KV prefix,
+- GPU GDN checkpoints,
+- host GDN checkpoints.
+
+Explain checkpoint consistency and how KV and recurrent state correspond to the same token boundary.
+
+## Performance Documentation
+
+Do not describe something as an optimization without explaining the mechanism.
+
+For each important optimization, document:
+
+1. original bottleneck,
+2. baseline execution/data movement,
+3. modified execution/data movement,
+4. expected performance mechanism,
+5. possible trade-offs,
+6. available benchmark evidence.
+
+For CUDA kernels, discuss where applicable:
+
+- global-memory traffic,
+- intermediate reads/writes,
+- kernel-launch overhead,
+- reductions,
+- synchronization,
+- register/shared-memory usage,
+- occupancy,
+- arithmetic intensity.
+
+## Benchmark Documentation
+
+Benchmark pages must keep workload configuration next to reported results.
+
+Important configuration includes:
+
+- model,
+- precision / quantization mode,
+- input length,
+- output length,
+- arrival model,
+- request rate or concurrency,
+- KV cache configuration,
+- block size,
+- GPU memory utilization,
+- eager / CUDA graph mode when relevant.
+
+Do not compare benchmark numbers produced under materially different configurations without explicitly identifying the difference.
+
+## Diagrams
+
+Prefer diagrams that expose real engineering relationships.
+
+Useful diagrams include:
+
+- subsystem architecture,
+- request lifecycle,
+- state ownership,
+- KV/GDN memory hierarchy,
+- preemption / swap state machine,
+- CPU ↔ GPU data movement,
+- CUDA critical paths.
+
+Avoid decorative architecture diagrams that do not correspond to verified implementation behavior.
+
+## Source Priority
+
+When determining behavior, use evidence in this order:
+
+1. current implementation,
+2. tests,
+3. benchmark code and configuration,
+4. comments and docstrings,
+5. README and design documents.
+
+If sources disagree, describe the discrepancy rather than silently choosing one.
+
+## Scope
+
+Focus documentation on mechanisms that help an engineer understand, debug, optimize, or explain the inference runtime.
+
+Avoid spending substantial documentation space on:
+
+- trivial utility functions,
+- generated files,
+- formatting helpers,
+- boilerplate configuration,
+- vendored dependencies,
+- ordinary wrappers with no architectural significance.

@@ -64,9 +64,10 @@ class Config:
     hybrid_state_cache_slots: int = 8
     hybrid_state_cache_interval: int = 4096
     # GDN prefix 检查点的 pinned-CPU 总预算；0 表示关闭。None 为 auto：Qwen3.5 text-only
-    # 且 prefix cache、eager、recompute 同时成立时解析为 ``HYBRID_STATE_HOST_BYTES_AUTO``
+    # 且 prefix cache、eager 同时成立时解析为 ``HYBRID_STATE_HOST_BYTES_AUTO``
     # （2 GiB，README 表 2 的实测预算），否则 0。显式整数优先，不满足前置条件时报错。
-    # 它与绑定被冻结请求的 ``hybrid_swap_host_bytes`` 独立，避免混合两种生命周期。
+    # 它按内容哈希寻址、可被任意请求命中；与绑定被冻结请求的 ``hybrid_swap_host_bytes``
+    # 是两个不互借的池，生命周期不同（LRU 淘汰 vs 请求恢复即释放），不能合并。
     hybrid_state_host_bytes: int | None = None
     # 每次 capture/restore 使用独占 GPU staging，避免异步 D2H 读取被下一步覆盖的 source。
     # 两个 slot 允许传输与下一步回收并行。
@@ -75,14 +76,18 @@ class Config:
     hybrid_state_host_lookup: bool = True
     # 测量对照：命中时同步等待 H2D；生产路径通过 event 异步排序。
     hybrid_state_host_sync_restore: bool = False
-    # Request preemption 恢复策略；hybrid_swap 仅支持 Qwen3.5 text-only，且不回退。
-    preemption_recovery: str = "recompute"
+    # Request preemption 恢复策略："recompute" 或 "hybrid_swap"（仅 Qwen3.5 text-only、
+    # eager）。"auto" 在 Qwen3.5 + eager 上解析为 "hybrid_swap"，否则 "recompute"；显式值
+    # 不满足条件时报错，不回退。swap 只在抢占发生时才动，与 prefix cache 正交：换出保留
+    # 内容哈希，换回复用仍驻留的同内容块；H2D 按 chunk，只有被覆盖的块会 scatter 回 KV。
+    preemption_recovery: str = "auto"
     hybrid_swap_max_checkpoints: int = 1
     hybrid_swap_overflow: str = "recompute"
     # KV checkpoint 的搬运与 host 驻留粒度（字节）。不足一个 block 时分配期报错，
     # 不向上取整以免突破预算；GDN state 沿 token 轴不可分块。
     hybrid_swap_chunk_bytes: int = 16 * 2**20
-    # hybrid_swap 的 pinned-host 总预算（KV、GDN、index）；启用时必须显式为正数。
+    # hybrid_swap 的 pinned-host 总预算（KV、GDN、index）。None 为 auto：hybrid_swap 生效时
+    # 解析为 ``HYBRID_SWAP_HOST_BYTES_AUTO``（2 GiB，README 表 3 的实测预算）；显式值必须为正。
     hybrid_swap_host_bytes: int | None = None
     # None 为 FP16；"int8" 是在线对照，W8A8 模式只接受 compressed-tensors 产物。
     # 输入别名 "w8a8" 在 preflight 中规范化为 "w8a8_int8"。

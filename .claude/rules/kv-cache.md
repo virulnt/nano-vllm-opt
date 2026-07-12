@@ -32,9 +32,15 @@ paths:
 - `kvcache_block_size` 必须为不小于 16 的 2 次幂；Qwen3.5 的原精度 KV + `flash_attn`
   还要求 256 的倍数，FP8 KV + `triton` 固定 16。局部代码不得绕过 `myvllm/preflight.py`
   的断言。
-- hybrid state checkpoint（GPU 池 + 可选 CPU 层）与 `hybrid_swap` 的主机池是两个互不借用的
-  预算；`hybrid_state_cache_interval` 必须是 `kvcache_block_size` 的整数倍。两条路径都要求
-  `enforce_eager=True`，CPU 层与 `hybrid_swap` 互斥。
+- hybrid state checkpoint（GPU 池 + 可选 CPU 层）按内容哈希寻址，`hybrid_swap` 的主机池按
+  `(seq_id, generation)` 绑定请求；两者是互不借用的预算，可以同时开启。
+  `hybrid_state_cache_interval` 必须是 `kvcache_block_size` 的整数倍。两条路径都要求
+  `enforce_eager=True`。
+- `hybrid_swap` 与 prefix cache 正交：换出对共享块只减本请求引用并保留 hash；换回按链式
+  hash 复用仍驻留且 `token_ids` 一致的块（`plan_swap_restore`）。全命中 chunk 跳过 H2D；部分
+  命中 chunk 仍整段搬到 staging、只将 miss scatter 回 KV，落地后以冻结的链式 hash 重新注册
+  （已有 canonical 则合并）；GDN state 一律从 swap 快照精确恢复，
+  不走 prefix 检查点。`swapping_out` / `restoring` 队列计入 GDN active slot 持有者。
 - 新鲜 prefill 使用原精度 KV；8-bit 回读只覆盖 decode、prefix hit 和 chunked prefill。
 - 不可用 backend、格式或冻结工作点必须显式报错，不能静默切换到另一实现。
 - 驱逐分数页独立于 payload dtype：原精度与 INT8/FP8 KV 都按同一 `(physical_slot,

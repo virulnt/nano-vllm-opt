@@ -216,4 +216,4 @@ AGENTS.md
 /tests/
 
 # 实测摘要报告是本地事实源，同样不进入这个对外展示仓库；本地保留、README 仍引用其章节。
-/docs/optimization-report.md
+/benchmark/results/

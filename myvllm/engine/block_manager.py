@@ -48,6 +48,8 @@ class BlockManagerStats:
     prefix_cached_blocks_reused: int = 0
     prefix_cached_blocks_overwritten: int = 0
     pure_free_blocks_allocated: int = 0
+    # hybrid swap 换回时直接复用仍驻留的同内容块，未从 host 回传。
+    swap_restore_reused_blocks: int = 0
 
 
 class Block:
@@ -292,48 +294,160 @@ class BlockManager:
         # 抢占后整段重新 prefill，保留长度回到全长；eviction_dirty 保守不复位
         seq.num_evicted_tokens = 0
 
-    def release_for_swap(self, seq: Sequence) -> list[int]:
-        """归还独占物理页但保留逻辑 cached boundary，供 lossless swap restore 使用。"""
-        block_ids = list(seq.block_table)
-        invalid = [block_id for block_id in block_ids if self.blocks[block_id].ref_count != 1]
-        if invalid:
-            block_id = invalid[0]
-            raise RuntimeError(
-                f"hybrid swap 要求独占 KV block，block {block_id} ref_count={self.blocks[block_id].ref_count}"
-            )
-        for block_id in reversed(block_ids):
-            self.blocks[block_id].ref_count = 0
-            self._deallocate_block(block_id)
-        seq.block_table.clear()
-        return block_ids
+    def release_for_swap(self, seq: Sequence) -> list[tuple[int, bool]]:
+        """归还本请求对 KV 页的引用但保留逻辑 cached boundary，供 lossless swap restore 使用。
 
-    def restore_swap_source_ownership(self, seq: Sequence, block_ids: list[int]) -> None:
-        """在 GDN source release 失败时回滚尚未被重新分配的 KV ownership。"""
+        换出 D2H 只读 payload，共享前缀块可以照拷，因此这里不要求独占：与 ``deallocate``
+        一样只减本请求的一份引用，归零的块进入空闲队列并保留 hash（prefix cache 的 lazy
+        invalidation），restore 时若尚未被覆盖可以直接复用而不回传。
+
+        Returns:
+            按释放顺序（块表逆序）的 ``(block_id, freed)``；``freed`` 表示引用归零已回池，
+            供 ``restore_swap_source_ownership`` 精确回滚。
+        """
+        released: list[tuple[int, bool]] = []
+        for block_id in reversed(seq.block_table):
+            block = self.blocks[block_id]
+            if block.ref_count < 1:
+                raise RuntimeError(f"hybrid swap source block {block_id} ref_count={block.ref_count}，所有权已丢失")
+            block.ref_count -= 1
+            freed = block.ref_count == 0
+            if freed:
+                self._deallocate_block(block_id)
+            released.append((block_id, freed))
+        seq.block_table.clear()
+        return released
+
+    def restore_swap_source_ownership(self, seq: Sequence, released: list[tuple[int, bool]]) -> None:
+        """在 GDN source release 失败时回滚 ``release_for_swap``。
+
+        两者在同一个 scheduler 边界内连续调用，中间没有分配发生，所以块的状态必须与释放
+        时刻完全一致：归零的块仍空闲，共享的块仍在用；任何偏离都说明所有权已被改写，
+        不能静默接管。
+        """
         if seq.block_table:
             raise RuntimeError("hybrid swap source rollback 要求 sequence block table 为空")
-        for block_id in block_ids:
+        for block_id, freed in released:
             block = self.blocks[block_id]
-            if block.ref_count != 0 or block_id in self.used_block_ids:
-                raise RuntimeError(f"hybrid swap source block {block_id} 已被复用，不能回滚")
-        for block_id in block_ids:
-            self.free_block_ids.remove(block_id)
-            self.blocks[block_id].ref_count = 1
-            self.used_block_ids.add(block_id)
-        seq.block_table.extend(block_ids)
+            if freed:
+                if block.ref_count != 0 or block_id in self.used_block_ids:
+                    raise RuntimeError(f"hybrid swap source block {block_id} 已被复用，不能回滚")
+            elif block.ref_count < 1 or block_id not in self.used_block_ids:
+                raise RuntimeError(f"hybrid swap 共享 source block {block_id} 已不在用，不能回滚")
+        for block_id, freed in released:
+            block = self.blocks[block_id]
+            if freed:
+                self.free_block_ids.remove(block_id)
+                block.ref_count = 1
+                self.used_block_ids.add(block_id)
+            else:
+                block.ref_count += 1
+        seq.block_table.extend(block_id for block_id, _ in reversed(released))
 
-    def allocate_for_swap_restore(self, seq: Sequence, num_blocks: int) -> list[int]:
-        """为完整 checkpoint 租新页且不重置其 cached-token boundary。"""
-        if self.enable_prefix_cache:
-            raise RuntimeError("hybrid swap restore 要求 prefix cache 关闭")
+    def _swap_chain_hashes(self, seq: Sequence) -> list[int]:
+        """checkpoint 里每个块的链式内容哈希；开放尾块与不可注册的序列为 -1。
+
+        与 ``hash_blocks`` 用同一条链从头重算，不另存一份冻结哈希：块内容由 token 序列
+        唯一确定，两处的事实源因此不会漂移。
+        """
+        hashes = [-1] * seq.swap_num_blocks
+        if not self.enable_prefix_cache or seq.eviction_dirty:
+            return hashes
+        h = -1
+        for i in range(min(seq.num_cached_tokens // self.block_size, seq.swap_num_blocks)):
+            h = self.compute_hash(seq.block(i), h)
+            hashes[i] = h
+        return hashes
+
+    def plan_swap_restore(self, seq: Sequence) -> list[int]:
+        """为 swap restore 找出仍驻留 GPU 的同内容块；``-1`` 表示必须从 host 回传。
+
+        命中条件与 ``can_allocate`` 相同：哈希已注册且块内 token 序列一致——同一个哈希在
+        换出后可能已改绑到别的物理块或被新内容覆盖，只查哈希表会拿到错误 KV。命中不要求
+        前缀连续：每个块的 payload 独立，链式哈希只用来确定身份。**无副作用**，可重试。
+        """
+        plan = [-1] * seq.swap_num_blocks
+        for i, h in enumerate(self._swap_chain_hashes(seq)):
+            if h == -1:
+                continue
+            block_id = self.hash_to_block_id.get(h, -1)
+            if block_id != -1 and self.blocks[block_id].token_ids == seq.block(i):
+                plan[i] = block_id
+        return plan
+
+    def swap_restore_free_demand(self, plan: list[int]) -> int:
+        """执行 ``plan`` 要从空闲队列取走的块数：miss 租新页，空闲中的命中块也要被取出。
+
+        命中但仍在用的共享块只加引用，不占空闲页。调度器据此判断 restore 是否会挤占其它
+        请求的 append headroom，不能只数 miss。
+        """
+        return sum(1 for block_id in plan if block_id == -1 or block_id not in self.used_block_ids)
+
+    def allocate_for_swap_restore(self, seq: Sequence, plan: list[int]) -> list[bool]:
+        """按 ``plan_swap_restore`` 的结果绑定命中块、为 miss 租新页；不重置 cached boundary。
+
+        Returns:
+            与块表同长的掩码，``True`` 表示该块要从 host checkpoint 回传。
+        """
         if seq.block_table:
             raise RuntimeError("restore 前 sequence block table 必须为空")
-        if num_blocks != seq.swap_num_blocks:
-            raise ValueError(f"restore block 数应为 checkpoint 的 {seq.swap_num_blocks}，实际 {num_blocks}")
-        if len(self.free_block_ids) < num_blocks:
+        if len(plan) != seq.swap_num_blocks:
+            raise ValueError(f"restore plan 长度应为 checkpoint 的 {seq.swap_num_blocks}，实际 {len(plan)}")
+        if len(self.free_block_ids) < self.swap_restore_free_demand(plan):
             raise RuntimeError("KV blocks 不足，不能开始 hybrid restore")
-        for _ in range(num_blocks):
-            seq.block_table.append(self._allocate_block(seq))
-        return list(seq.block_table)
+        h2d = [block_id == -1 for block_id in plan]
+        # 先把全部命中块从空闲队列取出并计引用，再为 miss 租页：替换策略挑 victim 时
+        # 只看空闲队列，miss 在前、命中在后的 plan 会让它把尚未绑定的命中块当 victim 覆盖。
+        for block_id in plan:
+            if block_id == -1:
+                continue
+            block = self.blocks[block_id]
+            block.last_accessed = max(block.last_accessed, seq.cache_access_time)
+            if block_id in self.used_block_ids:
+                block.ref_count += 1
+            else:
+                block.ref_count = 1
+                self.free_block_ids.remove(block_id)
+                self.used_block_ids.add(block_id)
+            self.stats.swap_restore_reused_blocks += 1
+        chain = self._swap_chain_hashes(seq)
+        for i, block_id in enumerate(plan):
+            if block_id == -1:
+                # 租新页时带上待写内容的身份，与 allocate 的新块路径一致，让替换策略学到
+                # 同一份信号；hash 本身要等 H2D 落地后由 publish_swap_restore 注册。
+                block_id = self._allocate_block(seq, chain[i])
+            seq.block_table.append(block_id)
+        return h2d
+
+    def publish_swap_restore(self, seq: Sequence) -> None:
+        """H2D 落地后把回传的封闭块注册进 prefix cache。
+
+        必须在 restore 完成、请求重新进入 waiting/running 之前调用：``hash_blocks`` 以前一
+        块的哈希为链头，未注册的封闭块会让后续块拿到错误身份。传输期间若别的请求已发布
+        同内容块，则并入 canonical，与 ``hash_blocks`` 的并发副本处理一致。
+        """
+        for i, h in enumerate(self._swap_chain_hashes(seq)):
+            if h == -1 or self.blocks[seq.block_table[i]].hash != -1:
+                continue
+            self._register_block(seq, i, h)
+
+    def _register_block(self, seq: Sequence, index: int, content_hash: int) -> None:
+        """把块表第 ``index`` 块以 ``content_hash`` 发布；已有同内容 canonical 则合并。"""
+        block = self.blocks[seq.block_table[index]]
+        token_ids = seq.block(index)
+        canonical_id = self.hash_to_block_id.get(content_hash)
+        if canonical_id is not None and canonical_id != block.block_id:
+            canonical = self.blocks[canonical_id]
+            if canonical.token_ids != token_ids:
+                raise RuntimeError(
+                    f"prefix hash collision: hash={content_hash}, existing_block={canonical_id}, "
+                    f"new_block={block.block_id}"
+                )
+            self._merge_duplicate_block(seq, index, canonical_id)
+            return
+        block.update(content_hash, token_ids)
+        block.num_hashed_tokens = (index + 1) * self.block_size
+        self.hash_to_block_id[content_hash] = block.block_id
 
     def evict(self, seq: Sequence, table_indices: list[int]) -> int:
         """按块表下标整页驱逐，返回真实回收（引用归零）的块数。
@@ -437,19 +551,5 @@ class BlockManager:
             return
         h = self.blocks[seq.block_table[start - 1]].hash if start > 0 else -1
         for i in range(start, end):
-            block = self.blocks[seq.block_table[i]]
-            token_ids = seq.block(i)
-            h = self.compute_hash(token_ids, h)
-            canonical_id = self.hash_to_block_id.get(h)
-            if canonical_id is not None and canonical_id != block.block_id:
-                canonical = self.blocks[canonical_id]
-                if canonical.token_ids != token_ids:
-                    raise RuntimeError(
-                        f"prefix hash collision: hash={h}, existing_block={canonical_id}, "
-                        f"new_block={block.block_id}"
-                    )
-                self._merge_duplicate_block(seq, i, canonical_id)
-                continue
-            block.update(h, token_ids)
-            block.num_hashed_tokens = (i + 1) * self.block_size
-            self.hash_to_block_id[h] = block.block_id
+            h = self.compute_hash(seq.block(i), h)
+            self._register_block(seq, i, h)

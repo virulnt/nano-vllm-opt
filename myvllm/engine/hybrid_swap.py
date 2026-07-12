@@ -185,6 +185,11 @@ class HybridStateCheckpoint:
     restore_started_at: float | None = None
     restore_ready_at: float | None = None
     cleanup_ready: bool = False
+    # prefix-aware restore：写入目的 KV 的 miss 块数、实际搬运的 chunk 数与字节数。
+    # 部分命中 chunk 仍整段 H2D 到 staging，只跳过对命中块的 scatter。
+    restore_h2d_blocks: int = 0
+    restore_h2d_chunks: int = 0
+    restore_h2d_bytes: int = 0
 
 
 class HybridSwapManager:
@@ -549,19 +554,42 @@ class HybridSwapManager:
         self.state_pool.release_slot(seq_id, record.source_slot)
         record.source_released = True
 
-    def start_restore(self, seq_id: int, generation: int, block_ids: list[int]) -> HybridStateCheckpoint:
-        """Reserve new resources and queue complete H2D plus KV scatter."""
+    def start_restore(
+        self,
+        seq_id: int,
+        generation: int,
+        block_ids: list[int],
+        h2d_blocks: list[bool] | None = None,
+    ) -> HybridStateCheckpoint:
+        """Reserve new resources and queue the H2D plus KV scatter.
+
+        Args:
+            block_ids: 目的块表，与 checkpoint 等长。
+            h2d_blocks: 与 ``block_ids`` 等长的掩码；``False`` 的块仍驻留 GPU prefix cache，
+                其内容以 GPU 为准、不被 host 副本覆盖。``None`` 表示全部回传。host 页按
+                chunk 组织，H2D 仍以 chunk 为粒度，但没有任何 miss 的 chunk 整段跳过；
+                scatter 只写 miss 块。GDN state 与掩码无关，总是整份精确恢复。
+        """
         record = self._record(seq_id, generation)
         if record.phase is not TransferPhase.SWAPPED:
             raise RuntimeError("只有完整 SWAPPED checkpoint 可以恢复")
         if len(block_ids) != record.num_blocks:
             raise ValueError(f"restore block 数应为 {record.num_blocks}，实际 {len(block_ids)}")
+        if h2d_blocks is None:
+            h2d_blocks = [True] * record.num_blocks
+        elif len(h2d_blocks) != record.num_blocks:
+            raise ValueError(f"restore H2D 掩码长度应为 {record.num_blocks}，实际 {len(h2d_blocks)}")
         destination_slot = self.state_pool.reserve_slot(seq_id)
         record.destination_blocks = tuple(block_ids)
         record.destination_slot = destination_slot
         record.phase = TransferPhase.RESTORING
         record.restore_started_at = monotonic()
         record.cleanup_ready = False
+        record.restore_h2d_blocks = 0
+        record.restore_h2d_chunks = 0
+        # 与 swap_out_bytes 同口径：只计 KV payload/scale 与 GDN 的 host↔GPU 数据，
+        # 不把内部 index staging 表算作 checkpoint 内容。
+        record.restore_h2d_bytes = self.gdn_checkpoint_bytes
         try:
             compute_done = self._compute_events[record.lease]
             compute_done.record(torch.cuda.current_stream(self.payload.device))
@@ -569,16 +597,29 @@ class HybridSwapManager:
                 self.copy_stream.wait_event(compute_done)
                 indexes = self._fill_indexes(record.lease, block_ids)
                 for chunk_id, start, count in self._chunk_spans(record):
+                    misses = [i for i in range(count) if h2d_blocks[start + i]]
+                    if not misses:
+                        continue
+                    record.restore_h2d_chunks += 1
+                    record.restore_h2d_blocks += len(misses)
+                    # staging 按 chunk 预分配，部分命中时仍需整段 H2D；只有后续 scatter
+                    # 会过滤命中块。因此字节数按实际搬运的 count 计，而非 miss 数计。
+                    record.restore_h2d_bytes += kv_chunk_bytes(self.payload, self.scale_cache, count)
                     chunk_indexes = indexes[start : start + count]
                     self.payload_staging[:, :, :count].copy_(
                         self.payload_host[chunk_id, :, :, :count], non_blocking=True
                     )
+                    if len(misses) == count:
+                        scatter_indexes, staging_slice = chunk_indexes, slice(0, count)
+                    else:
+                        scatter_indexes = chunk_indexes[misses]
+                        staging_slice = torch.tensor(misses, dtype=torch.int64, device=self.payload.device)
                     # CUDA has no float8 index_copy_ kernel.  Copy raw storage so FP8 remains
                     # lossless and every payload dtype shares the checkpoint byte contract.
                     self.payload.view(torch.uint8).index_copy_(
                         2,
-                        chunk_indexes,
-                        self.payload_staging[:, :, :count].view(torch.uint8),
+                        scatter_indexes,
+                        self.payload_staging[:, :, staging_slice].view(torch.uint8),
                     )
                     if self.scale_cache is not None:
                         assert self.scale_staging is not None and self.scale_host is not None
@@ -586,7 +627,7 @@ class HybridSwapManager:
                             self.scale_host[chunk_id, :, :, :count], non_blocking=True
                         )
                         self.scale_cache.index_copy_(
-                            2, chunk_indexes, self.scale_staging[:, :, :count]
+                            2, scatter_indexes, self.scale_staging[:, :, staging_slice]
                         )
                 self._copy_gdn_from_host(record)
                 self.state_pool.conv_states[:, destination_slot].copy_(self.conv_staging, non_blocking=True)

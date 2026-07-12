@@ -40,7 +40,7 @@ class HybridSwapHooks(Protocol):
     def start_hybrid_swap_out(self, seq: Sequence) -> None: ...
     def poll_hybrid_swap_out(self, seq: Sequence) -> bool: ...
     def release_hybrid_swap_source(self, seq: Sequence) -> None: ...
-    def start_hybrid_restore(self, seq: Sequence) -> None: ...
+    def start_hybrid_restore(self, seq: Sequence, h2d_blocks: list[bool]) -> None: ...
     def poll_hybrid_restore(self, seq: Sequence) -> bool: ...
     def finish_hybrid_restore(self, seq: Sequence) -> None: ...
     def discard_hybrid_checkpoint(self, seq: Sequence) -> None: ...
@@ -613,9 +613,16 @@ class Scheduler:
         """当前可能持有 GDN active slot 的请求数。
 
         在跑的、以及分块 prefill 到一半仍留在 waiting 里的都算（后者已经跑过至少
-        一次前向或刚被 host 恢复接纳，slot 已经分出去了）。
+        一次前向或刚被 host 恢复接纳，slot 已经分出去了）。换出中的请求在 D2H 落地前
+        仍占 source slot，换回中的已 reserve 好 destination slot，两者也要算，否则 CPU
+        检查点层的准入会把 active pool 超卖。``swapped`` 不算：它的 slot 已归还。
         """
-        return len(self.running) + sum(1 for seq in self.waiting if seq.block_table)
+        return (
+            len(self.running)
+            + sum(1 for seq in self.waiting if seq.block_table)
+            + len(self.swapping_out)
+            + len(self.restoring)
+        )
 
     def poll_prefix_restores(self, wait_oldest: bool = False) -> None:
         """归还 DMA 已落地的恢复 lease：staging 与 host pin，并在此刻记 completed。
@@ -748,8 +755,6 @@ class Scheduler:
             raise RuntimeError("hybrid_swap 不支持带未决 draft 的 sequence")
         if not seq.block_table:
             raise RuntimeError("hybrid_swap 需要已分配的 KV block table")
-        if any(self.block_manager.blocks[block_id].ref_count != 1 for block_id in seq.block_table):
-            raise RuntimeError("hybrid_swap 只支持 ref_count == 1 的独占 KV blocks")
         seq.begin_hybrid_swap()
         try:
             self._hybrid_swap_hooks.start_hybrid_swap_out(seq)
@@ -759,6 +764,10 @@ class Scheduler:
                 self.preempt_recompute(seq)
                 return
             raise
+        # D2H 读的是 live GDN slot，不是 prefix 检查点槽位，所以冻结请求此刻就该归还
+        # 它 pin 住的检查点槽位与 KV frontier；换回时 GDN 从 swap checkpoint 精确恢复，
+        # 之后再按正常边界重新进入 prefix 检查点生命周期。
+        self._drop_hybrid_checkpoint(seq)
         seq.status = SequenceStatus.SWAPPING_OUT
         self.swapping_out.append(seq)
         self.stats.swap_preemptions += 1
@@ -838,6 +847,9 @@ class Scheduler:
             # An explicit wait_event retains the stream dependency even if a future
             # implementation polls readiness from a different host thread.
             hooks.finish_hybrid_restore(seq)
+            # 回传块此刻才有内容，按链式 hash 注册回 prefix cache；必须早于请求重新排队，
+            # 否则 hash_blocks 会以未注册块为链头给后续块算出错误身份。
+            self.block_manager.publish_swap_restore(seq)
             seq.swap_num_blocks = 0
             if seq.num_cached_tokens < seq.num_prompt_tokens:
                 # 只有未缓存 prompt suffix 才是 chunked prefill。完整 prefill 刚产出首个
@@ -855,19 +867,24 @@ class Scheduler:
             return
         assert self._hybrid_swap_hooks is not None
         seq = self.swapped[0]
+        # 仍驻留 prefix cache 的同内容块直接复用，只有被覆盖的块才占新页；plan 与领块在
+        # 同一步内完成，中间不让出调度，命中块才不会在领取前被替换策略淘汰。
+        plan = self.block_manager.plan_swap_restore(seq)
         # 为现有 decode 和 restored request 的未缓存逻辑尾 token 留页；否则 FIFO restore
         # 会吃光刚释放的 pool，让两个 boundary request 在 swap/restore 间永久乒乓。
         running_headroom = sum(max(0, running.num_blocks - len(running.block_table)) for running in self.running)
         restored_headroom = max(0, seq.num_blocks - seq.swap_num_blocks)
-        required_free = seq.swap_num_blocks + restored_headroom + running_headroom
+        required_free = self.block_manager.swap_restore_free_demand(plan) + restored_headroom + running_headroom
         if len(self.block_manager.free_block_ids) < required_free:
             return
-        self.block_manager.allocate_for_swap_restore(seq, seq.swap_num_blocks)
+        h2d_blocks = self.block_manager.allocate_for_swap_restore(seq, plan)
         try:
-            self._hybrid_swap_hooks.start_hybrid_restore(seq)
+            self._hybrid_swap_hooks.start_hybrid_restore(seq, h2d_blocks)
         except Exception:
             self.block_manager.deallocate(seq)
             raise
+        self.stats.swap_restore_reused_blocks += len(plan) - h2d_blocks.count(True)
+        self.stats.swap_restore_h2d_blocks += h2d_blocks.count(True)
         self.swapped.popleft()
         seq.status = SequenceStatus.RESTORING
         self.restoring.append(seq)

@@ -15,9 +15,9 @@ openwiki:
 
 # 架构与能力边界
 
-本仓库以 `myvllm/` 的同步 `LLMEngine` 为核心，服务 Qwen3-4B 的单卡量化推理，同时已接入 Qwen3.5 text-only 的混合 attention/Gated DeltaNet（GDN）模型。`Config` 在构造期将模型、量化工件、KV 格式、算子后端和可选生命周期特性校验为自洽组合；`Scheduler` 是请求状态和物理块引用的唯一宿主写入者，`ModelRunner` 只执行 rank-local 模型与设备侧缓存。
+本仓库以 `myvllm/` 的同步 `LLMEngine` 为核心，面向单卡 Qwen3.5-4B text-only 推理，同时保留 Qwen3 与 Llama 的注册支持。相较 nano-vLLM 的分页请求/块管理基础，本项目将 compressed-tensors W8A8、FP8 KV、显式 CUDA/CUTLASS 后端、GDN 持久状态、两层前缀 checkpoint 与请求级 swap 接入同一执行链。`Config` 在构造期将模型、量化工件、KV 格式、算子后端和生命周期特性校验为自洽组合；`Scheduler` 是请求状态和物理块引用的唯一宿主写入者，`ModelRunner` 只执行 rank-local 模型与设备侧缓存。
 
-发生冲突时遵循：当前任务要求 > 已确认 feature spec > `results/` 实测（当前工作树未提供该目录）> 代码、测试与配置 > README 和 wiki。`docs/optimization-report.md` 是历史工程材料，不是 `results/` 的替代品，也不作为当前功能开关的事实源；`data/`、`logs/`、`.codegraph/` 不作为架构证据。项目范围和导航由本页与[快速开始](../quickstart.md)承担。
+发生冲突时遵循：当前实现与测试 > 基准协议与配置 > README 的冻结结果 > 历史工程材料和 wiki。`README.md` 的 `20260910-fp8-readme-v2` 结果有明确硬件与负载边界；原始结果及完整报告未随仓库发布，不能替代变更后的复测证据。`docs/optimization-report.md` 只作历史材料；`data/`、`logs/`、`.codegraph/` 不作为架构证据。项目范围和导航由本页与[快速开始](../quickstart.md)承担。
 
 ## 系统归属
 
@@ -27,8 +27,8 @@ openwiki:
 | KV 存储与 consumer | `kv_quant.py`、`kv_layout.py`、`kv_backend.py` 和 `operators/` | payload、FP32 scale、block table 的契约见[分页 KV Cache](kv-cache.md) |
 | 模型与量化 Linear | `myvllm/models/`、`myvllm/layers/`、`myvllm/quant/` | 正式 W8A8 的唯一输入是 compressed-tensors；RTN/SmoothQuant 仅是数学参考，见[正式 W8A8](../quantization/w8a8.md) |
 | 算子实现 | `operators/` | PyTorch、Triton、CUDA/CUTLASS 是显式后端，不自动择优或失败回退，见[算子子系统](../operators/overview.md) |
-| Qwen3.5 持久状态 | `hybrid_state.py`、`hybrid_prefix*.py`、`hybrid_swap.py` | GDN state 不属于 paged KV；其前缀检查点、host 层和 swap 由独立池管理，见[Qwen3.5 混合状态](../engine/hybrid-qwen35.md) |
-| 投机与 PD | `speculative.py`、`pd_engine.py` | EAGLE-3 已接线但只有正确性/生命周期证据；PD 是独立原型，见[投机解码](../engine/speculative.md)和[PD 原型](../engine/pd.md) |
+| Qwen3.5 持久状态 | `hybrid_state.py`、`hybrid_prefix*.py`、`hybrid_swap.py` | GDN state 不属于 paged KV；其前缀检查点、host 层和 swap 由独立池管理。当前 `hybrid_swap` 可与 prefix cache 共存，但两类 host 池不互借，见[Qwen3.5 混合状态](../engine/hybrid-qwen35.md) |
+| 投机解码 | `speculative.py`、`scheduler.py`、`model_runner.py` | N-gram 在调度器侧提案；EAGLE-3 的 worker 侧 draft state 必须在 finish、abort 和 preempt 后显式释放。两者的正确性/生命周期证据见[投机解码](../engine/speculative.md)，尚无端到端性能结论 |
 
 ## 主运行链路
 

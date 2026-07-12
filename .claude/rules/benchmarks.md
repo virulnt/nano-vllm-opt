@@ -25,7 +25,7 @@ uv run pytest tests/benchmarks -q
   `orchestrator.py` 的 observation 提取与 `summary.py` 的汇总。
 - `pilot` 不做 frozen / source / correctness 指纹复验，样本量门槛只降为 warnings；只有
   `confirmation` + strict `render` 产出的表可以进 README。README 数字与本地
-  `docs/optimization-report.md` 的历史数字都不是当前工作树可重跑结果。
+  `benchmark/results/optimization-report.md` 的历史数字都不是当前工作树可重跑结果。
 
 ## 测量纪律
 
