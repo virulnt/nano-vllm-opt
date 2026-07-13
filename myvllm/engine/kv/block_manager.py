@@ -4,25 +4,12 @@ from typing import Protocol
 import numpy as np
 import xxhash
 
-from myvllm.engine.prefix_cache import FreeBlockQueue, make_free_block_queue
+from myvllm.engine.kv.prefix_cache import FreeBlockQueue, make_free_block_queue
 from myvllm.engine.sequence import Sequence
 
 
 class PrefixConstraint(Protocol):
-    """对 KV 前缀命中的二次夹紧。
-
-    ``BlockManager`` 只知道「这一段 token 的 KV 还在不在」。模型里可能还存在第二种
-    跨步状态——当前是 Qwen3.5 的 GDN recurrent state——它有自己的可恢复边界，命中必须
-    取二者的下确界。BlockManager 不需要知道那是什么状态、存在哪一层、要不要搬运，只
-    需要知道「命中要被夹到多短」和「夹完之后现在能不能用」。纯 attention 模型传
-    ``None``，KV 路径逐字不变。
-
-    ``clamp`` 会随物理块容量不足被调用方反复重试，因此**必须无副作用**（对 ``seq`` 的
-    幂等写入除外）；复用信号与记账只能落在 ``bind`` 那一次。这条约束原先只靠注释维持
-    （缺陷 D1），拆成两个方法之后 ``clamp`` 在接口上就拿不到记账时机。
-
-    实现见 ``hybrid_prefix.GDNCheckpointManager``。
-    """
+    """将 KV 前缀命中限制为另一种跨步状态也可恢复的共同边界。"""
 
     def clamp(self, seq: Sequence, block_hashes: list[int]) -> int:
         """在 KV 已全部命中的 ``block_hashes`` 里返回真正可复用的块数。"""
@@ -43,7 +30,7 @@ class PrefixConstraint(Protocol):
 
 @dataclass
 class BlockManagerStats:
-    """Level 1 Prefix Cache replacement 的分配结果统计。"""
+    """Prefix Cache replacement 的分配结果统计。"""
 
     prefix_cached_blocks_reused: int = 0
     prefix_cached_blocks_overwritten: int = 0
@@ -68,8 +55,6 @@ class Block:
         self.ref_count = 0
         self.hash = -1
         self.token_ids = []
-        # 本份缓存内容最后一次被外部请求使用的时刻（monotonic 秒）。对同一份内容
-        # 单调不减：前缀命中只允许往前推，不允许回拨（见 allocate 的命中分支）。
         self.last_accessed: float = 0.0
         # 本块覆盖到 prefix 的第几个 token，即 (块表下标 + 1) * block_size；
         # 只由 hash_blocks 写，用作同分数时的 tie-break。
@@ -113,7 +98,7 @@ class BlockManager:
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = {}
         # 空闲块池即 Prefix Cache 替换策略对象；对外仍以 free_block_ids 暴露，
-        # len() / in / remove() 三种既有用法不变（见 myvllm/engine/prefix_cache.py）。
+        # len() / in / remove() 三种既有用法不变（见 myvllm/engine/kv/prefix_cache.py）。
         self.free_block_ids: FreeBlockQueue = make_free_block_queue(policy, self.blocks)
         self.used_block_ids: set[int] = set()
         self.stats = BlockManagerStats()
@@ -503,8 +488,7 @@ class BlockManager:
         duplicate = self.blocks[duplicate_id]
         canonical = self.blocks[canonical_id]
         assert duplicate.ref_count == 1, (
-            f"尚未发布的 duplicate block {duplicate_id} 应只有当前序列一个引用，"
-            f"实际 ref_count={duplicate.ref_count}"
+            f"尚未发布的 duplicate block {duplicate_id} 应只有当前序列一个引用，实际 ref_count={duplicate.ref_count}"
         )
 
         duplicate.ref_count = 0

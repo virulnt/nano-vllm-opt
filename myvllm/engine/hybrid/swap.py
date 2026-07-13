@@ -20,7 +20,8 @@ from time import monotonic
 
 import torch
 
-from myvllm.engine.hybrid_state import HybridStatePool
+from myvllm.engine.hybrid.state import HybridStatePool
+from myvllm.engine.kv.layout import kv_block_bytes
 
 
 def kv_chunk_bytes(payload: torch.Tensor, scale_cache: torch.Tensor | None, chunk_blocks: int) -> int:
@@ -118,11 +119,17 @@ def host_pool_geometry(
     )
 
 
+def kv_block_transfer_bytes(hf_config, block_size: int, kvcache_dtype: str, world_size: int = 1) -> int:
+    """返回 swap 搬运一个 KV block 的字节数，不含 eviction score 页。"""
+    return kv_block_bytes(hf_config, block_size, kvcache_dtype, world_size, enable_eviction_score=False)
+
+
 def chunk_blocks_for_budget(
     payload: torch.Tensor,
     scale_cache: torch.Tensor | None,
     chunk_bytes: int,
     max_blocks_per_checkpoint: int,
+    expected_block_bytes: int | None = None,
 ) -> int:
     """把 chunk 的字节预算换算成块数。
 
@@ -138,6 +145,10 @@ def chunk_blocks_for_budget(
     对静默降级的禁止。
     """
     block_bytes = kv_chunk_bytes(payload, scale_cache, 1)
+    if expected_block_bytes is not None:
+        assert block_bytes == expected_block_bytes, (
+            f"swap KV 搬运几何不一致：张量 {block_bytes} 字节，规划 {expected_block_bytes} 字节"
+        )
     if chunk_bytes < block_bytes:
         raise ValueError(
             f"hybrid_swap_chunk_bytes={chunk_bytes} 装不下一个 KV block（{block_bytes} 字节）；"

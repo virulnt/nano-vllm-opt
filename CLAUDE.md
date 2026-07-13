@@ -41,7 +41,7 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 | --- | --- |
 | `main.py` | Qwen3.5-4B 单卡 CLI 入口 |
 | `myvllm/config.py`、`myvllm/preflight.py` | `Config` 字段与执行路径校验 |
-| `myvllm/engine/` | 调度、block manager、KV backend/layout/quant、前缀缓存与 ARC、hybrid state / prefix / swap、驱逐、投机 |
+| `myvllm/engine/` | 调度、单卡 worker、runtime_memory / runtime_client、`kv/`（block manager、backend/layout/quant、前缀缓存与 ARC、驱逐）、`hybrid/`（state / prefix / offload / swap / transfer）、投机 |
 | `myvllm/layers/`、`myvllm/models/` | 模型组件与 Qwen3 / Qwen3.5 / Llama / EAGLE-3 定义 |
 | `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle |
 | `operators/` | attention、GDN、GEMM、FP8 量化、融合量化、KV cache 算子（cuda / cutlass / triton / pytorch oracle） |

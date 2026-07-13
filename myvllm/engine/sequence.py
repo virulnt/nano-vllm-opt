@@ -3,7 +3,7 @@ from copy import copy
 from enum import Enum, auto
 from itertools import count
 
-from myvllm.engine.hybrid_prefix import GDNPrefixState
+from myvllm.engine.hybrid.prefix import GDNPrefixState
 from myvllm.sampling_params import SamplingParams
 
 

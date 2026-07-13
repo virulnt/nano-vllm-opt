@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
-from myvllm.engine.block_manager import BlockManager
+from myvllm.engine.kv.block_manager import BlockManager
 from myvllm.engine.sequence import Sequence
 
 

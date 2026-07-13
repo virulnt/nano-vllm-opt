@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from myvllm.engine.kv_quant import (
+from myvllm.engine.kv.quant import (
     CANONICAL_KVCACHE_DTYPES,
     KVQuantMode,
     get_kv_quant_mode,
@@ -236,7 +236,6 @@ def run_preflight(
     assert config.quantization in (None, "int8", "w8a8_int8", "w8a8_fp8")
     _resolve_operator_backend(config)
     assert config.attention_backend in ("flash_attn", "triton", "cuda")
-    assert 1 <= config.tensor_parallel_size <= 8
     assert config.kv_eviction_recent_window >= 0
     if not 0.0 <= config.kv_eviction_low_watermark < config.kv_eviction_high_watermark <= 1.0:
         raise ValueError("KV eviction watermark 必须满足 0 <= low < high <= 1")
@@ -483,3 +482,7 @@ def run_preflight(
         if config.eagle3_draft_kv_max_tokens is None:
             config.eagle3_draft_kv_max_tokens = config.max_model_len
         assert config.eagle3_draft_kv_max_tokens >= 1
+    # 多进程 worker 与广播 RPC 已移除：tp>1 没有执行路径，必须在配置期显式拒绝，
+    # 否则 NCCL 会等待永远不会出现的其他 rank。放在各特性自己的 tp 检查之后，
+    # 让更具体的拒绝原因先报出来；字段保留是为了 benchmark 的 resolved_config 格式不变。
+    assert config.tensor_parallel_size == 1, "仅支持 tensor_parallel_size=1（tp=1）：多进程 worker 已移除"

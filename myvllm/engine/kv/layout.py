@@ -5,7 +5,7 @@
 
 import torch
 
-from myvllm.engine.kv_quant import (
+from myvllm.engine.kv.quant import (
     KVQuantMode,
     get_kv_quant_mode,
     has_scale_cache,
@@ -41,7 +41,7 @@ def kv_block_bytes(
 
     `enable_eviction_score` 必须与 `build_kv_cache` 的同名参数取同一个值，否则
     预算除法与真实分配对不上。默认 True 是为了让既有调用点（benchmark 的字节账）
-    保持原口径；引擎侧由 `ModelRunner.allocate_kv_cache` 显式按驱逐开关传入。
+    保持原口径；引擎侧由 `GPUWorker` 显式按驱逐开关传入。
     """
     num_layers, num_kv_heads, head_dim = _kv_dims(hf_config, world_size)
     # 2 = K/V 两路；每层每 block 有 block_size*num_kv_heads 个 token-head 向量

@@ -221,7 +221,7 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
 /// \param score_sum 可选连续 float32 (num_blocks, block_size, kv_heads) 分数表。
 /// \param is_first_layer 为 true 时覆盖最近写入，否则累加本轮层贡献。
 /// \param qmin 逻辑量化区间下界, 必须与 Triton/PyTorch oracle 同源
-///     (myvllm.engine.kv_quant.quant_bounds)。
+///     (myvllm.engine.kv.quant.quant_bounds)。
 /// \param qmax 逻辑量化区间上界, 同上。
 /// \param score_eps 驱逐分母下限, 必须与 Triton/PyTorch oracle 一致。
 /// \param scale_min 对称量化 scale 下限, 必须与 Triton/PyTorch oracle 一致。
@@ -381,7 +381,7 @@ at::Tensor fused_qk_norm_rope_quant_store_cuda(at::Tensor &qkv, const at::Tensor
 /// \param k_cache/v_cache (num_blocks, block_size, kv_heads, head_dim) signed int8。
 /// \param k_scales/v_scales payload.shape[:-1] float32。
 /// \param score_sum 可选 float32 驱逐分数目标。
-/// \param qmin 逻辑量化区间下界，由 Python 侧 myvllm.engine.kv_quant.quant_bounds()
+/// \param qmin 逻辑量化区间下界，由 Python 侧 myvllm.engine.kv.quant.quant_bounds()
 ///     传入，本文件不重复硬编码。
 /// \param qmax 逻辑量化区间上界，同上。
 /// \param score_eps 驱逐分母下限。

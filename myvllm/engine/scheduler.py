@@ -4,18 +4,18 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from myvllm.config import Config
-from myvllm.engine.block_manager import BlockManager
-from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
-from myvllm.engine.hybrid_prefix import (
+from myvllm.engine.hybrid.offload import HybridPrefixTransferQuarantined
+from myvllm.engine.hybrid.prefix import (
     GDNCheckpointManager,
     HostCheckpointHandle,
     HostCheckpointIndex,
     HybridStateIndex,
     is_hybrid_model,
 )
-from myvllm.engine.hybrid_prefix_offload import HybridPrefixTransferQuarantined
-from myvllm.engine.hybrid_state import host_checkpoint_capacity
-from myvllm.engine.hybrid_swap import HybridSwapCapacityError, HybridTransferQuarantined
+from myvllm.engine.hybrid.state import host_checkpoint_capacity
+from myvllm.engine.hybrid.swap import HybridSwapCapacityError, HybridTransferQuarantined
+from myvllm.engine.kv.block_manager import BlockManager
+from myvllm.engine.kv.eviction import EvictionStats, PagedEvictionRunner
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.speculative import (
     NgramProposer,

@@ -33,7 +33,7 @@ from time import monotonic
 
 import torch
 
-from myvllm.engine.hybrid_state import HybridStatePool, hybrid_state_bytes
+from myvllm.engine.hybrid.state import HybridStatePool, hybrid_state_bytes
 
 
 class HybridPrefixStagingBusy(RuntimeError):
