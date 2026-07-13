@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import torch
-import torch.distributed as dist
 
 from myvllm.engine import runtime_memory
 from myvllm.engine.hybrid.transfer import HybridPrefixTransferManager
@@ -21,54 +19,50 @@ class GPUWorker:
     """拥有本进程的设备、模型与 runtime resource 生命周期。
 
     公开方法是 engine 侧（``LLMEngine`` 与 ``RuntimeClient``）直接调用的 typed 接口。
-    只支持 tensor_parallel_size=1（``preflight`` 已拒绝其余值）：没有跨进程 RPC，
-    ``rank``/``world_size`` 只用于 NCCL 初始化与几何函数的签名。Scheduler 的
-    host-side 状态不进入 worker。
+    只支持 tensor_parallel_size=1（``preflight`` 已拒绝其余值）：没有跨进程 RPC 或
+    distributed runtime；``rank``/``world_size`` 仅保留给资源规划与既有接口的几何签名。
+    Scheduler 的 host-side 状态不进入 worker。
     """
 
     def __init__(self, config) -> None:
         self.config = config
         self.rank = 0
         self.world_size = config.tensor_parallel_size
-        # 必须早于 distributed 初始化：warmup 创建的 Sequence 也依赖此全局几何。
+        # 必须早于 warmup：warmup 创建的 Sequence 也依赖此全局几何。
         Sequence.block_size = config.kvcache_block_size
-        self._init_distributed()
-        install_process_backends(config, self.rank)
-
-        default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(config.hf_config.dtype)
-        torch.set_default_device("cuda")
-        self.model, self.load_report = build_and_load_model(config)
-        self.runner = ModelRunner(config, self.rank, self.model)
-        self.gdn_decode_frontend_layers = bind_model_backends(
-            self.model, config, self.rank, config.enforce_eager
-        )
-        self.runner.warmup_model()
-        self.resources = self._allocate_runtime_resources()
-        self.runner.bind_resources(self.resources)
-        self.prefix_transfer = (
-            HybridPrefixTransferManager(
-                self.resources.hybrid_prefix_offload, self.resources.hybrid_state_pool
-            )
-            if self.resources.hybrid_prefix_offload is not None
-            else None
-        )
-        if not config.enforce_eager:
-            self.runner.capture_cudagraph()
-        if config.quantization in ("w8a8_int8", "w8a8_fp8"):
-            self._log_w8a8_runtime()
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
-
-    def _init_distributed(self) -> None:
-        """初始化单 rank 的 NCCL process group，保留 benchmark 的可覆盖 rendezvous。
-
-        tp=1 仍需要 process group：`layers/linear.py`、`layers/embed_head.py` 在构造期
-        无条件调用 ``dist.get_rank()`` / ``dist.get_world_size()``。
-        """
-        self.dist_url = getattr(self, "dist_url", os.environ.get("NANO_VLLM_DIST_URL", "tcp://localhost:2333"))
-        dist.init_process_group("nccl", self.dist_url, world_size=self.world_size, rank=self.rank)
+        # runtime resource 显式分配在 cuda:0；先重置当前设备，避免进程残留的非零
+        # current device 让模型权重与 KV/GDN state 落到不同 GPU。
         torch.cuda.set_device(self.rank)
+        default_dtype = torch.get_default_dtype()
+        try:
+            install_process_backends(config, self.rank)
+
+            torch.set_default_dtype(config.hf_config.dtype)
+            torch.set_default_device("cuda")
+            self.model, self.load_report = build_and_load_model(config)
+            self.runner = ModelRunner(config, self.rank, self.model)
+            self.gdn_decode_frontend_layers = bind_model_backends(
+                self.model, config, self.rank, config.enforce_eager
+            )
+            self.runner.warmup_model()
+            self.resources = self._allocate_runtime_resources()
+            self.runner.bind_state_resources(
+                self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints
+            )
+            self.prefix_transfer = (
+                HybridPrefixTransferManager(
+                    self.resources.hybrid_prefix_offload, self.resources.hybrid_state_pool
+                )
+                if self.resources.hybrid_prefix_offload is not None
+                else None
+            )
+            if not config.enforce_eager:
+                self.runner.cudagraphs.capture(self.resources.hybrid_state_pool)
+            if config.quantization in ("w8a8_int8", "w8a8_fp8"):
+                self._log_w8a8_runtime()
+        finally:
+            torch.set_default_device("cpu")
+            torch.set_default_dtype(default_dtype)
 
     def _allocate_runtime_resources(self):
         """按历史的两次 CUDA 采样顺序分配 GDN、KV 与 swap 资源。"""
@@ -207,12 +201,11 @@ class GPUWorker:
         self._require_swap_manager().discard_failed_after_completion(seq_id, generation)
 
     def exit(self) -> None:
-        """结束 DMA、CUDA graph 和 distributed runtime。"""
+        """结束 DMA 并释放 CUDA graph 持有的 stable inputs。"""
         if self.resources.hybrid_prefix_offload is not None:
             # 先结束在飞的 GDN 传输再拆环境：pinned host 与 staging 都会随进程销毁，
             # 而一趟还没停的 DMA 写进已释放的显存是未定义行为。drain 内部允许同步。
             self.resources.hybrid_prefix_offload.drain()
         if not self.config.enforce_eager:
-            self.runner.destroy_cudagraph()
+            self.runner.cudagraphs.destroy()
         torch.cuda.synchronize()
-        dist.destroy_process_group()

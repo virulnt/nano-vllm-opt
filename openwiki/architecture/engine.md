@@ -7,7 +7,7 @@ tags: [engine, scheduler, batching, cuda-graph]
 
 # 引擎执行、调度与块大小约束
 
-同步入口 `myvllm.LLM` 只是 `LLMEngine` 的别名。`LLMEngine.__init__` 从 `Config` 构造 rank 0 `ModelRunner`，必要时 spawn 其他 TP rank，初始化 tokenizer 后创建唯一拥有请求状态的 `Scheduler`。模型 worker 不写 scheduler 的宿主状态。
+同步入口 `myvllm.LLM` 只是 `LLMEngine` 的别名。`LLMEngine.__init__` 从 `Config` 构造单卡 `GPUWorker`（其内部拥有 `ModelRunner`），初始化 tokenizer 后创建唯一拥有请求状态的 `Scheduler`。当前 preflight 强制 `tensor_parallel_size=1`，多进程 worker 已移除；模型 worker 不写 scheduler 的宿主状态。设备资源、传输适配和容量规划见[运行时所有权](runtime-ownership.md)。
 
 ## 一步的提交顺序
 
@@ -62,7 +62,7 @@ sequenceDiagram
 | prefill | 打包 `input_ids`、真实绝对 `positions`；`cu_seqlens_q/k` 为 `int32` | 有缓存前缀时构造 `block_tables` 和 `slot_mapping`；驱逐后写入位置按保留长度折算 |
 | decode | 每序列 `last_token` 与 `len(seq)-1` | `slot_mapping`、`context_lens=retained_tokens`、补齐后的 `block_tables` |
 
-`run_model()` 对 prefill、`enforce_eager=True` 或 batch 大于 512 直接 eager；其他 decode batch 重放预捕获 CUDA graph。图签名不能跨 W8A8 profile 复用。多 rank 时 rank 0 经共享内存广播方法调用，NCCL 负责模型内 collective；`MODEL_REGISTRY` 接受 Qwen3、Qwen3.5 text-only 与 Llama，未知 architecture 明确 `ValueError`。Qwen3.5 的持久 GDN state、前缀 checkpoint 与 request swap 另由[Qwen3.5 混合状态](../engine/hybrid-qwen35.md)管理，不能当作普通 KV block。
+`run_model()` 对 prefill、`enforce_eager=True` 或 batch 大于 512 直接 eager；其他 decode batch 重放预捕获 CUDA graph。图签名不能跨 W8A8 profile 复用。当前执行面是 `tp=1`：`GPUWorker` 仍初始化单 rank NCCL process group，因为层构造读取 distributed rank/world size，但不再有多 rank 广播执行。`MODEL_REGISTRY` 接受 Qwen3、Qwen3.5 text-only 与 Llama，未知 architecture 明确 `ValueError`。Qwen3.5 的持久 GDN state、前缀 checkpoint 与 request swap 另由[Qwen3.5 混合状态](../engine/hybrid-qwen35.md)管理，不能当作普通 KV block。
 
 ## 块大小是全链路硬约束
 

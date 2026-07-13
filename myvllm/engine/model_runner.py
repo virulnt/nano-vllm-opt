@@ -1,8 +1,7 @@
-from pathlib import Path
-
 import torch
 
 from myvllm.config import Config
+from myvllm.engine.cudagraph import CUDAGraphManager
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.sampler import Sampler
@@ -46,24 +45,15 @@ class ModelRunner:
         self.sampler = Sampler()
         self.last_decode_execution: str | None = None
         self.decode_execution_counts: dict[str, int] = {"eager": 0, "graph": 0}
-        # Worker 在 warmup 后绑定资源；warmup 必须能经过空 block table 分支。
-        self.kv_cache = None
-        self.kv_scale_cache = None
-        self.kv_score_sum = None
+        self.cudagraphs = CUDAGraphManager(config, model, self.block_size)
+        # Worker 在 warmup 后绑定 GDN state；warmup 必须能经过空 block table 分支。
         self.hybrid_state_pool = None
         self.hybrid_state_checkpoints = None
-        self.hybrid_swap_manager = None
-        self.hybrid_prefix_offload = None
 
-    def bind_resources(self, resources) -> None:
-        """绑定 worker 已分配的 KV/GDN 资源，供后续 prepare/run 路径读取。"""
-        self.kv_cache = resources.kv_cache
-        self.kv_scale_cache = resources.kv_scale_cache
-        self.kv_score_sum = resources.kv_score_sum
-        self.hybrid_state_pool = resources.hybrid_state_pool
-        self.hybrid_state_checkpoints = resources.hybrid_state_checkpoints
-        self.hybrid_prefix_offload = resources.hybrid_prefix_offload
-        self.hybrid_swap_manager = resources.hybrid_swap_manager
+    def bind_state_resources(self, state_pool, checkpoints) -> None:
+        """绑定 runner 直接访问的 GDN active/checkpoint state。"""
+        self.hybrid_state_pool = state_pool
+        self.hybrid_state_checkpoints = checkpoints
 
     def warmup_model(self):
         torch.cuda.empty_cache()
@@ -318,21 +308,6 @@ class ModelRunner:
         self.last_decode_execution = mode
         self.decode_execution_counts[mode] += 1
 
-    def _hybrid_decode_needs_eager(self, batch_size: int) -> bool:
-        """hybrid decode 没有**精确** bucket 时必须 eager，不能回放较大的图。
-
-        GDN 层按 `Context.state_slots` 原地写 conv/recurrent state。用邻近 bucket 回放时
-        `[batch_size, bucket)` 这些 padding 行携带的是上一轮（或 capture 时）留下的 slot，
-        图会照常为它们算一遍并 `index_copy_` 写回，把那条请求的 state 覆盖成用陈旧
-        token 算出的结果——复现见 `tests/quantization/test_gdn_frontend_cudagraph.py`。
-        padding 行也无法用哨兵中和：FLA 之前的 `index_select` 不接受负下标。
-
-        这是 hybrid 模型的图调度语义，不是 kernel 失败后的 backend fallback；非 hybrid
-        模型的既有 padded graph 行为不变。
-        """
-        if getattr(self, "hybrid_state_pool", None) is None:
-            return False
-        return batch_size not in getattr(self, "graphs", {})
 
     @torch.inference_mode()
     def run_model(
@@ -345,8 +320,7 @@ class ModelRunner:
         if (
             is_prefill
             or self.enforce_eager
-            or input_ids.size(0) > 512
-            or self._hybrid_decode_needs_eager(input_ids.size(0))
+            or not self.cudagraphs.can_replay(input_ids.size(0))
         ):
             if not is_prefill:
                 self._record_decode_execution("eager")
@@ -359,26 +333,9 @@ class ModelRunner:
                 "EAGLE-3 特征暴露只支持 eager/prefill 路径；CUDA graph 与 W8A8 融合"
                 "路径下取到的中间态不是训练时的浮点特征分布（见 Qwen3Model.forward）"
             )
-            bs = input_ids.size(0)
-            context = get_context()
-            # hybrid 批次到这里必然精确命中（`_hybrid_decode_needs_eager` 已把其余情况
-            # 送去 eager）；非 hybrid 仍取最近的不小于 bs 的 bucket。
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
-            graph_vars = self.graph_vars
-            graph_vars["input_ids"][:bs] = input_ids
-            graph_vars["positions"][:bs] = positions
-            graph_vars["slot_mapping"].fill_(-1)
-            graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            graph_vars["context_lens"].zero_()
-            graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, : context.block_tables.size(1)] = context.block_tables
-            if "state_slots" in graph_vars:
-                if context.state_slots is None or context.state_slots.numel() != bs:
-                    raise RuntimeError("CUDA graph GDN decode 需要与 batch 一一对应的 state_slots")
-                graph_vars["state_slots"][:bs] = context.state_slots
-            graph.replay()
+            outputs = self.cudagraphs.replay(input_ids, positions)
             self._record_decode_execution("graph")
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+            return self.model.compute_logits(outputs)
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
@@ -517,95 +474,3 @@ class ModelRunner:
             self.eagle3_proposer.release(seq_ids)
         if self.hybrid_state_pool is not None:
             self.hybrid_state_pool.release(seq_ids)
-
-    @torch.inference_mode()
-    def capture_cudagraph(self):
-        if hasattr(self, "graphs"):
-            self.destroy_cudagraph()
-        pool = getattr(self, "hybrid_state_pool", None)
-        if pool is not None and pool.free_slots != pool.capacity:
-            # warmup 与 capture 都会以 slot 0..bs-1 真跑一遍模型并写回 state。初始化阶段
-            # 无人持有 slot，这些写入随后会被 `slots_for_with_new` 的清零覆盖；一旦有活跃
-            # 请求就等于用假 token 改写它的历史，只能拒绝而不是先清空请求状态。
-            raise RuntimeError(
-                f"GDN state pool 仍有 {pool.capacity - pool.free_slots} 个 slot 被请求持有，"
-                "不能在此时捕获 CUDA graph"
-            )
-        config = self.config
-        hf_config = config.hf_config
-        max_bs = min(self.config.max_num_seqs, 512)
-        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
-        input_ids = torch.zeros(max_bs, dtype=torch.int64)
-        positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
-        context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
-        outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        # Hybrid 模型的 GDN state 按 sequence slot 读写。图内必须持有稳定地址的 slot
-        # 张量，replay 前再把本轮真实 slot 拷入；直接捕获 prepare_decode 产生的临时
-        # state_slots 会把首次请求的槽位永久固化到图中。
-        state_slots = torch.arange(max_bs, dtype=torch.int64, device=input_ids.device) if self.hybrid_state_pool else None
-        self.graph_bs = sorted({bs for bs in [1, 2, 4, 8] if bs <= max_bs} | set(range(16, max_bs + 1, 16)) | {max_bs})
-        self.graphs = {}
-        self.graph_pool = None
-
-        for bs in reversed(self.graph_bs):
-            graph = torch.cuda.CUDAGraph()
-            set_context(
-                False,
-                cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=input_ids.device),
-                slot_mapping=slot_mapping[:bs],
-                context_lens=context_lens[:bs],
-                block_tables=block_tables[:bs],
-                query_lengths=(1,) * bs,
-                state_slots=state_slots[:bs] if state_slots is not None else None,
-            )
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # warmup
-            with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # capture
-            if self.graph_pool is None:
-                self.graph_pool = graph.pool()
-            self.graphs[bs] = graph
-            torch.cuda.synchronize()
-            reset_context()
-
-        self.graph_vars = dict(
-            input_ids=input_ids,
-            positions=positions,
-            slot_mapping=slot_mapping,
-            context_lens=context_lens,
-            block_tables=block_tables,
-            outputs=outputs,
-            **({"state_slots": state_slots} if state_slots is not None else {}),
-        )
-        self.cudagraph_signature = self._current_cudagraph_signature()
-
-    def _current_cudagraph_signature(self) -> tuple[str, ...]:
-        """graph 绑定 artifact、KV/preprocess/GEMM/量化 backend 与 kernel 版本。
-
-        全部 backend 选择都必须入签名：它们在图里捕获的是不同 kernel，切后端后复用
-        旧图会静默执行上一个后端的 kernel——正是不变式禁止的那类静默路径切换。
-        """
-        return (
-            str(Path(self.config.model).resolve()),
-            getattr(self.config, "kvcache_dtype", "fp16"),
-            getattr(self.config, "decode_qkv_preprocess_backend", "unfused"),
-            getattr(self.config, "w8a8_int8_gemm_backend", "triton"),
-            getattr(self.config, "w8a8_int8_producer_backend", "triton"),
-            getattr(self.config, "w8a8_fp8_producer_backend", "triton"),
-            getattr(self.config, "w8a8_fp8_gemm_backend", "auto_probe"),
-            "qwen3-decode-qkv-preprocess-v1",
-            "hybrid-exact-bucket-v1",
-            getattr(self.config, "gdn_decode_frontend_backend", "unfused"),
-            "gdn-decode-frontend-v1",
-        )
-
-    def destroy_cudagraph(self) -> None:
-        """切换 artifact 或 backend 前清除 runner 持有的全部旧 graph 引用。"""
-        graphs = getattr(self, "graphs", None)
-        if graphs is not None:
-            graphs.clear()
-        for name in ("graphs", "graph_pool", "graph_vars", "graph_bs"):
-            if hasattr(self, name):
-                delattr(self, name)
-        self.cudagraph_signature = None

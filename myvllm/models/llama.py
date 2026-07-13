@@ -1,5 +1,4 @@
 import torch
-import torch.distributed as dist
 from torch import nn
 from transformers import LlamaConfig
 
@@ -12,10 +11,9 @@ from myvllm.layers.rotary_embedding import get_rope
 
 
 class LlamaAttention(nn.Module):
-    """Tensor-parallel Llama GQA block over flattened token-major activations.
+    """单卡 Llama GQA block over flattened token-major activations.
 
-    Q/K/V 按本 rank 的 heads 投影并应用 RoPE；Llama 路径不包含 Q/K RMSNorm。
-    attention 输出经 row-parallel ``o_proj`` 汇总回完整 hidden size。
+    Q/K/V 应用 RoPE；Llama 路径不包含 Q/K RMSNorm。
     """
 
     def __init__(
@@ -31,7 +29,7 @@ class LlamaAttention(nn.Module):
         rope_scaling: dict | None = None,
     ) -> None:
         super().__init__()
-        tp_size = dist.get_world_size()
+        tp_size = 1
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
         self.num_heads = self.total_num_heads // tp_size
@@ -86,7 +84,7 @@ class LlamaAttention(nn.Module):
 
 
 class LlamaMLP(nn.Module):
-    """合并 gate/up 投影的 SwiGLU MLP，down projection 负责 TP 归约。"""
+    """合并 gate/up 投影的 SwiGLU MLP。"""
 
     def __init__(
         self,
@@ -186,7 +184,7 @@ class LlamaModel(nn.Module):
 
 
 class LlamaForCausalLM(nn.Module):
-    """Llama 主干与词表并行 LM head 的推理封装。
+    """Llama 主干与完整词表 LM head 的推理封装。
 
     ``forward`` 保持 hidden-state 路径，``compute_logits`` 单独执行词表投影，
     使 runner 可以只为需要采样或评测的位置计算 logits。

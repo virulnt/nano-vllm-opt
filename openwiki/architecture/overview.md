@@ -23,8 +23,8 @@ openwiki:
 
 | 系统 | 拥有者与职责 | 关键边界 |
 |---|---|---|
-| 请求与分页调度 | `LLMEngine`、`Scheduler`、`BlockManager`、`Sequence` | 前缀哈希、引用计数和空闲块队列是 nano-vLLM 的既有基础；本项目在其上接入量化、替换策略和状态恢复 |
-| KV 存储与 consumer | `kv_quant.py`、`kv_layout.py`、`kv_backend.py` 和 `operators/` | payload、FP32 scale、block table 的契约见[分页 KV Cache](kv-cache.md) |
+| 请求与分页调度 | `LLMEngine`、`Scheduler`、`BlockManager`、`Sequence` | 前缀哈希、引用计数和空闲块队列是 nano-vLLM 的既有基础；本项目在其上接入量化、替换策略和状态恢复。`Scheduler` 经 `RuntimeClient` 调用 `GPUWorker`，设备与内存所有权见[运行时所有权与内存规划](runtime-ownership.md) |
+| KV 存储与 consumer | `kv_quant.py`、`kv_layout.py`、`kv_backend.py` 和 `operators/` | payload、FP32 scale、block table 的契约见[分页 KV Cache](kv-cache.md)；引用归零后的完整前缀块由[ARC 前缀缓存](prefix-cache.md)管理，而非由 active-KV 驱逐管理 |
 | 模型与量化 Linear | `myvllm/models/`、`myvllm/layers/`、`myvllm/quant/` | 正式 W8A8 的唯一输入是 compressed-tensors；RTN/SmoothQuant 仅是数学参考，见[正式 W8A8](../quantization/w8a8.md) |
 | 算子实现 | `operators/` | PyTorch、Triton、CUDA/CUTLASS 是显式后端，不自动择优或失败回退，见[算子子系统](../operators/overview.md) |
 | Qwen3.5 持久状态 | `hybrid_state.py`、`hybrid_prefix*.py`、`hybrid_swap.py` | GDN state 不属于 paged KV；其前缀检查点、host 层和 swap 由独立池管理。当前 `hybrid_swap` 可与 prefix cache 共存，但两类 host 池不互借，见[Qwen3.5 混合状态](../engine/hybrid-qwen35.md) |
@@ -59,7 +59,8 @@ flowchart TD
 ## 导航与变更
 
 - [引擎执行](engine.md)：调度、混合批、提交顺序、块大小与 CUDA graph。
-- [分页 KV Cache](kv-cache.md)：量化布局、后端、驱逐与物理块生命周期。
+- [运行时所有权与内存规划](runtime-ownership.md)：`LLMEngine -> RuntimeClient -> GPUWorker` 的设备边界、传输接口及先预算后分配的 KV 容量计算。
+- [分页 KV Cache](kv-cache.md)：量化布局、后端、驱逐与物理块生命周期；[ARC 前缀缓存](prefix-cache.md)是空闲完整前缀块的复用与替换正本。
 - [Qwen3.5 混合状态](../engine/hybrid-qwen35.md)：GDN state、前缀检查点、CPU offload 与 request swap。
 - [模型与层](../model/layers.md)：三类已注册模型及层级消费面。
 - [算子子系统](../operators/overview.md)：抽象、后端与具体 kernel。
