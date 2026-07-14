@@ -3,6 +3,7 @@
 // 原生 CUDA 融合 INT8/FP8 scale-only paged decode 的参数、线程映射常量与入口声明。
 // 它独立于上游 CuTe M=1 decode；INT8/FP8 共用 16-byte payload 访存和归约，仅 widening 不同。
 // 参数描述 Q、分页 payload/FP32 scale、block table 与输出布局；不为其他量化格式提供替代路径。
+// head_dim 支持 128 与 256 两档（Qwen3-4B / Qwen3.5-4B），由 run_* 入口按 head_dim 实例化。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -16,20 +17,42 @@ namespace mfa_quant {
 inline constexpr int kThreadsPerWarp = 32;
 inline constexpr int kNumWarps = 4;
 inline constexpr int kThreadsPerBlock = kThreadsPerWarp * kNumWarps;  // 128
-inline constexpr int kHeadDim = 128;                                  // v1 冻结值
-inline constexpr int kBlockSize = 16;                                 // v1 冻结页长
+inline constexpr int kBlockSize = 16;                                 // 冻结页长
 
-// token 组映射：kLanesPerToken 个 lane 分摊一个 token 的整行 head_dim，每 lane 一次
+// token 组映射：kLanesPerToken 个 lane 分摊一个 token 的整行 head_dim，每 lane 每次
 // 16 字节向量载入。一个 warp 覆盖 4 个 token；每组仅在 8 个 lane 内做 XOR 归约。
-inline constexpr int kElemsPerThread = 16;                                // 16 字节 payload
-inline constexpr int kLanesPerToken = kHeadDim / kElemsPerThread;         // 8
+// 组宽不随 head_dim 变：head_dim 增大时每 lane 多做几次 16 字节载入（见 DecodeHeadDim），
+// 归约步数、CTA 一步一页的映射与两级 LSE 归并都保持不变。
+inline constexpr int kPayloadVecElems = 16;                               // 16 字节 payload
+inline constexpr int kLanesPerToken = 8;
 inline constexpr int kTokensPerBlock = kThreadsPerBlock / kLanesPerToken;  // 16
 
-static_assert(kLanesPerToken * kElemsPerThread == kHeadDim, "token 组必须正好覆盖 head_dim");
 static_assert(kThreadsPerWarp % kLanesPerToken == 0, "token 组不得跨 warp，否则归约要过 shared memory");
 // 一个 CTA 一步正好吃掉一整页，页内不再有 token 循环；尾页从主循环剥出来单独带谓词，
 // 理由见 accumulate_quantized_page。
 static_assert(kTokensPerBlock == kBlockSize, "CTA 的 token 组数必须等于页长");
+
+// 按 head_dim 派生的每 lane 常量。支持的档位由 run_* 入口的 dispatch 决定（128 / 256），
+// 其余 head_dim 在 host 侧显式拒绝。
+//
+// lane 持有的 kElemsPerThread 个元素不是 head_dim 上连续的一段，而是 kVecsPerThread 个
+// 相距 kLanesPerToken*16 的 16 字节向量：第 v 个向量覆盖
+// [v*128 + dim_slot*16, +16)。这样同一 token 组的 8 个 lane 在同一条 LDG 上读到的是
+// 连续的 128 字节，而不是各自间隔 32 字节的碎片；q_reg / acc / 输出都按同一映射编号
+// （lane_dim_offset）。head_dim=128 时 kVecsPerThread=1，退化为 dim_slot*16 的连续段。
+template <int kHeadDim_>
+struct DecodeHeadDim {
+    static constexpr int kHeadDim = kHeadDim_;
+    static constexpr int kElemsPerThread = kHeadDim / kLanesPerToken;      // 16 或 32
+    static constexpr int kVecsPerThread = kElemsPerThread / kPayloadVecElems;  // 1 或 2
+    static_assert(kElemsPerThread * kLanesPerToken == kHeadDim, "token 组必须正好覆盖 head_dim");
+    static_assert(kVecsPerThread * kPayloadVecElems == kElemsPerThread, "每 lane 必须是整数个 16 字节向量");
+
+    // 第 vec 个向量在 head_dim 上的起始下标。
+    __host__ __device__ static constexpr int lane_dim_offset(int vec, int dim_slot) {
+        return vec * kLanesPerToken * kPayloadVecElems + dim_slot * kPayloadVecElems;
+    }
+};
 
 // 每 lane 一次 16 字节对齐向量载入（一条 LDG.E.128），再按 4 字节分组 widening。
 // 分组是为了控制寄存器压力：16 个 float 同时活跃会把 q_reg/acc 挤出寄存器；uint4 只占
@@ -37,8 +60,8 @@ static_assert(kTokensPerBlock == kBlockSize, "CTA 的 token 组数必须等于�
 // 这里的 memcpy 不产生访存指令，只是避免类型双关。
 //
 // 调用方必须保证 payload 基址 16 字节对齐（由 kernel.cu 的
-// check_paged_decode_quantized_inputs 显式断言；页内所有偏移都是 head_dim=128 的倍数，
-// 段内偏移是 kElemsPerThread=16 的倍数，因此基址对齐即全程对齐）。
+// check_paged_decode_quantized_inputs 显式断言；页内所有偏移都是 head_dim 的倍数，
+// 段内偏移是 16 的倍数，因此基址对齐即全程对齐）。
 __device__ __forceinline__ uint4 load_payload16(const void *ptr) {
     return *reinterpret_cast<const uint4 *>(ptr);
 }
@@ -62,6 +85,7 @@ __device__ __forceinline__ float4 widen_payload4<__nv_fp8_e4m3>(uint32_t packed)
 }
 
 // 页内线程不变的寻址常量：只有 physical_block 逐页变化，其余在 kernel 开头算一次。
+// *_thread_offset 已含本 lane 第 0 个向量的 dim 偏移；后续向量按 lane_dim_offset 的常量步进。
 struct PagedDecodeQuantizedPageOffsets {
     int64_t k_block_stride, k_thread_offset;
     int64_t v_block_stride, v_thread_offset;
@@ -73,37 +97,50 @@ struct PagedDecodeQuantizedPageOffsets {
 //
 // kPredicated 是编译期的，决定这一页要不要带 active 谓词：
 //   false —— 整页 token 都有效的主循环。循环体里没有分支，ptxas 才会把 K/V payload 与
-//            两个 scale 四条载入排到页首一起发，它们的延迟互相重叠。
+//            两个 scale 的载入排到页首一起发，它们的延迟互相重叠。
 //   true  —— 只有尾页。非活跃 slot 读到的是同一物理页内的未初始化字节（始终在张量界内），
 //            载入寄存器无害，但 E4M3FN 的 NaN 字节不能进 widening 与累加，故在归约之后
 //            按 active 提前返回。
 //
-// 谓词必须只留在尾页：整个页循环都带谓词时，ptxas 会把被谓词覆盖的三条载入沉回分支内部
+// 谓词必须只留在尾页：整个页循环都带谓词时，ptxas 会把被谓词覆盖的载入沉回分支内部
 // （实测 SASS：V 与两个 scale 落在 `@P0 BRA` 之后），每页只剩一路访存并发，多暴露一次
-// 完整访存延迟。剥离后主循环 BSSY/BSYNC 归零，五条 LDG 全在页首发出。
+// 完整访存延迟。剥离后主循环 BSSY/BSYNC 归零，全部 LDG 在页首发出。
 //
 // 组内 XOR-shuffle 归约必须在提前返回之前完成：一个 token 组的 8 个 lane 共享 token_slot，
 // 整组同时活跃或同时不活跃，所以归约本身不会把尾页的 NaN 传给其他组。
-template <typename payload_t, bool kPredicated>
+template <typename HD, typename payload_t, bool kPredicated>
 __device__ __forceinline__ void accumulate_quantized_page(
     const PagedDecodeQuantizedPageOffsets &off, const payload_t *__restrict__ k_cache,
     const payload_t *__restrict__ v_cache, const float *__restrict__ k_scales,
     const float *__restrict__ v_scales, int64_t physical_block, bool active,
-    const float (&q_reg)[kElemsPerThread], float softmax_scale, float &m, float &l,
-    float (&acc)[kElemsPerThread]) {
-    const uint4 k_raw = load_payload16(k_cache + physical_block * off.k_block_stride + off.k_thread_offset);
-    const uint4 v_raw = load_payload16(v_cache + physical_block * off.v_block_stride + off.v_thread_offset);
+    const float (&q_reg)[HD::kElemsPerThread], float softmax_scale, float &m, float &l,
+    float (&acc)[HD::kElemsPerThread]) {
+    constexpr int kVecs = HD::kVecsPerThread;
+    constexpr int kVecStride = kLanesPerToken * kPayloadVecElems;
+    uint4 k_raw[kVecs];
+    uint4 v_raw[kVecs];
+    const payload_t *k_base = k_cache + physical_block * off.k_block_stride + off.k_thread_offset;
+    const payload_t *v_base = v_cache + physical_block * off.v_block_stride + off.v_thread_offset;
+#pragma unroll
+    for (int vec = 0; vec < kVecs; ++vec) {
+        k_raw[vec] = load_payload16(k_base + vec * kVecStride);
+        v_raw[vec] = load_payload16(v_base + vec * kVecStride);
+    }
     // scale 地址在组内一致，由 8 个 lane 读同一地址（一次广播请求）。
     const float k_scale = k_scales[physical_block * off.ks_block_stride + off.ks_thread_offset];
     const float v_scale = v_scales[physical_block * off.vs_block_stride + off.vs_thread_offset];
 
-    const uint32_t k_words[4] = {k_raw.x, k_raw.y, k_raw.z, k_raw.w};
     float partial = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        const float4 k_values = widen_payload4<payload_t>(k_words[w]);
-        partial += q_reg[w * 4 + 0] * k_values.x + q_reg[w * 4 + 1] * k_values.y +
-                   q_reg[w * 4 + 2] * k_values.z + q_reg[w * 4 + 3] * k_values.w;
+    for (int vec = 0; vec < kVecs; ++vec) {
+        const uint32_t k_words[4] = {k_raw[vec].x, k_raw[vec].y, k_raw[vec].z, k_raw[vec].w};
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float4 k_values = widen_payload4<payload_t>(k_words[w]);
+            const int base = vec * kPayloadVecElems + w * 4;
+            partial += q_reg[base + 0] * k_values.x + q_reg[base + 1] * k_values.y +
+                       q_reg[base + 2] * k_values.z + q_reg[base + 3] * k_values.w;
+        }
     }
     // 组内归约：kLanesPerToken=8 只需 3 步；组不跨 warp，所以一条指令里 4 个组各自归约，
     // 掩码恒为全 warp。
@@ -122,19 +159,23 @@ __device__ __forceinline__ void accumulate_quantized_page(
     const float p = __expf(score - new_m);
     l = l * correction + p;
 #pragma unroll
-    for (int i = 0; i < kElemsPerThread; ++i)
+    for (int i = 0; i < HD::kElemsPerThread; ++i)
         acc[i] *= correction;
 
-    const uint32_t v_words[4] = {v_raw.x, v_raw.y, v_raw.z, v_raw.w};
     // V 侧 scale folding：P·(s_v V) = (P·s_v)·V，折叠进概率权重。
     const float weight = p * v_scale;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        const float4 v_values = widen_payload4<payload_t>(v_words[w]);
-        acc[w * 4 + 0] += weight * v_values.x;
-        acc[w * 4 + 1] += weight * v_values.y;
-        acc[w * 4 + 2] += weight * v_values.z;
-        acc[w * 4 + 3] += weight * v_values.w;
+    for (int vec = 0; vec < kVecs; ++vec) {
+        const uint32_t v_words[4] = {v_raw[vec].x, v_raw[vec].y, v_raw[vec].z, v_raw[vec].w};
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float4 v_values = widen_payload4<payload_t>(v_words[w]);
+            const int base = vec * kPayloadVecElems + w * 4;
+            acc[base + 0] += weight * v_values.x;
+            acc[base + 1] += weight * v_values.y;
+            acc[base + 2] += weight * v_values.z;
+            acc[base + 3] += weight * v_values.w;
+        }
     }
 
     m = new_m;
@@ -173,6 +214,7 @@ struct PagedDecodeQuantizedParams {
     int batch;
     int num_q_heads;
     int num_kv_heads;
+    int head_dim;  // 128 或 256，其余在入口拒绝
     float softmax_scale;
     bool is_bf16;
     bool is_fp8;
@@ -224,6 +266,7 @@ struct PagedDecodeQuantizedSplitKParams {
     int batch;
     int num_q_heads;
     int num_kv_heads;
+    int head_dim;  // 同 PagedDecodeQuantizedParams
     int num_splits;
     int kv_per_split;
     float softmax_scale;

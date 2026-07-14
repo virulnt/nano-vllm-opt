@@ -173,7 +173,7 @@ void launch_payload(const at::Tensor &q, const at::Tensor &kc, const at::Tensor 
 ///        cuq 的末元素必须为 total_q，且每个活跃行均须满足 0 < q_len <= k_len。
 /// \param scale softmax scale；该入口既不同步，也不写入输入。
 /// \returns 带有缓存前缀右对齐 causal mask 的 CUDA [total_q,q_heads,head_dim]，dtype 与 q 相同。
-/// \throws head_dim 不是 64 或 128、页大小非法或 Q 未对齐时同步 TORCH_CHECK；device 上的
+/// \throws head_dim 不是 64 / 128 / 256、页大小非法或 Q 未对齐时同步 TORCH_CHECK；device 上的
 ///         prefix sum 或物理 block ID 非法时异步报告 CUDA 错误。
 at::Tensor paged_prefill_quantized_cuda(const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc,
                                         const at::Tensor &ks, const at::Tensor &vs, const at::Tensor &table,

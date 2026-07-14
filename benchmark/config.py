@@ -20,7 +20,8 @@ DEFAULT_BF16_MODEL = str(_HOME_MODELS / "Qwen3.5-4B")
 
 # 量化路径。KV dtype、attention backend 与 block size 在 `myvllm/config.py` 的 Qwen3.5
 # 能力矩阵里是绑死的一组（原精度 KV 必须配 flash_attn 且 block 是 256 的倍数，FP8 KV
-# 必须配 triton），所以「只换 KV dtype」在本引擎上无法发生，路径整体才是可比单位。
+# 可配 triton 或 cuda；本批次固定 cuda），所以「只换 KV dtype」在本引擎上无法发生，
+# 路径整体才是可比单位。
 #
 # 五表固定 `enforce_eager=False`，与生产默认值一致。host 检查点层与 hybrid_swap 的异步传输
 # 在 capture 之外排队，因此能与 graph 共存；Qwen3.5 hybrid decode 只回放精确 batch bucket，
@@ -43,7 +44,7 @@ PATHS: dict[str, dict] = {
     "w8a8_fp8kv": {
         "model_key": "fp8_model",
         "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp8_per_token_head",
-                   "attention_backend": "triton", "kvcache_block_size": 16,
+                   "attention_backend": "cuda", "kvcache_block_size": 16,
                    "operator_backend": "cutlass", "enforce_eager": False,
                    "w8a8_fp8_producer_backend": "cuda",
                    "w8a8_fp8_gemm_backend": "cutlass"},
@@ -68,13 +69,22 @@ FUSION_ARMS: dict[str, dict] = {
     "both_on": {"path": "w8a8_fp8kv", **_FUSION_ON},
 }
 
-# Table A 的量化链：三档都关融合，量的是量化路径本身而不是融合。
+# 容量与 PPL 保留历史的无融合协议；它们的既有结果不因 TPOT 重测而改写。
 # BF16 档不写 `w8a8_producer_fusion`——没有 W8A8 时显式传 False 会被 Config 拒绝。
 QUANT_ARMS: dict[str, dict] = {
     "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "unfused",
                      "enable_prefix_cache": False},
     "w8a8_fp16kv": {"path": "w8a8_fp16kv", **_FUSION_OFF},
     "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_OFF},
+}
+
+# Table A 的 TPOT 使用生产融合栈重测。BF16 没有 producer fusion，但仍开启 GDN
+# frontend；两个 W8A8 档同时开启 GDN frontend 和 producer fusion。
+QUANT_TPOT_ARMS: dict[str, dict] = {
+    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "cuda",
+                     "enable_prefix_cache": False},
+    "w8a8_fp16kv": {"path": "w8a8_fp16kv", **_FUSION_ON},
+    "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_ON},
 }
 
 # Tables 1/2/3 共用的最终 FP8 stack（融合全开）；Table 2/3 在它之上只改自己的目标轴。
@@ -147,16 +157,17 @@ TABLES: dict[str, TableSpec] = {
     ),
     "table2": TableSpec(
         name="table2",
-        arms=("gpu_only", "host_sync", "host_async"),
+        # host_sync 仍在 PREFIX_ARMS 供 correctness 比较 sync/async 恢复路径，但不进入
+        # 性能表；正式研究问题只有「GPU-only vs production async host tier」。
+        arms=("gpu_only", "host_async"),
         baseline_arm="gpu_only",
-        pair_keys=("seed",),
-        value_key="prefill_tokens_executed",
-        statistic="absolute",
-        # host 层会从 KV 预算里扣 staging，这是方案的真实成本，必须允许 gpu_only 与
-        # host 档的实际容量不同，并逐臂披露；但 sync/async 之间必须完全一致。
-        allowed_diff_fields=_HOST_CHECKPOINT_FIELDS | {"num_kvcache_blocks"},
-        min_pairs=3,
-        capacity_equal_arms=(("host_sync", "host_async"),),
+        pair_keys=("scenario", "seed"),
+        value_key="ttft_p95_s",
+        statistic="reduction",
+        # 两臂在 frozen 配置中显式钉同一个 num_kvcache_blocks；因此不能把它列为允许差异，
+        # comparability 必须用 resolved 值逐 (scenario, seed) 验证实际 KV 容量相同。
+        allowed_diff_fields=_HOST_CHECKPOINT_FIELDS,
+        min_pairs=6,
     ),
     "table3": TableSpec(
         name="table3",
@@ -207,9 +218,10 @@ TABLES: dict[str, TableSpec] = {
 }
 
 
-# Table 2 的三档：只改 GDN 检查点的 capture/restore 机制，不改 workload、KV 池或执行后端。
-# host 层的字节预算由冻结配置给出（`engine_overrides`），不写死在臂里；但 `gpu_only`
-# 的 0 必须由臂自己声明，否则表级默认会把这一档也开成 host 层。
+# Table 2 的三档共享在此，避免 correctness 与性能入口各自维护一份 host 配置。
+# 性能表只取 gpu_only/host_async；host_sync 保留给 correctness 的 sync↔async 逐 token
+# 对照。host 层字节预算由 frozen `engine_overrides` 给出；gpu_only 的 0 必须由臂自己
+# 声明，否则表级默认会把这一档也开成 host 层。
 PREFIX_ARMS: dict[str, dict] = {
     "gpu_only": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": False,
                  "hybrid_state_host_bytes": 0},
@@ -232,12 +244,13 @@ PREEMPTION_ARMS: dict[str, dict] = {
                     "preemption_recovery": "hybrid_swap"},
 }
 
-# 表 → 臂定义。汇总侧的 TABLES 决定怎么算，这里决定怎么跑，两者的臂名必须一致。
+# 表 → 可执行臂定义。常规性能表的 TABLES.arms 是其子集；唯一例外是 Table 2 的
+# host_sync，只供 correctness 做 sync↔async 数值对照，不进入正式性能 cell。
 ARM_TABLES: dict[str, dict[str, dict]] = {
     "table1": FUSION_ARMS,
     "table2": PREFIX_ARMS,
     "table3": PREEMPTION_ARMS,
-    "tableA_tpot": QUANT_ARMS,
+    "tableA_tpot": QUANT_TPOT_ARMS,
     "tableA_capacity": QUANT_ARMS,
     "tableA_ppl": QUANT_ARMS,
 }

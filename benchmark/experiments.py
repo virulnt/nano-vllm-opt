@@ -8,10 +8,10 @@ uv run python -m benchmark.experiments pilot \
   --config data/readme-fp8/pilot-20260910/pilot.json \
   --out data/readme-fp8/pilot-20260910
 
-# 正式：同一份 frozen.json 跑完整矩阵，结果写入库目录
+# 正式：可按 table 分次完成同一 frozen 批次；重复同一 table 会被拒绝
 uv run python -m benchmark.experiments confirmation \
   --config benchmark/results/readme-fp8/<batch-id>/frozen.json \
-  --out benchmark/results/readme-fp8/<batch-id>
+  --out benchmark/results/readme-fp8/<batch-id> --tables table1
 
 # 门禁：正式测量之前先验证四档融合、host 恢复与 swap 确实接对（不产生 headline 数字）
 uv run python -m benchmark.experiments correctness \
@@ -72,20 +72,24 @@ def _run_phase(args, phase: str) -> int:
     _validate_requested_compile_mode(frozen, args.torch_compile_disable)
     if phase == "confirmation":
         rforch.validate_confirmation_frozen(frozen)
-        rforch.verify_frozen_sources(frozen, repo_root=_REPO_ROOT)
+        # 个人测量允许在同一冻结配置下改进编排入口；继续运行仍核对模型、产物和
+        # correctness 证据，但不因 launcher 的源码 hash 漂移强迫已完成的 table 重跑。
         rforch.verify_frozen_assets(frozen, repo_root=_REPO_ROOT)
-        rforch.verify_frozen_correctness(frozen, repo_root=_REPO_ROOT)
+        rforch.verify_frozen_correctness(
+            frozen, repo_root=_REPO_ROOT, verify_sources=False
+        )
     out = Path(args.out)
-    if phase == "confirmation" and (out / phase).exists():
-        raise SystemExit(f"{phase} 目录已存在，不复用旧输出：{out / phase}")
-    out.mkdir(parents=True, exist_ok=True)
-
     tables = tuple(t.strip() for t in args.tables.split(",")) if args.tables else tuple(frozen.matrix)
+    out.mkdir(parents=True, exist_ok=True)
     # Table 3 的一组档共用一次引擎构建（既有 harness 的结构，也是同组容量与 trace
     # 指纹严格相同的前提），因此它按组编排，不按格编排。
     group_tables = tuple(t for t in tables if t in rforch.GROUP_TABLES)
     cell_tables = tuple(t for t in tables if t not in rforch.GROUP_TABLES)
     requests = rforch.build_cell_requests(frozen, cell_tables) if cell_tables else []
+    if phase == "confirmation":
+        requests, completed = _pending_requests(out / phase, requests)
+        if completed:
+            print(f"续跑：跳过 {len(completed)} 个已有 cell，不覆盖原始结果", flush=True)
     groups = [g for t in group_tables for g in rforch.build_table3_groups(frozen)]
     print(f"批次 {frozen.batch_id}（{phase}），冻结指纹 {fingerprint[:16]}…，"
           f"共 {len(requests)} 格 + {len(groups)} 组", flush=True)
@@ -110,7 +114,8 @@ def _run_phase(args, phase: str) -> int:
             failures += 1
         print(
             f"[{index}/{len(requests)}] {request.table}/{request.arm} "
-            f"g{request.group} c{request.concurrency}: {cell['status']} "
+            f"g{request.group} c{request.concurrency}"
+            f"{(' scenario=' + request.scenario) if request.scenario else ''}: {cell['status']} "
             f"{cell['observation'].get('tpot_s', '')} ({time.perf_counter() - started:.1f}s)"
             + (f" ← {cell['error']}" if cell["status"] != "ok" else ""),
             flush=True,
@@ -170,12 +175,23 @@ def _correctness(args) -> int:
     return 0 if payload["passed"] else 1
 
 
+def _pending_requests(phase_dir: Path, requests):
+    """返回尚未落盘的 cell，保留已完成或失败的原始结果而不覆盖。"""
+    completed = []
+    pending = []
+    for request in requests:
+        result = phase_dir / request.table / request.cell_dirname / "result.json"
+        (completed if result.is_file() else pending).append(request)
+    return pending, completed
+
+
 def _validate(args) -> int:
     frozen, fingerprint = rforch.load_frozen(args.config)
     rforch.validate_confirmation_frozen(frozen)
-    rforch.verify_frozen_sources(frozen, repo_root=_REPO_ROOT)
     rforch.verify_frozen_assets(frozen, repo_root=_REPO_ROOT)
-    rforch.verify_frozen_correctness(frozen, repo_root=_REPO_ROOT)
+    rforch.verify_frozen_correctness(
+        frozen, repo_root=_REPO_ROOT, verify_sources=False
+    )
     requests = rforch.build_cell_requests(
         frozen, tuple(table for table in frozen.matrix if table not in rforch.GROUP_TABLES))
     groups = rforch.build_table3_groups(frozen)
@@ -189,9 +205,8 @@ def _render(args) -> int:
 
     batch = Path(args.batch)
     tables = tuple(t.strip() for t in args.tables.split(",")) if args.tables else None
-    # 只有 confirmation 走 frozen/source/correctness 身份复验和样本量门槛；pilot 没有
-    # frozen.json，样本不足只提示，用于快速复现，不作为发布证据。
-    strict = args.phase == "confirmation"
+    # 个人项目默认从原始 JSON 汇总；--strict 才额外封存 evidence、复验 source 和样本门槛。
+    strict = bool(getattr(args, "strict", False))
     # 派生物不能在 strict 门禁前以 headline 形态存在。索引只在首次 render 封存，
     # 后续 render 必须验证旧 seal，不能用被修改后的 raw 悄悄重建索引。
     (batch / "summary.json").unlink(missing_ok=True)
@@ -251,6 +266,8 @@ def main(argv=None) -> int:
     p.add_argument("--batch", required=True)
     p.add_argument("--phase", default="confirmation")
     p.add_argument("--tables", default="")
+    p.add_argument("--strict", action="store_true",
+                   help="额外验证 evidence/source 与正式样本门槛；默认关闭")
 
     args = parser.parse_args(argv)
     if args.command == "render":

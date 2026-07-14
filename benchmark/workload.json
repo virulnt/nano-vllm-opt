@@ -1,7 +1,7 @@
 {
   "batch_id": "readme-quick",
   "metadata": {
-    "note": "README 四张表的最小复现：每表 1 组、表 2 单 seed 跑 120 s、困惑度只取前 20000 token。正式批次为表 1/3/TPOT 5 组、容量 3 次、表 2 3 seed × 667 s、困惑度全量 297,192 token。"
+    "note": "README 四张表的最小复现：每表 1 组、表 2 两场景各 1 seed 跑 120 s、困惑度只取前 20000 token。正式批次为表 1/3/TPOT 5 组、容量 3 次、表 2 两场景 × 两臂 × 3 seed × 360 s、困惑度全量 297,192 token。"
   },
   "models": {
     "fp8_model": "~/huggingface/Qwen3.5-4B-W8A8-FP8",
@@ -16,17 +16,21 @@
       "groups": 1,
       "seeds": [20260911],
       "concurrency": [1, 8],
-      "engine_overrides": {"gpu_memory_utilization": 0.85}
+      "engine_overrides": {"gpu_memory_utilization": 0.90}
     },
     "table2": {
       "groups": 1,
-      "seeds": [20260911],
+      "seeds": [20260913],
+      "scenarios": {
+        "fits_gpu": {"revisit_docs": 1},
+        "exceeds_gpu": {"revisit_docs": 6}
+      },
       "workload": {
         "prompt_tokens": 2304,
-        "output_tokens": 256,
-        "revisit_docs": 6,
+        "output_tokens": 128,
+        "revisit_pattern": "random",
         "revisit_prefix_tokens": 2048,
-        "offered_rate_req_s": 0.5,
+        "offered_rate_req_s": 1.0,
         "warmup_duration_s": 10.0,
         "measurement_duration_s": 120.0,
         "drain_timeout_s": 120.0,
@@ -38,9 +42,10 @@
         "max_num_seqs": 16
       },
       "engine_overrides": {
-        "gpu_memory_utilization": 0.85,
+        "gpu_memory_utilization": 0.90,
+        "num_kvcache_blocks": 13004,
         "hybrid_state_cache_interval": 512,
-        "hybrid_state_cache_slots": 2,
+        "hybrid_state_cache_slots": 8,
         "hybrid_state_host_bytes": 2147483648,
         "hybrid_state_host_staging_slots": 2
       }
@@ -55,7 +60,7 @@
         "max_num_batched_tokens": 4096,
         "warmup_passes": 1
       },
-      "engine_overrides": {"gpu_memory_utilization": 0.85},
+      "engine_overrides": {"gpu_memory_utilization": 0.90},
       "engine_overrides_by_arm": {
         "hybrid_swap": {"hybrid_swap_host_bytes": 2147483648}
       }
@@ -64,7 +69,7 @@
       "groups": 1,
       "seeds": [20260911],
       "concurrency": [1, 8],
-      "engine_overrides": {"gpu_memory_utilization": 0.85}
+      "engine_overrides": {"gpu_memory_utilization": 0.90}
     },
     "tableA_capacity": {
       "groups": 1,
@@ -72,7 +77,7 @@
       "concurrency": [1],
       "workload": {"mode": "capacity"},
       "engine_overrides": {
-        "gpu_memory_utilization": 0.92,
+        "gpu_memory_utilization": 0.90,
         "max_model_len": 8192,
         "max_num_batched_tokens": 4096,
         "max_num_seqs": 8
@@ -94,7 +99,7 @@
         "max_corpus_tokens": 20000
       },
       "engine_overrides": {
-        "gpu_memory_utilization": 0.8,
+        "gpu_memory_utilization": 0.90,
         "enable_prefix_cache": false
       }
     }

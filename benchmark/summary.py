@@ -514,102 +514,184 @@ def _table2_request_slo(request: dict, workload: dict) -> bool:
 
 def _summarize_table2(cells: list[dict], blockers: list[str],
                       sample_gate: list[str] | None = None) -> dict:
+    """按 scenario × arm 合并 Table 2 的逐请求 cohort，绝不把 S1/S2 混入同一池。"""
     from tests.benchmarks.serving_metrics import quantile, wilson_interval
 
     gate = blockers if sample_gate is None else sample_gate
-
     table = "table2"
     spec = TABLES[table]
     entry, rows = _base_entry(cells, table, blockers)
-    for arm in spec.arms:
-        arm_rows = [row for row in rows if row.get("arm") == arm and row.get("status") == "ok"]
-        seeds = [row.get("seed") for row in arm_rows]
-        if len(seeds) != len(set(seeds)):
-            blockers.append(f"table2/{arm} 出现重复 seed：{seeds}")
-        requests = []
-        # 只累计真正进入 cohort 的 seed 的测量时长，作为达标吞吐的分母。
-        measurement_s = 0.0
-        for row in arm_rows:
-            observation = row.get("observation", {})
-            cohort = observation.get("cohort")
-            expected = observation.get("cohort_requests")
-            if not isinstance(cohort, list) or len(cohort) != expected:
-                blockers.append(
-                    f"table2/{arm}/seed={row.get('seed')} 的逐请求 cohort 不完整："
-                    f"期望 {expected}，实际 {None if not isinstance(cohort, list) else len(cohort)}"
+    entry["scenarios"] = {}
+    scenarios = sorted({str(row.get("scenario", "")) for row in rows})
+
+    for scenario in scenarios:
+        scenario_rows = [row for row in rows if str(row.get("scenario", "")) == scenario]
+        label = scenario or "default"
+        scenario_entry: dict[str, Any] = {"arms": {}, "paired_per_seed": []}
+        for arm in spec.arms:
+            arm_rows = [row for row in scenario_rows
+                        if row.get("arm") == arm and row.get("status") == "ok"]
+            seeds = [row.get("seed") for row in arm_rows]
+            if len(seeds) != len(set(seeds)):
+                blockers.append(f"table2/{label}/{arm} 出现重复 seed：{seeds}")
+            requests: list[dict] = []
+            per_seed: list[dict[str, Any]] = []
+            measurement_s = 0.0
+            for row in arm_rows:
+                observation = row.get("observation", {})
+                cohort = observation.get("cohort")
+                expected = observation.get("cohort_requests")
+                seed = row.get("seed")
+                if not isinstance(cohort, list) or len(cohort) != expected:
+                    blockers.append(
+                        f"table2/{label}/{arm}/seed={seed} 的逐请求 cohort 不完整："
+                        f"期望 {expected}，实际 {None if not isinstance(cohort, list) else len(cohort)}"
+                    )
+                    continue
+                measurement_s += float(row.get("workload", {}).get("measurement_duration_s", 0.0))
+                if len(cohort) < 100:
+                    gate.append(f"table2/{label}/{arm}/seed={seed} 仅 {len(cohort)} 请求，门槛 100")
+                request_ids = [request.get("request_id") for request in cohort]
+                if len(request_ids) != len(set(request_ids)) or any(value is None for value in request_ids):
+                    blockers.append(f"table2/{label}/{arm}/seed={seed} 的 request_id 缺失或重复")
+                recomputed_slo = [_table2_request_slo(request, row.get("workload", {}))
+                                  for request in cohort]
+                mismatches = [index for index, (request, actual) in enumerate(
+                    zip(cohort, recomputed_slo)
+                ) if request.get("slo_ok") is not actual]
+                if mismatches:
+                    blockers.append(
+                        f"table2/{label}/{arm}/seed={seed} 的逐请求 SLO/timeout 状态不一致："
+                        f"{mismatches[:10]}"
+                    )
+                prefill_values = [request.get("executed_prefill_tokens") for request in cohort]
+                if not all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                           for value in prefill_values):
+                    blockers.append(f"table2/{label}/{arm}/seed={seed} 的 cohort prefill 账含缺失或负值")
+                else:
+                    total = sum(prefill_values)
+                    if observation.get("executed_prefill_tokens_total") != total:
+                        blockers.append(f"table2/{label}/{arm}/seed={seed} 的 cohort prefill 总量不一致")
+                    reported_mean = observation.get("prefill_tokens_executed")
+                    if not isinstance(reported_mean, (int, float)) or not math.isclose(
+                            float(reported_mean), total / len(cohort), rel_tol=1e-12):
+                        blockers.append(f"table2/{label}/{arm}/seed={seed} 的 cohort prefill 均值不一致")
+                actual_slo = sum(recomputed_slo)
+                if observation.get("slo_ok") != actual_slo or observation.get("slo_total") != len(cohort):
+                    blockers.append(f"table2/{label}/{arm}/seed={seed} 的 SLO 汇总与逐请求状态不一致")
+                if observation.get("prefill_accounting_mismatches") != 0:
+                    blockers.append(f"table2/{label}/{arm}/seed={seed} 的 prefill 总账不一致")
+                for counter in ("preemptions", "swap_preemptions"):
+                    if observation.get(counter) != 0:
+                        blockers.append(
+                            f"table2/{label}/{arm}/seed={seed} 的 measurement {counter} "
+                            f"必须为 0，实际 {observation.get(counter)!r}"
+                        )
+                requests.extend({**request, "slo_ok": actual}
+                                for request, actual in zip(cohort, recomputed_slo))
+                allocation = observation.get("hybrid_state_allocation", {})
+                checkpoint_slots = allocation.get("checkpoint_slots", 0) \
+                    if isinstance(allocation, dict) else 0
+                checkpoint_bytes = allocation.get("checkpoint_bytes", 0) \
+                    if isinstance(allocation, dict) else 0
+                checkpoint_state_bytes = (
+                    checkpoint_bytes // checkpoint_slots
+                    if isinstance(checkpoint_slots, int) and checkpoint_slots > 0
+                    and isinstance(checkpoint_bytes, int) and checkpoint_bytes % checkpoint_slots == 0
+                    else 0
                 )
+                host_measurement = observation.get("host_checkpoint_windows") or {}
+                host_measurement = host_measurement.get("measurement", {}) \
+                    if isinstance(host_measurement, dict) else {}
+                per_seed.append({
+                    "seed": seed, "requests": len(cohort),
+                    "ttft_p95_s": _measurement(row, spec.value_key),
+                    "preemptions": observation.get("preemptions"),
+                    "swap_preemptions": observation.get("swap_preemptions"),
+                    "gpu_checkpoint_windows": observation.get("gpu_checkpoint_windows"),
+                    "host_checkpoint_windows": observation.get("host_checkpoint_windows"),
+                    "gpu_checkpoint_seed_delta": observation.get("gpu_checkpoint_seed_delta"),
+                    "host_checkpoint_seed_delta": observation.get("host_checkpoint_seed_delta"),
+                    "checkpoint_state_bytes": checkpoint_state_bytes,
+                    "host_d2h_measurement_bytes": int(host_measurement.get("published", 0) or 0)
+                    * checkpoint_state_bytes,
+                    "host_h2d_measurement_bytes": int(host_measurement.get("completed", 0) or 0)
+                    * checkpoint_state_bytes,
+                })
+            if len(requests) < 1000:
+                gate.append(f"table2/{label}/{arm} 聚合仅 {len(requests)} 请求，门槛 1000")
+            if not requests:
                 continue
-            measurement_s += float(row.get("workload", {}).get("measurement_duration_s", 0.0))
-            if len(cohort) < 100:
-                gate.append(f"table2/{arm}/seed={row.get('seed')} 仅 {len(cohort)} 请求，门槛 100")
-            request_ids = [request.get("request_id") for request in cohort]
-            if len(request_ids) != len(set(request_ids)) or any(value is None for value in request_ids):
-                blockers.append(f"table2/{arm}/seed={row.get('seed')} 的 request_id 缺失或重复")
-            recomputed_slo = [_table2_request_slo(request, row.get("workload", {}))
-                              for request in cohort]
-            mismatches = [index for index, (request, actual) in enumerate(zip(cohort, recomputed_slo))
-                          if request.get("slo_ok") is not actual]
-            if mismatches:
+            prefill = [request.get("executed_prefill_tokens") for request in requests]
+            if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in prefill):
+                blockers.append(f"table2/{label}/{arm} 的逐请求 prefill 账含缺失或负值")
+                continue
+            ttft = [float(request["ttft_s"]) for request in requests
+                    if isinstance(request.get("ttft_s"), (int, float))
+                    and not isinstance(request.get("ttft_s"), bool)
+                    and math.isfinite(float(request["ttft_s"]))]
+            tpot = [float(request["request_tpot_s"]) for request in requests
+                    if isinstance(request.get("request_tpot_s"), (int, float))
+                    and not isinstance(request.get("request_tpot_s"), bool)
+                    and math.isfinite(float(request["request_tpot_s"]))]
+            if len(ttft) != len(requests) or len(tpot) != len(requests):
+                blockers.append(f"table2/{label}/{arm} 的 TTFT/TPOT 含缺失或非有限样本")
+            slo_ok = sum(request.get("slo_ok") is True for request in requests)
+            ci_low, ci_high = wilson_interval(slo_ok, len(requests))
+            timed_out = sum(request.get("timed_out") is True for request in requests)
+            incomplete = sum(request.get("completed") is not True for request in requests)
+            if timed_out or incomplete:
                 blockers.append(
-                    f"table2/{arm}/seed={row.get('seed')} 的逐请求 SLO/timeout 状态不一致："
-                    f"{mismatches[:10]}"
+                    f"table2/{label}/{arm} measurement 含超时/未完成：{timed_out}/{incomplete}"
                 )
-            prefill_values = [request.get("executed_prefill_tokens") for request in cohort]
-            if all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
-                   for value in prefill_values):
-                total = sum(prefill_values)
-                if observation.get("executed_prefill_tokens_total") != total:
-                    blockers.append(f"table2/{arm}/seed={row.get('seed')} 的 cohort prefill 总量不一致")
-                reported_mean = observation.get("prefill_tokens_executed")
-                if not isinstance(reported_mean, (int, float)) \
-                        or not math.isclose(float(reported_mean), total / len(cohort), rel_tol=1e-12):
-                    blockers.append(f"table2/{arm}/seed={row.get('seed')} 的 cohort prefill 均值不一致")
-            actual_slo = sum(recomputed_slo)
-            if observation.get("slo_ok") != actual_slo or observation.get("slo_total") != len(cohort):
-                blockers.append(f"table2/{arm}/seed={row.get('seed')} 的 SLO 汇总与逐请求状态不一致")
-            requests.extend({**request, "slo_ok": actual}
-                            for request, actual in zip(cohort, recomputed_slo))
-            if observation.get("prefill_accounting_mismatches") != 0:
-                blockers.append(f"table2/{arm}/seed={row.get('seed')} 的 prefill 总账不一致")
-        if len(arm_rows) < spec.min_pairs:
-            gate.append(f"table2/{arm} 仅 {len(arm_rows)} seeds，门槛 {spec.min_pairs}")
-        if len(requests) < 1000:
-            gate.append(f"table2/{arm} 聚合仅 {len(requests)} 请求，门槛 1000")
-        if not requests:
-            continue
-        prefill = [request.get("executed_prefill_tokens") for request in requests]
-        if any(not isinstance(value, int) or value < 0 for value in prefill):
-            blockers.append(f"table2/{arm} 的逐请求 prefill 账含缺失或负值")
-            continue
-        ttft = [float(request["ttft_s"]) for request in requests
-                if isinstance(request.get("ttft_s"), (int, float))
-                and not isinstance(request.get("ttft_s"), bool)
-                and math.isfinite(float(request["ttft_s"]))]
-        tpot = [float(request["request_tpot_s"]) for request in requests
-                if isinstance(request.get("request_tpot_s"), (int, float))
-                and not isinstance(request.get("request_tpot_s"), bool)
-                and math.isfinite(float(request["request_tpot_s"]))]
-        slo_ok = sum(request.get("slo_ok") is True for request in requests)
-        ci_low, ci_high = wilson_interval(slo_ok, len(requests))
-        timed_out = sum(request.get("timed_out") is True for request in requests)
-        incomplete = sum(request.get("completed") is not True for request in requests)
-        # 达标吞吐 = 达标请求数 / 各 seed 测量时长之和；cohort 已含 timeout 与未完成请求，
-        # 它们计为未达标留在分母，因此这里不需要再单独剔除。
-        if measurement_s <= 0:
-            blockers.append(f"table2/{arm} 缺少 measurement_duration_s，无法计算达标吞吐")
-        entry["arms"][arm] = {
-            "seeds": seeds, "requests": len(requests),
-            "timed_out": timed_out, "incomplete": incomplete,
-            "measurement_duration_s": measurement_s,
-            "goodput_req_s": slo_ok / measurement_s if measurement_s > 0 else None,
-            "prefill_tokens_per_request": sum(prefill) / len(requests),
-            "ttft_p50_s": quantile(ttft, 50), "ttft_p99_s": quantile(ttft, 99),
-            "request_tpot_p50_s": quantile(tpot, 50),
-            "request_tpot_p99_s": quantile(tpot, 99),
-            "slo_ok": slo_ok, "slo_total": len(requests),
-            "slo_attainment": slo_ok / len(requests),
-            "slo_ci_low": ci_low, "slo_ci_high": ci_high,
-        }
+            if measurement_s <= 0:
+                blockers.append(f"table2/{label}/{arm} 缺少 measurement_duration_s，无法计算达标吞吐")
+            scenario_entry["arms"][arm] = {
+                "seeds": seeds, "per_seed": sorted(per_seed, key=lambda item: item["seed"]),
+                "requests": len(requests), "timed_out": timed_out, "incomplete": incomplete,
+                "measurement_duration_s": measurement_s,
+                "goodput_req_s": slo_ok / measurement_s if measurement_s > 0 else None,
+                "prefill_tokens_per_request": sum(prefill) / len(requests),
+                "ttft_p50_s": quantile(ttft, 50), "ttft_p95_s": quantile(ttft, 95),
+                "ttft_p99_s": quantile(ttft, 99),
+                "request_tpot_p50_s": quantile(tpot, 50),
+                "request_tpot_p99_s": quantile(tpot, 99),
+                "slo_ok": slo_ok, "slo_total": len(requests),
+                "slo_attainment": slo_ok / len(requests),
+                "slo_ci_low": ci_low, "slo_ci_high": ci_high,
+            }
+        if all(arm in scenario_entry["arms"] for arm in spec.arms):
+            try:
+                paired = paired_median_reduction(
+                    scenario_rows, table=table, baseline_arm=spec.baseline_arm,
+                    arm="host_async", value_key=spec.value_key,
+                )
+                scenario_entry["paired"] = paired
+                if paired["n_pairs"] < 3:
+                    gate.append(f"table2/{label}/host_async 仅 {paired['n_pairs']} 对，门槛 3")
+                baseline = {item["seed"]: item for item in scenario_entry["arms"]["gpu_only"]["per_seed"]}
+                treatment = {item["seed"]: item for item in scenario_entry["arms"]["host_async"]["per_seed"]}
+                for seed in sorted(set(baseline) & set(treatment)):
+                    base_p95 = baseline[seed]["ttft_p95_s"]
+                    host_p95 = treatment[seed]["ttft_p95_s"]
+                    scenario_entry["paired_per_seed"].append({
+                        "seed": seed, "gpu_only_ttft_p95_s": base_p95,
+                        "host_async_ttft_p95_s": host_p95,
+                        "reduction_pct": (base_p95 - host_p95) / base_p95 * 100.0,
+                    })
+            except SummaryError as exc:
+                blockers.append(f"table2/{label}/host_async 配对失败：{exc}")
+        entry["scenarios"][scenario] = scenario_entry
+    try:
+        paired_all = paired_median_reduction(
+            rows, table=table, baseline_arm=spec.baseline_arm, arm="host_async",
+            value_key=spec.value_key,
+        )
+        entry["paired_all_scenarios"] = paired_all
+        if paired_all["n_pairs"] < spec.min_pairs:
+            gate.append(f"table2/host_async 仅 {paired_all['n_pairs']} 对，门槛 {spec.min_pairs}")
+    except SummaryError as exc:
+        blockers.append(f"table2/host_async 全场景配对失败：{exc}")
     return entry
 
 
@@ -728,20 +810,25 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"GPU util={t1.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
          f"KV blocks={blocks('table1')}"],
         ["Table 2 protocol",
-         f"{t2w.get('revisit_docs')} docs; shared prefix={t2w.get('revisit_prefix_tokens')}; "
+         f"scenarios=" + ", ".join(
+             f"{name}: {spec.get('revisit_docs')} docs"
+             for name, spec in t2.get("scenarios", {}).items()
+         ) + f"; shared prefix={t2w.get('revisit_prefix_tokens')}; "
          f"{t2w.get('prompt_tokens')} / {t2w.get('output_tokens')} tokens; "
-         f"Poisson {t2w.get('offered_rate_req_s')} req/s; warmup/measure/drain="
-         f"{int(t2w.get('warmup_duration_s', 0))}/{int(t2w.get('measurement_duration_s', 0))}/"
-         f"{int(t2w.get('drain_timeout_s', 0))} s × {t2.get('groups')} seeds; "
-         f"SLO TTFT/TPOT={t2w.get('slo_ttft_ms')}/{t2w.get('slo_tpot_ms')} ms; "
-         f"max_len/batched/seqs={t2w.get('max_model_len')}/{t2w.get('max_num_batched_tokens')}/"
-         f"{t2w.get('max_num_seqs')}; GPU util="
+         f"revisit={t2w.get('revisit_pattern')}; Poisson {t2w.get('offered_rate_req_s')} req/s; "
+         f"warmup/measure/drain={int(t2w.get('warmup_duration_s', 0))}/"
+         f"{int(t2w.get('measurement_duration_s', 0))}/{int(t2w.get('drain_timeout_s', 0))} s × "
+         f"{t2.get('groups')} seeds; SLO TTFT/TPOT={t2w.get('slo_ttft_ms')}/"
+         f"{t2w.get('slo_tpot_ms')} ms; max_len/batched/seqs={t2w.get('max_model_len')}/"
+         f"{t2w.get('max_num_batched_tokens')}/{t2w.get('max_num_seqs')}; GPU util="
          f"{t2.get('engine_overrides', {}).get('gpu_memory_utilization')}; cache interval/slots="
          f"{t2.get('engine_overrides', {}).get('hybrid_state_cache_interval')}/"
-         f"{t2.get('engine_overrides', {}).get('hybrid_state_cache_slots')}; "
-         f"host={t2.get('engine_overrides', {}).get('hybrid_state_host_bytes', 0) / 2**30:.0f} GiB; "
-         f"staging={t2.get('engine_overrides', {}).get('hybrid_state_host_staging_slots')}; "
-         f"KV blocks GPU/host={blocks('table2', 'gpu_only')}/{blocks('table2', 'host_sync')}"],
+         f"{t2.get('engine_overrides', {}).get('hybrid_state_cache_slots')}; host="
+         f"{t2.get('engine_overrides', {}).get('hybrid_state_host_bytes', 0) / 2**30:.0f} GiB; "
+         f"staging={t2.get('engine_overrides', {}).get('hybrid_state_host_staging_slots')} "
+         f"(额外 HBM 见 Actual 行); KV blocks 钉死="
+         f"{t2.get('engine_overrides', {}).get('num_kvcache_blocks')}，resolved GPU/host="
+         f"{blocks('table2', 'gpu_only')}/{blocks('table2', 'host_async')}"],
         ["Table 3 protocol",
          f"2 deterministic requests (prompt seed 20260908), "
          f"{t3w.get('context')} / {t3w.get('decode_tokens')} tokens; "
@@ -791,8 +878,9 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
 
 
 def _cell_label(cell: dict) -> str:
+    scenario = f" scenario={cell.get('scenario')}" if cell.get("scenario") else ""
     return (f"{cell.get('table')}/{cell.get('arm')} group={cell.get('group')} "
-            f"concurrency={cell.get('concurrency')}")
+            f"concurrency={cell.get('concurrency')}{scenario}")
 
 
 def _worker_directory(batch_dir: Path, cell: dict) -> Path:
@@ -848,7 +936,8 @@ def _validate_correctness_evidence(batch_dir: Path, frozen: dict) -> list[str]:
     return errors
 
 
-def _validate_expected_cells(frozen: dict, cells: list[dict]) -> list[str]:
+def _validate_expected_cells(frozen: dict, cells: list[dict],
+                             tables: Sequence[str] | None = None) -> list[str]:
     from benchmark.orchestrator import (
         GROUP_TABLES, FrozenBatch, build_cell_requests, build_table3_groups,
     )
@@ -858,20 +947,26 @@ def _validate_expected_cells(frozen: dict, cells: list[dict]) -> list[str]:
         workload=frozen["workload"], matrix=frozen["matrix"],
         metadata=frozen.get("metadata", {}),
     )
-    cell_tables = tuple(table for table in frozen_batch.matrix if table not in GROUP_TABLES)
+    selected_tables = set(tables) if tables is not None else set(frozen_batch.matrix)
+    unknown = selected_tables - set(frozen_batch.matrix)
+    if unknown:
+        return [f"strict render 请求的表不在 frozen matrix：{sorted(unknown)}"]
+    cell_tables = tuple(table for table in frozen_batch.matrix
+                        if table in selected_tables and table not in GROUP_TABLES)
     expected = {
-        (request.table, request.arm, request.group, request.concurrency, request.seed)
+        (request.table, request.arm, request.group, request.concurrency, request.seed,
+         request.scenario)
         for request in build_cell_requests(frozen_batch, cell_tables)
     }
-    if "table3" in frozen_batch.matrix:
+    if "table3" in selected_tables:
         for group in build_table3_groups(frozen_batch):
             expected.update({
-                ("table3", arm, group.group, 0, group.seed)
+                ("table3", arm, group.group, 0, group.seed, "")
                 for arm in ("no_preempt", "recompute", "sync_swap", "hybrid_swap")
             })
     actual_list = [
         (cell.get("table"), cell.get("arm"), cell.get("group"),
-         cell.get("concurrency"), cell.get("seed"))
+         cell.get("concurrency"), cell.get("seed"), cell.get("scenario", ""))
         for cell in cells
     ]
     actual = set(actual_list)
@@ -954,9 +1049,10 @@ def _validate_table2_session(raw_cell: dict, expected_request) -> None:
 
 
 def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
-                             cells: list[dict]) -> list[str]:
-    """复验 frozen/source/correctness/raw/log 身份；最终 render 才启用。"""
-    errors = _validate_expected_cells(frozen, cells)
+                             cells: list[dict], tables: Sequence[str] | None = None) -> list[str]:
+    """复验 frozen/source/correctness/raw/log 身份；可按本次 strict render 的表 scope 校验。"""
+    selected_tables = set(tables) if tables is not None else set(frozen.get("matrix", {}))
+    errors = _validate_expected_cells(frozen, cells, tables=tables)
     try:
         from benchmark.evidence import validate_evidence_index
 
@@ -1005,7 +1101,8 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
             workload=frozen["workload"], matrix=frozen["matrix"], metadata=metadata,
         )
         expected_requests = {
-            (request.table, request.arm, request.group, request.concurrency, request.seed): request
+            (request.table, request.arm, request.group, request.concurrency, request.seed,
+             request.scenario): request
             for request in build_cell_requests(frozen_batch, ("table2",))
         }
     except (KeyError, TypeError, ValueError, RuntimeError) as exc:
@@ -1069,7 +1166,7 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
 
                     raw_cell = reconstruct_split(split_path)["cell"]
                     identity = (cell["table"], cell["arm"], cell["group"],
-                                cell["concurrency"], cell["seed"])
+                                cell["concurrency"], cell["seed"], cell.get("scenario", ""))
                     expected_request = expected_requests[identity]
                     _validate_table2_session(raw_cell, expected_request)
                     raw_observation = _table2_observation(raw_cell, expected_request.workload)
@@ -1092,8 +1189,10 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
                     errors.append(f"{label} raw split 不能重建/对账：{exc}")
 
     # Table 3 最终门禁从两次 worker 的 raw result 重跑 validator，不信 compact
-    # observation 中历史写入的 trace_validated 布尔值。
-    try:
+    # observation 中历史写入的 trace_validated 布尔值。partial confirmation 未选择
+    # Table 3 时不要求它的原始结果已存在。
+    if "table3" in selected_tables:
+      try:
         from benchmark.orchestrator import (
             FrozenBatch, _output_fingerprints, _table3_observation,
             _validate_table3_harness_group, build_table3_groups,
@@ -1130,7 +1229,7 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
                     errors.append(
                         f"table3/{arm} group={group.group} 的 raw trace 与 compact observation 不一致"
                     )
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+      except (OSError, ValueError, KeyError, RuntimeError) as exc:
         errors.append(f"Table 3 raw trace 最终复验失败：{exc}")
     return errors
 
@@ -1179,7 +1278,8 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
             for path in sorted((batch_dir / "diagnostics").glob("**/result.json"))
         ] if (batch_dir / "diagnostics").is_dir() else []
         blockers.extend(_validate_batch_evidence(
-            batch_dir, frozen, sha256(frozen_raw).hexdigest(), cells + diagnostic_cells
+            batch_dir, frozen, sha256(frozen_raw).hexdigest(), cells + diagnostic_cells,
+            tables=tables,
         ))
     setup = dict(frozen.get("metadata", {}))
     setup["table0_rows"] = _build_table0_rows(frozen, cells)
@@ -1243,21 +1343,77 @@ def render_tables(summary: dict) -> str:
     if "table2" in tables:
         entry, spec = tables["table2"], TABLES["table2"]
         lines += ["### 表 2：混合前缀复用", "",
-                  "| 配置 | 实际预填充 token/请求 | TTFT p50 / p99（ms） | 请求级 TPOT p50 / p99（ms/token） "
-                  "| SLO 达标 / 总请求 [95% 区间] | 超时 / 未完成 | 达标吞吐（请求/秒） |",
-                  "| --- | --- | --- | --- | --- | --- | --- |"]
-        for arm in spec.arms:
-            stat = entry["arms"][arm]
-            goodput = "—" if stat.get("goodput_req_s") is None else f"{stat['goodput_req_s']:.3f}"
-            lines.append(
-                f"| {arm} | {stat['prefill_tokens_per_request']:.1f} | "
-                f"{stat['ttft_p50_s'] * 1000:.1f} / {stat['ttft_p99_s'] * 1000:.1f} | "
-                f"{stat['request_tpot_p50_s'] * 1000:.2f} / {stat['request_tpot_p99_s'] * 1000:.2f} | "
-                f"{stat['slo_ok']} / {stat['slo_total']} "
-                f"[{stat['slo_ci_low'] * 100:.1f}%, {stat['slo_ci_high'] * 100:.1f}%] | "
-                f"{stat['timed_out']} / {stat['incomplete']} | {goodput} |"
-            )
-        lines.append("")
+                  "| 场景 | 配置 | TTFT p50 / p95 / p99（ms） | 实际预填充 token/请求 | "
+                  "请求级 TPOT p50 / p99（ms/token） | SLO 达标 / 总请求 [95% 区间] | "
+                  "超时 / 未完成 | 达标吞吐（请求/秒） |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for scenario, scenario_entry in entry.get("scenarios", {}).items():
+            label = scenario or "default"
+            for arm in spec.arms:
+                stat = scenario_entry["arms"].get(arm)
+                if stat is None:
+                    continue
+                goodput = "—" if stat.get("goodput_req_s") is None else f"{stat['goodput_req_s']:.3f}"
+                lines.append(
+                    f"| {label} | {arm} | {stat['ttft_p50_s'] * 1000:.1f} / "
+                    f"{stat['ttft_p95_s'] * 1000:.1f} / {stat['ttft_p99_s'] * 1000:.1f} | "
+                    f"{stat['prefill_tokens_per_request']:.1f} | "
+                    f"{stat['request_tpot_p50_s'] * 1000:.2f} / "
+                    f"{stat['request_tpot_p99_s'] * 1000:.2f} | {stat['slo_ok']} / "
+                    f"{stat['slo_total']} [{stat['slo_ci_low'] * 100:.1f}%, "
+                    f"{stat['slo_ci_high'] * 100:.1f}%] | {stat['timed_out']} / "
+                    f"{stat['incomplete']} | {goodput} |"
+                )
+        lines += ["", "#### 表 2 附表：同 seed 的 cell p95 与成对变化", "",
+                  "| 场景 | seed | gpu_only p95（ms） | host_async p95（ms） | 成对降幅 |",
+                  "| --- | ---: | ---: | ---: | ---: |"]
+        for scenario, scenario_entry in entry.get("scenarios", {}).items():
+            label = scenario or "default"
+            for pair in scenario_entry.get("paired_per_seed", ()):
+                lines.append(
+                    f"| {label} | {pair['seed']} | {pair['gpu_only_ttft_p95_s'] * 1000:.1f} | "
+                    f"{pair['host_async_ttft_p95_s'] * 1000:.1f} | {pair['reduction_pct']:.2f}% |"
+                )
+            paired = scenario_entry.get("paired")
+            if paired is not None:
+                lines.append(
+                    f"| {label} | pooled paired statistic | — | — | "
+                    f"{paired['reduction_pct']:.2f}%（{paired['n_pairs']} 对的中位数） |"
+                )
+        lines += ["", "#### 表 2 机制统计（仅 measurement 窗口）", "",
+                  "| 场景 | 配置 | GPU 命中 / lookup | GPU published（含 miss 补种） | "
+                  "host restore | host D2H / H2D（MiB） | seed host published / skipped_no_staging |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+
+        def window_total(per_seed, key, counter):
+            return sum(int(((item.get(key) or {}).get("measurement", {}).get(counter, 0)) or 0)
+                       for item in per_seed)
+
+        def seed_total(per_seed, key, counter):
+            return sum(int((item.get(key) or {}).get(counter, 0) or 0) for item in per_seed)
+
+        for scenario, scenario_entry in entry.get("scenarios", {}).items():
+            label = scenario or "default"
+            for arm in spec.arms:
+                stat = scenario_entry["arms"].get(arm)
+                if stat is None:
+                    continue
+                per_seed = stat.get("per_seed", ())
+                gpu_hits = window_total(per_seed, "gpu_checkpoint_windows", "hits")
+                gpu_lookups = window_total(per_seed, "gpu_checkpoint_windows", "lookups")
+                gpu_published = window_total(per_seed, "gpu_checkpoint_windows", "published")
+                host_restores = window_total(per_seed, "host_checkpoint_windows", "completed")
+                d2h = sum(item.get("host_d2h_measurement_bytes", 0) for item in per_seed) / 2**20
+                h2d = sum(item.get("host_h2d_measurement_bytes", 0) for item in per_seed) / 2**20
+                seed_published = seed_total(per_seed, "host_checkpoint_seed_delta", "published")
+                seed_skipped = seed_total(per_seed, "host_checkpoint_seed_delta", "skipped_no_staging")
+                lines.append(
+                    f"| {label} | {arm} | {gpu_hits} / {gpu_lookups} | {gpu_published} | "
+                    f"{host_restores} | {d2h:.1f} / {h2d:.1f} | {seed_published} / {seed_skipped} |"
+                )
+        lines += ["", "> `published` 是该窗口目录计数，包含 KV/checkpoint miss 后的共享前缀补种；"
+                  "它不是“measurement 命中率”的分母，也不能单独解释为 decode 收尾污染。"
+                  "整段 warmup＋measurement＋drain 的 traffic delta 仅保留在原始 cell，不混入本表。", ""]
 
     if "table3" in tables:
         entry, spec = tables["table3"], TABLES["table3"]

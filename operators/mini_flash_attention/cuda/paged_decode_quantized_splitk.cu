@@ -16,7 +16,7 @@ namespace mfa_quant {
 
 namespace {
 
-template <typename scalar_t, typename payload_t>
+template <typename scalar_t, typename payload_t, int kHeadDim>
 __global__ void paged_decode_quantized_splitk_kernel(
     const scalar_t *__restrict__ q, const payload_t *__restrict__ k_cache, const payload_t *__restrict__ v_cache,
     const float *__restrict__ k_scales, const float *__restrict__ v_scales, scalar_t *__restrict__ partial_out,
@@ -27,6 +27,8 @@ __global__ void paged_decode_quantized_splitk_kernel(
     int64_t vs_token_stride, int64_t vs_head_stride, int64_t po_batch_stride, int64_t po_split_stride,
     int64_t po_head_stride, int64_t pl_batch_stride, int64_t pl_split_stride, int64_t block_table_batch_stride,
     int num_q_heads, int num_kv_heads, int kv_per_split, float softmax_scale) {
+    using HD = DecodeHeadDim<kHeadDim>;
+    constexpr int kElemsPerThread = HD::kElemsPerThread;
     const int batch_idx = blockIdx.x;
     const int q_head_idx = blockIdx.y;
     const int split_idx = blockIdx.z;
@@ -42,12 +44,16 @@ __global__ void paged_decode_quantized_splitk_kernel(
     const int split_start = split_idx * kv_per_split;
     const int split_end = min(split_start + kv_per_split, context_len);
 
-    const scalar_t *q_row = q + static_cast<int64_t>(batch_idx) * q_batch_stride +
-                            static_cast<int64_t>(q_head_idx) * q_head_stride + dim_slot * kElemsPerThread;
+    // Q 的段编号与 payload 向量一致（见 DecodeHeadDim::lane_dim_offset）。
+    const scalar_t *q_row =
+        q + static_cast<int64_t>(batch_idx) * q_batch_stride + static_cast<int64_t>(q_head_idx) * q_head_stride;
     float q_reg[kElemsPerThread];
 #pragma unroll
-    for (int i = 0; i < kElemsPerThread; ++i)
-        q_reg[i] = static_cast<float>(q_row[i]);
+    for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
+#pragma unroll
+        for (int i = 0; i < kPayloadVecElems; ++i)
+            q_reg[vec * kPayloadVecElems + i] = static_cast<float>(q_row[HD::lane_dim_offset(vec, dim_slot) + i]);
+    }
 
     float m = -1e38f;
     float l = 0.0f;
@@ -59,7 +65,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
     const int32_t *table_row = block_table + static_cast<int64_t>(batch_idx) * block_table_batch_stride;
 
     // 页内寻址常量：与单核路径同一处理。
-    const int64_t dim_offset = static_cast<int64_t>(dim_slot) * kElemsPerThread;
+    const int64_t dim_offset = HD::lane_dim_offset(0, dim_slot);
     const PagedDecodeQuantizedPageOffsets offsets{
         k_block_stride,
         static_cast<int64_t>(kv_head_idx) * k_head_stride + static_cast<int64_t>(token_slot) * k_token_stride +
@@ -81,12 +87,12 @@ __global__ void paged_decode_quantized_splitk_kernel(
     const int full_end_page = split_end / kBlockSize;
     const bool has_tail = full_end_page >= first_page && split_end > full_end_page * kBlockSize;
     for (int page = first_page; page < full_end_page; ++page) {
-        accumulate_quantized_page<payload_t, /*kPredicated=*/false>(
+        accumulate_quantized_page<HD, payload_t, /*kPredicated=*/false>(
             offsets, k_cache, v_cache, k_scales, v_scales, static_cast<int64_t>(table_row[page]), /*active=*/true,
             q_reg, softmax_scale, m, l, acc);
     }
     if (has_tail) {
-        accumulate_quantized_page<payload_t, /*kPredicated=*/true>(
+        accumulate_quantized_page<HD, payload_t, /*kPredicated=*/true>(
             offsets, k_cache, v_cache, k_scales, v_scales, static_cast<int64_t>(table_row[full_end_page]),
             token_slot < split_end - full_end_page * kBlockSize, q_reg, softmax_scale, m, l, acc);
     }
@@ -120,8 +126,10 @@ __global__ void paged_decode_quantized_splitk_kernel(
     // butterfly 之后 warp 内 4 个 token 组持有同一份状态，只让第一组写出。
     if (lane_id < kLanesPerToken) {
 #pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            smem_acc[warp_id][dim_slot * kElemsPerThread + i] = acc[i];
+        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
+#pragma unroll
+            for (int i = 0; i < kPayloadVecElems; ++i)
+                smem_acc[warp_id][HD::lane_dim_offset(vec, dim_slot) + i] = acc[vec * kPayloadVecElems + i];
         }
     }
     __syncthreads();
@@ -143,8 +151,10 @@ __global__ void paged_decode_quantized_splitk_kernel(
             const float r = __expf(smem_m[w] - final_m);
             final_l += smem_l[w] * r;
 #pragma unroll
-            for (int i = 0; i < kElemsPerThread; ++i) {
-                final_acc[i] += smem_acc[w][dim_slot * kElemsPerThread + i] * r;
+            for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
+#pragma unroll
+                for (int i = 0; i < kPayloadVecElems; ++i)
+                    final_acc[vec * kPayloadVecElems + i] += smem_acc[w][HD::lane_dim_offset(vec, dim_slot) + i] * r;
             }
         }
 
@@ -157,8 +167,11 @@ __global__ void paged_decode_quantized_splitk_kernel(
                            static_cast<int64_t>(split_idx) * po_split_stride +
                            static_cast<int64_t>(q_head_idx) * po_head_stride;
 #pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            po_row[dim_slot * kElemsPerThread + i] = static_cast<scalar_t>(final_acc[i] / safe_l);
+        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
+#pragma unroll
+            for (int i = 0; i < kPayloadVecElems; ++i)
+                po_row[HD::lane_dim_offset(vec, dim_slot) + i] =
+                    static_cast<scalar_t>(final_acc[vec * kPayloadVecElems + i] / safe_l);
         }
         if (lane_id == 0) {
             const int64_t pl_offset = static_cast<int64_t>(batch_idx) * pl_batch_stride +
@@ -169,11 +182,11 @@ __global__ void paged_decode_quantized_splitk_kernel(
     }
 }
 
-template <typename scalar_t, typename payload_t>
+template <typename scalar_t, typename payload_t, int kHeadDim>
 void launch_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams &params, cudaStream_t stream) {
     const dim3 grid(params.batch, params.num_q_heads, params.num_splits);
     const dim3 block(kThreadsPerBlock);
-    paged_decode_quantized_splitk_kernel<scalar_t, payload_t><<<grid, block, 0, stream>>>(
+    paged_decode_quantized_splitk_kernel<scalar_t, payload_t, kHeadDim><<<grid, block, 0, stream>>>(
         static_cast<const scalar_t *>(params.q_ptr), static_cast<const payload_t *>(params.k_cache_ptr),
         static_cast<const payload_t *>(params.v_cache_ptr), params.k_scales_ptr, params.v_scales_ptr,
         static_cast<scalar_t *>(params.partial_out_ptr), params.partial_lse_ptr, params.block_table_ptr,
@@ -186,19 +199,30 @@ void launch_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams &para
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <typename scalar_t, typename payload_t>
+void dispatch_head_dim(PagedDecodeQuantizedSplitKParams &params, cudaStream_t stream) {
+    if (params.head_dim == 128) {
+        launch_paged_decode_quantized_splitk<scalar_t, payload_t, 128>(params, stream);
+    } else if (params.head_dim == 256) {
+        launch_paged_decode_quantized_splitk<scalar_t, payload_t, 256>(params, stream);
+    } else {
+        TORCH_CHECK(false, "paged_decode_quantized_splitk: head_dim must be 128 or 256, got ", params.head_dim);
+    }
+}
+
 }  // namespace
 
 void run_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams &params, cudaStream_t stream) {
     if (params.is_bf16) {
         if (params.is_fp8) {
-            launch_paged_decode_quantized_splitk<at::BFloat16, __nv_fp8_e4m3>(params, stream);
+            dispatch_head_dim<at::BFloat16, __nv_fp8_e4m3>(params, stream);
         } else {
-            launch_paged_decode_quantized_splitk<at::BFloat16, int8_t>(params, stream);
+            dispatch_head_dim<at::BFloat16, int8_t>(params, stream);
         }
     } else if (params.is_fp8) {
-        launch_paged_decode_quantized_splitk<at::Half, __nv_fp8_e4m3>(params, stream);
+        dispatch_head_dim<at::Half, __nv_fp8_e4m3>(params, stream);
     } else {
-        launch_paged_decode_quantized_splitk<at::Half, int8_t>(params, stream);
+        dispatch_head_dim<at::Half, int8_t>(params, stream);
     }
 }
 

@@ -3,6 +3,7 @@ CUTLASS、CUDA、dtype 或 page size 不可用时显式报错，不回退到 Tri
 
 from __future__ import annotations
 
+import functools
 import os
 import threading
 from pathlib import Path
@@ -139,6 +140,57 @@ def _check_scale(softmax_scale: float | None) -> float | None:
     return float(softmax_scale)
 
 
+# SM89 上 D=256 变体使用 127/128 registers per thread，128-thread CTA 因此最多 4 个同时驻留。
+# neutral heuristic 仍决定总工作量；这里只把它产生的 CTA 总数向下贴到完整 wave，避免低 batch
+# 多出一个很短的尾 wave。D=128、其它架构以及不足一个 wave 的网格保持原路由。
+_SM89_D256_RESIDENT_CTAS_PER_SM = 4
+
+
+@functools.cache
+def _cuda_device_geometry(device_index: int) -> tuple[tuple[int, int], int]:
+    props = torch.cuda.get_device_properties(device_index)
+    return (props.major, props.minor), props.multi_processor_count
+
+
+def _wave_align_quantized_decode_splits(
+    num_splits: int,
+    *,
+    batch: int,
+    num_q_heads: int,
+    head_dim: int,
+    compute_capability: tuple[int, int],
+    sm_count: int,
+) -> int:
+    """把 SM89/D=256 的 split-K CTA 数收敛到完整 residency wave。"""
+    if compute_capability != (8, 9) or head_dim != 256:
+        return num_splits
+
+    ctas_per_split = batch * num_q_heads
+    ctas_per_wave = sm_count * _SM89_D256_RESIDENT_CTAS_PER_SM
+    full_waves = ctas_per_split * num_splits // ctas_per_wave
+    if full_waves == 0:
+        return num_splits
+
+    aligned_splits = full_waves * ctas_per_wave // ctas_per_split
+    return max(1, min(num_splits, aligned_splits))
+
+
+def _auto_quantized_decode_num_splits_cuda(max_context_len: int, q: torch.Tensor) -> int:
+    num_splits = auto_quantized_decode_num_splits(max_context_len, q.shape[1], q.shape[0])
+    if not q.is_cuda:
+        return num_splits
+    device_index = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    compute_capability, sm_count = _cuda_device_geometry(device_index)
+    return _wave_align_quantized_decode_splits(
+        num_splits,
+        batch=q.shape[0],
+        num_q_heads=q.shape[1],
+        head_dim=q.shape[-1],
+        compute_capability=compute_capability,
+        sm_count=sm_count,
+    )
+
+
 def flash_attn_func_cuda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -270,7 +322,7 @@ def paged_prefill_quantized_cuda(
     causal mask is right-aligned for cached-prefix/chunked prefill and the call is
     graph-capturable after the extension is built.
 
-    Requires ``head_dim`` in {64, 128}, a power-of-two page ``block_size >= 16``,
+    Requires ``head_dim`` in {64, 128, 256}, a power-of-two page ``block_size >= 16``,
     and 16-byte aligned ``q`` rows; anything else raises instead of falling back.
 
     Args:
@@ -346,9 +398,9 @@ def paged_decode_quantized_fp8_cuda_auto(
 ) -> torch.Tensor:
     """FP8 CUDA decode，按显式 host 元数据在单核与 split-K 之间路由。
 
-    split 数由 backend-neutral 的 ``auto_quantized_decode_num_splits`` 决定，与 INT8 和
-    Triton 路径同一套——三者共用同一个 kernel 与线程映射。原生 CUDA split-K/merge 与
-    INT8 共用，不读取 device ``context_lens`` 做同步。
+    split 数先由 backend-neutral 的 ``auto_quantized_decode_num_splits`` 决定；原生 CUDA
+    再按已知的 SM89/D=256 residency wave 收敛低 batch 尾波。FP8 与 INT8 仍共用 CUDA
+    kernel 和修正规则，不读取 device ``context_lens`` 做同步。
 
     Raises:
         TypeError: K/V 不是匹配的 E4M3FN payload。
@@ -383,7 +435,7 @@ def paged_decode_quantized_cuda(
     """原生 CUDA 融合量化（INT8/FP8）paged decode（单核，无 split-K）。
 
     冻结工作点之外显式报错，不静默降级或走近似档位：payload 为 signed INT8 或
-    E4M3FN、head_dim=128、num_q_heads=32、num_kv_heads=8、block_size=16。
+    E4M3FN、head_dim∈{128, 256}、block_size=16、num_q_heads 整除 num_kv_heads。
 
     Args:
         q: ``[batch, num_q_heads, head_dim]``，fp16/bf16，最后一维连续。
@@ -430,12 +482,11 @@ def paged_decode_quantized_cuda_auto(
 ) -> torch.Tensor:
     """原生 CUDA INT8/FP8 量化 decode，自动在单核与 split-K 之间路由。
 
-    路由启发式来自 backend-neutral 的 ``auto_quantized_decode_num_splits``，
-    只依赖 host 侧已知的 batch 元数据
-    （见该函数 docstring）。``max_context_len`` 语义与 Triton 版一致：runner 已知
-    的 host-side 整数，提供它才会在长上下文启用 split-K；不提供则固定单核，
-    避免为设备 ``context_lens`` 做 host 同步。``num_splits`` 显式给出时跳过
-    启发式，便于复现 benchmark 或强制某条路径。
+    路由先使用 backend-neutral 的 ``auto_quantized_decode_num_splits``，再对 SM89/D=256
+    按当前 kernel 的 residency wave 收敛 CTA 总数；两步都只依赖 host 元数据。
+    ``max_context_len`` 语义与 Triton 版一致：runner 已知的 host-side 整数，提供它才会在
+    长上下文启用 split-K；不提供则固定单核，避免为设备 ``context_lens`` 做 host 同步。
+    ``num_splits`` 显式给出时跳过启发式，便于复现 benchmark 或强制某条路径。
 
     Raises:
         ValueError: ``num_splits > 1`` 但未提供 ``max_context_len``。
@@ -443,9 +494,7 @@ def paged_decode_quantized_cuda_auto(
     """
     if num_splits is None:
         num_splits = (
-            auto_quantized_decode_num_splits(max_context_len, q.shape[1], q.shape[0])
-            if max_context_len is not None
-            else 1
+            _auto_quantized_decode_num_splits_cuda(max_context_len, q) if max_context_len is not None else 1
         )
     if num_splits <= 1:
         return paged_decode_quantized_cuda(

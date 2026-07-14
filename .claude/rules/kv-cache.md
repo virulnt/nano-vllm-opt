@@ -24,7 +24,7 @@ paths:
 - INT8 是对称整数 payload，FP8 是缩放后的 E4M3FN payload；不得合并为一种量化数学。
   非有限输入必须收敛到有限 payload/scale，不能污染驱逐分数。
 - `kvcache_block_size` 必须为不小于 16 的 2 次幂；Qwen3.5 的原精度 KV + `flash_attn`
-  还要求 256 的倍数，FP8 KV + `triton` 固定 16。局部代码不得绕过 `myvllm/preflight.py`
+  还要求 256 的倍数，FP8 KV + `triton` / `cuda` 固定 16。局部代码不得绕过 `myvllm/preflight.py`
   的断言。
 - hybrid state checkpoint（GPU 池 + 可选 CPU 层）按内容哈希寻址，`hybrid_swap` 的主机池按
   `(seq_id, generation)` 绑定请求；两者是互不借用的预算，可以同时开启。
