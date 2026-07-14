@@ -57,12 +57,33 @@ class GPUWorker:
                 else None
             )
             if not config.enforce_eager:
+                self._assert_cudagraph_capture_ready()
                 self.runner.cudagraphs.capture(self.resources.hybrid_state_pool)
             if config.quantization in ("w8a8_int8", "w8a8_fp8"):
                 self._log_w8a8_runtime()
         finally:
             torch.set_default_device("cpu")
             torch.set_default_dtype(default_dtype)
+
+    def _assert_cudagraph_capture_ready(self) -> None:
+        """确认 transfer resource 全部空闲，整个 runtime 才适合 capture。
+
+        当前唯一的 capture 时机是 init（scheduler 尚不存在），这些检查恒真；它为未来
+        recapture 预留。``active_count`` 把已完成的 SWAPPED checkpoint 也算在内，口径比
+        「在飞 DMA」严格：recapture 前必须先 drain/discard，而不是带着驻留 checkpoint 放行。
+        GDN active slot 的空闲检查由 ``CUDAGraphManager.capture`` 自己负责，这里只补它
+        不知道的 transfer resource。
+        """
+        offload = self.resources.hybrid_prefix_offload
+        if offload is not None and offload.in_flight() != 0:
+            raise RuntimeError(
+                f"GDN 检查点仍有 {offload.in_flight()} 趟传输在飞，不能 capture CUDA graph"
+            )
+        swap = self.resources.hybrid_swap_manager
+        if swap is not None and swap.active_count != 0:
+            raise RuntimeError(
+                f"hybrid swap 仍有 {swap.active_count} 份 checkpoint 记录，不能 capture CUDA graph"
+            )
 
     def _allocate_runtime_resources(self):
         """按历史的两次 CUDA 采样顺序分配 GDN、KV 与 swap 资源。"""

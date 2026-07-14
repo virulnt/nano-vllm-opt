@@ -323,6 +323,13 @@ class HybridSwapManager:
             ),
         }
 
+    @staticmethod
+    def _assert_outside_graph_capture() -> None:
+        # graph capture 无法表达跨 stream 的异步传输，而入口随后会领 lease/页或预留
+        # GDN slot：必须在任何 ownership 副作用之前拒绝。replay 前后正常发起不受限。
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("CUDA graph capture 期间禁止发起 hybrid swap out/restore")
+
     def _record(self, seq_id: int, generation: int) -> HybridStateCheckpoint:
         record = self._records.get((seq_id, generation))
         if record is None:
@@ -449,6 +456,7 @@ class HybridSwapManager:
         返回的记录在 ``poll_swap_out`` 确认完成前不可发布或清理；``block_ids`` 不能为空且
         不得超过单 checkpoint 容量。
         """
+        self._assert_outside_graph_capture()
         if len(block_ids) > self.max_blocks_per_checkpoint:
             raise HybridSwapCapacityError(
                 f"seq {seq_id} 需要 {len(block_ids)} KV blocks，checkpoint 上限为 {self.max_blocks_per_checkpoint}"
@@ -579,6 +587,7 @@ class HybridSwapManager:
             RuntimeError: checkpoint 未处于 ``SWAPPED`` 状态。
             ValueError: block table 或掩码长度不匹配。
         """
+        self._assert_outside_graph_capture()
         record = self._record(seq_id, generation)
         if record.phase is not TransferPhase.SWAPPED:
             raise RuntimeError("只有完整 SWAPPED checkpoint 可以恢复")

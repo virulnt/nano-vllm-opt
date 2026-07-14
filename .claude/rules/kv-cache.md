@@ -28,8 +28,11 @@ paths:
   的断言。
 - hybrid state checkpoint（GPU 池 + 可选 CPU 层）按内容哈希寻址，`hybrid_swap` 的主机池按
   `(seq_id, generation)` 绑定请求；两者是互不借用的预算，可以同时开启。
-  `hybrid_state_cache_interval` 必须是 `kvcache_block_size` 的整数倍。两条路径都要求
-  `enforce_eager=True`。
+  `hybrid_state_cache_interval` 必须是 `kvcache_block_size` 的整数倍。两条路径都可与
+  CUDA graph 共存：异步传输必须排在 graph capture 之外（`hybrid/offload.py` 与
+  `hybrid/swap.py` 入口断言），restore 的消费者经 compute-stream event dependency 保证
+  可见性；capture 传给 FLA 的 `cu_seqlens_q` 必须由 `CUDAGraphManager` 持有至 graph 销毁，
+  默认开启 graph，非精确 bucket 仍必须 eager。
 - `hybrid_swap` 与 prefix cache 正交：换出对共享块只减本请求引用并保留 hash；换回按链式
   hash 复用仍驻留且 `token_ids` 一致的块（`plan_swap_restore`）。全命中 chunk 跳过 H2D；部分
   命中 chunk 仍整段搬到 staging、只将 miss scatter 回 KV，落地后以冻结的链式 hash 重新注册

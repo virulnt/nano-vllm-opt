@@ -114,8 +114,6 @@ def _auto_hybrid_state_host_error(config: "Config") -> str | None:
     architectures = getattr(config.hf_config, "architectures", None) or []
     if "Qwen3_5ForCausalLM" not in architectures:
         return "GDN checkpoint CPU 层只支持 Qwen3.5 text-only"
-    if not config.enforce_eager:
-        return "GDN checkpoint CPU 层要求 enforce_eager=True"
     if not config.enable_prefix_cache:
         return "GDN checkpoint CPU 层要求 enable_prefix_cache=True"
     return None
@@ -126,8 +124,6 @@ def _auto_hybrid_swap_error(config: "Config") -> str | None:
     architectures = getattr(config.hf_config, "architectures", None) or []
     if "Qwen3_5ForCausalLM" not in architectures:
         return "hybrid_swap 仅支持 Qwen3.5 text-only"
-    if not config.enforce_eager:
-        return "hybrid_swap 要求 enforce_eager=True"
     return None
 
 
@@ -373,14 +369,8 @@ def run_preflight(
     # auto 字段在能力矩阵之前解析，让矩阵只校验已确定的取值；策略与各 backend 的
     # "auto" 相同：配置期按静态能力矩阵决定并记日志，之后不再回退。
     if config.enforce_eager is None:
-        config.enforce_eager = is_qwen35
-        logger.info(
-            "enforce_eager=None 解析为 %r%s",
-            config.enforce_eager,
-            "（Qwen3.5 的 host checkpoint 层/hybrid_swap 要求 eager；FP8 KV graph 性能尚待验证）"
-            if is_qwen35
-            else "",
-        )
+        config.enforce_eager = False
+        logger.info("enforce_eager=None 解析为 False（启用 CUDA graph）")
     if config.hybrid_state_host_bytes is None:
         host_error = _auto_hybrid_state_host_error(config)
         config.hybrid_state_host_bytes = 0 if host_error else HYBRID_STATE_HOST_BYTES_AUTO
@@ -420,15 +410,11 @@ def run_preflight(
             unsupported.append("暂不支持 KV eviction")
         if config.speculative:
             unsupported.append("暂不支持 speculative decoding")
-        if config.preemption_recovery == "hybrid_swap" and not config.enforce_eager:
-            unsupported.append("hybrid_swap 要求 enforce_eager=True")
-        if config.hybrid_state_host_bytes:
-            # host 检查点层是 prefix 复用的扩展；与 hybrid_swap 的请求快照正交，两者可共存。
-            # 首版不开放 CUDA graph（异步传输要在 capture 之外排队）。
-            if not config.enforce_eager:
-                unsupported.append("hybrid_state_host_bytes 要求 enforce_eager=True")
-            if not config.enable_prefix_cache:
-                unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
+        # host 检查点层是 prefix 复用的扩展；与 hybrid_swap 的请求快照正交，两者可共存。
+        # 两者与 CUDA graph 也可共存：异步传输必须排在 capture 之外（offload/swap 入口
+        # 断言），restore 的消费者经 compute-stream event dependency 保证可见性。
+        if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
+            unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
         if unsupported:
             raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
     elif config.preemption_recovery == "hybrid_swap":

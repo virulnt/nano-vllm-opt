@@ -24,9 +24,9 @@ class Config:
     max_model_len: int = 4096  # 模型的上下文极限
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
-    # None 为 auto：Qwen3.5 text-only 保守地解析为 True，其它模型为 False。host checkpoint
-    # 层与 hybrid_swap 在能力矩阵中要求 eager；FP8 KV graph 的端到端性能尚待验证。显式 bool
-    # 优先，解析结果写回字段并记日志。
+    # None 为 auto：所有支持的模型都解析为 False 并启用 CUDA graph；显式 bool 优先，解析结果
+    # 写回字段并记日志。Qwen3.5 hybrid decode 只回放精确 batch bucket，其他 batch eager，避免
+    # padding 行改写 GDN state；host checkpoint 层与 hybrid_swap 可与 graph 共存。
     enforce_eager: bool | None = None
     hf_config: AutoConfig | None = None
     eos: int = -1  # 未设置；0 是合法 token id，不能作哨兵。
@@ -34,6 +34,7 @@ class Config:
     # KV payload："fp16"、"int8_per_token_head" 或 "fp8_per_token_head"。
     # 输入别名 "int8" 在 preflight 中规范化。
     kvcache_dtype: str = "fp16"
+    # -1 按运行时可用显存自动推导；正数固定 KV 容量，并在超过安全自动上限时显式失败。
     num_kvcache_blocks: int = -1
     # 主开关为各算子后端提供默认值；显式子字段优先。
     # "cuda" 是 "cutlass" 的输入别名。
@@ -64,8 +65,10 @@ class Config:
     hybrid_state_cache_slots: int = 8
     hybrid_state_cache_interval: int = 4096
     # GDN prefix 检查点的 pinned-CPU 总预算；0 表示关闭。None 为 auto：Qwen3.5 text-only
-    # 且 prefix cache、eager 同时成立时解析为 ``HYBRID_STATE_HOST_BYTES_AUTO``
+    # 且 prefix cache 开启时解析为 ``HYBRID_STATE_HOST_BYTES_AUTO``
     # （2 GiB，README 表 2 的实测预算），否则 0。显式整数优先，不满足前置条件时报错。
+    # 与 CUDA graph 可共存：异步传输必须排在 capture 之外（hybrid/offload.py 入口断言），
+    # restore 的消费者经 compute-stream event dependency 保证可见性。
     # 它按内容哈希寻址、可被任意请求命中；与绑定被冻结请求的 ``hybrid_swap_host_bytes``
     # 是两个不互借的池，生命周期不同（LRU 淘汰 vs 请求恢复即释放），不能合并。
     hybrid_state_host_bytes: int | None = None
@@ -76,9 +79,10 @@ class Config:
     hybrid_state_host_lookup: bool = True
     # 测量对照：命中时同步等待 H2D；生产路径通过 event 异步排序。
     hybrid_state_host_sync_restore: bool = False
-    # Request preemption 恢复策略："recompute" 或 "hybrid_swap"（仅 Qwen3.5 text-only、
-    # eager）。"auto" 在 Qwen3.5 + eager 上解析为 "hybrid_swap"，否则 "recompute"；显式值
-    # 不满足条件时报错，不回退。swap 只在抢占发生时才动，与 prefix cache 正交：换出保留
+    # Request preemption 恢复策略："recompute" 或 "hybrid_swap"（仅 Qwen3.5 text-only）。
+    # "auto" 在 Qwen3.5 上解析为 "hybrid_swap"，否则 "recompute"；显式值
+    # 不满足条件时报错，不回退。与 CUDA graph 可共存，传输排在 capture 之外
+    # （hybrid/swap.py 入口断言）。swap 只在抢占发生时才动，与 prefix cache 正交：换出保留
     # 内容哈希，换回复用仍驻留的同内容块；H2D 按 chunk，只有被覆盖的块会 scatter 回 KV。
     preemption_recovery: str = "auto"
     hybrid_swap_max_checkpoints: int = 1

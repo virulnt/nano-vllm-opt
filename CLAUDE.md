@@ -27,8 +27,10 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 - 新鲜 prefill 使用原精度 KV；8-bit 回读只覆盖 decode、prefix hit 与 chunked prefill。
 - `kvcache_block_size` 默认 16，必须为不小于 16 的 2 次幂。Qwen3.5 的能力矩阵再把
   KV dtype、attention backend 与 block size 绑成一组：原精度 KV 配 `flash_attn` 且 block 为
-  256 的倍数，FP8 KV 配 `triton` 且 block 16；CPU checkpoint 层与 `hybrid_swap` 都要求
-  `enforce_eager=True`。
+  256 的倍数，FP8 KV 配 `triton` 且 block 16。CPU checkpoint 层与 `hybrid_swap` 可与
+  CUDA graph 共存：异步传输必须排在 graph capture 之外（offload/swap 入口断言），
+  restore 的消费者经 compute-stream event dependency 保证可见性；capture 交给 FLA 的
+  `cu_seqlens_q` 必须由 graph manager 持有至 graph 销毁，不能随 `reset_context()` 释放。
 - 不允许 silent fallback：目标 kernel、量化格式或执行路径不可用时必须显式报错，
   或由 `Config` 字段明确选择。
 
