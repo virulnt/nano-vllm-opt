@@ -1,0 +1,7 @@
+{
+  "merge": "w_r=\\exp(\\mathrm{lse}_r-\\max\\mathrm{lse})\\ ;\\quad o=\\sum_r w_r o_r/\\sum_r w_r",
+  "partial-0": "o_0,\\ \\mathrm{lse}_0",
+  "partial-1": "o_1,\\ \\mathrm{lse}_1",
+  "partial-2": "o_2,\\ \\mathrm{lse}_2",
+  "output-shape": "[B,H_q,D]"
+}

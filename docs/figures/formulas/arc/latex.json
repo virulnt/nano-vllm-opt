@@ -1,0 +1,14 @@
+{
+  "arc-b1": "p^{\\prime}=\\min\\!\\left(c,\\ p+\\max\\!\\left(1,\\left\\lfloor\\frac{|B_2|}{\\max(1,|B_1|)}\\right\\rfloor\\right)\\right)",
+  "arc-b2": "p^{\\prime}=\\max\\!\\left(0,\\ p-\\max\\!\\left(1,\\left\\lfloor\\frac{|B_1|}{\\max(1,|B_2|)}\\right\\rfloor\\right)\\right)",
+  "n1": "n_1=|T_1|+|T_{1,\\mathrm{active}}|",
+  "replace-t1": "\\mathrm{free}\\ T_1\\ \\mathrm{and}\\ [n_1>p\\ \\mathrm{or}\\ (h\\in B_2\\ \\mathrm{and}\\ n_1=p)]\\ \\longrightarrow\\ T_1",
+  "h1": "h_1",
+  "h2": "h_2",
+  "h3": "h_3",
+  "h4": "h_4",
+  "h5": "h_5",
+  "h6": "h_6",
+  "h7": "h_7",
+  "h8": "h_8"
+}

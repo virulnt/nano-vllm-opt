@@ -48,6 +48,8 @@ struct alignas(8) BF16x4 {
     __nv_bfloat16 v[kConvWidth];
 };
 
+
+
 static_assert(sizeof(BF16x4) == 8, "BF16x4 必须正好覆盖一个 channel 的 W=4 history");
 
 // slot-aware conv/SiLU/QKV producer。

@@ -1,0 +1,17 @@
+{
+  "gate": "g=-\\exp(A_{\\log})\\cdot\\mathrm{softplus}(a+\\mathrm{dt})",
+  "projections": "a=XW_a^{T}\\ ;\\quad b=XW_b^{T}",
+  "previous-state": "S_{t-1}",
+  "decay": "\\exp(g_t)",
+  "decayed-state": "S_{\\mathrm{decay}}",
+  "current-state": "S_t",
+  "delta": "\\delta_t=\\beta_t\\left(v_t-\\mathrm{kn}_t^T S_{\\mathrm{decay}}\\right)",
+  "rank-one-update": "\\mathrm{kn}_t\\,\\delta_t^T",
+  "output": "o_t=\\left(\\mathrm{qn}_t/\\sqrt{D_k}\\right)^T S_t",
+  "beta": "\\beta=\\mathrm{sigmoid}(b)",
+  "frontend-shapes": "T=B,\\quad \\mathrm{BF16},\\quad w=4;\\quad Q/K\\ [1,B,H_k,D_k],\\quad V\\ [1,B,H_v,D_v]",
+  "geometry": "C=2H_kD_k+H_vD_v;\\quad H_k/H_v=16/32,\\quad D_k/D_v=128",
+  "output-shape": "o\\ [T,H_v,D_v]",
+  "output-projection-shape": "[T,H_vD_v]\\longrightarrow[T,d]",
+  "recurrent-state-shape": "\\mathrm{B/ONE\\ HEAD\\cdot ONE\\ TOKEN/RECURRENT\\ STATE}\\ [D_k,D_v]"
+}

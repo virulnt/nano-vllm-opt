@@ -419,7 +419,7 @@ class HostCheckpointIndex:
             self._pins[slot] = remaining
 
     def reset(self) -> None:
-        """清空目录并推进 epoch；有 pin 或在飞 capture 时拒绝。"""
+        """清空目录并推进 epoch；有 pin 或 in-flight capture 时拒绝。"""
         if self._pins:
             raise RuntimeError(f"仍有 {len(self._pins)} 个 host 检查点槽位被钉住，不能重置目录")
         if self._capturing:
