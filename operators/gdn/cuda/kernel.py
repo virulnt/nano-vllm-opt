@@ -1,12 +1,14 @@
 """Qwen3.5 GDN CUDA backend 的加载与包装。
 
-包含两个算子，共用同一个 extension：
+包含四个入口，共用同一个 extension：
 
 - `gated_rmsnorm_quantized_fp8`：入口只接受 ``x/gate: [M, H, K]`` FP16/BF16 CUDA layout；
   每个 head 独立 RMSNorm，同一 token 的全部 heads 共用一个 FP8 scale，结果可直接展平为
   ``[M, H*K]`` 交给 out_proj。
 - `causal_conv_update_qkv`：decode frontend，按 slot 原地更新 conv state 并直接产出连续
   grouped Q/K/V，工作点冻结为 BF16、conv kernel 宽度 4。
+- `causal_conv_update_packed`：同一 frontend 的原地 packed 变体，输出留在 ``projected_qkv``。
+- `gdn_decode_core`：单 token decode 的 recurrent core，按 slot 直接原地读写 recurrent pool。
 
 不支持的布局、dtype 或宽度显式报错，不转交 PyTorch 或 Triton。
 """
@@ -18,7 +20,13 @@ from pathlib import Path
 
 import torch
 
-__all__ = ["causal_conv_update_qkv", "gated_rmsnorm_quantized_fp8", "load_extension"]
+__all__ = [
+    "causal_conv_update_packed",
+    "causal_conv_update_qkv",
+    "gated_rmsnorm_quantized_fp8",
+    "gdn_decode_core",
+    "load_extension",
+]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_gdn_cuda"
@@ -47,6 +55,7 @@ def load_extension(verbose: bool = False):
             sources=[
                 str(_NATIVE_DIR / "gated_rmsnorm_quant.cu"),
                 str(_NATIVE_DIR / "causal_conv_update_qkv.cu"),
+                str(_NATIVE_DIR / "gdn_decode_core.cu"),
             ],
             extra_cflags=["-O3", "-std=c++17"],
             extra_cuda_cflags=[
@@ -56,7 +65,7 @@ def load_extension(verbose: bool = False):
                 "--expt-relaxed-constexpr",
                 "--expt-extended-lambda",
                 # 不开 --use_fast_math：SiLU 的 expf 结果进入量化边界，必须与 oracle 保持同一精度口径。
-                # -UNDEBUG：causal_conv_update_qkv 的 slot 越界防护是 device assert，
+                # -UNDEBUG：causal_conv_update_* 与 gdn_decode_core 的 slot 越界防护是 device assert，
                 # 一旦 NDEBUG 生效就会被整条删掉，非法索引会静默写坏别的请求的 state。
                 "-UNDEBUG",
             ],
@@ -131,4 +140,56 @@ def causal_conv_update_qkv(
         load_extension().causal_conv_update_qkv(
             projected_qkv, conv_state, weight, state_slots, int(num_key_heads), int(head_dim)
         )
+    )
+
+
+def causal_conv_update_packed(
+    projected_qkv: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    state_slots: torch.Tensor,
+) -> torch.Tensor:
+    """`causal_conv_update_qkv` 的原地变体：SiLU 结果写回 ``projected_qkv`` 自身并返回它。
+
+    数值、conv state 更新与 slot 契约与 `causal_conv_update_qkv` 逐位一致（共用同一 device
+    helper）；区别只是输出保持 packed ``[B, C]`` 布局，供 `gdn_decode_core` 按 stride 直接寻址，
+    不再物化三块 Q/K/V。``B=0`` 时不 launch、不写 state。
+    """
+    return load_extension().causal_conv_update_packed(projected_qkv, conv_state, weight, state_slots)
+
+
+def gdn_decode_core(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    *,
+    num_key_heads: int = 16,
+    head_dim: int = 128,
+    scale: float | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """按 ``state_slots`` 原地更新 GDN recurrent pool 并返回 ``[B, HV, V]`` BF16 输出（计划 §4.4）。
+
+    Args:
+        mixed_qkv: ``[B, C]`` BF16 contiguous，`causal_conv_update_packed` 的原地输出。
+        a, b: ``[B, HV]`` BF16，`in_proj_a` / `in_proj_b` 的输出。
+        A_log: ``[HV]`` FP32。
+        dt_bias: ``[HV]``，BF16 或 FP32（按参数实际 dtype）。
+        recurrent_state: ``[capacity, HV, K, V]`` FP32，**原地**改写 ``state_slots`` 指向的行。
+        state_slots: ``[B]`` int64，互异且落在 ``[0, capacity)``；越界由 device assert 拦截。
+        scale: ``None`` 表示 ``head_dim ** -0.5``。
+
+    Raises:
+        RuntimeError: dtype / layout / 几何不满足 v1 冻结契约（K = V = 128）。
+        ValueError: 显式传入非正 ``scale``（C++ 侧用非正值表示"取默认"，这里拦住避免静默改写）。
+    """
+    if scale is not None and not scale > 0:
+        raise ValueError(f"scale 必须为正，得到 {scale!r}；None 表示 head_dim ** -0.5")
+    return load_extension().gdn_decode_core(
+        mixed_qkv, a, b, A_log, dt_bias, recurrent_state, state_slots,
+        int(num_key_heads), int(head_dim), -1.0 if scale is None else float(scale), float(eps),
     )

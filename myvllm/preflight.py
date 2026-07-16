@@ -53,6 +53,20 @@ def _cuda_gdn_decode_frontend_error(config: "Config") -> str | None:
     return None
 
 
+def _cuda_gdn_decode_core_error(config: "Config") -> str | None:
+    """CUDA GDN decode core 的静态能力矩阵拒绝原因；与 frontend 共用几何/dtype 判定。
+
+    必须在 frontend 的 auto 解析写回之后调用：core 消费 packed conv 输出，frontend 不是
+    "cuda" 时没有生产意义，显式拒绝而不是内部再拼一份 packed buffer。
+    """
+    frontend_error = _cuda_gdn_decode_frontend_error(config)
+    if frontend_error:
+        return frontend_error.replace("CUDA GDN decode frontend", "CUDA GDN decode core", 1)
+    if config.gdn_decode_frontend_backend != "cuda":
+        return "gdn_decode_core_backend='cuda' 要求 gdn_decode_frontend_backend='cuda'（core 消费 packed conv 输出）"
+    return None
+
+
 def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
     """返回 CUDA decode QK 融合的静态能力矩阵拒绝原因。"""
     architectures = getattr(config.hf_config, "architectures", None) or []
@@ -226,6 +240,8 @@ def run_preflight(
         raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
     if config.gdn_decode_frontend_backend not in ("auto", "unfused", "cuda"):
         raise ValueError("gdn_decode_frontend_backend 必须是 'auto'、'unfused' 或 'cuda'")
+    if config.gdn_decode_core_backend not in ("auto", "fla", "cuda"):
+        raise ValueError("gdn_decode_core_backend 必须是 'auto'、'fla' 或 'cuda'")
     if config.quantization == "w8a8":
         logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
         config.quantization = "w8a8_int8"
@@ -435,6 +451,18 @@ def run_preflight(
         )
     elif config.gdn_decode_frontend_backend == "cuda" and gdn_frontend_error:
         raise ValueError(gdn_frontend_error)
+    core_error = _cuda_gdn_decode_core_error(config)
+    if config.gdn_decode_core_backend == "auto":
+        # 与 frontend 同一策略：配置期按静态能力矩阵解析并记日志（T3/T5/T6 门禁于 2026-09-15 全过后
+        # 切为默认 cuda，spec §2.3）；frontend 已解析为 unfused 时 core_error 非空，落到 fla。
+        config.gdn_decode_core_backend = "fla" if core_error else "cuda"
+        logger.info(
+            "gdn_decode_core_backend='auto' 解析为 %r%s",
+            config.gdn_decode_core_backend,
+            f"（{core_error}）" if core_error else "",
+        )
+    elif config.gdn_decode_core_backend == "cuda" and core_error:
+        raise ValueError(core_error)
     cuda_preprocess_error = _cuda_decode_qkv_preprocess_error(config)
     if config.decode_qkv_preprocess_backend == "auto":
         # auto 是配置期、可审计的默认策略：只按静态能力矩阵选择，不在 ModelRunner

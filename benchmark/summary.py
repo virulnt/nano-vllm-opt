@@ -459,7 +459,7 @@ def _summarize_decode_table(cells: list[dict], table: str, blockers: list[str],
     spec = TABLES[table]
     entry, rows = _base_entry(cells, table, blockers)
     concurrencies = sorted({int(row.get("concurrency", 0)) for row in rows})
-    expected = [1, 8]
+    expected = list(spec.concurrencies)
     if concurrencies != expected:
         blockers.append(f"{table} 的并发档必须是 {expected}，实际 {concurrencies}")
     entry["concurrency"] = {}
@@ -805,7 +805,9 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
         ["Public FP8 stack", common_stack],
         ["Table 1 protocol",
          f"synthetic identical-token prompts; {workload.get('prompt_tokens')} / "
-         f"{workload.get('output_tokens')} tokens; C=1/8; {t1.get('groups')} paired groups; "
+         f"{workload.get('output_tokens')} tokens; "
+         f"C={'/'.join(str(c) for c in t1.get('concurrency', TABLES['table1'].concurrencies))}; "
+         f"{t1.get('groups')} paired groups; "
          f"randomized arm order; prefix cache off; "
          f"GPU util={t1.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
          f"KV blocks={blocks('table1')}"],
@@ -1327,17 +1329,22 @@ def render_tables(summary: dict) -> str:
 
     if "table1" in tables:
         entry, spec = tables["table1"], TABLES["table1"]
-        lines += ["### 表 1：CUDA 融合消融", "",
-                  "| GDN 前端融合 | producer 融合 | 稳态 TPOT，并发 1（ms/token） | 稳态 TPOT，并发 8（ms/token） | 并发 8 成对降幅 |",
-                  "| --- | --- | --- | --- | --- |"]
+        columns = [str(c) for c in spec.concurrencies]
+        lines += ["### 表 1：CUDA 融合消融（GDN frontend 固定 cuda）", "",
+                  "| GDN decode core | producer 融合 | "
+                  + " | ".join(f"稳态 TPOT，并发 {c}（ms/token）" for c in columns) + " | "
+                  + " | ".join(f"并发 {c} 成对降幅" for c in columns[1:]) + " |",
+                  "| --- | --- | " + " | ".join("---" for _ in columns) + " | "
+                  + " | ".join("---" for _ in columns[1:]) + " |"]
         for arm in spec.arms:
-            c1 = entry["concurrency"]["1"]["arms"][arm]
-            c8 = entry["concurrency"]["8"]["arms"][arm]
-            reduction = "—" if arm == spec.baseline_arm else f"{c8['paired']['reduction_pct']:.2f}%"
-            frontend = "✅" if arm in ("gdn_only", "both_on") else "❌"
-            producer = "✅" if arm in ("producer_only", "both_on") else "❌"
-            lines.append(f"| {frontend} | {producer} | {_fmt_range(c1['absolute'], scale=1000)} | "
-                         f"{_fmt_range(c8['absolute'], scale=1000)} | {reduction} |")
+            stats = {c: entry["concurrency"][c]["arms"][arm] for c in columns}
+            reductions = ["—" if arm == spec.baseline_arm else f"{stats[c]['paired']['reduction_pct']:.2f}%"
+                          for c in columns[1:]]
+            core = "✅" if arm in ("core_only", "core_producer") else "❌"
+            producer = "✅" if arm in ("producer_only", "core_producer") else "❌"
+            lines.append(f"| {core} | {producer} | "
+                         + " | ".join(_fmt_range(stats[c]["absolute"], scale=1000) for c in columns)
+                         + " | " + " | ".join(reductions) + " |")
         lines.append("")
 
     if "table2" in tables:

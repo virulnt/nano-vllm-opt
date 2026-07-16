@@ -6,16 +6,19 @@ worker 里：worker 只负责跑一遍、回填真实 Config 与机制计数，�
 
 三个 case 与各自的可证伪问题：
 
-- `fusion`：两条融合轴的判据不同，必须分开。**GDN frontend 轴**（`both_off`↔`gdn_only`、
-  `producer_only`↔`both_on`）是逐位等价替换（`benchmark/results/optimization-report.md` §4.7），
-  因此要求逐 token 相同——接错时输出依然通顺，只有逐 token 比较看得出来。**producer
-  融合轴**（`both_off`↔`producer_only`、`gdn_only`↔`both_on`）**不是**逐位等价：融合
-  尾声直接从 FP32 累加器量化，未融合路径先落一个 BF16 中间张量再量化，舍入本就不同
-  （`.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §Commit 4-5），所以这条轴
-  记录首处差异而不设一致性门禁，改为门禁「融合到底有没有接上」——按模型自报的
-  `producer_fusion_capability` 判定，而不是回声配置开关。数值本身由
-  `tests/kernels/test_fused_producer_fp8.py` 的 kernel 级对拍守。
-  `both_on` 就是三张主表共用的最终 FP8 stack，它能跑通本身也是本 case 的结论之一。
+- `fusion`：Table 1 的两条轴（decode core × producer）都**不是**逐位等价，frontend 固定
+  `cuda`（阶段 1 的 frontend 轴是逐位等价替换，已由 §4.7 与 `tests/` 守住，不再进表）。
+  **decode core 轴**（`baseline`↔`core_only`、`producer_only`↔`core_producer`）改变 K 向归约
+  顺序，数值契约是冻结容差（`tests/helpers/gdn_decode_core_oracle.py`、真实模型
+  teacher-forced 门禁在 `tests/engine/kv_cache/e2e/test_gdn_decode_core_quality.py`）；
+  **producer 融合轴**（`baseline`↔`producer_only`、`core_only`↔`core_producer`）融合尾声直接
+  从 FP32 累加器量化，未融合路径先落一个 BF16 中间张量再量化，舍入本就不同
+  （`.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §Commit 4-5）。两条轴都
+  记录首处差异而不设逐 token 门禁；门禁改为「融合到底有没有接上」——producer 按模型自报的
+  `producer_fusion_capability` 判定，core 按回填的 `gdn_decode_core_backend` 与臂定义一致，
+  而不是回声配置开关。数值本身由 kernel 级对拍守。
+  `core_producer` 就是三张主表共用的最终 FP8 stack（`benchmark/config.py::_FUSION_ON`），
+  它能跑通本身也是本 case 的结论之一。
 - `prefix_host`：host 检查点层必须真的发生 capture 与 restore（计数器 > 0），且
   sync/async 两档逐 token 相同。与 `gpu_only` 的比较**只记录不设门禁**：两档恢复后
   重算的 token 数不同，归约顺序随之不同，这在 W8A8 上是已记录的数值效应（见
@@ -38,7 +41,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
 
-from benchmark.config import ARM_TABLES
+from benchmark.config import FUSION_ARMS, ARM_TABLES
 from benchmark.orchestrator import (
     TABLE3_ARM_TO_HARNESS,
     TABLE3_DIAGNOSTIC_ARMS,
@@ -62,15 +65,17 @@ CORRECTNESS_PHASE = "correctness"
 VERDICT_SCHEMA = "readme-fp8-correctness/1"
 
 # 门禁参照臂：case 内所有其它臂都与它逐 token 比较。
-CASE_REFERENCE_ARM = {CASE_FUSION: "both_off", CASE_PREFIX: "gpu_only", CASE_SWAP: "no_preempt"}
+CASE_REFERENCE_ARM = {CASE_FUSION: "baseline", CASE_PREFIX: "gpu_only", CASE_SWAP: "no_preempt"}
 
 # FP8 KV 的一次 checkpoint 必须搬走的四类字节。缺任何一类都说明有一段状态没被搬。
 CHECKPOINT_BYTE_PARTS = ("kv_payload", "kv_scale", "gdn_conv", "gdn_recurrent")
 
 # GDN frontend 轴的配对：这条轴是逐位等价替换，两侧必须逐 token 相同。
-FUSION_BITEXACT_PAIRS = (("both_off", "gdn_only"), ("producer_only", "both_on"))
+# Table 1 没有逐位等价的轴：frontend 已固定 cuda，core 与 producer 都只记录首处差异。
+FUSION_BITEXACT_PAIRS: tuple[tuple[str, str], ...] = ()
 # producer 融合轴的配对：舍入本就不同，只记录首处差异。
-FUSION_TOLERANCE_PAIRS = (("both_off", "producer_only"), ("gdn_only", "both_on"))
+FUSION_TOLERANCE_PAIRS = (("baseline", "core_only"), ("baseline", "producer_only"),
+                          ("producer_only", "core_producer"), ("core_only", "core_producer"))
 # 开了 producer 融合的臂必须真的接上这两处；Qwen3.5 只有它们接了 CUDA FP8 producer。
 PRODUCER_FUSION_SITES = ("gdn_norm_out_proj", "o_proj")
 
@@ -221,15 +226,23 @@ def evaluate_fusion(cells: dict[str, dict]) -> dict:
         if difference is None or difference["reason"] == "missing_arm":
             continue  # 缺臂已由 _status_failures 报告
         failures.append(
-            f"GDN frontend 轴 {left}↔{right} 逐 token 不一致：{difference['first_divergence']}；"
-            "这条轴是逐位等价替换，出现差异说明 frontend 接错了"
+            f"逐位等价轴 {left}↔{right} 逐 token 不一致：{difference['first_divergence']}"
         )
 
     for arm in arms:
         cell = cells.get(arm)
         if cell is None or cell.get("status") != "ok":
             continue
-        wanted = bool(cell.get("resolved_config", {}).get("w8a8_producer_fusion"))
+        resolved = cell.get("resolved_config", {})
+        # core 轴的「接上了吗」：回填的 core backend 必须与臂定义一致，frontend 必须是 cuda。
+        wanted_core = FUSION_ARMS[arm]["gdn_decode_core_backend"]
+        if resolved.get("gdn_decode_core_backend") != wanted_core:
+            failures.append(
+                f"{arm} 的 decode core 回填为 {resolved.get('gdn_decode_core_backend')!r}，臂定义要求 {wanted_core!r}"
+            )
+        if resolved.get("gdn_decode_frontend_backend") != "cuda":
+            failures.append(f"{arm} 的 GDN frontend 回填为 {resolved.get('gdn_decode_frontend_backend')!r}，Table 1 固定 cuda")
+        wanted = bool(resolved.get("w8a8_producer_fusion"))
         capability = cell["observation"].get("producer_fusion_capability")
         if capability is None:
             failures.append(f"{arm} 没有回报 producer_fusion_capability，无法判断融合是否真的接上")
@@ -243,12 +256,13 @@ def evaluate_fusion(cells: dict[str, dict]) -> dict:
 
     for left, right in FUSION_TOLERANCE_PAIRS:
         difference = _pair_difference(cells, left, right, "output_sha256")
+        axis = "decode core 轴" if FUSION_ARMS[left]["w8a8_producer_fusion"] == FUSION_ARMS[right]["w8a8_producer_fusion"] else "producer 融合轴"
         if difference is None:
-            notes.append(f"producer 融合轴 {left}↔{right} 逐 token 相同")
+            notes.append(f"{axis} {left}↔{right} 逐 token 相同")
         elif difference["reason"] == "differs":
             notes.append(
-                f"producer 融合轴 {left}↔{right} 首处差异 {difference['first_divergence']}"
-                "（融合尾声从 FP32 累加器量化，未融合路径先落 BF16 中间张量，舍入本就不同）"
+                f"{axis} {left}↔{right} 首处差异 {difference['first_divergence']}"
+                "（两条轴都不是逐位等价：core 改变 K 向归约顺序，producer 融合尾声从 FP32 累加器量化）"
             )
     return {"case": CASE_FUSION, "failures": failures, "notes": notes}
 

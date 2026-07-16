@@ -603,10 +603,11 @@ def validate_confirmation_frozen(frozen: FrozenBatch) -> None:
             or not all(isinstance(item, str) and item for item in artifact_triple):
         raise OrchestratorError("冻结配置必须记录三项 FP8 artifact_triple")
 
+    # 并发档以 TableSpec 为唯一来源：Table 1 已改为 1/8/16，summary 也按同一份校验。
     group_contracts = {
-        "table1": (5, [1, 8]),
+        "table1": (5, list(TABLES["table1"].concurrencies)),
         "table3": (5, None),
-        "tableA_tpot": (5, [1, 8]),
+        "tableA_tpot": (5, list(TABLES["tableA_tpot"].concurrencies)),
         "tableA_capacity": (3, [1]),
         "tableA_ppl": (1, [1]),
     }
@@ -725,6 +726,7 @@ def _table2_resolved_config(payload: dict, cell: dict) -> dict:
         "attention_backend": cell["attention_backend"],
         "operator_backend": cell["operator_backend"],
         "gdn_decode_frontend_backend": cell["gdn_decode_frontend_backend"],
+        "gdn_decode_core_backend": cell["gdn_decode_core_backend"],
         "w8a8_producer_fusion": cell["w8a8_producer_fusion"],
         "w8a8_fp8_producer_backend": cell.get("w8a8_fp8_producer_backend"),
         "w8a8_fp8_gemm_backend": cell.get("w8a8_fp8_gemm_backend"),

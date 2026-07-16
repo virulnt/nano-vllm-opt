@@ -3,7 +3,7 @@
 <rect width="100%" height="100%" fill="white"/>
 <text x="48" y="40.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">FIG. 05  /  NANO–VLLM OPT</text>
 <text x="48" y="88.86" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="31" fill="#26364a">Gated DeltaNet：一条带记忆的计算图</text>
-<text x="48" y="121.96000000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">从投影与卷积到 delta update    /    纯 cached decode 的 CUDA frontend 与 FP8 producer fusion</text>
+<text x="48" y="121.96000000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">从投影与卷积到 delta update    /    纯 cached decode 的 CUDA frontend、CUDA decode core 与 FP8 producer fusion</text>
 <polyline points="48,143 1752,143" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48" y="180" width="1704" height="404" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66" y="208.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#8062aa">A  /  GDN FORWARD  ·  X [T,d]</text>
@@ -4658,7 +4658,7 @@ z
 
 
 
-<text x="500" y="1097.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">Prefill 使用 FLA chunk，decode 使用 recurrent；冻结几何；图中省略部分 reshape，公式不替代具体舍入契约。</text><svg x="50" y="1082.35" xmlns:xlink="http://www.w3.org/1999/xlink" width="409.524" height="20" viewBox="0 0 445.928 18.1482" xmlns="http://www.w3.org/2000/svg" version="1.1">
+<text x="500" y="1097.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">Prefill 走 FLA chunk；decode 默认 FLA recurrent，core=cuda 时 packed conv → gdn_decode_core 按 slot 原地读写 state pool；冻结几何，公式不替代舍入契约。</text><svg x="50" y="1082.35" xmlns:xlink="http://www.w3.org/1999/xlink" width="409.524" height="20" viewBox="0 0 445.928 18.1482" xmlns="http://www.w3.org/2000/svg" version="1.1">
  <metadata>
   <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
    <cc:Work>

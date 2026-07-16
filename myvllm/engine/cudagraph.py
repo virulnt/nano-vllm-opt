@@ -44,6 +44,8 @@ class CUDAGraphManager:
             "hybrid-exact-bucket-v1",
             getattr(self.config, "gdn_decode_frontend_backend", "unfused"),
             "gdn-decode-frontend-v1",
+            getattr(self.config, "gdn_decode_core_backend", "fla"),
+            "gdn-decode-core-v1",
         )
 
     def can_replay(self, batch_size: int) -> bool:
