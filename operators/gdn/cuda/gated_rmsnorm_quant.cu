@@ -233,10 +233,10 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
 at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                           const at::Tensor &weight, const at::Tensor &state_slots);
 // 定义在 gdn_decode_core.cu。
-at::Tensor gdn_decode_core_cuda(const at::Tensor &mixed_qkv, const at::Tensor &a, const at::Tensor &b,
-                                const at::Tensor &A_log, const at::Tensor &dt_bias,
-                                const at::Tensor &recurrent_state, const at::Tensor &state_slots,
-                                int64_t num_key_heads, int64_t head_dim, double scale, double eps);
+at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &A_log,
+                                       const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
+                                       const at::Tensor &state_slots, int64_t num_key_heads, int64_t head_dim,
+                                       double scale, double eps);
 }  // namespace nano_gdn
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -248,7 +248,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("head_dim"));
     m.def("causal_conv_update_packed", &nano_gdn::causal_conv_update_packed_cuda, py::arg("projected_qkv"),
           py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"));
-    m.def("gdn_decode_core", &nano_gdn::gdn_decode_core_cuda, py::arg("mixed_qkv"), py::arg("a"), py::arg("b"),
+    m.def("gdn_decode_core_packed", &nano_gdn::gdn_decode_core_packed_cuda, py::arg("mixed_qkv"), py::arg("ba"),
           py::arg("A_log"), py::arg("dt_bias"), py::arg("recurrent_state"), py::arg("state_slots"),
           py::arg("num_key_heads"), py::arg("head_dim"), py::arg("scale"), py::arg("eps"));
 }

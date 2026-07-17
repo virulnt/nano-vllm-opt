@@ -96,8 +96,12 @@ class HybridStatePool:
         """尚未绑定给任何请求的 active slot 数；准入据此判断能否再收一个恢复。"""
         return len(self._free_slots)
 
-    def slots_for_with_new(self, sequence_ids: list[int]) -> tuple[torch.Tensor, tuple[bool, ...]]:
-        """取得批次 state slots，并标出本次新建、已清零的 slot。"""
+    def slot_ids_for_with_new(self, sequence_ids: list[int]) -> tuple[list[int], tuple[bool, ...]]:
+        """取得批次 state slot 的 host 编号，并标出本次新建、已清零的 slot。
+
+        账本、清零与满池语义是唯一实现；`slots_for_with_new` / `reserve_slot` 都经这里。满池时
+        不回滚同一批里已分配的槽位（与旧接口一致），调用方按异常处理。
+        """
         slots = []
         newly_allocated = []
         for sequence_id in sequence_ids:
@@ -114,10 +118,21 @@ class HybridStatePool:
                 self._sequence_to_slot[sequence_id] = slot
             slots.append(slot)
             newly_allocated.append(is_new)
-        return (
-            torch.tensor(slots, dtype=torch.int64, device=self.conv_states.device),
-            tuple(newly_allocated),
-        )
+        return slots, tuple(newly_allocated)
+
+    def slots_for_with_new(self, sequence_ids: list[int]) -> tuple[torch.Tensor, tuple[bool, ...]]:
+        """`slot_ids_for_with_new` 的 Tensor 物化：pool 在 CUDA 上时经 pinned host 异步上传。
+
+        只给 prefill 与尚未接 persistent decode metadata 的路径用；目标 device 取 pool 自己的
+        device 而不是默认 device——worker 构造期默认 device 是 CUDA，CPU pool 在那时会误建 pinned
+        CUDA Tensor。
+        """
+        slots, newly_allocated = self.slot_ids_for_with_new(sequence_ids)
+        device = self.conv_states.device
+        if device.type != "cuda":
+            return torch.tensor(slots, dtype=torch.int64, device="cpu"), newly_allocated
+        host = torch.tensor(slots, dtype=torch.int64, device="cpu", pin_memory=True)
+        return host.to(device, non_blocking=True), newly_allocated
 
     def slots_for(self, sequence_ids: list[int]) -> torch.Tensor:
         """取得批次 state slots；新分配或复用的 slot 在暴露前整层清零。"""
@@ -132,10 +147,11 @@ class HybridStatePool:
         return slot
 
     def reserve_slot(self, sequence_id: int) -> int:
-        """为 restore 预留并清零一个新 slot，尚未绑定给可执行 batch。"""
+        """为 restore 预留并清零一个新 slot，尚未绑定给可执行 batch；直接返回 host 编号。"""
         if sequence_id in self._sequence_to_slot:
             raise RuntimeError(f"seq {sequence_id} 已拥有 GDN state slot，不能重复 reserve")
-        return int(self.slots_for([sequence_id]).item())
+        slots, _ = self.slot_ids_for_with_new([sequence_id])
+        return slots[0]
 
     def release_slot(self, sequence_id: int, expected_slot: int) -> None:
         """按身份释放 slot，拒绝旧 generation 误释放已复用的资源。"""

@@ -21,6 +21,9 @@
 // 与 FLA 的已知非 bit-exact 来源：K 向归约顺序（warp 交错行 + 跨 warp 求和 vs tl.sum）、sqrt 后除 vs
 // rsqrt 乘、exp 实现。只影响 §3.3 的冻结容差，不改语义。
 //
+// gate 以 packed ba [B, 2·HV] 传入，b 在前、a 在后（b 指针 = base，a 指针 = base + HV，行步长 2·HV）；
+// kernel 通过 gate_stride 参数寻址，与曾经的独立 a / b 布局（行步长 HV）共用同一实现。
+//
 // 只接受 K = V = 128、BF16 activation、FP32 state；其它几何显式报错，不做 fallback。
 
 #include <cuda_bf16.h>
@@ -72,14 +75,15 @@ __device__ __forceinline__ float warp_sum(float value) {
 template <bool kDtBiasIsBF16>
 __global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
     const __nv_bfloat16 *__restrict__ mixed_qkv,  // [B, C]，packed [Q | K | V]
-    const __nv_bfloat16 *__restrict__ a,          // [B, HV]
-    const __nv_bfloat16 *__restrict__ b,          // [B, HV]
+    const __nv_bfloat16 *__restrict__ a,          // [B, HV]:(gate_stride, 1)
+    const __nv_bfloat16 *__restrict__ b,          // [B, HV]:(gate_stride, 1)
     const float *__restrict__ A_log,              // [HV]
     const void *__restrict__ dt_bias,             // [HV]，BF16 或 FP32
     float *__restrict__ pool,                     // [capacity, HV, K, V]，原地
     const int64_t *__restrict__ state_slots,      // [B]
     __nv_bfloat16 *__restrict__ out,              // [B, HV, V]
-    int num_key_heads, int num_value_heads, int conv_dim, int capacity, float scale, float eps) {
+    int num_key_heads, int num_value_heads, int conv_dim, int capacity, int gate_stride, float scale,
+    float eps) {
     __shared__ float s_q[kHeadDim];
     __shared__ float s_k[kHeadDim];
     __shared__ float s_v[kHeadDim];
@@ -116,12 +120,12 @@ __global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
         }
     }
     if (tid == 0) {
-        const int64_t head_index = sequence * num_value_heads + hv;
-        const float x = __bfloat162float(a[head_index]) + load_dt_bias<kDtBiasIsBF16>(dt_bias, hv);
+        const int64_t gate_index = sequence * static_cast<int64_t>(gate_stride) + hv;
+        const float x = __bfloat162float(a[gate_index]) + load_dt_bias<kDtBiasIsBF16>(dt_bias, hv);
         const float softplus = x > kSoftplusThreshold ? x : log1pf(expf(x));
         s_decay = expf(-expf(A_log[hv]) * softplus);
         // sigmoid 先舍到 BF16 再升回 FP32：复现生产路径 `in_proj_b(...).sigmoid()` 的 BF16 输出。
-        const float sigmoid = 1.0f / (1.0f + expf(-__bfloat162float(b[head_index])));
+        const float sigmoid = 1.0f / (1.0f + expf(-__bfloat162float(b[gate_index])));
         s_beta = __bfloat162float(__float2bfloat16(sigmoid));
     }
     __syncthreads();  // s_sq / s_v / s_decay / s_beta 对全 CTA 可见
@@ -199,39 +203,30 @@ __global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
 
 }  // namespace
 
-/// \brief Qwen3.5 GDN 单 token decode core：按 state_slots 原地更新 recurrent pool 并返回 per-head 输出。
-/// \param mixed_qkv [B, C] BF16 contiguous，packed [Q | K | V]，C = 2·H·K + HV·V。
-/// \param a, b [B, HV] BF16 contiguous（in_proj_a / in_proj_b 输出）。
-/// \param A_log [HV] FP32 contiguous。
-/// \param dt_bias [HV] BF16 或 FP32 contiguous，按参数实际 dtype；kernel 载入后升 FP32。
-/// \param recurrent_state [capacity, HV, K, V] FP32 contiguous、16 字节对齐；原地改写 state_slots 指向的行。
-/// \param state_slots [B] int64 contiguous，互异且落在 [0, capacity)；越界 device assert。
-/// \param scale 非正表示按 head_dim^-0.5 解析。
-/// \return [B, HV, V] BF16，新分配。
-///
-/// 当前 stream 上异步执行，无 host 同步、无 kernel 内分配，可被 CUDA graph 捕获。B=0 不 launch。
-/// 只接受 K = V = 128、HV % H == 0；其它几何显式报错，不做 fallback。
-at::Tensor gdn_decode_core_cuda(const at::Tensor &mixed_qkv, const at::Tensor &a, const at::Tensor &b,
-                                const at::Tensor &A_log, const at::Tensor &dt_bias,
-                                const at::Tensor &recurrent_state, const at::Tensor &state_slots,
-                                int64_t num_key_heads, int64_t head_dim, double scale, double eps) {
-    for (const auto *tensor : {&mixed_qkv, &a, &b, &A_log, &dt_bias, &recurrent_state, &state_slots}) {
+namespace {
+
+// 校验与 launch：a / b 指针已按 packed 布局解析，gate_stride 为它们的行步长（元素）。
+at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor &gate_owner,
+                                  const __nv_bfloat16 *a, const __nv_bfloat16 *b, int64_t gate_stride,
+                                  const at::Tensor &A_log, const at::Tensor &dt_bias,
+                                  const at::Tensor &recurrent_state, const at::Tensor &state_slots,
+                                  int64_t num_key_heads, int64_t head_dim, double scale, double eps) {
+    for (const auto *tensor : {&mixed_qkv, &gate_owner, &A_log, &dt_bias, &recurrent_state, &state_slots}) {
         TORCH_CHECK(tensor->is_cuda() && tensor->device() == mixed_qkv.device(),
                     "gdn_decode_core requires all tensors on the same CUDA device");
         TORCH_CHECK(tensor->is_contiguous(), "gdn_decode_core requires contiguous inputs");
     }
-    TORCH_CHECK(mixed_qkv.scalar_type() == at::kBFloat16 && a.scalar_type() == at::kBFloat16 &&
-                    b.scalar_type() == at::kBFloat16,
-                "gdn_decode_core only supports bfloat16 mixed_qkv/a/b, got ", mixed_qkv.scalar_type());
+    TORCH_CHECK(mixed_qkv.scalar_type() == at::kBFloat16, "gdn_decode_core only supports bfloat16 mixed_qkv, got ",
+                mixed_qkv.scalar_type());
     TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log must be float32, got ", A_log.scalar_type());
     TORCH_CHECK(dt_bias.scalar_type() == at::kBFloat16 || dt_bias.scalar_type() == at::kFloat,
                 "dt_bias must be bfloat16 or float32, got ", dt_bias.scalar_type());
     TORCH_CHECK(recurrent_state.scalar_type() == at::kFloat, "recurrent_state must be float32");
     TORCH_CHECK(state_slots.scalar_type() == at::kLong, "state_slots must be int64");
-    TORCH_CHECK(mixed_qkv.dim() == 2 && a.dim() == 2 && b.dim() == 2 && A_log.dim() == 1 && dt_bias.dim() == 1 &&
-                    recurrent_state.dim() == 4 && state_slots.dim() == 1,
-                "gdn_decode_core: mixed_qkv [B,C], a/b [B,HV], A_log/dt_bias [HV], recurrent_state "
-                "[capacity,HV,K,V], state_slots [B]");
+    TORCH_CHECK(mixed_qkv.dim() == 2 && A_log.dim() == 1 && dt_bias.dim() == 1 && recurrent_state.dim() == 4 &&
+                    state_slots.dim() == 1,
+                "gdn_decode_core: mixed_qkv [B,C], A_log/dt_bias [HV], recurrent_state [capacity,HV,K,V], "
+                "state_slots [B]");
     TORCH_CHECK(head_dim == kHeadDim && recurrent_state.size(2) == kHeadDim && recurrent_state.size(3) == kHeadDim,
                 "gdn_decode_core v1 only supports K = V = 128, got head_dim=", head_dim,
                 " state=", recurrent_state.sizes());
@@ -241,15 +236,13 @@ at::Tensor gdn_decode_core_cuda(const at::Tensor &mixed_qkv, const at::Tensor &a
     const int64_t capacity = recurrent_state.size(0);
     const int64_t num_value_heads = recurrent_state.size(1);
     TORCH_CHECK(num_key_heads > 0 && num_value_heads % num_key_heads == 0, "HV must be a multiple of H");
-    TORCH_CHECK(a.size(0) == batch && b.size(0) == batch && a.size(1) == num_value_heads &&
-                    b.size(1) == num_value_heads,
-                "a/b must be [B, HV] with HV=", num_value_heads, ", got ", a.sizes(), " / ", b.sizes());
     TORCH_CHECK(A_log.size(0) == num_value_heads && dt_bias.size(0) == num_value_heads, "A_log/dt_bias must be [HV]");
     TORCH_CHECK(conv_dim == 2 * num_key_heads * head_dim + num_value_heads * head_dim, "mixed_qkv width ", conv_dim,
                 " != 2*H*K + HV*V");
     TORCH_CHECK(state_slots.size(0) == batch, "state_slots must hold one slot per sequence, got ",
                 state_slots.size(0), " for batch ", batch);
     TORCH_CHECK(capacity <= std::numeric_limits<int>::max(), "capacity exceeds the CUDA kernel index range");
+    TORCH_CHECK(gate_stride <= std::numeric_limits<int>::max(), "gate stride exceeds the CUDA kernel index range");
     // state 按 float4 读写；contiguous 不蕴含 16 字节对齐（任意 storage offset 的 view 也 contiguous）。
     TORCH_CHECK((reinterpret_cast<uintptr_t>(recurrent_state.data_ptr()) & 0xF) == 0,
                 "recurrent_state must be 16-byte aligned for float4 access");
@@ -278,13 +271,11 @@ at::Tensor gdn_decode_core_cuda(const at::Tensor &mixed_qkv, const at::Tensor &a
     auto stream = at::cuda::getCurrentCUDAStream();
     auto launch = [&](auto kernel) {
         kernel<<<grid, kThreads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16 *>(mixed_qkv.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16 *>(a.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16 *>(b.data_ptr<at::BFloat16>()), A_log.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16 *>(mixed_qkv.data_ptr<at::BFloat16>()), a, b, A_log.data_ptr<float>(),
             dt_bias.data_ptr(), recurrent_state.data_ptr<float>(), state_slots.data_ptr<int64_t>(),
             reinterpret_cast<__nv_bfloat16 *>(out.data_ptr<at::BFloat16>()), static_cast<int>(num_key_heads),
             static_cast<int>(num_value_heads), static_cast<int>(conv_dim), static_cast<int>(capacity),
-            resolved_scale, static_cast<float>(eps));
+            static_cast<int>(gate_stride), resolved_scale, static_cast<float>(eps));
     };
     if (dt_bias.scalar_type() == at::kBFloat16) {
         launch(gdn_decode_core_kernel<true>);
@@ -293,6 +284,42 @@ at::Tensor gdn_decode_core_cuda(const at::Tensor &mixed_qkv, const at::Tensor &a
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
+}
+
+}  // namespace
+
+/// \brief Qwen3.5 GDN 单 token decode core：按 state_slots 原地更新 recurrent pool 并返回 per-head 输出。
+/// \param mixed_qkv [B, C] BF16 contiguous，packed [Q | K | V]，C = 2·H·K + HV·V。
+/// \param ba [B, 2·HV] BF16 contiguous，前 HV 列是 b、后 HV 列是 a（`in_proj_ba = [in_proj_b | in_proj_a]` 的输出）。
+/// \param A_log [HV] FP32 contiguous。
+/// \param dt_bias [HV] BF16 或 FP32 contiguous，按参数实际 dtype；kernel 载入后升 FP32。
+/// \param recurrent_state [capacity, HV, K, V] FP32 contiguous、16 字节对齐；原地改写 state_slots 指向的行。
+/// \param state_slots [B] int64 contiguous，互异且落在 [0, capacity)；越界 device assert。
+/// \param scale 非正表示按 head_dim^-0.5 解析。
+/// \return [B, HV, V] BF16，新分配。
+///
+/// 当前 stream 上异步执行，无 host 同步、无 kernel 内分配，可被 CUDA graph 捕获。B=0 在解析 packed 指针
+/// 偏移之前直接返回空结果、不 launch。只接受 K = V = 128、HV % H == 0；其它几何显式报错，不做 fallback。
+at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &A_log,
+                                       const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
+                                       const at::Tensor &state_slots, int64_t num_key_heads, int64_t head_dim,
+                                       double scale, double eps) {
+    TORCH_CHECK(ba.is_cuda() && ba.device() == mixed_qkv.device(),
+                "gdn_decode_core requires all tensors on the same CUDA device");
+    TORCH_CHECK(ba.is_contiguous(), "gdn_decode_core requires contiguous inputs");
+    TORCH_CHECK(ba.scalar_type() == at::kBFloat16, "gdn_decode_core_packed only supports bfloat16 ba, got ",
+                ba.scalar_type());
+    TORCH_CHECK(ba.dim() == 2, "gdn_decode_core_packed: ba must be [B, 2*HV]");
+    const int64_t num_value_heads = recurrent_state.dim() == 4 ? recurrent_state.size(1) : -1;
+    TORCH_CHECK(ba.size(0) == mixed_qkv.size(0) && ba.size(1) == 2 * num_value_heads,
+                "ba must be [B, 2*HV] with HV=", num_value_heads, ", got ", ba.sizes());
+    if (mixed_qkv.size(0) == 0) {
+        return launch_gdn_decode_core(mixed_qkv, ba, nullptr, nullptr, 2 * num_value_heads, A_log, dt_bias,
+                                      recurrent_state, state_slots, num_key_heads, head_dim, scale, eps);
+    }
+    const auto *base = reinterpret_cast<const __nv_bfloat16 *>(ba.data_ptr<at::BFloat16>());
+    return launch_gdn_decode_core(mixed_qkv, ba, base + num_value_heads, base, 2 * num_value_heads, A_log, dt_bias,
+                                  recurrent_state, state_slots, num_key_heads, head_dim, scale, eps);
 }
 
 }  // namespace nano_gdn

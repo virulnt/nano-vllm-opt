@@ -229,4 +229,6 @@ class GPUWorker:
             self.resources.hybrid_prefix_offload.drain()
         if not self.config.enforce_eager:
             self.runner.cudagraphs.destroy()
+        # graph 销毁之后才能放掉它引用的 persistent metadata 缓冲。
+        self.runner.close()
         torch.cuda.synchronize()
