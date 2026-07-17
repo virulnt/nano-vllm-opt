@@ -242,6 +242,8 @@ def run_preflight(
         raise ValueError("gdn_decode_frontend_backend 必须是 'auto'、'unfused' 或 'cuda'")
     if config.gdn_decode_core_backend not in ("auto", "fla", "cuda"):
         raise ValueError("gdn_decode_core_backend 必须是 'auto'、'fla' 或 'cuda'")
+    if config.gdn_prefill_conv_backend not in ("torch", "fla"):
+        raise ValueError("gdn_prefill_conv_backend 必须是 'torch' 或 'fla'")
     if config.quantization == "w8a8":
         logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
         config.quantization = "w8a8_int8"

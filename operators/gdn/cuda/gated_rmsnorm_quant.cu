@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace nano_gdn {
@@ -237,6 +239,7 @@ at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Te
                                        const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
                                        const at::Tensor &state_slots, int64_t num_key_heads, int64_t head_dim,
                                        double scale, double eps);
+std::map<std::string, int64_t> gdn_decode_core_kernel_attributes();
 }  // namespace nano_gdn
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -251,4 +254,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gdn_decode_core_packed", &nano_gdn::gdn_decode_core_packed_cuda, py::arg("mixed_qkv"), py::arg("ba"),
           py::arg("A_log"), py::arg("dt_bias"), py::arg("recurrent_state"), py::arg("state_slots"),
           py::arg("num_key_heads"), py::arg("head_dim"), py::arg("scale"), py::arg("eps"));
+    m.def("gdn_decode_core_kernel_attributes", &nano_gdn::gdn_decode_core_kernel_attributes);
 }

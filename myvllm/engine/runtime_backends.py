@@ -164,6 +164,9 @@ def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
         load_gdn_extension()
         _warmup_gdn_decode_frontend(config, rank)
     layers = binder(backend)
+    # 有 decode frontend setter 的模型（Qwen3.5）同样持有 prefill conv setter；两者一起绑定。
+    prefill_conv = config.gdn_prefill_conv_backend
+    model.set_gdn_prefill_conv_backend(prefill_conv)
     core = config.gdn_decode_core_backend
     core_binder = getattr(model, "set_gdn_decode_core_backend", None)
     if core_binder is None:
@@ -181,6 +184,7 @@ def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
                 {
                     "backend": backend,
                     "core": core,
+                    "prefill_conv": prefill_conv,
                     "layers": layers,
                     "enforce_eager": enforce_eager,
                     "graph_policy": "hybrid-exact-bucket-v1",

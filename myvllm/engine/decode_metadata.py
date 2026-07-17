@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import torch
 
-__all__ = ["DecodeMetadataBuffers", "DecodeMetadataView"]
+__all__ = ["DecodeMetadataBuffers", "DecodeMetadataView", "SamplingMetadataBuffers"]
 
 METADATA_FIELDS = ("input_ids", "positions", "slot_mapping", "context_lens", "block_tables", "state_slots")
 
@@ -239,3 +239,76 @@ class _CaptureRow:
 
     def __len__(self) -> int:
         return 1
+
+
+SAMPLING_FIELDS = (("temperature", torch.float32), ("top_p", torch.float32), ("top_k", torch.int64), ("min_p", torch.float32))
+
+
+class _SamplingStaging:
+    """一个 pinned host slot：四个 sampling 参数列 + 保护复用的 event。"""
+
+    def __init__(self, capacity: int, *, pinned: bool) -> None:
+        self.columns = {
+            name: torch.zeros(capacity, dtype=dtype, device="cpu", pin_memory=pinned) for name, dtype in SAMPLING_FIELDS
+        }
+        self.np = {name: tensor.numpy() for name, tensor in self.columns.items()}
+        self.event: torch.cuda.Event | None = torch.cuda.Event() if pinned else None
+        self.recorded = False
+
+
+class SamplingMetadataBuffers:
+    """每步 sampling 参数（temperature / top_p / top_k / min_p）的 persistent device 缓冲 + pinned staging ring。
+
+    与 `DecodeMetadataBuffers` 同一模式：device 张量构造期分配一次，每步按 ``[:batch]`` 整段
+    ``non_blocking`` H2D，staging slot 复用前等它上一次的 event。取代原来每步为每个参数各建一个
+    pinned 临时张量再上传（1–4 次 alloc + H2D），prefill 与 decode 都走这里。device 侧消费者
+    （sampler）与下一步的覆写在同一 compute stream 上，复用只靠 stream 顺序。
+    """
+
+    def __init__(self, capacity: int, device: torch.device | str, *, staging_slots: int = 2) -> None:
+        if capacity < 1 or staging_slots < 1:
+            raise ValueError(f"capacity / staging_slots 必须 >= 1，实际 {capacity} / {staging_slots}")
+        self.capacity = capacity
+        self.device = torch.device(device)
+        pinned = self.device.type == "cuda"
+        self.columns = {name: torch.zeros(capacity, dtype=dtype, device=self.device) for name, dtype in SAMPLING_FIELDS}
+        self._staging = [_SamplingStaging(capacity, pinned=pinned) for _ in range(staging_slots)]
+        self._next_staging = 0
+
+    def _acquire_staging(self) -> _SamplingStaging:
+        staging = self._staging[self._next_staging]
+        self._next_staging = (self._next_staging + 1) % len(self._staging)
+        if staging.event is not None and staging.recorded and not staging.event.query():
+            staging.event.synchronize()
+        return staging
+
+    def write(self, seqs) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        """上传本批的 sampling 参数，返回 ``(temperatures, filters)``：没有任何序列开 top_p / top_k /
+        min_p 时 ``filters`` 为 None，且这三列不上传。返回的都是 device 缓冲的 ``[:batch]`` 视图。"""
+        batch = len(seqs)
+        if batch < 1 or batch > self.capacity:
+            raise ValueError(f"batch={batch} 必须满足 1 <= batch <= {self.capacity}")
+        staging = self._acquire_staging()
+        host = staging.np
+        host["temperature"][:batch] = [seq.temperature for seq in seqs]
+        with_filters = any(seq.top_p < 1 or seq.top_k > 0 or seq.min_p > 0 for seq in seqs)
+        names = ("temperature", "top_p", "top_k", "min_p") if with_filters else ("temperature",)
+        if with_filters:
+            host["top_p"][:batch] = [seq.top_p for seq in seqs]
+            host["top_k"][:batch] = [seq.top_k for seq in seqs]
+            host["min_p"][:batch] = [seq.min_p for seq in seqs]
+        non_blocking = staging.event is not None
+        for name in names:
+            self.columns[name][:batch].copy_(staging.columns[name][:batch], non_blocking=non_blocking)
+        if staging.event is not None:
+            staging.event.record(torch.cuda.current_stream(self.device))
+            staging.recorded = True
+        temperatures = self.columns["temperature"][:batch]
+        if not with_filters:
+            return temperatures, None
+        return temperatures, (self.columns["top_p"][:batch], self.columns["top_k"][:batch], self.columns["min_p"][:batch])
+
+    def close(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+        self._staging.clear()
