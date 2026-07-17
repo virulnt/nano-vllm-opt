@@ -113,7 +113,8 @@ def causal_conv_update_qkv(
     """按 slot 原地更新 GDN conv state，并直接产出连续 grouped Q/K/V。
 
     Args:
-        projected_qkv: ``[B, C]`` BF16 CUDA contiguous，本轮 raw projection。
+        projected_qkv: ``[B, C]`` BF16 CUDA，本轮 raw projection；最后维连续，行步长可大于 C
+            （`in_proj_qkvz` 输出 ``[B, C + value_dim]`` 的前 C 列视图），wrapper 取 ``stride(0)`` 寻址。
         conv_state: ``[capacity, C, 4]`` BF16 CUDA contiguous，当前层的 conv state pool
             slice。**原地**改写 `state_slots` 指向的行，其余行逐位不变；不触碰
             recurrent state。
@@ -152,6 +153,9 @@ def causal_conv_update_packed(
 ) -> torch.Tensor:
     """`causal_conv_update_qkv` 的原地变体：SiLU 结果写回 ``projected_qkv`` 自身并返回它。
 
+    ``projected_qkv`` 的布局契约与 `causal_conv_update_qkv` 相同（最后维连续、行步长可大于 C）；
+    传 strided 视图时原地写回的就是 ``qkvz`` 的前 C 列。
+
     数值、conv state 更新与 slot 契约与 `causal_conv_update_qkv` 逐位一致（共用同一 device
     helper）；区别只是输出保持 packed ``[B, C]`` 布局，供 `gdn_decode_core_packed` 按 stride 直接寻址，
     不再物化三块 Q/K/V。``B=0`` 时不 launch、不写 state。
@@ -175,7 +179,8 @@ def gdn_decode_core_packed(
     """按 ``state_slots`` 原地更新 GDN recurrent pool 并返回 ``[B, HV, V]`` BF16 输出。
 
     Args:
-        mixed_qkv: ``[B, C]`` BF16 contiguous，`causal_conv_update_packed` 的原地输出。
+        mixed_qkv: ``[B, C]`` BF16，`causal_conv_update_packed` 的原地输出；最后维连续，行步长
+            可大于 C（与 conv 入口同一契约）。
         ba: ``[B, 2*HV]`` BF16 contiguous，前 HV 列是 b、后 HV 列是 a（`in_proj_ba` 的输出）。
         A_log: ``[HV]`` FP32。
         dt_bias: ``[HV]``，BF16 或 FP32（按参数实际 dtype）。

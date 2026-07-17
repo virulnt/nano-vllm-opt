@@ -285,7 +285,19 @@ class ColumnParallelLinear(LinearBase):
 
 
 class MergedColumnParallelLinear(ColumnParallelLinear):
-    """把 gate/up 等多个 column-parallel 投影合并到一个连续权重。"""
+    """把 gate/up 等多个 column-parallel 投影合并到一个连续权重。
+
+    ``merge_mode`` 只决定 packed 权重怎么执行，不改变模块对外的 ``[M, sum(output_sizes)]`` 输出：
+
+    - ``"merged"``：一次 GEMM。量化路径（CUTLASS / Triton 逐列独立）与 MLP 的 gate_up 用它。
+    - ``"segmented"``：逐段 ``torch.mm(x, W_seg.t(), out=y[:, off:off+n])`` 写进同一块预分配输出。
+      cuBLAS BF16 对不同 N 会选不同 kernel / 归约顺序（N=12288 vs 8192+4096、N=64 vs 32 在部分 M
+      下约一半元素差 1 ULP，经 GDN 512 步 recurrence 放大到 NLL +1.2%），分段 GEMM 与独立
+      Linear 逐位一致；``out=`` 的列段视图直接作为 cuBLAS 的 ldc，没有 cat / copy。只支持浮点、
+      ``bias=False``、2D 输入的推理用法，其它组合在构造期拒绝，不做 fallback。
+
+    与 ``LinearBase._gemm``（量化 GEMM 的 backend）是两个概念：前者是"几次 GEMM"，后者是"哪个 kernel"。
+    """
 
     def __init__(
         self,
@@ -294,9 +306,35 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         bias: bool = False,
         *,
         quantize: bool = True,
+        merge_mode: str = "merged",
     ):
+        if merge_mode not in ("merged", "segmented"):
+            raise ValueError(f"merge_mode 必须是 'merged' 或 'segmented'，实际 {merge_mode!r}")
         self.output_sizes = output_sizes
+        self.merge_mode = merge_mode
         super().__init__(input_size, sum(output_sizes), bias, quantize=quantize)
+        if merge_mode == "segmented":
+            if self.execution_plan is not None:
+                raise ValueError(
+                    f"merge_mode='segmented' 只支持浮点权重，执行方案 {self.execution_plan} 请用 'merged'"
+                )
+            if bias:
+                raise ValueError("merge_mode='segmented' 不支持 bias")
+            # `torch.mm(out=)` 不记录 autograd；这是推理专用路径，权重在构造期就声明不求导，
+            # 而不是等 forward 时报 "out= ... requires grad"。
+            self.weight.requires_grad_(False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.merge_mode == "merged":
+            return super().forward(x)
+        if x.dim() != 2:
+            raise ValueError(f"merge_mode='segmented' 只接受二维 [M, K] 输入，实际 shape={tuple(x.shape)}")
+        y = torch.empty((x.shape[0], self.weight.shape[0]), dtype=x.dtype, device=x.device)
+        offset = 0
+        for size in self.output_sizes:
+            torch.mm(x, self.weight[offset : offset + size].t(), out=y[:, offset : offset + size])
+            offset += size
+        return y
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int):
         shard_offset = sum(self.output_sizes[:loaded_shard_id]) // self.tp_size

@@ -74,7 +74,7 @@ __device__ __forceinline__ float warp_sum(float value) {
 // dt_bias 按参数实际 dtype 模板化载入后升 FP32，避免在 Python 侧物化一份 FP32 副本。
 template <bool kDtBiasIsBF16>
 __global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
-    const __nv_bfloat16 *__restrict__ mixed_qkv,  // [B, C]，packed [Q | K | V]
+    const __nv_bfloat16 *__restrict__ mixed_qkv,  // [B, C]:(qkv_stride, 1)，packed [Q | K | V]
     const __nv_bfloat16 *__restrict__ a,          // [B, HV]:(gate_stride, 1)
     const __nv_bfloat16 *__restrict__ b,          // [B, HV]:(gate_stride, 1)
     const float *__restrict__ A_log,              // [HV]
@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
     float *__restrict__ pool,                     // [capacity, HV, K, V]，原地
     const int64_t *__restrict__ state_slots,      // [B]
     __nv_bfloat16 *__restrict__ out,              // [B, HV, V]
-    int num_key_heads, int num_value_heads, int conv_dim, int capacity, int gate_stride, float scale,
+    int num_key_heads, int num_value_heads, int64_t qkv_stride, int capacity, int gate_stride, float scale,
     float eps) {
     __shared__ float s_q[kHeadDim];
     __shared__ float s_k[kHeadDim];
@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
 
     // 阶段 1: prologue——q/k/v 进 smem，q/k 做 L2 norm，thread 0 算 decay 与 beta。
-    const __nv_bfloat16 *token = mixed_qkv + sequence * static_cast<int64_t>(conv_dim);
+    const __nv_bfloat16 *token = mixed_qkv + sequence * qkv_stride;
     float q = 0.0f;
     float k = 0.0f;
     if (tid < kHeadDim) {
@@ -214,8 +214,18 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
     for (const auto *tensor : {&mixed_qkv, &gate_owner, &A_log, &dt_bias, &recurrent_state, &state_slots}) {
         TORCH_CHECK(tensor->is_cuda() && tensor->device() == mixed_qkv.device(),
                     "gdn_decode_core requires all tensors on the same CUDA device");
-        TORCH_CHECK(tensor->is_contiguous(), "gdn_decode_core requires contiguous inputs");
     }
+    for (const auto *tensor : {&gate_owner, &A_log, &dt_bias, &recurrent_state, &state_slots}) {
+        TORCH_CHECK(tensor->is_contiguous(), "gdn_decode_core requires contiguous inputs (except mixed_qkv rows)");
+    }
+    // mixed_qkv 只要求最后维连续：它通常是 in_proj_qkvz 输出 [B, C + value_dim] 的前 C 列视图，
+    // 由 causal_conv_update_packed 原地写好；行步长直接取 stride(0)（B<=1 时不参与寻址）。
+    TORCH_CHECK(mixed_qkv.dim() == 2 && (mixed_qkv.size(1) == 0 || mixed_qkv.stride(1) == 1),
+                "gdn_decode_core requires mixed_qkv [B, C] with a contiguous last dim, got strides ",
+                mixed_qkv.strides());
+    TORCH_CHECK(mixed_qkv.size(0) <= 1 || mixed_qkv.stride(0) >= mixed_qkv.size(1),
+                "gdn_decode_core requires mixed_qkv.stride(0) >= C, got stride ", mixed_qkv.stride(0), " for C=",
+                mixed_qkv.size(1));
     TORCH_CHECK(mixed_qkv.scalar_type() == at::kBFloat16, "gdn_decode_core only supports bfloat16 mixed_qkv, got ",
                 mixed_qkv.scalar_type());
     TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log must be float32, got ", A_log.scalar_type());
@@ -233,6 +243,7 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
 
     const int64_t batch = mixed_qkv.size(0);
     const int64_t conv_dim = mixed_qkv.size(1);
+    const int64_t qkv_stride = batch > 1 ? mixed_qkv.stride(0) : conv_dim;
     const int64_t capacity = recurrent_state.size(0);
     const int64_t num_value_heads = recurrent_state.size(1);
     TORCH_CHECK(num_key_heads > 0 && num_value_heads % num_key_heads == 0, "HV must be a multiple of H");
@@ -274,8 +285,8 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
             reinterpret_cast<const __nv_bfloat16 *>(mixed_qkv.data_ptr<at::BFloat16>()), a, b, A_log.data_ptr<float>(),
             dt_bias.data_ptr(), recurrent_state.data_ptr<float>(), state_slots.data_ptr<int64_t>(),
             reinterpret_cast<__nv_bfloat16 *>(out.data_ptr<at::BFloat16>()), static_cast<int>(num_key_heads),
-            static_cast<int>(num_value_heads), static_cast<int>(conv_dim), static_cast<int>(capacity),
-            static_cast<int>(gate_stride), resolved_scale, static_cast<float>(eps));
+            static_cast<int>(num_value_heads), qkv_stride, static_cast<int>(capacity), static_cast<int>(gate_stride),
+            resolved_scale, static_cast<float>(eps));
     };
     if (dt_bias.scalar_type() == at::kBFloat16) {
         launch(gdn_decode_core_kernel<true>);
@@ -289,7 +300,8 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
 }  // namespace
 
 /// \brief Qwen3.5 GDN 单 token decode core：按 state_slots 原地更新 recurrent pool 并返回 per-head 输出。
-/// \param mixed_qkv [B, C] BF16 contiguous，packed [Q | K | V]，C = 2·H·K + HV·V。
+/// \param mixed_qkv [B, C] BF16，packed [Q | K | V]，C = 2·H·K + HV·V；最后维连续，行步长可大于 C
+///        （in_proj_qkvz 输出的前 C 列视图）。
 /// \param ba [B, 2·HV] BF16 contiguous，前 HV 列是 b、后 HV 列是 a（`in_proj_ba = [in_proj_b | in_proj_a]` 的输出）。
 /// \param A_log [HV] FP32 contiguous。
 /// \param dt_bias [HV] BF16 或 FP32 contiguous，按参数实际 dtype；kernel 载入后升 FP32。

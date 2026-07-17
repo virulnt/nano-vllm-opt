@@ -87,14 +87,14 @@ __device__ __forceinline__ __nv_bfloat16 conv_update_channel(BF16x4 *state_row, 
 // [0, key_dim) / [key_dim, 2*key_dim) / [2*key_dim, C) 分别落到 Q/K/V；三个边界都是
 // kThreads 的整数倍（wrapper 已校验），所以同一个 CTA 只写一块 buffer，没有分支发散。
 __global__ void causal_conv_update_qkv_kernel(
-    const __nv_bfloat16 *__restrict__ projected,  // [B, C]
+    const __nv_bfloat16 *__restrict__ projected,  // [B, C]，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,       // [capacity, C, 4]，原地更新
     const __nv_bfloat16 *__restrict__ weight,     // [C, 4]
     const int64_t *__restrict__ state_slots,      // [B]
     __nv_bfloat16 *__restrict__ query,            // [B, key_dim]
     __nv_bfloat16 *__restrict__ key,              // [B, key_dim]
     __nv_bfloat16 *__restrict__ value,            // [B, value_dim]
-    int conv_dim, int key_dim, int capacity) {
+    int conv_dim, int64_t projected_row_stride, int key_dim, int capacity) {
     const int channel = blockIdx.x * kThreads + threadIdx.x;
     if (channel >= conv_dim) {
         return;  // 尾块：conv_dim 不必是 kThreads 的倍数。
@@ -109,8 +109,8 @@ __global__ void causal_conv_update_qkv_kernel(
     BF16x4 *const state_row =
         reinterpret_cast<BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel;
     const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
-    const __nv_bfloat16 output = conv_update_channel(
-        state_row, taps, projected[sequence * static_cast<int64_t>(conv_dim) + channel]);
+    const __nv_bfloat16 output =
+        conv_update_channel(state_row, taps, projected[sequence * projected_row_stride + channel]);
 
     // 阶段 2: 按 channel 区间落到三块独立连续 buffer，FLA 入口因此不再需要 contiguous copy。
     if (channel < key_dim) {
@@ -126,11 +126,11 @@ __global__ void causal_conv_update_qkv_kernel(
 // packed 变体：SiLU 结果原地覆盖 projected 的同一元素。每线程先把 current 读进寄存器再写，
 // channel 间无依赖，原地安全；输出布局与输入相同 [B, C]，供 decode core 按 stride 直接寻址。
 __global__ void causal_conv_update_packed_kernel(
-    __nv_bfloat16 *__restrict__ projected,        // [B, C]，原地
+    __nv_bfloat16 *__restrict__ projected,        // [B, C]，原地，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,       // [capacity, C, 4]，原地
     const __nv_bfloat16 *__restrict__ weight,     // [C, 4]
     const int64_t *__restrict__ state_slots,      // [B]
-    int conv_dim, int capacity) {
+    int conv_dim, int64_t projected_row_stride, int capacity) {
     const int channel = blockIdx.x * kThreads + threadIdx.x;
     if (channel >= conv_dim) {
         return;
@@ -141,12 +141,28 @@ __global__ void causal_conv_update_packed_kernel(
     BF16x4 *const state_row =
         reinterpret_cast<BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel;
     const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
-    __nv_bfloat16 *const element = projected + sequence * static_cast<int64_t>(conv_dim) + channel;
+    __nv_bfloat16 *const element = projected + sequence * projected_row_stride + channel;
     *element = conv_update_channel(state_row, taps, *element);
 }
 
+// projected_qkv 的行步长：最后维必须连续，行步长可以大于 C——它通常是 in_proj_qkvz 输出
+// [B, C + value_dim] 的前 C 列视图（qkvz 合并 GEMM 后不再为 conv 单独 contiguous）。B<=1 时
+// stride(0) 不参与寻址，按 C 取。
+int64_t projected_row_stride(const char *name, const at::Tensor &projected_qkv) {
+    const int64_t conv_dim = projected_qkv.size(1);
+    TORCH_CHECK(projected_qkv.size(1) == 0 || projected_qkv.stride(1) == 1, name,
+                " requires projected_qkv with a contiguous last dim, got strides ", projected_qkv.strides());
+    if (projected_qkv.size(0) <= 1) {
+        return conv_dim;
+    }
+    TORCH_CHECK(projected_qkv.stride(0) >= conv_dim, name, " requires projected_qkv.stride(0) >= C, got stride ",
+                projected_qkv.stride(0), " for C=", conv_dim);
+    return projected_qkv.stride(0);
+}
+
 // 两个 wrapper 共用的契约校验：dtype、维度、连续性、channel 计数、conv 宽度、索引范围与
-// 8 字节对齐。head 几何只有拆分变体需要，留在各自 wrapper。
+// 8 字节对齐。projected_qkv 只要求最后维连续（行步长见 projected_row_stride），其余张量
+// contiguous。head 几何只有拆分变体需要，留在各自 wrapper。
 void check_conv_update_contract(const char *name, const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                 const at::Tensor &weight, const at::Tensor &state_slots) {
     TORCH_CHECK(projected_qkv.is_cuda() && conv_state.is_cuda() && weight.is_cuda() && state_slots.is_cuda(), name,
@@ -163,9 +179,9 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
     TORCH_CHECK(conv_state.dim() == 3, "conv_state must have shape [capacity, C, W]");
     TORCH_CHECK(weight.dim() == 2, "weight must have shape [C, W]");
     TORCH_CHECK(state_slots.dim() == 1, "state_slots must have shape [B]");
-    TORCH_CHECK(projected_qkv.is_contiguous() && conv_state.is_contiguous() && weight.is_contiguous() &&
-                    state_slots.is_contiguous(),
-                name, " requires contiguous inputs");
+    TORCH_CHECK(conv_state.is_contiguous() && weight.is_contiguous() && state_slots.is_contiguous(), name,
+                " requires contiguous conv_state / weight / state_slots");
+    projected_row_stride(name, projected_qkv);
 
     const int64_t batch = projected_qkv.size(0);
     const int64_t conv_dim = projected_qkv.size(1);
@@ -191,7 +207,8 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
 }  // namespace
 
 /// \brief Qwen3.5 GDN decode frontend：原地更新 conv state 并直接产出连续 grouped Q/K/V。
-/// \param projected_qkv [B, C] BF16 CUDA，本轮 raw projection，contiguous。
+/// \param projected_qkv [B, C] BF16 CUDA，本轮 raw projection；最后维连续，行步长可大于 C
+///        （in_proj_qkvz 输出的前 C 列视图）。
 /// \param conv_state [capacity, C, 4] BF16 CUDA，当前层的 conv state pool slice，contiguous；
 ///        **原地**改写 state_slots 指向的行，其余行逐位不变。不触碰 recurrent state。
 /// \param weight [C, 4] BF16 CUDA contiguous，即 conv1d.weight.squeeze(1)。
@@ -204,8 +221,8 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
 ///         [1, B, num_value_heads, head_dim]，均 BF16 且各自连续，不与输入 alias。
 ///
 /// 在调用方的当前 CUDA stream 上异步执行，无 host 同步，可被 CUDA graph 捕获。B=0 时不 launch、
-/// 不写 state，直接返回空张量。只接受 BF16 与 kernel 宽度 4；其它 dtype、宽度或不连续布局
-/// 显式报错，不提供精度或 backend fallback。
+/// 不写 state，直接返回空张量。只接受 BF16 与 kernel 宽度 4；其它 dtype、宽度或不满足布局契约
+/// 的输入显式报错，不提供精度或 backend fallback。
 std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_qkv,
                                                     const at::Tensor &conv_state, const at::Tensor &weight,
                                                     const at::Tensor &state_slots, int64_t num_key_heads,
@@ -261,14 +278,16 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
         state_slots.data_ptr<int64_t>(), reinterpret_cast<__nv_bfloat16 *>(query.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(key.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(value.data_ptr<at::BFloat16>()), static_cast<int>(conv_dim),
-        static_cast<int>(key_dim), static_cast<int>(capacity));
+        projected_row_stride("causal_conv_update_qkv", projected_qkv), static_cast<int>(key_dim),
+        static_cast<int>(capacity));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     return {query, key, value};
 }
 
 /// \brief `causal_conv_update_qkv` 的 packed / 原地变体：SiLU 结果写回 projected_qkv 自身。
-/// \param projected_qkv [B, C] BF16 CUDA contiguous；**原地**覆盖为 conv+SiLU 输出并原样返回。
+/// \param projected_qkv [B, C] BF16 CUDA，最后维连续、行步长可大于 C；**原地**覆盖为 conv+SiLU
+///        输出并原样返回（strided 视图时即写回 qkvz 的前 C 列）。
 /// \param conv_state, weight, state_slots 与 `causal_conv_update_qkv` 相同契约。
 /// \return projected_qkv 本身（同一 storage、同一 data_ptr）。
 ///
@@ -302,7 +321,8 @@ at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const
         reinterpret_cast<__nv_bfloat16 *>(projected_qkv.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(conv_state.data_ptr<at::BFloat16>()),
         reinterpret_cast<const __nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), state_slots.data_ptr<int64_t>(),
-        static_cast<int>(conv_dim), static_cast<int>(capacity));
+        static_cast<int>(conv_dim), projected_row_stride("causal_conv_update_packed", projected_qkv),
+        static_cast<int>(capacity));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return projected_qkv;
 }
