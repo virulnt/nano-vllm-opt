@@ -12,7 +12,7 @@ from myvllm.quant.scheme import ExecutionPlan
 def _rmsnorm_quantized_impl(plan: ExecutionPlan, backend: str):
     """只导入显式选择的 producer backend。"""
     if backend == "cuda":
-        from operators.fused_quant.cuda import (
+        from operators.quant.cuda import (
             rmsnorm_quantized,
             rmsnorm_quantized_fp8,
         )
@@ -20,7 +20,7 @@ def _rmsnorm_quantized_impl(plan: ExecutionPlan, backend: str):
         return rmsnorm_quantized if plan is ExecutionPlan.W8A8_INT8 else rmsnorm_quantized_fp8
     if backend != "triton":
         raise ValueError(f"未知 fused RMSNorm producer backend: {backend!r}")
-    from operators.fused_quant.triton import (
+    from operators.quant.triton import (
         rmsnorm_quantized,
         rmsnorm_quantized_fp8,
     )

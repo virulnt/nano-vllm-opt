@@ -8,27 +8,42 @@ import torch
 
 from myvllm.engine.kv.quant import KVQuantMode, get_kv_quant_mode
 from myvllm.utils.context import Context, PrefillGroup
-from operators.kv_cache.pytorch import (
+from operators.attention.pytorch import (
     paged_attention_int8_reference,
     paged_prefill_attention_int8_reference,
-    scatter_int8_reference,
+    varlen_attention_ref,
 )
-from operators.mini_flash_attention.pytorch import varlen_attention_ref
+from operators.kv.pytorch import scatter_int8_reference
+from operators.kv_scoring.pytorch import accumulate_scores
 
 
 # Backend callable 在 backend 构造时绑定；wrapper 保留 lazy import，避免导入 CUDA 主线时
 # 顺带加载 Triton 实现。所有 consumer wrapper 使用同一份 engine-side 调用契约。
-def store_kvcache(k, v, slot_mapping, k_cache, v_cache, **kwargs):
+def store_kvcache(k, v, slot_mapping, k_cache, v_cache):
     # engine 契约是 (k, v, slot_mapping, k_cache, v_cache)，triton 实现的位置参数顺序是
     # (k, v, k_cache, v_cache, slot_mapping)——这里做换位转发，位置参数顺序写错会把
     # slot_mapping 当 k_cache 传进 kernel，静默写坏 KV。
-    from operators.kv_cache.triton import store_kvcache as impl
+    from operators.kv.triton import store_kvcache as impl
 
-    return impl(k, v, k_cache, v_cache, slot_mapping, **kwargs)
+    return impl(k, v, k_cache, v_cache, slot_mapping)
+
+
+# 驱逐分数页是 operators.kv_scoring 的可选能力：分数页存在时才 import 并调用带分数的入口，
+# 主线 store 入口不接受 score_sum。原精度 K/V 的分数由独立 kernel 归约，与 payload scatter 顺序无关。
+def store_kvcache_score_triton(k, v, slot_mapping, k_cache, score_sum, *, layer_id):
+    from operators.kv_scoring.triton import store_fp16_score as impl
+
+    return impl(k, v, slot_mapping, k_cache, score_sum, layer_id=layer_id)
+
+
+def store_kvcache_score_cuda(k, v, slot_mapping, k_cache, score_sum, *, layer_id):
+    from operators.kv_scoring.cuda import store_fp16_score as impl
+
+    return impl(k, v, slot_mapping, k_cache, score_sum, layer_id=layer_id)
 
 
 def varlen_prefill_triton(q, k, v, metadata, softmax_scale):
-    from operators.mini_flash_attention.triton.prefill import varlen_prefill_triton as impl
+    from operators.attention.triton.prefill import varlen_prefill_triton as impl
 
     return impl(
         q,
@@ -42,7 +57,7 @@ def varlen_prefill_triton(q, k, v, metadata, softmax_scale):
 
 
 def _varlen_prefill_cuda(q, k, v, metadata, softmax_scale, block_table=None):
-    from operators.mini_flash_attention.cuda import flash_attn_varlen_func_cuda as impl
+    from operators.attention.cuda import flash_attn_varlen_func_cuda as impl
 
     return impl(
         q,
@@ -82,7 +97,7 @@ def varlen_prefill_flash(q, k, v, metadata, softmax_scale):
 
 
 def paged_prefill_triton(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.triton.prefill import paged_prefill_triton as impl
+    from operators.attention.triton.prefill import paged_prefill_triton as impl
 
     return impl(
         q,
@@ -105,7 +120,7 @@ def paged_prefill_flash(q, storage, metadata, softmax_scale):
 
 
 def paged_decode_triton(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.triton.decode import paged_decode_triton as impl
+    from operators.attention.triton.decode import paged_decode_triton as impl
 
     return impl(
         q,
@@ -118,7 +133,7 @@ def paged_decode_triton(q, storage, metadata, softmax_scale):
 
 
 def paged_decode_cuda(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.cuda import flash_attn_with_kvcache_cuda as impl
+    from operators.attention.cuda import flash_attn_with_kvcache_cuda as impl
 
     return impl(
         q.unsqueeze(1),
@@ -144,7 +159,7 @@ def paged_decode_flash(q, storage, metadata, softmax_scale):
 
 
 def paged_prefill_quantized_triton(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.triton.prefill import paged_prefill_quantized_triton as impl
+    from operators.attention.triton.prefill import paged_prefill_quantized_triton as impl
 
     return impl(
         q,
@@ -161,7 +176,7 @@ def paged_prefill_quantized_triton(q, storage, metadata, softmax_scale):
 
 
 def paged_prefill_quantized_cuda(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.cuda import paged_prefill_quantized_cuda as impl
+    from operators.attention.cuda import paged_prefill_quantized_cuda as impl
 
     return impl(
         q,
@@ -177,7 +192,7 @@ def paged_prefill_quantized_cuda(q, storage, metadata, softmax_scale):
 
 
 def paged_decode_quantized(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.triton.paged_decode_quantized import paged_decode_quantized as impl
+    from operators.attention.triton.paged_decode_quantized import paged_decode_quantized as impl
 
     return impl(
         q,
@@ -207,13 +222,13 @@ def _paged_decode_quantized_cuda(impl, q, storage, metadata, softmax_scale):
 
 
 def paged_decode_quantized_cuda(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_cuda_auto
+    from operators.attention.cuda.kernel import paged_decode_quantized_cuda_auto
 
     return _paged_decode_quantized_cuda(paged_decode_quantized_cuda_auto, q, storage, metadata, softmax_scale)
 
 
 def paged_decode_quantized_fp8_cuda(q, storage, metadata, softmax_scale):
-    from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_fp8_cuda_auto
+    from operators.attention.cuda.kernel import paged_decode_quantized_fp8_cuda_auto
 
     return _paged_decode_quantized_cuda(paged_decode_quantized_fp8_cuda_auto, q, storage, metadata, softmax_scale)
 
@@ -282,17 +297,20 @@ def _import_flash_attn():
 class Fp16KVBackend:
     """保持模型 dtype KV Cache 的无状态 backend。
 
-    开启 score 驱逐时，FP16/BF16 scatter 与量化路径一样在写入前的 K/V 上更新独立
-    FP32 分数页；payload 不量化不等于省略驱逐元数据。``attention_backend="cuda"``
-    走原生 CUDA FP16/BF16 scatter、score、varlen/paged prefill 与 paged decode，
-    不会回落 Triton。
+    开启 score 驱逐时，FP16/BF16 scatter 之后再由 ``operators.kv_scoring`` 的独立归约核在
+    写入前的 K/V 上更新 FP32 分数页；payload 不量化不等于省略驱逐元数据。
+    ``attention_backend="cuda"`` 走原生 CUDA FP16/BF16 scatter、score、varlen/paged prefill 与
+    paged decode，不会回落 Triton。
     """
 
     def __init__(self, attention_backend: str = "triton"):
         if attention_backend == "cuda":
-            from operators.kv_cache.cuda import store_fp16 as store_impl
+            from operators.kv.cuda import store_fp16 as store_impl
+
+            score_impl = store_kvcache_score_cuda
         else:
             store_impl = store_kvcache
+            score_impl = store_kvcache_score_triton
         try:
             self._fresh_prefill_impl, self._paged_prefill_impl, self._decode_impl = {
                 "triton": (varlen_prefill_triton, paged_prefill_triton, paged_decode_triton),
@@ -302,6 +320,7 @@ class Fp16KVBackend:
         except KeyError:
             raise ValueError(f"未知 attention_backend: {attention_backend!r}") from None
         self._store_impl = store_impl
+        self._score_impl = score_impl
         self.attention_backend = attention_backend
 
     def _store(
@@ -312,15 +331,11 @@ class Fp16KVBackend:
         metadata: Context,
     ) -> None:
         if _has_storage(storage):
-            self._store_impl(
-                k,
-                v,
-                metadata.slot_mapping,
-                storage.k_cache,
-                storage.v_cache,
-                score_sum=storage.score_sum,
-                layer_id=storage.layer_id,
-            )
+            self._store_impl(k, v, metadata.slot_mapping, storage.k_cache, storage.v_cache)
+            if storage.score_sum is not None:
+                self._score_impl(
+                    k, v, metadata.slot_mapping, storage.k_cache, storage.score_sum, layer_id=storage.layer_id
+                )
 
     def prefill(
         self,
@@ -421,9 +436,11 @@ class TorchReferenceKVBackend:
                 storage.v_cache,
                 storage.k_scale_cache,
                 storage.v_scale_cache,
-                score_sum=storage.score_sum,
-                layer_id=storage.layer_id,
             )
+            if storage.score_sum is not None:
+                accumulate_scores(
+                    k, v, metadata.slot_mapping, storage.k_cache, storage.score_sum, layer_id=storage.layer_id
+                )
 
     def prefill(
         self,
@@ -542,23 +559,27 @@ class QuantizedKVBackend:
         if mode not in self._PAYLOAD_DTYPE:
             raise ValueError(f"QuantizedKVBackend 不支持的 KV 量化模式: {mode}")
         if attention_backend == "triton":
-            from operators.kv_cache.triton import quantize_and_scatter_per_token_head as store_impl
+            from operators.kv.triton import quantize_and_scatter_per_token_head as store_impl
+            from operators.kv_scoring.triton import quantize_and_scatter_per_token_head_with_score as scored_impl
 
             plan = (store_impl, varlen_prefill_triton, paged_prefill_quantized_triton, paged_decode_quantized)
         elif attention_backend == "cuda":
-            from operators.kv_cache.cuda import store_fp8, store_int8
+            from operators.kv.cuda import store_fp8, store_int8
+            from operators.kv_scoring.cuda import store_fp8_with_score, store_int8_with_score
 
+            is_int8 = mode is KVQuantMode.INT8_PER_TOKEN_HEAD
+            scored_impl = store_int8_with_score if is_int8 else store_fp8_with_score
             plan = (
-                store_int8 if mode is KVQuantMode.INT8_PER_TOKEN_HEAD else store_fp8,
+                store_int8 if is_int8 else store_fp8,
                 varlen_prefill_cuda,
                 paged_prefill_quantized_cuda,
-                paged_decode_quantized_cuda
-                if mode is KVQuantMode.INT8_PER_TOKEN_HEAD
-                else paged_decode_quantized_fp8_cuda,
+                paged_decode_quantized_cuda if is_int8 else paged_decode_quantized_fp8_cuda,
             )
         else:
             raise ValueError(f"量化 KV 消费端只支持 triton 或 cuda，收到 {attention_backend!r}")
         self._store_impl, self._fresh_prefill_impl, self._paged_prefill_impl, self._decode_impl = plan
+        # 量化路径的分数在同一个融合写核内归约；分数页存在时整次写入改走 kv_scoring 的带分数入口。
+        self._scored_store_impl = scored_impl
         self.mode = mode
         self.attention_backend = attention_backend
         self.payload_dtype = self._PAYLOAD_DTYPE[mode]
@@ -571,8 +592,14 @@ class QuantizedKVBackend:
         metadata: Context,
     ) -> None:
         _require_int8_storage(storage, self.payload_dtype)
-        if _has_storage(storage):
+        if not _has_storage(storage):
+            return
+        if storage.score_sum is None:
             self._store_impl(
+                k, v, metadata.slot_mapping, storage.k_cache, storage.v_cache, storage.k_scale_cache, storage.v_scale_cache
+            )
+        else:
+            self._scored_store_impl(
                 k,
                 v,
                 metadata.slot_mapping,
@@ -580,7 +607,7 @@ class QuantizedKVBackend:
                 storage.v_cache,
                 storage.k_scale_cache,
                 storage.v_scale_cache,
-                score_sum=storage.score_sum,
+                storage.score_sum,
                 layer_id=storage.layer_id,
             )
 

@@ -8,8 +8,8 @@ from myvllm.layers.linear import (
     get_w8a8_int8_producer_backend,
 )
 from myvllm.quant.scheme import ExecutionPlan
-from operators.fused_quant.cuda import silu_and_mul_quantized as silu_and_mul_quantized_cuda
-from operators.fused_quant.cuda import (
+from operators.quant.cuda import silu_and_mul_quantized as silu_and_mul_quantized_cuda
+from operators.quant.cuda import (
     silu_and_mul_quantized_fp8 as silu_and_mul_quantized_fp8_cuda,
 )
 
@@ -20,7 +20,7 @@ def _silu_and_mul_quantized_impl(plan: ExecutionPlan, backend: str):
         return silu_and_mul_quantized_cuda if plan is ExecutionPlan.W8A8_INT8 else silu_and_mul_quantized_fp8_cuda
     if backend != "triton":
         raise ValueError(f"未知 fused activation producer backend: {backend!r}")
-    from operators.fused_quant.triton import (
+    from operators.quant.triton import (
         silu_and_mul_quantized,
         silu_and_mul_quantized_fp8,
     )

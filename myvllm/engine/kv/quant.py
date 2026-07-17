@@ -3,7 +3,7 @@
 INT8/FP8 都是每 token、每 KV head 一个 FP32 scale 且无零点，scale 页必须与 payload 同生命周期；未知名称显式报错，``int8`` 仅规范化为兼容别名。
 """
 
-from operators.kv_cache.contracts import KVQuantMode, has_scale_cache, payload_dtype, quant_bounds
+from operators.kv.contracts import KVQuantMode, has_scale_cache, payload_dtype, quant_bounds
 
 # 保留引擎侧导入路径：配置名/别名属于 myvllm，存储枚举与数值边界属于 operators。
 __all__ = [

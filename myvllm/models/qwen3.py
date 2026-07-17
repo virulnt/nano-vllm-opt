@@ -13,11 +13,19 @@ from myvllm.utils.context import get_context
 _DECODE_QKV_PREPROCESS_BACKEND = "unfused"
 
 
-def fused_qk_norm_rope_quant_store(*args, **kwargs):
-    """延迟导入 native wrapper，避免 operator → myvllm → model 的初始化环。"""
-    from operators.kv_cache.cuda import fused_qk_norm_rope_quant_store as impl
+def fused_qk_norm_rope_quant_store(*args, score_sum=None, layer_id=-1):
+    """延迟导入 native wrapper，避免 operator → myvllm → model 的初始化环。
 
-    return impl(*args, **kwargs)
+    分数页存在时改走 ``operators.kv_scoring`` 的带分数入口（同一个 kernel，打开融合分数分支）；
+    主线入口不接受 ``score_sum``。
+    """
+    if score_sum is None:
+        from operators.attention.preprocess.cuda import fused_qk_norm_rope_quant_store as impl
+
+        return impl(*args)
+    from operators.kv_scoring.cuda import fused_qk_norm_rope_quant_store_with_score as impl
+
+    return impl(*args, score_sum, layer_id=layer_id)
 
 
 def set_decode_qkv_preprocess_backend(backend: str) -> None:
