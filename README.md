@@ -8,42 +8,75 @@
 
 **Highlights**
 
-- CUDA fusion：并发 8 稳态 TPOT **-7.3%**
-- Prefix reuse：TTFT p99 **-88.0%**，SLO 达标吞吐 **+23.4%**
-- Hybrid swap：抢占恢复停顿 **1.133 s → 61.4 ms（-94.6%）**，零额外重算
-- W8A8 + FP8 KV：KV 容量 **6.74×**
+- GDN decode 全融合栈（decode core + producer fusion）：并发 8 / 16 稳态 TPOT **-16.0% / -31.9%**
+- Prefix reuse：GPU 检查点容量不足（`exceeds_gpu`）场景 TTFT p95 **-86.3%**；GPU 容量已够
+  （`fits_gpu`）场景无明显收益，见表 2
+- Hybrid swap：抢占恢复停顿 **0.850 s → 55.8 ms（-93.4%，15.2×）**，零额外重算
+- W8A8 + FP8 KV：KV 容量 **6.81×**（本项未重测，沿用 `20260915-gdn-core-r1` 批次）
 
 ## 实测结果
 
-测试环境：RTX 4070 SUPER 12 GB（driver 610.57.04）、CUDA 12.8、PyTorch 2.10.0+cu128、Triton 3.6.0。以下结果只代表各表列出的配置和负载，不同批次的数字不能混算；结果来源见「复现」。
+测试环境：RTX 4070 SUPER 12 GB（driver 610.57.04）、CUDA 12.8、PyTorch 2.10.0+cu128、Triton 3.6.0。以下结果只代表各表列出的配置和负载，不同批次的数字不能混算；结果来源见「复现」。表 1/1B/2/3 来自当前 HEAD（`37a0e46d`，含 GDN 投影收口、FLA prefill conv、producer fusion、hybrid dense graph bucket 六个提交）confirmation 级重冻批次 `20260917-hotpath-refreeze-r1`；表 A 未重测，仍是 `20260915-gdn-core-r1` 批次的历史数字。
 
 | 表 | 内容 | 测试负载与次数 |
 | --- | --- | --- |
-| 表 1 | CUDA 融合：从局部算子到端到端收益 | kernel 微基准；1024 输入 / 256 输出 token、并发 1 / 8 / 16，端到端对照测量 5 组 |
-| 表 2 | 混合前缀复用 | 每请求 2304 token（2048 共享前缀 + 256 独立后缀）；1 请求/秒；3 个 seed，各 360 秒 |
-| 表 3 | 混合状态抢占恢复 | 两个请求，各 8192 输入 / 32 输出 token；固定请求与抢占顺序，测量 5 组 |
+| 表 0 | GDN decode hot path 改了什么 | 结构说明，不含性能数字 |
+| 表 1 | GDN decode 优化的逐层性能归因 | kernel 微基准；模型端 1024 输入 / 256 输出 token、并发 1 / 8 / 16，5 组成对 |
+| 表 1B | 表 1 模型端的完整 2×2 消融 | 同表 1 模型端负载，decode core × producer fusion 四臂，5 组成对 |
+| 表 2 | 混合前缀复用 | 每请求 2304 token（2048 共享前缀 + 256 独立后缀）；1 请求/秒；`exceeds_gpu`/`fits_gpu` 两场景各 3 个 seed，各 360 秒 |
+| 表 3 | 混合状态抢占恢复 | 两个请求，各 8192 输入 / 32 输出 token；固定请求与抢占顺序，5 组 |
 | 表 A | 量化的 Memory / Quality Trade-off | KV 容量 3 次构建、TPOT 融合栈 5 组成对、完整 WikiText-2 困惑度 |
 
 指标口径：
 
 - **TTFT**：请求到达到首个输出 token 的时间。
-- **稳态 TPOT**（表 1、表 A）：所有序列都已输出首个 token 后，不含预填充的解码步骤中，token 间隔的均值。
+- **稳态 TPOT**（表 1、表 1B、表 A）：所有序列都已输出首个 token 后，不含预填充的解码步骤中，token 间隔的均值。
 - **请求级 TPOT**（表 2）：单个请求首末输出 token 之间的平均 token 间隔。
 - **成对降幅 / 比值**：先在每组内计算优化配置相对同组基线的变化，再取各组中位数；不直接用两列中位数相除。
 
-### 表 1：CUDA 融合——从 kernel 到模型
+### 表 0：GDN decode hot path 改了什么
 
-固定 FP8 W8A8 + FP8 KV、CUDA attention、GDN 前端融合（前端融合与 unfused 逐位一致，已不作消融轴），关闭前缀缓存，GPU 显存利用率设为 0.85。消融两条轴：**GDN decode core**（按 `state_slots` 直接原地读写 recurrent state pool 的 CUDA kernel，替代 gather → FLA recurrent → scatter）与 **producer fusion**。先用独立 kernel 微基准（冷 L2，24 个独立 state pool）测量 decode core 前后的开销，再在相同执行配置下运行并发 1 / 8 / 16 的推理测试。端到端耗时为五组成对中位数。
+只说明结构变化，不放性能数字（数字见表 1/1B）；对照的是 `gdn_decode_frontend_backend`/`gdn_decode_core_backend` 均为 `unfused`/`fla` 的历史路径。
 
-| 测量范围               | 测量对象                        |                基线 → 优化后 | 结果                                                   |
-| ---------------------- | ------------------------------- | ---------------------------: | ------------------------------------------------------ |
-| kernel                 | GDN recurrent 段，每层，B=8     |          173.1 → 76.9 µs     | 与移植的 vLLM packed Triton 参照（78.1 µs）持平        |
-| kernel                 | GDN recurrent 段，每层，B=16    |          455.0 → 157.3 µs    | **−65%**；参照 156.4 µs                                |
-| 整层（CUDA graph）      | GDN 层，B=8 / B=16              | 287.0 → 200.2 / 566.0 → 274.2 µs | −30% / −52%；24 层折算 2.1 / 7.0 ms/step          |
-| 模型：仅 decode core   | 并发 8 / 16 稳态 TPOT           | 18.046 → 16.138 / 25.329 → 18.330 ms/token | 成对降幅中位数 **10.57% / 27.59%**       |
-| 模型：两种融合均开启   | 并发 8 / 16 稳态 TPOT           | 18.046 → 15.830 / 25.329 → 18.077 ms/token | 成对降幅中位数 **12.25% / 28.57%**       |
+| 阶段 | 历史路径 | 当前默认实现 |
+| --- | --- | --- |
+| 输入量化 | `in_proj_qkvz` / `in_proj_ba` 各自量化输入 hidden state | `decode_shared_fp8_quant`：一次 `fp8_quant_per_token` 产出的 FP8 A8，供两个投影的 `forward_quantized` 共享（仅 W8A8_FP8 执行方案） |
+| 输入 Projection | q/k/v/z、b/a 六个独立 Linear | 收口为 `in_proj_qkvz`（q\|k\|v\|z）与 `in_proj_ba`（b\|a）两个 packed projection，按执行方案决定 1 次或 segmented 多次 GEMM |
+| Conv（prefill / chunked prefill / 混批） | 逐序列 `F.conv1d` + SiLU（`gdn_prefill_conv_backend="torch"`） | FLA packed `causal_conv1d`，按 `cu_seqlens_q` 一次处理所有序列（`"fla"`，默认） |
+| Conv（decode） | 同 prefill 路径，逐序列临时缓冲拼接 history | `causal_conv_update_qkv` / `causal_conv_update_packed` 按 `state_slots` 原地更新 conv state，输出为 `in_proj_qkvz` 的行步长视图 |
+| Recurrent core | gather state → FLA `fused_recurrent` → scatter 回 pool（`gdn_decode_core_backend="fla"`） | `gdn_decode_core_packed` 按 `state_slots` 直接原地读写 `recurrent_state_cache`，无 gather/scatter（`"cuda"`，默认） |
+| 输出 | `Qwen3_5RMSNormGated` 输出 BF16 → `out_proj` 自行量化 | producer fusion 开启时 `forward_quantized` 直接产出 FP8 (`output_q`, `output_scale`) 喂给 `out_proj.forward_quantized`，省去中间 BF16 张量与独立量化 kernel |
+| Decode 步 metadata | 每步在 host 上现拼 `input_ids`/`positions`/`block_tables` 等再整体拷入 device | `DecodeMetadataBuffers`：persistent device 缓冲 + 2-slot pinned staging ring，`data_ptr` 恒定；CUDA graph capture 后 replay 不再回填 |
+| CUDA Graph | 稀疏 batch bucket（1/2/4/8 + 16 的倍数） | hybrid 模型在 `1..min(max_num_seqs, 32)` 内逐个 batch 精确捕获（dense bucket），之上仍稀疏捕获 |
 
-并发 1 的 TPOT 为 14.348 → 13.845（core）/ 13.599（两者）ms/token。收益随并发增长：并发 ≤ 8 时 batch-local state 仍留在 48 MB L2，可删的主要是三次 kernel 的 L2 往返与 gate / beta 小 kernel；并发 16 起 recurrent state（每序列 2 MiB）溢出 L2，gather / scatter 各付一次 DRAM 往返，直接寻址把它们整段删掉。整层折算与模型实测对得上（并发 8 节省 1.91 ms/step vs 折算 2.1 ms；并发 16 节省 7.00 ms vs 7.0 ms）。仅开 producer fusion 的一行降幅 0.97% / 0.79%，不据两者全开的一行单独判断它的收益。decode core 改变 K 向归约顺序，与 FLA 路径不逐位一致；数值契约与真实模型 teacher-forced decode-NLL（差 ≤ 0.42%）见本地报告 §4.8。
+### 表 1：GDN decode 优化的逐层性能归因
+
+固定 FP8 W8A8 + FP8 KV、CUDA attention，关闭前缀缓存，GPU 显存利用率 0.85。kernel 段用独立微基准（冷 L2，24 个独立 state pool）；kernel 与 CUDA graph 整层这两行的实现（`operators/recurrent/gdn/cuda/kernel.py`）未被本轮涉及的六个提交触碰，沿用 `20260915-gdn-core-r1` 批次数字；模型端已按当前 HEAD 用 confirmation 协议重新测量（4 臂 2×2、并发 1/8/16、5 组成对，完整消融矩阵见表 1B）。
+
+| 层级 | 测量对象 | 并发/Batch | Baseline | Optimized | 降幅 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Kernel（未重测，见上） | GDN recurrent 段，每层 | B=8 | 173.1 µs | 76.9 µs | 55.6% |
+| Kernel（未重测，见上） | GDN recurrent 段，每层 | B=16 | 455.0 µs | 157.3 µs | 65.4% |
+| 整层 CUDA graph（未重测，见上） | 完整 GDN 层 | B=8 | 287.0 µs | 200.2 µs | 30.2% |
+| 整层 CUDA graph（未重测，见上） | 完整 GDN 层 | B=16 | 566.0 µs | 274.2 µs | 51.6% |
+| 模型（本轮重测） | 稳态 TPOT，全融合栈 | C=1 | 13.701 ms | 12.379 ms | 9.65% |
+| 模型（本轮重测） | 稳态 TPOT，全融合栈 | C=8 | 17.273 ms | 14.504 ms | 16.02% |
+| 模型（本轮重测） | 稳态 TPOT，全融合栈 | C=16 | 24.460 ms | 16.669 ms | 31.86% |
+
+kernel/整层两行早于本轮六个提交（GDN 投影收口、FLA prefill conv、producer fusion、hybrid dense graph bucket），其中 GDN 投影收口与 producer fusion 会改变整层前向的算子组成，这两行**可能已经随之变化、本轮未验证**，不作为当前实现的确认值，只保留作历史参照；kernel 本身的数学实现未被这些提交触碰，仍然有效。模型端是本轮唯一确认的层级，数字来自表 1B 的 `core_producer` 臂（decode core + producer fusion 全开），对 `baseline`（两者都关）逐组配对降幅中位数。
+
+### 表 1B：GDN decode 优化消融（decode core × producer fusion）
+
+`gdn_decode_frontend_backend` 固定 `cuda`（前端融合与 unfused 逐位一致，已验证过不再作为独立消融轴，见表 0）。评审建议里"共享 FP8 输入量化 / qkvz 合并投影 / dense CUDA graph bucket"分别作为独立消融行——这些在当前实现里都已经收口进 `gdn_decode_frontend_backend="cuda"` 与 CUDA graph 运行时内部，不是可单独开关的旋钮；重新拆出开关意味着在生产代码里恢复已经被有意合并掉的旧路径，本次不做。下表是当前 harness 实际支持、真实跑出的 2×2：
+
+| GDN decode core | producer 融合 | 稳态 TPOT，C=1（ms/token） | 稳态 TPOT，C=8（ms/token） | 稳态 TPOT，C=16（ms/token） | C=8 降幅 | C=16 降幅 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ❌ | ❌ | 13.701 | 17.273 | 24.460 | — | — |
+| ✅ | ❌ | 13.195 | 15.388 | 17.517 | 10.95% | 28.40% |
+| ❌ | ✅ | 12.901 | 16.568 | 23.656 | 4.09% | 3.28% |
+| ✅ | ✅ | 12.379 | 14.504 | 16.669 | 16.02% | 31.86% |
+
+（C=1 降幅：core_only 3.73%、producer_only 5.84%、两者全开 9.65%，中位数皆来自 5 组成对。）收益主要来自 decode core：仅开 producer fusion 在 C=16 只降 3.28%，两者全开也不是两条单独收益的简单相加（16.02%/31.86% < 10.95%+4.09% 与 28.40%+3.28% 的算术和），说明两个融合点存在共享的开销削减而非完全独立可加。decode core 改变 K 向归约顺序、producer 融合尾声从 FP32 累加器量化，两条轴都与 unfused/无融合参照不逐位一致；已知数值效应见 correctness 门禁记录（`benchmark/correctness.py` `fusion` case）。
 
 ### 表 2：混合前缀复用
 
@@ -56,12 +89,16 @@
 
 SLO 为 **TTFT ≤ 500 ms 且请求级 TPOT ≤ 30 ms**。超时和未完成的请求也计入总请求数，视为未达标。达标吞吐 = 达标请求数 / 总测量时长（3 × 360 s）。
 
-| 配置 | 实际预填充 token/请求 ↓ | TTFT p99（ms）↓ | 请求级 TPOT p99（ms/token）↓ | SLO 达标 / 总请求 ↑ | 达标吞吐（请求/秒）↑ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `gpu_only` | 1535.5 | 963.2 | 43.35 | 719 / 1098 | 0.666 |
-| `host_async` | 256.0 | 116.6 | 27.90 | 1098 / 1098 | **1.017** |
+下表按场景拆分：`exceeds_gpu` 是上面描述的 6 文档、GPU 检查点池不够用的场景；`fits_gpu` 只反复访问 1 份文档，8 个 GPU 槽位始终够用，作为"不需要 host 层时它是否白白拖慢"的对照。
 
-增加 CPU 检查点后，每请求实际预填充从 1535.5 降到 256 token；TTFT p99 从 963.2 降到 116.6 ms（**-87.9%**），达标吞吐从 0.666 升到 1.017 请求/秒（**+52.7%**）。
+| 场景 | 配置 | 实际预填充 token/请求 ↓ | TTFT p50 / p95 / p99（ms）↓ | 请求级 TPOT p50 / p99（ms/token）↓ | SLO 达标 / 总请求 ↑ | 达标吞吐（请求/秒）↑ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `exceeds_gpu` | `gpu_only` | 1535.5 | 261.9 / 438.5 / 603.8 | 15.08 / 26.85 | 1064 / 1098 | 0.985 |
+| `exceeds_gpu` | `host_async` | 256.0 | 50.3 / 65.7 / 86.5 | 13.52 / 15.87 | 1098 / 1098 | **1.017** |
+| `fits_gpu` | `gpu_only` | 256.0 | 48.3 / 58.7 / 82.5 | 13.43 / 15.62 | 1098 / 1098 | 1.017 |
+| `fits_gpu` | `host_async` | 256.0 | 48.4 / 60.2 / 83.2 | 13.43 / 15.61 | 1098 / 1098 | 1.017 |
+
+`exceeds_gpu` 场景下，增加 CPU 检查点后每请求实际预填充从 1535.5 降到 256 token，TTFT p95 逐 seed 成对降幅中位数 **86.3%**（3 seed）。`fits_gpu` 场景两种配置的实际预填充和 SLO 达标率相同，TTFT p95 成对变化中位数为 **-3.5%**（即 host 层在不需要时有约 3~5% 的轻微开销，不是收益）；跨两个场景合并统计的 TTFT p95 降幅中位数是 39.3%，但这个合并数字把"帮大忙"和"轻微拖慢"两种效应混在一起，实际决策应该看场景拆分行，不看合并值。
 
 ### 表 3：混合状态抢占恢复
 
@@ -71,15 +108,15 @@ SLO 为 **TTFT ≤ 500 ms 且请求级 TPOT ≤ 30 ms**。超时和未完成的�
 - `recompute`：抢占后释放状态，恢复时重新预填充。
 - `hybrid_swap`：将 KV 和 GDN 状态一起保存到 CPU，恢复时换回 GPU。
 
-测试在预填充期和解码期各注入一次抢占。**恢复停顿**只测解码期这一次：从触发抢占到恢复后输出下一个 token；额外重算量和总耗时则统计整个测试过程。5 组均通过抢占与恢复事件检查，三种配置的输出 token 完全一致（GDN decode core 默认 `cuda` 下重测）。
+测试在预填充期和解码期各注入一次抢占。**恢复停顿**只测解码期这一次：从触发抢占到恢复后输出下一个 token；额外重算量和总耗时则统计整个测试过程。5 组均通过抢占与恢复事件检查；`hybrid_swap` 与 `no_preempt` 的输出 token 逐位一致，`recompute` 与 `no_preempt` 不逐位一致——它重新 prefill 走 chunk kernel，且另一条请求被抢占后本请求的 decode 批结构也随之改变，逐位等价从不是 `recompute` 的设计保证（`benchmark/correctness.py` 门禁只记录这一差异，不作为失败条件）。
 
-| 恢复策略 | 抢占恢复停顿（秒）↓ | 额外重算 token ↓ | 测试总耗时（秒）↓ |
+| 恢复策略 | 抢占恢复停顿（秒）↓ | 额外重算 token ↓ | trace 总耗时（秒）↓ |
 | --- | ---: | ---: | ---: |
-| `no_preempt` | — | 0 | 2.728 |
-| `recompute` | 1.1550 | 12302 | 4.338 |
-| `hybrid_swap` | 0.0604 | 0 | 2.786 |
+| `no_preempt` | — | 0 | 2.061 |
+| `recompute` | 0.8505 | 12302 | 3.213 |
+| `hybrid_swap` | 0.0558 | 0 | 2.117 |
 
-本组恢复停顿从 1.155 s 降到 60.4 ms（**-94.8%**，逐组比值中位数 **19.12×**，5 组），额外重算从 12302 token 降到 0。抢占由测试程序主动触发，不代表实际服务中的抢占频率。
+本组恢复停顿从 850.5 ms 降到 55.8 ms（**-93.4%**，逐组比值中位数 **15.2×**，5 组），额外重算从 12302 token 降到 0。抢占由测试程序主动触发，不代表实际服务中的抢占频率。
 
 ### 表 A：量化的 Memory / Quality Trade-off
 
@@ -135,4 +172,6 @@ uv run python -m benchmark.experiments pilot --config benchmark/workload.json --
 uv run python -m benchmark.experiments render --batch data/readme-fp8/quick --phase pilot
 ```
 
-表 1 的四臂由 `benchmark/config.py::FUSION_ARMS` 定义（decode core × producer fusion，GDN 前端固定 `"cuda"`，并发 1/8/16）。表 1/3/A 来自 `gdn_decode_core_backend` 默认 `"cuda"` 的批次 `20260915-gdn-core-r1`（本地）；表 2 仍是 core=`"fla"` 时的历史批次，未重测。
+表 1/1B 的四臂由 `benchmark/config.py::FUSION_ARMS` 定义（decode core × producer fusion，GDN 前端固定 `"cuda"`，并发 1/8/16）。表 1（模型端）/1B/2/3 来自当前 HEAD 的 confirmation 批次 `20260917-hotpath-refreeze-r1`（本地）；表 1 的 kernel / 整层两行未随本批次重测，仍是 `20260915-gdn-core-r1` 批次数字（见表 1 正文说明）；表 A 未重测，仍是 `20260915-gdn-core-r1` 批次。
+
+`20260917-hotpath-refreeze-r1` 的 `render` 用的是非 `--strict` 模式：`benchmark/orchestrator.py`（Table 3 correctness 校验器）与 `benchmark/summary.py`（Table 3 门禁）在 confirmation 跑批期间修了一处已知不一致（`recompute` 不该按逐 token 相等校验，`benchmark/correctness.py` 的 `6ebfb56c` 已经放宽过同一条比较，orchestrator/summary 当时没跟着改），这两个文件的改动发生在冻结 correctness 门禁的源码快照之后，`--strict` 的源码逐文件核对会因此拒绝。这两处改动只影响门禁与汇总逻辑本身，不影响任何一次 GPU 测量；完整的 `--strict` 证据封存需要在这两个文件也进入快照后重新走一遍三张表的 confirmation（表 2 约 1h45m），本批次未做，是已知遗留项。

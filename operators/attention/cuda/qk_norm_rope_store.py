@@ -15,7 +15,7 @@ __all__ = ["fused_qk_norm_rope_quant_store", "load_extension"]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
 # reduce.cuh（block_reduce / score_ratio / atomic_add_score）与 KV store kernel 共用一份，随 kv/cuda 维护。
-_KV_NATIVE_DIR = _NATIVE_DIR.parents[2] / "kv" / "cuda"
+_KV_NATIVE_DIR = _NATIVE_DIR.parents[1] / "kv" / "cuda"
 _EXTENSION_NAME = "nano_operators_attention_preprocess_cuda"
 
 _ext_lock = threading.Lock()
@@ -36,7 +36,7 @@ def load_extension(verbose: bool = False):
         if _ext is not None:
             return _ext
         if not torch.cuda.is_available():
-            raise RuntimeError("operators.attention.preprocess.cuda requires a CUDA device")
+            raise RuntimeError("operators.attention.cuda.qk_norm_rope_store requires a CUDA device")
 
         from torch.utils.cpp_extension import load
 

@@ -1,6 +1,7 @@
-"""CuTe FP16/BF16 attention 与原生 INT8/FP8 量化 paged-attention CUDA backend 的符号导出。
-Import 不加载或编译 extension，首次调用时构建；不支持的路径由 wrapper 显式拒绝。"""
+"""CuTe attention、量化 paged-attention 与 Qwen3 Q/K preprocess CUDA backend 的符号导出。
+Import 不加载或编译 extension；Q/K preprocess 保持独立的轻量 extension，首次调用时才构建。"""
 
+from .qk_norm_rope_store import fused_qk_norm_rope_quant_store
 from .kernel import (
     cutlass_include_dir,
     flash_attn_func_cuda,
@@ -15,6 +16,7 @@ from .kernel import (
 )
 
 __all__ = [
+    "fused_qk_norm_rope_quant_store",
     "flash_attn_func_cuda",
     "flash_attn_varlen_func_cuda",
     "flash_attn_with_kvcache_cuda",

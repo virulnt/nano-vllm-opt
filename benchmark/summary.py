@@ -701,8 +701,13 @@ def _summarize_table3(cells: list[dict], blockers: list[str],
     table = "table3"
     spec = TABLES[table]
     entry, rows = _base_entry(cells, table, blockers)
+    # recompute 不参与逐 token 一致性门禁：它重新 prefill 走 chunk kernel，且另一条
+    # 请求被抢占后本请求的 decode 批结构也随之改变，与 no_preempt 逐位等价从不是它的
+    # 设计保证——`benchmark/correctness.py`（6ebfb56c）与 `orchestrator._validate_
+    # table3_harness_group` 都已把这条比较改成只记录不否决，这里补齐同一政策。
     bad = [row for row in _rows_for(cells, table)
-           if row.get("observation", {}).get(spec.correctness_key) is not True]
+           if row.get("arm") != "recompute"
+           and row.get("observation", {}).get(spec.correctness_key) is not True]
     entry["correctness_failures"] = [
         {"arm": row.get("arm"), "group": row.get("group"), "path": row.get("_path")}
         for row in bad
