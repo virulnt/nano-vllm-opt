@@ -198,9 +198,7 @@ def load_model(
         extra = sorted(covered - set(expected_names))
         if missing or extra or unexpected_tuple:
             raise ValueError(
-                "权重加载集合不完整："
-                f"missing={missing[:4]}, extra={extra[:4]}, "
-                f"unexpected={list(unexpected_tuple[:4])}"
+                f"权重加载集合不完整：missing={missing[:4]}, extra={extra[:4]}, unexpected={list(unexpected_tuple[:4])}"
             )
     return LoadReport(
         expected=expected_names,

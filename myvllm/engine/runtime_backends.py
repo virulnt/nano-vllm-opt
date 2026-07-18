@@ -96,9 +96,7 @@ def install_process_backends(config, rank: int) -> None:
     # 与 decode QK 前处理同理：显式选中的 native backend 在模型构造与 graph capture
     # 前完成 extension 构建，避免首次 forward 把编译（CUTLASS 模板展开尤其慢）计入请求
     # 延迟。构建失败在这里直接抛出，不留到首次 forward 才失败。
-    _preload_native_gemm_extension(
-        config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend
-    )
+    _preload_native_gemm_extension(config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend)
 
 
 def _warmup_gdn_decode_frontend(config, rank: int) -> None:

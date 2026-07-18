@@ -59,10 +59,14 @@ def sample_memory_profile() -> MemoryProfile:
     """采样当前 CUDA allocator 状态；调用方决定采样所在的资源分配边界。"""
     free, total = torch.cuda.mem_get_info()
     stats = torch.cuda.memory_stats()
-    return MemoryProfile(total=total, free=free, peak=stats["allocated_bytes.all.peak"], current=stats["allocated_bytes.all.current"])
+    return MemoryProfile(
+        total=total, free=free, peak=stats["allocated_bytes.all.peak"], current=stats["allocated_bytes.all.current"]
+    )
 
 
-def plan_runtime_memory(config, before_gdn: MemoryProfile, world_size: int, after_gdn: MemoryProfile | None = None) -> RuntimeMemoryPlan:
+def plan_runtime_memory(
+    config, before_gdn: MemoryProfile, world_size: int, after_gdn: MemoryProfile | None = None
+) -> RuntimeMemoryPlan:
     """计算 GDN/KV/swap 的固定资源几何。
 
     GDN active/checkpoint pool、host-prefix staging 和 swap staging 都与前向同时常驻，
@@ -70,13 +74,27 @@ def plan_runtime_memory(config, before_gdn: MemoryProfile, world_size: int, afte
     """
     hf_config = config.hf_config
     # 检查点池与 active pool 同 geometry，两者都是前向必须常驻的显存。
-    checkpoint_slots = config.hybrid_state_cache_slots if is_hybrid_model(hf_config) and config.enable_prefix_cache else 0
+    checkpoint_slots = (
+        config.hybrid_state_cache_slots if is_hybrid_model(hf_config) and config.enable_prefix_cache else 0
+    )
     # CPU 检查点层的 staging 也在前向期间常驻，不能留到 KV 池分配之后。
-    host_capacity = host_checkpoint_capacity(hf_config, config.hybrid_state_host_bytes, world_size) if is_hybrid_model(hf_config) else 0
+    host_capacity = (
+        host_checkpoint_capacity(hf_config, config.hybrid_state_host_bytes, world_size)
+        if is_hybrid_model(hf_config)
+        else 0
+    )
     staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
     active_slots = config.max_num_seqs if is_hybrid_model(hf_config) else 0
-    resident = hybrid_state_bytes(hf_config, active_slots + checkpoint_slots + staging_slots, world_size) if active_slots else 0
-    before_available = int(before_gdn.total * config.gpu_memory_utilization) - (before_gdn.total - before_gdn.free) - max(0, before_gdn.peak - before_gdn.current)
+    resident = (
+        hybrid_state_bytes(hf_config, active_slots + checkpoint_slots + staging_slots, world_size)
+        if active_slots
+        else 0
+    )
+    before_available = (
+        int(before_gdn.total * config.gpu_memory_utilization)
+        - (before_gdn.total - before_gdn.free)
+        - max(0, before_gdn.peak - before_gdn.current)
+    )
     if active_slots and resident >= before_available:
         raise MemoryError(
             f"GDN state pool 需要 {resident / 2**20:.1f} MiB（active {active_slots} + checkpoint {checkpoint_slots} 槽位），但当前 cache budget 仅剩 "
@@ -97,7 +115,9 @@ def plan_runtime_memory(config, before_gdn: MemoryProfile, world_size: int, afte
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
     profile = after_gdn or before_gdn
-    budget = int(profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - profile.peak + profile.current)
+    budget = int(
+        profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - profile.peak + profile.current
+    )
     auto_num_blocks = (budget - swap_reserve) // block_bytes
     if config.num_kvcache_blocks == -1:
         num_blocks = auto_num_blocks
@@ -105,40 +125,91 @@ def plan_runtime_memory(config, before_gdn: MemoryProfile, world_size: int, afte
         raise ValueError("num_kvcache_blocks 必须为 -1（auto）或正数")
     elif config.num_kvcache_blocks > auto_num_blocks:
         raise MemoryError(
-            "请求的 KV blocks 超过当前安全显存上限："
-            f"requested={config.num_kvcache_blocks}，auto={auto_num_blocks}"
+            f"请求的 KV blocks 超过当前安全显存上限：requested={config.num_kvcache_blocks}，auto={auto_num_blocks}"
         )
     else:
         num_blocks = config.num_kvcache_blocks
     assert num_blocks > 0
     return RuntimeMemoryPlan(
-        active_slots, checkpoint_slots, staging_slots, resident, host_capacity, swap_reserve,
-        block_bytes, transfer_bytes, min(config.hybrid_swap_chunk_bytes // transfer_bytes, max_blocks) if config.preemption_recovery == "hybrid_swap" else 0,
-        max_blocks, num_blocks, budget,
+        active_slots,
+        checkpoint_slots,
+        staging_slots,
+        resident,
+        host_capacity,
+        swap_reserve,
+        block_bytes,
+        transfer_bytes,
+        min(config.hybrid_swap_chunk_bytes // transfer_bytes, max_blocks)
+        if config.preemption_recovery == "hybrid_swap"
+        else 0,
+        max_blocks,
+        num_blocks,
+        budget,
     )
 
 
-def allocate_hybrid_state_resources(plan: RuntimeMemoryPlan, config, model, device, world_size: int) -> tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]:
+def allocate_hybrid_state_resources(
+    plan: RuntimeMemoryPlan, config, model, device, world_size: int
+) -> tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]:
     """按规划分配 GDN 资源；KV 块数必须在随后第二次采样后推导。"""
     if not plan.gdn_active_slots:
         return None, None, None
     state_pool = HybridStatePool(config.hf_config, plan.gdn_active_slots, device, world_size)
     bind_hybrid_state_to_modules(model, state_pool)
-    checkpoints = HybridStateCheckpointPool(config.hf_config, plan.gdn_checkpoint_slots, device, world_size) if plan.gdn_checkpoint_slots else None
-    offload = HybridPrefixOffloadPool(state_pool, config.hf_config, plan.prefix_host_capacity, plan.gdn_staging_slots, world_size) if plan.prefix_host_capacity else None
+    checkpoints = (
+        HybridStateCheckpointPool(config.hf_config, plan.gdn_checkpoint_slots, device, world_size)
+        if plan.gdn_checkpoint_slots
+        else None
+    )
+    offload = (
+        HybridPrefixOffloadPool(
+            state_pool, config.hf_config, plan.prefix_host_capacity, plan.gdn_staging_slots, world_size
+        )
+        if plan.prefix_host_capacity
+        else None
+    )
     if offload is not None:
-        print("HYBRID_PREFIX_HOST_POOL " + json.dumps({"checkpoints": plan.prefix_host_capacity, "host_bytes": offload.host_bytes, "staging_slots": plan.gdn_staging_slots, "staging_bytes": offload.staging_bytes}, sort_keys=True), flush=True)
+        print(
+            "HYBRID_PREFIX_HOST_POOL "
+            + json.dumps(
+                {
+                    "checkpoints": plan.prefix_host_capacity,
+                    "host_bytes": offload.host_bytes,
+                    "staging_slots": plan.gdn_staging_slots,
+                    "staging_bytes": offload.staging_bytes,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
     return state_pool, checkpoints, offload
 
 
-def allocate_runtime_resources(plan: RuntimeMemoryPlan, config, model, device, world_size: int, rank: int, state_resources: tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None] | None = None) -> RuntimeResources:
+def allocate_runtime_resources(
+    plan: RuntimeMemoryPlan,
+    config,
+    model,
+    device,
+    world_size: int,
+    rank: int,
+    state_resources: tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]
+    | None = None,
+) -> RuntimeResources:
     """分配 KV/swap 并将唯一 resolved block 数回写给 scheduler 和 benchmark。"""
     if state_resources is None:
         state_resources = allocate_hybrid_state_resources(plan, config, model, device, world_size)
     state_pool, checkpoints, offload = state_resources
     config.num_kvcache_blocks = plan.num_kv_blocks
     enable_score = config.kv_eviction_min_retained_tokens is not None
-    payload, scale_cache, score_sum = build_kv_cache(config.hf_config, plan.num_kv_blocks, config.kvcache_block_size, config.kvcache_dtype, device, world_size, enable_score)
+    payload, scale_cache, score_sum = build_kv_cache(
+        config.hf_config,
+        plan.num_kv_blocks,
+        config.kvcache_block_size,
+        config.kvcache_dtype,
+        device,
+        world_size,
+        enable_score,
+    )
     bound_layers = bind_kv_cache_to_modules(model, payload, scale_cache, score_sum)
     if bound_layers != payload.shape[1]:
         raise RuntimeError(f"KV cache 绑定层数应为 {payload.shape[1]}，实际 {bound_layers}")

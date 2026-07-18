@@ -1,8 +1,14 @@
-// Qwen3.5 GDN 的 per-head Gated RMSNorm + per-token FP8 E4M3 动态量化。
-// 输入按 [M, H, K] 组织：一个 CTA 处理一个 token，warp 轮转处理 value heads，各 head
-// 独立求 RMS，随后整个 [H, K] 共用 out_proj 所需的单个 scale。shared memory 保留舍回
-// model dtype 的 gated 输出，避免 materialize FP16/BF16 intermediate；FLA recurrent state
-// 不属于本算子。标量访存保证 value_head_dim=128 与非对齐 K 使用同一数值实现。
+// Qwen3.5 GDN：per-head Gated RMSNorm + per-token FP8 E4M3 量化。
+//
+//   x [M,H,K] + gate
+//          |
+//   Gated RMSNorm
+//          |
+//   per-token FP8 quant
+//          |
+//   (A8, scale)
+//          |
+//       out_proj
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -83,21 +89,22 @@ __device__ __forceinline__ __nv_fp8_e4m3 quantize_e4m3(float value, float scale,
 // per-token FP8 quant」链。一个 CTA 映射一个 [H, K] token，warp 以步长 8 轮转 heads；
 // row[H, K] 保存最终 model-dtype 值的 FP32 表示，供 token-wide absmax 与量化复用。
 template <typename scalar_t>
-__global__ void gated_rmsnorm_quant_fp8_kernel(
-    const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate, const scalar_t *__restrict__ weight,
-    __nv_fp8_e4m3 *__restrict__ q, float *__restrict__ scale, int heads, int k, float eps,
-    int64_t stride_x_token, int64_t stride_x_head, int64_t stride_gate_token, int64_t stride_gate_head,
-    int64_t stride_q_token, int64_t stride_q_head) {
+__global__ void gated_rmsnorm_quant_fp8_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
+                                               const scalar_t *__restrict__ weight, __nv_fp8_e4m3 *__restrict__ q,
+                                               float *__restrict__ scale, int heads, int k, float eps,
+                                               int64_t stride_x_token, int64_t stride_x_head, int64_t stride_gate_token,
+                                               int64_t stride_gate_head, int64_t stride_q_token,
+                                               int64_t stride_q_head) {
     extern __shared__ float shared[];
-    float *row = shared;                    // [H, K]
-    float *inv_rms_by_head = row + heads * k; // [H]
-    float *warp_scratch = inv_rms_by_head + heads; // [kMaxWarps], 纳入同一份 dynamic smem 预算
+    float *row = shared;                            // [H, K]
+    float *inv_rms_by_head = row + heads * k;       // [H]
+    float *warp_scratch = inv_rms_by_head + heads;  // [kMaxWarps], 纳入同一份 dynamic smem 预算
 
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     const int64_t token = blockIdx.x;
-    const scalar_t *x_token = x + token * stride_x_token;          // [H, K]
-    const scalar_t *gate_token = gate + token * stride_gate_token; // [H, K]
+    const scalar_t *x_token = x + token * stride_x_token;           // [H, K]
+    const scalar_t *gate_token = gate + token * stride_gate_token;  // [H, K]
     __nv_fp8_e4m3 *q_token = q + token * stride_q_token;            // [H, K]
 
     // 阶段 1: 每个 warp 独立归约所负责 head 的 RMS，同时缓存 x，head 间不得混合分母。
@@ -159,8 +166,7 @@ void check_common_inputs(const at::Tensor &x, const at::Tensor &gate, const at::
                 "gate and weight dtypes must match x");
     TORCH_CHECK(x.dim() == 3, "x must have shape [M, H, K]");
     TORCH_CHECK(x.sizes() == gate.sizes(), "x and gate must have identical shapes");
-    TORCH_CHECK(x.stride(2) == 1 && gate.stride(2) == 1,
-                "x and gate must have a contiguous last dimension");
+    TORCH_CHECK(x.stride(2) == 1 && gate.stride(2) == 1, "x and gate must have a contiguous last dimension");
     TORCH_CHECK(weight.dim() == 1 && weight.size(0) == x.size(2), "weight must have shape [K]");
     TORCH_CHECK(weight.is_contiguous(), "weight must be contiguous");
     TORCH_CHECK(x.size(1) > 0, "H must be positive");
@@ -182,7 +188,7 @@ void check_common_inputs(const at::Tensor &x, const at::Tensor &gate, const at::
 /// NaN 不进入 absmax 但保留 payload；Inf gated 输出饱和到 +/-448，scale 可为 Inf。
 /// BF16 极小非零 scale 保留 FP32 subnormal；reciprocal 溢出时以直接除法量化。
 std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate,
-                                                          const at::Tensor &weight, double eps) {
+                                                         const at::Tensor &weight, double eps) {
     check_common_inputs(x, gate, weight);
     const at::cuda::CUDAGuard guard(x.device());
 
@@ -200,24 +206,23 @@ std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, co
         int max_smem = 0;
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, x.device().index()));
         TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "operators.recurrent.gdn.cuda needs ", smem,
-                    " bytes of dynamic shared memory for H=", heads, ", K=", k, " but this device allows ",
-                    max_smem);
+                    " bytes of dynamic shared memory for H=", heads, ", K=", k, " but this device allows ", max_smem);
 
         auto stream = at::cuda::getCurrentCUDAStream();
-        AT_DISPATCH_SWITCH(x.scalar_type(), "gated_rmsnorm_quantized_fp8_cuda",
-                           AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                               auto kernel = gated_rmsnorm_quant_fp8_kernel<scalar_t>;
-                               C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                                   static_cast<int>(smem)));
-                               const auto *x_ptr = x.data_ptr<scalar_t>();
-                               const auto *gate_ptr = gate.data_ptr<scalar_t>();
-                               const auto *weight_ptr = weight.data_ptr<scalar_t>();
-                               auto *q_ptr = reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>());
-                               kernel<<<static_cast<unsigned int>(m), kThreads, smem, stream>>>(
-                                   x_ptr, gate_ptr, weight_ptr, q_ptr, scale.data_ptr<float>(), static_cast<int>(heads),
-                                   static_cast<int>(k), static_cast<float>(eps), x.stride(0), x.stride(1),
-                                   gate.stride(0), gate.stride(1), q.stride(0), q.stride(1));
-                           }));
+        AT_DISPATCH_SWITCH(
+            x.scalar_type(), "gated_rmsnorm_quantized_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                auto kernel = gated_rmsnorm_quant_fp8_kernel<scalar_t>;
+                C10_CUDA_CHECK(
+                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+                const auto *x_ptr = x.data_ptr<scalar_t>();
+                const auto *gate_ptr = gate.data_ptr<scalar_t>();
+                const auto *weight_ptr = weight.data_ptr<scalar_t>();
+                auto *q_ptr = reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>());
+                kernel<<<static_cast<unsigned int>(m), kThreads, smem, stream>>>(
+                    x_ptr, gate_ptr, weight_ptr, q_ptr, scale.data_ptr<float>(), static_cast<int>(heads),
+                    static_cast<int>(k), static_cast<float>(eps), x.stride(0), x.stride(1), gate.stride(0),
+                    gate.stride(1), q.stride(0), q.stride(1));
+            }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 

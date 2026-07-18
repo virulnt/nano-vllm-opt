@@ -328,7 +328,6 @@ class ModelRunner:
         self.last_decode_execution = mode
         self.decode_execution_counts[mode] += 1
 
-
     @torch.inference_mode()
     def run_model(
         self,

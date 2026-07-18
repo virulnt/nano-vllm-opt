@@ -1,32 +1,16 @@
-// Qwen3.5 GDN decode core：按 state_slots 直接原地读写 persistent recurrent pool 的单 token recurrence。
+// Qwen3.5 GDN decode core：按 state slot 原地更新 recurrent state。
 //
-// 替代「pool gather -> FLA fused_recurrent -> pool scatter」：T0b 实测 B<=8 时 batch-local state 驻留 L2，
-// 可删除量只有 18–43 us/层；B>=16 起三段各 100–300 us（spec §10）。本 kernel 让 state 只从 pool 读一次、
-// 写一次，并把 packed Q/K/V 寻址、grouped-head 映射、Q/K L2 norm、g/beta 收进同一个 CTA。
+//   packed Q/K/V + [b|a]
+//            |
+//      Q/K norm + gate
+//            |
+//      GDN recurrence
+//            |
+//   update recurrent state
+//            |
+//          output
 //
-// 数学（每个 (b, hv)，h = hv / (HV/H)，spec §3.2）：
-//   q̂ = q / sqrt(Σq² + eps) · scale        k̂ = k / sqrt(Σk² + eps)
-//   g  = -exp(A_log[hv]) · softplus(a + dt_bias)      softplus 阈值 20，与 PyTorch 一致
-//   β  = float(BF16(sigmoid(b)))                      生产路径在 BF16 上算 sigmoid，这次舍入必须复现
-//   S <- e^g S ;  δ = β (v − k̂ᵀ S) ;  S <- S + k̂ δᵀ ;  o = q̂ᵀ S
-//
-// 线程映射：grid = (HV, B)，block = 256 = 8 warps。warp w 持有 K 行 {w, w+8, ..., w+120}（16 行），
-// lane l 持有 V 列 [4l, 4l+4)：每线程 16 个 float4 = 64 个 FP32 state 寄存器，整个 [128,128] state
-// 驻寄存器。一个 warp 读整行 512 B（float4、coalesced），写回同样。两次跨 warp 归约（pred 与 o）经
-// 4 KB smem。不用 cp.async 分块流水——那是 vLLM 为 MTP 复用 state 才需要的。
-//
-// V0 只写 __launch_bounds__(256)、不写 minBlocks：任何 spill 都把「读一次写一次」变回寄存器与 local
-// memory 的多次往返；零 spill 是硬门禁（spec §4.1），由首次调用时的 cudaFuncGetAttributes 检查
-// localSizeBytes == 0 落实——functional test 看不出 spill 带来的性能退化，只能在这里守。
-// `gdn_decode_core_kernel_attributes` 把同一组属性暴露给 Python，benchmark / 测试据此记录寄存器数。
-//
-// 与 FLA 的已知非 bit-exact 来源：K 向归约顺序（warp 交错行 + 跨 warp 求和 vs tl.sum）、sqrt 后除 vs
-// rsqrt 乘、exp 实现。只影响 §3.3 的冻结容差，不改语义。
-//
-// gate 以 packed ba [B, 2·HV] 传入，b 在前、a 在后（b 指针 = base，a 指针 = base + HV，行步长 2·HV）；
-// kernel 通过 gate_stride 参数寻址，与曾经的独立 a / b 布局（行步长 HV）共用同一实现。
-//
-// 只接受 K = V = 128、BF16 activation、FP32 state；其它几何显式报错，不做 fallback。
+// 每个 CTA 处理一个 (batch, value head)，state 直接从 persistent pool 读写。
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -78,17 +62,17 @@ __device__ __forceinline__ float warp_sum(float value) {
 // 单 token GDN recurrence，1 CTA = (sequence, value_head)，state 全程驻寄存器（映射见文件头）。
 // dt_bias 按参数实际 dtype 模板化载入后升 FP32，避免在 Python 侧物化一份 FP32 副本。
 template <bool kDtBiasIsBF16>
-__global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
-    const __nv_bfloat16 *__restrict__ mixed_qkv,  // [B, C]:(qkv_stride, 1)，packed [Q | K | V]
-    const __nv_bfloat16 *__restrict__ a,          // [B, HV]:(gate_stride, 1)
-    const __nv_bfloat16 *__restrict__ b,          // [B, HV]:(gate_stride, 1)
-    const float *__restrict__ A_log,              // [HV]
-    const void *__restrict__ dt_bias,             // [HV]，BF16 或 FP32
-    float *__restrict__ pool,                     // [capacity, HV, K, V]，原地
-    const int64_t *__restrict__ state_slots,      // [B]
-    __nv_bfloat16 *__restrict__ out,              // [B, HV, V]
-    int num_key_heads, int num_value_heads, int64_t qkv_stride, int capacity, int gate_stride, float scale,
-    float eps) {
+__global__ void __launch_bounds__(kThreads)
+    gdn_decode_core_kernel(const __nv_bfloat16 *__restrict__ mixed_qkv,  // [B, C]:(qkv_stride, 1)，packed [Q | K | V]
+                           const __nv_bfloat16 *__restrict__ a,          // [B, HV]:(gate_stride, 1)
+                           const __nv_bfloat16 *__restrict__ b,          // [B, HV]:(gate_stride, 1)
+                           const float *__restrict__ A_log,              // [HV]
+                           const void *__restrict__ dt_bias,             // [HV]，BF16 或 FP32
+                           float *__restrict__ pool,                     // [capacity, HV, K, V]，原地
+                           const int64_t *__restrict__ state_slots,      // [B]
+                           __nv_bfloat16 *__restrict__ out,              // [B, HV, V]
+                           int num_key_heads, int num_value_heads, int64_t qkv_stride, int capacity, int gate_stride,
+                           float scale, float eps) {
     __shared__ float s_q[kHeadDim];
     __shared__ float s_k[kHeadDim];
     __shared__ float s_v[kHeadDim];
@@ -255,11 +239,11 @@ std::map<std::string, int64_t> gdn_decode_core_kernel_attributes() {
 namespace {
 
 // 校验与 launch：a / b 指针已按 packed 布局解析，gate_stride 为它们的行步长（元素）。
-at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor &gate_owner,
-                                  const __nv_bfloat16 *a, const __nv_bfloat16 *b, int64_t gate_stride,
-                                  const at::Tensor &A_log, const at::Tensor &dt_bias,
-                                  const at::Tensor &recurrent_state, const at::Tensor &state_slots,
-                                  int64_t num_key_heads, int64_t head_dim, double scale, double eps) {
+at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor &gate_owner, const __nv_bfloat16 *a,
+                                  const __nv_bfloat16 *b, int64_t gate_stride, const at::Tensor &A_log,
+                                  const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
+                                  const at::Tensor &state_slots, int64_t num_key_heads, int64_t head_dim, double scale,
+                                  double eps) {
     for (const auto *tensor : {&mixed_qkv, &gate_owner, &A_log, &dt_bias, &recurrent_state, &state_slots}) {
         TORCH_CHECK(tensor->is_cuda() && tensor->device() == mixed_qkv.device(),
                     "gdn_decode_core requires all tensors on the same CUDA device");
@@ -273,8 +257,8 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
                 "gdn_decode_core requires mixed_qkv [B, C] with a contiguous last dim, got strides ",
                 mixed_qkv.strides());
     TORCH_CHECK(mixed_qkv.size(0) <= 1 || mixed_qkv.stride(0) >= mixed_qkv.size(1),
-                "gdn_decode_core requires mixed_qkv.stride(0) >= C, got stride ", mixed_qkv.stride(0), " for C=",
-                mixed_qkv.size(1));
+                "gdn_decode_core requires mixed_qkv.stride(0) >= C, got stride ", mixed_qkv.stride(0),
+                " for C=", mixed_qkv.size(1));
     TORCH_CHECK(mixed_qkv.scalar_type() == at::kBFloat16, "gdn_decode_core only supports bfloat16 mixed_qkv, got ",
                 mixed_qkv.scalar_type());
     TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log must be float32, got ", A_log.scalar_type());
@@ -299,8 +283,8 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
     TORCH_CHECK(A_log.size(0) == num_value_heads && dt_bias.size(0) == num_value_heads, "A_log/dt_bias must be [HV]");
     TORCH_CHECK(conv_dim == 2 * num_key_heads * head_dim + num_value_heads * head_dim, "mixed_qkv width ", conv_dim,
                 " != 2*H*K + HV*V");
-    TORCH_CHECK(state_slots.size(0) == batch, "state_slots must hold one slot per sequence, got ",
-                state_slots.size(0), " for batch ", batch);
+    TORCH_CHECK(state_slots.size(0) == batch, "state_slots must hold one slot per sequence, got ", state_slots.size(0),
+                " for batch ", batch);
     TORCH_CHECK(capacity <= std::numeric_limits<int>::max(), "capacity exceeds the CUDA kernel index range");
     TORCH_CHECK(gate_stride <= std::numeric_limits<int>::max(), "gate stride exceeds the CUDA kernel index range");
     // state 按 float4 读写；contiguous 不蕴含 16 字节对齐（任意 storage offset 的 view 也 contiguous）。
@@ -320,8 +304,7 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
     if (batch == 0) {
         return out;
     }
-    const float resolved_scale =
-        scale > 0.0 ? static_cast<float>(scale) : 1.0f / sqrtf(static_cast<float>(head_dim));
+    const float resolved_scale = scale > 0.0 ? static_cast<float>(scale) : 1.0f / sqrtf(static_cast<float>(head_dim));
     const dim3 grid(static_cast<unsigned int>(num_value_heads), static_cast<unsigned int>(batch));
     auto stream = at::cuda::getCurrentCUDAStream();
     auto launch = [&](auto kernel) {

@@ -191,7 +191,7 @@ class LlamaForCausalLM(nn.Module):
     """
 
     # Llama 与 Qwen3 权重命名一致，直接复用同一套打包映射。
-    packed_modules_mapping = {
+    packed_modules_mapping = {  # noqa: RUF012
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),

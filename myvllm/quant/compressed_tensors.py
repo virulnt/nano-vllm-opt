@@ -102,8 +102,10 @@ def _validate_quantization_config(
     _require_equal(config, "quant_method", "compressed-tensors")
     _require_equal(config, "quantization_status", "compressed")
     ignore_raw = config.get("ignore")
-    if not isinstance(ignore_raw, list) or "lm_head" not in ignore_raw or not all(
-        isinstance(name, str) for name in ignore_raw
+    if (
+        not isinstance(ignore_raw, list)
+        or "lm_head" not in ignore_raw
+        or not all(isinstance(name, str) for name in ignore_raw)
     ):
         raise QuantArtifactError("quantization_config.ignore 必须是包含 'lm_head' 的字符串列表")
     if ignore_raw != ["lm_head"]:
@@ -361,8 +363,7 @@ def inspect_quant_artifact(path: str | Path, *, tensor_parallel_size: int = 1) -
     manifest_path = root / ARTIFACT_MANIFEST_FILENAME
     if not manifest_path.is_file():
         raise QuantArtifactError(
-            f"正式 compressed-tensors W8A8 产物缺少 {ARTIFACT_MANIFEST_FILENAME}；"
-            "拒绝加载不可完整回放的量化血缘"
+            f"正式 compressed-tensors W8A8 产物缺少 {ARTIFACT_MANIFEST_FILENAME}；拒绝加载不可完整回放的量化血缘"
         )
     manifest = load_artifact_manifest(manifest_path)
     validate_artifact_files(root, manifest)

@@ -1,7 +1,16 @@
-// Qwen3.5 Full Attention 的 sigmoid gate + per-token FP8 动态量化。
-// 仅融合 attention readout 与 o_proj 之间的 producer，不改 attention core。
-// 输入为 [M,H,D] FP16/BF16，保留 Q/G split 的 head stride；不物化连续 gate 或 FP gated 输出。
-// 复用 reduce.cuh 的量化协议，拒绝非连续末维与超出 shared-memory 容量的 token。
+// Qwen3.5 Full Attention：sigmoid gate + per-token FP8 量化。
+//
+//   attention output + gate
+//            |
+//       sigmoid gate
+//            |
+//       FP8 quant
+//            |
+//      (A8, scale)
+//            |
+//         o_proj
+//
+// 只融合 attention readout 到 o_proj 的 producer，不改 attention core。
 
 #include "reduce.cuh"
 
@@ -22,10 +31,9 @@ constexpr int kGateThreads = 256;
 // sigmoid 与乘法各舍回 model dtype，等价于现有 eager 模型，而非无限精度融合公式。
 // 最终 gated 值只留在 shared memory，归约后直接生成可展平交给 GEMM 的 A8。
 template <typename scalar_t>
-__global__ void attention_gate_quant_fp8_kernel(
-    const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
-    __nv_fp8_e4m3 *__restrict__ q, float *__restrict__ scale,
-    int width, int d, int64_t xt, int64_t xh, int64_t gt, int64_t gh) {
+__global__ void attention_gate_quant_fp8_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
+                                                __nv_fp8_e4m3 *__restrict__ q, float *__restrict__ scale, int width,
+                                                int d, int64_t xt, int64_t xh, int64_t gt, int64_t gh) {
     extern __shared__ __align__(16) unsigned char storage[];
     scalar_t *row = reinterpret_cast<scalar_t *>(storage);  // [H*D], model dtype
     float *scratch = reinterpret_cast<float *>(storage + ((width * sizeof(scalar_t) + 3) & ~size_t(3)));
@@ -38,8 +46,8 @@ __global__ void attention_gate_quant_fp8_kernel(
         const int column = i % d;
         const float g = static_cast<float>(gate[token * gt + head * gh + column]);
         const scalar_t sigmoid = static_cast<scalar_t>(1.0f / (1.0f + expf(-g)));
-        const scalar_t y = static_cast<scalar_t>(
-            static_cast<float>(x[token * xt + head * xh + column]) * static_cast<float>(sigmoid));
+        const scalar_t y =
+            static_cast<scalar_t>(static_cast<float>(x[token * xt + head * xh + column]) * static_cast<float>(sigmoid));
         row[i] = y;
         amax = fmaxf(amax, fabsf(static_cast<float>(y)));
     }
@@ -88,19 +96,18 @@ std::vector<at::Tensor> attention_gate_quantized_fp8_cuda(const at::Tensor &x, c
                 " bytes of shared memory but device allows ", max_smem);
 
     auto q = at::empty(x.sizes(), x.options().dtype(at::kFloat8_e4m3fn));  // [M,H,D]
-    auto scale = at::empty({m}, x.options().dtype(at::kFloat));          // [M]
+    auto scale = at::empty({m}, x.options().dtype(at::kFloat));            // [M]
     if (m > 0) {
         const auto stream = at::cuda::getCurrentCUDAStream();
-        AT_DISPATCH_SWITCH(x.scalar_type(), "attention_gate_quantized_fp8_cuda",
-            AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+        AT_DISPATCH_SWITCH(
+            x.scalar_type(), "attention_gate_quantized_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
                 auto kernel = attention_gate_quant_fp8_kernel<scalar_t>;
-                C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                    static_cast<int>(smem)));
+                C10_CUDA_CHECK(
+                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
                 kernel<<<static_cast<int>(m), kGateThreads, smem, stream>>>(
                     x.data_ptr<scalar_t>(), gate.data_ptr<scalar_t>(),
-                    reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>()),
-                    scale.data_ptr<float>(), width, static_cast<int>(d),
-                    x.stride(0), x.stride(1), gate.stride(0), gate.stride(1));
+                    reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>()), scale.data_ptr<float>(), width,
+                    static_cast<int>(d), x.stride(0), x.stride(1), gate.stride(0), gate.stride(1));
             }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }

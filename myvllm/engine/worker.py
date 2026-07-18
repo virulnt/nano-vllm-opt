@@ -41,18 +41,12 @@ class GPUWorker:
             torch.set_default_device("cuda")
             self.model, self.load_report = build_and_load_model(config)
             self.runner = ModelRunner(config, self.rank, self.model)
-            self.gdn_decode_frontend_layers = bind_model_backends(
-                self.model, config, self.rank, config.enforce_eager
-            )
+            self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, self.rank, config.enforce_eager)
             self.runner.warmup_model()
             self.resources = self._allocate_runtime_resources()
-            self.runner.bind_state_resources(
-                self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints
-            )
+            self.runner.bind_state_resources(self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints)
             self.prefix_transfer = (
-                HybridPrefixTransferManager(
-                    self.resources.hybrid_prefix_offload, self.resources.hybrid_state_pool
-                )
+                HybridPrefixTransferManager(self.resources.hybrid_prefix_offload, self.resources.hybrid_state_pool)
                 if self.resources.hybrid_prefix_offload is not None
                 else None
             )
@@ -76,14 +70,10 @@ class GPUWorker:
         """
         offload = self.resources.hybrid_prefix_offload
         if offload is not None and offload.in_flight() != 0:
-            raise RuntimeError(
-                f"GDN 检查点仍有 {offload.in_flight()} 趟 in-flight 传输，不能 capture CUDA graph"
-            )
+            raise RuntimeError(f"GDN 检查点仍有 {offload.in_flight()} 趟 in-flight 传输，不能 capture CUDA graph")
         swap = self.resources.hybrid_swap_manager
         if swap is not None and swap.active_count != 0:
-            raise RuntimeError(
-                f"hybrid swap 仍有 {swap.active_count} 份 checkpoint 记录，不能 capture CUDA graph"
-            )
+            raise RuntimeError(f"hybrid swap 仍有 {swap.active_count} 份 checkpoint 记录，不能 capture CUDA graph")
 
     def _allocate_runtime_resources(self):
         """按历史的两次 CUDA 采样顺序分配 GDN、KV 与 swap 资源。"""
@@ -113,7 +103,9 @@ class GPUWorker:
         """记录已加载 artifact 与实际接线的 producer fusion 能力。"""
         metadata = self.config.quant_artifact_metadata
         manifest_path = Path(self.config.model) / ARTIFACT_MANIFEST_FILENAME
-        artifact_triple = list(load_artifact_manifest(manifest_path).version_triple) if manifest_path.is_file() else None
+        artifact_triple = (
+            list(load_artifact_manifest(manifest_path).version_triple) if manifest_path.is_file() else None
+        )
         print(
             "W8A8_RUNTIME "
             + json.dumps(
@@ -125,7 +117,9 @@ class GPUWorker:
                     # 融合（Qwen3.5 只融合 GDN 一段），把开关当能力会让 benchmark
                     # 日志与报告引用到并不存在的融合。模型没实现该接口时报 null。
                     "producer_fusion_capability": (
-                        capability() if (capability := getattr(self.model, "producer_fusion_capability", None)) else None
+                        capability()
+                        if (capability := getattr(self.model, "producer_fusion_capability", None))
+                        else None
                     ),
                 },
                 ensure_ascii=False,
@@ -201,9 +195,7 @@ class GPUWorker:
     def release_hybrid_swap_source(self, seq_id: int, generation: int) -> None:
         self._require_swap_manager().release_source(seq_id, generation)
 
-    def start_hybrid_restore(
-        self, seq_id: int, generation: int, block_ids: list[int], h2d_blocks: list[bool]
-    ) -> int:
+    def start_hybrid_restore(self, seq_id: int, generation: int, block_ids: list[int], h2d_blocks: list[bool]) -> int:
         record = self._require_swap_manager().start_restore(seq_id, generation, block_ids, h2d_blocks)
         return record.restore_h2d_bytes
 
