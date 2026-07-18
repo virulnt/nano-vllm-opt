@@ -149,7 +149,7 @@ _OPERATOR_BACKEND_DEFAULTS = {
         "w8a8_int8_producer_backend": "triton",
         "w8a8_fp8_producer_backend": "triton",
         "w8a8_int8_gemm_backend": "triton",
-        "w8a8_fp8_gemm_backend": "auto_probe",
+        "w8a8_fp8_gemm_backend": "triton_epilogue",
     },
     # 性能预设使用原生 attention/producer 与 CUTLASS GEMM；手写 CUDA GEMM
     # 仍可由对应显式子字段选择，用作数值对拍基线。
@@ -325,7 +325,6 @@ def run_preflight(
     if config.w8a8_fp8_producer_backend not in ("triton", "cuda"):
         raise ValueError("w8a8_fp8_producer_backend 必须是 'triton' 或 'cuda'")
     assert config.w8a8_fp8_gemm_backend in (
-        "auto_probe",
         "scaled_mm",
         "triton_epilogue",
         "cutlass",
@@ -356,7 +355,7 @@ def run_preflight(
                 f"compressed-tensors {raw_quant.get('format')!r} 产物必须使用 "
                 f"quantization={expected_quantization!r}，当前传入 {config.quantization!r}"
             )
-    if config.w8a8_fp8_gemm_backend != "auto_probe" and config.quantization != "w8a8_fp8":
+    if config.w8a8_fp8_gemm_backend != "triton_epilogue" and config.quantization != "w8a8_fp8":
         raise ValueError("w8a8_fp8_gemm_backend 显式指定后端只能与 quantization='w8a8_fp8' 同时使用")
     if config.w8a8_int8_producer_backend != "triton" and config.quantization != "w8a8_int8":
         raise ValueError("w8a8_int8_producer_backend='cuda' 只能与 quantization='w8a8_int8' 同时使用")

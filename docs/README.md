@@ -43,7 +43,7 @@ GDN 公式中 `qn/kn` 表示 L2-normalized query/key，`S_decay` 表示衰减后
 
 图中源码路径相对于仓库根目录。模型结构与 GDN 调用以 `myvllm/models/qwen3_5.py` 为准；KV / GDN 几何以 `myvllm/engine/kv/layout.py` 与 `myvllm/engine/hybrid/state.py` 为准；输入打包以 `myvllm/engine/model_runner.py` 为准；迁移条件以 scheduler、prefix、offload 和 swap 实现为准。
 
-公式用于解释算法和布局，不替代算子的舍入、非有限值、mask 与 backend 契约。FP8 activation 的 per-token scale 与 KV 的 per-token-per-head scale 是两种不同协议。fresh prefill 仍消费本轮原精度 K/V；GDN CUDA frontend 只覆盖合法的 cached 单 query decode。图中不包含性能实测结论。总览的 3×GDN + 1×full attention 重复 8 次对应 Qwen3.5-4B 示例；其他模型按实际 text config.layer_types 读取。
+公式用于解释算法和布局，不替代算子的舍入、非有限值、mask 与 backend 契约。FP8 activation 的 per-token scale 与 KV 的 per-token-per-head scale 是两种不同协议。fresh prefill 仍消费本轮原精度 K/V；GDN CUDA frontend 只覆盖合法的 cached 单 query decode，prefill / 混批的 conv 按 `gdn_prefill_conv_backend`（默认 `fla`）执行，decode core 默认解析为 `cuda`。W8A8 FP8 下 `input_layernorm` producer 出的一份 A8 同时喂 GDN 两个输入投影与 attention q/k/v 投影，FP8 GEMM 后端由 `Config` 固定（默认 `triton_epilogue`），图中不画运行时探测。图中不包含性能实测结论。总览的 3×GDN + 1×full attention 重复 8 次对应 Qwen3.5-4B 示例；其他模型按实际 text config.layer_types 读取。
 
 ## ARC 前缀缓存
 

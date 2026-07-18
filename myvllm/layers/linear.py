@@ -23,7 +23,7 @@ _W8A8_PRODUCER_FUSION = True
 _W8A8_INT8_PRODUCER_BACKEND = "triton"
 _W8A8_FP8_PRODUCER_BACKEND = "triton"
 _W8A8_INT8_GEMM_BACKEND = "triton"
-_W8A8_FP8_GEMM_BACKEND = "auto_probe"
+_W8A8_FP8_GEMM_BACKEND = "triton_epilogue"
 
 # quant_mode 字符串 -> 执行方案。"int8" 是在线对照路径，"w8a8_int8"/"w8a8_fp8" 是
 # 离线 compressed-tensors 产物路径；三者在 GEMM 语义上分别对应
@@ -104,7 +104,7 @@ def set_w8a8_int8_gemm_backend(backend: str) -> None:
 def set_w8a8_fp8_gemm_backend(mode: str) -> None:
     """设置后续构造 W8A8_FP8 层使用的 GEMM 后端（见 myvllm/quant/backend.py）。"""
     global _W8A8_FP8_GEMM_BACKEND
-    assert mode in ("auto_probe", "scaled_mm", "triton_epilogue", "cutlass", "cuda")
+    assert mode in ("scaled_mm", "triton_epilogue", "cutlass", "cuda")
     _W8A8_FP8_GEMM_BACKEND = mode
 
 
@@ -153,9 +153,6 @@ class LinearBase(nn.Module):
             # 了未实现的方案组合，见 backend.py）会在这里立即显式报错，不做静默回退。
             self._gemm = resolve_linear_backend(
                 self.execution_plan,
-                n=output_size,
-                k=input_size,
-                output_dtype=self.output_dtype,
                 fp8_gemm_backend=_W8A8_FP8_GEMM_BACKEND,
                 int8_gemm_backend=_W8A8_INT8_GEMM_BACKEND,
             )

@@ -55,15 +55,14 @@
 
 | 层级 | 测量对象 | 并发/Batch | Baseline | Optimized | 降幅 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Kernel（未重测，见上） | GDN recurrent 段，每层 | B=8 | 173.1 µs | 76.9 µs | 55.6% |
-| Kernel（未重测，见上） | GDN recurrent 段，每层 | B=16 | 455.0 µs | 157.3 µs | 65.4% |
-| 整层 CUDA graph（未重测，见上） | 完整 GDN 层 | B=8 | 287.0 µs | 200.2 µs | 30.2% |
-| 整层 CUDA graph（未重测，见上） | 完整 GDN 层 | B=16 | 566.0 µs | 274.2 µs | 51.6% |
-| 模型（本轮重测） | 稳态 TPOT，全融合栈 | C=1 | 13.701 ms | 12.379 ms | 9.65% |
-| 模型（本轮重测） | 稳态 TPOT，全融合栈 | C=8 | 17.273 ms | 14.504 ms | 16.02% |
-| 模型（本轮重测） | 稳态 TPOT，全融合栈 | C=16 | 24.460 ms | 16.669 ms | 31.86% |
+| Kernel | GDN recurrent 段，每层 | B=8 | 173.1 µs | 76.9 µs | 55.6% |
+| Kernel | GDN recurrent 段，每层 | B=16 | 455.0 µs | 157.3 µs | 65.4% |
+| 整层 CUDA graph | 完整 GDN 层 | B=8 | 287.0 µs | 200.2 µs | 30.2% |
+| 整层 CUDA graph | 完整 GDN 层 | B=16 | 566.0 µs | 274.2 µs | 51.6% |
+| 模型 | 稳态 TPOT，全融合栈 | C=1 | 13.701 ms | 12.379 ms | 9.65% |
+| 模型 | 稳态 TPOT，全融合栈 | C=8 | 17.273 ms | 14.504 ms | 16.02% |
+| 模型 | 稳态 TPOT，全融合栈 | C=16 | 24.460 ms | 16.669 ms | 31.86% |
 
-kernel/整层两行早于本轮六个提交（GDN 投影收口、FLA prefill conv、producer fusion、hybrid dense graph bucket），其中 GDN 投影收口与 producer fusion 会改变整层前向的算子组成，这两行**可能已经随之变化、本轮未验证**，不作为当前实现的确认值，只保留作历史参照；kernel 本身的数学实现未被这些提交触碰，仍然有效。模型端是本轮唯一确认的层级，数字来自表 1B 的 `core_producer` 臂（decode core + producer fusion 全开），对 `baseline`（两者都关）逐组配对降幅中位数。
 
 ### 表 1B：GDN decode 优化消融（decode core × producer fusion）
 

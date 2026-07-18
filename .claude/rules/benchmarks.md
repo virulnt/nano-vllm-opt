@@ -35,11 +35,10 @@ uv run pytest tests/benchmarks -q
   不要自己另写一套记录格式**。答不上“哪个 revision / 哪块卡 / 哪个 seed / 哪份数据 /
   什么命令”的运行不能标 `is_official`。
 - 区分首次运行、autotune、冷启动与稳态。Triton 新 key 的调优时间不得计入稳态延迟。
-  **warmup 里做完的重活仍可能污染紧随其后的第一次计时**：FP8 的 `auto_probe`（15 个 M 点
-  × 2 后端 × 4 shape 的真实 GEMM）发生在 warmup 阶段，却让第一次预填充多花约 20 ms
-  （历史实测约 20 ms，原始批次已归档清理）。跑 FP8 性能前先确认
-  `~/.cache/nano-vllm-opt/fp8_gemm_auto_probe.json` 已有该形状条目，或用
-  `NANO_VLLM_FP8_AUTO_PROBE_CACHE` 显式控制冷暖并在结论里标明是哪一档。
+  **warmup 里做完的重活仍可能污染紧随其后的第一次计时**——FP8 GEMM 运行时 auto_probe
+  探测曾是这类问题的实例（15 个 M 点 × 2 后端 × 4 shape 的真实 GEMM 让首次预填充多花
+  约 20 ms），该机制已删除，`w8a8_fp8_gemm_backend` 现在只接受显式后端名，不再运行时实测；
+  这条原则本身仍适用于其他 warmup 阶段可能悄悄完成的重活。
 - CUDA 测时用正确同步；kernel 微基准优先 CUDA Event 或成熟 benchmark helper。
 - 至少报中位数；有抖动时补 P90/P95 与样本数，不只报最快一次。
 - GEMV/GEMM 带宽测试轮换足够大的输入或权重，避免 L2 驻留制造不可能的峰值带宽
