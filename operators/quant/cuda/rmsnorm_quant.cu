@@ -3,6 +3,10 @@
 // （producer_fp8.cu）共用同一份线程映射、shared memory 布局与向量化路径；本文件只负责
 // INT8 host 入口的校验、分配与 dispatch。
 // 非 CUDA FP16/BF16、非法布局或超出动态 shared-memory 限制时显式报错。
+//
+// \param weight_offset 在 FP32 里加到每个 weight 上（Qwen3.5 的 1-centered RMSNorm 传
+//     1.0），默认 0，与模板化前的通用 RMSNorm 逐位相同——见 producer_kernels.cuh 的
+//     rmsnorm_quant_kernel 注释。
 
 #include "producer_kernels.cuh"
 
@@ -20,7 +24,7 @@ constexpr int kThreads = 256;
 }  // namespace
 
 std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
-                                               const std::optional<at::Tensor> &residual) {
+                                               const std::optional<at::Tensor> &residual, double weight_offset) {
     const at::cuda::CUDAGuard guard(x.device());
     TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
     TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
@@ -77,22 +81,22 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor &x, const at::Te
                                         is_aligned(x_ptr, 16) && is_aligned(w_ptr, 16) && is_aligned(q_ptr, 8) &&
                                         (!has_residual || ((stride_res % kVec == 0) && (stride_res_out % kVec == 0) &&
                                                            is_aligned(res_ptr, 16) && is_aligned(res_out_ptr, 16)));
-                // weight_offset=0：与模板化前的 INT8 kernel 逐位相同（见 producer_kernels.cuh
-                // 的 rmsnorm_quant_kernel 注释）。
                 if (vectorized) {
                     auto kernel = rmsnorm_quant_kernel<scalar_t, true, Int8Policy>;
                     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         static_cast<int>(smem)));
                     kernel<<<static_cast<int>(m), kThreads, smem, stream>>>(
                         x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k, static_cast<float>(eps),
-                        0.0f, stride_x, stride_res, stride_res_out, stride_q, has_residual);
+                        static_cast<float>(weight_offset), stride_x, stride_res, stride_res_out, stride_q,
+                        has_residual);
                 } else {
                     auto kernel = rmsnorm_quant_kernel<scalar_t, false, Int8Policy>;
                     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         static_cast<int>(smem)));
                     kernel<<<static_cast<int>(m), kThreads, smem, stream>>>(
                         x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k, static_cast<float>(eps),
-                        0.0f, stride_x, stride_res, stride_res_out, stride_q, has_residual);
+                        static_cast<float>(weight_offset), stride_x, stride_res, stride_res_out, stride_q,
+                        has_residual);
                 }
             }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();

@@ -13,6 +13,7 @@ import torch
 from myvllm.engine.kv.backend import build_kv_backend, set_kv_backend
 from myvllm.layers.linear import (
     set_quant_mode,
+    set_quantized_module_names,
     set_w8a8_fp8_gemm_backend,
     set_w8a8_fp8_producer_backend,
     set_w8a8_int8_gemm_backend,
@@ -84,6 +85,11 @@ def install_process_backends(config, rank: int) -> None:
         load_kv_extension()
     set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
     set_quant_mode(config.quantization)
+    # 逐模块是否量化由 artifact 的 `ignore` 决定，不能从 `config.quantization` 这个
+    # dtype 反推——同为 w8a8_int8 的不同 compressed-tensors 产物，GDN 投影是否量化
+    # 可能不同（RedHatAI 排除、NotaMG 不排除）。未加载 artifact（BF16 直跑）时为空集，
+    # 等价于"没有模块被判定为已量化"。
+    set_quantized_module_names(config.quant_artifact_metadata.quantized_modules if config.quant_artifact_metadata else ())
     set_w8a8_int8_producer_backend(config.w8a8_int8_producer_backend)
     # 未融合路径的激活量化与 producer 融合核共用同一个后端选择：两者是同一段
     # per-token 量化数学，分开配置只会让“这次跑的到底是哪套 kernel”更难说清。

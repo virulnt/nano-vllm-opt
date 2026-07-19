@@ -10,9 +10,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-__all__ = ["gated_rmsnorm_quantized_fp8_ref", "gdn_decode_core_ref"]
+__all__ = ["gated_rmsnorm_quantized_fp8_ref", "gated_rmsnorm_quantized_ref", "gdn_decode_core_ref"]
 
 _FP8_E4M3_MAX = 448.0
+_SYM_MAX = 127.0
 
 
 def gated_rmsnorm_quantized_fp8_ref(
@@ -53,6 +54,48 @@ def gated_rmsnorm_quantized_fp8_ref(
     # E4M3 无 Inf 编码；输出溢出时按既有 FP8 producer 协议饱和，而不是依赖 Inf/Inf。
     scaled = torch.where(torch.isinf(y_f32), y_f32.sign() * _FP8_E4M3_MAX, scaled)
     return scaled.clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn), scale
+
+
+def gated_rmsnorm_quantized_ref(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """计算 Qwen3.5 GDN Gated RMSNorm 并量化为 per-token 对称 INT8。
+
+    与 `gated_rmsnorm_quantized_fp8_ref` 共用同一套 RMSNorm/SiLU-gate 数学与舍入顺序，
+    只有量化网格与非有限值口径不同：INT8 没有可表示的 Inf/NaN，NaN 走 rint 的 NaN
+    传播规则最终 clamp 到 -127；scale = absmax==0 ? 1.0 : absmax/127。
+
+    Args:
+        x: ``[M, H, K]`` FP16/BF16 tensor，GDN recurrent readout。
+        gate: 与 ``x`` 同 shape/dtype 的 pre-projection gate ``z``。
+        weight: ``[K]``，与 ``x`` 同 dtype。
+        eps: RMSNorm 方差 epsilon。
+
+    Returns:
+        ``(q, scale)``：``q`` 为 ``x.shape`` 的 ``int8``；``scale`` 为 ``[M]`` 的
+        float32 per-token scale。全零 token 的 scale 固定为 1.0。
+    """
+    if x.shape != gate.shape:
+        raise ValueError(f"x 与 gate shape 必须相同，得到 {tuple(x.shape)} 与 {tuple(gate.shape)}")
+    if x.ndim != 3:
+        raise ValueError(f"x 必须为三维 [M, H, K]，得到 {x.ndim} 维")
+    if weight.shape != (x.shape[-1],):
+        raise ValueError(f"weight 必须为 [{x.shape[-1]}]，得到 {tuple(weight.shape)}")
+
+    variance = x.float().square().mean(dim=-1, keepdim=True)
+    normalized = x.float() * torch.rsqrt(variance + eps)
+    weighted = (normalized.to(x.dtype) * weight).to(x.dtype)
+    y = (weighted.float() * F.silu(gate.float())).to(x.dtype)
+
+    y_f32 = y.float()
+    absmax = torch.where(torch.isnan(y_f32), 0.0, y_f32.abs()).flatten(1).amax(dim=-1)
+    scale = torch.where(absmax == 0, torch.ones_like(absmax), absmax / _SYM_MAX)
+    ratio = y_f32 / scale[:, None, None]
+    quantized = ratio.round().clamp(-_SYM_MAX, _SYM_MAX)
+    return quantized.to(torch.int8), scale
 
 
 def gdn_decode_core_ref(

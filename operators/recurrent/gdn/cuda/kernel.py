@@ -1,10 +1,11 @@
 """Qwen3.5 GDN CUDA backend 的加载与包装。
 
-包含四个入口，共用同一个 extension：
+包含五个入口，共用同一个 extension：
 
-- `gated_rmsnorm_quantized_fp8`：入口只接受 ``x/gate: [M, H, K]`` FP16/BF16 CUDA layout；
-  每个 head 独立 RMSNorm，同一 token 的全部 heads 共用一个 FP8 scale，结果可直接展平为
-  ``[M, H*K]`` 交给 out_proj。
+- `gated_rmsnorm_quantized_fp8` / `gated_rmsnorm_quantized`：入口只接受
+  ``x/gate: [M, H, K]`` FP16/BF16 CUDA layout；每个 head 独立 RMSNorm，同一 token 的
+  全部 heads 共用一个 scale（FP8 E4M3 或对称 INT8），结果可直接展平为 ``[M, H*K]``
+  交给 out_proj。
 - `causal_conv_update_qkv`：decode frontend，按 slot 原地更新 conv state 并直接产出连续
   grouped Q/K/V，工作点冻结为 BF16、conv kernel 宽度 4。
 - `causal_conv_update_packed`：同一 frontend 的原地 packed 变体，输出留在 ``projected_qkv``。
@@ -24,6 +25,7 @@ import torch
 __all__ = [
     "causal_conv_update_packed",
     "causal_conv_update_qkv",
+    "gated_rmsnorm_quantized",
     "gated_rmsnorm_quantized_fp8",
     "gdn_decode_core_packed",
     "load_extension",
@@ -99,6 +101,31 @@ def gated_rmsnorm_quantized_fp8(
         RuntimeError: CUDA 不可用，或输入不满足 native kernel 的 dtype/layout 契约时。
     """
     return tuple(load_extension().gated_rmsnorm_quantized_fp8(x, gate, weight, float(eps)))
+
+
+def gated_rmsnorm_quantized(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """融合 Qwen3.5 GDN 的 Gated RMSNorm 与 per-token 对称 INT8 量化。
+
+    Args:
+        x: ``[M, H, K]`` FP16/BF16 CUDA recurrent readout，最后一维连续。
+        gate: 与 ``x`` 同 shape/dtype/device 的 GDN gate ``z``，最后一维连续。
+        weight: ``[K]``，与 ``x`` 同 dtype/device 且连续。
+        eps: RMSNorm 方差 epsilon。
+
+    Returns:
+        ``(q, scale)``：``q`` 是 ``[M, H, K]`` 的 ``int8`` activation，``scale`` 是
+        ``[M]`` 的 FP32 per-token scale。量化尾段口径与 rmsnorm/silu_mul 的 INT8
+        producer 一致（对称、全零/全 NaN token 的 scale 为 1）。
+
+    Raises:
+        RuntimeError: CUDA 不可用，或输入不满足 native kernel 的 dtype/layout 契约时。
+    """
+    return tuple(load_extension().gated_rmsnorm_quantized(x, gate, weight, float(eps)))
 
 
 def causal_conv_update_qkv(

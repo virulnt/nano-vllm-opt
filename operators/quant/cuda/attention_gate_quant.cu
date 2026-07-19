@@ -10,9 +10,11 @@
 //            |
 //         o_proj
 //
-// 只融合 attention readout 到 o_proj 的 producer，不改 attention core。
+// 只融合 attention readout 到 o_proj 的 producer，不改 attention core。kernel 本体模板化在
+// producer_kernels.cuh（QuantPolicy=Fp8Policy），与 INT8 版本（attention_gate_quant_int8.cu）
+// 共用同一份线程映射与 shared memory 布局；本文件只负责 FP8 host 入口的校验、分配与 dispatch。
 
-#include "reduce.cuh"
+#include "producer_kernels.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -25,44 +27,6 @@ namespace nano_fused_quant {
 namespace {
 
 constexpr int kGateThreads = 256;
-
-// Attention gate producer: 一个 CTA 负责一个 token 的所有 heads，共用一个 FP32 scale。
-// 线程线性遍历 [H,D]，以独立 token/head stride 读取 x 与 gate，非对齐尾部以循环边界屏蔽。
-// sigmoid 与乘法各舍回 model dtype，等价于现有 eager 模型，而非无限精度融合公式。
-// 最终 gated 值只留在 shared memory，归约后直接生成可展平交给 GEMM 的 A8。
-template <typename scalar_t>
-__global__ void attention_gate_quant_fp8_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
-                                                __nv_fp8_e4m3 *__restrict__ q, float *__restrict__ scale, int width,
-                                                int d, int64_t xt, int64_t xh, int64_t gt, int64_t gh) {
-    extern __shared__ __align__(16) unsigned char storage[];
-    scalar_t *row = reinterpret_cast<scalar_t *>(storage);  // [H*D], model dtype
-    float *scratch = reinterpret_cast<float *>(storage + ((width * sizeof(scalar_t) + 3) & ~size_t(3)));
-    const int64_t token = blockIdx.x;
-
-    // 阶段 1: FP32 sigmoid -> model dtype -> multiply -> model dtype，按 token 累积 absmax。
-    float amax = 0.0f;
-    for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        const int head = i / d;
-        const int column = i % d;
-        const float g = static_cast<float>(gate[token * gt + head * gh + column]);
-        const scalar_t sigmoid = static_cast<scalar_t>(1.0f / (1.0f + expf(-g)));
-        const scalar_t y =
-            static_cast<scalar_t>(static_cast<float>(x[token * xt + head * xh + column]) * static_cast<float>(sigmoid));
-        row[i] = y;
-        amax = fmaxf(amax, fabsf(static_cast<float>(y)));
-    }
-
-    // 阶段 2: block_reduce 内的 barrier 发布 row 与各 warp 的 absmax，量化不能越过此依赖。
-    const float s = fp8_scale(block_reduce(amax, 0.0f, scratch, MaxOp{}));
-    if (threadIdx.x == 0) {
-        scale[token] = s;
-    }
-    const float inv_scale = 1.0f / s;
-    for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        // 极小 BF16 scale 让 inv_scale 溢出成 Inf 的情形由 quantize_fp8 内的 quant_ratio 统一处理。
-        q[token * width + i] = quantize_fp8(static_cast<float>(row[i]), s, inv_scale);
-    }
-}
 
 }  // namespace
 
@@ -101,7 +65,7 @@ std::vector<at::Tensor> attention_gate_quantized_fp8_cuda(const at::Tensor &x, c
         const auto stream = at::cuda::getCurrentCUDAStream();
         AT_DISPATCH_SWITCH(
             x.scalar_type(), "attention_gate_quantized_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                auto kernel = attention_gate_quant_fp8_kernel<scalar_t>;
+                auto kernel = attention_gate_quant_kernel<scalar_t, Fp8Policy>;
                 C10_CUDA_CHECK(
                     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
                 kernel<<<static_cast<int>(m), kGateThreads, smem, stream>>>(

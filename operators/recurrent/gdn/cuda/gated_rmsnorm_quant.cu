@@ -1,14 +1,20 @@
-// Qwen3.5 GDN：per-head Gated RMSNorm + per-token FP8 E4M3 量化。
+// Qwen3.5 GDN：per-head Gated RMSNorm + per-token INT8/FP8 量化。
 //
 //   x [M,H,K] + gate
 //          |
 //   Gated RMSNorm
 //          |
-//   per-token FP8 quant
+//   per-token INT8/FP8 quant
 //          |
 //   (A8, scale)
 //          |
 //       out_proj
+//
+// kernel 本体模板化在本文件的 QuantPolicy（Int8Policy / Fp8Policy）；INT8/FP8 共用同一份
+// 线程映射与 shared memory 布局，互不作为对方的 fallback。量化尾段口径与
+// operators/quant/cuda/reduce.cuh 的同名 Policy 一致，但本文件独立复制一份——这是与
+// operators/quant/cuda 不共享 include path 的独立 CUDA extension（见 kernel.py 的
+// sources 列表），不跨 extension 引用。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -84,17 +90,50 @@ __device__ __forceinline__ __nv_fp8_e4m3 quantize_e4m3(float value, float scale,
     return __nv_fp8_e4m3(scaled);
 }
 
-// GDN per-head RMSNorm + token-wide FP8 quant kernel。
+// 对称 per-token INT8 的量化尾段，口径与 operators/quant/cuda/reduce.cuh 的 Int8Policy
+// 完全一致：scale = absmax==0 ? 1.0 : absmax/127；q = clamp(rint(quant_ratio), -127, 127)。
+// NaN 的 rintf/fmaxf/fminf 链条与该 Policy 相同，全零/全 NaN token 折叠到 -127。
+constexpr float kSymMax = 127.0f;
+
+__device__ __forceinline__ int8_t quantize_symmetric(float value, float scale, float inv_scale) {
+    const float ratio = isfinite(inv_scale) ? value * inv_scale : __fdiv_rn(value, scale);
+    return static_cast<int8_t>(fminf(kSymMax, fmaxf(-kSymMax, rintf(ratio))));
+}
+
+// 把 payload 类型与量化尾段（scale / quantize）绑成类型标签，供
+// gated_rmsnorm_quant_kernel 按 QuantPolicy 模板参数分派。
+struct Int8Policy {
+    using payload_t = int8_t;
+    __device__ __forceinline__ static float scale(float absmax) {
+        return absmax == 0.0f ? 1.0f : absmax / kSymMax;
+    }
+    __device__ __forceinline__ static payload_t quantize(float y, float s, float inv_s) {
+        return quantize_symmetric(y, s, inv_s);
+    }
+};
+
+struct Fp8Policy {
+    using payload_t = __nv_fp8_e4m3;
+    __device__ __forceinline__ static float scale(float absmax) {
+        return absmax == 0.0f ? 1.0f : __fdiv_rn(absmax, kFp8E4M3Max);
+    }
+    __device__ __forceinline__ static payload_t quantize(float y, float s, float inv_s) {
+        return quantize_e4m3(y, s, inv_s);
+    }
+};
+
+// GDN per-head RMSNorm + token-wide INT8/FP8 quant kernel。
 // 该 kernel 替代「per-head RMSNorm -> model dtype 写回 -> SiLU gate -> model dtype 写回 ->
-// per-token FP8 quant」链。一个 CTA 映射一个 [H, K] token，warp 以步长 8 轮转 heads；
+// per-token 量化」链。一个 CTA 映射一个 [H, K] token，warp 以步长 8 轮转 heads；
 // row[H, K] 保存最终 model-dtype 值的 FP32 表示，供 token-wide absmax 与量化复用。
-template <typename scalar_t>
-__global__ void gated_rmsnorm_quant_fp8_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
-                                               const scalar_t *__restrict__ weight, __nv_fp8_e4m3 *__restrict__ q,
-                                               float *__restrict__ scale, int heads, int k, float eps,
-                                               int64_t stride_x_token, int64_t stride_x_head, int64_t stride_gate_token,
-                                               int64_t stride_gate_head, int64_t stride_q_token,
-                                               int64_t stride_q_head) {
+// 量化尾段由 QuantPolicy 注入，INT8/FP8 共用同一份线程映射与 shared memory 布局。
+template <typename scalar_t, typename QuantPolicy>
+__global__ void gated_rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
+                                           const scalar_t *__restrict__ weight,
+                                           typename QuantPolicy::payload_t *__restrict__ q, float *__restrict__ scale,
+                                           int heads, int k, float eps, int64_t stride_x_token,
+                                           int64_t stride_x_head, int64_t stride_gate_token, int64_t stride_gate_head,
+                                           int64_t stride_q_token, int64_t stride_q_head) {
     extern __shared__ float shared[];
     float *row = shared;                            // [H, K]
     float *inv_rms_by_head = row + heads * k;       // [H]
@@ -105,7 +144,7 @@ __global__ void gated_rmsnorm_quant_fp8_kernel(const scalar_t *__restrict__ x, c
     const int64_t token = blockIdx.x;
     const scalar_t *x_token = x + token * stride_x_token;           // [H, K]
     const scalar_t *gate_token = gate + token * stride_gate_token;  // [H, K]
-    __nv_fp8_e4m3 *q_token = q + token * stride_q_token;            // [H, K]
+    typename QuantPolicy::payload_t *q_token = q + token * stride_q_token;  // [H, K]
 
     // 阶段 1: 每个 warp 独立归约所负责 head 的 RMS，同时缓存 x，head 间不得混合分母。
     for (int head = warp; head < heads; head += kMaxWarps) {
@@ -143,7 +182,7 @@ __global__ void gated_rmsnorm_quant_fp8_kernel(const scalar_t *__restrict__ x, c
 
     // 阶段 3: token-wide scale 与 out_proj 的 per-row ABI 一致；归约同步也保护 row 的最终写入。
     const float token_absmax = block_reduce_max(absmax, warp_scratch);
-    const float token_scale = token_absmax == 0.0f ? 1.0f : __fdiv_rn(token_absmax, kFp8E4M3Max);
+    const float token_scale = QuantPolicy::scale(token_absmax);
     if (threadIdx.x == 0) {
         scale[token] = token_scale;
     }
@@ -151,7 +190,7 @@ __global__ void gated_rmsnorm_quant_fp8_kernel(const scalar_t *__restrict__ x, c
     for (int index = threadIdx.x; index < heads * k; index += blockDim.x) {
         const int head = index / k;
         const int column = index - head * k;
-        q_token[head * stride_q_head + column] = quantize_e4m3(row[index], token_scale, inv_scale);
+        q_token[head * stride_q_head + column] = QuantPolicy::quantize(row[index], token_scale, inv_scale);
     }
 }
 
@@ -211,13 +250,64 @@ std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, co
         auto stream = at::cuda::getCurrentCUDAStream();
         AT_DISPATCH_SWITCH(
             x.scalar_type(), "gated_rmsnorm_quantized_fp8_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                auto kernel = gated_rmsnorm_quant_fp8_kernel<scalar_t>;
+                auto kernel = gated_rmsnorm_quant_kernel<scalar_t, Fp8Policy>;
                 C10_CUDA_CHECK(
                     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
                 const auto *x_ptr = x.data_ptr<scalar_t>();
                 const auto *gate_ptr = gate.data_ptr<scalar_t>();
                 const auto *weight_ptr = weight.data_ptr<scalar_t>();
                 auto *q_ptr = reinterpret_cast<__nv_fp8_e4m3 *>(q.data_ptr<c10::Float8_e4m3fn>());
+                kernel<<<static_cast<unsigned int>(m), kThreads, smem, stream>>>(
+                    x_ptr, gate_ptr, weight_ptr, q_ptr, scale.data_ptr<float>(), static_cast<int>(heads),
+                    static_cast<int>(k), static_cast<float>(eps), x.stride(0), x.stride(1), gate.stride(0),
+                    gate.stride(1), q.stride(0), q.stride(1));
+            }));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return {q, scale};
+}
+
+/// \brief 融合 Qwen3.5 GDN Gated RMSNorm 与 per-token 对称 INT8 动态量化。
+/// \param x [M, H, K] FP16/BF16 CUDA recurrent readout，最后一维连续。
+/// \param gate [M, H, K] FP16/BF16 CUDA gate z，与 x 同 shape/dtype/device/末维 layout。
+/// \param weight [K] FP16/BF16 CUDA RMSNorm weight，与 x 同 dtype/device 且连续。
+/// \param eps RMSNorm epsilon。
+/// \return {q, scale}：q 为 [M, H, K] int8，scale 为 [M] float32。
+///
+/// 与 FP8 版本共用同一 kernel 模板与 shared memory 布局，只有量化尾段不同（见本文件
+/// 的 Int8Policy）；每个 head 独立 RMSNorm，单个 token 的全部 heads 共用一个 scale。
+std::vector<at::Tensor> gated_rmsnorm_quantized_cuda(const at::Tensor &x, const at::Tensor &gate,
+                                                     const at::Tensor &weight, double eps) {
+    check_common_inputs(x, gate, weight);
+    const at::cuda::CUDAGuard guard(x.device());
+
+    const int64_t m = x.size(0);
+    const int64_t heads = x.size(1);
+    const int64_t k = x.size(2);
+    TORCH_CHECK(heads <= std::numeric_limits<int>::max(), "H exceeds CUDA kernel index range: ", heads);
+    TORCH_CHECK(k <= std::numeric_limits<int>::max(), "K exceeds CUDA kernel index range: ", k);
+
+    auto q = at::empty(x.sizes(), x.options().dtype(at::kChar));
+    auto scale = at::empty({m}, x.options().dtype(at::kFloat));
+    if (m > 0) {
+        const size_t row_elements = static_cast<size_t>(heads) * static_cast<size_t>(k);
+        const size_t smem = (row_elements + static_cast<size_t>(heads) + kMaxWarps) * sizeof(float);
+        int max_smem = 0;
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, x.device().index()));
+        TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "operators.recurrent.gdn.cuda needs ", smem,
+                    " bytes of dynamic shared memory for H=", heads, ", K=", k, " but this device allows ", max_smem);
+
+        auto stream = at::cuda::getCurrentCUDAStream();
+        AT_DISPATCH_SWITCH(
+            x.scalar_type(), "gated_rmsnorm_quantized_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                auto kernel = gated_rmsnorm_quant_kernel<scalar_t, Int8Policy>;
+                C10_CUDA_CHECK(
+                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+                const auto *x_ptr = x.data_ptr<scalar_t>();
+                const auto *gate_ptr = gate.data_ptr<scalar_t>();
+                const auto *weight_ptr = weight.data_ptr<scalar_t>();
+                auto *q_ptr = q.data_ptr<int8_t>();
                 kernel<<<static_cast<unsigned int>(m), kThreads, smem, stream>>>(
                     x_ptr, gate_ptr, weight_ptr, q_ptr, scale.data_ptr<float>(), static_cast<int>(heads),
                     static_cast<int>(k), static_cast<float>(eps), x.stride(0), x.stride(1), gate.stride(0),
@@ -250,6 +340,8 @@ std::map<std::string, int64_t> gdn_decode_core_kernel_attributes();
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.recurrent.gdn CUDA backend";
     m.def("gated_rmsnorm_quantized_fp8", &nano_gdn::gated_rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("gate"),
+          py::arg("weight"), py::arg("eps"));
+    m.def("gated_rmsnorm_quantized", &nano_gdn::gated_rmsnorm_quantized_cuda, py::arg("x"), py::arg("gate"),
           py::arg("weight"), py::arg("eps"));
     m.def("causal_conv_update_qkv", &nano_gdn::causal_conv_update_qkv_cuda, py::arg("projected_qkv"),
           py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"), py::arg("num_key_heads"),
