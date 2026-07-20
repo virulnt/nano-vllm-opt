@@ -1,6 +1,6 @@
 """Qwen3.5 GDN CUDA backend 的加载与包装。
 
-包含五个入口，共用同一个 extension：
+包含八个入口，共用同一个 extension：
 
 - `gated_rmsnorm_quantized_fp8` / `gated_rmsnorm_quantized`：入口只接受
   ``x/gate: [M, H, K]`` FP16/BF16 CUDA layout；每个 head 独立 RMSNorm，同一 token 的
@@ -9,8 +9,15 @@
 - `causal_conv_update_qkv`：decode frontend，按 slot 原地更新 conv state 并直接产出连续
   grouped Q/K/V，工作点冻结为 BF16、conv kernel 宽度 4。
 - `causal_conv_update_packed`：同一 frontend 的原地 packed 变体，输出留在 ``projected_qkv``。
-- `gdn_decode_core_packed`：单 token decode 的 recurrent core，按 slot 直接原地读写 recurrent pool，
-  gate 以 ``[b | a]`` packed 布局传入（`in_proj_ba` 的输出）。
+- `gdn_decode_core_packed`：单 token decode 的 recurrent core（Raw epilogue），按 slot 直接
+  原地读写 recurrent pool，gate 以 ``[b | a]`` packed 布局传入（`in_proj_ba` 的输出）。
+- `gdn_decode_core_gated_norm_packed`：V2 primitive，recurrent core + Gated RMSNorm epilogue，
+  返回 BF16 gated 输出。
+- `gdn_decode_core_quantized_packed` / `gdn_decode_core_quantized_fp8_packed`：V3 primitive，
+  在 V2 基础上继续产出 token 级 INT8/FP8 payload + scale。
+
+V2/V3 primitive 尚未完成 oracle / tolerance 验证，也未接生产 dispatch；生产 decode 路径仍使用
+`gdn_decode_core_packed` + standalone producer。
 
 不支持的布局、dtype 或宽度显式报错，不转交 PyTorch 或 Triton。
 """
@@ -27,7 +34,13 @@ __all__ = [
     "causal_conv_update_qkv",
     "gated_rmsnorm_quantized",
     "gated_rmsnorm_quantized_fp8",
+    "gdn_decode_core_gated_norm_kernel_attributes",
+    "gdn_decode_core_gated_norm_packed",
+    "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
+    "gdn_decode_core_quant_prep_kernel_attributes",
+    "gdn_decode_core_quantized_fp8_packed",
+    "gdn_decode_core_quantized_packed",
     "load_extension",
 ]
 
@@ -221,20 +234,147 @@ def gdn_decode_core_packed(
         RuntimeError: dtype / layout / 几何不满足 v1 冻结契约（K = V = 128）。
         ValueError: 显式传入非正 ``scale``（C++ 侧用非正值表示"取默认"，这里拦住避免静默改写）。
     """
-    if scale is not None and not scale > 0:
-        raise ValueError(f"scale 必须为正，得到 {scale!r}；None 表示 head_dim ** -0.5")
     return load_extension().gdn_decode_core_packed(
         mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots,
-        int(num_key_heads), int(head_dim), -1.0 if scale is None else float(scale), float(eps),
+        int(num_key_heads), int(head_dim), _check_scale(scale), float(eps),
     )
 
 
 def gdn_decode_core_kernel_attributes() -> dict[str, int]:
-    """decode core kernel 的资源属性：``threads_per_block`` / ``num_regs`` / ``local_size_bytes`` /
-    ``shared_size_bytes`` / ``max_threads_per_block``（两个 dt_bias dtype 实例取更差一侧）。
+    """Raw decode core kernel（现有生产 core）的资源属性：``threads_per_block`` / ``num_regs`` /
+    ``local_size_bytes`` / ``shared_size_bytes`` / ``max_threads_per_block``（两个 dt_bias dtype
+    实例取更差一侧）。
 
+    只覆盖 Raw epilogue；GatedNorm / QuantPrep 变体各有独立入口，互不复用属性结果。
     ``local_size_bytes == 0`` 是该 kernel 的零 spill 性能不变式：生产 launch 首次调用时用同一组属性
     做门禁，这里把它暴露给 benchmark / 测试记录寄存器预算。
     """
     torch.cuda.init()
     return dict(load_extension().gdn_decode_core_kernel_attributes())
+
+
+def gdn_decode_core_gated_norm_kernel_attributes() -> dict[str, int]:
+    """GatedNorm（V2）epilogue 变体的资源属性，字段与口径同 `gdn_decode_core_kernel_attributes`。
+
+    V2 launch 首次调用时用这组属性做独立的零 spill 门禁；V2 的寄存器增长不会让 Raw 路径失效。
+    """
+    torch.cuda.init()
+    return dict(load_extension().gdn_decode_core_gated_norm_kernel_attributes())
+
+
+def gdn_decode_core_quant_prep_kernel_attributes() -> dict[str, int]:
+    """GatedNormWithHeadAbsmax（V3 stage 1）变体的资源属性，字段与口径同上。"""
+    torch.cuda.init()
+    return dict(load_extension().gdn_decode_core_quant_prep_kernel_attributes())
+
+
+def _check_scale(scale: float | None) -> float:
+    if scale is not None and not scale > 0:
+        raise ValueError(f"scale 必须为正，得到 {scale!r}；None 表示 head_dim ** -0.5")
+    return -1.0 if scale is None else float(scale)
+
+
+def gdn_decode_core_gated_norm_packed(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    output_gate: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    num_key_heads: int = 16,
+    head_dim: int = 128,
+    scale: float | None = None,
+    recurrence_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+) -> torch.Tensor:
+    """V2 primitive：recurrent core + Gated RMSNorm epilogue，返回 ``[B, HV, V]`` BF16 gated 输出。
+
+    Args:
+        mixed_qkv / ba / A_log / dt_bias / recurrent_state / state_slots: 同 `gdn_decode_core_packed`。
+        output_gate: ``[B, HV, V]`` BF16，``qkvz`` split 后 ``z`` 的 view；``stride(2)==1``、
+            ``stride(1)==V``，``stride(0)`` 允许大于 ``HV*V``，不要求 contiguous。
+        norm_weight: ``[V]`` BF16 contiguous，即 ``Qwen3_5RMSNormGated.weight``。
+        recurrence_eps: Q/K L2 norm 的 epsilon。
+        norm_eps: Gated RMSNorm 的 epsilon（与 ``recurrence_eps`` 是两个独立数学含义）。
+
+    数值边界与「`gdn_decode_core_packed` → standalone `gated_rmsnorm_quant_*` 的 norm/gate 段」一致：
+    head 输出先舍到 BF16 再升回 FP32，normalize / ×weight / ×SiLU(z) 逐级舍回 BF16。
+
+    该 primitive 尚未完成 oracle / tolerance 验证，未接生产 dispatch；生产路径仍使用
+    `gdn_decode_core_packed` + `Qwen3_5GatedDeltaNet._project_output`。
+    """
+    return load_extension().gdn_decode_core_gated_norm_packed(
+        mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_slots, norm_weight,
+        int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps), float(norm_eps),
+    )
+
+
+def gdn_decode_core_quantized_packed(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    output_gate: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    num_key_heads: int = 16,
+    head_dim: int = 128,
+    scale: float | None = None,
+    recurrence_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """V3 primitive（INT8）：recurrent core + Gated RMSNorm + per-token 对称 INT8 量化。
+
+    Returns:
+        ``(q, scale)``：``q`` 是 ``[B, HV, V]`` 的 ``int8`` activation，``scale`` 是 ``[B]`` 的
+        FP32 per-token scale；``q.flatten(1)`` 直接符合 ``LinearBase.forward_quantized()`` 的 ABI。
+        量化尾段口径与 standalone `gated_rmsnorm_quantized` 一致（对称、无零点）。
+
+    内部两段 launch（stage 1 recurrent+norm+per-head absmax、stage 2 token 级 finalize）在同一
+    stream 上异步执行，无 host 同步，可被 CUDA graph 捕获。该 primitive 尚未完成
+    oracle / tolerance 验证，未接生产 dispatch。
+    """
+    return tuple(
+        load_extension().gdn_decode_core_quantized_packed(
+            mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_slots, norm_weight,
+            int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps), float(norm_eps),
+        )
+    )
+
+
+def gdn_decode_core_quantized_fp8_packed(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    output_gate: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    num_key_heads: int = 16,
+    head_dim: int = 128,
+    scale: float | None = None,
+    recurrence_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """V3 primitive（FP8 E4M3）：与 INT8 版共用 stage 1 / finalize 结构，只有量化尾段不同。
+
+    Returns:
+        ``(q, scale)``：``q`` 是 ``[B, HV, V]`` 的 ``float8_e4m3fn`` activation，``scale`` 是
+        ``[B]`` 的 FP32 per-token scale。量化尾段口径与 standalone `gated_rmsnorm_quantized_fp8`
+        一致。
+
+    该 primitive 尚未完成 oracle / tolerance 验证，未接生产 dispatch。
+    """
+    return tuple(
+        load_extension().gdn_decode_core_quantized_fp8_packed(
+            mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_slots, norm_weight,
+            int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps), float(norm_eps),
+        )
+    )
