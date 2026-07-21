@@ -3,10 +3,10 @@
 <rect width="100%" height="100%" fill="white"/>
 <text x="48" y="40.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">FIG. 05  /  NANO–VLLM OPT</text>
 <text x="48" y="88.86" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="31" fill="#26364a">Gated DeltaNet：一条带记忆的计算图</text>
-<text x="48" y="121.96000000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">从投影与卷积到 delta update    /    纯 cached decode 的 CUDA frontend、CUDA decode core 与 FP8 producer fusion</text>
+<text x="48" y="121.96000000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">从投影与卷积到 delta update    /    cached decode 的 CUDA frontend、GatedNorm core 与 token quant producer</text>
 <polyline points="48,143 1752,143" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48" y="180" width="1704" height="404" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66" y="208.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#8062aa">A  /  GDN FORWARD  ·  X [T,d]  ·  FP8 下两个投影共用 input_layernorm producer 的一份 A8</text>
+<text x="66" y="208.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#8062aa">A  /  GDN FORWARD  ·  X [T,d]  ·  W8A8 INT8 / FP8 下两个投影共用 input_layernorm producer 的一份 A8</text>
 <rect x="82" y="331" width="67" height="83" rx="0" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <polyline points="104.33333333333333,331 104.33333333333333,414" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <polyline points="126.66666666666666,331 126.66666666666666,414" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
@@ -4659,7 +4659,7 @@ z
 
 
 
-<text x="500" y="1097.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">Prefill：conv 走 FLA causal_conv1d，recurrence 走 FLA chunk；decode 默认 core=cuda，packed conv → gdn_decode_core 按 slot 原地读写 state pool；core=fla 作 reference。</text><svg x="50" y="1082.35" xmlns:xlink="http://www.w3.org/1999/xlink" width="409.524" height="20" viewBox="0 0 445.928 18.1482" xmlns="http://www.w3.org/2000/svg" version="1.1">
+<text x="500" y="1097.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">Prefill：conv / recurrence 走 FLA；decode 默认 core=cuda，packed conv → GatedNorm core 按 slot 原地更新 state，再由 token-wide producer 量化；core=fla 作 reference。</text><svg x="50" y="1082.35" xmlns:xlink="http://www.w3.org/1999/xlink" width="409.524" height="20" viewBox="0 0 445.928 18.1482" xmlns="http://www.w3.org/2000/svg" version="1.1">
  <metadata>
   <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
    <cc:Work>

@@ -259,6 +259,8 @@ def run_preflight(
         raise ValueError("hybrid_swap_overflow 必须是 'recompute' 或 'reject'")
     if config.hybrid_state_cache_slots < 1:
         raise ValueError("hybrid_state_cache_slots 必须 >= 1")
+    if config.hybrid_state_gpu_eviction_policy not in ("lru", "arc"):
+        raise ValueError("hybrid_state_gpu_eviction_policy 必须是 'lru' 或 'arc'")
     if config.hybrid_state_cache_interval < config.kvcache_block_size:
         raise ValueError(f"hybrid_state_cache_interval 必须 >= kvcache_block_size={config.kvcache_block_size}")
     if config.hybrid_state_cache_interval % config.kvcache_block_size:
@@ -334,13 +336,13 @@ def run_preflight(
             )
 
     if config.w8a8_fp8_gemm_backend != "triton_epilogue" and config.quantization != "w8a8_fp8":
-        raise ValueError("w8a8_fp8_gemm_backend 显式后端只能用于 w8a8_fp8")
+        raise ValueError("w8a8_fp8_gemm_backend 显式后端只能与 quantization='w8a8_fp8' 一起使用")
     if config.w8a8_int8_producer_backend != "triton" and config.quantization != "w8a8_int8":
-        raise ValueError("w8a8_int8_producer_backend='cuda' 只能用于 w8a8_int8")
+        raise ValueError("w8a8_int8_producer_backend='cuda' 只能与 quantization='w8a8_int8' 一起使用")
     if config.w8a8_int8_gemm_backend != "triton" and config.quantization != "w8a8_int8":
-        raise ValueError("w8a8_int8_gemm_backend 显式后端只能用于 w8a8_int8")
+        raise ValueError("w8a8_int8_gemm_backend 显式后端只能与 quantization='w8a8_int8' 一起使用")
     if config.w8a8_fp8_producer_backend != "triton" and config.quantization != "w8a8_fp8":
-        raise ValueError("w8a8_fp8_producer_backend='cuda' 只能用于 w8a8_fp8")
+        raise ValueError("w8a8_fp8_producer_backend='cuda' 只能与 quantization='w8a8_fp8' 一起使用")
 
     if config.quantization in ("w8a8_int8", "w8a8_fp8"):
         config.quant_artifact_metadata = artifact_inspector(
@@ -403,7 +405,7 @@ def run_preflight(
             if config.attention_backend != "flash_attn":
                 unsupported.append("原精度 KV 要求 attention_backend='flash_attn'")
             if config.kvcache_block_size % 256 != 0:
-                unsupported.append("flash-attn paged decode 要求 block size 是 256 的倍数")
+                unsupported.append("flash-attn paged decode 要求 kvcache_block_size 是 256 的倍数")
         elif config.kvcache_dtype == "fp8_per_token_head":
             if config.attention_backend not in ("triton", "cuda"):
                 unsupported.append("FP8 KV 要求 attention_backend='triton' 或 'cuda'")

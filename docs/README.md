@@ -13,7 +13,7 @@
 | 05 · GDN recurrence 与 FP8 Linear | [编辑](05-core-algorithms-and-tensor-shapes.excalidraw) | [查看](figures/05-core-algorithms-and-tensor-shapes.svg) |
 | 06 · Gated GQA、paged KV 与 split-K | [编辑](06-gated-attention-and-paged-kv.excalidraw) | [查看](figures/06-gated-attention-and-paged-kv.svg) |
 | 07 · ARC 分区、ghost 反馈与 active 生命周期 | [编辑](07-arc-prefix-cache.excalidraw) | [查看](figures/07-arc-prefix-cache.svg) |
-| 08 · GDN decode 算子融合与原地 state 更新 | [编辑](08-gdn-decode-operator-fusion.excalidraw) | [查看](figures/08-gdn-decode-operator-fusion.svg) |
+| 08 · GDN decode GatedNorm epilogue 与原地 state 更新 | [编辑](08-gdn-decode-operator-fusion.excalidraw) | [查看](figures/08-gdn-decode-operator-fusion.svg) |
 
 Excalidraw 中的节点与张量均为原生元素，节点已分组，主要数据边绑定到节点。SVG 可无损缩放；字体使用 Noto Sans CJK / sans-serif。另附 [总览 PNG](figures/01-system-overview.png) 与 [GDN PNG](figures/05-core-algorithms-and-tensor-shapes.png)，方便直接放入讲稿。
 
@@ -43,7 +43,7 @@ GDN 公式中 `qn/kn` 表示 L2-normalized query/key，`S_decay` 表示衰减后
 
 图中源码路径相对于仓库根目录。模型结构与 GDN 调用以 `myvllm/models/qwen3_5.py` 为准；KV / GDN 几何以 `myvllm/engine/kv/layout.py` 与 `myvllm/engine/hybrid/state.py` 为准；输入打包以 `myvllm/engine/model_runner.py` 为准；迁移条件以 scheduler、prefix、offload 和 swap 实现为准。
 
-公式用于解释算法和布局，不替代算子的舍入、非有限值、mask 与 backend 契约。FP8 activation 的 per-token scale 与 KV 的 per-token-per-head scale 是两种不同协议。fresh prefill 仍消费本轮原精度 K/V；GDN CUDA frontend 只覆盖合法的 cached 单 query decode，prefill / 混批的 conv 按 `gdn_prefill_conv_backend`（默认 `fla`）执行，decode core 默认解析为 `cuda`。W8A8 FP8 下 `input_layernorm` producer 出的一份 A8 同时喂 GDN 两个输入投影与 attention q/k/v 投影，FP8 GEMM 后端由 `Config` 固定（默认 `triton_epilogue`），图中不画运行时探测。图中不包含性能实测结论。总览的 3×GDN + 1×full attention 重复 8 次对应 Qwen3.5-4B 示例；其他模型按实际 text config.layer_types 读取。
+公式用于解释算法和布局，不替代算子的舍入、非有限值、mask 与 backend 契约。W8A8 activation 的 per-token scale 与 KV 的 per-token-per-head scale 是两种不同协议。fresh prefill 仍消费本轮原精度 K/V；GDN CUDA frontend 只覆盖合法的 cached 单 query decode，prefill / 混批的 conv 按 `gdn_prefill_conv_backend`（默认 `fla`）执行，decode core 默认解析为 `cuda`。W8A8 INT8 / FP8 下 `input_layernorm` producer 出的一份 A8 同时喂 GDN 两个输入投影与 attention q/k/v 投影；对应 GEMM 与 producer backend 由 `Config` 固定，图中不画运行时探测。图中不包含性能实测结论。总览的 3×GDN + 1×full attention 重复 8 次对应 Qwen3.5-4B 示例；其他模型按实际 text config.layer_types 读取。
 
 ## ARC 前缀缓存
 
@@ -59,13 +59,13 @@ GDN 公式中 `qn/kn` 表示 L2-normalized query/key，`S_decay` 表示衰减后
 
 ![GDN decode 算子与状态数据流](figures/08-gdn-decode-operator-fusion.svg)
 
-[PNG 版本](figures/08-gdn-decode-operator-fusion.png)。图 08 单独展开图 05 的 cached decode 路径：上方对照 FLA core 的 state gather / scatter，中部展示 W8A8 FP8 + CUDA producer 下的实际接线，下方展开 CUDA core 的 CTA 与寄存器映射。当前 FLA / CUDA 分支共享输入投影；投影合并不属于 core 替换本身。
+[PNG 版本](figures/08-gdn-decode-operator-fusion.png)。图 08 单独展开图 05 的 cached decode 路径：上方对照 FLA core 的 state gather / scatter，中部展示 W8A8 INT8 / FP8 下的生产接线，下方展开带 GatedNorm epilogue 的 CUDA core CTA 与寄存器映射。当前 FLA / CUDA 分支共享输入投影；投影合并不属于 core 替换本身。
 
-- `in_proj_qkvz` / `in_proj_ba` 消费同一份 A8；输出分别为 `[q|k|v|z]` / `[b|a]`。FP8 下是两个 GEMM，浮点 GDN 投影仍按 `segmented` 执行。
-- `causal_conv_update_packed` 原地改写 qkvz 前 C 列；`gdn_decode_core_packed` 按 stride 读取，直接更新 `state_slots` 指定的 FP32 recurrent pool。conv 与 core 是两个独立 kernel。
-- `z` 保持 view，绕过 conv/core；`gated_rmsnorm_quantized_fp8` 直接生成 out_proj 的 FP8 activation 与 per-token FP32 scale。
+- `in_proj_qkvz` / `in_proj_ba` 消费同一份 A8；输出分别为 `[q|k|v|z]` / `[b|a]`。W8A8 下是两个 GEMM，浮点 GDN 投影仍按 `segmented` 执行。
+- `causal_conv_update_packed` 原地改写 qkvz 前 C 列；`gdn_decode_core_gated_norm_packed` 按 stride 读取，直接更新 `state_slots` 指定的 FP32 recurrent pool，并在同一 kernel 的 epilogue 中完成 per-head RMSNorm 与 `SiLU(z)` gate。conv 与 core 仍是两个独立 kernel。
+- `z` 保持 strided view 并直接交给 core。core 返回 BF16 gated output；W8A8 路径再由 `quant_per_token` / `fp8_quant_per_token` 跨全部 value heads 归约 per-token scale，生成 out_proj 消费的 A8。
 
-接线见 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core` / `_project_output`，契约见 `operators/recurrent/gdn/cuda/kernel.py` 与 `myvllm/preflight.py`。CUDA core 只用于合法的 cached 单 query decode，prefill / chunked / 混批不进入此路径；图中不声称与 FLA bit-exact，也不包含性能实测数字。相关测试为 `tests/kernels/test_gdn_causal_conv_update_packed.py`、`tests/kernels/test_gdn_decode_core.py` 与 `tests/quantization/test_gdn_decode_core_cudagraph.py`；本次文档改动只验证图文件结构、链接与渲染，未运行这些 GPU 测试。
+接线见 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core` / `_project_gated_output`，契约见 `operators/recurrent/gdn/cuda/kernel.py` 与 `myvllm/preflight.py`。CUDA core 只用于合法的 cached 单 query decode，prefill / chunked / 混批不进入此路径；图中不声称与 FLA bit-exact，也不包含性能实测数字。相关测试为 `tests/kernels/test_gdn_causal_conv_update_packed.py`、`tests/kernels/test_gdn_decode_core.py` 与 `tests/quantization/test_gdn_decode_core_cudagraph.py`；本次文档改动只验证图文件结构、链接与渲染，未运行这些 GPU 测试。
 
 ### 公式编辑
 

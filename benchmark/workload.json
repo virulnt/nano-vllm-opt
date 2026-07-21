@@ -16,7 +16,7 @@
       "groups": 1,
       "seeds": [20260911],
       "concurrency": [1, 8, 16],
-      "engine_overrides": {"gpu_memory_utilization": 0.90}
+      "engine_overrides": {"gpu_memory_utilization": 0.90, "num_kvcache_blocks": 15000}
     },
     "table2": {
       "groups": 1,
@@ -58,9 +58,13 @@
         "context": 8192,
         "decode_tokens": 32,
         "max_num_batched_tokens": 4096,
-        "warmup_passes": 1
+        "warmup_passes": 1,
+        "trace_events": [
+          {"kind": "prefill_mid", "target": 1, "boundary": "after_first_prefill_chunk"},
+          {"kind": "decode_mid", "target": 0, "after_output_tokens": 16}
+        ]
       },
-      "engine_overrides": {"gpu_memory_utilization": 0.90},
+      "engine_overrides": {"gpu_memory_utilization": 0.90, "num_kvcache_blocks": 16000},
       "engine_overrides_by_arm": {
         "hybrid_swap": {"hybrid_swap_host_bytes": 2147483648}
       }
