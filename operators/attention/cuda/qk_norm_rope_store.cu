@@ -3,6 +3,7 @@
 // FP32 归约和 Python 传入的量化边界决定数值口径；仅接受 sm_89、tp=1、32/8/128 head 配置、block_size=16、无 bias 的 FP16/BF16 QKV。
 
 // score_ratio / atomic_add_score / block_reduce 与 KV store kernel 共用同一实现，通过 include path 指向 operators/kv/cuda。
+#include "kv_quant_policy.cuh"
 #include "reduce.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -49,19 +50,27 @@ struct TypeTag {
 
 template <typename payload_t>
 __device__ __forceinline__ payload_t quantize_payload(float value, float scale, float qmin, float qmax, bool invalid);
+template <typename payload_t>
+__device__ __forceinline__ float payload_scale(float absmax, float qmax, float scale_min, bool invalid);
 
 template <>
 __device__ __forceinline__ int8_t quantize_payload<int8_t>(float value, float scale, float qmin, float qmax,
                                                            bool invalid) {
-    const float quantized = invalid ? 0.0f : floorf(__fdiv_rn(value, scale) + 0.5f);
-    return static_cast<int8_t>(fminf(fmaxf(quantized, qmin), qmax));
+    return nano_kv_cache::KVInt8Policy::quantize(value, scale, qmin, qmax, invalid);
+}
+template <>
+__device__ __forceinline__ float payload_scale<int8_t>(float absmax, float qmax, float scale_min, bool invalid) {
+    return nano_kv_cache::KVInt8Policy::scale(absmax, qmax, scale_min, invalid);
 }
 
 template <>
 __device__ __forceinline__ __nv_fp8_e4m3 quantize_payload<__nv_fp8_e4m3>(float value, float scale, float qmin,
                                                                          float qmax, bool invalid) {
-    const float quantized = invalid ? 0.0f : fminf(fmaxf(__fdiv_rn(value, scale), qmin), qmax);
-    return __nv_fp8_e4m3(quantized);
+    return nano_kv_cache::KVFp8Policy::quantize(value, scale, qmin, qmax, invalid);
+}
+template <>
+__device__ __forceinline__ float payload_scale<__nv_fp8_e4m3>(float absmax, float qmax, float scale_min, bool invalid) {
+    return nano_kv_cache::KVFp8Policy::scale(absmax, qmax, scale_min, invalid);
 }
 
 /// QK decode preprocessing v1：一个 warp 负责一个 Q 或 KV head，lane 连续持有 4 个元素。
@@ -177,8 +186,8 @@ __global__ void fused_qk_norm_rope_quant_store_kernel(
     v_absmax = warp_reduce(v_absmax, MaxOp{});
     const bool k_invalid = !isfinite(k_absmax);
     const bool v_invalid = !isfinite(v_absmax);
-    const float k_scale = k_invalid ? 1.0f : fmaxf(__fdiv_rn(k_absmax, qmax), scale_min);
-    const float v_scale = v_invalid ? 1.0f : fmaxf(__fdiv_rn(v_absmax, qmax), scale_min);
+    const float k_scale = payload_scale<payload_t>(k_absmax, qmax, scale_min, k_invalid);
+    const float v_scale = payload_scale<payload_t>(v_absmax, qmax, scale_min, v_invalid);
 
     // 阶段 4KV: score 消费量化前、第二次舍回后的 K 与原始 V；无效任一侧贡献 0。
     if constexpr (HasScore) {

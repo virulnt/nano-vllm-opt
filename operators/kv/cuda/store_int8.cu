@@ -3,8 +3,10 @@
 // payload 与 scale 在两路径逐位等价，score 保留归约/atomic 次序容差；slot=-1 不写，非有限向量写 scale=1、payload=0 且 score 贡献为零。
 // 仅接受校验过的 CUDA device、dtype、shape、layout 与量化常量；不支持的配置 TORCH_CHECK 拒绝，不切换 backend。
 
+#include "kv_quant_policy.cuh"
 #include "lane_vector.cuh"
 #include "reduce.cuh"
+#include "score_mode.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -13,6 +15,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace nano_kv_cache {
 
@@ -24,16 +27,16 @@ constexpr int kWarpThreads = 32;
 constexpr int kMaxPerWarpLane = 32;
 
 // warp 路径：一个满 warp 负责一个 (token, kv_head)，归约全部是 warp shuffle，因此既不需要
-// shared memory 也不需要 CTA barrier。max 重排不改变 absmax，payload 与缩放页对标量路径
+// shared memory 也不需要 CTA barrier。ScoreMode::None 经 if constexpr 删除 score reduction 与 score
+// page 访问；max 重排不改变 absmax，payload 与缩放页对标量路径
 // 逐位相等；score_sum 沿用既有的浮点容差判据——它的归约次序与 atomic 次序本就不是逐位契约。
-template <typename scalar_t, bool IsFirstLayer>
+template <typename scalar_t, ScoreMode Mode>
 __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const scalar_t *__restrict__ value,
                                        const int32_t *__restrict__ slot_mapping, int8_t *__restrict__ k_cache,
                                        int8_t *__restrict__ v_cache, float *__restrict__ k_scales,
                                        float *__restrict__ v_scales, float *__restrict__ score_sum, int num_kv_heads,
                                        int head_dim, int64_t stride_kt, int64_t stride_kh, int64_t stride_vt,
-                                       int64_t stride_vh, float qmin, float qmax, float scale_min, float score_eps,
-                                       bool has_score) {
+                                       int64_t stride_vh, float qmin, float qmax, float scale_min, float score_eps) {
     const int token = blockIdx.x;
     const int kv_head = blockIdx.y;
     const int lane = threadIdx.x;
@@ -69,10 +72,10 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
     // store_per_token_head.py 同一定义。scale/payload 公式见下方量化循环。
     const bool key_invalid = !isfinite(key_absmax);
     const bool value_invalid = !isfinite(value_absmax);
-    const float key_scale = key_invalid ? 1.0f : fmaxf(__fdiv_rn(key_absmax, qmax), scale_min);
-    const float value_scale = value_invalid ? 1.0f : fmaxf(__fdiv_rn(value_absmax, qmax), scale_min);
+    const float key_scale = KVInt8Policy::scale(key_absmax, qmax, scale_min, key_invalid);
+    const float value_scale = KVInt8Policy::scale(value_absmax, qmax, scale_min, value_invalid);
 
-    if (has_score) {
+    if constexpr (Mode != ScoreMode::None) {
         float score = 0.0f;
         if (!key_invalid && !value_invalid) {
             // 分数用按 absmax 归一后的 rms，不是原始 sumsq：见 reduce.cuh::score_ratio。
@@ -94,7 +97,7 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
         }
         if (lane == 0) {
             const int64_t score_index = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
-            if constexpr (IsFirstLayer) {
+            if constexpr (Mode == ScoreMode::Overwrite) {
                 score_sum[score_index] = score;
             } else {
                 atomic_add_score(&score_sum[score_index], score);
@@ -110,11 +113,10 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
 #pragma unroll
     for (int i = 0; i < kMaxPerWarpLane; ++i) {
         if (i < count) {
-            float key_q = key_invalid ? 0.0f : floorf(__fdiv_rn(static_cast<float>(key_local[i]), key_scale) + 0.5f);
-            float value_q =
-                value_invalid ? 0.0f : floorf(__fdiv_rn(static_cast<float>(value_local[i]), value_scale) + 0.5f);
-            key_quantized[i] = static_cast<int8_t>(fminf(fmaxf(key_q, qmin), qmax));
-            value_quantized[i] = static_cast<int8_t>(fminf(fmaxf(value_q, qmin), qmax));
+            key_quantized[i] = KVInt8Policy::quantize(static_cast<float>(key_local[i]), key_scale, qmin, qmax,
+                                                       key_invalid);
+            value_quantized[i] = KVInt8Policy::quantize(static_cast<float>(value_local[i]), value_scale, qmin, qmax,
+                                                         value_invalid);
         }
     }
     const int64_t payload_base = (static_cast<int64_t>(slot) * num_kv_heads + kv_head) * head_dim + offset;
@@ -129,14 +131,13 @@ __global__ void store_int8_warp_kernel(const scalar_t *__restrict__ key, const s
 
 // 标量/尾部路径：head_dim 不是 32 的倍数时 lane 无法均分（典型是 head_dim=17）。
 // 它逐字保留改造前的 block 级映射与尾部处理。
-template <typename scalar_t, bool IsFirstLayer>
+template <typename scalar_t, ScoreMode Mode>
 __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const scalar_t *__restrict__ value,
                                          const int32_t *__restrict__ slot_mapping, int8_t *__restrict__ k_cache,
                                          int8_t *__restrict__ v_cache, float *__restrict__ k_scales,
                                          float *__restrict__ v_scales, float *__restrict__ score_sum, int num_kv_heads,
                                          int head_dim, int64_t stride_kt, int64_t stride_kh, int64_t stride_vt,
-                                         int64_t stride_vh, float qmin, float qmax, float scale_min, float score_eps,
-                                         bool has_score) {
+                                         int64_t stride_vh, float qmin, float qmax, float scale_min, float score_eps) {
     __shared__ float scratch[kMaxWarps];
     const int token = blockIdx.x;
     const int kv_head = blockIdx.y;
@@ -162,9 +163,9 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
     key_absmax = block_reduce(key_absmax, 0.0f, scratch, MaxOp{});
     value_absmax = block_reduce(value_absmax, 0.0f, scratch, MaxOp{});
     const bool key_invalid = !isfinite(key_absmax), value_invalid = !isfinite(value_absmax);
-    const float key_scale = key_invalid ? 1.0f : fmaxf(__fdiv_rn(key_absmax, qmax), scale_min);
-    const float value_scale = value_invalid ? 1.0f : fmaxf(__fdiv_rn(value_absmax, qmax), scale_min);
-    if (has_score) {
+    const float key_scale = KVInt8Policy::scale(key_absmax, qmax, scale_min, key_invalid);
+    const float value_scale = KVInt8Policy::scale(value_absmax, qmax, scale_min, value_invalid);
+    if constexpr (Mode != ScoreMode::None) {
         float score = 0.0f;
         if (!key_invalid && !value_invalid) {
             // 分数用按 absmax 归一后的 rms，不是原始 sumsq：见 reduce.cuh::score_ratio。
@@ -185,7 +186,7 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
         }
         if (threadIdx.x == 0) {
             const int64_t score_index = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
-            if constexpr (IsFirstLayer) {
+            if constexpr (Mode == ScoreMode::Overwrite) {
                 score_sum[score_index] = score;
             } else {
                 atomic_add_score(&score_sum[score_index], score);
@@ -197,10 +198,9 @@ __global__ void store_int8_scalar_kernel(const scalar_t *__restrict__ key, const
     int index = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < head_dim; d += kScalarThreads, ++index) {
-        float key_q = key_invalid ? 0.0f : floorf(__fdiv_rn(key_local[index], key_scale) + 0.5f);
-        float value_q = value_invalid ? 0.0f : floorf(__fdiv_rn(value_local[index], value_scale) + 0.5f);
-        k_cache[payload_base + d] = static_cast<int8_t>(fminf(fmaxf(key_q, qmin), qmax));
-        v_cache[payload_base + d] = static_cast<int8_t>(fminf(fmaxf(value_q, qmin), qmax));
+        k_cache[payload_base + d] = KVInt8Policy::quantize(key_local[index], key_scale, qmin, qmax, key_invalid);
+        v_cache[payload_base + d] =
+            KVInt8Policy::quantize(value_local[index], value_scale, qmin, qmax, value_invalid);
     }
     if (threadIdx.x == 0) {
         k_scales[scale_offset] = key_scale;
@@ -314,28 +314,54 @@ void store_int8_cuda(const at::Tensor &key, const at::Tensor &value, const at::T
                 head_dim % kWarpThreads == 0 && count >= 2 && (count & (count - 1)) == 0 &&
                 load_bytes >= lane_vector_required_bytes(count, static_cast<int>(sizeof(scalar_t))) &&
                 store_bytes >= lane_vector_required_bytes(count, 1);
-            auto launch_warp = [&](auto first_layer_tag) {
-                constexpr bool kIsFirstLayer = decltype(first_layer_tag)::value;
-                store_int8_warp_kernel<scalar_t, kIsFirstLayer><<<grid, kWarpThreads, 0, stream>>>(
+            auto launch_warp = [&](auto mode_tag) {
+                constexpr ScoreMode Mode = decltype(mode_tag)::value;
+                float *score_ptr = nullptr;
+                if constexpr (Mode != ScoreMode::None) {
+                    score_ptr = score_sum_tensor.data_ptr<float>();
+                }
+                store_int8_warp_kernel<scalar_t, Mode><<<grid, kWarpThreads, 0, stream>>>(
                     key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
                     k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
-                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr, num_kv_heads,
-                    head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1), static_cast<float>(qmin),
-                    static_cast<float>(qmax), static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+                    v_scales.data_ptr<float>(), score_ptr, num_kv_heads, head_dim, key.stride(0), key.stride(1),
+                    value.stride(0), value.stride(1), static_cast<float>(qmin), static_cast<float>(qmax),
+                    static_cast<float>(scale_min), static_cast<float>(score_eps));
             };
-            auto launch_scalar = [&](auto first_layer_tag) {
-                constexpr bool kIsFirstLayer = decltype(first_layer_tag)::value;
-                store_int8_scalar_kernel<scalar_t, kIsFirstLayer><<<grid, kScalarThreads, 0, stream>>>(
+            auto launch_scalar = [&](auto mode_tag) {
+                constexpr ScoreMode Mode = decltype(mode_tag)::value;
+                float *score_ptr = nullptr;
+                if constexpr (Mode != ScoreMode::None) {
+                    score_ptr = score_sum_tensor.data_ptr<float>();
+                }
+                store_int8_scalar_kernel<scalar_t, Mode><<<grid, kScalarThreads, 0, stream>>>(
                     key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
                     k_cache.data_ptr<int8_t>(), v_cache.data_ptr<int8_t>(), k_scales.data_ptr<float>(),
-                    v_scales.data_ptr<float>(), has_score ? score_sum_tensor.data_ptr<float>() : nullptr, num_kv_heads,
-                    head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1), static_cast<float>(qmin),
-                    static_cast<float>(qmax), static_cast<float>(scale_min), static_cast<float>(score_eps), has_score);
+                    v_scales.data_ptr<float>(), score_ptr, num_kv_heads, head_dim, key.stride(0), key.stride(1),
+                    value.stride(0), value.stride(1), static_cast<float>(qmin), static_cast<float>(qmax),
+                    static_cast<float>(scale_min), static_cast<float>(score_eps));
             };
+            const auto mode = has_score ? (is_first_layer ? ScoreMode::Overwrite : ScoreMode::Accumulate)
+                                        : ScoreMode::None;
             if (use_warp_vector_path) {
-                is_first_layer ? launch_warp(std::true_type{}) : launch_warp(std::false_type{});
+                switch (mode) {
+                    case ScoreMode::None: launch_warp(std::integral_constant<ScoreMode, ScoreMode::None>{}); break;
+                    case ScoreMode::Overwrite:
+                        launch_warp(std::integral_constant<ScoreMode, ScoreMode::Overwrite>{});
+                        break;
+                    case ScoreMode::Accumulate:
+                        launch_warp(std::integral_constant<ScoreMode, ScoreMode::Accumulate>{});
+                        break;
+                }
             } else {
-                is_first_layer ? launch_scalar(std::true_type{}) : launch_scalar(std::false_type{});
+                switch (mode) {
+                    case ScoreMode::None: launch_scalar(std::integral_constant<ScoreMode, ScoreMode::None>{}); break;
+                    case ScoreMode::Overwrite:
+                        launch_scalar(std::integral_constant<ScoreMode, ScoreMode::Overwrite>{});
+                        break;
+                    case ScoreMode::Accumulate:
+                        launch_scalar(std::integral_constant<ScoreMode, ScoreMode::Accumulate>{});
+                        break;
+                }
             }
         }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();

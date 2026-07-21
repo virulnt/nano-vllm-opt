@@ -49,13 +49,9 @@ def load_extension(verbose: bool = False):
         _ext = load(
             name=_EXTENSION_NAME,
             sources=[
-                str(_NATIVE_DIR / "quant_per_token.cu"),
-                str(_NATIVE_DIR / "quant_per_token_fp8.cu"),
+                str(_NATIVE_DIR / "per_token_quant.cu"),
+                str(_NATIVE_DIR / "producer_int8.cu"),
                 str(_NATIVE_DIR / "producer_fp8.cu"),
-                str(_NATIVE_DIR / "attention_gate_quant.cu"),
-                str(_NATIVE_DIR / "attention_gate_quant_int8.cu"),
-                str(_NATIVE_DIR / "rmsnorm_quant.cu"),
-                str(_NATIVE_DIR / "silu_mul_quant.cu"),
             ],
             extra_include_paths=[str(_NATIVE_DIR)],
             extra_cflags=["-O3", "-std=c++17"],

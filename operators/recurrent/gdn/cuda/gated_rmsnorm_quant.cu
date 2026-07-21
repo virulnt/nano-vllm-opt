@@ -10,11 +10,9 @@
 //          |
 //       out_proj
 //
-// kernel 本体模板化在 quant_policy.cuh 的 QuantPolicy（Int8Policy / Fp8Policy）；INT8/FP8 共用同一份
-// 线程映射与 shared memory 布局，互不作为对方的 fallback。量化尾段口径与
-// operators/quant/cuda/reduce.cuh 的同名 Policy 一致，但经本目录的 quant_policy.cuh 共享——
-// 这是与 operators/quant/cuda 不共享 include path 的独立 CUDA extension（见 kernel.py 的
-// sources 列表），不跨 extension 引用。
+// kernel 本体通过公共 Activation QuantPolicy 的 Int8Policy / Fp8Policy 模板化；INT8/FP8
+// 共用线程映射与 shared memory 布局，互不作为对方的 fallback。该 policy 只定义 activation
+// 的 scale 与 payload conversion；本 kernel 的 reduction 和动态 shared-memory 布局仍在本地。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -32,12 +30,12 @@
 #include <string>
 #include <vector>
 
-#include "quant_policy.cuh"
+#include "../../../common/cuda/activation_quant_policy.cuh"
 
 namespace nano_gdn {
 
-using detail::Fp8Policy;
-using detail::Int8Policy;
+using nano_activation_quant::Fp8Policy;
+using nano_activation_quant::Int8Policy;
 
 namespace {
 

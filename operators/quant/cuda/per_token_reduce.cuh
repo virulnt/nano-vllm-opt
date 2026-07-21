@@ -1,9 +1,8 @@
 #pragma once
 
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "../../common/cuda/activation_quant_policy.cuh"
 
-#include <cmath>
+#include <cuda_runtime.h>
 
 namespace nano_quant {
 
@@ -44,64 +43,11 @@ __device__ __forceinline__ float block_reduce_max(float value, float *scratch) {
     return result;
 }
 
-// scale 倒数溢出时退回除法。
-__device__ __forceinline__ float quant_ratio(float x, float scale, float inv_scale) {
-    return isfinite(inv_scale) ? x * inv_scale : __fdiv_rn(x, scale);
-}
-
-// INT8 per-token quant:
-//
-//   absmax
-//      |
-//    scale
-//      |
-//   x / scale
-//      |
-// round + clamp
-//      |
-//    INT8
-constexpr float kSymMax = 127.0f;
-
-__device__ __forceinline__ float symmetric_scale(float absmax) {
-    return absmax == 0.0f ? 1.0f : absmax / kSymMax;
-}
-
-__device__ __forceinline__ int8_t quantize_symmetric(float x, float scale, float inv_scale) {
-    const float q = fminf(fmaxf(rintf(quant_ratio(x, scale, inv_scale)), -kSymMax), kSymMax);
-    return static_cast<int8_t>(q);
-}
-
-// FP8 E4M3 per-token quant:
-//
-//   absmax
-//      |
-//    scale
-//      |
-//   x / scale
-//      |
-// clamp [-448,448]
-//      |
-//   FP8 E4M3
-//
-// NaN 透传，Inf 饱和到 FP8 最大有限值。
-constexpr float kFp8Max = 448.0f;
-
-__device__ __forceinline__ float fp8_scale(float absmax) {
-    return absmax == 0.0f ? 1.0f : __fdiv_rn(absmax, kFp8Max);
-}
-
-__device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float x, float scale, float inv_scale) {
-    if (x != x) {
-        return __nv_fp8_e4m3(x);
-    }
-    if (x == INFINITY) {
-        return __nv_fp8_e4m3(kFp8Max);
-    }
-    if (x == -INFINITY) {
-        return __nv_fp8_e4m3(-kFp8Max);
-    }
-
-    return __nv_fp8_e4m3(fminf(fmaxf(quant_ratio(x, scale, inv_scale), -kFp8Max), kFp8Max));
-}
+// Standalone per-token quant 只复用公共数值 policy；其 block reduction 保留本地实现，
+// 以维持既有的线程配置与同步边界。
+using nano_activation_quant::fp8_scale;
+using nano_activation_quant::quantize_fp8;
+using nano_activation_quant::quantize_symmetric;
+using nano_activation_quant::symmetric_scale;
 
 }  // namespace nano_quant
