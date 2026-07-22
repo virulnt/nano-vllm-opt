@@ -5,6 +5,8 @@ from collections import OrderedDict, deque
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Protocol
 
+from myvllm.engine.hybrid.cache_policy import adapt_target_t1, prefers_t1_victim
+
 if TYPE_CHECKING:
     from myvllm.engine.kv.block_manager import Block
 
@@ -352,21 +354,13 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
     def _adapt(self, *, grow: bool) -> None:
         """根据 ghost hit 调整 T1 目标大小。"""
         hit, other = (self._b1, self._b2) if grow else (self._b2, self._b1)
-        delta = max(
-            1,
-            len(other) // max(1, len(hit)),
+        self.target_t1 = adapt_target_t1(
+            self.target_t1,
+            self._capacity,
+            hit_size=len(hit),
+            other_size=len(other),
+            grow=grow,
         )
-
-        if grow:
-            self.target_t1 = min(
-                self.target_t1 + delta,
-                self._capacity,
-            )
-        else:
-            self.target_t1 = max(
-                self.target_t1 - delta,
-                0,
-            )
 
     def _push_cached(self, block: "Block", gen: int) -> None:
         """block 回池时兑现 active 分区归属。"""
@@ -455,7 +449,7 @@ class ArcFreeBlockQueue(_IndexedFreeBlockQueue):
         """按 ARC target 选择 T1/T2 victim。"""
         n1 = len(self._t1) + len(self._t1_active)
 
-        if self._t1 and (n1 > self.target_t1 or (content_hash in self._b2 and n1 == self.target_t1)):
+        if self._t1 and prefers_t1_victim(n1, self.target_t1, content_hash in self._b2):
             block_id, block_hash = self._pop_from(
                 self._t1,
                 self._t1_heap,
