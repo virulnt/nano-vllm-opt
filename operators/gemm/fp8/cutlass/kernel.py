@@ -5,19 +5,31 @@ EVT epilogue 应用 per-row/per-channel scale；不物化 FP16/BF16 操作数或
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 import torch
 
+from operators.common.jit import LazyCudaExtension, cutlass_include_dir
+
 __all__ = ["fp8_gemm", "select_tile", "load_extension"]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
-_CUTLASS_INCLUDE = Path(__file__).resolve().parents[4] / "third_party" / "cutlass" / "include"
 _EXTENSION_NAME = "nano_operators_gemm_fp8_cutlass"
 
-_ext_lock = threading.Lock()
-_ext = None
+
+_EXTENSION = LazyCudaExtension(
+    name=_EXTENSION_NAME,
+    owner="operators.gemm.fp8.cutlass",
+    sources=[_NATIVE_DIR / "fp8_gemm_cutlass.cu"],
+    include_dirs=lambda: [cutlass_include_dir()],
+    extra_cuda_cflags=[
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+        "-Xptxas=-w",
+    ],
+    min_capability=(8, 9),
+    capability_reason="requires Ada SM89 FP8 tensor cores",
+)
 
 
 def load_extension(verbose: bool = False):
@@ -26,42 +38,7 @@ def load_extension(verbose: bool = False):
     Raises:
         RuntimeError: CUDA、SM89、CUTLASS 头文件或 extension 构建不可用。
     """
-    global _ext
-    if _ext is not None:
-        return _ext
-    with _ext_lock:
-        if _ext is not None:
-            return _ext
-        if not torch.cuda.is_available():
-            raise RuntimeError("operators.gemm.fp8.cutlass requires a CUDA device")
-        major, minor = torch.cuda.get_device_capability()
-        if (major, minor) < (8, 9):
-            raise RuntimeError(
-                "operators.gemm.fp8.cutlass requires Ada SM89 FP8 tensor cores; "
-                f"current device is sm_{major}{minor}"
-            )
-        if not _CUTLASS_INCLUDE.is_dir():
-            raise RuntimeError(f"CUTLASS headers not found: {_CUTLASS_INCLUDE}")
-
-        from torch.utils.cpp_extension import load
-
-        arch = f"{major}{minor}"
-        _ext = load(
-            name=_EXTENSION_NAME,
-            sources=[str(_NATIVE_DIR / "fp8_gemm_cutlass.cu")],
-            extra_include_paths=[str(_CUTLASS_INCLUDE)],
-            extra_cflags=["-O3", "-std=c++17"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++17",
-                f"-gencode=arch=compute_{arch},code=sm_{arch}",
-                "--expt-relaxed-constexpr",
-                "--expt-extended-lambda",
-                "-Xptxas=-w",
-            ],
-            verbose=verbose,
-        )
-        return _ext
+    return _EXTENSION.load(verbose)
 
 
 def fp8_gemm(

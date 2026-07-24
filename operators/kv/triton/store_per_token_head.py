@@ -36,7 +36,7 @@ def _quantize_symmetric(
     # padding 位取 |0|，不影响 absmax 归约。非有限元素（NaN/Inf）显式转成 +inf 再
     # 参与归约：`tl.max` 对 NaN 是 ignore-NaN（minNum/maxNum）语义，把裸 NaN 混进
     # `tl.where` 会被静默丢弃而不会让 amax 变 non-finite——只有 +inf 才是 NaN 也
-    # 不会被吞掉的哨兵（与 store_int8.cu 的同一缺陷、同一修法）。
+    # 不会被吞掉的哨兵（与 store_quantized.cu 的同一缺陷、同一修法）。
     abs_values = tl.abs(values)
     nonfinite = (values != values) | (abs_values == float("inf"))
     reduced = tl.where(nonfinite, float("inf"), abs_values)

@@ -4,13 +4,12 @@ CUTLASS、CUDA、dtype 或 page size 不可用时显式报错，不回退到 Tri
 from __future__ import annotations
 
 import functools
-import os
-import threading
 from pathlib import Path
 
 import torch
 
 from operators.attention.decode_tuning import auto_quantized_decode_num_splits
+from operators.common.jit import LazyCudaExtension, cutlass_include_dir
 
 __all__ = [
     "cutlass_include_dir",
@@ -25,63 +24,43 @@ __all__ = [
     "paged_prefill_quantized_cuda",
 ]
 
-_THIS_DIR = Path(__file__).resolve().parent
-_NATIVE_DIR = _THIS_DIR
-_REPO_ROOT = _THIS_DIR.parents[2]
-
+_NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_attention_cuda"
 
-# extension 是进程级单例：torch.utils.cpp_extension.load 自带磁盘缓存，但并发首次调用仍
-# 可能重复进入编译，用锁把它收敛成一次。
-_ext_lock = threading.Lock()
-_ext = None
-
-
-def cutlass_include_dir() -> Path:
-    """返回 CUTLASS/CuTe 的 ``include`` 目录。
-
-    查找顺序：``CUTLASS_DIR`` 环境变量 → 仓库内 ``third_party/cutlass``。两者都不存在时
-    抛 ``RuntimeError`` 并给出获取方式，不静默跳过 CUDA backend。
-
-    Raises:
-        RuntimeError: 找不到 CUTLASS，或找到的目录里没有 ``include/cute``。
-    """
-    candidates: list[Path] = []
-    env_dir = os.environ.get("CUTLASS_DIR")
-    if env_dir:
-        candidates.append(Path(env_dir).expanduser())
-    candidates.append(_REPO_ROOT / "third_party" / "cutlass")
-
-    for root in candidates:
-        include = root / "include"
-        if (include / "cute" / "tensor.hpp").is_file():
-            return include
-
-    searched = "\n  ".join(str(c) for c in candidates)
-    raise RuntimeError(
-        "operators.attention.cuda needs CUTLASS/CuTe headers but none were found.\n"
-        f"Searched:\n  {searched}\n"
-        "Fix it by either:\n"
-        "  export CUTLASS_DIR=/path/to/cutlass\n"
-        "or\n"
-        "  git clone --depth 1 https://github.com/NVIDIA/cutlass third_party/cutlass"
-    )
-
-
-def _source_files() -> list[str]:
-    names = [
-        "kernel.cu",
-        "flash.cu",
-        "flash_prefill_fp16.cu",
-        "flash_prefill_bf16.cu",
-        "flash_decode_fp16.cu",
-        "flash_decode_bf16.cu",
-        "paged_decode_quantized.cu",
-        "paged_prefill_quantized.cu",
-        "paged_decode_quantized_splitk.cu",
-        "paged_decode_quantized_merge.cu",
-    ]
-    return [str(_NATIVE_DIR / name) for name in names]
+_EXTENSION = LazyCudaExtension(
+    name=_EXTENSION_NAME,
+    owner="operators.attention.cuda",
+    sources=[
+        _NATIVE_DIR / name
+        for name in (
+            "kernel.cu",
+            "flash.cu",
+            "flash_prefill_fp16.cu",
+            "flash_prefill_bf16.cu",
+            "flash_decode_fp16.cu",
+            "flash_decode_bf16.cu",
+            "paged_decode_quantized.cu",
+            "paged_prefill_quantized.cu",
+            "paged_decode_quantized_splitk.cu",
+            "paged_decode_quantized_merge.cu",
+        )
+    ],
+    include_dirs=lambda: [cutlass_include_dir(), _NATIVE_DIR],
+    # C++20 是硬要求，不是偏好：CuTe traits 里大量 `using X = Traits::Y;` 依赖
+    # C++20 放宽的 typename 规则，用 C++17 编译会在几十处报 "is not a type name"。
+    cxx_std="c++20",
+    extra_cuda_cflags=[
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+        "--use_fast_math",
+        # CuTe 的模板深度远超 nvcc 默认告警阈值，不关掉会淹没真实告警。
+        "-Xcudafe",
+        "--diag_suppress=declared_but_not_referenced",
+    ],
+    # kernel 用 SM80 的 mma.m16n8k16 与 cp.async，Ampere 以下没有这两条指令。
+    min_capability=(8, 0),
+    capability_reason="requires compute capability >= 8.0",
+)
 
 
 def load_extension(verbose: bool = False):
@@ -90,48 +69,7 @@ def load_extension(verbose: bool = False):
     首次调用会触发 nvcc，可能耗时数分钟；因此 benchmark 必须在计时前先调用一次，
     不要把编译计入稳态。
     """
-    global _ext
-    if _ext is not None:
-        return _ext
-    with _ext_lock:
-        if _ext is not None:
-            return _ext
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("operators.attention.cuda requires a CUDA device")
-
-        from torch.utils.cpp_extension import load
-
-        include = cutlass_include_dir()
-        major, minor = torch.cuda.get_device_capability()
-        # kernel 用 SM80 的 mma.m16n8k16 与 cp.async，Ampere 以下没有这两条指令。
-        if (major, minor) < (8, 0):
-            raise RuntimeError(
-                f"operators.attention.cuda requires compute capability >= 8.0, got {major}.{minor}"
-            )
-        arch = f"{major}{minor}"
-
-        _ext = load(
-            name=_EXTENSION_NAME,
-            sources=_source_files(),
-            extra_include_paths=[str(include), str(_NATIVE_DIR)],
-            # C++20 是硬要求，不是偏好：CuTe traits 里大量 `using X = Traits::Y;` 依赖
-            # C++20 放宽的 typename 规则，用 C++17 编译会在几十处报 "is not a type name"。
-            extra_cflags=["-O3", "-std=c++20"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++20",
-                f"-gencode=arch=compute_{arch},code=sm_{arch}",
-                "--expt-relaxed-constexpr",
-                "--expt-extended-lambda",
-                "--use_fast_math",
-                # CuTe 的模板深度远超 nvcc 默认告警阈值，不关掉会淹没真实告警。
-                "-Xcudafe",
-                "--diag_suppress=declared_but_not_referenced",
-            ],
-            verbose=verbose,
-        )
-        return _ext
+    return _EXTENSION.load(verbose)
 
 
 def _check_scale(softmax_scale: float | None) -> float | None:

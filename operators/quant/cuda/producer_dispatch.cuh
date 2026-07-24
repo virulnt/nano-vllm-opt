@@ -181,10 +181,7 @@ std::vector<at::Tensor> attention_gate_quantized_cuda_impl(const at::Tensor &x, 
     const int width = static_cast<int>(h * d);
     const size_t smem = ((static_cast<size_t>(width) * x.element_size() + 3) & ~size_t(3)) +
                         kMaxWarps * sizeof(float);
-    int max_smem = 0;
-    C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, x.device().index()));
-    TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "attention gate quant needs ", smem,
-                " bytes of shared memory but device allows ", max_smem);
+    check_producer_smem(smem, x.device().index(), "attention gate quant", width);
 
     auto q = at::empty(x.sizes(), x.options().dtype(payload_dtype));
     auto scale = at::empty({m}, x.options().dtype(at::kFloat));

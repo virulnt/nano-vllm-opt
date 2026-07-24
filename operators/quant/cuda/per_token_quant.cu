@@ -1,11 +1,12 @@
 // 原生 CUDA 的 per-token INT8/FP8 activation quantization。
 //
 // 一个 CTA 映射一行 [..., K]：先按既有 vectorized/scalar mapping 求 FP32 absmax，再用
-// QuantPolicy 写第二遍 payload。policy 只控制 scale 与 conversion；thread count、reduction、
-// 对齐和 stride 契约保持 standalone kernel 本地定义。非 CUDA FP16/BF16、非连续末维或
-// 低秩输入由入口显式拒绝，不提供 backend fallback。
+// QuantPolicy 写第二遍 payload。policy 只控制 scale 与 conversion，block 归约来自公共
+// block_reduce.cuh；thread count、对齐和 stride 契约保持 standalone kernel 本地定义。
+// 非 CUDA FP16/BF16、非连续末维或低秩输入由入口显式拒绝，不提供 backend fallback。
 
-#include "per_token_reduce.cuh"
+#include "../../common/cuda/activation_quant_policy.cuh"
+#include "../../common/cuda/block_reduce.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -18,6 +19,11 @@
 #include <vector>
 
 namespace nano_quant {
+
+using nano_reduce::block_reduce;
+using nano_reduce::kMaxWarps;
+using nano_reduce::kWarpSize;
+using nano_reduce::MaxOp;
 
 namespace {
 
@@ -79,7 +85,7 @@ __global__ void per_token_quant_kernel(const scalar_t *__restrict__ x,
     }
 
     // 阶段 2: block reduction 发布唯一的 row scale，第二遍所有线程使用同一结果。
-    const float row_absmax = block_reduce_max(absmax, scratch);
+    const float row_absmax = block_reduce(absmax, 0.0f, scratch, MaxOp{});
     const float row_scale = QuantPolicy::scale(row_absmax);
     if (threadIdx.x == 0) {
         scale[row] = row_scale;

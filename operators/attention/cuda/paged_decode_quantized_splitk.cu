@@ -37,8 +37,6 @@ __global__ void paged_decode_quantized_splitk_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int token_slot = tid / kLanesPerToken;  // 页内 token 下标，[0, kBlockSize)
     const int dim_slot = tid % kLanesPerToken;    // 负责 head_dim 的第几段
-    const int warp_id = tid / kThreadsPerWarp;
-    const int lane_id = tid % kThreadsPerWarp;
 
     const int context_len = context_lens[batch_idx];
     const int split_start = split_idx * kv_per_split;
@@ -97,88 +95,28 @@ __global__ void paged_decode_quantized_splitk_kernel(
             token_slot < split_end - full_end_page * kBlockSize, q_reg, softmax_scale, m, l, acc);
     }
 
-    // warp 内先把 4 个 token 组 butterfly 成一路，理由与写法同单核路径。
+    // CTA 内合并成本 split 自己的 (m, l, acc)；数学同单核路径（见 merge_cta_lse），只是不是最终输出。
+    if (!merge_cta_lse<HD>(m, l, acc, dim_slot)) return;
+
+    // 空 split（split_start >= context_len）：l==0，partial_out 写 0，
+    // lse 写 -1e38 有限哨兵（不是 -inf）——与 Triton 版 paged_decode_quantized_
+    // splitk.py 的空 split 约定完全一致，第二阶段归并按同一数学处理它。
+    const bool split_empty = l <= 0.0f;
+    const float safe_l = split_empty ? 1.0f : l;
+    scalar_t *po_row = partial_out + static_cast<int64_t>(batch_idx) * po_batch_stride +
+                       static_cast<int64_t>(split_idx) * po_split_stride +
+                       static_cast<int64_t>(q_head_idx) * po_head_stride;
 #pragma unroll
-    for (int offset = kLanesPerToken; offset < kThreadsPerWarp; offset <<= 1) {
-        const float other_m = __shfl_xor_sync(0xffffffffu, m, offset);
-        const float other_l = __shfl_xor_sync(0xffffffffu, l, offset);
-        const float merged_m = fmaxf(m, other_m);
-        const float r_self = __expf(m - merged_m);
-        const float r_other = __expf(other_m - merged_m);
-        l = l * r_self + other_l * r_other;
+    for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
 #pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            const float other_acc = __shfl_xor_sync(0xffffffffu, acc[i], offset);
-            acc[i] = acc[i] * r_self + other_acc * r_other;
-        }
-        m = merged_m;
+        for (int i = 0; i < kPayloadVecElems; ++i)
+            po_row[HD::lane_dim_offset(vec, dim_slot) + i] =
+                static_cast<scalar_t>(acc[vec * kPayloadVecElems + i] / safe_l);
     }
-
-    // CTA 内四路合并成本 split 自己的 (m, l, acc)；数学同单核路径，只是不是最终输出。
-    __shared__ float smem_m[kNumWarps];
-    __shared__ float smem_l[kNumWarps];
-    __shared__ float smem_acc[kNumWarps][kHeadDim];
-
-    if (lane_id == 0) {
-        smem_m[warp_id] = m;
-        smem_l[warp_id] = l;
-    }
-    // butterfly 之后 warp 内 4 个 token 组持有同一份状态，只让第一组写出。
-    if (lane_id < kLanesPerToken) {
-#pragma unroll
-        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
-#pragma unroll
-            for (int i = 0; i < kPayloadVecElems; ++i)
-                smem_acc[warp_id][HD::lane_dim_offset(vec, dim_slot) + i] = acc[vec * kPayloadVecElems + i];
-        }
-    }
-    __syncthreads();
-
-    if (warp_id == 0 && lane_id < kLanesPerToken) {
-        float final_m = -1e38f;
-#pragma unroll
-        for (int w = 0; w < kNumWarps; ++w)
-            final_m = fmaxf(final_m, smem_m[w]);
-
-        float final_l = 0.0f;
-        float final_acc[kElemsPerThread];
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i)
-            final_acc[i] = 0.0f;
-
-#pragma unroll
-        for (int w = 0; w < kNumWarps; ++w) {
-            const float r = __expf(smem_m[w] - final_m);
-            final_l += smem_l[w] * r;
-#pragma unroll
-            for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
-#pragma unroll
-                for (int i = 0; i < kPayloadVecElems; ++i)
-                    final_acc[vec * kPayloadVecElems + i] += smem_acc[w][HD::lane_dim_offset(vec, dim_slot) + i] * r;
-            }
-        }
-
-        // 空 split（split_start >= context_len）：final_l==0，partial_out 写 0，
-        // lse 写 -1e38 有限哨兵（不是 -inf）——与 Triton 版 paged_decode_quantized_
-        // splitk.py 的空 split 约定完全一致，第二阶段归并按同一数学处理它。
-        const bool split_empty = final_l <= 0.0f;
-        const float safe_l = split_empty ? 1.0f : final_l;
-        scalar_t *po_row = partial_out + static_cast<int64_t>(batch_idx) * po_batch_stride +
-                           static_cast<int64_t>(split_idx) * po_split_stride +
-                           static_cast<int64_t>(q_head_idx) * po_head_stride;
-#pragma unroll
-        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
-#pragma unroll
-            for (int i = 0; i < kPayloadVecElems; ++i)
-                po_row[HD::lane_dim_offset(vec, dim_slot) + i] =
-                    static_cast<scalar_t>(final_acc[vec * kPayloadVecElems + i] / safe_l);
-        }
-        if (lane_id == 0) {
-            const int64_t pl_offset = static_cast<int64_t>(batch_idx) * pl_batch_stride +
-                                      static_cast<int64_t>(split_idx) * pl_split_stride +
-                                      static_cast<int64_t>(q_head_idx);
-            partial_lse[pl_offset] = split_empty ? -1e38f : (final_m + logf(final_l));
-        }
+    if (dim_slot == 0) {
+        const int64_t pl_offset = static_cast<int64_t>(batch_idx) * pl_batch_stride +
+                                  static_cast<int64_t>(split_idx) * pl_split_stride + static_cast<int64_t>(q_head_idx);
+        partial_lse[pl_offset] = split_empty ? -1e38f : (m + logf(l));
     }
 }
 

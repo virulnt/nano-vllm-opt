@@ -38,7 +38,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0000"
+   "index": "a0"
   },
   {
    "id": "f04_2",
@@ -75,7 +75,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0001"
+   "index": "a1"
   },
   {
    "id": "f04_3",
@@ -112,7 +112,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0002"
+   "index": "a2"
   },
   {
    "id": "f04_4",
@@ -156,7 +156,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0003"
+   "index": "a3"
   },
   {
    "id": "f04_5",
@@ -193,7 +193,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0004"
+   "index": "a4"
   },
   {
    "id": "f04_6",
@@ -238,7 +238,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0005"
+   "index": "a5"
   },
   {
    "id": "f04_7",
@@ -277,7 +277,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0006"
+   "index": "a6"
   },
   {
    "id": "f04_8",
@@ -326,7 +326,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0007"
+   "index": "a7"
   },
   {
    "id": "f04_9",
@@ -365,7 +365,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0008"
+   "index": "a8"
   },
   {
    "id": "f04_10",
@@ -406,7 +406,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0009"
+   "index": "a9"
   },
   {
    "id": "f04_11",
@@ -445,7 +445,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0010"
+   "index": "aA"
   },
   {
    "id": "f04_12",
@@ -486,7 +486,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0011"
+   "index": "aB"
   },
   {
    "id": "f04_13",
@@ -525,7 +525,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0012"
+   "index": "aC"
   },
   {
    "id": "f04_14",
@@ -566,7 +566,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0013"
+   "index": "aD"
   },
   {
    "id": "f04_15",
@@ -605,7 +605,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0014"
+   "index": "aE"
   },
   {
    "id": "f04_16",
@@ -646,7 +646,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0015"
+   "index": "aF"
   },
   {
    "id": "f04_17",
@@ -685,7 +685,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0016"
+   "index": "aG"
   },
   {
    "id": "f04_18",
@@ -737,7 +737,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0017"
+   "index": "aH"
   },
   {
    "id": "f04_19",
@@ -774,7 +774,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0018"
+   "index": "aI"
   },
   {
    "id": "f04_20",
@@ -826,7 +826,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0019"
+   "index": "aJ"
   },
   {
    "id": "f04_21",
@@ -863,7 +863,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0020"
+   "index": "aK"
   },
   {
    "id": "f04_22",
@@ -900,7 +900,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0021"
+   "index": "aL"
   },
   {
    "id": "f04_23",
@@ -937,7 +937,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0022"
+   "index": "aM"
   },
   {
    "id": "f04_24",
@@ -974,7 +974,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0023"
+   "index": "aN"
   },
   {
    "id": "f04_25",
@@ -1011,7 +1011,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0024"
+   "index": "aO"
   },
   {
    "id": "f04_26",
@@ -1063,7 +1063,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0025"
+   "index": "aP"
   },
   {
    "id": "f04_27",
@@ -1100,7 +1100,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0026"
+   "index": "aQ"
   },
   {
    "id": "f04_28",
@@ -1137,7 +1137,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0027"
+   "index": "aR"
   },
   {
    "id": "f04_29",
@@ -1193,7 +1193,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0028"
+   "index": "aS"
   },
   {
    "id": "f04_30",
@@ -1230,7 +1230,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0029"
+   "index": "aT"
   },
   {
    "id": "f04_31",
@@ -1267,7 +1267,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0030"
+   "index": "aU"
   },
   {
    "id": "f04_32",
@@ -1304,7 +1304,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0031"
+   "index": "aV"
   },
   {
    "id": "f04_33",
@@ -1341,7 +1341,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0032"
+   "index": "aW"
   },
   {
    "id": "f04_34",
@@ -1378,7 +1378,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0033"
+   "index": "aX"
   },
   {
    "id": "f04_35",
@@ -1438,7 +1438,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0034"
+   "index": "aY"
   },
   {
    "id": "f04_36",
@@ -1475,7 +1475,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0035"
+   "index": "aZ"
   },
   {
    "id": "f04_37",
@@ -1535,7 +1535,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0036"
+   "index": "aa"
   },
   {
    "id": "f04_38",
@@ -1572,7 +1572,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0037"
+   "index": "ab"
   },
   {
    "id": "f04_39",
@@ -1624,7 +1624,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0038"
+   "index": "ac"
   },
   {
    "id": "f04_40",
@@ -1661,7 +1661,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0039"
+   "index": "ad"
   },
   {
    "id": "f04_41",
@@ -1717,7 +1717,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0040"
+   "index": "ae"
   },
   {
    "id": "f04_42",
@@ -1754,14 +1754,14 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0041"
+   "index": "af"
   },
   {
    "id": "f04_43",
    "type": "text",
-   "x": 201.87,
+   "x": 160.79,
    "y": 222,
-   "width": 286.26,
+   "width": 368.42,
    "height": 17.939999999999998,
    "angle": 0,
    "strokeColor": "#69798b",
@@ -1784,14 +1784,14 @@
    "locked": false,
    "fontSize": 13,
    "fontFamily": 2,
-   "text": "swap 容量不足且 overflow=recompute 也走这条",
-   "originalText": "swap 容量不足且 overflow=recompute 也走这条",
+   "text": "swap 容量不足且 hybrid_swap_overflow=recompute 也走这条",
+   "originalText": "swap 容量不足且 hybrid_swap_overflow=recompute 也走这条",
    "textAlign": "center",
    "verticalAlign": "top",
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0042"
+   "index": "ag"
   },
   {
    "id": "f04_44",
@@ -1843,7 +1843,7 @@
    },
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0043"
+   "index": "ah"
   },
   {
    "id": "f04_45",
@@ -1880,7 +1880,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0044"
+   "index": "ai"
   },
   {
    "id": "f04_46",
@@ -1917,7 +1917,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0045"
+   "index": "aj"
   },
   {
    "id": "f04_47",
@@ -1954,7 +1954,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0046"
+   "index": "ak"
   },
   {
    "id": "f04_48",
@@ -1991,7 +1991,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0047"
+   "index": "al"
   },
   {
    "id": "f04_49",
@@ -2028,7 +2028,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0048"
+   "index": "am"
   },
   {
    "id": "f04_50",
@@ -2065,7 +2065,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0049"
+   "index": "an"
   },
   {
    "id": "f04_51",
@@ -2109,7 +2109,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0050"
+   "index": "ao"
   },
   {
    "id": "f04_52",
@@ -2146,7 +2146,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0051"
+   "index": "ap"
   },
   {
    "id": "f04_53",
@@ -2183,7 +2183,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0052"
+   "index": "aq"
   },
   {
    "id": "f04_54",
@@ -2220,7 +2220,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0053"
+   "index": "ar"
   },
   {
    "id": "f04_55",
@@ -2257,7 +2257,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0054"
+   "index": "as"
   },
   {
    "id": "f04_56",
@@ -2294,7 +2294,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0055"
+   "index": "at"
   },
   {
    "id": "f04_57",
@@ -2338,7 +2338,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0056"
+   "index": "au"
   },
   {
    "id": "f04_58",
@@ -2382,7 +2382,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0057"
+   "index": "av"
   },
   {
    "id": "f04_59",
@@ -2426,7 +2426,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0058"
+   "index": "aw"
   },
   {
    "id": "f04_60",
@@ -2463,7 +2463,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0059"
+   "index": "ax"
   },
   {
    "id": "f04_61",
@@ -2500,7 +2500,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0060"
+   "index": "ay"
   },
   {
    "id": "f04_62",
@@ -2537,7 +2537,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0061"
+   "index": "az"
   },
   {
    "id": "f04_63",
@@ -2567,7 +2567,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0062"
+   "index": "b00"
   },
   {
    "id": "f04_64",
@@ -2604,7 +2604,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0063"
+   "index": "b01"
   },
   {
    "id": "f04_65",
@@ -2641,7 +2641,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0064"
+   "index": "b02"
   },
   {
    "id": "f04_66",
@@ -2671,7 +2671,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0065"
+   "index": "b03"
   },
   {
    "id": "f04_67",
@@ -2708,7 +2708,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0066"
+   "index": "b04"
   },
   {
    "id": "f04_68",
@@ -2738,7 +2738,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0067"
+   "index": "b05"
   },
   {
    "id": "f04_69",
@@ -2775,7 +2775,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0068"
+   "index": "b06"
   },
   {
    "id": "f04_70",
@@ -2812,7 +2812,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0069"
+   "index": "b07"
   },
   {
    "id": "f04_71",
@@ -2842,7 +2842,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0070"
+   "index": "b08"
   },
   {
    "id": "f04_72",
@@ -2879,7 +2879,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0071"
+   "index": "b09"
   },
   {
    "id": "f04_73",
@@ -2911,7 +2911,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0072"
+   "index": "b0A"
   },
   {
    "id": "f04_74",
@@ -2950,15 +2950,15 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0073"
+   "index": "b0B"
   },
   {
    "id": "f04_75",
    "type": "text",
-   "x": 107.32,
-   "y": 1109.76,
-   "width": 165.36,
-   "height": 16.56,
+   "x": 94.0,
+   "y": 1103.76,
+   "width": 192.0,
+   "height": 33.12,
    "angle": 0,
    "strokeColor": "#69798b",
    "backgroundColor": "transparent",
@@ -2982,14 +2982,14 @@
    "locked": false,
    "fontSize": 12,
    "fontFamily": 2,
-   "text": "[max_ckpt, max_blocks] int64",
-   "originalText": "[max_ckpt, max_blocks] int64",
+   "text": "[max_checkpoints,\nmax_blocks_per_checkpoint] int64",
+   "originalText": "[max_checkpoints,\nmax_blocks_per_checkpoint] int64",
    "textAlign": "center",
    "verticalAlign": "top",
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0074"
+   "index": "b0C"
   },
   {
    "id": "f04_76",
@@ -3017,7 +3017,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0075"
+   "index": "b0D"
   },
   {
    "id": "f04_77",
@@ -3045,7 +3045,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0076"
+   "index": "b0E"
   },
   {
    "id": "f04_78",
@@ -3082,7 +3082,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0077"
+   "index": "b0F"
   },
   {
    "id": "f04_79",
@@ -3110,7 +3110,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0078"
+   "index": "b0G"
   },
   {
    "id": "f04_80",
@@ -3138,7 +3138,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0079"
+   "index": "b0H"
   },
   {
    "id": "f04_81",
@@ -3175,7 +3175,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0080"
+   "index": "b0I"
   },
   {
    "id": "f04_82",
@@ -3203,7 +3203,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0081"
+   "index": "b0J"
   },
   {
    "id": "f04_83",
@@ -3231,7 +3231,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0082"
+   "index": "b0K"
   },
   {
    "id": "f04_84",
@@ -3268,7 +3268,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0083"
+   "index": "b0L"
   },
   {
    "id": "f04_85",
@@ -3296,7 +3296,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0084"
+   "index": "b0M"
   },
   {
    "id": "f04_86",
@@ -3333,7 +3333,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0085"
+   "index": "b0N"
   },
   {
    "id": "f04_87",
@@ -3361,7 +3361,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0086"
+   "index": "b0O"
   },
   {
    "id": "f04_88",
@@ -3398,7 +3398,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0087"
+   "index": "b0P"
   },
   {
    "id": "f04_89",
@@ -3426,7 +3426,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0088"
+   "index": "b0Q"
   },
   {
    "id": "f04_90",
@@ -3463,7 +3463,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0089"
+   "index": "b0R"
   },
   {
    "id": "f04_91",
@@ -3491,7 +3491,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0090"
+   "index": "b0S"
   },
   {
    "id": "f04_92",
@@ -3528,7 +3528,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0091"
+   "index": "b0T"
   },
   {
    "id": "f04_93",
@@ -3556,7 +3556,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0092"
+   "index": "b0U"
   },
   {
    "id": "f04_94",
@@ -3584,7 +3584,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0093"
+   "index": "b0V"
   },
   {
    "id": "f04_95",
@@ -3612,7 +3612,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0094"
+   "index": "b0W"
   },
   {
    "id": "f04_96",
@@ -3640,7 +3640,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0095"
+   "index": "b0X"
   },
   {
    "id": "f04_97",
@@ -3668,7 +3668,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0096"
+   "index": "b0Y"
   },
   {
    "id": "f04_98",
@@ -3696,7 +3696,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0097"
+   "index": "b0Z"
   },
   {
    "id": "f04_99",
@@ -3724,7 +3724,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0098"
+   "index": "b0a"
   },
   {
    "id": "f04_100",
@@ -3776,7 +3776,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0099"
+   "index": "b0b"
   },
   {
    "id": "f04_101",
@@ -3813,7 +3813,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0100"
+   "index": "b0c"
   },
   {
    "id": "f04_102",
@@ -3865,7 +3865,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0101"
+   "index": "b0d"
   },
   {
    "id": "f04_103",
@@ -3902,7 +3902,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0102"
+   "index": "b0e"
   },
   {
    "id": "f04_104",
@@ -3954,7 +3954,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0103"
+   "index": "b0f"
   },
   {
    "id": "f04_105",
@@ -3991,7 +3991,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0104"
+   "index": "b0g"
   },
   {
    "id": "f04_106",
@@ -4028,7 +4028,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0105"
+   "index": "b0h"
   },
   {
    "id": "f04_107",
@@ -4065,15 +4065,15 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0106"
+   "index": "b0i"
   },
   {
    "id": "f04_108",
    "type": "text",
    "x": 80,
    "y": 1244,
-   "width": 904.96,
-   "height": 19.32,
+   "width": 1011.64,
+   "height": 38.64,
    "angle": 0,
    "strokeColor": "#69798b",
    "backgroundColor": "transparent",
@@ -4095,14 +4095,14 @@
    "locked": false,
    "fontSize": 14,
    "fontFamily": 2,
-   "text": "默认：hybrid_swap_host_bytes=None → 2 GiB，chunk 16 MiB，max_checkpoints=1，overflow=recompute；scale 页偏移按 FP32 对齐校验。",
-   "originalText": "默认：hybrid_swap_host_bytes=None → 2 GiB，chunk 16 MiB，max_checkpoints=1，overflow=recompute；scale 页偏移按 FP32 对齐校验。",
+   "text": "默认：hybrid_swap_host_bytes=None → 2 GiB，hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=1，hybrid_swap_overflow=recompute；\nscale 页偏移按 FP32 对齐校验。",
+   "originalText": "默认：hybrid_swap_host_bytes=None → 2 GiB，hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=1，hybrid_swap_overflow=recompute；\nscale 页偏移按 FP32 对齐校验。",
    "textAlign": "left",
    "verticalAlign": "top",
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0107"
+   "index": "b0j"
   },
   {
    "id": "f04_109",
@@ -4132,7 +4132,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0108"
+   "index": "b0k"
   },
   {
    "id": "f04_110",
@@ -4169,7 +4169,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0109"
+   "index": "b0l"
   },
   {
    "id": "f04_111",
@@ -4206,7 +4206,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0110"
+   "index": "b0m"
   },
   {
    "id": "f04_112",
@@ -4238,7 +4238,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0111"
+   "index": "b0n"
   },
   {
    "id": "f04_113",
@@ -4277,7 +4277,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0112"
+   "index": "b0o"
   },
   {
    "id": "f04_114",
@@ -4309,7 +4309,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0113"
+   "index": "b0p"
   },
   {
    "id": "f04_115",
@@ -4348,7 +4348,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0114"
+   "index": "b0q"
   },
   {
    "id": "f04_116",
@@ -4392,7 +4392,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0115"
+   "index": "b0r"
   },
   {
    "id": "f04_117",
@@ -4424,7 +4424,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0116"
+   "index": "b0s"
   },
   {
    "id": "f04_118",
@@ -4463,7 +4463,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0117"
+   "index": "b0t"
   },
   {
    "id": "f04_119",
@@ -4507,7 +4507,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0118"
+   "index": "b0u"
   },
   {
    "id": "f04_120",
@@ -4539,7 +4539,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0119"
+   "index": "b0v"
   },
   {
    "id": "f04_121",
@@ -4578,7 +4578,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0120"
+   "index": "b0w"
   },
   {
    "id": "f04_122",
@@ -4622,7 +4622,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0121"
+   "index": "b0x"
   },
   {
    "id": "f04_123",
@@ -4654,7 +4654,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0122"
+   "index": "b0y"
   },
   {
    "id": "f04_124",
@@ -4693,7 +4693,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0123"
+   "index": "b0z"
   },
   {
    "id": "f04_125",
@@ -4737,7 +4737,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0124"
+   "index": "b10"
   },
   {
    "id": "f04_126",
@@ -4769,7 +4769,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0125"
+   "index": "b11"
   },
   {
    "id": "f04_127",
@@ -4808,7 +4808,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0126"
+   "index": "b12"
   },
   {
    "id": "f04_128",
@@ -4852,7 +4852,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0127"
+   "index": "b13"
   },
   {
    "id": "f04_129",
@@ -4889,7 +4889,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0128"
+   "index": "b14"
   },
   {
    "id": "f04_130",
@@ -4921,7 +4921,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0129"
+   "index": "b15"
   },
   {
    "id": "f04_131",
@@ -4960,7 +4960,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0130"
+   "index": "b16"
   },
   {
    "id": "f04_132",
@@ -4992,7 +4992,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0131"
+   "index": "b17"
   },
   {
    "id": "f04_133",
@@ -5031,7 +5031,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0132"
+   "index": "b18"
   },
   {
    "id": "f04_134",
@@ -5075,7 +5075,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0133"
+   "index": "b19"
   },
   {
    "id": "f04_135",
@@ -5107,7 +5107,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0134"
+   "index": "b1A"
   },
   {
    "id": "f04_136",
@@ -5146,7 +5146,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0135"
+   "index": "b1B"
   },
   {
    "id": "f04_137",
@@ -5190,7 +5190,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0136"
+   "index": "b1C"
   },
   {
    "id": "f04_138",
@@ -5222,7 +5222,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0137"
+   "index": "b1D"
   },
   {
    "id": "f04_139",
@@ -5261,7 +5261,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0138"
+   "index": "b1E"
   },
   {
    "id": "f04_140",
@@ -5305,7 +5305,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0139"
+   "index": "b1F"
   },
   {
    "id": "f04_141",
@@ -5337,7 +5337,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0140"
+   "index": "b1G"
   },
   {
    "id": "f04_142",
@@ -5376,7 +5376,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0141"
+   "index": "b1H"
   },
   {
    "id": "f04_143",
@@ -5420,7 +5420,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0142"
+   "index": "b1I"
   },
   {
    "id": "f04_144",
@@ -5452,7 +5452,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0143"
+   "index": "b1J"
   },
   {
    "id": "f04_145",
@@ -5491,7 +5491,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0144"
+   "index": "b1K"
   },
   {
    "id": "f04_146",
@@ -5535,7 +5535,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0145"
+   "index": "b1L"
   },
   {
    "id": "f04_147",
@@ -5572,7 +5572,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0146"
+   "index": "b1M"
   },
   {
    "id": "f04_148",
@@ -5616,7 +5616,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "a0147"
+   "index": "b1N"
   },
   {
    "id": "f04_149",
@@ -5644,7 +5644,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0148"
+   "index": "b1O"
   },
   {
    "id": "f04_150",
@@ -5681,7 +5681,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0149"
+   "index": "b1P"
   },
   {
    "id": "f04_151",
@@ -5709,7 +5709,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0150"
+   "index": "b1Q"
   },
   {
    "id": "f04_152",
@@ -5746,7 +5746,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0151"
+   "index": "b1R"
   },
   {
    "id": "f04_153",
@@ -5774,7 +5774,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0152"
+   "index": "b1S"
   },
   {
    "id": "f04_154",
@@ -5811,7 +5811,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0153"
+   "index": "b1T"
   },
   {
    "id": "f04_155",
@@ -5839,7 +5839,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0154"
+   "index": "b1U"
   },
   {
    "id": "f04_156",
@@ -5876,7 +5876,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0155"
+   "index": "b1V"
   },
   {
    "id": "f04_157",
@@ -5904,7 +5904,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "a0156"
+   "index": "b1W"
   },
   {
    "id": "f04_158",
@@ -5941,7 +5941,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0157"
+   "index": "b1X"
   },
   {
    "id": "f04_159",
@@ -5978,7 +5978,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "a0158"
+   "index": "b1Y"
   }
  ],
  "appState": {

@@ -6056,7 +6056,7 @@
    "updated": 1790000000000,
    "link": null,
    "locked": false,
-   "index": "b0000"
+   "index": "b1P"
   },
   {
    "id": "f07_1002",
@@ -6093,7 +6093,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0001"
+   "index": "b1Q"
   },
   {
    "id": "f07_1003",
@@ -6130,7 +6130,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0002"
+   "index": "b1R"
   },
   {
    "id": "f07_1004",
@@ -6167,7 +6167,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0003"
+   "index": "b1S"
   },
   {
    "id": "f07_1005",
@@ -6204,7 +6204,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0004"
+   "index": "b1T"
   },
   {
    "id": "f07_1006",
@@ -6248,7 +6248,7 @@
    "endBinding": null,
    "elbowed": false,
    "lastCommittedPoint": null,
-   "index": "b0005"
+   "index": "b1U"
   },
   {
    "id": "f07_1007",
@@ -6285,7 +6285,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0006"
+   "index": "b1V"
   },
   {
    "id": "f07_1008",
@@ -6322,7 +6322,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0007"
+   "index": "b1W"
   },
   {
    "id": "f07_1009",
@@ -6359,7 +6359,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0008"
+   "index": "b1X"
   },
   {
    "id": "f07_1010",
@@ -6396,7 +6396,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0009"
+   "index": "b1Y"
   },
   {
    "id": "f07_1011",
@@ -6433,7 +6433,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0010"
+   "index": "b1Z"
   },
   {
    "id": "f07_1012",
@@ -6470,7 +6470,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0011"
+   "index": "b1a"
   },
   {
    "id": "f07_1013",
@@ -6507,7 +6507,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0012"
+   "index": "b1b"
   },
   {
    "id": "f07_1014",
@@ -6544,7 +6544,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0013"
+   "index": "b1c"
   },
   {
    "id": "f07_1015",
@@ -6581,7 +6581,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0014"
+   "index": "b1d"
   },
   {
    "id": "f07_1016",
@@ -6618,7 +6618,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0015"
+   "index": "b1e"
   },
   {
    "id": "f07_1017",
@@ -6655,7 +6655,7 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0016"
+   "index": "b1f"
   },
   {
    "id": "f07_1018",
@@ -6692,7 +6692,81 @@
    "containerId": null,
    "lineHeight": 1.38,
    "autoResize": true,
-   "index": "b0017"
+   "index": "b1g"
+  },
+  {
+   "id": "f07_5001",
+   "type": "text",
+   "x": 48,
+   "y": 1624,
+   "width": 1436.5,
+   "height": 17.939999999999998,
+   "angle": 0,
+   "strokeColor": "#69798b",
+   "backgroundColor": "transparent",
+   "fillStyle": "solid",
+   "strokeWidth": 1.5,
+   "strokeStyle": "solid",
+   "roughness": 0,
+   "opacity": 100,
+   "groupIds": [],
+   "frameId": null,
+   "roundness": null,
+   "seed": 695425565,
+   "version": 2,
+   "versionNonce": 2035525363,
+   "isDeleted": false,
+   "boundElements": [],
+   "updated": 1790000000000,
+   "link": null,
+   "locked": false,
+   "fontSize": 13,
+   "fontFamily": 2,
+   "text": "符号 ↔ 代码：T1 / T2 = _t1 / _t2 · B1 / B2 = _b1 / _b2 · T1_active / T2_active = _t1_active / _t2_active · pending_T1 / T2 = _pending_t1 / _pending_t2 · p = target_t1 · c = ARC 容量（capacity） · h_i = hash_blocks 注册的链式 hash",
+   "originalText": "符号 ↔ 代码：T1 / T2 = _t1 / _t2 · B1 / B2 = _b1 / _b2 · T1_active / T2_active = _t1_active / _t2_active · pending_T1 / T2 = _pending_t1 / _pending_t2 · p = target_t1 · c = ARC 容量（capacity） · h_i = hash_blocks 注册的链式 hash",
+   "textAlign": "left",
+   "verticalAlign": "top",
+   "containerId": null,
+   "lineHeight": 1.38,
+   "autoResize": true,
+   "index": "b1h"
+  },
+  {
+   "id": "f07_5002",
+   "type": "text",
+   "x": 48,
+   "y": 1644,
+   "width": 635.96,
+   "height": 17.939999999999998,
+   "angle": 0,
+   "strokeColor": "#69798b",
+   "backgroundColor": "transparent",
+   "fillStyle": "solid",
+   "strokeWidth": 1.5,
+   "strokeStyle": "solid",
+   "roughness": 0,
+   "opacity": 100,
+   "groupIds": [],
+   "frameId": null,
+   "roundness": null,
+   "seed": 323946140,
+   "version": 2,
+   "versionNonce": 847877000,
+   "isDeleted": false,
+   "boundElements": [],
+   "updated": 1790000000000,
+   "link": null,
+   "locked": false,
+   "fontSize": 13,
+   "fontFamily": 2,
+   "text": "ARC 规则在 hybrid/cache_policy.py（adapt_target_t1 / prefers_t1_victim），KV 与 GDN checkpoint 共用",
+   "originalText": "ARC 规则在 hybrid/cache_policy.py（adapt_target_t1 / prefers_t1_victim），KV 与 GDN checkpoint 共用",
+   "textAlign": "left",
+   "verticalAlign": "top",
+   "containerId": null,
+   "lineHeight": 1.38,
+   "autoResize": true,
+   "index": "b1i"
   }
  ],
  "appState": {

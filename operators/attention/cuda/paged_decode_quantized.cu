@@ -39,8 +39,6 @@ __global__ void paged_decode_quantized_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int token_slot = tid / kLanesPerToken;  // 页内 token 下标，[0, kBlockSize)
     const int dim_slot = tid % kLanesPerToken;    // 负责 head_dim 的第几段，[0, kLanesPerToken)
-    const int warp_id = tid / kThreadsPerWarp;
-    const int lane_id = tid % kThreadsPerWarp;
 
     const int context_len = context_lens[batch_idx];
 
@@ -96,83 +94,21 @@ __global__ void paged_decode_quantized_kernel(
             token_slot < tail_tokens, q_reg, softmax_scale, m, l, acc);
     }
 
-    // 阶段 3: kTokensPerBlock 路 LSE 归并，分两级。先在 warp 内把 4 个 token 组 butterfly
-    // 成一路——XOR offset 只翻 lane 的高位，dim_slot 不变，所以每个 lane 始终在合并自己
-    // 那一段 head_dim，不需要 shared memory。数学与 paged_decode_quantized_merge.py 一致：
-    // m=max m_i；r_i=exp(m_i-m)；l=Σ l_i r_i；acc=Σ acc_i r_i。
-#pragma unroll
-    for (int offset = kLanesPerToken; offset < kThreadsPerWarp; offset <<= 1) {
-        const float other_m = __shfl_xor_sync(0xffffffffu, m, offset);
-        const float other_l = __shfl_xor_sync(0xffffffffu, l, offset);
-        const float merged_m = fmaxf(m, other_m);
-        const float r_self = __expf(m - merged_m);
-        const float r_other = __expf(other_m - merged_m);
-        l = l * r_self + other_l * r_other;
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            const float other_acc = __shfl_xor_sync(0xffffffffu, acc[i], offset);
-            acc[i] = acc[i] * r_self + other_acc * r_other;
-        }
-        m = merged_m;
-    }
+    // 阶段 3: CTA 内 kTokensPerBlock 路 LSE 归并（见 merge_cta_lse），之后只剩持有最终结果的线程。
+    if (!merge_cta_lse<HD>(m, l, acc, dim_slot)) return;
 
-    // 再把 kNumWarps 路过 shared memory 合成最终结果。
-    __shared__ float smem_m[kNumWarps];
-    __shared__ float smem_l[kNumWarps];
-    __shared__ float smem_acc[kNumWarps][kHeadDim];
-
-    if (lane_id == 0) {
-        smem_m[warp_id] = m;
-        smem_l[warp_id] = l;
-    }
-    // butterfly 之后 warp 内 4 个 token 组持有同一份状态，只让第一组写出，避免四重冗余写。
-    // smem_acc 按真实 head_dim 下标存放，lane 的第 vec 个向量落在 lane_dim_offset(vec) 处。
-    if (lane_id < kLanesPerToken) {
+    // 阶段 4: 归一化并写回。
+    // context_len==0（所有 token 组皆空）：l==0，用 1.0 钳位分母，
+    // 与 Triton 版本 "context_len=0 输出全零" 的既有行为一致，不产生 NaN。
+    const float safe_l = l > 0.0f ? l : 1.0f;
+    scalar_t *out_row =
+        out + static_cast<int64_t>(batch_idx) * o_batch_stride + static_cast<int64_t>(q_head_idx) * o_head_stride;
 #pragma unroll
-        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
+    for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
 #pragma unroll
-            for (int i = 0; i < kPayloadVecElems; ++i)
-                smem_acc[warp_id][HD::lane_dim_offset(vec, dim_slot) + i] = acc[vec * kPayloadVecElems + i];
-        }
-    }
-    __syncthreads();
-
-    if (warp_id == 0 && lane_id < kLanesPerToken) {
-        float final_m = -1e38f;
-#pragma unroll
-        for (int w = 0; w < kNumWarps; ++w)
-            final_m = fmaxf(final_m, smem_m[w]);
-
-        float final_l = 0.0f;
-        float final_acc[kElemsPerThread];
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i)
-            final_acc[i] = 0.0f;
-
-#pragma unroll
-        for (int w = 0; w < kNumWarps; ++w) {
-            const float r = __expf(smem_m[w] - final_m);
-            final_l += smem_l[w] * r;
-#pragma unroll
-            for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
-#pragma unroll
-                for (int i = 0; i < kPayloadVecElems; ++i)
-                    final_acc[vec * kPayloadVecElems + i] += smem_acc[w][HD::lane_dim_offset(vec, dim_slot) + i] * r;
-            }
-        }
-
-        // context_len==0（所有 token 组皆空）：final_l==0，用 1.0 钳位分母，
-        // 与 Triton 版本 "context_len=0 输出全零" 的既有行为一致，不产生 NaN。
-        const float safe_l = final_l > 0.0f ? final_l : 1.0f;
-        scalar_t *out_row = out + static_cast<int64_t>(batch_idx) * o_batch_stride +
-                            static_cast<int64_t>(q_head_idx) * o_head_stride;
-#pragma unroll
-        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
-#pragma unroll
-            for (int i = 0; i < kPayloadVecElems; ++i)
-                out_row[HD::lane_dim_offset(vec, dim_slot) + i] =
-                    static_cast<scalar_t>(final_acc[vec * kPayloadVecElems + i] / safe_l);
-        }
+        for (int i = 0; i < kPayloadVecElems; ++i)
+            out_row[HD::lane_dim_offset(vec, dim_slot) + i] =
+                static_cast<scalar_t>(acc[vec * kPayloadVecElems + i] / safe_l);
     }
 }
 

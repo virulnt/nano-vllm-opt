@@ -20,10 +20,11 @@ Raw 与 GatedNorm 共用同一个 templated core；不支持的布局、dtype �
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 import torch
+
+from operators.common.jit import LazyCudaExtension
 
 __all__ = [
     "causal_conv_update_packed",
@@ -40,47 +41,29 @@ __all__ = [
 _NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_recurrent_gdn_cuda"
 
-_ext_lock = threading.Lock()
-_ext = None
+
+_EXTENSION = LazyCudaExtension(
+    name=_EXTENSION_NAME,
+    owner="operators.recurrent.gdn.cuda",
+    sources=[
+        _NATIVE_DIR / "gated_rmsnorm_quant.cu",
+        _NATIVE_DIR / "causal_conv_update_qkv.cu",
+        _NATIVE_DIR / "gdn_decode_core.cu",
+    ],
+    extra_cuda_cflags=[
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+        # 不开 --use_fast_math：SiLU 的 expf 结果进入量化边界，必须与 oracle 保持同一精度口径。
+        # -UNDEBUG：causal_conv_update_* 与 gdn_decode_core 的 slot 越界防护是 device assert，
+        # 一旦 NDEBUG 生效就会被整条删掉，非法索引会静默写坏别的请求的 state。
+        "-UNDEBUG",
+    ],
+)
 
 
 def load_extension(verbose: bool = False):
     """编译（或复用缓存）并返回 GDN CUDA extension 模块。"""
-    global _ext
-    if _ext is not None:
-        return _ext
-    with _ext_lock:
-        if _ext is not None:
-            return _ext
-        if not torch.cuda.is_available():
-            raise RuntimeError("operators.recurrent.gdn.cuda requires a CUDA device")
-
-        from torch.utils.cpp_extension import load
-
-        major, minor = torch.cuda.get_device_capability()
-        arch = f"{major}{minor}"
-        _ext = load(
-            name=_EXTENSION_NAME,
-            sources=[
-                str(_NATIVE_DIR / "gated_rmsnorm_quant.cu"),
-                str(_NATIVE_DIR / "causal_conv_update_qkv.cu"),
-                str(_NATIVE_DIR / "gdn_decode_core.cu"),
-            ],
-            extra_cflags=["-O3", "-std=c++17"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++17",
-                f"-gencode=arch=compute_{arch},code=sm_{arch}",
-                "--expt-relaxed-constexpr",
-                "--expt-extended-lambda",
-                # 不开 --use_fast_math：SiLU 的 expf 结果进入量化边界，必须与 oracle 保持同一精度口径。
-                # -UNDEBUG：causal_conv_update_* 与 gdn_decode_core 的 slot 越界防护是 device assert，
-                # 一旦 NDEBUG 生效就会被整条删掉，非法索引会静默写坏别的请求的 state。
-                "-UNDEBUG",
-            ],
-            verbose=verbose,
-        )
-        return _ext
+    return _EXTENSION.load(verbose)
 
 
 def gated_rmsnorm_quantized_fp8(

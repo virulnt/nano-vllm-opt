@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1500" viewBox="0 0 1640 1500">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1556" viewBox="0 0 1640 1556">
 <title>09-gdn-checkpoint-lifecycle</title>
 <rect width="100%" height="100%" fill="white"/>
 <text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 09  /  NANO–VLLM OPT</text>
@@ -40,7 +40,7 @@
 <text x="560.00" y="451.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">重复内容：cancel pending，本 slot 回 FREE；已发布的同 hash slot 记一次 on_hit</text>
 <polyline points="1425.00,356.00 1425.00,392.00 680.00,392.00 680.00,358.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="684.00,367.00 680.00,358.00 676.00,367.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1150.00" y="411.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">ghost 命中：先调 p 再选 victim，进入 pending_T2</text>
+<text x="1150.01" y="411.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">ghost 命中：先调 p 再选 victim，进入 pending_T2</text>
 <polyline points="960.00,260.00 960.00,226.00 1070.00,226.00 1070.00,260.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round"/>
 <polyline points="1066.00,251.00 1070.00,260.00 1074.00,251.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1015.00" y="215.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">acquire：pin + on_hit（T1→T2）</text>
@@ -148,4 +148,6 @@
 <rect x="1008.00" y="1435.00" width="11.00" height="11.00" fill="#b65869" stroke="#b65869" stroke-width="1"/>
 <text x="1027.00" y="1444.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">abort / failure</text>
 <text x="48.00" y="1471.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SOURCE engine/hybrid/{prefix,cache_policy,offload,transfer}.py · engine/scheduler.py · engine/model_runner.py | 时间轴只示意先后，不代表耗时</text>
+<text x="48.00" y="1517.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：T1 / T2 = _t1 / _t2 · B1 / B2 = _b1 / _b2 · pending_T1 / T2 = _pending_t1 / _pending_t2 · p = target_t1</text>
+<text x="48.00" y="1537.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">GPU 层 FREE / PENDING / PUBLISHED 是概念状态（代码无同名枚举）；host 层 FREE / CAPTURING / READY = _HOST_FREE / _HOST_CAPTURING / _HOST_READY</text>
 </svg>
