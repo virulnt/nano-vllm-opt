@@ -248,7 +248,7 @@ class HybridPrefixOffloadPool:
         destination_slot = transfer.state_slot
 
         try:
-            # H2D 必须等待 reserve_slot() 对目标的初始化完成。
+            # 目标 slot 可能仍被上一持有者的 compute kernel 访问，覆盖写入排在其后。
             compute_done = self._snapshot_events[staging]
             compute_done.record(torch.cuda.current_stream(self.device))
 

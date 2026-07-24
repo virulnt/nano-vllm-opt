@@ -1,1536 +1,214 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="1010" viewBox="0 0 1640 1010">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1290" viewBox="0 0 1640 1290">
 <title>02-request-lifecycle</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48" y="40.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">FIG. 02  /  NANO–VLLM OPT</text>
-<text x="48" y="88.86" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="31" fill="#26364a">从 Ragged requests 到一个 GPU batch</text>
-<text x="48" y="121.96000000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">连续批处理的时间轴、打包方式与结果提交    /    示例 q=(3,2,1)，T=6，B=3</text>
-<polyline points="48,143 1592,143" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<rect x="48" y="177" width="615" height="354" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66" y="205.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">A  /  CONTINUOUS BATCHING</text>
-<text x="155" y="240.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">step n−1</text>
-<text x="324" y="240.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#4566a9">step n</text>
-<text x="500" y="240.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">step n+1</text>
-<text x="65" y="296.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">A  prefill</text>
-<rect x="174" y="275" width="34" height="32" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="186.0703125" y="296.17999999999995" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#4566a9">·</text>
-<rect x="211" y="275" width="34" height="32" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="223.0703125" y="296.17999999999995" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#4566a9">·</text>
-<rect x="310" y="275" width="34" height="32" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<svg x="880.083" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="25.8336" height="27.6" viewBox="0 0 22.9133 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.624652</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 19.0944 20.4 
-L 19.0944 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $a_0$ -->
-   <g style="fill: #4566a9" transform="translate(0.049645 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-44" d="M 3438 1997 
-L 3047 0 
-L 2472 0 
-L 2578 531 
-Q 2325 219 2001 64 
-Q 1678 -91 1281 -91 
-Q 834 -91 548 182 
-Q 263 456 263 884 
-Q 263 1497 752 1853 
-Q 1241 2209 2100 2209 
-L 2900 2209 
-L 2931 2363 
-Q 2938 2388 2941 2417 
-Q 2944 2447 2944 2509 
-Q 2944 2788 2717 2942 
-Q 2491 3097 2081 3097 
-Q 1800 3097 1504 3025 
-Q 1209 2953 897 2809 
-L 997 3341 
-Q 1322 3463 1633 3523 
-Q 1944 3584 2234 3584 
-Q 2853 3584 3176 3315 
-Q 3500 3047 3500 2534 
-Q 3500 2431 3484 2292 
-Q 3469 2153 3438 1997 
-z
-M 2816 1759 
-L 2241 1759 
-Q 1534 1759 1195 1570 
-Q 856 1381 856 984 
-Q 856 709 1029 553 
-Q 1203 397 1509 397 
-Q 1978 397 2328 733 
-Q 2678 1069 2791 1631 
-L 2816 1759 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-13" d="M 2034 4250 
-Q 1547 4250 1301 3770 
-Q 1056 3291 1056 2328 
-Q 1056 1369 1301 889 
-Q 1547 409 2034 409 
-Q 2525 409 2770 889 
-Q 3016 1369 3016 2328 
-Q 3016 3291 2770 3770 
-Q 2525 4250 2034 4250 
-z
-M 2034 4750 
-Q 2819 4750 3233 4129 
-Q 3647 3509 3647 2328 
-Q 3647 1150 3233 529 
-Q 2819 -91 2034 -91 
-Q 1250 -91 836 529 
-Q 422 1150 422 2328 
-Q 422 3509 836 4129 
-Q 1250 4750 2034 4750 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-44"/>
-    <use xlink:href="#DejaVuSans-13" transform="translate(61.279297 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-
-<rect x="347" y="275" width="34" height="32" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<svg x="952.083" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="25.8336" height="27.6" viewBox="0 0 22.9133 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.629367</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 19.0944 20.4 
-L 19.0944 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $a_1$ -->
-   <g style="fill: #4566a9" transform="translate(0.049645 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-44" d="M 3438 1997 
-L 3047 0 
-L 2472 0 
-L 2578 531 
-Q 2325 219 2001 64 
-Q 1678 -91 1281 -91 
-Q 834 -91 548 182 
-Q 263 456 263 884 
-Q 263 1497 752 1853 
-Q 1241 2209 2100 2209 
-L 2900 2209 
-L 2931 2363 
-Q 2938 2388 2941 2417 
-Q 2944 2447 2944 2509 
-Q 2944 2788 2717 2942 
-Q 2491 3097 2081 3097 
-Q 1800 3097 1504 3025 
-Q 1209 2953 897 2809 
-L 997 3341 
-Q 1322 3463 1633 3523 
-Q 1944 3584 2234 3584 
-Q 2853 3584 3176 3315 
-Q 3500 3047 3500 2534 
-Q 3500 2431 3484 2292 
-Q 3469 2153 3438 1997 
-z
-M 2816 1759 
-L 2241 1759 
-Q 1534 1759 1195 1570 
-Q 856 1381 856 984 
-Q 856 709 1029 553 
-Q 1203 397 1509 397 
-Q 1978 397 2328 733 
-Q 2678 1069 2791 1631 
-L 2816 1759 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-14" d="M 794 531 
-L 1825 531 
-L 1825 4091 
-L 703 3866 
-L 703 4441 
-L 1819 4666 
-L 2450 4666 
-L 2450 531 
-L 3481 531 
-L 3481 0 
-L 794 0 
-L 794 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-44"/>
-    <use xlink:href="#DejaVuSans-14" transform="translate(61.279297 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-
-<rect x="384" y="275" width="34" height="32" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<svg x="1024.08" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="25.8336" height="27.6" viewBox="0 0 22.9133 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.633668</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 19.0944 20.4 
-L 19.0944 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $a_2$ -->
-   <g style="fill: #4566a9" transform="translate(0.049645 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-44" d="M 3438 1997 
-L 3047 0 
-L 2472 0 
-L 2578 531 
-Q 2325 219 2001 64 
-Q 1678 -91 1281 -91 
-Q 834 -91 548 182 
-Q 263 456 263 884 
-Q 263 1497 752 1853 
-Q 1241 2209 2100 2209 
-L 2900 2209 
-L 2931 2363 
-Q 2938 2388 2941 2417 
-Q 2944 2447 2944 2509 
-Q 2944 2788 2717 2942 
-Q 2491 3097 2081 3097 
-Q 1800 3097 1504 3025 
-Q 1209 2953 897 2809 
-L 997 3341 
-Q 1322 3463 1633 3523 
-Q 1944 3584 2234 3584 
-Q 2853 3584 3176 3315 
-Q 3500 3047 3500 2534 
-Q 3500 2431 3484 2292 
-Q 3469 2153 3438 1997 
-z
-M 2816 1759 
-L 2241 1759 
-Q 1534 1759 1195 1570 
-Q 856 1381 856 984 
-Q 856 709 1029 553 
-Q 1203 397 1509 397 
-Q 1978 397 2328 733 
-Q 2678 1069 2791 1631 
-L 2816 1759 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-15" d="M 1228 531 
-L 3431 531 
-L 3431 0 
-L 469 0 
-L 469 531 
-Q 828 903 1448 1529 
-Q 2069 2156 2228 2338 
-Q 2531 2678 2651 2914 
-Q 2772 3150 2772 3378 
-Q 2772 3750 2511 3984 
-Q 2250 4219 1831 4219 
-Q 1534 4219 1204 4116 
-Q 875 4013 500 3803 
-L 500 4441 
-Q 881 4594 1212 4672 
-Q 1544 4750 1819 4750 
-Q 2544 4750 2975 4387 
-Q 3406 4025 3406 3419 
-Q 3406 3131 3298 2873 
-Q 3191 2616 2906 2266 
-Q 2828 2175 2409 1742 
-Q 1991 1309 1228 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-44"/>
-    <use xlink:href="#DejaVuSans-15" transform="translate(61.279297 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-
-<rect x="505" y="275" width="34" height="32" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<svg x="512.958" y="281.34" xmlns:xlink="http://www.w3.org/1999/xlink" width="18.0835" height="19.32" viewBox="0 0 22.9133 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.595741</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 19.0944 20.4 
-L 19.0944 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $a_3$ -->
-   <g style="fill: #4566a9" transform="translate(0.049645 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-44" d="M 3438 1997 
-L 3047 0 
-L 2472 0 
-L 2578 531 
-Q 2325 219 2001 64 
-Q 1678 -91 1281 -91 
-Q 834 -91 548 182 
-Q 263 456 263 884 
-Q 263 1497 752 1853 
-Q 1241 2209 2100 2209 
-L 2900 2209 
-L 2931 2363 
-Q 2938 2388 2941 2417 
-Q 2944 2447 2944 2509 
-Q 2944 2788 2717 2942 
-Q 2491 3097 2081 3097 
-Q 1800 3097 1504 3025 
-Q 1209 2953 897 2809 
-L 997 3341 
-Q 1322 3463 1633 3523 
-Q 1944 3584 2234 3584 
-Q 2853 3584 3176 3315 
-Q 3500 3047 3500 2534 
-Q 3500 2431 3484 2292 
-Q 3469 2153 3438 1997 
-z
-M 2816 1759 
-L 2241 1759 
-Q 1534 1759 1195 1570 
-Q 856 1381 856 984 
-Q 856 709 1029 553 
-Q 1203 397 1509 397 
-Q 1978 397 2328 733 
-Q 2678 1069 2791 1631 
-L 2816 1759 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-16" d="M 2597 2516 
-Q 3050 2419 3304 2112 
-Q 3559 1806 3559 1356 
-Q 3559 666 3084 287 
-Q 2609 -91 1734 -91 
-Q 1441 -91 1130 -33 
-Q 819 25 488 141 
-L 488 750 
-Q 750 597 1062 519 
-Q 1375 441 1716 441 
-Q 2309 441 2620 675 
-Q 2931 909 2931 1356 
-Q 2931 1769 2642 2001 
-Q 2353 2234 1838 2234 
-L 1294 2234 
-L 1294 2753 
-L 1863 2753 
-Q 2328 2753 2575 2939 
-Q 2822 3125 2822 3475 
-Q 2822 3834 2567 4026 
-Q 2313 4219 1838 4219 
-Q 1578 4219 1281 4162 
-Q 984 4106 628 3988 
-L 628 4550 
-Q 988 4650 1302 4700 
-Q 1616 4750 1894 4750 
-Q 2613 4750 3031 4423 
-Q 3450 4097 3450 3541 
-Q 3450 3153 3228 2886 
-Q 3006 2619 2597 2516 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-44"/>
-    <use xlink:href="#DejaVuSans-16" transform="translate(61.279297 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-<text x="65" y="364.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#8062aa">B  prefill</text>
-<rect x="174" y="343" width="34" height="32" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="186.0703125" y="364.17999999999995" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#8062aa">·</text>
-<rect x="310" y="343" width="34" height="32" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<svg x="1095.62" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="26.758" height="27.6" viewBox="0 0 23.7946 20.4528" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.638359</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.452781 
-L 19.8288 20.452781 
-L 19.8288 0 
-L 0 0 
-L 0 20.452781 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $b_0$ -->
-   <g style="fill: #8062aa" transform="translate(0.053538 18.808496) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-45" d="M 3169 2138 
-Q 3169 2591 2961 2847 
-Q 2753 3103 2388 3103 
-Q 2122 3103 1889 2973 
-Q 1656 2844 1484 2597 
-Q 1303 2338 1198 1995 
-Q 1094 1653 1094 1313 
-Q 1094 881 1298 636 
-Q 1503 391 1863 391 
-Q 2134 391 2365 517 
-Q 2597 644 2772 891 
-Q 2950 1147 3059 1487 
-Q 3169 1828 3169 2138 
-z
-M 1381 2969 
-Q 1594 3256 1914 3420 
-Q 2234 3584 2584 3584 
-Q 3122 3584 3439 3221 
-Q 3756 2859 3756 2241 
-Q 3756 1734 3570 1259 
-Q 3384 784 3041 416 
-Q 2816 172 2522 40 
-Q 2228 -91 1906 -91 
-Q 1566 -91 1316 65 
-Q 1066 222 909 531 
-L 806 0 
-L 231 0 
-L 1178 4863 
-L 1753 4863 
-L 1381 2969 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-13" d="M 2034 4250 
-Q 1547 4250 1301 3770 
-Q 1056 3291 1056 2328 
-Q 1056 1369 1301 889 
-Q 1547 409 2034 409 
-Q 2525 409 2770 889 
-Q 3016 1369 3016 2328 
-Q 3016 3291 2770 3770 
-Q 2525 4250 2034 4250 
-z
-M 2034 4750 
-Q 2819 4750 3233 4129 
-Q 3647 3509 3647 2328 
-Q 3647 1150 3233 529 
-Q 2819 -91 2034 -91 
-Q 1250 -91 836 529 
-Q 422 1150 422 2328 
-Q 422 3509 836 4129 
-Q 1250 4750 2034 4750 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-45" transform="translate(0 0.015625)"/>
-    <use xlink:href="#DejaVuSans-13" transform="translate(63.476562 -14.984326) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-
-<rect x="347" y="343" width="34" height="32" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<svg x="1167.62" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="26.758" height="27.6" viewBox="0 0 23.7946 20.4528" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.644684</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.452781 
-L 19.8288 20.452781 
-L 19.8288 0 
-L 0 0 
-L 0 20.452781 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $b_1$ -->
-   <g style="fill: #8062aa" transform="translate(0.053538 18.808496) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-45" d="M 3169 2138 
-Q 3169 2591 2961 2847 
-Q 2753 3103 2388 3103 
-Q 2122 3103 1889 2973 
-Q 1656 2844 1484 2597 
-Q 1303 2338 1198 1995 
-Q 1094 1653 1094 1313 
-Q 1094 881 1298 636 
-Q 1503 391 1863 391 
-Q 2134 391 2365 517 
-Q 2597 644 2772 891 
-Q 2950 1147 3059 1487 
-Q 3169 1828 3169 2138 
-z
-M 1381 2969 
-Q 1594 3256 1914 3420 
-Q 2234 3584 2584 3584 
-Q 3122 3584 3439 3221 
-Q 3756 2859 3756 2241 
-Q 3756 1734 3570 1259 
-Q 3384 784 3041 416 
-Q 2816 172 2522 40 
-Q 2228 -91 1906 -91 
-Q 1566 -91 1316 65 
-Q 1066 222 909 531 
-L 806 0 
-L 231 0 
-L 1178 4863 
-L 1753 4863 
-L 1381 2969 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-14" d="M 794 531 
-L 1825 531 
-L 1825 4091 
-L 703 3866 
-L 703 4441 
-L 1819 4666 
-L 2450 4666 
-L 2450 531 
-L 3481 531 
-L 3481 0 
-L 794 0 
-L 794 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-45" transform="translate(0 0.015625)"/>
-    <use xlink:href="#DejaVuSans-14" transform="translate(63.476562 -14.984326) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-
-<rect x="505" y="343" width="34" height="32" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<svg x="512.635" y="349.34" xmlns:xlink="http://www.w3.org/1999/xlink" width="18.7306" height="19.32" viewBox="0 0 23.7946 20.4528" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.611112</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.452781 
-L 19.8288 20.452781 
-L 19.8288 0 
-L 0 0 
-L 0 20.452781 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $b_2$ -->
-   <g style="fill: #8062aa" transform="translate(0.053538 18.808496) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-45" d="M 3169 2138 
-Q 3169 2591 2961 2847 
-Q 2753 3103 2388 3103 
-Q 2122 3103 1889 2973 
-Q 1656 2844 1484 2597 
-Q 1303 2338 1198 1995 
-Q 1094 1653 1094 1313 
-Q 1094 881 1298 636 
-Q 1503 391 1863 391 
-Q 2134 391 2365 517 
-Q 2597 644 2772 891 
-Q 2950 1147 3059 1487 
-Q 3169 1828 3169 2138 
-z
-M 1381 2969 
-Q 1594 3256 1914 3420 
-Q 2234 3584 2584 3584 
-Q 3122 3584 3439 3221 
-Q 3756 2859 3756 2241 
-Q 3756 1734 3570 1259 
-Q 3384 784 3041 416 
-Q 2816 172 2522 40 
-Q 2228 -91 1906 -91 
-Q 1566 -91 1316 65 
-Q 1066 222 909 531 
-L 806 0 
-L 231 0 
-L 1178 4863 
-L 1753 4863 
-L 1381 2969 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-15" d="M 1228 531 
-L 3431 531 
-L 3431 0 
-L 469 0 
-L 469 531 
-Q 828 903 1448 1529 
-Q 2069 2156 2228 2338 
-Q 2531 2678 2651 2914 
-Q 2772 3150 2772 3378 
-Q 2772 3750 2511 3984 
-Q 2250 4219 1831 4219 
-Q 1534 4219 1204 4116 
-Q 875 4013 500 3803 
-L 500 4441 
-Q 881 4594 1212 4672 
-Q 1544 4750 1819 4750 
-Q 2544 4750 2975 4387 
-Q 3406 4025 3406 3419 
-Q 3406 3131 3298 2873 
-Q 3191 2616 2906 2266 
-Q 2828 2175 2409 1742 
-Q 1991 1309 1228 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-45" transform="translate(0 0.015625)"/>
-    <use xlink:href="#DejaVuSans-15" transform="translate(63.476562 -14.984326) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-<text x="65" y="432.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#287e78">C  decode</text>
-<rect x="174" y="411" width="34" height="32" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="186.4296875" y="432.17999999999995" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#287e78">c</text>
-<rect x="310" y="411" width="34" height="32" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<svg x="1240.58" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="24.84" height="27.6" viewBox="0 0 22.032 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.649284</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 18.36 20.4 
-L 18.36 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $c_1$ -->
-   <g style="fill: #287e78" transform="translate(0.0459 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-46" d="M 3431 3366 
-L 3316 2797 
-Q 3109 2947 2876 3022 
-Q 2644 3097 2394 3097 
-Q 2119 3097 1870 3000 
-Q 1622 2903 1453 2725 
-Q 1184 2453 1037 2087 
-Q 891 1722 891 1331 
-Q 891 859 1127 628 
-Q 1363 397 1844 397 
-Q 2081 397 2348 469 
-Q 2616 541 2906 684 
-L 2797 116 
-Q 2547 13 2283 -39 
-Q 2019 -91 1741 -91 
-Q 1044 -91 669 257 
-Q 294 606 294 1253 
-Q 294 1797 489 2255 
-Q 684 2713 1069 3078 
-Q 1331 3328 1684 3456 
-Q 2038 3584 2456 3584 
-Q 2700 3584 2940 3529 
-Q 3181 3475 3431 3366 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-14" d="M 794 531 
-L 1825 531 
-L 1825 4091 
-L 703 3866 
-L 703 4441 
-L 1819 4666 
-L 2450 4666 
-L 2450 531 
-L 3481 531 
-L 3481 0 
-L 794 0 
-L 794 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-46"/>
-    <use xlink:href="#DejaVuSans-14" transform="translate(54.980469 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-
-<rect x="505" y="411" width="34" height="32" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<svg x="513.306" y="417.34" xmlns:xlink="http://www.w3.org/1999/xlink" width="17.388" height="19.32" viewBox="0 0 22.032 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.620100</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 18.36 20.4 
-L 18.36 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $c_2$ -->
-   <g style="fill: #287e78" transform="translate(0.0459 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-46" d="M 3431 3366 
-L 3316 2797 
-Q 3109 2947 2876 3022 
-Q 2644 3097 2394 3097 
-Q 2119 3097 1870 3000 
-Q 1622 2903 1453 2725 
-Q 1184 2453 1037 2087 
-Q 891 1722 891 1331 
-Q 891 859 1127 628 
-Q 1363 397 1844 397 
-Q 2081 397 2348 469 
-Q 2616 541 2906 684 
-L 2797 116 
-Q 2547 13 2283 -39 
-Q 2019 -91 1741 -91 
-Q 1044 -91 669 257 
-Q 294 606 294 1253 
-Q 294 1797 489 2255 
-Q 684 2713 1069 3078 
-Q 1331 3328 1684 3456 
-Q 2038 3584 2456 3584 
-Q 2700 3584 2940 3529 
-Q 3181 3475 3431 3366 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-15" d="M 1228 531 
-L 3431 531 
-L 3431 0 
-L 469 0 
-L 469 531 
-Q 828 903 1448 1529 
-Q 2069 2156 2228 2338 
-Q 2531 2678 2651 2914 
-Q 2772 3150 2772 3378 
-Q 2772 3750 2511 3984 
-Q 2250 4219 1831 4219 
-Q 1534 4219 1204 4116 
-Q 875 4013 500 3803 
-L 500 4441 
-Q 881 4594 1212 4672 
-Q 1544 4750 1819 4750 
-Q 2544 4750 2975 4387 
-Q 3406 4025 3406 3419 
-Q 3406 3131 3298 2873 
-Q 3191 2616 2906 2266 
-Q 2828 2175 2409 1742 
-Q 1991 1309 1228 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-46"/>
-    <use xlink:href="#DejaVuSans-15" transform="translate(54.980469 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-
-<rect x="298" y="255" width="140" height="211" rx="0" fill="transparent" stroke="#4566a9" stroke-width="1.5" stroke-dasharray="6 5"/>
-<text x="73" y="503.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">保留 running 的进度，再使用剩余 token budget</text>
-<rect x="707" y="177" width="885" height="354" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
-<text x="725" y="205.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">B  /  PACK + ADDRESS</text>
-<text x="733" y="250.02" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#4566a9">input_ids</text>
-<rect x="860" y="229" width="66" height="42" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<svg x="880.083" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="25.8336" height="27.6" viewBox="0 0 19.0944 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.624652</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 19.0944 20.4 
-L 19.0944 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $a_0$ -->
-   <g style="fill: #4566a9" transform="translate(0.049645 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-44" d="M 3438 1997 
-L 3047 0 
-L 2472 0 
-L 2578 531 
-Q 2325 219 2001 64 
-Q 1678 -91 1281 -91 
-Q 834 -91 548 182 
-Q 263 456 263 884 
-Q 263 1497 752 1853 
-Q 1241 2209 2100 2209 
-L 2900 2209 
-L 2931 2363 
-Q 2938 2388 2941 2417 
-Q 2944 2447 2944 2509 
-Q 2944 2788 2717 2942 
-Q 2491 3097 2081 3097 
-Q 1800 3097 1504 3025 
-Q 1209 2953 897 2809 
-L 997 3341 
-Q 1322 3463 1633 3523 
-Q 1944 3584 2234 3584 
-Q 2853 3584 3176 3315 
-Q 3500 3047 3500 2534 
-Q 3500 2431 3484 2292 
-Q 3469 2153 3438 1997 
-z
-M 2816 1759 
-L 2241 1759 
-Q 1534 1759 1195 1570 
-Q 856 1381 856 984 
-Q 856 709 1029 553 
-Q 1203 397 1509 397 
-Q 1978 397 2328 733 
-Q 2678 1069 2791 1631 
-L 2816 1759 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-13" d="M 2034 4250 
-Q 1547 4250 1301 3770 
-Q 1056 3291 1056 2328 
-Q 1056 1369 1301 889 
-Q 1547 409 2034 409 
-Q 2525 409 2770 889 
-Q 3016 1369 3016 2328 
-Q 3016 3291 2770 3770 
-Q 2525 4250 2034 4250 
-z
-M 2034 4750 
-Q 2819 4750 3233 4129 
-Q 3647 3509 3647 2328 
-Q 3647 1150 3233 529 
-Q 2819 -91 2034 -91 
-Q 1250 -91 836 529 
-Q 422 1150 422 2328 
-Q 422 3509 836 4129 
-Q 1250 4750 2034 4750 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-44"/>
-    <use xlink:href="#DejaVuSans-13" transform="translate(61.279297 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-<rect x="932" y="229" width="66" height="42" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<svg x="952.083" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="25.8336" height="27.6" viewBox="0 0 19.0944 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.629367</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 19.0944 20.4 
-L 19.0944 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $a_1$ -->
-   <g style="fill: #4566a9" transform="translate(0.049645 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-44" d="M 3438 1997 
-L 3047 0 
-L 2472 0 
-L 2578 531 
-Q 2325 219 2001 64 
-Q 1678 -91 1281 -91 
-Q 834 -91 548 182 
-Q 263 456 263 884 
-Q 263 1497 752 1853 
-Q 1241 2209 2100 2209 
-L 2900 2209 
-L 2931 2363 
-Q 2938 2388 2941 2417 
-Q 2944 2447 2944 2509 
-Q 2944 2788 2717 2942 
-Q 2491 3097 2081 3097 
-Q 1800 3097 1504 3025 
-Q 1209 2953 897 2809 
-L 997 3341 
-Q 1322 3463 1633 3523 
-Q 1944 3584 2234 3584 
-Q 2853 3584 3176 3315 
-Q 3500 3047 3500 2534 
-Q 3500 2431 3484 2292 
-Q 3469 2153 3438 1997 
-z
-M 2816 1759 
-L 2241 1759 
-Q 1534 1759 1195 1570 
-Q 856 1381 856 984 
-Q 856 709 1029 553 
-Q 1203 397 1509 397 
-Q 1978 397 2328 733 
-Q 2678 1069 2791 1631 
-L 2816 1759 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-14" d="M 794 531 
-L 1825 531 
-L 1825 4091 
-L 703 3866 
-L 703 4441 
-L 1819 4666 
-L 2450 4666 
-L 2450 531 
-L 3481 531 
-L 3481 0 
-L 794 0 
-L 794 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-44"/>
-    <use xlink:href="#DejaVuSans-14" transform="translate(61.279297 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-<rect x="1004" y="229" width="66" height="42" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<svg x="1024.08" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="25.8336" height="27.6" viewBox="0 0 19.0944 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.633668</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 19.0944 20.4 
-L 19.0944 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $a_2$ -->
-   <g style="fill: #4566a9" transform="translate(0.049645 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-44" d="M 3438 1997 
-L 3047 0 
-L 2472 0 
-L 2578 531 
-Q 2325 219 2001 64 
-Q 1678 -91 1281 -91 
-Q 834 -91 548 182 
-Q 263 456 263 884 
-Q 263 1497 752 1853 
-Q 1241 2209 2100 2209 
-L 2900 2209 
-L 2931 2363 
-Q 2938 2388 2941 2417 
-Q 2944 2447 2944 2509 
-Q 2944 2788 2717 2942 
-Q 2491 3097 2081 3097 
-Q 1800 3097 1504 3025 
-Q 1209 2953 897 2809 
-L 997 3341 
-Q 1322 3463 1633 3523 
-Q 1944 3584 2234 3584 
-Q 2853 3584 3176 3315 
-Q 3500 3047 3500 2534 
-Q 3500 2431 3484 2292 
-Q 3469 2153 3438 1997 
-z
-M 2816 1759 
-L 2241 1759 
-Q 1534 1759 1195 1570 
-Q 856 1381 856 984 
-Q 856 709 1029 553 
-Q 1203 397 1509 397 
-Q 1978 397 2328 733 
-Q 2678 1069 2791 1631 
-L 2816 1759 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-15" d="M 1228 531 
-L 3431 531 
-L 3431 0 
-L 469 0 
-L 469 531 
-Q 828 903 1448 1529 
-Q 2069 2156 2228 2338 
-Q 2531 2678 2651 2914 
-Q 2772 3150 2772 3378 
-Q 2772 3750 2511 3984 
-Q 2250 4219 1831 4219 
-Q 1534 4219 1204 4116 
-Q 875 4013 500 3803 
-L 500 4441 
-Q 881 4594 1212 4672 
-Q 1544 4750 1819 4750 
-Q 2544 4750 2975 4387 
-Q 3406 4025 3406 3419 
-Q 3406 3131 3298 2873 
-Q 3191 2616 2906 2266 
-Q 2828 2175 2409 1742 
-Q 1991 1309 1228 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-44"/>
-    <use xlink:href="#DejaVuSans-15" transform="translate(61.279297 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-<rect x="1076" y="229" width="66" height="42" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<svg x="1095.62" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="26.758" height="27.6" viewBox="0 0 19.8288 20.452781" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.638359</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.452781 
-L 19.8288 20.452781 
-L 19.8288 0 
-L 0 0 
-L 0 20.452781 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $b_0$ -->
-   <g style="fill: #8062aa" transform="translate(0.053538 18.808496) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-45" d="M 3169 2138 
-Q 3169 2591 2961 2847 
-Q 2753 3103 2388 3103 
-Q 2122 3103 1889 2973 
-Q 1656 2844 1484 2597 
-Q 1303 2338 1198 1995 
-Q 1094 1653 1094 1313 
-Q 1094 881 1298 636 
-Q 1503 391 1863 391 
-Q 2134 391 2365 517 
-Q 2597 644 2772 891 
-Q 2950 1147 3059 1487 
-Q 3169 1828 3169 2138 
-z
-M 1381 2969 
-Q 1594 3256 1914 3420 
-Q 2234 3584 2584 3584 
-Q 3122 3584 3439 3221 
-Q 3756 2859 3756 2241 
-Q 3756 1734 3570 1259 
-Q 3384 784 3041 416 
-Q 2816 172 2522 40 
-Q 2228 -91 1906 -91 
-Q 1566 -91 1316 65 
-Q 1066 222 909 531 
-L 806 0 
-L 231 0 
-L 1178 4863 
-L 1753 4863 
-L 1381 2969 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-13" d="M 2034 4250 
-Q 1547 4250 1301 3770 
-Q 1056 3291 1056 2328 
-Q 1056 1369 1301 889 
-Q 1547 409 2034 409 
-Q 2525 409 2770 889 
-Q 3016 1369 3016 2328 
-Q 3016 3291 2770 3770 
-Q 2525 4250 2034 4250 
-z
-M 2034 4750 
-Q 2819 4750 3233 4129 
-Q 3647 3509 3647 2328 
-Q 3647 1150 3233 529 
-Q 2819 -91 2034 -91 
-Q 1250 -91 836 529 
-Q 422 1150 422 2328 
-Q 422 3509 836 4129 
-Q 1250 4750 2034 4750 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-45" transform="translate(0 0.015625)"/>
-    <use xlink:href="#DejaVuSans-13" transform="translate(63.476562 -14.984326) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-<rect x="1148" y="229" width="66" height="42" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<svg x="1167.62" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="26.758" height="27.6" viewBox="0 0 19.8288 20.452781" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.644684</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.452781 
-L 19.8288 20.452781 
-L 19.8288 0 
-L 0 0 
-L 0 20.452781 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $b_1$ -->
-   <g style="fill: #8062aa" transform="translate(0.053538 18.808496) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-45" d="M 3169 2138 
-Q 3169 2591 2961 2847 
-Q 2753 3103 2388 3103 
-Q 2122 3103 1889 2973 
-Q 1656 2844 1484 2597 
-Q 1303 2338 1198 1995 
-Q 1094 1653 1094 1313 
-Q 1094 881 1298 636 
-Q 1503 391 1863 391 
-Q 2134 391 2365 517 
-Q 2597 644 2772 891 
-Q 2950 1147 3059 1487 
-Q 3169 1828 3169 2138 
-z
-M 1381 2969 
-Q 1594 3256 1914 3420 
-Q 2234 3584 2584 3584 
-Q 3122 3584 3439 3221 
-Q 3756 2859 3756 2241 
-Q 3756 1734 3570 1259 
-Q 3384 784 3041 416 
-Q 2816 172 2522 40 
-Q 2228 -91 1906 -91 
-Q 1566 -91 1316 65 
-Q 1066 222 909 531 
-L 806 0 
-L 231 0 
-L 1178 4863 
-L 1753 4863 
-L 1381 2969 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-14" d="M 794 531 
-L 1825 531 
-L 1825 4091 
-L 703 3866 
-L 703 4441 
-L 1819 4666 
-L 2450 4666 
-L 2450 531 
-L 3481 531 
-L 3481 0 
-L 794 0 
-L 794 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-45" transform="translate(0 0.015625)"/>
-    <use xlink:href="#DejaVuSans-14" transform="translate(63.476562 -14.984326) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-<rect x="1220" y="229" width="66" height="42" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<svg x="1240.58" y="236.2" xmlns:xlink="http://www.w3.org/1999/xlink" width="24.84" height="27.6" viewBox="0 0 18.36 20.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
- <metadata>
-  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-   <cc:Work>
-    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-09-15T00:02:25.649284</dc:date>
-    <dc:format>image/svg+xml</dc:format>
-    <dc:creator>
-     <cc:Agent>
-      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
-     </cc:Agent>
-    </dc:creator>
-   </cc:Work>
-  </rdf:RDF>
- </metadata>
- <defs>
-  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
- </defs>
- <g id="figure_1">
-  <g id="patch_1">
-   <path d="M 0 20.4 
-L 18.36 20.4 
-L 18.36 0 
-L 0 0 
-L 0 20.4 
-z
-" style="fill: none"/>
-  </g>
-  <g id="text_1">
-   <!-- $c_1$ -->
-   <g style="fill: #287e78" transform="translate(0.0459 18.761204) scale(0.17 -0.17)">
-    <defs>
-     <path id="DejaVuSans-Oblique-46" d="M 3431 3366 
-L 3316 2797 
-Q 3109 2947 2876 3022 
-Q 2644 3097 2394 3097 
-Q 2119 3097 1870 3000 
-Q 1622 2903 1453 2725 
-Q 1184 2453 1037 2087 
-Q 891 1722 891 1331 
-Q 891 859 1127 628 
-Q 1363 397 1844 397 
-Q 2081 397 2348 469 
-Q 2616 541 2906 684 
-L 2797 116 
-Q 2547 13 2283 -39 
-Q 2019 -91 1741 -91 
-Q 1044 -91 669 257 
-Q 294 606 294 1253 
-Q 294 1797 489 2255 
-Q 684 2713 1069 3078 
-Q 1331 3328 1684 3456 
-Q 2038 3584 2456 3584 
-Q 2700 3584 2940 3529 
-Q 3181 3475 3431 3366 
-z
-" transform="scale(0.015625)"/>
-     <path id="DejaVuSans-14" d="M 794 531 
-L 1825 531 
-L 1825 4091 
-L 703 3866 
-L 703 4441 
-L 1819 4666 
-L 2450 4666 
-L 2450 531 
-L 3481 531 
-L 3481 0 
-L 794 0 
-L 794 531 
-z
-" transform="scale(0.015625)"/>
-    </defs>
-    <use xlink:href="#DejaVuSans-Oblique-46"/>
-    <use xlink:href="#DejaVuSans-14" transform="translate(54.980469 -14.999951) scale(0.7)"/>
-   </g>
-  </g>
- </g>
-</svg>
-
-<polyline points="860,288 860,295 1064,295 1064,288" fill="none" stroke="#4566a9" stroke-width="1.1" stroke-linejoin="round"/>
-<text x="921.3515625" y="313.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">sequence A</text>
-<polyline points="1076,288 1076,295 1208,295 1208,288" fill="none" stroke="#8062aa" stroke-width="1.1" stroke-linejoin="round"/>
-<text x="1136.0703125" y="313.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#8062aa">B</text>
-<polyline points="1220,288 1220,295 1286,295 1286,288" fill="none" stroke="#287e78" stroke-width="1.1" stroke-linejoin="round"/>
-<text x="1247.21875" y="313.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#287e78">C</text>
-<text x="1350" y="249.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">[T] int64</text>
-<text x="733" y="372.02" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#4566a9">cu_seqlens_q</text>
-<text x="944" y="377.32" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="22" fill="#4566a9">[ 0, 3, 5, 6 ]</text>
-<text x="1350" y="375.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">[B+1] int32</text>
-<text x="733" y="420.02" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#287e78">slot_mapping</text>
-<text x="944" y="422.14" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="19" fill="#287e78">[ 112, 113, 114, 32, 33, 145 ]</text>
-<text x="1350" y="422.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">[T] int32</text>
-<text x="733" y="470.02" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#8062aa">state_slots</text>
-<text x="944" y="475.32" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="22" fill="#8062aa">[ 4, 1, 7 ]</text>
-<text x="1350" y="473.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">[B] int64</text>
-<polyline points="444,320 690,320 690,249 702,249" fill="none" stroke="#4566a9" stroke-width="2" stroke-linejoin="round"/>
-<polyline points="693.0,245.0 702,249 693.0,253.0" fill="none" stroke="#4566a9" stroke-width="2"/>
-<text x="568" y="306.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">pack</text>
-<text x="49" y="586.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">C  /  EXECUTE → COMMIT → NEXT STEP</text>
-<rect x="102" y="667" width="105" height="90" rx="0" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<polyline points="123.0,667 123.0,757" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="144.0,667 144.0,757" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="165.0,667 165.0,757" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="186.0,667 186.0,757" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="102,682.0 207,682.0" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="102,697.0 207,697.0" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="102,712.0 207,712.0" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="102,727.0 207,727.0" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="102,742.0 207,742.0" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<text x="107.796875" y="784.02" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#4566a9">Embedding</text>
-<text x="138.1953125" y="806.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">[T,d]</text>
-<rect x="314" y="677" width="212" height="68" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="349.0" y="719.1400000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="22" fill="#8062aa">Hybrid model</text>
-<polyline points="212,712.0 309,711.0" fill="none" stroke="#4566a9" stroke-width="2" stroke-linejoin="round"/>
-<polyline points="299.95924330515953,707.0929911204737 309,711.0 300.0417131495822,715.0925660294774" fill="none" stroke="#4566a9" stroke-width="2"/>
-<text x="331" y="786.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">prefill / mixed → eager</text>
-<text x="331" y="812.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">pure decode → exact graph</text>
-<rect x="649" y="677" width="226" height="68" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="677.8359375" y="718.03" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="19" fill="#4566a9">Select output rows</text>
-<polyline points="531,711.0 644,711.0" fill="none" stroke="#8062aa" stroke-width="2" stroke-linejoin="round"/>
-<polyline points="635.0,707.0 644,711.0 635.0,715.0" fill="none" stroke="#8062aa" stroke-width="2"/>
-<text x="651" y="782.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">prefill：各段最后一行</text>
-<text x="651" y="808.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">decode：保留全部行</text>
-<rect x="974" y="669" width="114" height="84" rx="0" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<polyline points="990.2857142857143,669 990.2857142857143,753" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="1006.5714285714286,669 1006.5714285714286,753" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="1022.8571428571429,669 1022.8571428571429,753" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="1039.142857142857,669 1039.142857142857,753" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="1055.4285714285713,669 1055.4285714285713,753" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="1071.7142857142858,669 1071.7142857142858,753" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="974,697.0 1088,697.0" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="974,725.0 1088,725.0" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<text x="996.78125" y="780.02" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#4566a9">LM head</text>
-<text x="997.140625" y="802.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">[B,Vocab]</text>
-<polyline points="880,711.0 969,711.0" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="960.0,707.0 969,711.0 960.0,715.0" fill="none" stroke="#4566a9" stroke-width="1.7"/>
-<rect x="1164" y="678" width="137" height="66" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="1190.21875" y="718.77" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="21" fill="#4566a9">Sampler</text>
-<polyline points="1093,711.0 1159,711.0" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="1150.0,707.0 1159,711.0 1150.0,715.0" fill="none" stroke="#4566a9" stroke-width="1.7"/>
-<rect x="1393" y="665" width="191" height="96" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1414.9453125" y="707.24" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="18" fill="#287e78">Postprocess</text>
-<text x="1414.9453125" y="732.08" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="18" fill="#287e78">commit &amp; release</text>
-<polyline points="1306,711.0 1388,713.0" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="1379.1002077540313,708.7817423053353 1388,713.0 1378.9051438143936,716.7793638304798" fill="none" stroke="#4566a9" stroke-width="1.7"/>
-<polyline points="906,516 906,600 155,600 155,657" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
-<polyline points="159.0,648.0 155,657 151.0,648.0" fill="none" stroke="#4566a9" stroke-width="1.8"/>
-<text x="473" y="632.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">positions 保留真实位置；物理寻址由 slot_mapping 决定</text>
-<rect x="303" y="861" width="234" height="42" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="341.2265625" y="887.9200000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#8062aa">GDN load / save slots</text>
-<polyline points="531,711.0 565,711.0 565,840.0 420,840.0 420.0,856.0" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<polyline points="424.0,847.0 420.0,856.0 416.0,847.0" fill="none" stroke="#8062aa" stroke-width="1.7"/>
-<polyline points="1488,766 1488,925 44,925 44,159 428,159 428,250" fill="none" stroke="#287e78" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<polyline points="432.0,241.0 428,250 424.0,241.0" fill="none" stroke="#287e78" stroke-width="1.6"/>
-<text x="945" y="897.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#287e78">hash_blocks → settle → append token</text>
-<text x="1135" y="920.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#287e78">下一轮先 poll 异步传输</text>
-<polyline points="48,936 1592,936" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<rect x="48" y="958" width="10" height="10" rx="0" fill="#4566a9" stroke="#4566a9" stroke-width="1.5"/>
-<text x="66" y="964.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">token / control</text>
-<rect x="290" y="958" width="10" height="10" rx="0" fill="#8062aa" stroke="#8062aa" stroke-width="1.5"/>
-<text x="308" y="964.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">compute</text>
-<rect x="510" y="958" width="10" height="10" rx="0" fill="#287e78" stroke="#287e78" stroke-width="1.5"/>
-<text x="528" y="964.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">persistent state</text>
-<rect x="790" y="958" width="10" height="10" rx="0" fill="#b77836" stroke="#b77836" stroke-width="1.5"/>
-<text x="808" y="964.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">transfer / conditional</text>
-<text x="48" y="992.72" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="12" fill="#69798b">SOURCE  engine/model_runner.py · engine/scheduler.py · layers/embed_head.py  |  示例不含 speculative draft；未结束 chunk 的采样结果不提交</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 02  /  NANO–VLLM OPT</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">从 Ragged requests 到一个 GPU batch</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">连续批处理的时间轴、打包方式与结果提交    /    示例 q=(3,2,1)，T=6，B=3</text>
+<polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="177.00" width="615.00" height="354.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
+<text x="66.00" y="205.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">A  /  CONTINUOUS BATCHING</text>
+<text x="155.00" y="240.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">step n−1</text>
+<text x="324.00" y="240.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">step n</text>
+<text x="500.00" y="240.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">step n+1</text>
+<text x="65.00" y="296.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">A  prefill</text>
+<rect x="174.00" y="275.00" width="34.00" height="32.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="191.00" y="296.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">·</text>
+<rect x="211.00" y="275.00" width="34.00" height="32.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="228.00" y="296.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">·</text>
+<rect x="310.00" y="275.00" width="34.00" height="32.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<image x="317.96" y="281.34" width="18.08" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjQ2NTI8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTMiIGQ9Ik0gMjAzNCA0MjUwIApRIDE1NDcgNDI1MCAxMzAxIDM3NzAgClEgMTA1NiAzMjkxIDEwNTYgMjMyOCAKUSAxMDU2IDEzNjkgMTMwMSA4ODkgClEgMTU0NyA0MDkgMjAzNCA0MDkgClEgMjUyNSA0MDkgMjc3MCA4ODkgClEgMzAxNiAxMzY5IDMwMTYgMjMyOCAKUSAzMDE2IDMyOTEgMjc3MCAzNzcwIApRIDI1MjUgNDI1MCAyMDM0IDQyNTAgCnoKTSAyMDM0IDQ3NTAgClEgMjgxOSA0NzUwIDMyMzMgNDEyOSAKUSAzNjQ3IDM1MDkgMzY0NyAyMzI4IApRIDM2NDcgMTE1MCAzMjMzIDUyOSAKUSAyODE5IC05MSAyMDM0IC05MSAKUSAxMjUwIC05MSA4MzYgNTI5IApRIDQyMiAxMTUwIDQyMiAyMzI4IApRIDQyMiAzNTA5IDgzNiA0MTI5IApRIDEyNTAgNDc1MCAyMDM0IDQ3NTAgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ0Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTEzIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg2MS4yNzkyOTcgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjQ2NTI8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTMiIGQ9Ik0gMjAzNCA0MjUwIApRIDE1NDcgNDI1MCAxMzAxIDM3NzAgClEgMTA1NiAzMjkxIDEwNTYgMjMyOCAKUSAxMDU2IDEzNjkgMTMwMSA4ODkgClEgMTU0NyA0MDkgMjAzNCA0MDkgClEgMjUyNSA0MDkgMjc3MCA4ODkgClEgMzAxNiAxMzY5IDMwMTYgMjMyOCAKUSAzMDE2IDMyOTEgMjc3MCAzNzcwIApRIDI1MjUgNDI1MCAyMDM0IDQyNTAgCnoKTSAyMDM0IDQ3NTAgClEgMjgxOSA0NzUwIDMyMzMgNDEyOSAKUSAzNjQ3IDM1MDkgMzY0NyAyMzI4IApRIDM2NDcgMTE1MCAzMjMzIDUyOSAKUSAyODE5IC05MSAyMDM0IC05MSAKUSAxMjUwIC05MSA4MzYgNTI5IApRIDQyMiAxMTUwIDQyMiAyMzI4IApRIDQyMiAzNTA5IDgzNiA0MTI5IApRIDEyNTAgNDc1MCAyMDM0IDQ3NTAgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ0Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTEzIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg2MS4yNzkyOTcgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K"/>
+<rect x="347.00" y="275.00" width="34.00" height="32.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<image x="354.96" y="281.34" width="18.08" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjkzNjc8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTQiIGQ9Ik0gNzk0IDUzMSAKTCAxODI1IDUzMSAKTCAxODI1IDQwOTEgCkwgNzAzIDM4NjYgCkwgNzAzIDQ0NDEgCkwgMTgxOSA0NjY2IApMIDI0NTAgNDY2NiAKTCAyNDUwIDUzMSAKTCAzNDgxIDUzMSAKTCAzNDgxIDAgCkwgNzk0IDAgCkwgNzk0IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo=" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjkzNjc8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTQiIGQ9Ik0gNzk0IDUzMSAKTCAxODI1IDUzMSAKTCAxODI1IDQwOTEgCkwgNzAzIDM4NjYgCkwgNzAzIDQ0NDEgCkwgMTgxOSA0NjY2IApMIDI0NTAgNDY2NiAKTCAyNDUwIDUzMSAKTCAzNDgxIDUzMSAKTCAzNDgxIDAgCkwgNzk0IDAgCkwgNzk0IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo="/>
+<rect x="384.00" y="275.00" width="34.00" height="32.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<image x="391.96" y="281.34" width="18.08" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzM2Njg8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTUiIGQ9Ik0gMTIyOCA1MzEgCkwgMzQzMSA1MzEgCkwgMzQzMSAwIApMIDQ2OSAwIApMIDQ2OSA1MzEgClEgODI4IDkwMyAxNDQ4IDE1MjkgClEgMjA2OSAyMTU2IDIyMjggMjMzOCAKUSAyNTMxIDI2NzggMjY1MSAyOTE0IApRIDI3NzIgMzE1MCAyNzcyIDMzNzggClEgMjc3MiAzNzUwIDI1MTEgMzk4NCAKUSAyMjUwIDQyMTkgMTgzMSA0MjE5IApRIDE1MzQgNDIxOSAxMjA0IDQxMTYgClEgODc1IDQwMTMgNTAwIDM4MDMgCkwgNTAwIDQ0NDEgClEgODgxIDQ1OTQgMTIxMiA0NjcyIApRIDE1NDQgNDc1MCAxODE5IDQ3NTAgClEgMjU0NCA0NzUwIDI5NzUgNDM4NyAKUSAzNDA2IDQwMjUgMzQwNiAzNDE5IApRIDM0MDYgMzEzMSAzMjk4IDI4NzMgClEgMzE5MSAyNjE2IDI5MDYgMjI2NiAKUSAyODI4IDIxNzUgMjQwOSAxNzQyIApRIDE5OTEgMTMwOSAxMjI4IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTUiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo=" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzM2Njg8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTUiIGQ9Ik0gMTIyOCA1MzEgCkwgMzQzMSA1MzEgCkwgMzQzMSAwIApMIDQ2OSAwIApMIDQ2OSA1MzEgClEgODI4IDkwMyAxNDQ4IDE1MjkgClEgMjA2OSAyMTU2IDIyMjggMjMzOCAKUSAyNTMxIDI2NzggMjY1MSAyOTE0IApRIDI3NzIgMzE1MCAyNzcyIDMzNzggClEgMjc3MiAzNzUwIDI1MTEgMzk4NCAKUSAyMjUwIDQyMTkgMTgzMSA0MjE5IApRIDE1MzQgNDIxOSAxMjA0IDQxMTYgClEgODc1IDQwMTMgNTAwIDM4MDMgCkwgNTAwIDQ0NDEgClEgODgxIDQ1OTQgMTIxMiA0NjcyIApRIDE1NDQgNDc1MCAxODE5IDQ3NTAgClEgMjU0NCA0NzUwIDI5NzUgNDM4NyAKUSAzNDA2IDQwMjUgMzQwNiAzNDE5IApRIDM0MDYgMzEzMSAzMjk4IDI4NzMgClEgMzE5MSAyNjE2IDI5MDYgMjI2NiAKUSAyODI4IDIxNzUgMjQwOSAxNzQyIApRIDE5OTEgMTMwOSAxMjI4IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTUiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo="/>
+<rect x="505.00" y="275.00" width="34.00" height="32.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<image x="512.96" y="281.34" width="18.08" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS41OTU3NDE8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMyQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTYiIGQ9Ik0gMjU5NyAyNTE2IApRIDMwNTAgMjQxOSAzMzA0IDIxMTIgClEgMzU1OSAxODA2IDM1NTkgMTM1NiAKUSAzNTU5IDY2NiAzMDg0IDI4NyAKUSAyNjA5IC05MSAxNzM0IC05MSAKUSAxNDQxIC05MSAxMTMwIC0zMyAKUSA4MTkgMjUgNDg4IDE0MSAKTCA0ODggNzUwIApRIDc1MCA1OTcgMTA2MiA1MTkgClEgMTM3NSA0NDEgMTcxNiA0NDEgClEgMjMwOSA0NDEgMjYyMCA2NzUgClEgMjkzMSA5MDkgMjkzMSAxMzU2IApRIDI5MzEgMTc2OSAyNjQyIDIwMDEgClEgMjM1MyAyMjM0IDE4MzggMjIzNCAKTCAxMjk0IDIyMzQgCkwgMTI5NCAyNzUzIApMIDE4NjMgMjc1MyAKUSAyMzI4IDI3NTMgMjU3NSAyOTM5IApRIDI4MjIgMzEyNSAyODIyIDM0NzUgClEgMjgyMiAzODM0IDI1NjcgNDAyNiAKUSAyMzEzIDQyMTkgMTgzOCA0MjE5IApRIDE1NzggNDIxOSAxMjgxIDQxNjIgClEgOTg0IDQxMDYgNjI4IDM5ODggCkwgNjI4IDQ1NTAgClEgOTg4IDQ2NTAgMTMwMiA0NzAwIApRIDE2MTYgNDc1MCAxODk0IDQ3NTAgClEgMjYxMyA0NzUwIDMwMzEgNDQyMyAKUSAzNDUwIDQwOTcgMzQ1MCAzNTQxIApRIDM0NTAgMzE1MyAzMjI4IDI4ODYgClEgMzAwNiAyNjE5IDI1OTcgMjUxNiAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTYiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo=" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS41OTU3NDE8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMyQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTYiIGQ9Ik0gMjU5NyAyNTE2IApRIDMwNTAgMjQxOSAzMzA0IDIxMTIgClEgMzU1OSAxODA2IDM1NTkgMTM1NiAKUSAzNTU5IDY2NiAzMDg0IDI4NyAKUSAyNjA5IC05MSAxNzM0IC05MSAKUSAxNDQxIC05MSAxMTMwIC0zMyAKUSA4MTkgMjUgNDg4IDE0MSAKTCA0ODggNzUwIApRIDc1MCA1OTcgMTA2MiA1MTkgClEgMTM3NSA0NDEgMTcxNiA0NDEgClEgMjMwOSA0NDEgMjYyMCA2NzUgClEgMjkzMSA5MDkgMjkzMSAxMzU2IApRIDI5MzEgMTc2OSAyNjQyIDIwMDEgClEgMjM1MyAyMjM0IDE4MzggMjIzNCAKTCAxMjk0IDIyMzQgCkwgMTI5NCAyNzUzIApMIDE4NjMgMjc1MyAKUSAyMzI4IDI3NTMgMjU3NSAyOTM5IApRIDI4MjIgMzEyNSAyODIyIDM0NzUgClEgMjgyMiAzODM0IDI1NjcgNDAyNiAKUSAyMzEzIDQyMTkgMTgzOCA0MjE5IApRIDE1NzggNDIxOSAxMjgxIDQxNjIgClEgOTg0IDQxMDYgNjI4IDM5ODggCkwgNjI4IDQ1NTAgClEgOTg4IDQ2NTAgMTMwMiA0NzAwIApRIDE2MTYgNDc1MCAxODk0IDQ3NTAgClEgMjYxMyA0NzUwIDMwMzEgNDQyMyAKUSAzNDUwIDQwOTcgMzQ1MCAzNTQxIApRIDM0NTAgMzE1MyAzMjI4IDI4ODYgClEgMzAwNiAyNjE5IDI1OTcgMjUxNiAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTYiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo="/>
+<text x="65.00" y="364.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">B  prefill</text>
+<rect x="174.00" y="343.00" width="34.00" height="32.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="191.00" y="364.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">·</text>
+<rect x="310.00" y="343.00" width="34.00" height="32.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<image x="317.63" y="349.34" width="18.73" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzgzNTk8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTEzIiBkPSJNIDIwMzQgNDI1MCAKUSAxNTQ3IDQyNTAgMTMwMSAzNzcwIApRIDEwNTYgMzI5MSAxMDU2IDIzMjggClEgMTA1NiAxMzY5IDEzMDEgODg5IApRIDE1NDcgNDA5IDIwMzQgNDA5IApRIDI1MjUgNDA5IDI3NzAgODg5IApRIDMwMTYgMTM2OSAzMDE2IDIzMjggClEgMzAxNiAzMjkxIDI3NzAgMzc3MCAKUSAyNTI1IDQyNTAgMjAzNCA0MjUwIAp6Ck0gMjAzNCA0NzUwIApRIDI4MTkgNDc1MCAzMjMzIDQxMjkgClEgMzY0NyAzNTA5IDM2NDcgMjMyOCAKUSAzNjQ3IDExNTAgMzIzMyA1MjkgClEgMjgxOSAtOTEgMjAzNCAtOTEgClEgMTI1MCAtOTEgODM2IDUyOSAKUSA0MjIgMTE1MCA0MjIgMjMyOCAKUSA0MjIgMzUwOSA4MzYgNDEyOSAKUSAxMjUwIDQ3NTAgMjAzNCA0NzUwIAp6CiIgdHJhbnNmb3JtPSJzY2FsZSgwLjAxNTYyNSkiLz4KICAgIDwvZGVmcz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtT2JsaXF1ZS00NSIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMCAwLjAxNTYyNSkiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTMiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYzLjQ3NjU2MiAtMTQuOTg0MzI2KSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo=" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzgzNTk8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTEzIiBkPSJNIDIwMzQgNDI1MCAKUSAxNTQ3IDQyNTAgMTMwMSAzNzcwIApRIDEwNTYgMzI5MSAxMDU2IDIzMjggClEgMTA1NiAxMzY5IDEzMDEgODg5IApRIDE1NDcgNDA5IDIwMzQgNDA5IApRIDI1MjUgNDA5IDI3NzAgODg5IApRIDMwMTYgMTM2OSAzMDE2IDIzMjggClEgMzAxNiAzMjkxIDI3NzAgMzc3MCAKUSAyNTI1IDQyNTAgMjAzNCA0MjUwIAp6Ck0gMjAzNCA0NzUwIApRIDI4MTkgNDc1MCAzMjMzIDQxMjkgClEgMzY0NyAzNTA5IDM2NDcgMjMyOCAKUSAzNjQ3IDExNTAgMzIzMyA1MjkgClEgMjgxOSAtOTEgMjAzNCAtOTEgClEgMTI1MCAtOTEgODM2IDUyOSAKUSA0MjIgMTE1MCA0MjIgMjMyOCAKUSA0MjIgMzUwOSA4MzYgNDEyOSAKUSAxMjUwIDQ3NTAgMjAzNCA0NzUwIAp6CiIgdHJhbnNmb3JtPSJzY2FsZSgwLjAxNTYyNSkiLz4KICAgIDwvZGVmcz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtT2JsaXF1ZS00NSIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMCAwLjAxNTYyNSkiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTMiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYzLjQ3NjU2MiAtMTQuOTg0MzI2KSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo="/>
+<rect x="347.00" y="343.00" width="34.00" height="32.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<image x="354.63" y="349.34" width="18.73" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42NDQ2ODQ8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIDAuMDE1NjI1KSIvPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy0xNCIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoNjMuNDc2NTYyIC0xNC45ODQzMjYpIHNjYWxlKDAuNykiLz4KICAgPC9nPgogIDwvZz4KIDwvZz4KPC9zdmc+Cg==" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42NDQ2ODQ8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIDAuMDE1NjI1KSIvPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy0xNCIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoNjMuNDc2NTYyIC0xNC45ODQzMjYpIHNjYWxlKDAuNykiLz4KICAgPC9nPgogIDwvZz4KIDwvZz4KPC9zdmc+Cg=="/>
+<rect x="505.00" y="343.00" width="34.00" height="32.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<image x="512.63" y="349.34" width="18.73" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MTExMTI8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE1IiBkPSJNIDEyMjggNTMxIApMIDM0MzEgNTMxIApMIDM0MzEgMCAKTCA0NjkgMCAKTCA0NjkgNTMxIApRIDgyOCA5MDMgMTQ0OCAxNTI5IApRIDIwNjkgMjE1NiAyMjI4IDIzMzggClEgMjUzMSAyNjc4IDI2NTEgMjkxNCAKUSAyNzcyIDMxNTAgMjc3MiAzMzc4IApRIDI3NzIgMzc1MCAyNTExIDM5ODQgClEgMjI1MCA0MjE5IDE4MzEgNDIxOSAKUSAxNTM0IDQyMTkgMTIwNCA0MTE2IApRIDg3NSA0MDEzIDUwMCAzODAzIApMIDUwMCA0NDQxIApRIDg4MSA0NTk0IDEyMTIgNDY3MiAKUSAxNTQ0IDQ3NTAgMTgxOSA0NzUwIApRIDI1NDQgNDc1MCAyOTc1IDQzODcgClEgMzQwNiA0MDI1IDM0MDYgMzQxOSAKUSAzNDA2IDMxMzEgMzI5OCAyODczIApRIDMxOTEgMjYxNiAyOTA2IDIyNjYgClEgMjgyOCAyMTc1IDI0MDkgMTc0MiAKUSAxOTkxIDEzMDkgMTIyOCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIDAuMDE1NjI1KSIvPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy0xNSIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoNjMuNDc2NTYyIC0xNC45ODQzMjYpIHNjYWxlKDAuNykiLz4KICAgPC9nPgogIDwvZz4KIDwvZz4KPC9zdmc+Cg==" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MTExMTI8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE1IiBkPSJNIDEyMjggNTMxIApMIDM0MzEgNTMxIApMIDM0MzEgMCAKTCA0NjkgMCAKTCA0NjkgNTMxIApRIDgyOCA5MDMgMTQ0OCAxNTI5IApRIDIwNjkgMjE1NiAyMjI4IDIzMzggClEgMjUzMSAyNjc4IDI2NTEgMjkxNCAKUSAyNzcyIDMxNTAgMjc3MiAzMzc4IApRIDI3NzIgMzc1MCAyNTExIDM5ODQgClEgMjI1MCA0MjE5IDE4MzEgNDIxOSAKUSAxNTM0IDQyMTkgMTIwNCA0MTE2IApRIDg3NSA0MDEzIDUwMCAzODAzIApMIDUwMCA0NDQxIApRIDg4MSA0NTk0IDEyMTIgNDY3MiAKUSAxNTQ0IDQ3NTAgMTgxOSA0NzUwIApRIDI1NDQgNDc1MCAyOTc1IDQzODcgClEgMzQwNiA0MDI1IDM0MDYgMzQxOSAKUSAzNDA2IDMxMzEgMzI5OCAyODczIApRIDMxOTEgMjYxNiAyOTA2IDIyNjYgClEgMjgyOCAyMTc1IDI0MDkgMTc0MiAKUSAxOTkxIDEzMDkgMTIyOCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIDAuMDE1NjI1KSIvPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy0xNSIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoNjMuNDc2NTYyIC0xNC45ODQzMjYpIHNjYWxlKDAuNykiLz4KICAgPC9nPgogIDwvZz4KIDwvZz4KPC9zdmc+Cg=="/>
+<text x="65.00" y="432.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">C  decode</text>
+<rect x="174.00" y="411.00" width="34.00" height="32.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="191.00" y="432.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">c</text>
+<rect x="310.00" y="411.00" width="34.00" height="32.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<image x="318.31" y="417.34" width="17.39" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjAzMnB0IiBoZWlnaHQ9IjIwLjRwdCIgdmlld0JveD0iMCAwIDIyLjAzMiAyMC40IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZlcnNpb249IjEuMSI+CiA8bWV0YWRhdGE+CiAgPHJkZjpSREYgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpjYz0iaHR0cDovL2NyZWF0aXZlY29tbW9ucy5vcmcvbnMjIiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPgogICA8Y2M6V29yaz4KICAgIDxkYzp0eXBlIHJkZjpyZXNvdXJjZT0iaHR0cDovL3B1cmwub3JnL2RjL2RjbWl0eXBlL1N0aWxsSW1hZ2UiLz4KICAgIDxkYzpkYXRlPjIwMjYtMDktMTVUMDA6MDI6MjUuNjQ5Mjg0PC9kYzpkYXRlPgogICAgPGRjOmZvcm1hdD5pbWFnZS9zdmcreG1sPC9kYzpmb3JtYXQ+CiAgICA8ZGM6Y3JlYXRvcj4KICAgICA8Y2M6QWdlbnQ+CiAgICAgIDxkYzp0aXRsZT5NYXRwbG90bGliIHYzLjExLjIsIGh0dHBzOi8vbWF0cGxvdGxpYi5vcmcvPC9kYzp0aXRsZT4KICAgICA8L2NjOkFnZW50PgogICAgPC9kYzpjcmVhdG9yPgogICA8L2NjOldvcms+CiAgPC9yZGY6UkRGPgogPC9tZXRhZGF0YT4KIDxkZWZzPgogIDxzdHlsZSB0eXBlPSJ0ZXh0L2NzcyI+KntzdHJva2UtbGluZWpvaW46IHJvdW5kOyBzdHJva2UtbGluZWNhcDogYnV0dH08L3N0eWxlPgogPC9kZWZzPgogPGcgaWQ9ImZpZ3VyZV8xIj4KICA8ZyBpZD0icGF0Y2hfMSI+CiAgIDxwYXRoIGQ9Ik0gMCAyMC40IApMIDE4LjM2IDIwLjQgCkwgMTguMzYgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGNfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjMjg3ZTc4IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0NTkgMTguNzYxMjA0KSBzY2FsZSgwLjE3IC0wLjE3KSI+CiAgICA8ZGVmcz4KICAgICA8cGF0aCBpZD0iRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2IiBkPSJNIDM0MzEgMzM2NiAKTCAzMzE2IDI3OTcgClEgMzEwOSAyOTQ3IDI4NzYgMzAyMiAKUSAyNjQ0IDMwOTcgMjM5NCAzMDk3IApRIDIxMTkgMzA5NyAxODcwIDMwMDAgClEgMTYyMiAyOTAzIDE0NTMgMjcyNSAKUSAxMTg0IDI0NTMgMTAzNyAyMDg3IApRIDg5MSAxNzIyIDg5MSAxMzMxIApRIDg5MSA4NTkgMTEyNyA2MjggClEgMTM2MyAzOTcgMTg0NCAzOTcgClEgMjA4MSAzOTcgMjM0OCA0NjkgClEgMjYxNiA1NDEgMjkwNiA2ODQgCkwgMjc5NyAxMTYgClEgMjU0NyAxMyAyMjgzIC0zOSAKUSAyMDE5IC05MSAxNzQxIC05MSAKUSAxMDQ0IC05MSA2NjkgMjU3IApRIDI5NCA2MDYgMjk0IDEyNTMgClEgMjk0IDE3OTcgNDg5IDIyNTUgClEgNjg0IDI3MTMgMTA2OSAzMDc4IApRIDEzMzEgMzMyOCAxNjg0IDM0NTYgClEgMjAzOCAzNTg0IDI0NTYgMzU4NCAKUSAyNzAwIDM1ODQgMjk0MCAzNTI5IApRIDMxODEgMzQ3NSAzNDMxIDMzNjYgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTE0IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg1NC45ODA0NjkgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjAzMnB0IiBoZWlnaHQ9IjIwLjRwdCIgdmlld0JveD0iMCAwIDIyLjAzMiAyMC40IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZlcnNpb249IjEuMSI+CiA8bWV0YWRhdGE+CiAgPHJkZjpSREYgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpjYz0iaHR0cDovL2NyZWF0aXZlY29tbW9ucy5vcmcvbnMjIiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPgogICA8Y2M6V29yaz4KICAgIDxkYzp0eXBlIHJkZjpyZXNvdXJjZT0iaHR0cDovL3B1cmwub3JnL2RjL2RjbWl0eXBlL1N0aWxsSW1hZ2UiLz4KICAgIDxkYzpkYXRlPjIwMjYtMDktMTVUMDA6MDI6MjUuNjQ5Mjg0PC9kYzpkYXRlPgogICAgPGRjOmZvcm1hdD5pbWFnZS9zdmcreG1sPC9kYzpmb3JtYXQ+CiAgICA8ZGM6Y3JlYXRvcj4KICAgICA8Y2M6QWdlbnQ+CiAgICAgIDxkYzp0aXRsZT5NYXRwbG90bGliIHYzLjExLjIsIGh0dHBzOi8vbWF0cGxvdGxpYi5vcmcvPC9kYzp0aXRsZT4KICAgICA8L2NjOkFnZW50PgogICAgPC9kYzpjcmVhdG9yPgogICA8L2NjOldvcms+CiAgPC9yZGY6UkRGPgogPC9tZXRhZGF0YT4KIDxkZWZzPgogIDxzdHlsZSB0eXBlPSJ0ZXh0L2NzcyI+KntzdHJva2UtbGluZWpvaW46IHJvdW5kOyBzdHJva2UtbGluZWNhcDogYnV0dH08L3N0eWxlPgogPC9kZWZzPgogPGcgaWQ9ImZpZ3VyZV8xIj4KICA8ZyBpZD0icGF0Y2hfMSI+CiAgIDxwYXRoIGQ9Ik0gMCAyMC40IApMIDE4LjM2IDIwLjQgCkwgMTguMzYgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGNfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjMjg3ZTc4IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0NTkgMTguNzYxMjA0KSBzY2FsZSgwLjE3IC0wLjE3KSI+CiAgICA8ZGVmcz4KICAgICA8cGF0aCBpZD0iRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2IiBkPSJNIDM0MzEgMzM2NiAKTCAzMzE2IDI3OTcgClEgMzEwOSAyOTQ3IDI4NzYgMzAyMiAKUSAyNjQ0IDMwOTcgMjM5NCAzMDk3IApRIDIxMTkgMzA5NyAxODcwIDMwMDAgClEgMTYyMiAyOTAzIDE0NTMgMjcyNSAKUSAxMTg0IDI0NTMgMTAzNyAyMDg3IApRIDg5MSAxNzIyIDg5MSAxMzMxIApRIDg5MSA4NTkgMTEyNyA2MjggClEgMTM2MyAzOTcgMTg0NCAzOTcgClEgMjA4MSAzOTcgMjM0OCA0NjkgClEgMjYxNiA1NDEgMjkwNiA2ODQgCkwgMjc5NyAxMTYgClEgMjU0NyAxMyAyMjgzIC0zOSAKUSAyMDE5IC05MSAxNzQxIC05MSAKUSAxMDQ0IC05MSA2NjkgMjU3IApRIDI5NCA2MDYgMjk0IDEyNTMgClEgMjk0IDE3OTcgNDg5IDIyNTUgClEgNjg0IDI3MTMgMTA2OSAzMDc4IApRIDEzMzEgMzMyOCAxNjg0IDM0NTYgClEgMjAzOCAzNTg0IDI0NTYgMzU4NCAKUSAyNzAwIDM1ODQgMjk0MCAzNTI5IApRIDMxODEgMzQ3NSAzNDMxIDMzNjYgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTE0IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg1NC45ODA0NjkgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K"/>
+<rect x="505.00" y="411.00" width="34.00" height="32.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<image x="513.31" y="417.34" width="17.39" height="19.32" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjAzMnB0IiBoZWlnaHQ9IjIwLjRwdCIgdmlld0JveD0iMCAwIDIyLjAzMiAyMC40IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZlcnNpb249IjEuMSI+CiA8bWV0YWRhdGE+CiAgPHJkZjpSREYgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpjYz0iaHR0cDovL2NyZWF0aXZlY29tbW9ucy5vcmcvbnMjIiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPgogICA8Y2M6V29yaz4KICAgIDxkYzp0eXBlIHJkZjpyZXNvdXJjZT0iaHR0cDovL3B1cmwub3JnL2RjL2RjbWl0eXBlL1N0aWxsSW1hZ2UiLz4KICAgIDxkYzpkYXRlPjIwMjYtMDktMTVUMDA6MDI6MjUuNjIwMTAwPC9kYzpkYXRlPgogICAgPGRjOmZvcm1hdD5pbWFnZS9zdmcreG1sPC9kYzpmb3JtYXQ+CiAgICA8ZGM6Y3JlYXRvcj4KICAgICA8Y2M6QWdlbnQ+CiAgICAgIDxkYzp0aXRsZT5NYXRwbG90bGliIHYzLjExLjIsIGh0dHBzOi8vbWF0cGxvdGxpYi5vcmcvPC9kYzp0aXRsZT4KICAgICA8L2NjOkFnZW50PgogICAgPC9kYzpjcmVhdG9yPgogICA8L2NjOldvcms+CiAgPC9yZGY6UkRGPgogPC9tZXRhZGF0YT4KIDxkZWZzPgogIDxzdHlsZSB0eXBlPSJ0ZXh0L2NzcyI+KntzdHJva2UtbGluZWpvaW46IHJvdW5kOyBzdHJva2UtbGluZWNhcDogYnV0dH08L3N0eWxlPgogPC9kZWZzPgogPGcgaWQ9ImZpZ3VyZV8xIj4KICA8ZyBpZD0icGF0Y2hfMSI+CiAgIDxwYXRoIGQ9Ik0gMCAyMC40IApMIDE4LjM2IDIwLjQgCkwgMTguMzYgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGNfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjMjg3ZTc4IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0NTkgMTguNzYxMjA0KSBzY2FsZSgwLjE3IC0wLjE3KSI+CiAgICA8ZGVmcz4KICAgICA8cGF0aCBpZD0iRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2IiBkPSJNIDM0MzEgMzM2NiAKTCAzMzE2IDI3OTcgClEgMzEwOSAyOTQ3IDI4NzYgMzAyMiAKUSAyNjQ0IDMwOTcgMjM5NCAzMDk3IApRIDIxMTkgMzA5NyAxODcwIDMwMDAgClEgMTYyMiAyOTAzIDE0NTMgMjcyNSAKUSAxMTg0IDI0NTMgMTAzNyAyMDg3IApRIDg5MSAxNzIyIDg5MSAxMzMxIApRIDg5MSA4NTkgMTEyNyA2MjggClEgMTM2MyAzOTcgMTg0NCAzOTcgClEgMjA4MSAzOTcgMjM0OCA0NjkgClEgMjYxNiA1NDEgMjkwNiA2ODQgCkwgMjc5NyAxMTYgClEgMjU0NyAxMyAyMjgzIC0zOSAKUSAyMDE5IC05MSAxNzQxIC05MSAKUSAxMDQ0IC05MSA2NjkgMjU3IApRIDI5NCA2MDYgMjk0IDEyNTMgClEgMjk0IDE3OTcgNDg5IDIyNTUgClEgNjg0IDI3MTMgMTA2OSAzMDc4IApRIDEzMzEgMzMyOCAxNjg0IDM0NTYgClEgMjAzOCAzNTg0IDI0NTYgMzU4NCAKUSAyNzAwIDM1ODQgMjk0MCAzNTI5IApRIDMxODEgMzQ3NSAzNDMxIDMzNjYgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE1IiBkPSJNIDEyMjggNTMxIApMIDM0MzEgNTMxIApMIDM0MzEgMCAKTCA0NjkgMCAKTCA0NjkgNTMxIApRIDgyOCA5MDMgMTQ0OCAxNTI5IApRIDIwNjkgMjE1NiAyMjI4IDIzMzggClEgMjUzMSAyNjc4IDI2NTEgMjkxNCAKUSAyNzcyIDMxNTAgMjc3MiAzMzc4IApRIDI3NzIgMzc1MCAyNTExIDM5ODQgClEgMjI1MCA0MjE5IDE4MzEgNDIxOSAKUSAxNTM0IDQyMTkgMTIwNCA0MTE2IApRIDg3NSA0MDEzIDUwMCAzODAzIApMIDUwMCA0NDQxIApRIDg4MSA0NTk0IDEyMTIgNDY3MiAKUSAxNTQ0IDQ3NTAgMTgxOSA0NzUwIApRIDI1NDQgNDc1MCAyOTc1IDQzODcgClEgMzQwNiA0MDI1IDM0MDYgMzQxOSAKUSAzNDA2IDMxMzEgMzI5OCAyODczIApRIDMxOTEgMjYxNiAyOTA2IDIyNjYgClEgMjgyOCAyMTc1IDI0MDkgMTc0MiAKUSAxOTkxIDEzMDkgMTIyOCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTE1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg1NC45ODA0NjkgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjAzMnB0IiBoZWlnaHQ9IjIwLjRwdCIgdmlld0JveD0iMCAwIDIyLjAzMiAyMC40IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZlcnNpb249IjEuMSI+CiA8bWV0YWRhdGE+CiAgPHJkZjpSREYgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpjYz0iaHR0cDovL2NyZWF0aXZlY29tbW9ucy5vcmcvbnMjIiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPgogICA8Y2M6V29yaz4KICAgIDxkYzp0eXBlIHJkZjpyZXNvdXJjZT0iaHR0cDovL3B1cmwub3JnL2RjL2RjbWl0eXBlL1N0aWxsSW1hZ2UiLz4KICAgIDxkYzpkYXRlPjIwMjYtMDktMTVUMDA6MDI6MjUuNjIwMTAwPC9kYzpkYXRlPgogICAgPGRjOmZvcm1hdD5pbWFnZS9zdmcreG1sPC9kYzpmb3JtYXQ+CiAgICA8ZGM6Y3JlYXRvcj4KICAgICA8Y2M6QWdlbnQ+CiAgICAgIDxkYzp0aXRsZT5NYXRwbG90bGliIHYzLjExLjIsIGh0dHBzOi8vbWF0cGxvdGxpYi5vcmcvPC9kYzp0aXRsZT4KICAgICA8L2NjOkFnZW50PgogICAgPC9kYzpjcmVhdG9yPgogICA8L2NjOldvcms+CiAgPC9yZGY6UkRGPgogPC9tZXRhZGF0YT4KIDxkZWZzPgogIDxzdHlsZSB0eXBlPSJ0ZXh0L2NzcyI+KntzdHJva2UtbGluZWpvaW46IHJvdW5kOyBzdHJva2UtbGluZWNhcDogYnV0dH08L3N0eWxlPgogPC9kZWZzPgogPGcgaWQ9ImZpZ3VyZV8xIj4KICA8ZyBpZD0icGF0Y2hfMSI+CiAgIDxwYXRoIGQ9Ik0gMCAyMC40IApMIDE4LjM2IDIwLjQgCkwgMTguMzYgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGNfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjMjg3ZTc4IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0NTkgMTguNzYxMjA0KSBzY2FsZSgwLjE3IC0wLjE3KSI+CiAgICA8ZGVmcz4KICAgICA8cGF0aCBpZD0iRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2IiBkPSJNIDM0MzEgMzM2NiAKTCAzMzE2IDI3OTcgClEgMzEwOSAyOTQ3IDI4NzYgMzAyMiAKUSAyNjQ0IDMwOTcgMjM5NCAzMDk3IApRIDIxMTkgMzA5NyAxODcwIDMwMDAgClEgMTYyMiAyOTAzIDE0NTMgMjcyNSAKUSAxMTg0IDI0NTMgMTAzNyAyMDg3IApRIDg5MSAxNzIyIDg5MSAxMzMxIApRIDg5MSA4NTkgMTEyNyA2MjggClEgMTM2MyAzOTcgMTg0NCAzOTcgClEgMjA4MSAzOTcgMjM0OCA0NjkgClEgMjYxNiA1NDEgMjkwNiA2ODQgCkwgMjc5NyAxMTYgClEgMjU0NyAxMyAyMjgzIC0zOSAKUSAyMDE5IC05MSAxNzQxIC05MSAKUSAxMDQ0IC05MSA2NjkgMjU3IApRIDI5NCA2MDYgMjk0IDEyNTMgClEgMjk0IDE3OTcgNDg5IDIyNTUgClEgNjg0IDI3MTMgMTA2OSAzMDc4IApRIDEzMzEgMzMyOCAxNjg0IDM0NTYgClEgMjAzOCAzNTg0IDI0NTYgMzU4NCAKUSAyNzAwIDM1ODQgMjk0MCAzNTI5IApRIDMxODEgMzQ3NSAzNDMxIDMzNjYgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE1IiBkPSJNIDEyMjggNTMxIApMIDM0MzEgNTMxIApMIDM0MzEgMCAKTCA0NjkgMCAKTCA0NjkgNTMxIApRIDgyOCA5MDMgMTQ0OCAxNTI5IApRIDIwNjkgMjE1NiAyMjI4IDIzMzggClEgMjUzMSAyNjc4IDI2NTEgMjkxNCAKUSAyNzcyIDMxNTAgMjc3MiAzMzc4IApRIDI3NzIgMzc1MCAyNTExIDM5ODQgClEgMjI1MCA0MjE5IDE4MzEgNDIxOSAKUSAxNTM0IDQyMTkgMTIwNCA0MTE2IApRIDg3NSA0MDEzIDUwMCAzODAzIApMIDUwMCA0NDQxIApRIDg4MSA0NTk0IDEyMTIgNDY3MiAKUSAxNTQ0IDQ3NTAgMTgxOSA0NzUwIApRIDI1NDQgNDc1MCAyOTc1IDQzODcgClEgMzQwNiA0MDI1IDM0MDYgMzQxOSAKUSAzNDA2IDMxMzEgMzI5OCAyODczIApRIDMxOTEgMjYxNiAyOTA2IDIyNjYgClEgMjgyOCAyMTc1IDI0MDkgMTc0MiAKUSAxOTkxIDEzMDkgMTIyOCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTE1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg1NC45ODA0NjkgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K"/>
+<rect x="298.00" y="255.00" width="140.00" height="211.00" fill="none" stroke="#4566a9" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="73.00" y="503.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">保留 running 的进度，再使用剩余 token budget</text>
+<rect x="707.00" y="177.00" width="885.00" height="354.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
+<text x="725.00" y="205.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">B  /  PACK + ADDRESS</text>
+<text x="733.00" y="250.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="start">input_ids</text>
+<rect x="860.00" y="229.00" width="66.00" height="42.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<image x="880.08" y="236.20" width="25.83" height="27.60" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjQ2NTI8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTMiIGQ9Ik0gMjAzNCA0MjUwIApRIDE1NDcgNDI1MCAxMzAxIDM3NzAgClEgMTA1NiAzMjkxIDEwNTYgMjMyOCAKUSAxMDU2IDEzNjkgMTMwMSA4ODkgClEgMTU0NyA0MDkgMjAzNCA0MDkgClEgMjUyNSA0MDkgMjc3MCA4ODkgClEgMzAxNiAxMzY5IDMwMTYgMjMyOCAKUSAzMDE2IDMyOTEgMjc3MCAzNzcwIApRIDI1MjUgNDI1MCAyMDM0IDQyNTAgCnoKTSAyMDM0IDQ3NTAgClEgMjgxOSA0NzUwIDMyMzMgNDEyOSAKUSAzNjQ3IDM1MDkgMzY0NyAyMzI4IApRIDM2NDcgMTE1MCAzMjMzIDUyOSAKUSAyODE5IC05MSAyMDM0IC05MSAKUSAxMjUwIC05MSA4MzYgNTI5IApRIDQyMiAxMTUwIDQyMiAyMzI4IApRIDQyMiAzNTA5IDgzNiA0MTI5IApRIDEyNTAgNDc1MCAyMDM0IDQ3NTAgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ0Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTEzIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg2MS4yNzkyOTcgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjQ2NTI8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTMiIGQ9Ik0gMjAzNCA0MjUwIApRIDE1NDcgNDI1MCAxMzAxIDM3NzAgClEgMTA1NiAzMjkxIDEwNTYgMjMyOCAKUSAxMDU2IDEzNjkgMTMwMSA4ODkgClEgMTU0NyA0MDkgMjAzNCA0MDkgClEgMjUyNSA0MDkgMjc3MCA4ODkgClEgMzAxNiAxMzY5IDMwMTYgMjMyOCAKUSAzMDE2IDMyOTEgMjc3MCAzNzcwIApRIDI1MjUgNDI1MCAyMDM0IDQyNTAgCnoKTSAyMDM0IDQ3NTAgClEgMjgxOSA0NzUwIDMyMzMgNDEyOSAKUSAzNjQ3IDM1MDkgMzY0NyAyMzI4IApRIDM2NDcgMTE1MCAzMjMzIDUyOSAKUSAyODE5IC05MSAyMDM0IC05MSAKUSAxMjUwIC05MSA4MzYgNTI5IApRIDQyMiAxMTUwIDQyMiAyMzI4IApRIDQyMiAzNTA5IDgzNiA0MTI5IApRIDEyNTAgNDc1MCAyMDM0IDQ3NTAgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ0Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTEzIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg2MS4yNzkyOTcgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K"/>
+<rect x="932.00" y="229.00" width="66.00" height="42.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<image x="952.08" y="236.20" width="25.83" height="27.60" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjkzNjc8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTQiIGQ9Ik0gNzk0IDUzMSAKTCAxODI1IDUzMSAKTCAxODI1IDQwOTEgCkwgNzAzIDM4NjYgCkwgNzAzIDQ0NDEgCkwgMTgxOSA0NjY2IApMIDI0NTAgNDY2NiAKTCAyNDUwIDUzMSAKTCAzNDgxIDUzMSAKTCAzNDgxIDAgCkwgNzk0IDAgCkwgNzk0IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo=" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MjkzNjc8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTQiIGQ9Ik0gNzk0IDUzMSAKTCAxODI1IDUzMSAKTCAxODI1IDQwOTEgCkwgNzAzIDM4NjYgCkwgNzAzIDQ0NDEgCkwgMTgxOSA0NjY2IApMIDI0NTAgNDY2NiAKTCAyNDUwIDUzMSAKTCAzNDgxIDUzMSAKTCAzNDgxIDAgCkwgNzk0IDAgCkwgNzk0IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo="/>
+<rect x="1004.00" y="229.00" width="66.00" height="42.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<image x="1024.08" y="236.20" width="25.83" height="27.60" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzM2Njg8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTUiIGQ9Ik0gMTIyOCA1MzEgCkwgMzQzMSA1MzEgCkwgMzQzMSAwIApMIDQ2OSAwIApMIDQ2OSA1MzEgClEgODI4IDkwMyAxNDQ4IDE1MjkgClEgMjA2OSAyMTU2IDIyMjggMjMzOCAKUSAyNTMxIDI2NzggMjY1MSAyOTE0IApRIDI3NzIgMzE1MCAyNzcyIDMzNzggClEgMjc3MiAzNzUwIDI1MTEgMzk4NCAKUSAyMjUwIDQyMTkgMTgzMSA0MjE5IApRIDE1MzQgNDIxOSAxMjA0IDQxMTYgClEgODc1IDQwMTMgNTAwIDM4MDMgCkwgNTAwIDQ0NDEgClEgODgxIDQ1OTQgMTIxMiA0NjcyIApRIDE1NDQgNDc1MCAxODE5IDQ3NTAgClEgMjU0NCA0NzUwIDI5NzUgNDM4NyAKUSAzNDA2IDQwMjUgMzQwNiAzNDE5IApRIDM0MDYgMzEzMSAzMjk4IDI4NzMgClEgMzE5MSAyNjE2IDI5MDYgMjI2NiAKUSAyODI4IDIxNzUgMjQwOSAxNzQyIApRIDE5OTEgMTMwOSAxMjI4IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTUiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo=" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjkxMzNwdCIgaGVpZ2h0PSIyMC40cHQiIHZpZXdCb3g9IjAgMCAyMi45MTMzIDIwLjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzM2Njg8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQgCkwgMTkuMDk0NCAyMC40IApMIDE5LjA5NDQgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGFfMiQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjNDU2NmE5IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0OTY0NSAxOC43NjEyMDQpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDQiIGQ9Ik0gMzQzOCAxOTk3IApMIDMwNDcgMCAKTCAyNDcyIDAgCkwgMjU3OCA1MzEgClEgMjMyNSAyMTkgMjAwMSA2NCAKUSAxNjc4IC05MSAxMjgxIC05MSAKUSA4MzQgLTkxIDU0OCAxODIgClEgMjYzIDQ1NiAyNjMgODg0IApRIDI2MyAxNDk3IDc1MiAxODUzIApRIDEyNDEgMjIwOSAyMTAwIDIyMDkgCkwgMjkwMCAyMjA5IApMIDI5MzEgMjM2MyAKUSAyOTM4IDIzODggMjk0MSAyNDE3IApRIDI5NDQgMjQ0NyAyOTQ0IDI1MDkgClEgMjk0NCAyNzg4IDI3MTcgMjk0MiAKUSAyNDkxIDMwOTcgMjA4MSAzMDk3IApRIDE4MDAgMzA5NyAxNTA0IDMwMjUgClEgMTIwOSAyOTUzIDg5NyAyODA5IApMIDk5NyAzMzQxIApRIDEzMjIgMzQ2MyAxNjMzIDM1MjMgClEgMTk0NCAzNTg0IDIyMzQgMzU4NCAKUSAyODUzIDM1ODQgMzE3NiAzMzE1IApRIDM1MDAgMzA0NyAzNTAwIDI1MzQgClEgMzUwMCAyNDMxIDM0ODQgMjI5MiAKUSAzNDY5IDIxNTMgMzQzOCAxOTk3IAp6Ck0gMjgxNiAxNzU5IApMIDIyNDEgMTc1OSAKUSAxNTM0IDE3NTkgMTE5NSAxNTcwIApRIDg1NiAxMzgxIDg1NiA5ODQgClEgODU2IDcwOSAxMDI5IDU1MyAKUSAxMjAzIDM5NyAxNTA5IDM5NyAKUSAxOTc4IDM5NyAyMzI4IDczMyAKUSAyNjc4IDEwNjkgMjc5MSAxNjMxIApMIDI4MTYgMTc1OSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICAgPHBhdGggaWQ9IkRlamFWdVNhbnMtMTUiIGQ9Ik0gMTIyOCA1MzEgCkwgMzQzMSA1MzEgCkwgMzQzMSAwIApMIDQ2OSAwIApMIDQ2OSA1MzEgClEgODI4IDkwMyAxNDQ4IDE1MjkgClEgMjA2OSAyMTU2IDIyMjggMjMzOCAKUSAyNTMxIDI2NzggMjY1MSAyOTE0IApRIDI3NzIgMzE1MCAyNzcyIDMzNzggClEgMjc3MiAzNzUwIDI1MTEgMzk4NCAKUSAyMjUwIDQyMTkgMTgzMSA0MjE5IApRIDE1MzQgNDIxOSAxMjA0IDQxMTYgClEgODc1IDQwMTMgNTAwIDM4MDMgCkwgNTAwIDQ0NDEgClEgODgxIDQ1OTQgMTIxMiA0NjcyIApRIDE1NDQgNDc1MCAxODE5IDQ3NTAgClEgMjU0NCA0NzUwIDI5NzUgNDM4NyAKUSAzNDA2IDQwMjUgMzQwNiAzNDE5IApRIDM0MDYgMzEzMSAzMjk4IDI4NzMgClEgMzE5MSAyNjE2IDI5MDYgMjI2NiAKUSAyODI4IDIxNzUgMjQwOSAxNzQyIApRIDE5OTEgMTMwOSAxMjI4IDUzMSAKegoiIHRyYW5zZm9ybT0ic2NhbGUoMC4wMTU2MjUpIi8+CiAgICA8L2RlZnM+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLU9ibGlxdWUtNDQiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTUiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYxLjI3OTI5NyAtMTQuOTk5OTUxKSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo="/>
+<rect x="1076.00" y="229.00" width="66.00" height="42.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<image x="1095.62" y="236.20" width="26.76" height="27.60" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzgzNTk8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTEzIiBkPSJNIDIwMzQgNDI1MCAKUSAxNTQ3IDQyNTAgMTMwMSAzNzcwIApRIDEwNTYgMzI5MSAxMDU2IDIzMjggClEgMTA1NiAxMzY5IDEzMDEgODg5IApRIDE1NDcgNDA5IDIwMzQgNDA5IApRIDI1MjUgNDA5IDI3NzAgODg5IApRIDMwMTYgMTM2OSAzMDE2IDIzMjggClEgMzAxNiAzMjkxIDI3NzAgMzc3MCAKUSAyNTI1IDQyNTAgMjAzNCA0MjUwIAp6Ck0gMjAzNCA0NzUwIApRIDI4MTkgNDc1MCAzMjMzIDQxMjkgClEgMzY0NyAzNTA5IDM2NDcgMjMyOCAKUSAzNjQ3IDExNTAgMzIzMyA1MjkgClEgMjgxOSAtOTEgMjAzNCAtOTEgClEgMTI1MCAtOTEgODM2IDUyOSAKUSA0MjIgMTE1MCA0MjIgMjMyOCAKUSA0MjIgMzUwOSA4MzYgNDEyOSAKUSAxMjUwIDQ3NTAgMjAzNCA0NzUwIAp6CiIgdHJhbnNmb3JtPSJzY2FsZSgwLjAxNTYyNSkiLz4KICAgIDwvZGVmcz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtT2JsaXF1ZS00NSIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMCAwLjAxNTYyNSkiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTMiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYzLjQ3NjU2MiAtMTQuOTg0MzI2KSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo=" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42MzgzNTk8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMCQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTEzIiBkPSJNIDIwMzQgNDI1MCAKUSAxNTQ3IDQyNTAgMTMwMSAzNzcwIApRIDEwNTYgMzI5MSAxMDU2IDIzMjggClEgMTA1NiAxMzY5IDEzMDEgODg5IApRIDE1NDcgNDA5IDIwMzQgNDA5IApRIDI1MjUgNDA5IDI3NzAgODg5IApRIDMwMTYgMTM2OSAzMDE2IDIzMjggClEgMzAxNiAzMjkxIDI3NzAgMzc3MCAKUSAyNTI1IDQyNTAgMjAzNCA0MjUwIAp6Ck0gMjAzNCA0NzUwIApRIDI4MTkgNDc1MCAzMjMzIDQxMjkgClEgMzY0NyAzNTA5IDM2NDcgMjMyOCAKUSAzNjQ3IDExNTAgMzIzMyA1MjkgClEgMjgxOSAtOTEgMjAzNCAtOTEgClEgMTI1MCAtOTEgODM2IDUyOSAKUSA0MjIgMTE1MCA0MjIgMjMyOCAKUSA0MjIgMzUwOSA4MzYgNDEyOSAKUSAxMjUwIDQ3NTAgMjAzNCA0NzUwIAp6CiIgdHJhbnNmb3JtPSJzY2FsZSgwLjAxNTYyNSkiLz4KICAgIDwvZGVmcz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtT2JsaXF1ZS00NSIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMCAwLjAxNTYyNSkiLz4KICAgIDx1c2UgeGxpbms6aHJlZj0iI0RlamFWdVNhbnMtMTMiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDYzLjQ3NjU2MiAtMTQuOTg0MzI2KSBzY2FsZSgwLjcpIi8+CiAgIDwvZz4KICA8L2c+CiA8L2c+Cjwvc3ZnPgo="/>
+<rect x="1148.00" y="229.00" width="66.00" height="42.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<image x="1167.62" y="236.20" width="26.76" height="27.60" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42NDQ2ODQ8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIDAuMDE1NjI1KSIvPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy0xNCIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoNjMuNDc2NTYyIC0xNC45ODQzMjYpIHNjYWxlKDAuNykiLz4KICAgPC9nPgogIDwvZz4KIDwvZz4KPC9zdmc+Cg==" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIzLjc5NDZwdCIgaGVpZ2h0PSIyMC40NTI4cHQiIHZpZXdCb3g9IjAgMCAyMy43OTQ2IDIwLjQ1MjgiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmVyc2lvbj0iMS4xIj4KIDxtZXRhZGF0YT4KICA8cmRmOlJERiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOmNjPSJodHRwOi8vY3JlYXRpdmVjb21tb25zLm9yZy9ucyMiIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgIDxjYzpXb3JrPgogICAgPGRjOnR5cGUgcmRmOnJlc291cmNlPSJodHRwOi8vcHVybC5vcmcvZGMvZGNtaXR5cGUvU3RpbGxJbWFnZSIvPgogICAgPGRjOmRhdGU+MjAyNi0wOS0xNVQwMDowMjoyNS42NDQ2ODQ8L2RjOmRhdGU+CiAgICA8ZGM6Zm9ybWF0PmltYWdlL3N2Zyt4bWw8L2RjOmZvcm1hdD4KICAgIDxkYzpjcmVhdG9yPgogICAgIDxjYzpBZ2VudD4KICAgICAgPGRjOnRpdGxlPk1hdHBsb3RsaWIgdjMuMTEuMiwgaHR0cHM6Ly9tYXRwbG90bGliLm9yZy88L2RjOnRpdGxlPgogICAgIDwvY2M6QWdlbnQ+CiAgICA8L2RjOmNyZWF0b3I+CiAgIDwvY2M6V29yaz4KICA8L3JkZjpSREY+CiA8L21ldGFkYXRhPgogPGRlZnM+CiAgPHN0eWxlIHR5cGU9InRleHQvY3NzIj4qe3N0cm9rZS1saW5lam9pbjogcm91bmQ7IHN0cm9rZS1saW5lY2FwOiBidXR0fTwvc3R5bGU+CiA8L2RlZnM+CiA8ZyBpZD0iZmlndXJlXzEiPgogIDxnIGlkPSJwYXRjaF8xIj4KICAgPHBhdGggZD0iTSAwIDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDIwLjQ1Mjc4MSAKTCAxOS44Mjg4IDAgCkwgMCAwIApMIDAgMjAuNDUyNzgxIAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGJfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjODA2MmFhIiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA1MzUzOCAxOC44MDg0OTYpIHNjYWxlKDAuMTcgLTAuMTcpIj4KICAgIDxkZWZzPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLU9ibGlxdWUtNDUiIGQ9Ik0gMzE2OSAyMTM4IApRIDMxNjkgMjU5MSAyOTYxIDI4NDcgClEgMjc1MyAzMTAzIDIzODggMzEwMyAKUSAyMTIyIDMxMDMgMTg4OSAyOTczIApRIDE2NTYgMjg0NCAxNDg0IDI1OTcgClEgMTMwMyAyMzM4IDExOTggMTk5NSAKUSAxMDk0IDE2NTMgMTA5NCAxMzEzIApRIDEwOTQgODgxIDEyOTggNjM2IApRIDE1MDMgMzkxIDE4NjMgMzkxIApRIDIxMzQgMzkxIDIzNjUgNTE3IApRIDI1OTcgNjQ0IDI3NzIgODkxIApRIDI5NTAgMTE0NyAzMDU5IDE0ODcgClEgMzE2OSAxODI4IDMxNjkgMjEzOCAKegpNIDEzODEgMjk2OSAKUSAxNTk0IDMyNTYgMTkxNCAzNDIwIApRIDIyMzQgMzU4NCAyNTg0IDM1ODQgClEgMzEyMiAzNTg0IDM0MzkgMzIyMSAKUSAzNzU2IDI4NTkgMzc1NiAyMjQxIApRIDM3NTYgMTczNCAzNTcwIDEyNTkgClEgMzM4NCA3ODQgMzA0MSA0MTYgClEgMjgxNiAxNzIgMjUyMiA0MCAKUSAyMjI4IC05MSAxOTA2IC05MSAKUSAxNTY2IC05MSAxMzE2IDY1IApRIDEwNjYgMjIyIDkwOSA1MzEgCkwgODA2IDAgCkwgMjMxIDAgCkwgMTE3OCA0ODYzIApMIDE3NTMgNDg2MyAKTCAxMzgxIDI5NjkgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ1IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwIDAuMDE1NjI1KSIvPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy0xNCIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoNjMuNDc2NTYyIC0xNC45ODQzMjYpIHNjYWxlKDAuNykiLz4KICAgPC9nPgogIDwvZz4KIDwvZz4KPC9zdmc+Cg=="/>
+<rect x="1220.00" y="229.00" width="66.00" height="42.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<image x="1240.58" y="236.20" width="24.84" height="27.60" preserveAspectRatio="none" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjAzMnB0IiBoZWlnaHQ9IjIwLjRwdCIgdmlld0JveD0iMCAwIDIyLjAzMiAyMC40IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZlcnNpb249IjEuMSI+CiA8bWV0YWRhdGE+CiAgPHJkZjpSREYgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpjYz0iaHR0cDovL2NyZWF0aXZlY29tbW9ucy5vcmcvbnMjIiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPgogICA8Y2M6V29yaz4KICAgIDxkYzp0eXBlIHJkZjpyZXNvdXJjZT0iaHR0cDovL3B1cmwub3JnL2RjL2RjbWl0eXBlL1N0aWxsSW1hZ2UiLz4KICAgIDxkYzpkYXRlPjIwMjYtMDktMTVUMDA6MDI6MjUuNjQ5Mjg0PC9kYzpkYXRlPgogICAgPGRjOmZvcm1hdD5pbWFnZS9zdmcreG1sPC9kYzpmb3JtYXQ+CiAgICA8ZGM6Y3JlYXRvcj4KICAgICA8Y2M6QWdlbnQ+CiAgICAgIDxkYzp0aXRsZT5NYXRwbG90bGliIHYzLjExLjIsIGh0dHBzOi8vbWF0cGxvdGxpYi5vcmcvPC9kYzp0aXRsZT4KICAgICA8L2NjOkFnZW50PgogICAgPC9kYzpjcmVhdG9yPgogICA8L2NjOldvcms+CiAgPC9yZGY6UkRGPgogPC9tZXRhZGF0YT4KIDxkZWZzPgogIDxzdHlsZSB0eXBlPSJ0ZXh0L2NzcyI+KntzdHJva2UtbGluZWpvaW46IHJvdW5kOyBzdHJva2UtbGluZWNhcDogYnV0dH08L3N0eWxlPgogPC9kZWZzPgogPGcgaWQ9ImZpZ3VyZV8xIj4KICA8ZyBpZD0icGF0Y2hfMSI+CiAgIDxwYXRoIGQ9Ik0gMCAyMC40IApMIDE4LjM2IDIwLjQgCkwgMTguMzYgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGNfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjMjg3ZTc4IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0NTkgMTguNzYxMjA0KSBzY2FsZSgwLjE3IC0wLjE3KSI+CiAgICA8ZGVmcz4KICAgICA8cGF0aCBpZD0iRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2IiBkPSJNIDM0MzEgMzM2NiAKTCAzMzE2IDI3OTcgClEgMzEwOSAyOTQ3IDI4NzYgMzAyMiAKUSAyNjQ0IDMwOTcgMjM5NCAzMDk3IApRIDIxMTkgMzA5NyAxODcwIDMwMDAgClEgMTYyMiAyOTAzIDE0NTMgMjcyNSAKUSAxMTg0IDI0NTMgMTAzNyAyMDg3IApRIDg5MSAxNzIyIDg5MSAxMzMxIApRIDg5MSA4NTkgMTEyNyA2MjggClEgMTM2MyAzOTcgMTg0NCAzOTcgClEgMjA4MSAzOTcgMjM0OCA0NjkgClEgMjYxNiA1NDEgMjkwNiA2ODQgCkwgMjc5NyAxMTYgClEgMjU0NyAxMyAyMjgzIC0zOSAKUSAyMDE5IC05MSAxNzQxIC05MSAKUSAxMDQ0IC05MSA2NjkgMjU3IApRIDI5NCA2MDYgMjk0IDEyNTMgClEgMjk0IDE3OTcgNDg5IDIyNTUgClEgNjg0IDI3MTMgMTA2OSAzMDc4IApRIDEzMzEgMzMyOCAxNjg0IDM0NTYgClEgMjAzOCAzNTg0IDI0NTYgMzU4NCAKUSAyNzAwIDM1ODQgMjk0MCAzNTI5IApRIDMxODEgMzQ3NSAzNDMxIDMzNjYgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTE0IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg1NC45ODA0NjkgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K" xlink:href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIKICAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KPHN2ZyB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgd2lkdGg9IjIyLjAzMnB0IiBoZWlnaHQ9IjIwLjRwdCIgdmlld0JveD0iMCAwIDIyLjAzMiAyMC40IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZlcnNpb249IjEuMSI+CiA8bWV0YWRhdGE+CiAgPHJkZjpSREYgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpjYz0iaHR0cDovL2NyZWF0aXZlY29tbW9ucy5vcmcvbnMjIiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPgogICA8Y2M6V29yaz4KICAgIDxkYzp0eXBlIHJkZjpyZXNvdXJjZT0iaHR0cDovL3B1cmwub3JnL2RjL2RjbWl0eXBlL1N0aWxsSW1hZ2UiLz4KICAgIDxkYzpkYXRlPjIwMjYtMDktMTVUMDA6MDI6MjUuNjQ5Mjg0PC9kYzpkYXRlPgogICAgPGRjOmZvcm1hdD5pbWFnZS9zdmcreG1sPC9kYzpmb3JtYXQ+CiAgICA8ZGM6Y3JlYXRvcj4KICAgICA8Y2M6QWdlbnQ+CiAgICAgIDxkYzp0aXRsZT5NYXRwbG90bGliIHYzLjExLjIsIGh0dHBzOi8vbWF0cGxvdGxpYi5vcmcvPC9kYzp0aXRsZT4KICAgICA8L2NjOkFnZW50PgogICAgPC9kYzpjcmVhdG9yPgogICA8L2NjOldvcms+CiAgPC9yZGY6UkRGPgogPC9tZXRhZGF0YT4KIDxkZWZzPgogIDxzdHlsZSB0eXBlPSJ0ZXh0L2NzcyI+KntzdHJva2UtbGluZWpvaW46IHJvdW5kOyBzdHJva2UtbGluZWNhcDogYnV0dH08L3N0eWxlPgogPC9kZWZzPgogPGcgaWQ9ImZpZ3VyZV8xIj4KICA8ZyBpZD0icGF0Y2hfMSI+CiAgIDxwYXRoIGQ9Ik0gMCAyMC40IApMIDE4LjM2IDIwLjQgCkwgMTguMzYgMCAKTCAwIDAgCkwgMCAyMC40IAp6CiIgc3R5bGU9ImZpbGw6IG5vbmUiLz4KICA8L2c+CiAgPGcgaWQ9InRleHRfMSI+CiAgIDwhLS0gJGNfMSQgLS0+CiAgIDxnIHN0eWxlPSJmaWxsOiAjMjg3ZTc4IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgwLjA0NTkgMTguNzYxMjA0KSBzY2FsZSgwLjE3IC0wLjE3KSI+CiAgICA8ZGVmcz4KICAgICA8cGF0aCBpZD0iRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2IiBkPSJNIDM0MzEgMzM2NiAKTCAzMzE2IDI3OTcgClEgMzEwOSAyOTQ3IDI4NzYgMzAyMiAKUSAyNjQ0IDMwOTcgMjM5NCAzMDk3IApRIDIxMTkgMzA5NyAxODcwIDMwMDAgClEgMTYyMiAyOTAzIDE0NTMgMjcyNSAKUSAxMTg0IDI0NTMgMTAzNyAyMDg3IApRIDg5MSAxNzIyIDg5MSAxMzMxIApRIDg5MSA4NTkgMTEyNyA2MjggClEgMTM2MyAzOTcgMTg0NCAzOTcgClEgMjA4MSAzOTcgMjM0OCA0NjkgClEgMjYxNiA1NDEgMjkwNiA2ODQgCkwgMjc5NyAxMTYgClEgMjU0NyAxMyAyMjgzIC0zOSAKUSAyMDE5IC05MSAxNzQxIC05MSAKUSAxMDQ0IC05MSA2NjkgMjU3IApRIDI5NCA2MDYgMjk0IDEyNTMgClEgMjk0IDE3OTcgNDg5IDIyNTUgClEgNjg0IDI3MTMgMTA2OSAzMDc4IApRIDEzMzEgMzMyOCAxNjg0IDM0NTYgClEgMjAzOCAzNTg0IDI0NTYgMzU4NCAKUSAyNzAwIDM1ODQgMjk0MCAzNTI5IApRIDMxODEgMzQ3NSAzNDMxIDMzNjYgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgIDxwYXRoIGlkPSJEZWphVnVTYW5zLTE0IiBkPSJNIDc5NCA1MzEgCkwgMTgyNSA1MzEgCkwgMTgyNSA0MDkxIApMIDcwMyAzODY2IApMIDcwMyA0NDQxIApMIDE4MTkgNDY2NiAKTCAyNDUwIDQ2NjYgCkwgMjQ1MCA1MzEgCkwgMzQ4MSA1MzEgCkwgMzQ4MSAwIApMIDc5NCAwIApMIDc5NCA1MzEgCnoKIiB0cmFuc2Zvcm09InNjYWxlKDAuMDE1NjI1KSIvPgogICAgPC9kZWZzPgogICAgPHVzZSB4bGluazpocmVmPSIjRGVqYVZ1U2Fucy1PYmxpcXVlLTQ2Ii8+CiAgICA8dXNlIHhsaW5rOmhyZWY9IiNEZWphVnVTYW5zLTE0IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSg1NC45ODA0NjkgLTE0Ljk5OTk1MSkgc2NhbGUoMC43KSIvPgogICA8L2c+CiAgPC9nPgogPC9nPgo8L3N2Zz4K"/>
+<polyline points="860.00,288.00 860.00,295.00 1064.00,295.00 1064.00,288.00" fill="none" stroke="#4566a9" stroke-width="1.1" stroke-linejoin="round"/>
+<text x="962.00" y="313.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">sequence A</text>
+<polyline points="1076.00,288.00 1076.00,295.00 1208.00,295.00 1208.00,288.00" fill="none" stroke="#8062aa" stroke-width="1.1" stroke-linejoin="round"/>
+<text x="1142.00" y="313.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">B</text>
+<polyline points="1220.00,288.00 1220.00,295.00 1286.00,295.00 1286.00,288.00" fill="none" stroke="#287e78" stroke-width="1.1" stroke-linejoin="round"/>
+<text x="1253.00" y="313.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">C</text>
+<text x="1350.00" y="249.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">[T] int64</text>
+<text x="733.00" y="372.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="start">cu_seqlens_q</text>
+<text x="944.00" y="377.32" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#4566a9" text-anchor="start">[ 0, 3, 5, 6 ]</text>
+<text x="1350.00" y="375.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">[B+1] int32</text>
+<text x="733.00" y="420.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#287e78" text-anchor="start">slot_mapping</text>
+<text x="944.00" y="422.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#287e78" text-anchor="start">[ 112, 113, 114, 32, 33, 145 ]</text>
+<text x="1350.00" y="422.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">[T] int32</text>
+<text x="733.00" y="470.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="start">state_slots</text>
+<text x="944.00" y="475.32" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#8062aa" text-anchor="start">[ 4, 1, 7 ]</text>
+<text x="1350.00" y="473.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">[B] int64</text>
+<polyline points="444.00,320.00 690.00,320.00 690.00,249.00 702.00,249.00" fill="none" stroke="#4566a9" stroke-width="2" stroke-linejoin="round"/>
+<polyline points="693.00,253.00 702.00,249.00 693.00,245.00" fill="none" stroke="#4566a9" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="568.00" y="306.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">pack</text>
+<text x="49.00" y="586.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">C  /  EXECUTE → COMMIT → NEXT STEP</text>
+<rect x="102.00" y="667.00" width="105.00" height="90.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<polyline points="123.00,667.00 123.00,757.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="144.00,667.00 144.00,757.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="165.00,667.00 165.00,757.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="186.00,667.00 186.00,757.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="102.00,682.00 207.00,682.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="102.00,697.00 207.00,697.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="102.00,712.00 207.00,712.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="102.00,727.00 207.00,727.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="102.00,742.00 207.00,742.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<text x="154.50" y="784.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">Embedding</text>
+<text x="154.50" y="806.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="middle">[T,d]</text>
+<rect x="314.00" y="677.00" width="212.00" height="68.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="420.00" y="719.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#8062aa" text-anchor="middle">Hybrid model</text>
+<polyline points="212.00,711.83 309.28,711.33" fill="none" stroke="#4566a9" stroke-width="2" stroke-linejoin="round"/>
+<polyline points="300.30,715.38 309.28,711.33 300.26,707.38" fill="none" stroke="#4566a9" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="331.00" y="786.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">prefill / mixed → eager</text>
+<text x="331.00" y="812.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">pure decode → exact graph</text>
+<rect x="649.00" y="677.00" width="226.00" height="68.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="762.00" y="718.03" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#4566a9" text-anchor="middle">Select output rows</text>
+<polyline points="530.72,711.00 644.25,711.00" fill="none" stroke="#8062aa" stroke-width="2" stroke-linejoin="round"/>
+<polyline points="635.25,715.00 644.25,711.00 635.25,707.00" fill="none" stroke="#8062aa" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="651.00" y="782.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">prefill：各段最后一行</text>
+<text x="651.00" y="808.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">decode：保留全部行</text>
+<rect x="974.00" y="669.00" width="114.00" height="84.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<polyline points="990.29,669.00 990.29,753.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="1006.57,669.00 1006.57,753.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="1022.86,669.00 1022.86,753.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="1039.14,669.00 1039.14,753.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="1055.43,669.00 1055.43,753.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="1071.71,669.00 1071.71,753.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="974.00,697.00 1088.00,697.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="974.00,725.00 1088.00,725.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<text x="1031.00" y="780.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">LM head</text>
+<text x="1031.00" y="802.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="middle">[B,Vocab]</text>
+<polyline points="879.75,711.00 969.00,711.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="960.00,715.00 969.00,711.00 960.00,707.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1164.00" y="678.00" width="137.00" height="66.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1232.50" y="718.77" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="21" fill="#4566a9" text-anchor="middle">Sampler</text>
+<polyline points="1093.00,711.00 1159.56,711.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="1150.56,715.00 1159.56,711.00 1150.56,707.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1393.00" y="665.00" width="191.00" height="96.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="1488.50" y="707.24" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#287e78" text-anchor="middle">Postprocess</text>
+<text x="1488.50" y="732.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#287e78" text-anchor="middle">commit &amp; release</text>
+<polyline points="1305.44,711.42 1388.58,712.42" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="1379.53,716.31 1388.58,712.42 1379.63,708.31" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="906.00,516.00 906.00,600.00 155.00,600.00 155.00,657.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="151.00,648.00 155.00,657.00 159.00,648.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="473.00" y="632.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">positions 保留真实位置；物理寻址由 slot_mapping 决定</text>
+<rect x="303.00" y="861.00" width="234.00" height="42.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="420.00" y="887.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">GDN load / save slots</text>
+<polyline points="530.72,711.00 565.00,711.00 565.00,840.00 420.00,840.00 420.00,859.96" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="416.00,850.96 420.00,859.96 424.00,850.96" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1488.00,766.00 1488.00,925.00 44.00,925.00 44.00,159.00 428.00,159.00 428.00,250.00" fill="none" stroke="#287e78" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="424.00,241.00 428.00,250.00 432.00,241.00" fill="none" stroke="#287e78" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="945.00" y="897.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#287e78" text-anchor="start">hash_blocks → settle → append token</text>
+<text x="1135.00" y="920.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="start">下一轮先 poll 异步传输</text>
+<polyline points="48.00,1216.00 1592.00,1216.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="1238.00" width="10.00" height="10.00" fill="#4566a9" stroke="#4566a9" stroke-width="1.5"/>
+<text x="66.00" y="1244.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">token / control</text>
+<rect x="290.00" y="1238.00" width="10.00" height="10.00" fill="#8062aa" stroke="#8062aa" stroke-width="1.5"/>
+<text x="308.00" y="1244.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">compute</text>
+<rect x="510.00" y="1238.00" width="10.00" height="10.00" fill="#287e78" stroke="#287e78" stroke-width="1.5"/>
+<text x="528.00" y="1244.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">persistent state</text>
+<rect x="790.00" y="1238.00" width="10.00" height="10.00" fill="#b77836" stroke="#b77836" stroke-width="1.5"/>
+<text x="808.00" y="1244.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">transfer / conditional</text>
+<text x="48.00" y="1272.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">SOURCE  engine/model_runner.py · engine/scheduler.py · layers/embed_head.py  |  示例不含 speculative draft；未结束 chunk 的采样结果不提交</text>
+<rect x="48.00" y="940.00" width="1544.00" height="250.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
+<text x="66.00" y="971.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">D  /  ONE ENGINE STEP · Scheduler.schedule → ModelRunner.run → postprocess 的固定顺序</text>
+<rect x="72.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="157.00" y="1031.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">poll 传输</text>
+<text x="157.00" y="1053.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">swap D2H/H2D</text>
+<text x="157.00" y="1069.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">host capture / restore</text>
+<ellipse cx="76.00" cy="996.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="76.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">1</text>
+<rect x="264.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="349.00" y="1031.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">FIFO restore</text>
+<text x="349.00" y="1053.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">只启动队首一个</text>
+<text x="349.00" y="1069.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">预留 headroom</text>
+<ellipse cx="268.00" cy="996.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="268.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">2</text>
+<polyline points="244.00,1044.00 261.00,1044.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="252.00,1048.00 261.00,1044.00 252.00,1040.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="456.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="541.00" y="1023.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">decode 优先</text>
+<text x="541.00" y="1045.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">can_append 不足：在途</text>
+<text x="541.00" y="1061.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">换出够则让位，否则</text>
+<text x="541.00" y="1078.32" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">抢占队尾</text>
+<ellipse cx="460.00" cy="996.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="460.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">3</text>
+<polyline points="436.00,1044.00 453.00,1044.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="444.00,1048.00 453.00,1044.00 444.00,1040.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="648.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="733.00" y="1031.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">chunked prefill</text>
+<text x="733.00" y="1053.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">can_allocate → clamp</text>
+<text x="733.00" y="1069.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ chunk_limit</text>
+<ellipse cx="652.00" cy="996.00" rx="12.00" ry="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
+<text x="652.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">4</text>
+<polyline points="628.00,1044.00 645.00,1044.00" fill="none" stroke="#4566a9" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="636.00,1048.00 645.00,1044.00 636.00,1040.00" fill="none" stroke="#4566a9" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="840.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="925.00" y="1031.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">gdn.reserve</text>
+<text x="925.00" y="1053.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">晚于全部 allocate</text>
+<text x="925.00" y="1069.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">hash preview</text>
+<ellipse cx="844.00" cy="996.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="844.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">5</text>
+<polyline points="820.00,1044.00 837.00,1044.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="828.00,1048.00 837.00,1044.00 828.00,1040.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1032.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="1117.00" y="1031.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">run</text>
+<text x="1117.00" y="1053.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">load ckpt → forward</text>
+<text x="1117.00" y="1069.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ save ckpt → sample</text>
+<ellipse cx="1036.00" cy="996.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="1036.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">6</text>
+<polyline points="1012.00,1044.00 1029.00,1044.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="1020.00,1048.00 1029.00,1044.00 1020.00,1040.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1224.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="1309.00" y="1031.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#287e78" text-anchor="middle">postprocess</text>
+<text x="1309.00" y="1053.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">hash_blocks → settle</text>
+<text x="1309.00" y="1069.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ host capture</text>
+<ellipse cx="1228.00" cy="996.00" rx="12.00" ry="12.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
+<text x="1228.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">7</text>
+<polyline points="1204.00,1044.00 1221.00,1044.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="1212.00,1048.00 1221.00,1044.00 1212.00,1040.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1416.00" y="996.00" width="170.00" height="96.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="1501.00" y="1031.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#287e78" text-anchor="middle">推进边界</text>
+<text x="1501.00" y="1053.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">num_cached_tokens</text>
+<text x="1501.00" y="1069.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ append / finish</text>
+<ellipse cx="1420.00" cy="996.00" rx="12.00" ry="12.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
+<text x="1420.00" y="1001.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">8</text>
+<polyline points="1396.00,1044.00 1413.00,1044.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="1404.00,1048.00 1413.00,1044.00 1404.00,1040.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="72.00" y="1127.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">reserve 必须晚于 allocate：命中的 checkpoint 在 allocate 里已 pin，之后淘汰才不会选中本步要载入的那份；reserve 失败只是本步不写 checkpoint。</text>
+<text x="72.00" y="1149.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">settle 在 hash_blocks 之后、num_cached_tokens 推进之前：发布用的身份是本步刚注册块的链式 hash；未写完 chunk 的采样结果不提交。</text>
+<text x="72.00" y="1171.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">hybrid_swap 队列非空时 waiting 中无 block_table 的新请求不接纳；只允许本步首个 prefill 分块，checkpoint 对齐截断后本步不再排第二段。</text>
 </svg>

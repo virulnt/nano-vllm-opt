@@ -119,9 +119,9 @@ class ModelRunner:
     def _hybrid_state_slot_ids(self, seqs: list[Sequence]) -> "list[int] | None":
         """绑定本批的 GDN active slot（host 编号），并把命中的前缀检查点载入新建的 slot。
 
-        载入必须发生在本次前向之前，且只对本次新建（``slot_ids_for_with_new`` 已清零）
-        的 slot 生效：已在跑的请求 slot 里是它自己一路算过来的历史，覆盖它等于把
-        序列的状态回拨到别的前缀。
+        载入必须发生在本次前向之前，且只对本次新建的 slot 生效：已在跑的请求 slot 里是它
+        自己一路算过来的历史，覆盖它等于把序列的状态回拨到别的前缀。命中请求的新 slot
+        会被 ``load_into`` 整片覆盖，因此分配时跳过清零。
         """
         pool = getattr(self, "hybrid_state_pool", None)
         if pool is None:
@@ -132,13 +132,14 @@ class ModelRunner:
         # 每层再用 GPU 检测就要付出 `.item()` 同步。
         if len(set(sequence_ids)) != len(sequence_ids):
             raise RuntimeError(f"同一批次出现重复请求 id：{sequence_ids}")
-        slots, newly_allocated = pool.slot_ids_for_with_new(sequence_ids)
+        restored_ids = {seq.seq_id for seq in seqs if seq.gdn.load_slot != -1}
+        if restored_ids and self.hybrid_state_checkpoints is None:
+            raise RuntimeError(f"seq {sorted(restored_ids)} 命中 GDN 检查点，但本 worker 没有检查点池")
+        slots, newly_allocated = pool.slot_ids_for_with_new(sequence_ids, overwritten_ids=restored_ids)
         for seq, is_new in zip(seqs, newly_allocated, strict=True):
             checkpoint_slot = seq.gdn.load_slot
             if checkpoint_slot == -1:
                 continue
-            if self.hybrid_state_checkpoints is None:
-                raise RuntimeError(f"seq {seq.seq_id} 命中 GDN 检查点，但本 worker 没有检查点池")
             if not is_new:
                 raise RuntimeError(f"seq {seq.seq_id} 已持有 GDN state slot，不能再载入前缀检查点")
             self.hybrid_state_checkpoints.load_into(pool, seq.seq_id, checkpoint_slot)

@@ -346,7 +346,9 @@ class Scheduler:
         num_prefill_seqs = 0
 
         # ---- decode 优先：保证 running 序列本步一定前进 ----
-        decoded = []
+        # 本步调度或让位给在途 swap-out 的 running 序列，按弹出顺序放回队头。
+        kept = []
+        reserved_swap_release = 0
         while (
             self.running
             and len(scheduled_seqs) < self.max_num_seqs
@@ -356,13 +358,24 @@ class Scheduler:
             while not self.block_manager.can_append(seq):
                 self._update_pressure_state()
                 if self.kv_pressure_critical and self.eviction is not None:
-                    # ``decoded`` 已从 running 暂时弹出，但仍是 active request；全局
+                    # ``kept`` 已从 running 暂时弹出，但仍是 active request；全局
                     # reclaim 必须把它们也纳入候选，不能让队列遍历位置改变 victim 集合。
-                    freed = self.eviction.reclaim_one_page([*decoded, *self.running, seq])
+                    freed = self.eviction.reclaim_one_page([*kept, *self.running, seq])
                     if freed > 0:
                         self.stats.preemptions_avoided += 1
                         self._update_pressure_state()
                         continue
+                # swap-out 只在 D2H 完成后的 poll 里归还块，本步 can_append 不会因此变真。
+                # 已在途的换出足够覆盖本序列时就让它等一步，而不是继续抢占下一个受害者
+                # （默认单 checkpoint 下第二次抢占只能退回 recompute）。只用在途换出单独
+                # 覆盖完整需求，不借当前空闲块：同一步的其他序列仍可能在本步把它们用掉。
+                demand = self.block_manager.append_demand(seq)
+                if demand <= self._swap_out_release_estimate() - reserved_swap_release:
+                    reserved_swap_release += demand
+                    self.stats.swap_release_waits += 1
+                    kept.append(seq)
+                    seq = None
+                    break
                 if self.running:
                     self.preempt(self.running.pop())
                 else:
@@ -377,9 +390,9 @@ class Scheduler:
             self.block_manager.may_append(seq)
             num_batched_tokens += seq.num_scheduled_tokens
             scheduled_seqs.append(seq)
-            decoded.append(seq)
-        # 成功调度的 decode 序列放回 running 头部，保持 FIFO 与在跑状态
-        self.running.extendleft(reversed(decoded))
+            kept.append(seq)
+        # 成功调度与让位的 decode 序列放回 running 头部，保持 FIFO 与在跑状态
+        self.running.extendleft(reversed(kept))
 
         # ---- 用剩余 budget 排 prefill（chunked）：不早退，与 decode 同批 ----
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
@@ -719,6 +732,10 @@ class Scheduler:
         """请求在本步前向之外离场：无条件归还它占住的检查点槽位。"""
         if self.gdn is not None:
             self.gdn.drop(seq)
+
+    def _swap_out_release_estimate(self) -> int:
+        """在途 swap-out 完成后预计回到空闲池的 KV 块数。"""
+        return sum(self.block_manager.swap_release_estimate(seq) for seq in self.swapping_out)
 
     def preempt(self, seq: Sequence):
         """按显式配置走 recompute baseline 或完整 hybrid-state swap。"""

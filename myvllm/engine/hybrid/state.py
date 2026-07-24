@@ -1,6 +1,7 @@
 """Qwen3.5 GDN state layout 与 sequence slot 管理。"""
 
 from collections import deque
+from collections.abc import Container
 
 import torch
 
@@ -115,8 +116,18 @@ class HybridStatePool:
         """当前可用 active slot 数。"""
         return len(self._free_slots)
 
-    def slot_ids_for_with_new(self, sequence_ids: list[int]) -> tuple[list[int], tuple[bool, ...]]:
-        """取得 slot 编号，并标记本次新分配项。"""
+    def slot_ids_for_with_new(
+        self,
+        sequence_ids: list[int],
+        overwritten_ids: Container[int] = frozenset(),
+    ) -> tuple[list[int], tuple[bool, ...]]:
+        """取得 slot 编号，并标记本次新分配项。
+
+        Args:
+            sequence_ids: 本批请求 id。
+            overwritten_ids: 调用方保证在任何前向读取前整片覆盖其 slot 的请求；它们新分配的
+                slot 跳过清零。
+        """
         slots = []
         newly_allocated = []
 
@@ -124,17 +135,23 @@ class HybridStatePool:
             slot = self._sequence_to_slot.get(sequence_id)
             is_new = slot is None
             if slot is None:
-                if not self._free_slots:
-                    raise RuntimeError(f"GDN state pool 容量 {self.capacity} 已满；请降低 max_num_seqs 或结束现有请求")
-                slot = self._free_slots.popleft()
-                self.conv_states[:, slot].zero_()
-                self.recurrent_states[:, slot].zero_()
-                self._sequence_to_slot[sequence_id] = slot
+                slot = self._bind_new_slot(sequence_id, zero=sequence_id not in overwritten_ids)
 
             slots.append(slot)
             newly_allocated.append(is_new)
 
         return slots, tuple(newly_allocated)
+
+    def _bind_new_slot(self, sequence_id: int, *, zero: bool) -> int:
+        if not self._free_slots:
+            raise RuntimeError(f"GDN state pool 容量 {self.capacity} 已满；请降低 max_num_seqs 或结束现有请求")
+        slot = self._free_slots.popleft()
+        # 从零开始的请求依赖零初值；整片覆盖的 restore 不读它，清零只是多一次 memset。
+        if zero:
+            self.conv_states[:, slot].zero_()
+            self.recurrent_states[:, slot].zero_()
+        self._sequence_to_slot[sequence_id] = slot
+        return slot
 
     def slots_for_with_new(self, sequence_ids: list[int]) -> tuple[torch.Tensor, tuple[bool, ...]]:
         """返回 slot Tensor，并标记本次新分配项。"""
@@ -161,11 +178,14 @@ class HybridStatePool:
         return slot
 
     def reserve_slot(self, sequence_id: int) -> int:
-        """为 restore 预留并清零 active slot。"""
+        """为 restore 预留 active slot，不清零。
+
+        调用方必须在任何前向读取前整片覆盖该 slot；失败或取消时只能归还 slot，不能把它交给
+        前向。旧内容仍可能被上一持有者的 kernel 访问，覆盖写入需排在 compute stream 之后。
+        """
         if sequence_id in self._sequence_to_slot:
             raise RuntimeError(f"seq {sequence_id} 已拥有 GDN state slot，不能重复 reserve")
-        slots, _ = self.slot_ids_for_with_new([sequence_id])
-        return slots[0]
+        return self._bind_new_slot(sequence_id, zero=False)
 
     def release_slot(self, sequence_id: int, expected_slot: int) -> None:
         """按 sequence/slot 身份释放，拒绝 stale release。"""

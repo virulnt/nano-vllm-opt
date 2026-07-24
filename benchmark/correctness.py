@@ -13,10 +13,13 @@ worker 里：worker 只负责跑一遍、回填真实 Config 与机制计数，�
   teacher-forced 门禁在 `tests/engine/kv_cache/e2e/test_gdn_decode_core_quality.py`）；
   **producer 融合轴**（`baseline`↔`producer_only`、`core_only`↔`core_producer`）融合尾声直接
   从 FP32 累加器量化，未融合路径先落一个 BF16 中间张量再量化，舍入本就不同
-  （`.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §Commit 4-5）。两条轴都
+  （`.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §Commit 4-5）。core=cuda 时
+  GDN decode 的 Gated RMSNorm 已在 core epilogue 内完成，其后恒为独立 per-token 量化，
+  producer 开关不改变这一段；`core_only`↔`core_producer` 的差异只来自 prefill 的 GDN 尾声
+  与 attention / MLP 的 producer，不能归因到 GDN decode 输出侧融合。两条轴都
   记录首处差异而不设逐 token 门禁；门禁改为「融合到底有没有接上」——producer 按模型自报的
-  `producer_fusion_capability` 判定，core 按回填的 `gdn_decode_core_backend` 与臂定义一致，
-  而不是回声配置开关。数值本身由 kernel 级对拍守。
+  `producer_fusion_capability` 判定，core 按回填的 `gdn_decode_core_backend` 与模型各层的
+  `gdn_decode_norm_in_core` 同时与臂定义一致（配置一致性，不是 kernel 执行证明）。数值本身由 kernel 级对拍守。
   `core_producer` 就是三张主表共用的最终 FP8 stack（`benchmark/config.py::_FUSION_ON`），
   它能跑通本身也是本 case 的结论之一。
 - `prefix_host`：host 检查点层必须真的发生 capture 与 restore（计数器 > 0），且
@@ -255,6 +258,14 @@ def evaluate_fusion(cells: dict[str, dict]) -> dict:
             failures.append(
                 f"{arm} 的 producer 融合接线与配置不符：期望 {wanted}，实际 {actual}；"
                 "把开关当能力上报会让一整行消融变成同一条路径"
+            )
+        # 路径配置一致性检查：gdn_decode_norm_in_core 由各层 decode_core_backend 推出，不证明
+        # GatedNorm 变体 kernel 真的执行过；那一点由调用路径回归测试或 kernel trace 守。
+        in_core = bool(capability.get("gdn_decode_norm_in_core"))
+        if in_core != (wanted_core == "cuda"):
+            failures.append(
+                f"{arm} 的 GDN decode Gated RMSNorm 位置与臂定义不符：core={wanted_core!r}，"
+                f"gdn_decode_norm_in_core={in_core}"
             )
 
     for left, right in FUSION_TOLERANCE_PAIRS:

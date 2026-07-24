@@ -46,6 +46,9 @@ class Sequence:
         self.status = SequenceStatus.WAITING
         self.swap_generation = 0
         self.swap_num_blocks = 0
+        # 本 generation checkpoint 的链式 hash，由 block manager 首次 plan 时惰性填充；
+        # 换出期间 token 历史冻结，plan / allocate / publish 与 restore 重试共用一份。
+        self.swap_chain_hashes: list[int] | None = None
         # 这条外部请求的逻辑访问时刻，构造后不可变。它不表示 engine 内部的重试、
         # 抢占或恢复时刻：若在 preempt 里刷新，系统越忙 → 抢占越多 → 块看起来越
         # 「新」→ 越不易被淘汰，等于把 scheduler pressure 混进 cache reuse 模型。
@@ -127,6 +130,7 @@ class Sequence:
         if not self.block_table:
             raise RuntimeError("hybrid swap 需要非空 source block table")
         self.swap_num_blocks = len(self.block_table)
+        self.swap_chain_hashes = None
         self.swap_generation += 1
         return self.swap_generation
 
