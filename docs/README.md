@@ -54,11 +54,11 @@ GDN 公式中 `qn/kn` 表示 L2-normalized query/key，`S_decay` 表示衰减后
 
 ![ARC 算法与分配器生命周期](figures/07-arc-prefix-cache.svg)
 
-[PNG 版本](figures/07-arc-prefix-cache.png)。图中 `T1/T2` 是 free cached 块，`T1_active/T2_active` 记录在用块的待兑现归属，`B1/B2` 只保存 content hash。命中 free 前缀块后进入 `T2_active`，释放回池时才进入 `T2`；ghost 命中需要重新计算 KV。
+[PNG 版本](figures/07-arc-prefix-cache.png)。图中 `T1/T2` 是 free cached 块，`T1_active/T2_active` 记录在用块的待兑现归属，`B1/B2` 只保存 content hash。前缀命中（无论块在 free pool 还是仍被其他请求持有）都进入 `T2_active`，释放回池时才进入 `T2`；ghost 命中需要重新计算 KV。
 
-`c` 是物理块容量，`p=target_t1` 初始为 0。B1 命中增大 p，B2 命中减小 p，学习率按源码做整数除法，并在删除命中 ghost 前计算。替换时 `n1=|T1|+|T1_active|`；active 参与判断但不能被选作 victim。T2 表示复用归属，其 victim 仍按 last_accessed 选择，并非 LFU 计数排序。
+`c` 是物理块容量，`p=target_t1` 初始为 0。B1 命中增大 p，B2 命中减小 p，学习率按源码做整数除法，在删除命中 ghost 和本次替换之前计算；替换使用调整后的 p。替换时 `n1=|T1|+|T1_active|`；active 参与判断但不能被选作 victim。T2 表示复用归属，其 victim 仍按 last_accessed 选择，并非 LFU 计数排序。
 
-此图对应 `myvllm/engine/kv/prefix_cache.py` 的 allocator ARC 适配，不等同于直接实现 FAST'03：空白块优先分配且不触发 ghost 学习；冷 miss 的 T1 满容量分支可直接淘汰而不建 ghost；同批 canonical 合并保留原归属，不伪装成前缀命中。语义对照见 `tests/engine/kv_cache/test_prefix_arc.py` 与 `test_prefix_arc_reference.py`。
+此图对应 `myvllm/engine/kv/prefix_cache.py` 的 allocator ARC 适配，不等同于直接实现 FAST'03：空白块优先分配，但与淘汰分配一样做 admission（ghost 命中照常学习并进入 `T2_active`）；decode 等分配时 hash 未知的块先记 `T1_active`，注册身份时补做 ghost 判断；冷 miss 的 T1 满容量分支可直接淘汰而不建 ghost；同批 canonical 合并与 swap 回滚只取回所有权、保留原归属，不伪装成前缀命中。语义对照见 `tests/engine/kv_cache/test_prefix_arc.py` 与 `test_prefix_arc_reference.py`。
 
 ## GDN decode 算子融合
 
@@ -80,7 +80,7 @@ GDN 公式中 `qn/kn` 表示 L2-normalized query/key，`S_decay` 表示衰减后
 
 ![GDN checkpoint 生命周期](figures/09-gdn-checkpoint-lifecycle.svg)
 
-图 09 展开两层目录的状态机：GPU 层 `reserve`（preview hash，占 pending_T1/T2 逻辑容量；hint 已发布或已有 pending save 时直接返回 -1，不为重复内容淘汰无关 checkpoint）→ 前向后 `settle` 校验 canonical hash 再 `publish`；host 层 FREE → CAPTURING → READY，generation / epoch 让 stale handle 显式报错。restore 目标 slot（GPU checkpoint 载入、host H2D、hybrid_swap 换回）整片覆盖，分配时不清零，覆盖写入排在 compute stream 之后。C 栏只示意 compute / copy stream 与 CPU poll 的先后，不代表耗时。KV 与 GDN 共用 `cache_policy.py` 的 ARC 规则，差异见图 07 E 栏。
+图 09 展开两层目录的状态机：GPU 层 `reserve`（preview hash，先由只读的 `plan_admission` 按调整后的 p 选 victim，取得 slot 后 `apply_admission` 一次提交并占 pending_T1/T2 逻辑容量；hint 已发布或已有 pending save 时直接返回 -1，不为重复内容淘汰无关 checkpoint）→ 前向后 `settle` 校验 canonical hash 再 `publish`；host 层 FREE → CAPTURING → READY，generation / epoch 让 stale handle 显式报错。restore 目标 slot（GPU checkpoint 载入、host H2D、hybrid_swap 换回）整片覆盖，分配时不清零，覆盖写入排在 compute stream 之后。C 栏只示意 compute / copy stream 与 CPU poll 的先后，不代表耗时。KV 与 GDN 共用 `cache_policy.py` 的 ARC 规则，差异见图 07 E 栏。
 
 ## 抢占恢复：hybrid swap
 

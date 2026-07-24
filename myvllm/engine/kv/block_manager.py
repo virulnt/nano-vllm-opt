@@ -197,6 +197,7 @@ class BlockManager:
             block.last_accessed = max(block.last_accessed, seq.cache_access_time)
             if block_id in self.used_block_ids:
                 block.ref_count += 1
+                self.free_block_ids.touch(block_id)
             else:
                 block.ref_count = 1
                 self.free_block_ids.remove(block_id)
@@ -268,7 +269,8 @@ class BlockManager:
         for block_id, freed in released:
             block = self.blocks[block_id]
             if freed:
-                self.free_block_ids.remove(block_id)
+                # 回滚只恢复所有权，不是内容访问。
+                self.free_block_ids.claim(block_id)
                 block.ref_count = 1
                 self.used_block_ids.add(block_id)
             else:
@@ -342,6 +344,7 @@ class BlockManager:
             block.last_accessed = max(block.last_accessed, seq.cache_access_time)
             if block_id in self.used_block_ids:
                 block.ref_count += 1
+                self.free_block_ids.touch(block_id)
             else:
                 block.ref_count = 1
                 self.free_block_ids.remove(block_id)
@@ -390,6 +393,7 @@ class BlockManager:
         block.update(content_hash, token_ids)
         block.num_hashed_tokens = (index + 1) * self.block_size
         self.hash_to_block_id[content_hash] = block.block_id
+        self.free_block_ids.on_register(block.block_id, content_hash)
 
     def evict(self, seq: Sequence, table_indices: list[int]) -> int:
         """按块表下标驱逐，返回引用归零的真实回收块数。"""
@@ -462,7 +466,7 @@ class BlockManager:
         if canonical_id in self.used_block_ids:
             canonical.ref_count += 1
         else:
-            self.free_block_ids.claim_for_merge(canonical_id)
+            self.free_block_ids.claim(canonical_id)
             canonical.ref_count = 1
             self.used_block_ids.add(canonical_id)
 

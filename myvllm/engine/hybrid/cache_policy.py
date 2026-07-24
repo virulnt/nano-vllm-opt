@@ -31,31 +31,40 @@ def prefers_t1_victim(
 
 
 @dataclass(frozen=True)
-class Victim:
-    """一次 replacement 决策的 published entry。"""
+class Admission:
+    """一次 reserve 的只读 replacement 决策。
 
-    content_hash: int
-    slot: int
+    ``target_t1`` 已按本次 ghost hit 调整，victim 按调整后的目标选出；``feasible`` 为假
+    表示需要 victim 但候选全被 pin。owner 取得物理 slot 后再调用 ``apply_admission``
+    一次性提交，决策期间不改变策略状态。
+    """
+
+    incoming_key: int
+    target_t1: int = 0
+    ghost: str | None = None
+    victim_hash: int = -1
+    victim_slot: int = -1
     pinned_skips: int = 0
+    feasible: bool = True
 
 
 class ReplacementPolicy(Protocol):
     """Published checkpoint 的 replacement 决策接口。
 
-    ``choose_victim`` 不改变策略状态。owner 只有在物理 slot 确实可取得后才依次调用
-    ``on_evict`` 和 ``admit``，使全 pin 的 reserve failure 没有 ARC 副作用。
+    ``plan_admission`` 不改变策略状态，使全 pin 的 reserve failure 没有副作用；owner 只有在
+    物理 slot 确实可取得后才调用 ``apply_admission``。
     """
 
     name: str
 
-    def choose_victim(
+    def plan_admission(
         self,
         incoming_key: int,
         evictable: Callable[[int], bool],
-    ) -> Victim | None: ...
+        need_victim: bool,
+    ) -> Admission: ...
 
-    def on_evict(self, content_hash: int, slot: int) -> None: ...
-    def admit(self, content_hash: int, slot: int) -> str | None: ...
+    def apply_admission(self, decision: Admission, slot: int) -> None: ...
     def commit(self, slot: int, content_hash: int) -> None: ...
     def cancel(self, slot: int) -> None: ...
     def on_hit(self, content_hash: int, slot: int) -> None: ...
@@ -71,24 +80,25 @@ class LRUPolicy:
     def __init__(self) -> None:
         self._lru: OrderedDict[int, None] = OrderedDict()
 
-    def choose_victim(
+    def plan_admission(
         self,
         incoming_key: int,
         evictable: Callable[[int], bool],
-    ) -> Victim | None:
-        del incoming_key
+        need_victim: bool,
+    ) -> Admission:
+        if not need_victim:
+            return Admission(incoming_key)
+        skipped = 0
         for slot in self._lru:
             if evictable(slot):
-                return Victim(content_hash=-1, slot=slot)
-        return None
+                return Admission(incoming_key, victim_slot=slot, pinned_skips=skipped)
+            skipped += 1
+        return Admission(incoming_key, pinned_skips=skipped, feasible=False)
 
-    def on_evict(self, content_hash: int, slot: int) -> None:
-        del content_hash
-        self._lru.pop(slot)
-
-    def admit(self, content_hash: int, slot: int) -> str | None:
-        del content_hash, slot
-        return None
+    def apply_admission(self, decision: Admission, slot: int) -> None:
+        del slot
+        if decision.victim_slot != -1:
+            self._lru.pop(decision.victim_slot)
 
     def commit(self, slot: int, content_hash: int) -> None:
         del content_hash
@@ -129,52 +139,46 @@ class ARCPolicy:
         self._t2: OrderedDict[int, int] = OrderedDict()
         self._b1: OrderedDict[int, None] = OrderedDict()
         self._b2: OrderedDict[int, None] = OrderedDict()
-        # A reservation occupies logical ARC capacity before it has a canonical identity.
-        self._pending_t1: dict[int, int] = {}
-        self._pending_t2: dict[int, int] = {}
+        # A reservation occupies logical ARC capacity before it has a canonical identity;
+        # the identity itself belongs to the owner, the policy only tracks the partition.
+        self._pending_t1: set[int] = set()
+        self._pending_t2: set[int] = set()
         self.target_t1 = 0
 
     def _partition_sizes(self) -> tuple[int, int]:
         return len(self._t1) + len(self._pending_t1), len(self._t2) + len(self._pending_t2)
 
-    @staticmethod
-    def _find_victim(
-        partition: OrderedDict[int, int],
-        evictable: Callable[[int], bool],
-    ) -> Victim | None:
-        skipped = 0
-        for content_hash, slot in partition.items():
-            if evictable(slot):
-                return Victim(content_hash, slot, skipped)
-            skipped += 1
-        return Victim(-1, -1, skipped)
-
-    def choose_victim(
+    def plan_admission(
         self,
         incoming_key: int,
         evictable: Callable[[int], bool],
-    ) -> Victim | None:
-        """Return a legal victim without consuming ghosts or changing ``target_t1``."""
-        n1, _ = self._partition_sizes()
-        prefer_t1 = prefers_t1_victim(n1, self.target_t1, incoming_key in self._b2)
-        first, second = (self._t1, self._t2) if prefer_t1 else (self._t2, self._t1)
-        first_victim = self._find_victim(first, evictable)
-        if first_victim is not None and first_victim.slot != -1:
-            return first_victim
-        second_victim = self._find_victim(second, evictable)
-        if second_victim is not None and second_victim.slot != -1:
-            return Victim(
-                second_victim.content_hash,
-                second_victim.slot,
-                (first_victim.pinned_skips if first_victim else 0) + second_victim.pinned_skips,
+        need_victim: bool,
+    ) -> Admission:
+        """Adapt ``target_t1`` for a ghost hit first, then pick the victim under the new target."""
+        ghost = None
+        target = self.target_t1
+        if incoming_key in self._b1:
+            ghost = "b1"
+            target = adapt_target_t1(target, self.capacity, hit_size=len(self._b1), other_size=len(self._b2), grow=True)
+        elif incoming_key in self._b2:
+            ghost = "b2"
+            target = adapt_target_t1(
+                target, self.capacity, hit_size=len(self._b2), other_size=len(self._b1), grow=False
             )
-        return Victim(
-            -1,
-            -1,
-            (first_victim.pinned_skips if first_victim else 0) + (second_victim.pinned_skips if second_victim else 0),
-        )
+        if not need_victim:
+            return Admission(incoming_key, target, ghost)
 
-    def on_evict(self, content_hash: int, slot: int) -> None:
+        n1, _ = self._partition_sizes()
+        prefer_t1 = prefers_t1_victim(n1, target, ghost == "b2")
+        skipped = 0
+        for partition in (self._t1, self._t2) if prefer_t1 else (self._t2, self._t1):
+            for content_hash, slot in partition.items():
+                if evictable(slot):
+                    return Admission(incoming_key, target, ghost, content_hash, slot, skipped)
+                skipped += 1
+        return Admission(incoming_key, target, ghost, pinned_skips=skipped, feasible=False)
+
+    def _evict(self, content_hash: int, slot: int) -> None:
         actual = self._t1 if content_hash in self._t1 else self._t2
         if actual.get(content_hash) != slot:
             raise RuntimeError(f"ARC victim {content_hash} / slot {slot} 不在 published 分区")
@@ -194,51 +198,38 @@ class ARCPolicy:
         while self._b1 and n1 + n2 + len(self._b1) + len(self._b2) > 2 * self.capacity:
             self._b1.popitem(last=False)
 
-    def admit(self, content_hash: int, slot: int) -> str | None:
-        """Record a successful physical reservation and return its ghost-hit partition."""
-        if content_hash in self._b1:
-            self.target_t1 = adapt_target_t1(
-                self.target_t1,
-                self.capacity,
-                hit_size=len(self._b1),
-                other_size=len(self._b2),
-                grow=True,
-            )
-            self._b1.pop(content_hash)
-            self._pending_t2[slot] = content_hash
-            ghost_hit = "b1"
-        elif content_hash in self._b2:
-            self.target_t1 = adapt_target_t1(
-                self.target_t1,
-                self.capacity,
-                hit_size=len(self._b2),
-                other_size=len(self._b1),
-                grow=False,
-            )
-            self._b2.pop(content_hash)
-            self._pending_t2[slot] = content_hash
-            ghost_hit = "b2"
+    def apply_admission(self, decision: Admission, slot: int) -> None:
+        """Commit a feasible decision once the owner holds the physical slot."""
+        if not decision.feasible:
+            raise RuntimeError("ARC 不可行的 admission 决策不能提交")
+        if decision.victim_slot != -1:
+            self._evict(decision.victim_hash, decision.victim_slot)
+        self.target_t1 = decision.target_t1
+        if decision.ghost is None:
+            self._pending_t1.add(slot)
         else:
-            self._pending_t1[slot] = content_hash
-            ghost_hit = None
+            ghost = self._b1 if decision.ghost == "b1" else self._b2
+            del ghost[decision.incoming_key]
+            self._pending_t2.add(slot)
         self._prune_ghosts()
-        return ghost_hit
 
     def commit(self, slot: int, content_hash: int) -> None:
-        pending = self._pending_t1.pop(slot, None)
-        destination = self._t1
-        if pending is None:
-            pending = self._pending_t2.pop(slot, None)
-            destination = self._t2
-        if pending is None:
+        if slot in self._pending_t1:
+            self._pending_t1.remove(slot)
+            self._t1[content_hash] = slot
+        elif slot in self._pending_t2:
+            self._pending_t2.remove(slot)
+            self._t2[content_hash] = slot
+        else:
             raise RuntimeError(f"GDN 检查点槽位 {slot} 不处于 pending ARC 分区，拒绝发布")
-        destination[content_hash] = slot
 
     def cancel(self, slot: int) -> None:
-        pending = self._pending_t1.pop(slot, None)
-        if pending is None and slot not in self._pending_t2:
+        if slot in self._pending_t1:
+            self._pending_t1.remove(slot)
+        elif slot in self._pending_t2:
+            self._pending_t2.remove(slot)
+        else:
             raise RuntimeError(f"GDN 检查点槽位 {slot} 不处于 pending ARC 分区，拒绝放弃")
-        self._pending_t2.pop(slot, None)
 
     def on_hit(self, content_hash: int, slot: int) -> None:
         if content_hash in self._t1:

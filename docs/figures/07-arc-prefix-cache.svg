@@ -150,12 +150,12 @@
 <polyline points="799.00,1183.00 808.00,1179.00 799.00,1175.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="716.00" y="1138.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="start">release</text>
 <text x="72.00" y="1148.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#287e78" text-anchor="start">T1 / T2 前缀命中 → 复用 KV</text>
-<text x="72.00" y="1199.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="start">ghost 命中 → 替换并重算 KV</text>
+<text x="72.00" y="1199.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="start">ghost 命中 → 先调 p，重算 KV</text>
 <polyline points="366.00,1147.00 419.00,1147.00 419.00,1179.00 465.00,1179.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="456.00,1183.00 465.00,1179.00 456.00,1175.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="366.00,1195.00 396.00,1195.00 396.00,1227.00 581.00,1227.00 581.00,1213.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="585.00,1222.00 581.00,1213.00 577.00,1222.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1080.00" y="1057.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#69798b" text-anchor="start">空白块优先分配：不触发 ghost 学习。</text>
+<text x="1080.00" y="1057.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#69798b" text-anchor="start">空白块也做 admission：ghost 命中照常学习。</text>
 <text x="1080.00" y="1101.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#69798b" text-anchor="start">active 参与容量判断，但不是可淘汰候选。</text>
 <text x="1080.00" y="1144.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">冷 miss 的 T1 已满分支可直接淘汰、不建 ghost。</text>
 <text x="1080.00" y="1188.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">同批 canonical 合并保留归属，不算 prefix hit。</text>
@@ -178,7 +178,7 @@
 <text x="980.00" y="1414.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">reserve 用 preview hash，postprocess publish 时校验 canonical hash</text>
 <text x="80.00" y="1444.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">不可淘汰</text>
 <text x="300.00" y="1444.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">ref_count &gt; 0（在用块不在 free pool）</text>
-<text x="980.00" y="1444.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">被 pin 的 slot（命中读取 / pending 写回），choose_victim 跳过并计数</text>
+<text x="980.00" y="1444.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">被 pin 的 slot（命中读取 / pending 写回），plan_admission 跳过并计数</text>
 <text x="80.00" y="1474.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">失败语义</text>
 <text x="300.00" y="1474.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">空白块优先；无 free 块则分配失败</text>
 <text x="980.00" y="1474.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">全 pin → reserve 返回 -1，无 ARC 副作用，本步只是不写 checkpoint</text>
