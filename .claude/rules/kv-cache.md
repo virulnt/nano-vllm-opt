@@ -40,6 +40,19 @@ paths:
   命中 chunk 只把连续 miss 区间搬到 staging 前部再 scatter 回 KV，落地后以冻结的链式 hash 重新注册
   （已有 canonical 则合并）；GDN state 一律从 swap 快照精确恢复，
   不走 prefix 检查点。`swapping_out` / `restoring` 队列计入 GDN active slot 持有者。
+- KV Prefix Cache 的 ARC（`kv/prefix_cache.py`）把物理所有权事件与内容访问分开：每次取块
+  （纯空块或淘汰）都做 admission，ghost 命中先调 `target_t1` 再按新目标选 victim 并进
+  `T2_active`；前缀命中无论块在空闲池还是仍被持有（`BlockManager` 调 `touch`）都晋升 T2；
+  hash 未知的块先记 `T1_active`，`_register_block` 经 `on_register` 补 admission；
+  duplicate merge 与 swap 回滚走 `claim`，只取回所有权、保留原分区、不计访问。
+  `can_allocate` 等容量预检查对策略无副作用。
+- GDN checkpoint 的 replacement（`hybrid/cache_policy.py`）两段式：`plan_admission` 只读，
+  owner 取得物理 slot 后 `apply_admission` 一次提交，全 pin 的 reserve 失败不留策略副作用。
+  `reserve` 对已发布的同 hash 计一次命中后返回 -1，对已有 pending save 的同 hash 直接返回
+  -1；检查点边界无法 preview canonical hash 时显式报错，不静默跳过。
+- GDN active slot 默认在新分配时清零；`reserve_slot` 与 `slot_ids_for_with_new` 的
+  `overwritten_ids` 跳过清零，调用方必须在任何前向读取前整片覆盖，且覆盖写入排在
+  compute stream 之后。
 - 新鲜 prefill 使用原精度 KV；8-bit 回读只覆盖 decode、prefix hit 和 chunked prefill。
 - 不可用 backend、格式或冻结工作点必须显式报错，不能静默切换到另一实现。
 - 驱逐分数页独立于 payload dtype：原精度与 INT8/FP8 KV 都按同一 `(physical_slot,
@@ -52,4 +65,5 @@ paths:
   字符串判断。
 
 改动后至少验证 payload/scale 的同分配同回收、共享块引用计数、复用后的元数据清理、
-block table/slot mapping/长度一致性，以及被驱逐的前缀不会被错误复用。
+block table/slot mapping/长度一致性，以及被驱逐的前缀不会被错误复用；改 ARC 时另验证
+所有权事件不改分区、`T1_active`/`T2_active`/未识别集合随块回池清空不泄漏、L1/L2 不超过容量。

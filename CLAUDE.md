@@ -47,8 +47,8 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 | `myvllm/engine/` | 调度、单卡 worker、runtime_memory / runtime_client、`kv/`（block manager、backend/layout/quant、前缀缓存与 ARC、驱逐）、`hybrid/`（state / prefix / offload / swap / transfer）、投机 |
 | `myvllm/layers/`、`myvllm/models/` | 模型组件与 Qwen3 / Qwen3.5 / Llama / EAGLE-3 定义 |
 | `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle |
-| `operators/` | 算子族 `attention`（含 `preprocess` 融合与 `decode_tuning`）、`kv`、`kv_scoring`（可选驱逐分数，默认不启用）、`quant`、`gemm/{int8,fp8}`、`recurrent/gdn`；每族含 cuda / cutlass / triton / pytorch oracle，只放数学语义、layout 契约与 kernel；backend 选择、运行时状态与生命周期在 `myvllm/` |
-| `benchmark/` | README 四张表的编排入口 `experiments.py`、最小复现配置 `workload.json`，以及冻结、编排、门禁、证据与汇总模块 |
+| `operators/` | 算子族 `attention`（含 `preprocess` 融合与 `decode_tuning`）、`kv`、`kv_scoring`（可选驱逐分数，默认不启用）、`quant`、`gemm/{int8,fp8}`、`recurrent/gdn`；每族含 cuda / cutlass / triton / pytorch oracle，只放数学语义、layout 契约与 kernel；`common/` 放 CUDA extension JIT 加载器与共用归约 / activation 量化头；backend 选择、运行时状态与生命周期在 `myvllm/` |
+| `benchmark/` | README 表的两步入口 `experiments.py`、完整配置 `readme-full.json`，以及编排与汇总模块 |
 | `docs/*.excalidraw` | 架构与关键优化链路图 |
 | `openwiki/` | 生成的只读资料 |
 | `third_party/cutlass` | git submodule |
@@ -66,9 +66,8 @@ uv run pytest tests -q -m "not gpu"
 uv run pytest tests -q
 ```
 
-README 表格的最小复现与正式流程见 README「复现」；`benchmark/experiments.py` 的
-`render` 只读落盘结果，不加载模型。`tests/conftest.py` 强制 `TORCH_COMPILE_DISABLE=1`；其
-eager 舍入不等于生产路径。
+README 表格流程见 README「复现」：`pilot` 跑完整矩阵，`render` 只读落盘结果，不加载模型。
+`tests/conftest.py` 强制 `TORCH_COMPILE_DISABLE=1`；其 eager 舍入不等于生产路径。
 
 ## 5. 任务分级
 

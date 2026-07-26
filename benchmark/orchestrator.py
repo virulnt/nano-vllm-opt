@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,8 @@ from benchmark.config import (
     synthetic_prompt_tokens,
 )
 from benchmark.summary import CELL_SCHEMA, record_in_index
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class OrchestratorError(RuntimeError):
@@ -175,8 +178,7 @@ def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = No
 def check_resolved(label: str, requested: dict, resolved: dict) -> None:
     """逐项核对请求值与真实 Config；任何一项对不上都说明这格测的不是它声称的配置。
 
-    `label` 只进错误信息。correctness 门禁与性能格共用这一份检查：两边都必须以真实
-    Config 为准，否则「门禁过了」和「表里那格」可能根本不是同一条执行路径。
+    `label` 只进错误信息。性能格必须以真实 Config 为准，不能把请求值当作执行事实。
     """
     drift = {}
     for key, value in requested.items():
@@ -198,6 +200,25 @@ def _check_resolved(request: CellRequest, resolved: dict) -> None:
     scenario = f" scenario={request.scenario}" if request.scenario else ""
     check_resolved(f"{request.table}/{request.arm} g{request.group}{scenario}",
                    request.engine_kwargs, resolved)
+
+
+def check_fusion_wiring(label: str, resolved: dict, observation: dict) -> None:
+    """Table 1 的 decode core 轴必须真的改变 GDN decode Gated RMSNorm 的位置。
+
+    core=cuda 时 Gated RMSNorm 在 core epilogue 内完成，其后恒为独立 per-token 量化，
+    producer 开关不改变这一段。`gdn_decode_norm_in_core` 由各层 `decode_core_backend`
+    推出，只证明接线配置一致，不证明 GatedNorm 变体 kernel 已执行。
+    """
+    capability = observation.get("producer_fusion_capability")
+    if not isinstance(capability, dict) or "gdn_decode_norm_in_core" not in capability:
+        raise OrchestratorError(f"{label} 没有回报 gdn_decode_norm_in_core，无法判断 decode core 是否接上")
+    core = resolved.get("gdn_decode_core_backend")
+    in_core = bool(capability["gdn_decode_norm_in_core"])
+    if in_core != (core == "cuda"):
+        raise OrchestratorError(
+            f"{label} 的 GDN decode Gated RMSNorm 位置与臂定义不符："
+            f"core={core!r}，gdn_decode_norm_in_core={in_core}"
+        )
 
 
 def run_cell(request: CellRequest, *, batch_dir: Path | str, phase: str,
@@ -229,6 +250,9 @@ def run_cell(request: CellRequest, *, batch_dir: Path | str, phase: str,
     resolved = dict(result.get("resolved_config", {}))
     if status == "ok":
         _check_resolved(request, resolved)
+        if request.table == "table1":
+            check_fusion_wiring(f"{request.table}/{request.arm} g{request.group}", resolved,
+                                dict(result.get("observation", {})))
 
     cell = {
         "schema": CELL_SCHEMA,
@@ -484,9 +508,14 @@ def _table2_request_observations(cell: dict, workload: dict) -> list[dict]:
     from tests.benchmarks.serving_metrics import meets_joint_slo, request_tpot_s, ttft_s
 
     cohort = [record for record in cell.get("records", ()) if record.get("phase") == "measurement"]
+    prompt_tokens = cell.get("request_prompt_tokens") or []
+    oracle = cell.get("request_oracle_reuse_tokens") or []
     return [{
         "request_id": record["request_id"],
+        "prompt_tokens": prompt_tokens[record["request_id"]] if prompt_tokens else None,
+        "oracle_reuse_tokens": oracle[record["request_id"]] if oracle else None,
         "executed_prefill_tokens": record.get("executed_prefill_tokens"),
+        "num_output_tokens": record.get("num_output_tokens"),
         "ttft_s": ttft_s(record),
         "request_tpot_s": request_tpot_s(record),
         "slo_ok": meets_joint_slo(
@@ -515,28 +544,55 @@ def _table2_worker_request(payload: dict):
         raise OrchestratorError("Table 2 的 engine kwargs 必须显式给出 operator_backend")
 
     config = {
-        "offered_rate_req_s": float(workload["offered_rate_req_s"]),
         "seed": int(payload["seed"]),
-        "prompt_tokens": int(workload["prompt_tokens"]),
-        "output_tokens": int(workload["output_tokens"]),
         "max_model_len": int(workload["max_model_len"]),
         "max_num_batched_tokens": int(workload["max_num_batched_tokens"]),
         "max_num_seqs": int(workload["max_num_seqs"]),
         "kvcache_block_size": block_size,
         "gpu_memory_utilization": gpu_utilization,
         "enforce_eager": enforce_eager,
-        "traffic_pattern": "revisit",
-        "revisit_pattern": str(workload.get("revisit_pattern", "round_robin")),
-        "revisit_docs": int(workload["revisit_docs"]),
-        "revisit_prefix_tokens": int(workload["revisit_prefix_tokens"]),
-        "warmup_duration_s": float(workload["warmup_duration_s"]),
-        "measurement_duration_s": float(workload["measurement_duration_s"]),
         "drain_timeout_s": float(workload["drain_timeout_s"]),
         "timeline_bin_s": float(workload.get("timeline_bin_s", 1.0)),
         "slo_ttft_ms": float(workload["slo_ttft_ms"]),
         "slo_tpot_ms": float(workload["slo_tpot_ms"]),
         "engine_kwargs": engine_kwargs,
     }
+    if "trace_path" in workload:
+        # trace 回放：到达表由 trace 窗口 × 拉伸系数决定，warmup 段即 trace 开头的缓存预热。
+        stretch = float(workload["trace_time_stretch"])
+        window_s = float(workload["trace_window_s"])
+        warmup_trace_s = float(workload["trace_warmup_s"])
+        trace_path = _REPO_ROOT / workload["trace_path"]
+        # trace 不入库：文件缺失或内容与冻结的 sha256 不符时中止，不在另一份数据上出表。
+        if not trace_path.is_file():
+            raise OrchestratorError(f"缺少 trace 文件 {trace_path}；下载地址见 readme-full.json 的 trace_url")
+        digest = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+        if digest != workload["trace_sha256"]:
+            raise OrchestratorError(f"trace sha256 不符：期望 {workload['trace_sha256']}，实际 {digest}")
+        config.update({
+            "traffic_pattern": "mooncake",
+            "trace_path": str(trace_path),
+            "trace_window_s": window_s,
+            "trace_input_cap": int(workload["trace_input_cap"]),
+            "trace_time_stretch": stretch,
+            "prompt_tokens": int(workload["trace_input_cap"]),
+            "output_tokens": 0,
+            "offered_rate_req_s": 0.0,
+            "warmup_duration_s": warmup_trace_s * stretch,
+            "measurement_duration_s": (window_s - warmup_trace_s) * stretch,
+        })
+    else:
+        config.update({
+            "traffic_pattern": "revisit",
+            "offered_rate_req_s": float(workload["offered_rate_req_s"]),
+            "prompt_tokens": int(workload["prompt_tokens"]),
+            "output_tokens": int(workload["output_tokens"]),
+            "revisit_pattern": str(workload.get("revisit_pattern", "round_robin")),
+            "revisit_docs": int(workload["revisit_docs"]),
+            "revisit_prefix_tokens": int(workload["revisit_prefix_tokens"]),
+            "warmup_duration_s": float(workload["warmup_duration_s"]),
+            "measurement_duration_s": float(workload["measurement_duration_s"]),
+        })
     return WorkerRequest(
         operation="serving_cell", model_path=payload["model_path"],
         quantization=quantization, kvcache_dtype=kvcache_dtype, config=config,
@@ -580,6 +636,9 @@ def _table2_observation(cell: dict, workload: dict) -> dict:
         "slo_ok": cell["slo_ok"], "slo_total": cell["slo_total"],
         "prefill_accounting_mismatches": len(cell["prefill_accounting_mismatches"]),
         "cohort": _table2_request_observations(cell, workload),
+        # trace 回放的测量时长由窗口 × 拉伸推出，不在冻结 workload 里；以 worker 实报为准。
+        "measurement_duration_s": cell.get("measurement_duration_s"),
+        "trace_stats": cell.get("trace_stats"),
     }
 
 
@@ -601,14 +660,8 @@ def _serving_worker(payload: dict, workdir: Path | str) -> dict:
                 "stderr": worker_result.get("stderr", ""), "error": str(cell.get("status"))}
 
     resolved = _table2_resolved_config(payload, cell)
-    # 队列、抢占和 SLO 都从 raw timeline/records 派生；最终 strict render 会再次调用
-    # 同一纯函数并与 compact observation 逐字段对账。
+    # 队列、抢占和 SLO 都从 raw timeline/records 派生，并与 compact observation 一起落盘。
     observation = _table2_observation(cell, workload)
-    from benchmark.evidence import split_worker_result
-
-    raw_result = Path(workdir) / "result.json"
-    if raw_result.is_file():
-        split_worker_result(raw_result)
     return {"status": "ok", "observation": observation, "resolved_config": resolved,
             "compile_mode": cell.get("compile_mode", {}),
             "dataset_fingerprint": cell.get("dataset_fingerprint", ""),
@@ -796,8 +849,7 @@ def _validate_table3_harness_group(group: GroupRequest, harness_cells: dict[str,
             raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: output mismatch")
         # arm B (recompute) 不参与逐 token 相等性检查：重新 prefill 走 chunk kernel，
         # 且另一条请求被抢占后本请求的 decode 批结构随之改变（split-K 按 batch 路由），
-        # 与 no_preempt 逐位等价从不是它的设计保证——`benchmark/correctness.py` 的
-        # swap 门禁（6ebfb56c）已把这条比较改成只记录不否决，这里补齐同一政策。
+        # 与 no_preempt 逐位等价从不是它的设计保证，因此只记录该差异，不否决该格。
 
         stats = cell.get("stats", {})
         if stats.get("swap_failures") or stats.get("swap_overflow_recompute"):

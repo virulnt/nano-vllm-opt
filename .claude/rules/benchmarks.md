@@ -11,30 +11,31 @@ paths:
 ## 入口分工
 
 ```bash
-uv run python -m benchmark.experiments pilot --config benchmark/workload.json --out data/readme-fp8/quick
-uv run python -m benchmark.experiments render --batch data/readme-fp8/quick --phase pilot
+uv run python -m benchmark.experiments pilot --out data/readme-run
+uv run python -m benchmark.experiments pilot --out data/readme-run --resume  # 中断后续跑，跳过同指纹已成功的格
+uv run python -m benchmark.experiments render --batch data/readme-run
 uv run pytest tests/benchmarks -q
 ```
 
-- `benchmark/` 是入库的编排层：`experiments.py`（pilot / correctness / render）、
-  `workload.json`（最小复现工作点）、`config.py`（四张表的臂、配对键、允许差异字段、样本门槛）、
-  `orchestrator.py`、`correctness.py`、`evidence.py`（仅 Table 2 原始结果的 lossless
-  split）、`summary.py`。它不含测量逻辑，也不复制。
+- `benchmark/` 是入库的编排层：`experiments.py`（pilot / render）、
+  `readme-full.json`（完整固定工作点）、`config.py`（四张表的臂、配对键、允许差异字段、样本门槛）、
+  `orchestrator.py` 与 `summary.py`。它不含测量逻辑，也不复制。不依赖引擎运行的 workload
+  定义同样入库在这里，否则 README 的数据无法从仓库复现：Table 2 的 Mooncake trace 适配
+  （`mooncake_trace.py`：截断、hash→token 合成、trace / engine 两种 oracle）。trace 文件本身
+  不入库，放 `data/mooncake/`，由 `readme-full.json` 的 `trace_url` 与 `trace_sha256` 定位并校验。
 - 测量实现与 worker 在本地保留的 `tests/benchmarks/`（`readme_fp8_worker.py`、
   `bench_serving.py`、`hybrid_swap_bench.py`、`ppl_eval.py`、`steploop.py`、`serving_metrics.py`
   等），`benchmark/` 通过 `WorkerRequest` 子进程调用它们。改 worker 输出字段时同步改
   `orchestrator.py` 的 observation 提取与 `summary.py` 的汇总。
-- `pilot` + 非严格 `render` 是唯一的正式入口：样本量不足只降级为 warnings，不挡 headline。
-  历史上用于确认级发布的 `confirmation` 子命令、frozen/source snapshot 复验与
-  `render --strict`（evidence 封存、批次交付体量校验）已随「个人求职项目不需要论文级
-  发布协议」的决定一起下线；`benchmark/results/readme-fp8/<batch-id>/` 下的历史批次仍带
-  `frozen.json`，可用 `render --batch <dir> --phase confirmation`（非 strict）重新生成表格，
-  但不再有产出新 frozen 批次的写入路径。README 数字与本地
+- 每格落盘前 `check_resolved` 核对请求配置与真实 Config；Table 1 另由 `check_fusion_wiring`
+  核对模型自报的 `producer_fusion_capability.gdn_decode_norm_in_core` 与回填的
+  `gdn_decode_core_backend` 一致。它只证明接线配置，不证明 GatedNorm 变体 kernel 已执行。
+- `pilot` + `render` 是唯一的 README 流程：完整矩阵由 `readme-full.json` 固定；样本量不足
+  只降级为 warnings，不挡汇总。README 数字与本地
   `benchmark/results/optimization-report.md` 的历史数字都不是当前工作树可重跑结果。
 
 ## 测量纪律
 
-- correctness 与 benchmark 使用独立入口或明确分离的阶段，不要在同一次运行里混算。
 - 记录 GPU、CUDA、PyTorch、Triton、模型、dtype、shape、batch、context、配置与 commit。
   `tests/benchmarks/protocol.py` 已实现 run manifest、结构化落盘与数据指纹——**复用它，
   不要自己另写一套记录格式**。答不上“哪个 revision / 哪块卡 / 哪个 seed / 哪份数据 /

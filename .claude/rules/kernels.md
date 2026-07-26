@@ -3,6 +3,7 @@ paths:
   - "operators/**/triton/**/*.py"
   - "operators/**/pytorch/**/*.py"
   - "operators/**/*/kernel.py"
+  - "operators/common/**/*.py"
   - "myvllm/layers/**/*.py"
   - "tests/kernels/**/*.py"
   - "tests/quantization/test_w4a16_linear.py"
@@ -15,6 +16,9 @@ paths:
   FP32/FP64 或直接公式。
 - 覆盖全零、常量、极值、outlier、极小 scale、非对齐 shape、非整除块边界。
 - 中间累加走 FP32；CUDA 比较前同步；不可用路径必须显式报错，不能 silent fallback。
+- CUDA extension 一律经 `operators/common/jit.py` 的 `LazyCudaExtension` 惰性加载（进程级
+  单例、按当前设备 arch 编译）；sources、include、nvcc flag 与最低 compute capability 由
+  各族声明，缺 CUDA、架构不足或找不到 CUTLASS 头时显式报错。新算子族不另写加载器。
 - 测试必须能说明实际执行路径：dtype、KV 路径、prefill/decode、eager/CUDA graph、fused 或
   独立 oracle。
 - `@triton.jit` 内不放长 docstring；在 wrapper 或模块注释中用阶段叙事说明 shape、layout、

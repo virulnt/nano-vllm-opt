@@ -119,8 +119,7 @@ _PATH_FIELDS = frozenset({
     "num_kvcache_blocks",
 })
 _HOST_CHECKPOINT_FIELDS = frozenset({
-    "hybrid_state_host_bytes", "hybrid_state_host_sync_restore",
-    "hybrid_state_host_lookup", "hybrid_state_host_staging_slots",
+    "hybrid_state_host_bytes", "hybrid_state_host_lookup", "hybrid_state_host_staging_slots",
 })
 
 
@@ -171,16 +170,15 @@ TABLES: dict[str, TableSpec] = {
     ),
     "table2": TableSpec(
         name="table2",
-        # host_sync 仍在 PREFIX_ARMS 供 correctness 比较 sync/async 恢复路径，但不进入
-        # 性能表；正式研究问题只有「GPU-only vs production async host tier」。
-        arms=("gpu_only", "host_async"),
+        # 绝对基线 + GPU-only + 生产异步 host tier；配对统计仍以 gpu_only 为基线。
+        arms=("no_prefix", "gpu_only", "host_async"),
         baseline_arm="gpu_only",
         pair_keys=("scenario", "seed"),
         value_key="ttft_p95_s",
         statistic="reduction",
-        # 两臂在 frozen 配置中显式钉同一个 num_kvcache_blocks；因此不能把它列为允许差异，
+        # 各臂在 frozen 配置中显式钉同一个 num_kvcache_blocks；因此不能把它列为允许差异，
         # comparability 必须用 resolved 值逐 (scenario, seed) 验证实际 KV 容量相同。
-        allowed_diff_fields=_HOST_CHECKPOINT_FIELDS,
+        allowed_diff_fields=_HOST_CHECKPOINT_FIELDS | {"enable_prefix_cache"},
         min_pairs=6,
     ),
     "table3": TableSpec(
@@ -232,15 +230,14 @@ TABLES: dict[str, TableSpec] = {
 }
 
 
-# Table 2 的三档共享在此，避免 correctness 与性能入口各自维护一份 host 配置。
-# 性能表只取 gpu_only/host_async；host_sync 保留给 correctness 的 sync↔async 逐 token
-# 对照。host 层字节预算由 frozen `engine_overrides` 给出；gpu_only 的 0 必须由臂自己
-# 声明，否则表级默认会把这一档也开成 host 层。
+# Table 2 的生产前缀复用对照。host 层字节预算由配置的 `engine_overrides` 给出；
+# gpu_only 的 0 必须由臂自己声明，否则表级默认会把这一档也开成 host 层。
 PREFIX_ARMS: dict[str, dict] = {
+    # 不开 prefix cache 的绝对基线：没有它，只能看出 host 层相对 GPU-only 的增量。
+    "no_prefix": {**FINAL_FP8_STACK, "enable_prefix_cache": False, "enforce_eager": False,
+                  "hybrid_state_host_bytes": 0},
     "gpu_only": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": False,
                  "hybrid_state_host_bytes": 0},
-    "host_sync": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": False,
-                  "hybrid_state_host_sync_restore": True},
     "host_async": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": False,
                    "hybrid_state_host_sync_restore": False},
 }
@@ -258,8 +255,7 @@ PREEMPTION_ARMS: dict[str, dict] = {
                     "preemption_recovery": "hybrid_swap"},
 }
 
-# 表 → 可执行臂定义。常规性能表的 TABLES.arms 是其子集；唯一例外是 Table 2 的
-# host_sync，只供 correctness 做 sync↔async 数值对照，不进入正式性能 cell。
+# 表 → 可执行臂定义。
 ARM_TABLES: dict[str, dict[str, dict]] = {
     "table1": FUSION_ARMS,
     "table2": PREFIX_ARMS,

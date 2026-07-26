@@ -1,0 +1,174 @@
+{
+  "batch_id": "readme-full",
+  "matrix": {
+    "table1": {
+      "concurrency": [
+        1,
+        8,
+        16
+      ],
+      "engine_overrides": {
+        "gpu_memory_utilization": 0.85,
+        "num_kvcache_blocks": 14000
+      },
+      "groups": 5,
+      "seeds": [
+        20260931,
+        20260932,
+        20260933,
+        20260934,
+        20260935
+      ]
+    },
+    "table2": {
+      "engine_overrides": {
+        "gpu_memory_utilization": 0.9,
+        "hybrid_state_cache_interval": 512,
+        "hybrid_state_cache_slots": 8,
+        "hybrid_state_host_bytes": 2147483648,
+        "hybrid_state_host_staging_slots": 2,
+        "num_kvcache_blocks": 13004
+      },
+      "groups": 3,
+      "scenarios": {
+        "high": {
+          "trace_time_stretch": 6.0
+        },
+        "low": {
+          "trace_time_stretch": 12.0
+        }
+      },
+      "seeds": [
+        20260913,
+        20260914,
+        20260915
+      ],
+      "workload": {
+        "trace_path": "data/mooncake/toolagent_trace.jsonl",
+        "trace_url": "https://github.com/kvcache-ai/Mooncake/blob/16b7ba3c7364eb8d36d04378bc7d28013bea1a1e/FAST25-release/traces/toolagent_trace.jsonl",
+        "trace_sha256": "48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71",
+        "trace_window_s": 60.0,
+        "trace_warmup_s": 10.0,
+        "trace_input_cap": 8192,
+        "drain_timeout_s": 300.0,
+        "max_model_len": 9216,
+        "max_num_batched_tokens": 4096,
+        "max_num_seqs": 16,
+        "slo_tpot_ms": 30.0,
+        "slo_ttft_ms": 500.0,
+        "timeline_bin_s": 1.0
+      }
+    },
+    "table3": {
+      "engine_overrides": {
+        "gpu_memory_utilization": 0.85,
+        "num_kvcache_blocks": 12000
+      },
+      "engine_overrides_by_arm": {
+        "hybrid_swap": {
+          "hybrid_swap_host_bytes": 2147483648
+        }
+      },
+      "groups": 5,
+      "seeds": [
+        20260941,
+        20260942,
+        20260943,
+        20260944,
+        20260945
+      ],
+      "workload": {
+        "context": 8192,
+        "decode_tokens": 32,
+        "max_num_batched_tokens": 4096,
+        "trace_events": [
+          {
+            "boundary": "after_first_prefill_chunk",
+            "kind": "prefill_mid",
+            "target": 1
+          },
+          {
+            "after_output_tokens": 16,
+            "kind": "decode_mid",
+            "target": 0
+          }
+        ],
+        "warmup_passes": 1,
+        "weights": "fp8_w8a8"
+      }
+    },
+    "tableA_capacity": {
+      "concurrency": [
+        1
+      ],
+      "engine_overrides": {
+        "gpu_memory_utilization": 0.92,
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 4096,
+        "max_num_seqs": 8
+      },
+      "groups": 3,
+      "seeds": [
+        20260961,
+        20260962,
+        20260963
+      ],
+      "workload": {
+        "mode": "capacity"
+      }
+    },
+    "tableA_ppl": {
+      "concurrency": [
+        1
+      ],
+      "engine_overrides": {
+        "enable_prefix_cache": false,
+        "gpu_memory_utilization": 0.8
+      },
+      "groups": 1,
+      "seeds": [
+        20260971
+      ],
+      "workload": {
+        "cache_chunk_size": 256,
+        "context_length": 2048,
+        "corpus": "tests/benchmarks/wikitext2_test.raw.txt",
+        "max_corpus_tokens": null,
+        "mode": "ppl",
+        "output_tokens": 0,
+        "ppl_mode": "cache_aware",
+        "prompt_tokens": 2048,
+        "stride": 512
+      }
+    },
+    "tableA_tpot": {
+      "concurrency": [
+        1,
+        8
+      ],
+      "engine_overrides": {
+        "gpu_memory_utilization": 0.85
+      },
+      "groups": 5,
+      "seeds": [
+        20260951,
+        20260952,
+        20260953,
+        20260954,
+        20260955
+      ]
+    }
+  },
+  "metadata": {
+    "note": "README 全量重测：所有表使用固定矩阵，GPU GDN checkpoint pool 为 8 slots / 512 tokens。",
+    "torch_compile_disable": "0"
+  },
+  "models": {
+    "bf16_model": "/home/wangjinxi/huggingface/Qwen3.5-4B",
+    "fp8_model": "/home/wangjinxi/huggingface/Qwen3.5-4B-W8A8-FP8"
+  },
+  "workload": {
+    "output_tokens": 256,
+    "prompt_tokens": 1024
+  }
+}

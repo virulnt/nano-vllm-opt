@@ -903,8 +903,13 @@ class Scheduler:
         seq.status = SequenceStatus.RESTORING
         self.restoring.append(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
-        """提交普通解码结果并同步缓存进度、停止状态与 block 引用。"""
+    def postprocess(self, seqs: list[Sequence], token_ids: list[int | None], is_prefill: bool):
+        """提交普通解码结果并同步缓存进度、停止状态与 block 引用。
+
+        ``token_ids`` 与 ``seqs`` 逐行对应；未完成 prefill 的行由 ModelRunner 置 None。
+        """
+        if len(token_ids) != len(seqs):
+            raise RuntimeError(f"token_ids 行数 {len(token_ids)} 与序列数 {len(seqs)} 不一致")
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
             self._settle_hybrid_checkpoint(seq)
@@ -912,6 +917,8 @@ class Scheduler:
             seq.num_scheduled_tokens = 0
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
+            if token_id is None:
+                raise RuntimeError(f"seq {seq.seq_id} 本步应产出 token，ModelRunner 却未采样该行")
             seq.append_token(token_id)
             self._check_finish(seq, token_id)
 

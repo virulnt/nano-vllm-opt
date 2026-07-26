@@ -15,6 +15,7 @@ from statistics import median
 from typing import Any, Iterable, Sequence
 
 from benchmark.config import TABLES, TableSpec
+from benchmark.mooncake_trace import MOONCAKE_BLOCK_TOKENS
 
 CELL_SCHEMA = "readme-fp8-cell/1"
 
@@ -75,24 +76,15 @@ def file_sha256(path: Path | str) -> str:
 # --- 读取与身份校验 -------------------------------------------------------------
 
 
-def load_cells(batch_dir: Path | str, *, phase: str = "confirmation",
+def load_cells(batch_dir: Path | str, *, phase: str = "pilot",
                subdir: str | None = None) -> list[dict]:
     """读入一个批次某个阶段的全部 cell，逐份校验身份后按稳定顺序返回。
 
     失败格照常返回（`status="error"`），完整 stdout/stderr 原样保留——只保留成功臂
     的结果表没法回答「有没有跑不起来的配置」，那正是最需要出现在报告里的信息。
     """
-    # phase 是"这批数是 pilot 还是 confirmation"，subdir 是"放在哪个子目录"。
-    # 两者是不同的轴：diagnostics 里放的仍是同一次 confirmation 的观测，只是不进主表。
     directory = subdir or phase
     batch_dir = Path(batch_dir)
-    frozen_path = batch_dir / "frozen.json"
-    frozen_payload = (json.loads(frozen_path.read_text(encoding="utf-8"))
-                      if frozen_path.is_file() else {})
-    strict_confirmation = (
-        phase == "confirmation"
-        and frozen_payload.get("metadata", {}).get("status") == "ready_for_confirmation"
-    )
     root = batch_dir / directory
     if not root.is_dir():
         raise SummaryError(f"批次缺少 {directory} 目录：{root}")
@@ -158,39 +150,12 @@ def load_cells(batch_dir: Path | str, *, phase: str = "confirmation",
             drift["manifest.seed"] = {"cell": dataset_seed, "manifest": manifest.seed}
         if drift:
             raise SummaryError(f"cell 与 manifest 身份不一致：{result_path}：{drift}")
-        if strict_confirmation and not manifest.is_official:
-            raise SummaryError(
-                f"confirmation cell 不是 official：{manifest_path} 缺 {manifest.missing_for_official()}"
-            )
-        quantized = cell.get("resolved_config", {}).get("quantization") == "w8a8_fp8"
-        expected_artifact = tuple(frozen_payload.get("metadata", {}).get("artifact_triple", ()))
-        if strict_confirmation and quantized and manifest.artifact_triple != expected_artifact:
-            raise SummaryError(
-                f"FP8 cell 的量化产物血缘不符：期望 {expected_artifact}，"
-                f"实际 {manifest.artifact_triple}（{manifest_path}）"
-            )
-        if strict_confirmation and not quantized and manifest.artifact_triple is not None:
-            raise SummaryError(f"原精度 cell 不应携带量化产物血缘：{manifest_path}")
         cell["_manifest"] = manifest.to_json()
         cell["_path"] = str(result_path)
         cells.append(cell)
 
     if len(fingerprints) > 1:
         raise SummaryError(f"批次内 frozen 指纹不一致，混入了不同冻结配置：{sorted(fingerprints)}")
-    if strict_confirmation:
-        actual_frozen = file_sha256(frozen_path)
-        if fingerprints != {actual_frozen}:
-            raise SummaryError(
-                f"cell 的 frozen 指纹与 frozen.json 不一致：cell={sorted(fingerprints)}，"
-                f"文件={actual_frozen}"
-            )
-        batch_ids = {cell.get("batch_id") for cell in cells}
-        frozen_batch_id = frozen_payload.get("batch_id")
-        if batch_ids != {frozen_batch_id}:
-            raise SummaryError(
-                f"cell batch_id 与 frozen.json 不一致：cell={sorted(batch_ids, key=str)}，"
-                f"frozen={frozen_batch_id!r}"
-            )
     cells.sort(key=lambda c: (c["table"], c["arm"], c.get("group", 0),
                               c.get("concurrency", 0), c.get("seed", 0)))
     return cells
@@ -499,6 +464,11 @@ def _summarize_decode_table(cells: list[dict], table: str, blockers: list[str],
     return entry
 
 
+def _single_token_output(request: dict) -> bool:
+    count = request.get("num_output_tokens")
+    return isinstance(count, int) and not isinstance(count, bool) and count <= 1
+
+
 def _table2_request_slo(request: dict, workload: dict) -> bool:
     if request.get("timed_out") is True or request.get("completed") is not True:
         return False
@@ -506,10 +476,33 @@ def _table2_request_slo(request: dict, workload: dict) -> bool:
     tpot = request.get("request_tpot_s")
     if not isinstance(ttft, (int, float)) or isinstance(ttft, bool) or not math.isfinite(ttft):
         return False
+    # 与 serving_metrics.meets_joint_slo 一致：恰好 1 token 的输出没有 request TPOT，只受 TTFT 约束。
+    if _single_token_output(request):
+        return ttft * 1000 <= float(workload["slo_ttft_ms"])
     if not isinstance(tpot, (int, float)) or isinstance(tpot, bool) or not math.isfinite(tpot):
         return False
     return ttft * 1000 <= float(workload["slo_ttft_ms"]) \
         and tpot * 1000 <= float(workload["slo_tpot_ms"])
+
+
+def _table2_arrival_bursts(rows: Sequence[dict]) -> dict | None:
+    """measurement 段（trace 时间轴）的成批到达统计；trace 缺失或 sha 不符时返回 None。
+
+    与拉伸系数无关：拉伸只缩放批间间隔，批大小不变。
+    """
+    from benchmark.mooncake_trace import arrival_burst_stats, load_trace
+
+    workload = next((row.get("workload", {}) for row in rows if "trace_path" in row.get("workload", {})), None)
+    if workload is None:
+        return None
+    path = Path(__file__).resolve().parent.parent / workload["trace_path"]
+    if not path.is_file() or file_sha256(path) != workload.get("trace_sha256"):
+        return None
+    requests = load_trace(path)
+    start = requests[0].arrival_s
+    measured = [r for r in requests
+                if float(workload["trace_warmup_s"]) <= r.arrival_s - start < float(workload["trace_window_s"])]
+    return arrival_burst_stats(measured)
 
 
 def _summarize_table2(cells: list[dict], blockers: list[str],
@@ -537,6 +530,8 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
             requests: list[dict] = []
             per_seed: list[dict[str, Any]] = []
             measurement_s = 0.0
+            gdn_unavailable_tokens = 0
+            gdn_unavailable_known = True
             for row in arm_rows:
                 observation = row.get("observation", {})
                 cohort = observation.get("cohort")
@@ -548,7 +543,8 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
                         f"期望 {expected}，实际 {None if not isinstance(cohort, list) else len(cohort)}"
                     )
                     continue
-                measurement_s += float(row.get("workload", {}).get("measurement_duration_s", 0.0))
+                measurement_s += float(observation.get("measurement_duration_s")
+                                     or row.get("workload", {}).get("measurement_duration_s", 0.0))
                 if len(cohort) < 100:
                     gate.append(f"table2/{label}/{arm}/seed={seed} 仅 {len(cohort)} 请求，门槛 100")
                 request_ids = [request.get("request_id") for request in cohort]
@@ -603,6 +599,13 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
                 host_measurement = observation.get("host_checkpoint_windows") or {}
                 host_measurement = host_measurement.get("measurement", {}) \
                     if isinstance(host_measurement, dict) else {}
+                gpu_measurement = (observation.get("gpu_checkpoint_windows") or {}).get("measurement")
+                block_size = int(row.get("resolved_config", {}).get("kvcache_block_size") or 0)
+                # 缺窗口计数器时记为未知，不能按 0 损失出表。
+                if isinstance(gpu_measurement, dict) and "clamped_blocks" in gpu_measurement and block_size:
+                    gdn_unavailable_tokens += int(gpu_measurement["clamped_blocks"]) * block_size
+                elif arm != "no_prefix":
+                    gdn_unavailable_known = False
                 per_seed.append({
                     "seed": seed, "requests": len(cohort),
                     "ttft_p95_s": _measurement(row, spec.value_key),
@@ -634,7 +637,8 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
                     if isinstance(request.get("request_tpot_s"), (int, float))
                     and not isinstance(request.get("request_tpot_s"), bool)
                     and math.isfinite(float(request["request_tpot_s"]))]
-            if len(ttft) != len(requests) or len(tpot) != len(requests):
+            multi_token = sum(not _single_token_output(request) for request in requests)
+            if len(ttft) != len(requests) or len(tpot) != multi_token:
                 blockers.append(f"table2/{label}/{arm} 的 TTFT/TPOT 含缺失或非有限样本")
             slo_ok = sum(request.get("slo_ok") is True for request in requests)
             ci_low, ci_high = wilson_interval(slo_ok, len(requests))
@@ -646,7 +650,25 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
                 )
             if measurement_s <= 0:
                 blockers.append(f"table2/{label}/{arm} 缺少 measurement_duration_s，无法计算达标吞吐")
+            capture = None
+            oracle_total = [request.get("oracle_reuse_tokens") for request in requests]
+            prompt_total = [request.get("prompt_tokens") for request in requests]
+            if all(isinstance(v, int) for v in oracle_total + prompt_total):
+                reused = sum(prompt_total) - sum(prefill)
+                oracle_sum = sum(oracle_total)
+                if reused < 0 or reused > oracle_sum:
+                    blockers.append(
+                        f"table2/{label}/{arm} 实际复用 {reused} 超出 [0, oracle={oracle_sum}]，"
+                        "oracle 与引擎口径不一致"
+                    )
+                capture = {
+                    "oracle_reuse_ratio": oracle_sum / sum(prompt_total),
+                    "capture_ratio": reused / oracle_sum if oracle_sum else None,
+                    "gdn_unavailable_ratio": (gdn_unavailable_tokens / oracle_sum
+                                              if oracle_sum and gdn_unavailable_known else None),
+                }
             scenario_entry["arms"][arm] = {
+                "capture": capture,
                 "seeds": seeds, "per_seed": sorted(per_seed, key=lambda item: item["seed"]),
                 "requests": len(requests), "timed_out": timed_out, "incomplete": incomplete,
                 "measurement_duration_s": measurement_s,
@@ -681,7 +703,20 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
                     })
             except SummaryError as exc:
                 blockers.append(f"table2/{label}/host_async 配对失败：{exc}")
+        stretches = {row.get("workload", {}).get("trace_time_stretch") for row in scenario_rows}
+        scenario_entry["trace_time_stretch"] = stretches.pop() if len(stretches) == 1 else None
         entry["scenarios"][scenario] = scenario_entry
+    # 截断统计只取决于 trace 窗口与输入上限，跨场景、臂、seed 必须一致。
+    trace_stats = {json.dumps(row.get("observation", {}).get("trace_stats"), sort_keys=True)
+                   for row in rows if row.get("observation", {}).get("trace_stats") is not None}
+    if len(trace_stats) > 1:
+        blockers.append(f"table2 的 trace_stats 跨 cell 不一致：{sorted(trace_stats)[:2]}")
+    elif trace_stats:
+        entry["trace_stats"] = json.loads(trace_stats.pop())
+        entry["arrival_bursts"] = _table2_arrival_bursts(rows)
+    intervals = {row.get("resolved_config", {}).get("hybrid_state_cache_interval")
+                 for row in rows if row.get("arm") != "no_prefix"} - {None}
+    entry["checkpoint_interval"] = intervals.pop() if len(intervals) == 1 else None
     try:
         paired_all = paired_median_reduction(
             rows, table=table, baseline_arm=spec.baseline_arm, arm="host_async",
@@ -703,8 +738,7 @@ def _summarize_table3(cells: list[dict], blockers: list[str],
     entry, rows = _base_entry(cells, table, blockers)
     # recompute 不参与逐 token 一致性门禁：它重新 prefill 走 chunk kernel，且另一条
     # 请求被抢占后本请求的 decode 批结构也随之改变，与 no_preempt 逐位等价从不是它的
-    # 设计保证——`benchmark/correctness.py`（6ebfb56c）与 `orchestrator._validate_
-    # table3_harness_group` 都已把这条比较改成只记录不否决，这里补齐同一政策。
+    # 设计保证，因此该差异只记录、不否决。
     bad = [row for row in _rows_for(cells, table)
            if row.get("arm") != "recompute"
            and row.get("observation", {}).get(spec.correctness_key) is not True]
@@ -776,6 +810,29 @@ def _mib(value: int) -> str:
     return f"{value / 2**20:.1f} MiB"
 
 
+_HOST_POOL_LOG = "HYBRID_PREFIX_HOST_POOL "
+
+
+def _hybrid_state_allocation(cell: dict) -> dict:
+    """返回 cell 的 GDN 状态分配；host/staging 缺报时用引擎启动日志回填。
+
+    2026-09-25 之前的 worker 从 runner 上找 CPU 层，而它只挂在 worker.resources，
+    于是 host/staging 恒报 0。引擎建池时打印的 ``HYBRID_PREFIX_HOST_POOL`` 行来自真实
+    分配，可以替代；日志缺失时保持原值，不猜。
+    """
+    allocation = dict(cell.get("observation", {}).get("hybrid_state_allocation") or {})
+    if not allocation or allocation.get("host_checkpoint_slots"):
+        return allocation
+    logged = [line[len(_HOST_POOL_LOG):] for line in str(cell.get("stdout") or "").splitlines()
+              if line.startswith(_HOST_POOL_LOG)]
+    if len(logged) != 1:
+        return allocation
+    pool = json.loads(logged[0])
+    allocation.update(host_checkpoint_slots=pool["checkpoints"], host_bytes=pool["host_bytes"],
+                      staging_slots=pool["staging_slots"], staging_bytes=pool["staging_bytes"])
+    return allocation
+
+
 def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
     matrix = frozen.get("matrix", {})
     workload = frozen.get("workload", {})
@@ -806,6 +863,43 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
         f"GEMM={stack.get('w8a8_fp8_gemm_backend')}; producer={stack.get('w8a8_fp8_producer_backend')}; "
         f"TP={metadata.get('tensor_parallel_size')}"
     )
+    t2o = t2.get("engine_overrides", {})
+    if "trace_path" in t2w:
+        t2_protocol = (
+            f"Mooncake FAST'25 Tool&Agent trace ({t2w.get('trace_path')}, sha256 "
+            f"{str(t2w.get('trace_sha256'))[:12]}); first {t2w.get('trace_window_s')} s, "
+            f"first {t2w.get('trace_warmup_s')} s as cache warmup; input capped at "
+            f"{t2w.get('trace_input_cap')} (512-aligned); original output lengths; stretch="
+            + ", ".join(f"{name}: {spec.get('trace_time_stretch')}x"
+                        for name, spec in t2.get("scenarios", {}).items())
+            + f"; {t2.get('groups')} seeds (synthetic token seed); max_len/batched/seqs="
+            f"{t2w.get('max_model_len')}/{t2w.get('max_num_batched_tokens')}/{t2w.get('max_num_seqs')}; "
+            f"cache interval/slots={t2o.get('hybrid_state_cache_interval')}/"
+            f"{t2o.get('hybrid_state_cache_slots')}; host={t2o.get('hybrid_state_host_bytes', 0) / 2**30:.0f} GiB; "
+            f"KV blocks 钉死={t2o.get('num_kvcache_blocks')}"
+        )
+    else:
+        t2_protocol = (
+             f"scenarios=" + ", ".join(
+                 f"{name}: {spec.get('revisit_docs')} docs"
+                 for name, spec in t2.get("scenarios", {}).items()
+             ) + f"; shared prefix={t2w.get('revisit_prefix_tokens')}; "
+             f"{t2w.get('prompt_tokens')} / {t2w.get('output_tokens')} tokens; "
+             f"revisit={t2w.get('revisit_pattern')}; Poisson {t2w.get('offered_rate_req_s')} req/s; "
+             f"warmup/measure/drain={int(t2w.get('warmup_duration_s', 0))}/"
+             f"{int(t2w.get('measurement_duration_s', 0))}/{int(t2w.get('drain_timeout_s', 0))} s × "
+             f"{t2.get('groups')} seeds; SLO TTFT/TPOT={t2w.get('slo_ttft_ms')}/"
+             f"{t2w.get('slo_tpot_ms')} ms; max_len/batched/seqs={t2w.get('max_model_len')}/"
+             f"{t2w.get('max_num_batched_tokens')}/{t2w.get('max_num_seqs')}; GPU util="
+             f"{t2.get('engine_overrides', {}).get('gpu_memory_utilization')}; cache interval/slots="
+             f"{t2.get('engine_overrides', {}).get('hybrid_state_cache_interval')}/"
+             f"{t2.get('engine_overrides', {}).get('hybrid_state_cache_slots')}; host="
+             f"{t2.get('engine_overrides', {}).get('hybrid_state_host_bytes', 0) / 2**30:.0f} GiB; "
+             f"staging={t2.get('engine_overrides', {}).get('hybrid_state_host_staging_slots')} "
+             f"(额外 HBM 见 Actual 行); KV blocks 钉死="
+             f"{t2.get('engine_overrides', {}).get('num_kvcache_blocks')}，resolved GPU/host="
+             f"{blocks('table2', 'gpu_only')}/{blocks('table2', 'host_async')}"
+        )
     table_rows = [
         ["Public FP8 stack", common_stack],
         ["Table 1 protocol",
@@ -816,26 +910,7 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"randomized arm order; prefix cache off; "
          f"GPU util={t1.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
          f"KV blocks={blocks('table1')}"],
-        ["Table 2 protocol",
-         f"scenarios=" + ", ".join(
-             f"{name}: {spec.get('revisit_docs')} docs"
-             for name, spec in t2.get("scenarios", {}).items()
-         ) + f"; shared prefix={t2w.get('revisit_prefix_tokens')}; "
-         f"{t2w.get('prompt_tokens')} / {t2w.get('output_tokens')} tokens; "
-         f"revisit={t2w.get('revisit_pattern')}; Poisson {t2w.get('offered_rate_req_s')} req/s; "
-         f"warmup/measure/drain={int(t2w.get('warmup_duration_s', 0))}/"
-         f"{int(t2w.get('measurement_duration_s', 0))}/{int(t2w.get('drain_timeout_s', 0))} s × "
-         f"{t2.get('groups')} seeds; SLO TTFT/TPOT={t2w.get('slo_ttft_ms')}/"
-         f"{t2w.get('slo_tpot_ms')} ms; max_len/batched/seqs={t2w.get('max_model_len')}/"
-         f"{t2w.get('max_num_batched_tokens')}/{t2w.get('max_num_seqs')}; GPU util="
-         f"{t2.get('engine_overrides', {}).get('gpu_memory_utilization')}; cache interval/slots="
-         f"{t2.get('engine_overrides', {}).get('hybrid_state_cache_interval')}/"
-         f"{t2.get('engine_overrides', {}).get('hybrid_state_cache_slots')}; host="
-         f"{t2.get('engine_overrides', {}).get('hybrid_state_host_bytes', 0) / 2**30:.0f} GiB; "
-         f"staging={t2.get('engine_overrides', {}).get('hybrid_state_host_staging_slots')} "
-         f"(额外 HBM 见 Actual 行); KV blocks 钉死="
-         f"{t2.get('engine_overrides', {}).get('num_kvcache_blocks')}，resolved GPU/host="
-         f"{blocks('table2', 'gpu_only')}/{blocks('table2', 'host_async')}"],
+        ["Table 2 protocol", t2_protocol],
         ["Table 3 protocol",
          f"2 deterministic requests (prompt seed 20260908), "
          f"{t3w.get('context')} / {t3w.get('decode_tokens')} tokens; "
@@ -861,8 +936,7 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
                   "tableA_ppl"):
         for arm in sorted({cell["arm"] for cell in rows(table)}):
             arm_rows = [cell for cell in rows(table, arm) if cell.get("status") == "ok"]
-            allocations = [cell.get("observation", {}).get("hybrid_state_allocation", {})
-                           for cell in arm_rows]
+            allocations = [_hybrid_state_allocation(cell) for cell in arm_rows]
             allocations = [item for item in allocations if item]
             if not allocations:
                 continue
@@ -885,12 +959,8 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
 
 
 def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
-              phase: str = "confirmation") -> dict:
-    """从落盘 cell 按各表自己的统计协议汇总；样本不足只降级为 warnings，不拒绝发布。
-
-    个人复现项目不做 frozen/source/evidence 的批次级复验——那套协议曾用于确认
-    级发布前的证据封存，已随 `confirmation`/`--strict` 入口一起移除。
-    """
+              phase: str = "pilot") -> dict:
+    """从落盘 cell 按各表自己的统计协议汇总；样本不足只降级为 warnings。"""
     batch_dir = Path(batch_dir)
     cells = load_cells(batch_dir, phase=phase)
     tables = tuple(tables) if tables is not None else tuple(TABLES)
@@ -914,14 +984,10 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
             blockers.append(f"{table} 汇总失败：{exc}")
 
     batch_id = cells[0].get("batch_id") if cells else None
-    frozen_path = batch_dir / "frozen.json"
-    if not frozen_path.is_file():
-        # pilot 没有 frozen.json，Table 0 的工作点改读运行时落盘的那份配置副本。
-        frozen_path = batch_dir / f"{phase}-config.json"
-    frozen_raw = frozen_path.read_bytes() if frozen_path.is_file() else b"{}"
-    frozen = json.loads(frozen_raw)
-    setup = dict(frozen.get("metadata", {}))
-    setup["table0_rows"] = _build_table0_rows(frozen, cells)
+    config_path = batch_dir / f"{phase}-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    setup = dict(config.get("metadata", {}))
+    setup["table0_rows"] = _build_table0_rows(config, cells)
     return {
         "schema": "readme-fp8-summary/2", "batch_id": batch_id, "phase": phase,
         "batch_dir": str(batch_dir), "setup": setup,
@@ -986,7 +1052,79 @@ def render_tables(summary: dict) -> str:
 
     if "table2" in tables:
         entry, spec = tables["table2"], TABLES["table2"]
-        lines += ["### 表 2：混合前缀复用", "",
+        def pct(value):
+            return "—" if value is None else f"{value * 100:.1f}%"
+
+        if any((stat.get("capture") is not None)
+               for scenario_entry in entry.get("scenarios", {}).values()
+               for stat in scenario_entry["arms"].values()):
+            scenarios = entry.get("scenarios", {})
+            # 主表只放负载最高（拉伸最小）的一档：拉伸不改变批内并发，各档结果近乎相同，
+            # 并列只会制造「负载轴」的假象；其余档保留在明细表。
+            stretched = {name: s["trace_time_stretch"] for name, s in scenarios.items()
+                         if isinstance(s.get("trace_time_stretch"), (int, float))}
+            headline = [min(stretched, key=stretched.get)] if len(stretched) == len(scenarios) and stretched \
+                else list(scenarios)
+            lines += ["### 表 2：混合前缀复用（Mooncake Tool&Agent trace 回放）", "",
+                      ("| 负载 | 配置 | 前缀复用捕获率 | GDN checkpoint 不可用 / oracle | "
+                       "实际预填充 token/请求 | TTFT p50 / p95（ms） | 请求级 TPOT p50 / p99（ms/token） | 请求数 |"),
+                      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            for scenario in headline:
+                scenario_entry = scenarios[scenario]
+                load = scenario or "default"
+                if scenario in stretched:
+                    load += f"（拉伸 {stretched[scenario]:g}×）"
+                for arm in spec.arms:
+                    stat = scenario_entry["arms"].get(arm)
+                    if stat is None:
+                        continue
+                    capture = stat.get("capture") or {}
+                    lines.append(
+                        f"| {load} | {arm} | {pct(capture.get('capture_ratio'))} | "
+                        f"{pct(capture.get('gdn_unavailable_ratio')) if arm != 'no_prefix' else '—'} | "
+                        f"{stat['prefill_tokens_per_request']:.1f} | "
+                        f"{stat['ttft_p50_s'] * 1000:.1f} / {stat['ttft_p95_s'] * 1000:.1f} | "
+                        f"{stat['request_tpot_p50_s'] * 1000:.2f} / {stat['request_tpot_p99_s'] * 1000:.2f} | "
+                        f"{stat['requests']} |"
+                    )
+            oracle = next((stat["capture"]["oracle_reuse_ratio"]
+                           for scenario_entry in scenarios.values()
+                           for stat in scenario_entry["arms"].values() if stat.get("capture")), None)
+            lines += ["", f"engine oracle（无限缓存可复用 token / 输入 token）：{pct(oracle)}", ""]
+            notes = []
+            trace_stats = entry.get("trace_stats")
+            if trace_stats:
+                notes.append(
+                    f"输入截断：窗口内 {trace_stats['truncated_requests']} / {trace_stats['requests']} 条请求超出上限，"
+                    f"截去 {pct(trace_stats['removed_input_fraction'])} 输入 token；被截去的多是长请求的独有尾部，"
+                    f"trace oracle（512 粒度）因此由 {pct(trace_stats['trace_oracle_before_truncation'])} "
+                    f"升至 {pct(trace_stats['trace_oracle_after_truncation'])}。复用比例只对截断后的负载成立。"
+                )
+            bursts = entry.get("arrival_bursts")
+            if bursts:
+                notes.append(
+                    f"成批到达：measurement 段 trace 时间戳只有 {bursts['arrival_instants']} 个取值，"
+                    f"间隔 {bursts['min_instant_gap_s']:g}–{bursts['max_instant_gap_s']:g} s（拉伸前），"
+                    f"每个时刻平均 {bursts['mean_requests_per_instant']:.1f}、最多 "
+                    f"{bursts['max_requests_per_instant']} 条请求同时到达。拉伸只放大批间空闲，"
+                    "不改变批内并发。"
+                )
+            if len(headline) < len(scenarios):
+                notes.append("其余拉伸档见明细表。")
+            if trace_stats:
+                notes.append("各 seed 只改变 hash→token 的合成内容，到达时刻与长度相同；请求数是同一批请求的"
+                             "重复测量，不是更多独立负载。")
+            interval = entry.get("checkpoint_interval")
+            if trace_stats and interval and MOONCAKE_BLOCK_TOKENS % interval == 0:
+                notes.append(
+                    f"trace 前缀粒度（{MOONCAKE_BLOCK_TOKENS}）是 checkpoint 间隔（{interval}）的整数倍，"
+                    "分叉点恰好落在 checkpoint 边界，捕获率因此偏乐观；任意位置分叉的真实文本"
+                    "每次命中最多多损失一个间隔。"
+                )
+            for note in notes:
+                lines += [f"> {note}", ""]
+
+        lines += ["#### 表 2 明细", "",
                   "| 场景 | 配置 | TTFT p50 / p95 / p99（ms） | 实际预填充 token/请求 | "
                   "请求级 TPOT p50 / p99（ms/token） | SLO 达标 / 总请求 [95% 区间] | "
                   "超时 / 未完成 | 达标吞吐（请求/秒） |",
@@ -1025,9 +1163,9 @@ def render_tables(summary: dict) -> str:
                     f"{paired['reduction_pct']:.2f}%（{paired['n_pairs']} 对的中位数） |"
                 )
         lines += ["", "#### 表 2 机制统计（仅 measurement 窗口）", "",
-                  "| 场景 | 配置 | GPU 命中 / lookup | GPU published（含 miss 补种） | "
+                  "| 场景 | 配置 | 前缀命中 / lookup（两层合计） | 其中 host 层命中 | GPU published（含 miss 补种） | "
                   "host restore | host D2H / H2D（MiB） | seed host published / skipped_no_staging |",
-                  "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
 
         def window_total(per_seed, key, counter):
             return sum(int(((item.get(key) or {}).get("measurement", {}).get(counter, 0)) or 0)
@@ -1046,16 +1184,19 @@ def render_tables(summary: dict) -> str:
                 gpu_hits = window_total(per_seed, "gpu_checkpoint_windows", "hits")
                 gpu_lookups = window_total(per_seed, "gpu_checkpoint_windows", "lookups")
                 gpu_published = window_total(per_seed, "gpu_checkpoint_windows", "published")
+                host_hits = window_total(per_seed, "host_checkpoint_windows", "hits")
                 host_restores = window_total(per_seed, "host_checkpoint_windows", "completed")
                 d2h = sum(item.get("host_d2h_measurement_bytes", 0) for item in per_seed) / 2**20
                 h2d = sum(item.get("host_h2d_measurement_bytes", 0) for item in per_seed) / 2**20
                 seed_published = seed_total(per_seed, "host_checkpoint_seed_delta", "published")
                 seed_skipped = seed_total(per_seed, "host_checkpoint_seed_delta", "skipped_no_staging")
                 lines.append(
-                    f"| {label} | {arm} | {gpu_hits} / {gpu_lookups} | {gpu_published} | "
+                    f"| {label} | {arm} | {gpu_hits} / {gpu_lookups} | {host_hits} | {gpu_published} | "
                     f"{host_restores} | {d2h:.1f} / {h2d:.1f} | {seed_published} / {seed_skipped} |"
                 )
-        lines += ["", "> `published` 是该窗口目录计数，包含 KV/checkpoint miss 后的共享前缀补种；"
+        lines += ["", "> 前缀命中由 GPU 目录在每次真实分配时记账，命中落在哪一层都计入；"
+                  "GPU 层命中 = 两层合计 − host 层命中。", "",
+                  "> `published` 是该窗口目录计数，包含 KV/checkpoint miss 后的共享前缀补种；"
                   "它不是“measurement 命中率”的分母，也不能单独解释为 decode 收尾污染。"
                   "整段 warmup＋measurement＋drain 的 traffic delta 仅保留在原始 cell，不混入本表。", ""]
 
