@@ -6,7 +6,7 @@
 
 - **量化与 CUDA 融合**：compressed-tensors FP8 W8A8 权重、运行时 FP8 KV、GDN decode
   前端融合与 producer 量化融合；
-- **混合前缀复用**：ARC 管理的 KV 前缀块 + GPU/CPU 两层 GDN state checkpoint；
+- **混合前缀复用**：KV 前缀块 + GPU/CPU 两层 GDN state checkpoint（淘汰默认 LRU，ARC 为显式可选）；
 - **混合状态抢占恢复**：KV 与 GDN state 作为同一 checkpoint 异步换出/换回（`hybrid_swap`）。
 
 Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保留能力，仍受同一套
@@ -44,7 +44,7 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 | --- | --- |
 | `main.py` | Qwen3.5-4B 单卡 CLI 入口 |
 | `myvllm/config.py`、`myvllm/preflight.py` | `Config` 字段与执行路径校验 |
-| `myvllm/engine/` | 调度、单卡 worker、runtime_memory / runtime_client、`kv/`（block manager、backend/layout/quant、前缀缓存与 ARC、驱逐）、`hybrid/`（state / prefix / offload / swap / transfer）、投机 |
+| `myvllm/engine/` | 调度、单卡 worker、runtime_memory / runtime_client、`kv/`（block manager、backend/layout/quant、前缀缓存（LRU 默认 / ARC 可选）、驱逐）、`hybrid/`（state / prefix / offload / swap / transfer）、投机 |
 | `myvllm/layers/`、`myvllm/models/` | 模型组件与 Qwen3 / Qwen3.5 / Llama / EAGLE-3 定义 |
 | `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle |
 | `operators/` | 算子族 `attention`（含 `preprocess` 融合与 `decode_tuning`）、`kv`、`kv_scoring`（可选驱逐分数，默认不启用）、`quant`、`gemm/{int8,fp8}`、`recurrent/gdn`；每族含 cuda / cutlass / triton / pytorch oracle，只放数学语义、layout 契约与 kernel；`common/` 放 CUDA extension JIT 加载器与共用归约 / activation 量化头；backend 选择、运行时状态与生命周期在 `myvllm/` |

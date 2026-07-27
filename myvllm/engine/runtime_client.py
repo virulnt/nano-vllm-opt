@@ -54,11 +54,17 @@ class RuntimeClient:
     def release_prefix_capture(self, host_slot: int) -> None:
         self.worker.release_prefix_capture(host_slot)
 
+    def prefix_staging_free(self) -> int:
+        return self.worker.prefix_staging_free()
+
+    def start_prefix_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
+        return self.worker.start_prefix_demotion(checkpoint_slot, host_slot)
+
     def prefix_restore_available(self) -> bool:
         return self.worker.prefix_restore_available()
 
-    def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
-        return self.worker.start_prefix_restore(seq_id, host_slot)
+    def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
+        return self.worker.start_prefix_restore(seq_id, host_slot, backfill_slot)
 
     def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
         return self.worker.poll_prefix_restore(seq_id, host_slot)

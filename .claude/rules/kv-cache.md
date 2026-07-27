@@ -40,6 +40,7 @@ paths:
   命中 chunk 只把连续 miss 区间搬到 staging 前部再 scatter 回 KV，落地后以冻结的链式 hash 重新注册
   （已有 canonical 则合并）；GDN state 一律从 swap 快照精确恢复，
   不走 prefix 检查点。`swapping_out` / `restoring` 队列计入 GDN active slot 持有者。
+- KV Prefix Cache 与 GDN GPU 检查点的淘汰默认都是 LRU；ARC 只在显式配置时启用。
 - KV Prefix Cache 的 ARC（`kv/prefix_cache.py`）把物理所有权事件与内容访问分开：每次取块
   （纯空块或淘汰）都做 admission，ghost 命中先调 `target_t1` 再按新目标选 victim 并进
   `T2_active`；前缀命中无论块在空闲池还是仍被持有（`BlockManager` 调 `touch`）都晋升 T2；
@@ -50,6 +51,11 @@ paths:
   owner 取得物理 slot 后 `apply_admission` 一次提交，全 pin 的 reserve 失败不留策略副作用。
   `reserve` 对已发布的同 hash 计一次命中后返回 -1，对已有 pending save 的同 hash 直接返回
   -1；检查点边界无法 preview canonical hash 时显式报错，不静默跳过。
+- `hybrid_state_materialization="in_kernel"`（默认 `step_end`）：前向中途导出点须满足
+  `p % block_size == 0` 且 `(p - 本步起点) % 64 == 0`，没有合法点时照旧截断走步末保存；含导出点的行
+  结束本步 prefill 准入。导出点只写 GPU（不做 CPU 直写），与步末点按 fork > tail > decode > interval
+  排序预留；`settle` 先校验全部导出点再发布，任一不符整批 abort 后报错，`drop` 回收全部未发布槽位。
+  导出 kernel 复刻 FLA 0.5.2，版本或派发路径不符时显式报错。
 - GDN active slot 默认在新分配时清零；`reserve_slot` 与 `slot_ids_for_with_new` 的
   `overwritten_ids` 跳过清零，调用方必须在任何前向读取前整片覆盖，且覆盖写入排在
   compute stream 之后。

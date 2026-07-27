@@ -3,6 +3,22 @@ from dataclasses import dataclass
 import torch
 
 
+@dataclass(frozen=True, slots=True)
+class GDNExportMetadata:
+    """本步 prefill 前向中途写入 GDN 检查点池的导出点（``hybrid_state_materialization="in_kernel"``）。
+
+    全部由 runner 按 host 已知的序列切分编好，层内不再做 host 侧计算。
+    """
+
+    # (NT,) int32：本批全局 64-token 块号 → 检查点槽位，-1 不导出；供 recurrence kernel 旁路写出。
+    export_slot: torch.Tensor
+    # (M,) int64：各导出点的检查点槽位，与 conv_rows 的分组同序。
+    slots: torch.Tensor
+    # (M * kernel,) int64：各导出点之前 ``kernel`` 个 token 在 packed 输入中的行号，时间升序；
+    # 即该点的 conv state（卷积 history 的最后 kernel 列）。
+    conv_rows: torch.Tensor
+
+
 @dataclass(slots=True)
 class PrefillGroup:
     """一段连续 query rows 的 prefill 分组。"""
@@ -39,6 +55,7 @@ class Context:
     # Hybrid GDN state mapping。
     query_lengths: tuple[int, ...] | None = None
     state_slots: torch.Tensor | None = None
+    gdn_exports: GDNExportMetadata | None = None
 
 
 _CONTEXT = Context()
@@ -61,6 +78,7 @@ def set_context(
     prefill_groups=None,
     query_lengths=None,
     state_slots=None,
+    gdn_exports=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -76,6 +94,7 @@ def set_context(
         prefill_groups=prefill_groups,
         query_lengths=query_lengths,
         state_slots=state_slots,
+        gdn_exports=gdn_exports,
     )
 
 

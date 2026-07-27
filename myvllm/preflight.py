@@ -279,6 +279,8 @@ def run_preflight(
         raise TypeError("hybrid_state_host_lookup 必须是 bool")
     if type(config.hybrid_state_host_sync_restore) is not bool:
         raise TypeError("hybrid_state_host_sync_restore 必须是 bool")
+    if config.hybrid_state_materialization not in ("step_end", "in_kernel"):
+        raise ValueError("hybrid_state_materialization 必须是 'step_end' 或 'in_kernel'")
 
     if config.hybrid_swap_chunk_bytes < 1:
         raise ValueError("hybrid_swap_chunk_bytes 必须 >= 1")
@@ -424,6 +426,12 @@ def run_preflight(
             unsupported.append("暂不支持 speculative decoding")
         if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
             unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
+        if config.hybrid_state_materialization == "in_kernel":
+            if not config.enable_prefix_cache:
+                unsupported.append("hybrid_state_materialization='in_kernel' 要求 enable_prefix_cache=True")
+            # 导出点落在 FLA 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
+            if config.max_num_batched_tokens < 64:
+                unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
 
         if unsupported:
             raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
@@ -432,6 +440,8 @@ def run_preflight(
         raise ValueError("hybrid_swap 仅支持 Qwen3.5 text-only")
     elif config.hybrid_state_host_bytes:
         raise ValueError("hybrid_state_host_bytes 仅支持 Qwen3.5 text-only")
+    elif config.hybrid_state_materialization != "step_end":
+        raise ValueError("hybrid_state_materialization='in_kernel' 仅支持 Qwen3.5 text-only")
 
     frontend_error = _cuda_gdn_decode_frontend_error(config)
     if config.gdn_decode_frontend_backend == "auto":

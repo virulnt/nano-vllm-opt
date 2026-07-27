@@ -6,7 +6,9 @@ from typing import Protocol
 from myvllm.config import Config
 from myvllm.engine.hybrid.offload import HybridPrefixTransferQuarantined
 from myvllm.engine.hybrid.prefix import (
+    PLACEMENT_BACKFILL,
     GDNCheckpointManager,
+    GPUCheckpointVictim,
     HostCheckpointHandle,
     HostCheckpointIndex,
     HybridStateIndex,
@@ -59,8 +61,13 @@ class HybridPrefixHooks(Protocol):
     def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool: ...
     def poll_prefix_capture(self, host_slot: int) -> bool: ...
     def release_prefix_capture(self, host_slot: int) -> None: ...
+    def prefix_staging_free(self) -> int: ...
+    # GPU 检查点降级：快照在调用时入队 compute stream，完成与回收走 capture 的
+    # poll_prefix_capture / release_prefix_capture（按 host 槽位寻址）。
+    def start_prefix_demotion(self, checkpoint_slot: int, host_slot: int) -> bool: ...
     def prefix_restore_available(self) -> bool: ...
-    def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool: ...
+    # backfill_slot 为已 reserve 的 GPU 检查点槽，-1 表示不回填；回填拷贝排在完成事件之前。
+    def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int) -> bool: ...
     # 恢复必须按 (seq_id, host_slot) 寻址：一份 host 检查点可以同时被多个请求读，
     # 只按槽位号索引会让后来的那趟覆盖前一趟的 event。
     def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool: ...
@@ -77,11 +84,18 @@ class PrefixRestoreLease:
 
     请求本身已经回到普通的 waiting/running 生命周期，这里只跟资源走：请求提前结束
     或被 abort 都不影响归还时机——归还只看 DMA 是否落地。
+
+    ``backfill_slot`` 是同一趟 DMA 顺带写入的 GPU 检查点槽（pending，pin 由租约持有）。
+    内容来自按内容寻址的 host 检查点，请求 abort 不使它失效，因此落地后照常发布；
+    只有传输本身终止且已确认停止时才 abort。
     """
 
     seq_id: int
     handle: HostCheckpointHandle
     num_blocks: int
+    backfill_slot: int = -1
+    # 准入时（此刻持有 KV 引用）冻结的链上哈希；发布时消费请求可能已结束、块表已清空。
+    backfill_chain: tuple[int, ...] = ()
 
 
 class Scheduler:
@@ -134,6 +148,7 @@ class Scheduler:
                 # 它，目录本身仍归约束在 reset 时清空。混在一起会让对照组的 reset
                 # 漏清 host 层，warmup 之后的写入成本随之消失。
                 config.hybrid_state_host_lookup,
+                config.hybrid_state_materialization,
             )
             if gpu_index is not None
             else None
@@ -145,7 +160,7 @@ class Scheduler:
         # waiting/running 里正常调度，不在这里。
         self.prefix_restore_leases: deque[PrefixRestoreLease] = deque()
         # 上一次 schedule 里有恢复因为拿不到资源而被推迟。周期性写入据此让位，
-        # 否则连续 write-through 会把 H2D 饿死（staging 是有界的）。
+        # 否则连续的 CPU 直写与降级会把 H2D 饿死（staging 是有界的）。
         self._restore_deferred = False
         # 传输被隔离后不能确认 DMA 已停，相关 host 存储必须保留到 teardown，
         # 且引擎不得继续调度——与 hybrid swap 的 fatal 处理同一套原则。
@@ -452,12 +467,17 @@ class Scheduler:
                 # 停靠会在预算充足时也截断，因此必须显式收尾。空出的预算至多是这条 prompt
                 # 的余数，下一步它收尾时再分给后面的请求。
                 break
+            if seq.gdn.exports:
+                # in_kernel 导出替代了截断，但不放开 prefill 并发：计划了导出点的行与截断一样
+                # 结束本步 prefill 准入。依据是计划本身，不看稍后的预留是否成功。
+                break
 
         # 预留必须晚于全部 allocate：命中槽位在 allocate 里被钉住，之后淘汰才不会
         # 挑中本步正要载入的那一份。预留失败只是这一步没缓存成，不改变调度结果。
+        # 被淘汰的条目在这里就决定是否降级：快照要排在本步前向的步末保存之前。
         if self.gdn is not None:
-            for seq in scheduled_seqs:
-                self.gdn.reserve(seq, self.block_manager.preview_block_hash_at)
+            for victim in self.gdn.reserve_step(scheduled_seqs, self.block_manager.preview_block_hash_at):
+                self._demote_gpu_victim(victim)
 
         self._update_pressure_state()
         if not scheduled_seqs and (
@@ -506,17 +526,18 @@ class Scheduler:
             seq.drop_drafts()
 
     def _settle_hybrid_checkpoint(self, seq: Sequence) -> None:
-        """前向已完成：结算 GPU 层的 pin 与写回槽位，并把新边界排进 CPU 层。
+        """前向已完成：结算 GPU 层的 pin 与写回槽位；GPU 存不下的语义点改写 CPU 层。
 
         必须在 ``hash_blocks`` 之后、``num_cached_tokens`` 推进之前调用——发布用的
         身份是本步刚注册的那个块的链式哈希。
         """
         if self.gdn is None:
             return
-        content_hash = self.gdn.settle(seq, self.block_manager.block_hash_at)
+        content_hash = self.gdn.settle(seq, self.block_manager.block_hash_at, self.block_manager.chain_hashes)
         if content_hash != -1:
-            # CPU 层的预留独立于 HBM 槽位：稀缺的是 HBM，容量便宜的是 host，前者满了
-            # 不能连累后者——被 HBM 冲刷掉的那些边界正是 CPU 层存在的理由。
+            # GPU 存下的边界不在这里写 CPU：等它被淘汰时由 _demote_gpu_victim 决定。
+            # GPU 槽位全部钉住时则没有日后可降级的那一份，只能此刻从 active state 直写，
+            # 否则 HBM 满会连带丢掉 CPU 层的覆盖。准入见 GDNCheckpointManager.host_admits。
             self._start_host_capture(seq, content_hash)
 
     def _start_host_capture(self, seq: Sequence, content_hash: int) -> None:
@@ -588,8 +609,16 @@ class Scheduler:
         self.block_manager.allocate(seq, num_cached_blocks)
         handle = seq.gdn.handle
         assert handle is not None, "host tier 命中必须在 allocate 里 pin 住 handle"
-        if not hooks.start_prefix_restore(seq.seq_id, handle.slot):
+        # 晚于 allocate：本步已接纳请求的 GPU 命中槽此时都已 pin，回填淘汰不会挑中它们。
+        # 链在此刻冻结：allocate 刚绑好命中的块，块表此后可能随请求结束清空。
+        backfill_chain = self.block_manager.chain_hashes(seq, num_cached_blocks * self.block_size)
+        # 若回填淘汰出需要降级的 victim，快照在这里入队，早于下面 start_prefix_restore 里
+        # copy stream 等待的 compute 事件，回填写入因此不会抢在快照之前。
+        backfill_slot = self._reserve_prefix_backfill(handle.content_hash)
+        if not hooks.start_prefix_restore(seq.seq_id, handle.slot, backfill_slot):
             # 资源在两次调用之间被抢走：完整回滚，绝不留下半份准入状态。
+            # 此时还没有任何拷贝入队，回填槽可以立即放弃。
+            self._abort_prefix_backfill(backfill_slot)
             self.block_manager.deallocate(seq)
             self.hybrid_host_index.release(handle)
             seq.gdn.release_host()
@@ -606,7 +635,7 @@ class Scheduler:
         except RuntimeError:
             # 入队阶段就失败：还没有任何东西提交，完整回滚后 fail-stop。
             self.hybrid_host_index.stats.transfer_failures += 1
-            self._cancel_prefix_restore(seq)
+            self._cancel_prefix_restore(seq, backfill_slot)
             self.block_manager.deallocate(seq)
             self.waiting.popleft()
             self.dead_seq_ids.append(seq.seq_id)
@@ -616,12 +645,72 @@ class Scheduler:
         # release_host 交还的边界正是可以跳过前向的那段。
         seq.num_cached_tokens = seq.gdn.release_host()
         self.prefix_restore_leases.append(
-            PrefixRestoreLease(seq.seq_id, handle, seq.num_cached_tokens // self.block_size)
+            PrefixRestoreLease(
+                seq.seq_id, handle, seq.num_cached_tokens // self.block_size, backfill_slot, backfill_chain
+            )
         )
         if self.host_sync_restore:
             # 传输已经落地，资源没有理由再压一步。
             self.poll_prefix_restores()
         return True
+
+    def _reserve_prefix_backfill(self, content_hash: int) -> int:
+        """为 host 命中预留 GPU 回填槽；失败只是不回填，恢复照常（缓存写入不阻塞请求）。"""
+        result = self.gdn.gpu.admit(content_hash, PLACEMENT_BACKFILL)
+        stats = self.hybrid_host_index.stats
+        if result.slot == -1:
+            stats.backfill_skipped += 1
+        else:
+            stats.backfill_reserved += 1
+        if result.victim is not None:
+            # 紧随其后的恢复还要一份 staging：恢复优先于降级。
+            self._demote_gpu_victim(result.victim, keep_staging=1)
+        return result.slot
+
+    def _demote_gpu_victim(self, victim: GPUCheckpointVictim, keep_staging: int = 0) -> None:
+        """把刚被 GPU 淘汰、仍有价值的检查点降级到 CPU 层；任何条件不满足都只是丢弃。
+
+        必须在该槽的新写入入队之前调用（见 ``start_prefix_demotion``）。发布走
+        ``poll_host_captures``：D2H 落地前两层都不可命中它。
+        """
+        index = self.hybrid_host_index
+        if index is None:
+            return
+        stats = index.stats
+        if not victim.worth_keeping:
+            stats.demote_skipped_not_worth += 1
+            return
+        if index.contains(victim.content_hash):
+            stats.demote_skipped_host_has += 1
+            return
+        if not self.block_manager.chain_resident(victim.chain):
+            stats.demote_skipped_unreachable += 1
+            return
+        hooks = self._hybrid_prefix_hooks
+        if hooks is None:
+            raise RuntimeError("开启 CPU 检查点层必须先绑定 hybrid prefix transfer hooks")
+        # 已有请求等着 H2D 时不抢 staging（与 _start_host_capture 的让位规则一致）。
+        # 先于 reserve_capture 判断：后者池满时会淘汰一份 READY 检查点。
+        if self._restore_deferred or hooks.prefix_staging_free() <= keep_staging:
+            stats.demote_skipped_no_staging += 1
+            return
+        host_slot = index.reserve_capture(victim.content_hash)
+        if host_slot == -1:
+            stats.demote_skipped_host_full += 1
+            return
+        if not hooks.start_prefix_demotion(victim.slot, host_slot):
+            index.abort(host_slot)
+            stats.demote_skipped_no_staging += 1
+            return
+        self._host_captures[host_slot] = victim.content_hash
+        stats.demoted += 1
+
+    def _abort_prefix_backfill(self, backfill_slot: int) -> None:
+        """放弃回填槽；调用方必须已确认没有拷贝会再写它。"""
+        if backfill_slot == -1:
+            return
+        self.gdn.gpu.abort(backfill_slot)
+        self.hybrid_host_index.stats.backfill_aborted += 1
 
     def _active_state_holders(self) -> int:
         """当前可能持有 GDN active slot 的请求数。
@@ -676,24 +765,33 @@ class Scheduler:
                 self.prefix_restore_leases = pending
                 self.abort(lease.seq_id)
                 hooks.cancel_prefix_restore(lease.seq_id, lease.handle.slot)
+                self._abort_prefix_backfill(lease.backfill_slot)
                 index.release(lease.handle)
                 raise
             if not done:
                 pending.append(lease)
                 continue
             hooks.release_prefix_restore(lease.seq_id, lease.handle.slot)
+            if lease.backfill_slot != -1:
+                # 同一个完成事件覆盖了回填写入，此刻发布即可被后续 GPU 命中安全读取。
+                self.gdn.gpu.publish(
+                    lease.backfill_slot, lease.handle.content_hash, lease.backfill_chain, reused=True
+                )
+                index.stats.backfill_published += 1
             index.release(lease.handle)
             index.stats.completed += 1
             index.stats.restored_blocks += lease.num_blocks
         self.prefix_restore_leases = pending
 
-    def _cancel_prefix_restore(self, seq: Sequence) -> None:
-        """放弃一次 in-flight 的 H2D：归还 host pin 与 runner 侧的 active slot/staging。"""
+    def _cancel_prefix_restore(self, seq: Sequence, backfill_slot: int = -1) -> None:
+        """放弃一次 in-flight 的 H2D：归还 host pin、回填槽与 runner 侧的 active slot/staging。"""
         handle = seq.gdn.handle
         if handle is None:
             return
         assert self._hybrid_prefix_hooks is not None and self.hybrid_host_index is not None
+        # cancel 同步排空传输，无法确认停止时抛隔离错误，回填槽随之保留不回收。
         self._hybrid_prefix_hooks.cancel_prefix_restore(seq.seq_id, handle.slot)
+        self._abort_prefix_backfill(backfill_slot)
         self.hybrid_host_index.release(handle)
         seq.gdn.release_host()
 

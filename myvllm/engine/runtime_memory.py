@@ -12,6 +12,7 @@ from myvllm.engine.hybrid.prefix import is_hybrid_model
 from myvllm.engine.hybrid.state import (
     HybridStateCheckpointPool,
     HybridStatePool,
+    bind_hybrid_checkpoints_to_modules,
     bind_hybrid_state_to_modules,
     host_checkpoint_capacity,
     hybrid_state_bytes,
@@ -161,9 +162,16 @@ def allocate_hybrid_state_resources(
         if plan.gdn_checkpoint_slots
         else None
     )
+    if checkpoints is not None and config.hybrid_state_materialization == "in_kernel":
+        bind_hybrid_checkpoints_to_modules(model, checkpoints)
     offload = (
         HybridPrefixOffloadPool(
-            state_pool, config.hf_config, plan.prefix_host_capacity, plan.gdn_staging_slots, world_size
+            state_pool,
+            config.hf_config,
+            plan.prefix_host_capacity,
+            plan.gdn_staging_slots,
+            world_size,
+            checkpoints,
         )
         if plan.prefix_host_capacity
         else None

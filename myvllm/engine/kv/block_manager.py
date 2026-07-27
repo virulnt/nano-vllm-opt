@@ -64,7 +64,7 @@ class BlockManager:
         self,
         num_blocks: int,
         block_size: int,
-        policy: str = "arc",
+        policy: str = "lru",
         enable_prefix_cache: bool = True,
         constraint: PrefixConstraint | None = None,
     ):
@@ -524,6 +524,14 @@ class BlockManager:
         if index >= len(seq.block_table):
             return -1
         return self.blocks[seq.block_table[index]].hash
+
+    def chain_hashes(self, seq: Sequence, prefix_tokens: int) -> tuple[int, ...]:
+        """冻结前缀边界之前各块的链式哈希，供 GDN 检查点淘汰时检查可达性。"""
+        return tuple(self.blocks[block_id].hash for block_id in seq.block_table[: prefix_tokens // self.block_size])
+
+    def chain_resident(self, chain: tuple[int, ...]) -> bool:
+        """链上每一块是否仍可按哈希命中；任一块失效，该边界的检查点就无法被再次命中。"""
+        return bool(chain) and all(h in self.hash_to_block_id for h in chain)
 
     def hash_blocks(self, seq: Sequence):
         """注册本轮刚写满的 blocks。"""

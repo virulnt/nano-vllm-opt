@@ -3,7 +3,7 @@ from copy import copy
 from enum import Enum, auto
 from itertools import count
 
-from myvllm.engine.hybrid.prefix import GDNPrefixState
+from myvllm.engine.hybrid.prefix import ExportPoint, GDNPrefixState
 from myvllm.sampling_params import SamplingParams
 
 
@@ -229,6 +229,7 @@ class Sequence:
             self.block_table,
             self.gdn.load_slot,
             self.gdn.save_slot,
+            self.gdn.export_slots(),
             tokens,
         )
 
@@ -244,11 +245,13 @@ class Sequence:
             self.block_table,
             load_slot,
             save_slot,
+            export_slots,
             tokens,
         ) = state
-        # worker 只需要本步前向要用的两个槽位；tier/handle/pending 是主机侧的准入
-        # 决策，不过江。
+        # worker 只需要本步前向要用的槽位；tier/handle/pending 与导出点的预留细节是主机侧的
+        # 准入决策，不过江。导出点只带 (落点, 槽位)。
         self.gdn = GDNPrefixState(load_slot=load_slot, save_slot=save_slot)
+        self.gdn.exports = [ExportPoint(tokens_at, "", tokens_at, slot=slot) for tokens_at, slot in export_slots]
         self.draft_tokens = []
         if self.is_prefill:
             self.token_ids = tokens

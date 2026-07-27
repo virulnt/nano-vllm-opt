@@ -160,11 +160,17 @@ class GPUWorker:
     def release_prefix_capture(self, host_slot: int) -> None:
         self._require_prefix_transfer().release_capture(host_slot)
 
+    def prefix_staging_free(self) -> int:
+        return self.prefix_transfer.staging_free() if self.prefix_transfer is not None else 0
+
+    def start_prefix_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
+        return self._require_prefix_transfer().start_demotion(checkpoint_slot, host_slot)
+
     def prefix_restore_available(self) -> bool:
         return self.prefix_transfer.restore_available() if self.prefix_transfer is not None else False
 
-    def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
-        return self._require_prefix_transfer().start_restore(seq_id, host_slot)
+    def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
+        return self._require_prefix_transfer().start_restore(seq_id, host_slot, backfill_slot)
 
     def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
         return self._require_prefix_transfer().poll_restore(seq_id, host_slot)

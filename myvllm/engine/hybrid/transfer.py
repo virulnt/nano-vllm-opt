@@ -37,18 +37,31 @@ class HybridPrefixTransferManager:
         self._prefix_captures[host_slot] = transfer
         return True
 
+    def staging_free(self) -> int:
+        """空闲 staging 份数；降级要给同一次准入里的恢复留出一份时需要确切数量。"""
+        return self.offload.free_staging()
+
+    def start_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
+        """发起 GPU 检查点降级；无 staging 时返回 False。与 capture 共用按 host 槽位的轮询与回收。"""
+        try:
+            transfer = self.offload.start_demotion(host_slot, checkpoint_slot)
+        except HybridPrefixStagingBusy:
+            return False
+        self._prefix_captures[host_slot] = transfer
+        return True
+
     def restore_available(self) -> bool:
         """是否有 staging 和 active slot 可发起 restore。"""
         return self.offload.free_staging() > 0 and self.states.free_slots > 0
 
-    def start_restore(self, seq_id: int, host_slot: int) -> bool:
-        """预留 active slot 并发起 restore。"""
+    def start_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
+        """预留 active slot 并发起 restore；``backfill_slot`` 为 -1 时不回填 GPU 检查点。"""
         if not self.restore_available():
             return False
 
         destination_slot = self.states.reserve_slot(seq_id)
         try:
-            transfer = self.offload.start_restore(host_slot, seq_id)
+            transfer = self.offload.start_restore(host_slot, seq_id, backfill_slot)
         except HybridPrefixStagingBusy:
             self.states.release_slot(seq_id, destination_slot)
             return False

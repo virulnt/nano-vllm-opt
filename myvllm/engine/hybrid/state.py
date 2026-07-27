@@ -272,3 +272,17 @@ def bind_hybrid_state_to_modules(model, pool: HybridStatePool) -> int:
     if layer_id != pool.conv_states.shape[0]:
         raise RuntimeError(f"GDN state 绑定层数应为 {pool.conv_states.shape[0]}，实际 {layer_id}")
     return layer_id
+
+
+def bind_hybrid_checkpoints_to_modules(model, checkpoints: HybridStateCheckpointPool) -> int:
+    """按执行顺序把检查点池的每层视图绑定给 GDN module，供 in_kernel 前向中途导出直接写入。"""
+    layer_id = 0
+    for module in model.modules():
+        if hasattr(module, "checkpoint_conv_states") and hasattr(module, "checkpoint_recurrent_states"):
+            module.checkpoint_conv_states = checkpoints.conv_states[layer_id]
+            module.checkpoint_recurrent_states = checkpoints.recurrent_states[layer_id]
+            layer_id += 1
+
+    if layer_id != checkpoints.conv_states.shape[0]:
+        raise RuntimeError(f"GDN 检查点池绑定层数应为 {checkpoints.conv_states.shape[0]}，实际 {layer_id}")
+    return layer_id
