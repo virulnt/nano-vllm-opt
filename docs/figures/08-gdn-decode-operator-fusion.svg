@@ -6,7 +6,7 @@
 <text x="48.00" y="126.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">单 token cached decode  /  packed projection → in-place conv → GatedNorm core → token quant</text>
 <polyline points="48.00,151.00 1952.00,151.00" fill="none" stroke="#d6e0e9" stroke-width="1.5" stroke-linejoin="round"/>
 <text x="66.00" y="197.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">A  /  REFERENCE · core=fla 的 recurrent state 往返</text>
-<text x="66.00" y="229.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">仅展开 core 对照；当前 FLA 与 CUDA 分支共用输入投影，不能把投影优化重复算到 core 上。</text>
+<text x="66.00" y="229.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">只展开 core 做对照；FLA 和 CUDA 分支共用输入投影，投影省下的开销不能算到 core 头上。</text>
 <rect x="80.00" y="273.00" width="270.00" height="86.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <text x="215.00" y="307.77" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="21" fill="#287e78" text-anchor="middle">pool gather</text>
 <text x="215.00" y="341.45" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="middle">index_select(slots)</text>
@@ -174,26 +174,26 @@
 <text x="311.00" y="1398.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="start">warp w：行 w, w+8, …, w+120</text>
 <text x="311.00" y="1432.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="start">lane l：列 4l … 4l+3；每线程持有 16 个 float4</text>
 <text x="311.00" y="1464.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">state 元素从 pool 读一次、写一次；两次跨 warp 归约复用 shared memory。</text>
-<text x="80.00" y="1500.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">零 spill 为运行时门禁；图示为逻辑 tile，并非完整物理网格。</text>
+<text x="80.00" y="1500.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">运行时检查零 spill；图里画的是逻辑 tile，不是完整的物理网格。</text>
 <rect x="1310.00" y="1062.00" width="625.00" height="468.00" rx="10" fill="#f7f9fb" stroke="#d6e0e9" stroke-width="1.5"/>
 <text x="1336.00" y="1103.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">D  /  为什么这样改</text>
-<text x="1336.00" y="1152.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">01  合并投影，而不是重复读取输入</text>
+<text x="1336.00" y="1152.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">01  合并投影，输入只读一次</text>
 <text x="1336.00" y="1183.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">四份 checkpoint 权重 → 两个 packed GEMM；</text>
 <text x="1336.00" y="1206.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">W8A8 下共享同一 A8，输出列序固定。</text>
-<text x="1336.00" y="1254.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">02  保留 view，而不是搬运中间量</text>
+<text x="1336.00" y="1254.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">02  用 view，不搬中间结果</text>
 <text x="1336.00" y="1285.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">conv 覆写 qkvz 前 C 列；core 按行 stride 读取，</text>
 <text x="1336.00" y="1308.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">z 作为 strided gate view 直接送进 core epilogue。</text>
-<text x="1336.00" y="1356.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">03  融合状态计算，而不是复制状态</text>
+<text x="1336.00" y="1356.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">03  原地更新状态，不复制</text>
 <text x="1336.00" y="1387.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">按 slot 直接更新 persistent pool；</text>
 <text x="1336.00" y="1410.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">Q/K norm、g/β、recurrence、GatedNorm 同属一个 core kernel。</text>
 <text x="1336.00" y="1458.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#b77836" text-anchor="start">04  保留 token-wide 量化边界</text>
 <text x="1336.00" y="1489.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">GatedNorm 并入 per-head core；scale 跨全部 value heads 归约，</text>
 <text x="1336.00" y="1512.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">继续由独立 producer 完成。</text>
 <polyline points="48.00,2067.00 1952.00,2067.00" fill="none" stroke="#d6e0e9" stroke-width="1.5" stroke-linejoin="round"/>
-<text x="66.00" y="2112.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">边界 / 不把路径选择画成自动 fallback</text>
+<text x="66.00" y="2112.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">适用范围 / 路径由配置决定，没有自动 fallback</text>
 <text x="66.00" y="2150.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">CUDA core：Qwen3.5 text-only / TP=1；H_k/H_v=16/32，D_k=D_v=128，w=4；BF16 activation，FP32 recurrent state。</text>
 <text x="66.00" y="2184.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">仅 is_prefill=False、每序列 1 个 query 且 cache 已绑定；prefill / chunked / 混批仍走 FLA chunk，不进入这条 CUDA core 链路。</text>
-<text x="66.00" y="2218.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">W8A8 输出量化是独立配置条件；浮点 GDN 投影仍为 segmented GEMM。core 与 FLA 非 bit-exact，公式不替代舍入与容差契约。</text>
+<text x="66.00" y="2218.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">W8A8 输出量化是独立配置条件；浮点 GDN 投影仍为 segmented GEMM。core 与 FLA 不是 bit-exact，舍入和容差以测试为准。</text>
 <rect x="66.00" y="2260.00" width="12.00" height="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1.5"/>
 <text x="89.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / control</text>
 <rect x="365.00" y="2260.00" width="12.00" height="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1.5"/>
@@ -244,8 +244,8 @@
 <polyline points="547.00,1721.00 556.00,1717.00 547.00,1713.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="860.00" y="1667.00" width="220.00" height="76.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="970.00" y="1692.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">舍到 BF16 → SiLU</text>
-<text x="970.00" y="1714.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">先落 BF16 再激活，</text>
-<text x="970.00" y="1730.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">与 conv1d→SiLU 链路同口径</text>
+<text x="970.00" y="1714.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">先舍到 BF16 再激活，</text>
+<text x="970.00" y="1730.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">和 conv1d→SiLU 的做法一致</text>
 <polyline points="812.00,1705.00 856.00,1705.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="847.00,1709.00 856.00,1705.00 847.00,1701.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="1120.00" y="1677.00" width="110.00" height="56.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>

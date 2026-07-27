@@ -2,11 +2,11 @@
 <title>03-hybrid-kv-gdn-state</title>
 <rect width="100%" height="100%" fill="white"/>
 <text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 03  /  NANO–VLLM OPT</text>
-<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">混合前缀：KV 命中要夹紧到 GDN 检查点</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">混合前缀：KV 命中深度要退到 GDN 检查点</text>
 <text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">同一条链式 block hash 同时索引 KV 页与 GDN state    /    图例：KV 命中 6 块；GPU 层只剩 2S_blk，host 层保留 4S_blk，可恢复边界 τ* = 4S_blk</text>
 <polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="170.00" width="1544.00" height="420.00" rx="10" fill="#eaf6f3" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">A  /  SHARED PREFIX BOUNDARY · 链式 hash 是两种状态的共同身份</text>
+<text x="66.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">A  /  SHARED PREFIX BOUNDARY · 两种状态用同一条链式 hash 标识</text>
 <text x="70.00" y="245.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#287e78" text-anchor="start">Token blocks</text>
 <rect x="294.00" y="212.00" width="118.00" height="64.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <text x="353.00" y="238.95" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#287e78" text-anchor="middle">block 0</text>
@@ -70,8 +70,8 @@
 <text x="427.00" y="501.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">跳过 0…2S_blk</text>
 <rect x="560.00" y="484.00" width="828.00" height="26.00" rx="6" fill="#f1f4f7" stroke="#728192" stroke-width="1"/>
 <text x="974.00" y="501.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">KV 虽命中也要重算 2S_blk…6S_blk，GDN state 无法跳过</text>
-<text x="70.00" y="550.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">chunk_limit：prefill 分块停在下一个 interval 或 KV frontier，使边界处的 state 能被写回；frontier 检查点（非 interval 整倍数）让被 clamp 的深度下次可直接命中。</text>
-<text x="70.00" y="574.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">同深度 GPU 优先；host 命中时 KV 引用与 host pin 在 allocate 中一起兑现，num_cached_tokens 等到 H2D 已排入 compute 顺序才推进。</text>
+<text x="70.00" y="550.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">chunk_limit：prefill 按预算分块，末端对齐到检查点间隔，收尾前先停在 prompt 尾部，碰到 KV 分叉点也停。KV 分叉点不一定是间隔的整数倍，在这里存一份，被 clamp 截短的命中深度下次就能直接命中。</text>
+<text x="70.00" y="574.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">深度相同时优先用 GPU 层；命中 host 时，KV 引用和 host pin 在 allocate 里一起拿下，H2D 排进 compute 顺序后才推进 num_cached_tokens。</text>
 <rect x="48.00" y="620.00" width="640.00" height="420.00" rx="10" fill="#eaf6f3" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="651.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">B  /  GPU KV PAGES · 逻辑页 → 物理页</text>
 <text x="70.00" y="691.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">logical page</text>
@@ -233,9 +233,9 @@
 <polyline points="1062.00,1230.00 1090.00,1230.00 1090.00,1272.00 1116.00,1272.00" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="1107.00,1276.00 1116.00,1272.00 1107.00,1268.00" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1066.00" y="1257.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">无</text>
-<text x="72.00" y="1394.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">CPU 不等待 H2D 落地：先 poll 最老的 restore lease 回收 staging；DMA 与前向的先后只由 CUDA event 在 GPU 侧表达。</text>
-<text x="72.00" y="1418.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">capture 在 postprocess（hash_blocks → settle/publish 之后）发起；先确认 staging 可用再 reserve_capture，避免为一次不会发生的写入淘汰 READY 份。</text>
-<text x="72.00" y="1442.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输故障不伪装成 cache miss：已确认停止则回收并抛错，无法确认停止则隔离 staging，后续 schedule 显式失败。</text>
+<text x="72.00" y="1394.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">CPU 不等 H2D 完成：先 poll 最老的 restore lease，回收 staging；DMA 和前向谁先谁后，只靠 GPU 上的 CUDA event 保证。</text>
+<text x="72.00" y="1418.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">capture 在 postprocess 里发起（hash_blocks → settle/publish 之后）；先确认 staging 有空再 reserve_capture，免得为一次写不成的 capture 淘汰掉一份 READY。</text>
+<text x="72.00" y="1442.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输出错不当作 cache miss：能确认传输已停就回收并抛错；确认不了就隔离 staging，之后的 schedule 直接报错。</text>
 <polyline points="48.00,1484.00 1592.00,1484.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1505.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="67.00" y="1514.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / control</text>

@@ -13,14 +13,14 @@
 | GDN decode TPOT，C=8   | 17.344 ms | 14.524 ms |         **-16.2%** |
 | GDN decode TPOT，C=16  | 24.530 ms | 16.665 ms |         **-32.1%** |
 | Prefix reuse 实际 prefill¹ | 5,719 token | 2,769 token | **-51.6%** |
-| Host checkpoint 复用捕获率² | 45.1% | 85.3% | **+40.2 pp** |
+| Host checkpoint 复用捕获率² | 45.0% | 97.8% | **+52.8 pp** |
 | Hybrid swap 恢复停顿   |  853.2 ms |   55.7 ms | **-93.5% / 15.3×** |
 
-¹ Mooncake Tool&Agent trace 单卡缩比回放，每请求平均值；同时 TTFT p50 降低 36.1%。
+¹ Mooncake Tool&Agent trace 单卡缩比回放，每请求平均值；同时 TTFT p50 降低 49.7%。
 
-² 同一 trace，GPU checkpoint 缩到 2 个槽位时 `gpu_only` → `host_async`；同时 prefill 再降 27.9%、TTFT p50 再降 25.6%。GPU 槽位充足（8 个）时 host 层没有额外收益，见 §2。
+² 同一 trace，GPU checkpoint 缩到 2 个槽位时 `gpu_only` → `host_async`；同时 prefill 再降 36.5%、TTFT p50 再降 37.4%。GPU 槽位充足（8 个）时 host 层没有额外收益，见 §2。
 
-此外，W8A8 + FP8 KV 将权重显存从 **7.83 GiB 降至 4.51 GiB**，KV 容量从 **43,520 提高到 296,464 token（6.81×）**。
+此外，W8A8 + FP8 KV 将权重显存从 **7.83 GiB 降至 4.51 GiB**，KV 容量从 **60,160 提高到 330,496 token（5.49×）**。
 
 ---
 
@@ -136,12 +136,20 @@ CPU pinned memory
 
 GPU checkpoint 被淘汰后，如果 KV prefix 仍存在，可以从 host 恢复对应 GDN state，而不是重新执行整个 prefix。host 层只在 GPU 槽位装不下热点时才有收益，槽位充足时只增加搬运（见下文 2 个槽位与「已知局限」）。
 
+checkpoint 只能取前向末端的 state，prefill 停在哪里就决定存哪一份。分块方式参照 vLLM 的 `mamba_cache_mode="align"`：
+
+- 预算放不满时，本步末端向下取整到 checkpoint 间隔边界，一步可以跨过多个边界，只在末端存一份；
+- 最后一步先停在 prompt 尾部的间隔边界，留给多轮续写复用；
+- KV 前缀的分叉点始终是强制停靠点。
+
+host 层只写 KV 分叉点、prompt 尾部边界和 decode 阶段的边界；prefill 中途的间隔边界只进 GPU。
+
 测试负载采用 [Mooncake FAST'25](https://github.com/kvcache-ai/Mooncake/tree/main/FAST25-release) 公开的 Tool&Agent trace，在单卡上缩比回放：
 
 - 取 trace 开头 60 秒（313 条请求），前 10 秒作为缓存预热，其余计入测量。
 - trace 只提供长度与 512 token 粒度的前缀哈希，prompt 按哈希确定性合成：相同哈希得到相同内容；输出长度保持原值。
 - 输入超过 8192 token 的请求在 512 边界截断，影响 27% 的请求、移除 38% 的输入 token。截断会抬高复用比例：窗口的理论复用率从 31% 升至 51%（trace 口径）。
-- 到达时间整体放慢 6 倍；最大并发 16；KV 块数三种配置固定为同一值。
+- 到达时间整体放慢 6 倍；最大并发 16；每步 token 预算 2,048（含 decode 行）；KV 块数三种配置固定为同一值。
 - GDN checkpoint 间隔 512 token、GPU 槽位 8 个（约 396 MiB），host 预算 2 GiB。
 - 三种配置：不开前缀缓存（`no_prefix`）、只用 GPU checkpoint（`gpu_only`）、GPU + host 两级（`host_async`）；每种 3 组重复，共 729 条测量请求。3 组只改变哈希到 token 的合成内容，到达时刻与长度相同，是同一批 243 条请求的重复测量。
 
@@ -149,22 +157,32 @@ GPU checkpoint 被淘汰后，如果 KV prefix 仍存在，可以从 host 恢复
 
 捕获率 = 实际复用的 token / 无限缓存下可复用的 token（按引擎的块规则计算，本窗口为输入的 52.8%）。
 
-下表数字测于「跳过中间 prefill chunk 的 logits 与采样」之前。加入该优化后按同一配置复测 1 组（seed 20260913）：三种配置的实际 prefill 逐 token 相同，TTFT p50 / p95 / p99 变化均在 ±2.6% 以内，因此未重跑全表。
-
 ### Prefix Reuse 结果
 
 | 配置         | 前缀复用捕获率 ↑ | 实际 Prefill Token / 请求 ↓ | TTFT p50 / p95 ↓        | 请求级 TPOT p50 / p99 ↓   |
 | ------------ | ---------------: | --------------------------: | ----------------------: | ------------------------: |
-| `no_prefix`  |               0% |                     5,719.2 | 4,309 / 9,982 ms        | 79.7 / 422.3 ms/token     |
-| `gpu_only`   |        **97.8%** |                 **2,769.4** | **2,755 / 9,608 ms**    | **47.6 / 95.7 ms/token**  |
-| `host_async` |            97.8% |                     2,769.4 | 2,830 / 9,791 ms        | 46.5 / 97.7 ms/token      |
+| `no_prefix`  |               0% |                     5,719.2 | 4,561 / 10,328 ms       | 81.0 / 200.7 ms/token     |
+| `gpu_only`   |        **97.8%** |                 **2,769.4** | **2,294 / 7,557 ms**    | **44.4 / 169.9 ms/token** |
+| `host_async` |            97.8% |                     2,769.4 | 2,298 / 7,581 ms        | 44.8 / 171.5 ms/token     |
 
 结论：
 
-- 前缀复用把实际 prefill 减少 **51.6%**，TTFT p50 降低 **36.1%**，请求级 TPOT p99 同时降低 **77.3%**（推测来自混批 prefill 变少，未单独归因）。
-- 只用 8 个 GPU 槽位已经捕获 97.8% 的复用机会：每次 KV 前缀命中都找到了对应的 GDN checkpoint，GDN 侧损失为 0，剩余 2.2% 发生在 KV 侧。这个捕获率偏乐观：trace 的前缀粒度（512）与 checkpoint 间隔（512）对齐，分叉点恰好落在 checkpoint 边界；任意位置分叉的真实文本每次命中最多多损失一个间隔。
-- 在这个 trace 上 host 层没有额外收益：`gpu_only` 的 247 次查找已全部在 GPU 命中，host 层没有 miss 可补；`host_async` 中有 114 次命中改由 host 恢复（原因见下文「已知局限」），复用量不变，TTFT p95 成对变慢约 1.85%（3 组一致）。
-- TTFT p95 在三种配置下都约 10 秒，前缀复用只改善约 4%：trace 的到达时间按 3 秒量化，测量段 16 个时刻平均每个约 15 条请求同时到达，放慢只拉长批间空闲、不改变批内并发。放慢 12 倍重跑，各项结果与 6 倍相差在 3% 以内。
+- 前缀复用把实际 prefill 减少 **51.6%**，TTFT p50 / p95 降低 **49.7% / 26.8%**，请求级 TPOT p50 / p99 降低 45.2% / 15.3%。三种配置的每步预算相同。
+- 只用 8 个 GPU 槽位已经捕获 97.8% 的复用机会：每次 KV 前缀命中都找到了对应的 GDN checkpoint，GDN 侧损失为 0，剩余 2.2% 发生在 KV 侧。这个捕获率偏乐观：trace 的前缀粒度（512）与 checkpoint 间隔（512）对齐，分叉点恰好落在间隔边界上。任意位置分叉的真实文本，首次在某处分叉的请求最多多重算一步的 prefill 量（预算 2,048 下约 4 个间隔）。
+- 在这个 trace 上 host 层没有额外收益：`gpu_only` 每组 243 次查找已全部在 GPU 命中，host 层没有 miss 可补；`host_async` 每组有 39 次命中改由 host 恢复（原因见下文「已知局限」），复用量不变，TTFT p95 成对变慢 0.33%（3 组一致）。
+- TTFT p95 仍约 7.6 秒：trace 的到达时间按 3 秒量化，测量段 16 个时刻平均每个约 15 条请求同时到达，放慢只拉长批间空闲、不改变批内并发。放慢 12 倍重跑，TTFT 与 6 倍相差在 1.2% 以内，`gpu_only` 的 TPOT p50 高 6%。
+
+每步预算决定 TTFT 与 TPOT 的取舍。下表是单 seed（20260913）的诊断批次，不属于上面的正式批次：
+
+| 每步预算 | `no_prefix` TTFT p50 / p95 | `no_prefix` TPOT p50 / p99 | `gpu_only` TTFT p50 / p95 | `gpu_only` TPOT p50 / p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 528 | 6,477 / 14,581 ms | 61.0 / 83.0 ms | 2,853 / 9,770 ms | 47.9 / 90.5 ms |
+| **2,048** | 4,557 / 10,319 ms | 81.0 / 200.0 ms | 2,296 / 7,576 ms | 44.4 / 170.2 ms |
+| 4,096 | 4,297 / 9,740 ms | 69.9 / 420.5 ms | 2,254 / 7,325 ms | 40.3 / 390.0 ms |
+
+- 528（16 行 decode + 512）每步只放得下一个间隔，这一行用的是改动前的分块方式，两种方式在这个预算下等价。
+- 预算从 528 放到 2,048，`gpu_only` 的 TTFT p95 降 22%，TPOT p99 从 91 ms 升到 170 ms；再放到 4,096，TTFT p95 只再降 3%，TPOT p99 却升到 390 ms。因此正式批次取 2,048。
+- 改动前的分块方式每步只推进到下一个间隔边界，开启 checkpoint 后实际预算约 512，而 `no_prefix` 仍按 4,096 排：旧表里「前缀复用让 TPOT p99 降 77%」主要来自这个差别，不是复用本身。
 
 ### GPU 槽位缩到 2 个时的 host 层（同一 trace）
 
@@ -172,37 +190,20 @@ GPU checkpoint 被淘汰后，如果 KV prefix 仍存在，可以从 host 恢复
 
 | 配置 | 前缀复用捕获率 ↑ | GDN checkpoint 不可用 / 可复用 ↓ | 实际 Prefill Token / 请求 ↓ | TTFT p50 / p95 ↓ | 请求级 TPOT p50 / p99 ↓ |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `no_prefix` | 0% | — | 5,719.2 | 4,334 / 9,981 ms | 71.2 / 421.7 ms/token |
-| `gpu_only` | 45.1% | 55.2% | 4,359.5 | 4,467 / 11,778 ms | 55.2 / 94.8 ms/token |
-| `host_async` | **85.3%** | **12.4%** | **3,144.5** | **3,323 / 10,691 ms** | 51.8 / 101.4 ms/token |
+| `no_prefix` | 0% | — | 5,719.2 | 4,552 / 10,309 ms | 81.0 / 199.8 ms/token |
+| `gpu_only` | 45.0% | 54.1% | 4,362.3 | 3,688 / 9,605 ms | 51.6 / 168.1 ms/token |
+| `host_async` | **97.8%** | **0.0%** | **2,769.4** | **2,309 / 7,596 ms** | 44.5 / 172.3 ms/token |
 
-- 2 个槽位装不下热点：`gpu_only` 有 55% 的可复用 token 因为缺 GDN checkpoint 而重算。host 层把 684/753 次查找接住（其中 513 次从 host 恢复），捕获率从 45.1% 提到 85.3%，prefill 再降 27.9%，TTFT p50 降低 25.6%，p95 成对降低 9.2%（3 组分别为 9.34% / 9.23% / 9.10%）。
-- 代价是 3 组合计约 203 GiB D2H 与 25 GiB H2D（见「已知局限」）。
-- **2 个槽位下尾延迟比不复用更差**：`gpu_only` 的 prefill 比 `no_prefix` 少 24%，TTFT p50 / p95 却分别高 3% / 18%；`host_async` 的 p95 也比 `no_prefix` 高 7%。按到达批次核算，开启 checkpoint 的两种配置 prefill 吞吐约 7.0k token/s，`no_prefix` 约 10.1k（见「已知局限」的串行化一条）：省下的 prefill 少于约 30% 时抵不过吞吐损失。8 个槽位省下 52%，所以净收益为正。吞吐数字是实测，因果链条未经单独实验。
-- 跨批次比较需谨慎：`no_prefix` 配置与 8 个槽位那批完全相同，TTFT 相差 1% 以内，但请求级 TPOT p50 相差约 11%（79.7 vs 71.2 ms），这是批次间的波动。上表只做批内比较。
-
-### GPU 容量不足时的 host 层（受控负载）
-
-另用构造负载在可控条件下验证 host 层的机制：6 份 2,048 token 共享前缀文档被随机回访（每条请求 2,304 input / 128 output，Poisson 1 req/s，测量 360 秒 × 3 组，共 1,098 条请求），8 个 GPU 槽位装不下全部 checkpoint 边界；checkpoint 间隔、GPU 槽位、host 预算与 KV 块数与上表相同。**这是机制验证，不代表真实流量。**
-
-| 配置 | 实际 Prefill Token / 请求 ↓ | TTFT p50 / p95 / p99 ↓ | 前缀命中 / 查找 |
-| --- | ---: | ---: | ---: |
-| `no_prefix` | 2,304.0 | 201.5 / 377.2 / 565.3 ms | — |
-| `gpu_only` | 302.6 | 49.6 / 71.9 / 269.3 ms | 1,073 / 1,098 |
-| `host_async` | **256.0** | 50.8 / **60.6** / **83.5** ms | **1,098 / 1,098** |
-
-- GDN checkpoint 本身把 prefill 从 2,304 降到 302.6 token/请求（-86.9%），TTFT p50 降低 75.4%。
-- GPU 槽位不足时，host 层补回了全部 25 次 GPU miss，prefill 再降 15.4%，降到共享前缀之外的独有后缀（256 token）这一下限。
-- 延迟收益集中在尾部且组间不稳：p95 的大幅改善只出现在 1 组（`gpu_only` 248 → `host_async` 58.5 ms），3 组成对 p95 降幅中位数只有 5.0%；p99 在 2 组明显下降（264 → 84、287 → 85 ms），另 1 组基本持平（86 → 80 ms）。p50 没有改善（49.6 → 50.8 ms）。
+- 2 个槽位装不下热点：`gpu_only` 有 54% 的可复用 token 因为缺 GDN checkpoint 而重算。host 层接住了全部 729 次查找（全部从 host 恢复），捕获率从 45.0% 回到 97.8%，与 8 个槽位相同；prefill 再降 36.5%，TTFT p50 降低 37.4%，p95 成对降低 20.9%（3 组分别为 20.87% / 20.86% / 20.93%）。
+- 2 个槽位加 host 层的结果与 8 个槽位的 `gpu_only` 基本一致（TTFT p50 / p95 2,309 / 7,596 对 2,294 / 7,557 ms），省下约 297 MiB 显存。
+- 代价是 3 组合计约 27 GiB D2H 与 35 GiB H2D（measurement 窗口）。改为只写部分边界之前，同一配置的 D2H 约 203 GiB，而捕获率只有 85.3%：大量无用写入把有用的 checkpoint 挤出了 41 份容量的 host 池。
+- 跨批次比较需谨慎：`no_prefix` 配置与 8 个槽位那批完全相同，两批数字相差在 1% 以内；上表只做批内比较。
 
 ### 已知局限
 
-- **host 命中不回填 GPU**：GPU checkpoint 只在前向经过间隔边界时写入。`gpu_only` 遇到 miss 会从更浅的边界重算、顺带把边界写回 GPU；`host_async` 从 host 恢复后直接从该边界往后算，这份 checkpoint 不会回到 GPU，此后同一前缀的命中都要再走一次 H2D。受控负载中 `host_async` 测量期内 GPU 发布数为 0，1,098 次命中有 727 次来自 host；Mooncake 中每组 114 次命中改由 host 恢复。
-- **write-through 的 D2H 开销**：每个新边界都会写一份到 host，开销随新边界的产生速率增长。受控负载的边界在预热期就已写完，测量期 D2H 为 0；Mooncake 中每条请求的续写都产生新边界，3 组合计 D2H 约 178 GiB，绝大多数写入没有被复用。
-- **checkpoint 对齐让 prefill 串行化**：prefill 在每个 checkpoint 间隔处截断，截断后本步不再排其它 prefill，因此同一时刻只有一条请求在推进 prefill，每步约 512 token。开启 checkpoint 的两种配置的批内 prefill 吞吐比 `no_prefix` 低约 30%（约 6.9k 对 10.1k token/s），这也是 TTFT p95 改善有限的主要原因。放开这个限制（剩余预算继续分给后面的请求）在单 seed 上试过：
-  - 并发 prefill 各自 pin 住一个待写回槽位，8 槽 GPU checkpoint 池只剩少数可淘汰槽位，命中从 247/247 掉到 162/243，prefill 反而增加 39%。用真实 Scheduler 的 CPU 回放逐事件复现：92 次深层未命中全部是「发布后、被查之前即被淘汰」，淘汰时被 pin 槽位数中位为 6。
-  - 槽位加到 16（多约 250 MiB）后复用完全恢复，TTFT p50 / p95 从 2,751 / 9,608 ms 降到 1,326 / 7,366 ms，但请求级 TPOT p50 / p99 从 47.6 / 102 ms 升到 97.9 / 410 ms：大 prefill step 拖慢同批 decode。
-  - 这是 TTFT 与 TPOT 之间的取舍，而不是免费收益，当前实现保留串行化；上表数字均来自串行化版本。
+- **一步跨过的间隔边界不存 checkpoint**：每步只在末端、prompt 尾部和 KV 分叉点存 checkpoint。首个在中途某个间隔边界分叉的请求，只能从上一个已存的 checkpoint 起重算，最多多算一步的 prefill 量；它在分叉点命中 KV 后会补存一份，后续请求就能用上。Mooncake 上捕获率不受影响（97.8%）；分叉点任意分布的真实文本上未验证。
+- **host 命中不回填 GPU**：`host_async` 从 host 恢复后直接从该边界往后算，这份 checkpoint 不会回到 GPU，此后同一前缀的命中都要再走一次 H2D。`gpu_only` 遇到 miss 则从更浅的边界重算，顺带把边界写回 GPU。Mooncake 中每组 39 次命中因此改由 host 恢复。
+- **host 只写部分边界**：只写 KV 分叉点、prompt 尾部和 decode 阶段的边界，3 组合计 D2H 约 33 GiB（measurement 窗口），复用量不变；此前逐边界写入时约 178 GiB，绝大多数没有被复用。代价是 prefill 中途的边界只有 GPU 一份，被淘汰后无法从 host 恢复。
 
 ---
 
@@ -250,11 +251,11 @@ RUNNING
 
 相对 recompute：
 
-- 恢复停顿从 **850.5 ms → 55.8 ms**。
-- 降幅 **93.4%**。
-- 逐组恢复速度比中位数 **15.2×**。
+- 恢复停顿从 **853.2 ms → 55.7 ms**。
+- 降幅 **93.5%**。
+- 按上表停顿计算，恢复快约 **15.3×**。
 - 额外 recompute 从 **12,302 token → 0**。
-- Trace 总耗时从 **3.213 s → 2.117 s**。
+- Trace 总耗时从 **3.218 s → 2.118 s**。
 
 Hybrid swap 的核心收益不是提高正常 decode 速度，而是把抢占恢复从 **重新执行历史 token** 转换成 **状态传输与恢复**。
 
@@ -282,14 +283,14 @@ Hybrid swap 的核心收益不是提高正常 decode 速度，而是把抢占恢
 从 BF16 切换到 W8A8 + FP16 KV 后，主要收益来自 compute path：
 
 - 权重显存降低约 **42%**。
-- KV capacity 提升到 **3.46×**。
-- C=8 TPOT 从 **24.214 → 16.139 ms/token**。
+- KV capacity 提升到 **2.79×**。
+- C=8 TPOT 从 **23.974 → 14.830 ms/token**。
 
 进一步切换 FP8 KV：
 
-- KV capacity 从 **150,528 → 296,464 token**。
-- 相对 BF16 达到 **6.81×**。
-- C=8 TPOT 仅进一步从 **16.139 → 15.830 ms/token**。
+- KV capacity 从 **167,680 → 330,496 token**。
+- 相对 BF16 达到 **5.49×**。
+- C=8 TPOT 仅进一步从 **14.830 → 14.527 ms/token**。
 
 因此 FP8 KV 的主要收益是 **扩大 KV capacity**，而不是显著降低单 token decode latency；主要 TPOT 收益来自 W8A8 compute path。
 
@@ -343,6 +344,9 @@ mkdir -p data/mooncake && curl -L -o data/mooncake/toolagent_trace.jsonl \
 
 # 完整跑全部 README 表（固定矩阵见 benchmark/readme-full.json）；中断后加 --resume 续跑
 uv run python -m benchmark.experiments pilot --out data/readme-run
+
+# 表 2 的「GPU 槽位缩到 2 个」对照单独一份配置
+uv run python -m benchmark.experiments pilot --config benchmark/readme-table2-slots2.json --out data/readme-run-slots2
 
 # 从落盘结果生成可直接复制的 Markdown 表格
 uv run python -m benchmark.experiments render --batch data/readme-run

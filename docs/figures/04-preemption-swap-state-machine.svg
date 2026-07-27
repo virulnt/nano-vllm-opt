@@ -2,7 +2,7 @@
 <title>04-preemption-swap-state-machine</title>
 <rect width="100%" height="100%" fill="white"/>
 <text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 04  /  NANO–VLLM OPT</text>
-<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">抢占不结束请求，完成事件才交还资源</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">抢占不结束请求，传输完成后才归还资源</text>
 <text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">KV 与 GDN state 绑在同一 token 边界整体换出    /    hybrid_swap 恢复精确快照，recompute 重跑整段前缀</text>
 <polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <text x="48.00" y="173.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">A  /  SEQUENCE STATUS · scheduler 在每步开头 poll 传输，只在边界提交</text>
@@ -27,7 +27,7 @@
 <text x="699.00" y="299.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">抢占 running 队尾</text>
 <text x="699.00" y="363.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">lease + host pages</text>
 <text x="745.00" y="398.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">在途 swap-out 的独占块够用 → 本序列让位一步</text>
-<text x="745.00" y="416.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">不再抢占下一个受害者</text>
+<text x="745.00" y="416.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">不再多抢占一个请求</text>
 <polyline points="1022.00,338.00 1326.00,338.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="1317.00,342.00 1326.00,338.00 1317.00,334.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1174.00" y="276.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">poll：D2H event 完成</text>
@@ -56,14 +56,14 @@
 <polyline points="640.03,569.30 632.00,575.00 641.61,577.14" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="915.00" y="405.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">传输失败（已确认停止）</text>
 <text x="915.00" y="425.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">回收该 generation 后抛错</text>
-<text x="80.00" y="594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">准入门禁</text>
+<text x="80.00" y="594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">暂停接纳</text>
 <text x="80.00" y="617.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">swapped / restoring 非空时</text>
 <text x="80.00" y="635.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">不接纳新请求，避免抢走</text>
 <text x="80.00" y="653.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">刚释放的 KV / GDN 容量</text>
-<text x="1215.00" y="647.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">abort 在途：只标记 (seq, generation)，落地后回收</text>
-<text x="1215.00" y="667.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">无法确认 stream 停止：quarantine，schedule fail-stop</text>
+<text x="1215.00" y="647.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">abort 在途传输：只标记 (seq, generation)，完成后再回收</text>
+<text x="1215.00" y="667.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">确认不了 stream 已停：隔离，之后 schedule 直接报错</text>
 <polyline points="48.00,716.00 1592.00,716.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="48.00" y="751.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">B  /  RESOURCE OWNERSHIP · 源资源在 D2H 完成前不交还，目标资源在 H2D 完成前不发布</text>
+<text x="48.00" y="751.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">B  /  RESOURCE OWNERSHIP · D2H 完成前不归还源资源，H2D 完成前不发布目标资源</text>
 <text x="430.00" y="790.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">RUNNING</text>
 <text x="730.00" y="790.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">D2H IN FLIGHT</text>
 <text x="1030.00" y="790.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">SWAPPED</text>
@@ -119,7 +119,7 @@
 <polyline points="956.00,1143.00 956.00,1150.00 1566.00,1150.00 1566.00,1143.00" fill="none" stroke="#728192" stroke-width="1.1" stroke-linejoin="round"/>
 <text x="1261.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">free pages · 其它 checkpoint</text>
 <text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">每页 = chunk_blocks ×（KV payload + scale）/ block；chunk_blocks = min(hybrid_swap_chunk_bytes ÷ block_bytes, max_blocks)。</text>
-<text x="80.00" y="1234.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">一个 checkpoint = 1 个 lease + KV 页 + ⌈gdn_bytes / page_bytes⌉ 个 GDN 页；预算必须至少容纳一份满长度 checkpoint，否则启动即报错。</text>
+<text x="80.00" y="1234.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">一个 checkpoint = 1 个 lease + KV 页 + ⌈gdn_bytes / page_bytes⌉ 个 GDN 页；预算至少要放得下一份满长度 checkpoint，否则启动时报错。</text>
 <text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB，hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=1，hybrid_swap_overflow=recompute；</text>
 <text x="80.00" y="1278.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">scale 页偏移按 FP32 对齐校验。</text>
 <rect x="48.00" y="1330.00" width="1544.00" height="220.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
