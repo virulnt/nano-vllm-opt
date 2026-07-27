@@ -1,20 +1,32 @@
 """GDN 前缀检查点的异步 Host capture / restore。
 
-Capture: active state -> GPU staging -> pinned host
+Capture: active state -> [编码] -> GPU staging -> pinned host
 Demote:  GPU checkpoint 槽 -> GPU staging -> pinned host（GPU 淘汰降级）
-Restore: pinned host -> GPU staging -> active state [-> GPU checkpoint 回填槽]
+Restore: pinned host -> GPU staging -> [解码] -> active state [-> GPU checkpoint 回填槽]
 
-staging 隔离 active state，保证异步传输期间数据稳定。
+staging 隔离 active state，保证异步传输期间数据稳定。host 池、staging 与 GPU 检查点池同一格式
+（``CheckpointLayout``）：检查点之间只搬字节，编码与解码只发生在与 FP32 活动态交界的两处。
 """
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from time import monotonic
 
 import torch
 
-from myvllm.engine.hybrid.state import HybridStateCheckpointPool, HybridStatePool, hybrid_state_bytes
+from myvllm.engine.hybrid.state import (
+    CheckpointLayout,
+    HybridStateCheckpointPool,
+    HybridStatePool,
+    decode_state,
+    encode_state,
+)
+
+# 与既有测试和观测保持同名：字段名 → host / staging 属性名。
+_HOST_ATTR = {"conv_states": "conv_host", "recurrent_states": "recurrent_host"}
+_STAGING_ATTR = {"conv_states": "conv_staging", "recurrent_states": "recurrent_staging"}
 
 
 class HybridPrefixStagingBusy(RuntimeError):
@@ -69,6 +81,7 @@ class HybridPrefixOffloadPool:
         staging_slots: int,
         world_size: int = 1,
         checkpoints: HybridStateCheckpointPool | None = None,
+        checkpoint_dtype: str = "fp32",
     ) -> None:
         if capacity < 1:
             raise ValueError("HybridPrefixOffloadPool capacity 必须 >= 1")
@@ -81,45 +94,35 @@ class HybridPrefixOffloadPool:
         self.capacity = capacity
         self.staging_slots = staging_slots
 
-        conv_states = state_pool.conv_states
-        recurrent_states = state_pool.recurrent_states
-        self.device = conv_states.device
+        if checkpoints is not None and checkpoints.dtype != checkpoint_dtype:
+            raise ValueError(f"host 层格式 {checkpoint_dtype!r} 与 GPU 检查点池 {checkpoints.dtype!r} 不一致")
+        self.checkpoint_dtype = checkpoint_dtype
+        self.device = state_pool.conv_states.device
+        self.layout = CheckpointLayout.from_config(hf_config, checkpoint_dtype, world_size)
 
-        # 检查点形状直接取自 active state pool。
-        layers, _, conv_dim, kernel = conv_states.shape
-        _, _, value_heads, key_dim, value_dim = recurrent_states.shape
+        # 检查点字段的层内形状必须与 active state pool 一致，编码 / 解码才能直接对位。
+        conv_shape = (state_pool.conv_states.shape[0], *state_pool.conv_states.shape[2:])
+        recurrent_shape = (state_pool.recurrent_states.shape[0], *state_pool.recurrent_states.shape[2:])
+        fields = {name: shape for name, shape, _ in self.layout.fields}
+        conv_dtype = self.layout.fields[0][2]
+        state_field = "recurrent_states" if checkpoint_dtype == "fp32" else "recurrent_q"
+        if (
+            fields["conv_states"] != conv_shape
+            or fields[state_field] != recurrent_shape
+            or conv_dtype != state_pool.conv_states.dtype
+        ):
+            raise RuntimeError(
+                f"GDN 检查点 geometry 不一致：active pool 为 conv {conv_shape} {state_pool.conv_states.dtype} / "
+                f"recurrent {recurrent_shape}，按 hf_config 为 conv {fields['conv_states']} {conv_dtype} / "
+                f"recurrent {fields[state_field]}"
+            )
 
         # pinned memory 必须显式分配在 CPU。
-        self.conv_host = torch.empty(
-            (capacity, layers, conv_dim, kernel),
-            dtype=conv_states.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
-        self.recurrent_host = torch.empty(
-            (capacity, layers, value_heads, key_dim, value_dim),
-            dtype=recurrent_states.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
-        self.conv_staging = torch.empty(
-            (staging_slots, layers, conv_dim, kernel),
-            dtype=conv_states.dtype,
-            device=self.device,
-        )
-        self.recurrent_staging = torch.empty(
-            (staging_slots, layers, value_heads, key_dim, value_dim),
-            dtype=recurrent_states.dtype,
-            device=self.device,
-        )
-
-        expected = hybrid_state_bytes(hf_config, 1, world_size)
-        per_checkpoint = self.host_bytes // capacity
-        if per_checkpoint != expected:
-            raise RuntimeError(
-                f"GDN 检查点 geometry 不一致：按 active pool 算出 {per_checkpoint} 字节，"
-                f"按 hf_config 算出 {expected} 字节"
-            )
+        self.host_fields = self.layout.alloc(capacity, "cpu", slot_first=True, pin_memory=True)
+        self.staging_fields = self.layout.alloc(staging_slots, self.device, slot_first=True)
+        for name in self.host_fields:
+            setattr(self, _HOST_ATTR.get(name, f"{name}_host"), self.host_fields[name])
+            setattr(self, _STAGING_ATTR.get(name, f"{name}_staging"), self.staging_fields[name])
 
         self.copy_stream = torch.cuda.Stream(device=self.device)
         # 每份 staging 独占快照就绪和传输完成事件。
@@ -130,17 +133,17 @@ class HybridPrefixOffloadPool:
 
     @property
     def host_bytes(self) -> int:
-        return (
-            self.conv_host.numel() * self.conv_host.element_size()
-            + self.recurrent_host.numel() * self.recurrent_host.element_size()
-        )
+        return sum(tensor.numel() * tensor.element_size() for tensor in self.host_fields.values())
 
     @property
     def staging_bytes(self) -> int:
-        return (
-            self.conv_staging.numel() * self.conv_staging.element_size()
-            + self.recurrent_staging.numel() * self.recurrent_staging.element_size()
-        )
+        return sum(tensor.numel() * tensor.element_size() for tensor in self.staging_fields.values())
+
+    def _host_at(self, host_slot: int) -> tuple[torch.Tensor, ...]:
+        return tuple(tensor[host_slot] for tensor in self.host_fields.values())
+
+    def _staging_at(self, staging: int) -> tuple[torch.Tensor, ...]:
+        return tuple(tensor[staging] for tensor in self.staging_fields.values())
 
     def free_staging(self) -> int:
         return len(self._free_staging)
@@ -227,8 +230,11 @@ class HybridPrefixOffloadPool:
         self._assert_outside_graph_capture()
         transfer = self._begin(TransferKind.CAPTURE, host_slot, sequence_id)
         source_slot = transfer.state_slot
+        conv_source = self.state_pool.conv_states[:, source_slot]
+        recurrent_source = self.state_pool.recurrent_states[:, source_slot]
         return self._snapshot_to_host(
-            transfer, self.state_pool.conv_states[:, source_slot], self.state_pool.recurrent_states[:, source_slot]
+            transfer,
+            lambda staging: encode_state(self.checkpoint_dtype, conv_source, recurrent_source, staging),
         )
 
     def start_demotion(self, host_slot: int, checkpoint_slot: int) -> HybridPrefixTransfer:
@@ -244,29 +250,32 @@ class HybridPrefixOffloadPool:
         if not 0 <= checkpoint_slot < self.checkpoints.capacity:
             raise IndexError(f"GDN 检查点槽位 {checkpoint_slot} 越界，容量 {self.checkpoints.capacity}")
         transfer = self._begin(TransferKind.DEMOTE, host_slot, -1, checkpoint_slot)
-        return self._snapshot_to_host(
-            transfer,
-            self.checkpoints.conv_states[:, checkpoint_slot],
-            self.checkpoints.recurrent_states[:, checkpoint_slot],
-        )
+        source = self.checkpoints.slot_fields(checkpoint_slot)
+
+        def copy_fields(staging: tuple[torch.Tensor, ...]) -> None:
+            # 两层同格式：降级只搬字节，不经过编码。
+            for destination, field in zip(staging, source, strict=True):
+                destination.copy_(field)
+
+        return self._snapshot_to_host(transfer, copy_fields)
 
     def _snapshot_to_host(
-        self, transfer: HybridPrefixTransfer, conv_source: torch.Tensor, recurrent_source: torch.Tensor
+        self, transfer: HybridPrefixTransfer, fill_staging: Callable[[tuple[torch.Tensor, ...]], None]
     ) -> HybridPrefixTransfer:
         staging = transfer.staging
         host_slot = transfer.host_slot
         try:
-            # 先在 compute stream 上 D2D 快照，源随后被覆盖也不影响这一份。
-            self.conv_staging[staging].copy_(conv_source)
-            self.recurrent_staging[staging].copy_(recurrent_source)
+            # 先在 compute stream 上 D2D 快照（capture 时顺带编码），源随后被覆盖也不影响这一份。
+            staging_fields = self._staging_at(staging)
+            fill_staging(staging_fields)
             snapshot_ready = self._snapshot_events[staging]
             snapshot_ready.record(torch.cuda.current_stream(self.device))
 
             # 快照完成后由 copy stream 异步 D2H。
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(snapshot_ready)
-                self.conv_host[host_slot].copy_(self.conv_staging[staging], non_blocking=True)
-                self.recurrent_host[host_slot].copy_(self.recurrent_staging[staging], non_blocking=True)
+                for host, field in zip(self._host_at(host_slot), staging_fields, strict=True):
+                    host.copy_(field, non_blocking=True)
                 transfer.event = self._transfer_events[staging]
                 transfer.event.record(self.copy_stream)
         except (RuntimeError, TypeError, ValueError) as error:
@@ -298,13 +307,21 @@ class HybridPrefixOffloadPool:
 
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(compute_done)
-                self.conv_staging[staging].copy_(self.conv_host[host_slot], non_blocking=True)
-                self.recurrent_staging[staging].copy_(self.recurrent_host[host_slot], non_blocking=True)
-                self.state_pool.conv_states[:, destination_slot].copy_(self.conv_staging[staging])
-                self.state_pool.recurrent_states[:, destination_slot].copy_(self.recurrent_staging[staging])
+                staging_fields = self._staging_at(staging)
+                for field, host in zip(staging_fields, self._host_at(host_slot), strict=True):
+                    field.copy_(host, non_blocking=True)
+                # 解码在 copy stream 上、完成事件之前：事件同时覆盖解码对 staging 的读取。
+                decode_state(
+                    self.checkpoint_dtype,
+                    staging_fields,
+                    self.state_pool.conv_states[:, destination_slot],
+                    self.state_pool.recurrent_states[:, destination_slot],
+                )
                 if backfill_slot != -1:
-                    self.checkpoints.conv_states[:, backfill_slot].copy_(self.conv_staging[staging])
-                    self.checkpoints.recurrent_states[:, backfill_slot].copy_(self.recurrent_staging[staging])
+                    for destination, field in zip(
+                        self.checkpoints.slot_fields(backfill_slot), staging_fields, strict=True
+                    ):
+                        destination.copy_(field)
                 transfer.event = self._transfer_events[staging]
                 transfer.event.record(self.copy_stream)
         except (RuntimeError, TypeError, ValueError) as error:

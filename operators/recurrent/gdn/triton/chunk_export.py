@@ -5,7 +5,9 @@
 ``chunk_gated_delta_rule_fwd``）。除块间 recurrence 外全部原样调用 FLA；recurrence kernel 复制自
 ``fla/ops/common/chunk_delta_h.py::chunk_gated_delta_rule_fwd_kernel_h_blockdim64``，只保留模型用到的
 分支（varlen、标量门 ``g``、无 ``gk``、``state_v_first=False``、保存 ``v_new``），算术与存储顺序不变，
-并加一处旁路：块起点若被选为导出点，把寄存器里的 FP32 状态额外写进紧凑缓冲区。``h`` 仍按
+并加一处旁路：块起点若被选为导出点，把寄存器里的 FP32 状态额外写进紧凑缓冲区；目标为 INT8 检查点池时，
+同一旁路就地按每（头，v）列量化后写 int8 负载与 FP32 缩放因子（``EXPORT_INT8``，量化语义与
+``checkpoint_quant.py`` 的独立 kernel、引擎 CUDA kernel 逐位一致）。``h`` 仍按
 ``k.dtype`` 写出、原样交给 ``chunk_fwd_o``，所以输出与末态应与公共入口逐位相同——由
 ``tests/kernels/test_gdn_chunk_export.py`` 逐 config 对拍证明。
 
@@ -34,6 +36,8 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp2
 from fla.utils import IS_NVIDIA_BLACKWELL, check_shared_mem
+
+from operators.recurrent.gdn.triton.checkpoint_quant import column_absmax, column_scale, quantize_columns
 
 __all__ = [
     "CHUNK_SIZE",
@@ -80,6 +84,7 @@ def require_fla_reference_path() -> None:
 # constexpr 约束：K ≤ 256（状态按 64 行一段、至多 4 段放寄存器）；HV 是 H 的整数倍（GVA，k 行按
 # i_h // (HV // H) 共享）；BT 固定为 64，与 FLA chunk_size 一致；BV 取自 FWD_H_CONFIGS。
 # USE_INITIAL_STATE=False 时 h0 为 None；HAS_EXPORT=False 时 export_slot / export_states 为 None 且不被访问。
+# EXPORT_INT8=True 时 export_states 为 int8 (R, HV, K, V)、export_scales 为 FP32 (R, HV, V)；否则 export_scales 为 None。
 @triton.jit(do_not_specialize=["T"])
 def _fwd_h_export_kernel(
     k,
@@ -94,6 +99,7 @@ def _fwd_h_export_kernel(
     chunk_offsets,
     export_slot,
     export_states,
+    export_scales,
     T,
     H: tl.constexpr,
     HV: tl.constexpr,
@@ -103,6 +109,7 @@ def _fwd_h_export_kernel(
     BV: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     HAS_EXPORT: tl.constexpr,
+    EXPORT_INT8: tl.constexpr,
 ):
     # 程序映射：program (i_v, i_nh) 负责序列 i_n、value head i_h 的 V 方向第 i_v 个 BV 切片，
     # 沿本序列的块顺序串行推进；状态按 K 方向 64 行一段存在寄存器 b_h1..b_h4（K ≤ 256）。
@@ -175,19 +182,45 @@ def _fwd_h_export_kernel(
             p_h4 = h + i_t_int64 * HV * K * V + o_k4[:, None] * V + o_v[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
 
-        # 阶段 2b（旁路）: 被选中的块起点把同一份寄存器状态以 FP32 写进紧凑缓冲区的第 i_e 行。
+        # 阶段 2b（旁路）: 被选中的块起点把同一份寄存器状态写进紧凑缓冲区的第 i_e 行。
         # 只读寄存器、不改 b_h，后续 recurrence 与不导出时完全相同。
         if HAS_EXPORT:
             i_e = tl.load(export_slot + boh + i_t)
             if i_e >= 0:
                 p_e = export_states + (i_e.to(tl.int64) * HV + i_h) * K * V
-                tl.store(p_e + o_k1[:, None] * V + o_v[None, :], b_h1, mask=m_k1[:, None] & m_v[None, :])
+                if EXPORT_INT8:
+                    # 程序持有本头全部 K 行与一段 BV 列，列 absmax 在寄存器里跨各 64 行段合并，不跨程序。
+                    amax = column_absmax(b_h1, m_k1[:, None] & m_v[None, :])
+                    if K > 64:
+                        amax = tl.maximum(amax, column_absmax(b_h2, m_k2[:, None] & m_v[None, :]))
+                    if K > 128:
+                        amax = tl.maximum(amax, column_absmax(b_h3, m_k3[:, None] & m_v[None, :]))
+                    if K > 192:
+                        amax = tl.maximum(amax, column_absmax(b_h4, m_k4[:, None] & m_v[None, :]))
+                    scales, invalid = column_scale(amax)
+                    tl.store(export_scales + (i_e.to(tl.int64) * HV + i_h) * V + o_v, scales, mask=m_v)
+                    b_e1 = quantize_columns(b_h1, scales, invalid)
+                    if K > 64:
+                        b_e2 = quantize_columns(b_h2, scales, invalid)
+                    if K > 128:
+                        b_e3 = quantize_columns(b_h3, scales, invalid)
+                    if K > 192:
+                        b_e4 = quantize_columns(b_h4, scales, invalid)
+                else:
+                    b_e1 = b_h1
+                    if K > 64:
+                        b_e2 = b_h2
+                    if K > 128:
+                        b_e3 = b_h3
+                    if K > 192:
+                        b_e4 = b_h4
+                tl.store(p_e + o_k1[:, None] * V + o_v[None, :], b_e1, mask=m_k1[:, None] & m_v[None, :])
                 if K > 64:
-                    tl.store(p_e + o_k2[:, None] * V + o_v[None, :], b_h2, mask=m_k2[:, None] & m_v[None, :])
+                    tl.store(p_e + o_k2[:, None] * V + o_v[None, :], b_e2, mask=m_k2[:, None] & m_v[None, :])
                 if K > 128:
-                    tl.store(p_e + o_k3[:, None] * V + o_v[None, :], b_h3, mask=m_k3[:, None] & m_v[None, :])
+                    tl.store(p_e + o_k3[:, None] * V + o_v[None, :], b_e3, mask=m_k3[:, None] & m_v[None, :])
                 if K > 192:
-                    tl.store(p_e + o_k4[:, None] * V + o_v[None, :], b_h4, mask=m_k4[:, None] & m_v[None, :])
+                    tl.store(p_e + o_k4[:, None] * V + o_v[None, :], b_e4, mask=m_k4[:, None] & m_v[None, :])
 
         # 阶段 3: v_new = v - w @ h（WY 表示下本块的新值）。
         p_w = w + o_t[:, None] * (HV * K) + o_k1[None, :]
@@ -299,10 +332,12 @@ def chunk_gated_delta_rule_export_into(
     initial_state: torch.Tensor | None,  # (N, HV, K, V)       FP32
     cu_seqlens: torch.LongTensor,  # (N + 1,)
     export_slot: torch.Tensor | None = None,  # (NT,)               int32，见 build_export_slot
-    export_states: torch.Tensor | None = None,  # (R, HV, K, V)       FP32，导出目标
+    export_states: torch.Tensor | None = None,  # (R, HV, K, V)       FP32 或 int8，导出目标
     scale: float | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     config: triton.Config | None = None,
+    *,
+    export_scales: torch.Tensor | None = None,  # (R, HV, V)          FP32，仅 int8 目标
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """与 ``chunk_gated_delta_rule(..., output_final_state=True, cu_seqlens=...)`` 相同的前向，并按映射表导出块起点状态。
 
@@ -315,10 +350,12 @@ def chunk_gated_delta_rule_export_into(
             写出的是**进入该块之前**的状态，即位置 ``cu_seqlens[n] + 64 c`` 之前全部前缀的状态，
             ``c=0`` 等于初态。序列末态不在任何块起点上，只能取返回的 ``final_state``。
             ``None`` 时不导出，kernel 编译为无旁路版本。
-        export_states: 导出目标，例如检查点池某一层 ``(capacity, HV, K, V)``；只写映射到的行。
+        export_states: 导出目标，例如检查点池某一层 ``(capacity, HV, K, V)``；只写映射到的行。FP32 时写原状态；
+            int8 时按每（头，v）列量化，缩放因子写进 ``export_scales`` 的同一行。
         scale: 缺省为 ``K ** -0.5``。
         use_qk_l2norm_in_kernel: 与公共入口同名参数一致。
         config: 只供对拍固定 kernel config；缺省走 autotune。
+        export_scales: ``export_states`` 为 int8 时必填，``(R, HV, V)`` FP32 连续；FP32 目标时必须为 ``None``。
 
     Returns:
         ``(o, final_state)``：``o`` 形状同 ``v``、dtype 同 ``k``；``final_state`` 为 ``(N, HV, K, V)`` FP32。
@@ -369,15 +406,25 @@ def chunk_gated_delta_rule_export_into(
                 f"export_slot 应为 ({num_chunks},) int32，实际 {tuple(export_slot.shape)} {export_slot.dtype}"
             )
         if (
-            export_states.dtype != torch.float32
+            export_states.dtype not in (torch.float32, torch.int8)
             or export_states.dim() != 4
             or tuple(export_states.shape[1:]) != (num_v_heads, head_k, head_v)
             or not export_states.is_contiguous()
         ):
             raise ValueError(
-                f"export_states 应为连续 (R, {num_v_heads}, {head_k}, {head_v}) FP32，"
+                f"export_states 应为连续 (R, {num_v_heads}, {head_k}, {head_v}) FP32 或 int8，"
                 f"实际 {tuple(export_states.shape)} {export_states.dtype}"
             )
+        expected_scales = (export_states.shape[0], num_v_heads, head_v)
+        if export_states.dtype == torch.int8 and (
+            export_scales is None
+            or export_scales.dtype != torch.float32
+            or tuple(export_scales.shape) != expected_scales
+            or not export_scales.is_contiguous()
+        ):
+            raise ValueError(f"int8 导出目标需要连续 {expected_scales} FP32 的 export_scales")
+    if export_scales is not None and not (has_export and export_states.dtype == torch.int8):
+        raise ValueError("export_scales 只配合 int8 export_states 使用")
     h = k.new_empty(1, num_chunks, num_v_heads, head_k, head_v)  # (1, NT, HV, K, V)
     final_state = k.new_zeros(num_seqs, num_v_heads, head_k, head_v, dtype=torch.float32)  # (N, HV, K, V)
     v_new = torch.empty_like(u)  # (1, T, HV, V)
@@ -395,6 +442,7 @@ def chunk_gated_delta_rule_export_into(
         "chunk_offsets": prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE),
         "export_slot": export_slot,
         "export_states": export_states,
+        "export_scales": export_scales,
         "T": total_tokens,
         "H": num_heads,
         "HV": num_v_heads,
@@ -403,6 +451,7 @@ def chunk_gated_delta_rule_export_into(
         "BT": CHUNK_SIZE,
         "USE_INITIAL_STATE": initial_state is not None,
         "HAS_EXPORT": has_export,
+        "EXPORT_INT8": has_export and export_states.dtype == torch.int8,
     }
 
     if config is None:

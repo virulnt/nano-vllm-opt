@@ -40,6 +40,12 @@ paths:
   命中 chunk 只把连续 miss 区间搬到 staging 前部再 scatter 回 KV，落地后以冻结的链式 hash 重新注册
   （已有 canonical 则合并）；GDN state 一律从 swap 快照精确恢复，
   不走 prefix 检查点。`swapping_out` / `restoring` 队列计入 GDN active slot 持有者。
+- `hybrid_swap_max_checkpoints=None` 由 preflight 按 host 页几何解析为 n*+1（`auto_max_checkpoints`），
+  使 lease 永不先于 host 页耗尽；runtime 构造 manager 后校验页大小与 GDN 字节与推导一致。
+- `preemption_watermark`（默认开）：准入与换回要求给每个活动请求（running、restoring、已持块的
+  分块 prefill）及候选留出再长 `block_size` 个 token 的块（`Scheduler._headroom`），活动集合为空时
+  豁免以保活性；hybrid_swap 下每步 decode 前按「本步 + 下一步」的确定需求从队尾提前换出
+  （`_proactive_swap_out`，不抢最后一条 running），反应式抢占与「让位给在途换出」保留为安全网。
 - KV Prefix Cache 与 GDN GPU 检查点的淘汰默认都是 LRU；ARC 只在显式配置时启用。
 - KV Prefix Cache 的 ARC（`kv/prefix_cache.py`）把物理所有权事件与内容访问分开：每次取块
   （纯空块或淘汰）都做 admission，ghost 命中先调 `target_t1` 再按新目标选 victim 并进
@@ -51,7 +57,7 @@ paths:
   owner 取得物理 slot 后 `apply_admission` 一次提交，全 pin 的 reserve 失败不留策略副作用。
   `reserve` 对已发布的同 hash 计一次命中后返回 -1，对已有 pending save 的同 hash 直接返回
   -1；检查点边界无法 preview canonical hash 时显式报错，不静默跳过。
-- `hybrid_state_materialization="in_kernel"`（默认 `step_end`）：前向中途导出点须满足
+- `hybrid_state_materialization="in_kernel"`（默认 `step_end`）：非收尾 prefill 步长先向下取整到 64 的倍数保持导出网格对齐；前向中途导出点须满足
   `p % block_size == 0` 且 `(p - 本步起点) % 64 == 0`，没有合法点时照旧截断走步末保存；含导出点的行
   结束本步 prefill 准入。导出点只写 GPU（不做 CPU 直写），与步末点按 fork > tail > decode > interval
   排序预留；`settle` 先校验全部导出点再发布，任一不符整批 abort 后报错，`drop` 回收全部未发布槽位。

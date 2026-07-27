@@ -154,10 +154,13 @@ class BlockManager:
         # policy 可能持有独立索引，必须整体 reset。
         self.free_block_ids.reset(block.block_id for block in self.blocks)
 
-    def can_allocate(self, seq: Sequence) -> int:
-        """返回可复用前缀块数；空间不足返回 -1。"""
+    def can_allocate(self, seq: Sequence, reserve: int = 0) -> int:
+        """返回可复用前缀块数；分配后剩余空闲块少于 ``reserve`` 时返回 -1。
+
+        ``reserve`` 是调用方为其它请求增长预留的块数（策略在 Scheduler），本方法只做容量判断。
+        """
         if not self.enable_prefix_cache:
-            return 0 if len(self.free_block_ids) >= seq.num_blocks else -1
+            return 0 if len(self.free_block_ids) >= seq.num_blocks + reserve else -1
 
         h = -1
         block_hashes: list[int] = []
@@ -178,7 +181,7 @@ class BlockManager:
             if self.hash_to_block_id[block_hashes[i]] in self.used_block_ids:
                 num_new_blocks -= 1
 
-        if len(self.free_block_ids) < num_new_blocks:
+        if len(self.free_block_ids) < num_new_blocks + reserve:
             return -1
         return num_cached_blocks
 
@@ -419,7 +422,19 @@ class BlockManager:
 
     def append_demand(self, seq: Sequence) -> int:
         # 驱逐后按 retained_tokens 计算真实 block 需求。
-        return max(0, self._blocks_for(seq.retained_tokens) - len(seq.block_table))
+        return self.demand_after(seq, 0)
+
+    def demand_after(self, seq: Sequence, extra_tokens: int) -> int:
+        """本步加其后 ``extra_tokens`` 个 token 需要新领的块数。
+
+        ``retained_tokens`` 已含本步要写入 KV 的 token。decode 新块总是 hashless 新分配
+        （见 ``may_append``），不受前缀共享影响，所以这是精确值而非估计。
+        """
+        return max(0, self._blocks_for(seq.retained_tokens + extra_tokens) - len(seq.block_table))
+
+    def growth_after(self, seq: Sequence, extra_tokens: int) -> int:
+        """当前逻辑长度之外再长 ``extra_tokens`` 个 token 要多出的块数（不含已欠的尾块）。"""
+        return self._blocks_for(seq.retained_tokens + extra_tokens) - self._blocks_for(seq.retained_tokens)
 
     def can_append(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= self.append_demand(seq)

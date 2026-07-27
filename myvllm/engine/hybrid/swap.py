@@ -91,11 +91,10 @@ def host_pool_geometry(
     conv_bytes = state_pool.conv_states[:, 0].numel() * state_pool.conv_states.element_size()
     recurrent_bytes = state_pool.recurrent_states[:, 0].numel() * state_pool.recurrent_states.element_size()
     gdn_bytes = conv_bytes + recurrent_bytes
-    gdn_pages = -(-gdn_bytes // page_bytes)
-    kv_pages = -(-max_blocks_per_checkpoint // chunk_blocks)
-    full_checkpoint_pages = kv_pages + gdn_pages
+    gdn_pages = _gdn_pages(gdn_bytes, page_bytes)
+    full_checkpoint_pages = -(-max_blocks_per_checkpoint // chunk_blocks) + gdn_pages
     index_bytes = max_checkpoints * max_blocks_per_checkpoint * torch.int64.itemsize
-    minimum_bytes = index_bytes + full_checkpoint_pages * page_bytes
+    minimum_bytes = _minimum_host_bytes(page_bytes, gdn_bytes, max_checkpoints, max_blocks_per_checkpoint, chunk_blocks)
 
     if host_bytes < minimum_bytes:
         raise ValueError(
@@ -120,6 +119,35 @@ def host_pool_geometry(
         full_checkpoint_pages=full_checkpoint_pages,
         minimum_bytes=minimum_bytes,
     )
+
+
+def _gdn_pages(gdn_bytes: int, page_bytes: int) -> int:
+    return -(-gdn_bytes // page_bytes)
+
+
+def _minimum_host_bytes(page_bytes: int, gdn_bytes: int, max_checkpoints: int, max_blocks: int, chunk_blocks: int) -> int:
+    """index 表 + 一份满长度 checkpoint 的页；``host_pool_geometry`` 与 auto 份数共用。"""
+    full_checkpoint_pages = -(-max_blocks // chunk_blocks) + _gdn_pages(gdn_bytes, page_bytes)
+    return max_checkpoints * max_blocks * torch.int64.itemsize + full_checkpoint_pages * page_bytes
+
+
+def auto_max_checkpoints(host_bytes: int, page_bytes: int, gdn_bytes: int, max_blocks: int, chunk_blocks: int) -> int:
+    """返回让 lease 永远不先于 Host 页耗尽的 checkpoint 份数。
+
+    每份至少占 1 个 KV 页 + GDN 页，每个 lease 另占一行 index。n* 是能同时放下的最小
+    checkpoint 的最大份数（整数不等式 ``n(1+g) <= page_count(n)`` 与下式等价）；取 n*+1
+    使 N 份在页上不可能同时存在，于是 lease 耗尽分支不可达。只取 n* 时，``page_count(n*)``
+    比 ``page_count(n*+1)`` 多一行 index 的字节，边界上可能放得下第 n*+1 份却没有 lease。
+
+    预算仅够「index + 一份满长度」附近时，多出的 index 行会让最小预算校验失败；此时逐份
+    回退到仍能通过校验的最大 N（至少 1，1 份也放不下时交给 ``host_pool_geometry`` 报错）。
+    这只发生在预算约等于一份满长度 checkpoint 的配置，回退后 lease 可能先于页耗尽。
+    """
+    per_checkpoint = (1 + _gdn_pages(gdn_bytes, page_bytes)) * page_bytes + max_blocks * torch.int64.itemsize
+    checkpoints = host_bytes // per_checkpoint + 1
+    while checkpoints > 1 and _minimum_host_bytes(page_bytes, gdn_bytes, checkpoints, max_blocks, chunk_blocks) > host_bytes:
+        checkpoints -= 1
+    return checkpoints
 
 
 def kv_block_transfer_bytes(
@@ -160,7 +188,12 @@ def chunk_blocks_for_budget(
 
 
 class HybridSwapCapacityError(RuntimeError):
-    """Hybrid swap lease 或 Host 页容量不足。"""
+    """Hybrid swap lease、Host 页或单份 block 容量不足；``reason`` 供统计分拆溢出原因。"""
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        assert reason in ("lease", "pages", "blocks")
+        self.reason = reason
 
 
 class HybridTransferQuarantined(RuntimeError):
@@ -361,10 +394,11 @@ class HybridSwapManager:
     def _acquire_resources(self, kv_pages: int) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
         total_pages = kv_pages + self.gdn_pages_per_checkpoint
         if not self._free_leases:
-            raise HybridSwapCapacityError("hybrid swap checkpoint pool 已耗尽")
+            raise HybridSwapCapacityError("hybrid swap checkpoint pool 已耗尽", "lease")
         if len(self._free_pages) < total_pages:
             raise HybridSwapCapacityError(
-                f"hybrid swap host 页池不足：需要 {total_pages}，剩余 {len(self._free_pages)}"
+                f"hybrid swap host 页池不足：需要 {total_pages}，剩余 {len(self._free_pages)}",
+                "pages",
             )
 
         lease = self._free_leases.pop()
@@ -509,7 +543,8 @@ class HybridSwapManager:
         self._assert_outside_graph_capture()
         if len(block_ids) > self.max_blocks_per_checkpoint:
             raise HybridSwapCapacityError(
-                f"seq {seq_id} 需要 {len(block_ids)} KV blocks，checkpoint 上限为 {self.max_blocks_per_checkpoint}"
+                f"seq {seq_id} 需要 {len(block_ids)} KV blocks，checkpoint 上限为 {self.max_blocks_per_checkpoint}",
+                "blocks",
             )
         if not block_ids:
             raise ValueError("hybrid swap 不能 checkpoint 空 KV block table")

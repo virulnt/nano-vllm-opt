@@ -1,6 +1,6 @@
 """Qwen3.5 GDN CUDA backend 的加载与包装。
 
-包含六个入口，共用同一个 extension：
+包含八个入口，共用同一个 extension：
 
 - `gated_rmsnorm_quantized_fp8` / `gated_rmsnorm_quantized`：入口只接受
   ``x/gate: [M, H, K]`` FP16/BF16 CUDA layout；每个 head 独立 RMSNorm，同一 token 的
@@ -14,6 +14,9 @@
 - `gdn_decode_core_gated_norm_packed`：recurrent core + Gated RMSNorm epilogue，返回 BF16
   gated 输出；量化仍交给现有 per-token producer，因为 scale 需要跨全部 value heads 归约。
 
+- `checkpoint_quantize_state` / `checkpoint_dequantize_state`：前缀检查点递归状态的 INT8 编解码，
+  每（层，头，v）列沿 K 一个 FP32 缩放因子，舍入沿用 KV 的 ``KVInt8Policy``。
+
 Raw 与 GatedNorm 共用同一个 templated core；不支持的布局、dtype 或宽度显式报错，
 不转交 PyTorch 或 Triton。
 """
@@ -25,9 +28,12 @@ from pathlib import Path
 import torch
 
 from operators.common.jit import LazyCudaExtension
+from operators.recurrent.gdn.checkpoint_contracts import GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN
 
 __all__ = [
     "causal_conv_update_packed",
+    "checkpoint_dequantize_state",
+    "checkpoint_quantize_state",
     "causal_conv_update_qkv",
     "gated_rmsnorm_quantized",
     "gated_rmsnorm_quantized_fp8",
@@ -49,6 +55,7 @@ _EXTENSION = LazyCudaExtension(
         _NATIVE_DIR / "gated_rmsnorm_quant.cu",
         _NATIVE_DIR / "causal_conv_update_qkv.cu",
         _NATIVE_DIR / "gdn_decode_core.cu",
+        _NATIVE_DIR / "checkpoint_quant.cu",
     ],
     extra_cuda_cflags=[
         "--expt-relaxed-constexpr",
@@ -280,3 +287,26 @@ def gdn_decode_core_gated_norm_packed(
         mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_slots, norm_weight,
         int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps), float(norm_eps),
     )
+
+
+def checkpoint_quantize_state(src: torch.Tensor, q: torch.Tensor, scale: torch.Tensor) -> None:
+    """把 FP32 递归状态量化写入 ``q``（int8）与 ``scale``（每（层，头，v）一个 FP32）。
+
+    Args:
+        src: ``(层, 头, K, V)`` FP32 CUDA；层内连续，层维可带步长（检查点池 ``[:, slot]`` 视图）。
+        q: 与 ``src`` 同形状的 int8 目标，布局约束同 ``src``。
+        scale: ``(层, 头, V)`` FP32 目标，层内连续。
+
+    Raises:
+        RuntimeError: CUDA 不可用，或 dtype、形状、设备、层内布局不符。
+    """
+    load_extension().checkpoint_quantize_state(src, q, scale, GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN)
+
+
+def checkpoint_dequantize_state(q: torch.Tensor, scale: torch.Tensor, dst: torch.Tensor) -> None:
+    """``checkpoint_quantize_state`` 的逆：``dst = float(q) * scale``，写入 FP32 ``dst``（形状同 ``q``）。
+
+    Raises:
+        RuntimeError: CUDA 不可用，或 dtype、形状、设备、层内布局不符。
+    """
+    load_extension().checkpoint_dequantize_state(q, scale, dst)

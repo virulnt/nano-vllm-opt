@@ -73,6 +73,8 @@ class Sequence:
         # 的二选一，这里取"显式禁用该序列的投机"，而不是拿残缺历史继续投机。
         # 由 Scheduler 在分配 block 时写入（它是 Sequence 状态的唯一写入者）。
         self.speculation_disabled = False
+        # 被抢占（换出或重算）的累计次数；Scheduler 据此统计同一请求被反复抢占。
+        self.num_preemptions = 0
         # GDN 前缀检查点状态。各字段含义与它们之间的成对约束见 ``GDNPrefixState``；
         # Sequence 本身不需要知道 linear attention 的任何细节，写入者仍然只有
         # Scheduler 与它委托的 BlockManager 分配路径。

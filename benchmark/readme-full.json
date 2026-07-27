@@ -27,7 +27,8 @@
         "hybrid_state_cache_slots": 8,
         "hybrid_state_host_bytes": 2147483648,
         "hybrid_state_host_staging_slots": 2,
-        "num_kvcache_blocks": 13004
+        "num_kvcache_blocks": 13004,
+        "hybrid_state_checkpoint_dtype": "fp32"
       },
       "groups": 3,
       "scenarios": {

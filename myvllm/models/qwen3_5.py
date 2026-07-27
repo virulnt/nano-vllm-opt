@@ -322,6 +322,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # 本层在 GDN 检查点池里的视图，仅供 in_kernel 前向中途导出；由 HybridStateCheckpointPool 绑定。
         self.checkpoint_conv_states = torch.tensor([])
         self.checkpoint_recurrent_states = torch.tensor([])
+        # INT8 检查点池时为本层缩放因子视图 (capacity, HV, V)，FP32 池时为空。
+        self.checkpoint_recurrent_scales = torch.tensor([])
 
         self.decode_frontend_backend = "unfused"
         self.decode_core_backend = "fla"
@@ -614,7 +616,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
 
     def _chunk_with_exports(self, query, key, value, gate, beta, initial_state, context):
-        """与 FLA 公共入口逐位相同的分块前向，另把导出点的块起点 FP32 状态写进检查点池本层。"""
+        """与 FLA 公共入口逐位相同的分块前向，另把导出点的块起点状态写进检查点池本层（INT8 池就地量化）。"""
         from operators.recurrent.gdn.triton.chunk_export import chunk_gated_delta_rule_export_into
 
         if not context.is_prefill or initial_state is None:
@@ -634,6 +636,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             context.gdn_exports.export_slot,
             self.checkpoint_recurrent_states,
             use_qk_l2norm_in_kernel=True,
+            export_scales=self.checkpoint_recurrent_scales if self.checkpoint_recurrent_scales.numel() else None,
         )
 
 
