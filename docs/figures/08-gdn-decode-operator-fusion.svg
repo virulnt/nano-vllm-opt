@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="2000" height="2406" viewBox="0 0 2000 2406">
 <title>08-gdn-decode-operator-fusion</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 08  /  NANO–VLLM OPT</text>
-<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">GDN Decode：原地状态与 GatedNorm Epilogue</text>
-<text x="48.00" y="126.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">单 token cached decode  /  packed projection → in-place conv → GatedNorm core → token quant</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 08  /  nano-vllm-opt</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">GDN decode：原地 state 更新与 GatedNorm epilogue</text>
+<text x="48.00" y="126.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">单 token cached decode  /  packed 投影 → 原地 conv → GatedNorm core → per-token 量化</text>
 <polyline points="48.00,151.00 1952.00,151.00" fill="none" stroke="#d6e0e9" stroke-width="1.5" stroke-linejoin="round"/>
-<text x="66.00" y="197.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">A  /  REFERENCE · core=fla 的 recurrent state 往返</text>
+<text x="66.00" y="197.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">A  /  对照 · core=fla 的 recurrent state 往返</text>
 <text x="66.00" y="229.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">只展开 core 做对照；FLA 和 CUDA 分支共用输入投影，投影省下的开销不能算到 core 头上。</text>
 <rect x="80.00" y="273.00" width="270.00" height="86.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <text x="215.00" y="307.77" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="21" fill="#287e78" text-anchor="middle">pool gather</text>
@@ -29,8 +29,8 @@
 <text x="720.00" y="261.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">Q / K / V + 外部 g、β</text>
 <text x="989.00" y="340.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">final state</text>
 <polyline points="48.00,410.00 1952.00,410.00" fill="none" stroke="#d6e0e9" stroke-width="1.5" stroke-linejoin="round"/>
-<text x="66.00" y="453.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="start">B  /  CURRENT · CUDA frontend + GatedNorm core · W8A8 INT8 / FP8</text>
-<text x="66.00" y="488.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">一份 A8 供两个输入投影复用；conv 与 GatedNorm core 分离，token-wide quant 仍由独立 producer 完成。</text>
+<text x="66.00" y="453.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="start">B  /  默认路径 · CUDA frontend + GatedNorm core · W8A8 INT8 / FP8</text>
+<text x="66.00" y="488.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">一份 A8 供两个输入投影复用；conv 与 GatedNorm core 是两个 kernel，per-token 量化仍是独立 kernel。</text>
 <rect x="65.00" y="600.00" width="235.00" height="105.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <text x="182.50" y="643.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#b77836" text-anchor="middle">Residual + RMSNorm</text>
 <text x="182.50" y="677.26" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="middle">(1 + w) → INT8 / FP8 A8</text>
@@ -117,7 +117,7 @@
 <text x="1490.00" y="905.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">量化跨全部 heads 归约 token scale</text>
 <text x="1490.00" y="928.94" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">A8 flatten 后直接交给 out_proj</text>
 <polyline points="48.00,1030.00 1952.00,1030.00" fill="none" stroke="#d6e0e9" stroke-width="1.5" stroke-linejoin="round"/>
-<text x="66.98" y="1078.69" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="start">C  /  CUDA GATED CORE 展开 · 1 CTA = (sequence, value head)</text>
+<text x="66.98" y="1078.69" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="start">C  /  CUDA GatedNorm core 展开 · 1 CTA = (序列, value head)</text>
 <text x="66.00" y="1113.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">grid=(H_v,B) · 256 threads / 8 warps · FP32 recurrent state 驻寄存器</text>
 <rect x="80.00" y="1150.00" width="335.00" height="116.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="247.50" y="1189.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#8062aa" text-anchor="middle">① Prologue</text>
@@ -178,7 +178,7 @@
 <rect x="1310.00" y="1062.00" width="625.00" height="468.00" rx="10" fill="#f7f9fb" stroke="#d6e0e9" stroke-width="1.5"/>
 <text x="1336.00" y="1103.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">D  /  为什么这样改</text>
 <text x="1336.00" y="1152.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">01  合并投影，输入只读一次</text>
-<text x="1336.00" y="1183.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">四份 checkpoint 权重 → 两个 packed GEMM；</text>
+<text x="1336.00" y="1183.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">产物里的四份权重（qkv / z / b / a）→ 两个 packed GEMM；</text>
 <text x="1336.00" y="1206.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">W8A8 下共享同一 A8，输出列序固定。</text>
 <text x="1336.00" y="1254.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">02  用 view，不搬中间结果</text>
 <text x="1336.00" y="1285.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">conv 覆写 qkvz 前 C 列；core 按行 stride 读取，</text>
@@ -186,29 +186,29 @@
 <text x="1336.00" y="1356.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">03  原地更新状态，不复制</text>
 <text x="1336.00" y="1387.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">按 slot 直接更新 persistent pool；</text>
 <text x="1336.00" y="1410.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">Q/K norm、g/β、recurrence、GatedNorm 同属一个 core kernel。</text>
-<text x="1336.00" y="1458.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#b77836" text-anchor="start">04  保留 token-wide 量化边界</text>
-<text x="1336.00" y="1489.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">GatedNorm 并入 per-head core；scale 跨全部 value heads 归约，</text>
-<text x="1336.00" y="1512.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">继续由独立 producer 完成。</text>
+<text x="1336.00" y="1458.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#b77836" text-anchor="start">04  per-token 量化不并入 core</text>
+<text x="1336.00" y="1489.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">GatedNorm 按 head 并入 core；scale 要跨全部 value head 归约，</text>
+<text x="1336.00" y="1512.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">而一个 CTA 只有一个 head，所以量化仍是独立 kernel。</text>
 <polyline points="48.00,2067.00 1952.00,2067.00" fill="none" stroke="#d6e0e9" stroke-width="1.5" stroke-linejoin="round"/>
-<text x="66.00" y="2112.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">适用范围 / 路径由配置决定，没有自动 fallback</text>
-<text x="66.00" y="2150.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">CUDA core：Qwen3.5 text-only / TP=1；H_k/H_v=16/32，D_k=D_v=128，w=4；BF16 activation，FP32 recurrent state。</text>
+<text x="66.00" y="2112.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">适用范围：路径由 Config 决定，不做自动回退</text>
+<text x="66.00" y="2150.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">CUDA core：Qwen3.5 text-only；H_k/H_v=16/32，D_k=D_v=128，w=4；BF16 activation，FP32 recurrent state。</text>
 <text x="66.00" y="2184.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">仅 is_prefill=False、每序列 1 个 query 且 cache 已绑定；prefill / chunked / 混批仍走 FLA chunk，不进入这条 CUDA core 链路。</text>
 <text x="66.00" y="2218.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">W8A8 输出量化是独立配置条件；浮点 GDN 投影仍为 segmented GEMM。core 与 FLA 不是 bit-exact，舍入和容差以测试为准。</text>
 <rect x="66.00" y="2260.00" width="12.00" height="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1.5"/>
-<text x="89.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / control</text>
+<text x="89.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>
 <rect x="365.00" y="2260.00" width="12.00" height="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1.5"/>
-<text x="388.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">compute / recurrent state</text>
+<text x="388.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">计算 / recurrent state</text>
 <rect x="825.00" y="2260.00" width="12.00" height="12.00" fill="#287e78" stroke="#287e78" stroke-width="1.5"/>
 <text x="848.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">conv state</text>
 <rect x="1125.00" y="2260.00" width="12.00" height="12.00" fill="#b77836" stroke="#b77836" stroke-width="1.5"/>
-<text x="1148.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">8-bit activation + scale</text>
+<text x="1148.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">8-bit 激活 + scale</text>
 <text x="1545.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">实线：数据    虚线：state 写回</text>
-<text x="48.00" y="2307.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SOURCE  myvllm/models/qwen3_5.py · operators/recurrent/gdn/cuda/{causal_conv_update_qkv,gdn_decode_core}.cu · operators/quant/{cuda,triton}/</text>
-<text x="48.00" y="2329.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">CONTRACT  myvllm/preflight.py · tests/kernels/test_gdn_decode_core.py · tests/quantization/test_gdn_decode_core_cudagraph.py  /  无性能实测结论</text>
+<text x="48.00" y="2307.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · operators/recurrent/gdn/cuda/{causal_conv_update_qkv,gdn_decode_core}.cu · operators/quant/{cuda,triton}/</text>
+<text x="48.00" y="2329.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">约束与测试  myvllm/preflight.py · tests/kernels/test_gdn_decode_core.py · tests/quantization/test_gdn_decode_core_cudagraph.py  /  kernel 级实测见 docs/benchmark-details.md</text>
 <text x="48.00" y="2367.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · d = hidden_size · C = conv_dim · w = conv_kernel_size · R = HybridStatePool.capacity · H_k = num_key_heads · H_v = num_value_heads · D_k = key_head_dim · D_v = value_head_dim · β = beta · g = gate（GDN 衰减门） · S_t = recurrent_state_cache[state_slots[b]]</text>
 <text x="48.00" y="2387.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    q_hat / k_hat = L2 归一化后的 query / key</text>
 <polyline points="48.00,1547.00 1952.00,1547.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="66.00" y="1584.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">E  /  CONV UPDATE KERNEL · causal_conv_update_qkv.cu（conv + SiLU + 窗口移位，一个 kernel）</text>
+<text x="66.00" y="1584.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">E  /  conv update kernel · causal_conv_update_qkv.cu（conv + SiLU + 窗口移位，一个 kernel）</text>
 <text x="80.00" y="1615.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">一个线程 = 一条序列 b 的一个 channel c</text>
 <text x="80.00" y="1641.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">conv_state_cache[slot, c, :]</text>
 <rect x="80.00" y="1649.00" width="48.00" height="36.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>

@@ -46,13 +46,13 @@ class Context:
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None
 
-    # Speculative logits rows。
+    # 投机验证与部分采样时只取这些行的 logits。
     logits_indices: torch.Tensor | None = None
 
-    # Mixed prefill 按连续 run 分组。
+    # 混合 prefill 按连续 run 分组的 attention metadata。
     prefill_groups: tuple[PrefillGroup, ...] | None = None
 
-    # Hybrid GDN state mapping。
+    # GDN 状态映射与前向中途导出点。
     query_lengths: tuple[int, ...] | None = None
     state_slots: torch.Tensor | None = None
     gdn_exports: GDNExportMetadata | None = None

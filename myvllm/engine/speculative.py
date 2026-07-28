@@ -19,8 +19,6 @@ def max_speculative_drafts_before_eviction_boundary(retained_tokens: int, block_
     assert block_size >= 1
     assert configured_k >= 1
     distance = block_size - retained_tokens % block_size
-    if distance == 0:  # 取模定义下不可达，保留为边界公式的防御。
-        distance = block_size
     return min(configured_k, max(0, distance - 1))
 
 

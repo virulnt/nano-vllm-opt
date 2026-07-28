@@ -9,14 +9,12 @@ import torch
 from operators.recurrent.gdn.checkpoint_contracts import checkpoint_fields
 
 
-def _gdn_dims(hf_config, world_size: int = 1) -> tuple[int, int, int, int, int, int]:
+def _gdn_dims(hf_config) -> tuple[int, int, int, int, int, int]:
     """返回 GDN state geometry。"""
     layer_types = getattr(hf_config, "layer_types", ())
     num_layers = sum(layer_type == "linear_attention" for layer_type in layer_types)
     if num_layers == 0:
         return 0, 0, 0, 0, 0, 0
-    if world_size != 1:
-        raise ValueError("Qwen3.5 GDN state 首阶段只支持 tensor_parallel_size=1")
 
     key_heads = hf_config.linear_num_key_heads
     value_heads = hf_config.linear_num_value_heads
@@ -33,9 +31,9 @@ def _gdn_dims(hf_config, world_size: int = 1) -> tuple[int, int, int, int, int, 
     )
 
 
-def hybrid_state_bytes(hf_config, capacity: int, world_size: int = 1) -> int:
+def hybrid_state_bytes(hf_config, capacity: int) -> int:
     """返回指定 capacity 的 GDN state 字节数。"""
-    layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config, world_size)
+    layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config)
     conv = layers * capacity * conv_dim * kernel * hf_config.dtype.itemsize
     recurrent = layers * capacity * value_heads * key_dim * value_dim * torch.float32.itemsize
     return conv + recurrent
@@ -52,8 +50,8 @@ class CheckpointLayout:
     fields: tuple[tuple[str, tuple[int, ...], torch.dtype], ...]
 
     @classmethod
-    def from_config(cls, hf_config, dtype: str = "fp32", world_size: int = 1) -> "CheckpointLayout":
-        layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config, world_size)
+    def from_config(cls, hf_config, dtype: str = "fp32") -> "CheckpointLayout":
+        layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config)
         return cls(
             dtype,
             checkpoint_fields(dtype, layers, conv_dim, kernel, value_heads, key_dim, value_dim, hf_config.dtype),
@@ -79,11 +77,11 @@ class CheckpointLayout:
         return tensors
 
 
-def hybrid_checkpoint_bytes(hf_config, capacity: int, dtype: str = "fp32", world_size: int = 1) -> int:
+def hybrid_checkpoint_bytes(hf_config, capacity: int, dtype: str = "fp32") -> int:
     """返回 ``capacity`` 份指定格式检查点的字节数；活动态字节仍用 ``hybrid_state_bytes``。"""
-    if _gdn_dims(hf_config, world_size)[0] == 0:
+    if _gdn_dims(hf_config)[0] == 0:
         return 0
-    return capacity * CheckpointLayout.from_config(hf_config, dtype, world_size).bytes_per_slot()
+    return capacity * CheckpointLayout.from_config(hf_config, dtype).bytes_per_slot()
 
 
 def encode_state(
@@ -115,14 +113,14 @@ def decode_state(
     checkpoint_dequantize_state(src[1], src[2], recurrent_dst)
 
 
-def host_checkpoint_capacity(hf_config, host_bytes: int, world_size: int = 1, dtype: str = "fp32") -> int:
+def host_checkpoint_capacity(hf_config, host_bytes: int, dtype: str = "fp32") -> int:
     """按 Host 字节预算计算 GDN 检查点容量。"""
     if host_bytes < 0:
         raise ValueError(f"hybrid_state_host_bytes 必须非负，实际 {host_bytes}")
     if host_bytes == 0:
         return 0
 
-    per_checkpoint = hybrid_checkpoint_bytes(hf_config, 1, dtype, world_size)
+    per_checkpoint = hybrid_checkpoint_bytes(hf_config, 1, dtype)
     if per_checkpoint == 0:
         raise ValueError("模型不含 linear_attention 层，不需要 GDN 检查点 host 池")
 
@@ -139,18 +137,17 @@ def _alloc_state_tensors(
     hf_config,
     capacity: int,
     device: torch.device,
-    world_size: int,
     owner: str,
 ):
     """按统一 layout 分配 conv/recurrent state。"""
     if capacity < 1:
         raise ValueError(f"{owner} capacity 必须 >= 1")
 
-    layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config, world_size)
+    layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config)
     if layers == 0:
         raise ValueError(f"{owner} 只适用于包含 linear_attention 的模型")
 
-    # active 与 checkpoint pool 共用相同 layout 和 dtype。
+    # 活动态布局：conv 用模型 dtype，递归状态恒为 FP32；检查点池按 CheckpointLayout 另行分配。
     conv_states = torch.empty(
         layers,
         capacity,
@@ -179,12 +176,9 @@ class HybridStatePool:
         hf_config,
         capacity: int,
         device: torch.device,
-        world_size: int = 1,
     ) -> None:
         self.capacity = capacity
-        self.conv_states, self.recurrent_states = _alloc_state_tensors(
-            hf_config, capacity, device, world_size, "HybridStatePool"
-        )
+        self.conv_states, self.recurrent_states = _alloc_state_tensors(hf_config, capacity, device, "HybridStatePool")
         self._sequence_to_slot: dict[int, int] = {}
         self._free_slots = deque(range(capacity))
 
@@ -229,23 +223,6 @@ class HybridStatePool:
             self.recurrent_states[:, slot].zero_()
         self._sequence_to_slot[sequence_id] = slot
         return slot
-
-    def slots_for_with_new(self, sequence_ids: list[int]) -> tuple[torch.Tensor, tuple[bool, ...]]:
-        """返回 slot Tensor，并标记本次新分配项。"""
-        slots, newly_allocated = self.slot_ids_for_with_new(sequence_ids)
-        device = self.conv_states.device
-
-        if device.type != "cuda":
-            return torch.tensor(slots, dtype=torch.int64, device="cpu"), newly_allocated
-
-        # CUDA metadata 通过 pinned host 异步上传。
-        host = torch.tensor(slots, dtype=torch.int64, device="cpu", pin_memory=True)
-        return host.to(device, non_blocking=True), newly_allocated
-
-    def slots_for(self, sequence_ids: list[int]) -> torch.Tensor:
-        """取得批次 state slot。"""
-        slots, _ = self.slots_for_with_new(sequence_ids)
-        return slots
 
     def slot_for(self, sequence_id: int) -> int:
         """返回已绑定 slot，不隐式创建。"""
@@ -301,16 +278,15 @@ class HybridStateCheckpointPool:
         hf_config,
         capacity: int,
         device: torch.device,
-        world_size: int = 1,
         dtype: str = "fp32",
     ) -> None:
         if capacity < 1:
             raise ValueError("HybridStateCheckpointPool capacity 必须 >= 1")
-        if _gdn_dims(hf_config, world_size)[0] == 0:
+        if _gdn_dims(hf_config)[0] == 0:
             raise ValueError("HybridStateCheckpointPool 只适用于包含 linear_attention 的模型")
         self.capacity = capacity
         self.dtype = dtype
-        self.layout = CheckpointLayout.from_config(hf_config, dtype, world_size)
+        self.layout = CheckpointLayout.from_config(hf_config, dtype)
         # active 与 FP32 检查点同 layout；槽维在层维之后，与 active pool 一致。
         self._fields = self.layout.alloc(capacity, device, slot_first=False)
         for name, tensor in self._fields.items():

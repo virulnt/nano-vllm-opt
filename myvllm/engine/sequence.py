@@ -3,7 +3,7 @@ from copy import copy
 from enum import Enum, auto
 from itertools import count
 
-from myvllm.engine.hybrid.prefix import ExportPoint, GDNPrefixState
+from myvllm.engine.hybrid.prefix import GDNPrefixState
 from myvllm.sampling_params import SamplingParams
 
 
@@ -33,9 +33,9 @@ class Sequence:
     ``retained_tokens``，RoPE 与停止条件仍使用逻辑总长度。
     """
 
-    # 与 Config.kvcache_block_size 默认值同步；引擎及每个 spawn worker 都会按自身
-    # config 覆盖该值。只有绕过引擎/worker 初始化直接构造 Sequence 的场景（测试、
-    # 工具脚本）会用到这个默认值，否则物理寻址会静默按错误的块大小计算。
+    # 与 Config.kvcache_block_size 默认值同步；引擎与 worker 初始化时按 config 覆盖。
+    # 绕过引擎直接构造 Sequence 的场景（测试、工具脚本）必须自行设置，否则物理寻址
+    # 会静默按错误的块大小计算。
     block_size = 16
     counter = count()
 
@@ -69,8 +69,8 @@ class Sequence:
         # 物理寻址（槽位、块数、解码上下文长度）一律由保留长度驱动。
         self.num_evicted_tokens = 0
         # eagle3 专用：本序列是否禁止投机。前缀缓存命中会让被命中位置的融合特征
-        # 在本次前向里根本不存在，draft KV 因此缺一段历史；按 Stage B 设计 §4.5
-        # 的二选一，这里取"显式禁用该序列的投机"，而不是拿残缺历史继续投机。
+        # 在本次前向里根本不存在，draft KV 因此缺一段历史；显式禁用该序列的投机，
+        # 而不是拿残缺历史继续投机。
         # 由 Scheduler 在分配 block 时写入（它是 Sequence 状态的唯一写入者）。
         self.speculation_disabled = False
         # 被抢占（换出或重算）的累计次数；Scheduler 据此统计同一请求被反复抢占。
@@ -155,7 +155,7 @@ class Sequence:
         """为 worker 侧生成的 draft 预留 ``k`` 个占位槽。
 
         eagle3 的 draft 依赖上一次目标前向的融合特征和一次 GPU 前向，只能在
-        worker 侧算出来（见 Stage B 设计 §4.1）。engine 进程因此只预留长度：
+        worker 侧算出来。engine 侧因此只预留长度：
         ``postprocess_speculative`` / ``commit_verified`` / ``_truncate_on_stop``
         全程只读 ``len(draft_tokens)``，从不读 draft 的 token 值。
 
@@ -216,50 +216,3 @@ class Sequence:
         self.num_tokens = len(self.token_ids)
         self.last_token = self.token_ids[-1]
         self.draft_tokens = []
-
-    def __getstate__(self):
-        # prefill 传完整 token_ids；decode/验证只传 query 段（num_cached 之后的
-        # 已提交末 token + 暂存 draft），worker 侧 prepare_prefill 需要按绝对下标切片。
-        # num_evicted_tokens 随行：worker 侧槽位与解码上下文长度由保留长度推导。
-        tokens = self.token_ids if self.is_prefill else self.token_ids[self.num_cached_tokens :]
-        return (
-            self.seq_id,
-            self.is_prefill,
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.num_scheduled_tokens,
-            self.num_evicted_tokens,
-            self.block_table,
-            self.gdn.load_slot,
-            self.gdn.save_slot,
-            self.gdn.export_slots(),
-            tokens,
-        )
-
-    def __setstate__(self, state):
-        (
-            self.seq_id,
-            self.is_prefill,
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.num_scheduled_tokens,
-            self.num_evicted_tokens,
-            self.block_table,
-            load_slot,
-            save_slot,
-            export_slots,
-            tokens,
-        ) = state
-        # worker 只需要本步前向要用的槽位；tier/handle/pending 与导出点的预留细节是主机侧的
-        # 准入决策，不过江。导出点只带 (落点, 槽位)。
-        self.gdn = GDNPrefixState(load_slot=load_slot, save_slot=save_slot)
-        self.gdn.exports = [ExportPoint(tokens_at, "", tokens_at, slot=slot) for tokens_at, slot in export_slots]
-        self.draft_tokens = []
-        if self.is_prefill:
-            self.token_ids = tokens
-        else:
-            # 用占位补齐绝对下标，使 seq[num_cached:num_cached+num_scheduled] 命中 query 段
-            self.token_ids = [0] * self.num_cached_tokens + tokens
-        self.last_token = self.token_ids[-1]

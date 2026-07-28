@@ -72,11 +72,11 @@ def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, 
         load_extension()
 
 
-def install_process_backends(config, rank: int) -> None:
+def install_process_backends(config) -> None:
     """安装当前 worker 的进程级 backend，并在首次 forward 前预编译 native extension。"""
     set_decode_qkv_preprocess_backend(config.decode_qkv_preprocess_backend)
     if config.decode_qkv_preprocess_backend == "cuda":
-        capability = torch.cuda.get_device_capability(rank)
+        capability = torch.cuda.get_device_capability()
         if capability != (8, 9):
             raise RuntimeError(f"CUDA decode QK preprocess v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
         # 显式模式必须在模型 warmup 与 graph capture 前完成 extension 构建；import 本身不编译。
@@ -105,7 +105,7 @@ def install_process_backends(config, rank: int) -> None:
     _preload_native_gemm_extension(config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend)
 
 
-def _warmup_gdn_decode_frontend(config, rank: int) -> None:
+def _warmup_gdn_decode_frontend(config) -> None:
     """在 graph capture 前以独立 scratch state 触发 native frontend 的首次开销。"""
     from operators.recurrent.gdn.cuda import causal_conv_update_qkv
 
@@ -114,7 +114,7 @@ def _warmup_gdn_decode_frontend(config, rank: int) -> None:
     head_dim = hf_config.linear_key_head_dim
     conv_dim = 2 * key_heads * head_dim + hf_config.linear_num_value_heads * hf_config.linear_value_head_dim
     width = hf_config.linear_conv_kernel_dim
-    device = torch.device("cuda", rank)
+    device = torch.device("cuda", torch.cuda.current_device())
     causal_conv_update_qkv(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, conv_dim, width, dtype=torch.bfloat16, device=device),
@@ -126,7 +126,7 @@ def _warmup_gdn_decode_frontend(config, rank: int) -> None:
     torch.cuda.synchronize()
 
 
-def _warmup_gdn_decode_core(config, rank: int) -> None:
+def _warmup_gdn_decode_core(config) -> None:
     """在 graph capture 前以独立 scratch pool 触发生产 GatedNorm core 的首次开销。"""
     from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_packed
 
@@ -135,7 +135,7 @@ def _warmup_gdn_decode_core(config, rank: int) -> None:
     value_heads = hf_config.linear_num_value_heads
     head_dim = hf_config.linear_key_head_dim
     conv_dim = 2 * key_heads * head_dim + value_heads * hf_config.linear_value_head_dim
-    device = torch.device("cuda", rank)
+    device = torch.device("cuda", torch.cuda.current_device())
     gdn_decode_core_gated_norm_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
@@ -152,7 +152,7 @@ def _warmup_gdn_decode_core(config, rank: int) -> None:
     torch.cuda.synchronize()
 
 
-def _warmup_gdn_chunk_export(config, rank: int) -> None:
+def _warmup_gdn_chunk_export(config) -> None:
     """确认 FLA 派发路径与旁路导出 kernel 复刻的一致，并在服务前完成它的 autotune。
 
     旁路 kernel 与 FLA 原 kernel 各自 autotune；不预热时第一次导出会在请求里跑完 8 个 config。
@@ -172,7 +172,7 @@ def _warmup_gdn_chunk_export(config, rank: int) -> None:
     heads = hf_config.linear_num_value_heads
     head_k, head_v = hf_config.linear_key_head_dim, hf_config.linear_value_head_dim
     tokens = max(64, min(config.max_num_batched_tokens, config.max_model_len))
-    device = torch.device("cuda", rank)
+    device = torch.device("cuda", torch.cuda.current_device())
     qk = torch.randn(1, tokens, heads, head_k, dtype=torch.bfloat16, device=device)
     states = torch.zeros(1, heads, head_k, head_v, dtype=torch.float32, device=device)
     if config.hybrid_state_checkpoint_dtype == "int8":
@@ -196,7 +196,7 @@ def _warmup_gdn_chunk_export(config, rank: int) -> None:
     torch.cuda.synchronize()
 
 
-def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
+def bind_model_backends(model, config, enforce_eager: bool) -> int:
     """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
     backend = config.gdn_decode_frontend_backend
     binder = getattr(model, "set_gdn_decode_frontend_backend", None)
@@ -207,19 +207,19 @@ def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
             raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={config.gdn_decode_core_backend!r}")
         return 0
     if backend == "cuda":
-        capability = torch.cuda.get_device_capability(rank)
+        capability = torch.cuda.get_device_capability()
         if capability != (8, 9):
             raise RuntimeError(f"CUDA GDN decode frontend v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
         from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
 
         load_gdn_extension()
-        _warmup_gdn_decode_frontend(config, rank)
+        _warmup_gdn_decode_frontend(config)
     layers = binder(backend)
     # 有 decode frontend setter 的模型（Qwen3.5）同样持有 prefill conv setter；两者一起绑定。
     prefill_conv = config.gdn_prefill_conv_backend
     model.set_gdn_prefill_conv_backend(prefill_conv)
     if config.hybrid_state_materialization == "in_kernel":
-        _warmup_gdn_chunk_export(config, rank)
+        _warmup_gdn_chunk_export(config)
     core = config.gdn_decode_core_backend
     core_binder = getattr(model, "set_gdn_decode_core_backend", None)
     if core_binder is None:
@@ -228,22 +228,21 @@ def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
     else:
         if core == "cuda":
             # preflight 已保证 frontend 为 cuda，extension 已在上面构建；重复 load 是 no-op。
-            _warmup_gdn_decode_core(config, rank)
+            _warmup_gdn_decode_core(config)
         core_binder(core)
-    if rank == 0:
-        print(
-            "GDN_DECODE_FRONTEND "
-            + json.dumps(
-                {
-                    "backend": backend,
-                    "core": core,
-                    "prefill_conv": prefill_conv,
-                    "layers": layers,
-                    "enforce_eager": enforce_eager,
-                    "graph_policy": "hybrid-exact-bucket-v1",
-                },
-                sort_keys=True,
-            ),
-            flush=True,
-        )
+    print(
+        "GDN_DECODE_FRONTEND "
+        + json.dumps(
+            {
+                "backend": backend,
+                "core": core,
+                "prefill_conv": prefill_conv,
+                "layers": layers,
+                "enforce_eager": enforce_eager,
+                "graph_policy": "hybrid-exact-bucket-v1",
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
     return layers

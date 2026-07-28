@@ -31,9 +31,11 @@ class LLMEngine:
     """
 
     def __init__(self, model, **kwargs):
-        config_fields = {field.name for field in fields(Config)}
-        config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
-        config = Config(model, **config_kwargs)
+        config_fields = {field.name for field in fields(Config) if field.init}
+        unknown = sorted(kwargs.keys() - config_fields)
+        if unknown:
+            raise TypeError(f"未知的 Config 字段：{unknown}")
+        config = Config(model, **kwargs)
         self.config = config
         Sequence.block_size = config.kvcache_block_size
         self.worker = GPUWorker(config)
@@ -47,8 +49,10 @@ class LLMEngine:
         if config.preemption_recovery == "hybrid_swap":
             self.scheduler.set_hybrid_swap_hooks(self.runtime)
         if self.scheduler.hybrid_host_index is not None:
-            self.scheduler.set_hybrid_prefix_hooks(self.runtime)
-        # Scheduler 持有 CRITICAL 状态和触发决策；engine 只把 rank0 score tensor
+            if self.worker.prefix_transfer is None:
+                raise RuntimeError("scheduler 开启了 GDN 检查点 CPU 层，但 worker 没有分配 host 池")
+            self.scheduler.set_hybrid_prefix_hooks(self.worker.prefix_transfer)
+        # Scheduler 持有 CRITICAL 状态和触发决策；engine 只把 worker 的 score tensor
         # 与同一个 BlockManager 绑定成 reclaim 执行器。
         self.eviction = (
             PagedEvictionRunner(
@@ -71,7 +75,6 @@ class LLMEngine:
 
         副作用是销毁 worker 持有的 GPU 资源。
         """
-        # 用户可显式关闭，引擎也会注册 atexit；清理必须允许重复调用。
         model_runner = getattr(self, "model_runner", None)
         if model_runner is None:
             return
@@ -171,7 +174,7 @@ class LLMEngine:
             # 重新分配 state slot 之前释放旧状态。
             self.worker.release_sequence_states(dead_seq_ids)
         if self.scheduler.speculative:
-            accepted = self.worker.execute_speculative(seqs, None)
+            accepted = self.worker.execute_speculative(seqs)
             self.scheduler.postprocess_speculative(seqs, accepted)
         else:
             token_ids = self.worker.execute(seqs, is_prefill)

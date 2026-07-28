@@ -2,11 +2,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from myvllm.layers.quant import (
-    fp8_quant_per_token,
-    quant_per_channel,
-    quant_per_token,
-)
+from myvllm.layers.quant import fp8_quant_per_token, quant_per_token
 from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
 
@@ -24,21 +20,17 @@ _W8A8_INT8_GEMM_BACKEND = "triton"
 _W8A8_FP8_GEMM_BACKEND = "triton_epilogue"
 
 _EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
-    "int8": ExecutionPlan.W8A8_INT8,
     "w8a8_int8": ExecutionPlan.W8A8_INT8,
     "w8a8_fp8": ExecutionPlan.W8A8_FP8,
 }
 
 
 def set_quant_mode(mode: str | None):
-    """设置后续 Linear 层的量化模式。"""
+    """设置后续 Linear 层的量化模式；只接受 compressed-tensors W8A8 执行方案。"""
     global _QUANT_MODE
-    assert mode in (None, "int8", "w8a8_int8", "w8a8_fp8")
+    if mode not in (None, "w8a8_int8", "w8a8_fp8"):
+        raise ValueError(f"quant mode 必须是 None、'w8a8_int8' 或 'w8a8_fp8'，实际 {mode!r}")
     _QUANT_MODE = mode
-
-
-def get_quant_mode() -> str | None:
-    return _QUANT_MODE
 
 
 def get_execution_plan() -> ExecutionPlan | None:
@@ -112,12 +104,6 @@ def set_w8a8_fp8_gemm_backend(backend: str) -> None:
     _W8A8_FP8_GEMM_BACKEND = backend
 
 
-def divide(numerator, denominator):
-    """执行要求整除的维度划分。"""
-    assert numerator % denominator == 0
-    return numerator // denominator
-
-
 class LinearBase(nn.Module):
     """FP / W8A8 Linear 的公共存储与执行入口。"""
 
@@ -128,29 +114,18 @@ class LinearBase(nn.Module):
         input_size: int,
         output_size: int,
         bias: bool = False,
-        tp_dim: int | None = None,
         *,
         quantize: bool = True,
     ):
         super().__init__()
-        self.tp_dim = tp_dim
-        self.tp_rank = 0
-        self.tp_size = 1
         self.output_dtype = torch.get_default_dtype()
 
         self.quant_mode = _QUANT_MODE if self.quantizable and quantize else None
         self.execution_plan = _EXECUTION_PLAN_BY_QUANT_MODE.get(self.quant_mode)
         self.quantized = self.execution_plan is not None
-        self.offline_w8a8 = self.quant_mode in (
-            "w8a8_int8",
-            "w8a8_fp8",
-        )
-        self.producer_fused = self.offline_w8a8 and _W8A8_PRODUCER_FUSION
+        self.producer_fused = self.quantized and _W8A8_PRODUCER_FUSION
 
         if self.quantized:
-            if self.offline_w8a8:
-                assert self.tp_size == 1, "compressed-tensors W8A8 当前仅支持 tp=1"
-
             self._gemm = resolve_linear_backend(
                 self.execution_plan,
                 fp8_gemm_backend=_W8A8_FP8_GEMM_BACKEND,
@@ -167,14 +142,7 @@ class LinearBase(nn.Module):
                 requires_grad=False,
             )
 
-            scale_dtype = torch.float32 if self.offline_w8a8 else torch.float16
-            self.register_buffer(
-                "weight_scale",
-                torch.empty(
-                    output_size,
-                    dtype=scale_dtype,
-                ),
-            )
+            self.register_buffer("weight_scale", torch.empty(output_size, dtype=torch.float32))
             self.weight_scale.weight_loader = self.weight_loader
         else:
             self.weight = nn.Parameter(torch.empty(output_size, input_size))
@@ -198,34 +166,15 @@ class LinearBase(nn.Module):
         output_offset: int | None = None,
         output_size: int | None = None,
     ) -> None:
-        """复制权重；packed offset 沿输出维。"""
-        target = (
-            param.data
-            if output_offset is None
-            else param.data.narrow(
-                0,
-                output_offset,
-                output_size,
-            )
-        )
+        """复制权重；packed offset 沿输出维。
 
-        if not self.quantized or loaded_weight.dtype == self.weight.dtype:
-            target.copy_(loaded_weight)
-            return
-
-        weight, scale = quant_per_channel(loaded_weight)
-        target.copy_(weight)
-
-        scale_target = (
-            self.weight_scale
-            if output_offset is None
-            else self.weight_scale.narrow(
-                0,
-                output_offset,
-                output_size,
-            )
-        )
-        scale_target.copy_(scale)
+        量化权重必须来自 compressed-tensors 产物、按运行时 dtype 原样加载：这里不做在线量化，
+        dtype 不符说明产物与执行方案不匹配，显式报错。
+        """
+        if self.quantized and param is self.weight and loaded_weight.dtype != param.dtype:
+            raise TypeError(f"W8A8 权重必须以 {param.dtype} 原样加载，实际 {loaded_weight.dtype}；不做在线量化")
+        target = param.data if output_offset is None else param.data.narrow(0, output_offset, output_size)
+        target.copy_(loaded_weight)
 
     def _validate_quantized_input(
         self,
@@ -311,14 +260,7 @@ class ColumnParallelLinear(LinearBase):
         *,
         quantize: bool = True,
     ):
-        tp_size = 1
-        super().__init__(
-            input_size,
-            divide(output_size, tp_size),
-            bias,
-            0,
-            quantize=quantize,
-        )
+        super().__init__(input_size, output_size, bias, quantize=quantize)
 
     def weight_loader(
         self,
@@ -328,18 +270,7 @@ class ColumnParallelLinear(LinearBase):
         if self.quantized and param is self.weight_scale:
             param.copy_(loaded_weight)
             return
-
-        shard_size = self.weight.size(self.tp_dim)
-        start_idx = self.tp_rank * shard_size
-        loaded_weight = loaded_weight.narrow(
-            self.tp_dim,
-            start_idx,
-            shard_size,
-        )
-        self._copy_loaded_weight(
-            param,
-            loaded_weight,
-        )
+        self._copy_loaded_weight(param, loaded_weight)
 
     def forward(
         self,
@@ -433,8 +364,8 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         loaded_weight: torch.Tensor,
         loaded_shard_id: int,
     ):
-        shard_offset = sum(self.output_sizes[:loaded_shard_id]) // self.tp_size
-        shard_size = self.output_sizes[loaded_shard_id] // self.tp_size
+        shard_offset = sum(self.output_sizes[:loaded_shard_id])
+        shard_size = self.output_sizes[loaded_shard_id]
 
         if self.quantized and param is self.weight_scale:
             param.narrow(
@@ -443,11 +374,6 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
                 shard_size,
             ).copy_(loaded_weight)
             return
-
-        loaded_weight = loaded_weight.chunk(
-            self.tp_size,
-            self.tp_dim,
-        )[self.tp_rank]
 
         self._copy_loaded_weight(
             param,
@@ -470,18 +396,11 @@ class QKVParallelLinear(ColumnParallelLinear):
         *,
         quantize: bool = True,
     ):
-        tp_size = 1
         total_num_kv_heads = total_num_kv_heads or total_num_heads
 
         self.head_size = head_size
-        self.num_heads = divide(
-            total_num_heads,
-            tp_size,
-        )
-        self.num_kv_heads = divide(
-            total_num_kv_heads,
-            tp_size,
-        )
+        self.num_heads = total_num_heads
+        self.num_kv_heads = total_num_kv_heads
 
         output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
 
@@ -522,11 +441,6 @@ class QKVParallelLinear(ColumnParallelLinear):
             ).copy_(loaded_weight)
             return
 
-        loaded_weight = loaded_weight.chunk(
-            self.tp_size,
-            self.tp_dim,
-        )[self.tp_rank]
-
         self._copy_loaded_weight(
             param,
             loaded_weight,
@@ -548,14 +462,7 @@ class RowParallelLinear(LinearBase):
         *,
         quantize: bool = True,
     ):
-        tp_size = 1
-        super().__init__(
-            divide(input_size, tp_size),
-            output_size,
-            bias,
-            1,
-            quantize=quantize,
-        )
+        super().__init__(input_size, output_size, bias, quantize=quantize)
 
     def weight_loader(
         self,
@@ -569,18 +476,7 @@ class RowParallelLinear(LinearBase):
         if param.data.ndim == 1:
             param.data.copy_(loaded_weight)
             return
-
-        shard_size = self.weight.size(self.tp_dim)
-        start_idx = self.tp_rank * shard_size
-        loaded_weight = loaded_weight.narrow(
-            self.tp_dim,
-            start_idx,
-            shard_size,
-        )
-        self._copy_loaded_weight(
-            param,
-            loaded_weight,
-        )
+        self._copy_loaded_weight(param, loaded_weight)
 
     def forward(
         self,

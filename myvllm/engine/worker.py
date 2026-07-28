@@ -18,30 +18,29 @@ from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_mani
 class GPUWorker:
     """拥有本进程的设备、模型与 runtime resource 生命周期。
 
-    公开方法是 engine 侧（``LLMEngine`` 与 ``RuntimeClient``）直接调用的 typed 接口。
-    只支持 tensor_parallel_size=1（``preflight`` 已拒绝其余值）：没有跨进程 RPC 或
-    distributed runtime；``rank``/``world_size`` 仅保留给资源规划与既有接口的几何签名。
+    公开方法是 engine 侧（``LLMEngine`` 与 ``RuntimeClient``）直接调用的 typed 接口；
+    GDN 检查点 CPU 层的传输由 ``prefix_transfer`` 直接实现 scheduler 的 hook 协议。
+    只支持单卡（``preflight`` 已拒绝 tensor_parallel_size != 1），没有跨进程 RPC；
     Scheduler 的 host-side 状态不进入 worker。
     """
 
     def __init__(self, config) -> None:
         self.config = config
-        self.rank = 0
-        self.world_size = config.tensor_parallel_size
+        self.device = torch.device("cuda", 0)
         # 必须早于 warmup：warmup 创建的 Sequence 也依赖此全局几何。
         Sequence.block_size = config.kvcache_block_size
         # runtime resource 显式分配在 cuda:0；先重置当前设备，避免进程残留的非零
         # current device 让模型权重与 KV/GDN state 落到不同 GPU。
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.device)
         default_dtype = torch.get_default_dtype()
         try:
-            install_process_backends(config, self.rank)
+            install_process_backends(config)
 
             torch.set_default_dtype(config.hf_config.dtype)
             torch.set_default_device("cuda")
             self.model, self.load_report = build_and_load_model(config)
-            self.runner = ModelRunner(config, self.rank, self.model)
-            self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, self.rank, config.enforce_eager)
+            self.runner = ModelRunner(config, self.model)
+            self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, config.enforce_eager)
             self.runner.warmup_model()
             self.resources = self._allocate_runtime_resources()
             self.runner.bind_state_resources(self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints)
@@ -79,25 +78,11 @@ class GPUWorker:
         """按历史的两次 CUDA 采样顺序分配 GDN、KV 与 swap 资源。"""
         before_gdn = runtime_memory.sample_memory_profile()
         # 从模块解析 planner，使 benchmark probe 能拦截两次预算计算。
-        gdn_plan = runtime_memory.plan_runtime_memory(self.config, before_gdn, self.world_size)
-        state_resources = runtime_memory.allocate_hybrid_state_resources(
-            gdn_plan,
-            self.config,
-            self.model,
-            torch.device("cuda", self.rank),
-            self.world_size,
-        )
+        gdn_plan = runtime_memory.plan_runtime_memory(self.config, before_gdn)
+        state_resources = runtime_memory.allocate_hybrid_state_resources(gdn_plan, self.config, self.model, self.device)
         after_gdn = runtime_memory.sample_memory_profile()
-        plan = runtime_memory.plan_runtime_memory(self.config, before_gdn, self.world_size, after_gdn)
-        return runtime_memory.allocate_runtime_resources(
-            plan,
-            self.config,
-            self.model,
-            torch.device("cuda", self.rank),
-            self.world_size,
-            self.rank,
-            state_resources,
-        )
+        plan = runtime_memory.plan_runtime_memory(self.config, before_gdn, after_gdn)
+        return runtime_memory.allocate_runtime_resources(plan, self.config, self.model, self.device, state_resources)
 
     def _log_w8a8_runtime(self) -> None:
         """记录已加载 artifact 与实际接线的 producer fusion 能力。"""
@@ -131,8 +116,8 @@ class GPUWorker:
     def execute(self, seqs, is_prefill):
         return self.runner.run(seqs, is_prefill)
 
-    def execute_speculative(self, seqs, dead_seq_ids):
-        return self.runner.run_speculative(seqs, dead_seq_ids)
+    def execute_speculative(self, seqs):
+        return self.runner.run_speculative(seqs)
 
     def release_sequence_states(self, seq_ids) -> None:
         self.runner.release_sequence_states(seq_ids)
@@ -142,47 +127,6 @@ class GPUWorker:
 
     def prefill_logits_chunked(self, seq, chunk_size: int):
         return self.runner.prefill_logits_chunked(seq, chunk_size)
-
-    def _require_prefix_transfer(self) -> HybridPrefixTransferManager:
-        if self.prefix_transfer is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        return self.prefix_transfer
-
-    def prefix_capture_available(self) -> bool:
-        return self.prefix_transfer.capture_available() if self.prefix_transfer is not None else False
-
-    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
-        return self._require_prefix_transfer().start_capture(seq_id, host_slot)
-
-    def poll_prefix_capture(self, host_slot: int) -> bool:
-        return self._require_prefix_transfer().poll_capture(host_slot)
-
-    def release_prefix_capture(self, host_slot: int) -> None:
-        self._require_prefix_transfer().release_capture(host_slot)
-
-    def prefix_staging_free(self) -> int:
-        return self.prefix_transfer.staging_free() if self.prefix_transfer is not None else 0
-
-    def start_prefix_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
-        return self._require_prefix_transfer().start_demotion(checkpoint_slot, host_slot)
-
-    def prefix_restore_available(self) -> bool:
-        return self.prefix_transfer.restore_available() if self.prefix_transfer is not None else False
-
-    def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
-        return self._require_prefix_transfer().start_restore(seq_id, host_slot, backfill_slot)
-
-    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
-        return self._require_prefix_transfer().poll_restore(seq_id, host_slot)
-
-    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
-        self._require_prefix_transfer().order_restore_before_compute(seq_id, host_slot)
-
-    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        self._require_prefix_transfer().release_restore(seq_id, host_slot)
-
-    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        self._require_prefix_transfer().cancel_restore(seq_id, host_slot)
 
     def _require_swap_manager(self):
         manager = self.resources.hybrid_swap_manager

@@ -3,7 +3,7 @@
 图中的维度与公式量一律用这里的简写；函数、kernel、类、Config 字段、存储张量等没有简写的对象照写代码全名。
 一个简写只对应一个代码名，不复用；代码不因文档改名。
 
-    python docs/figures/symbols.py            # 输出 docs/README.md「统一维度与记号」表
+    python docs/figures/symbols.py            # 输出 docs/README.md「维度与记号」表
     python docs/figures/symbols.py 05 03      # 输出指定图底部的「符号 ↔ 代码」行
     python docs/figures/symbols.py --check    # 校验 FIGURES 里引用的简写都在 TABLE 中
 

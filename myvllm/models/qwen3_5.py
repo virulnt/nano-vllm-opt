@@ -340,7 +340,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
     def _resolve_decode_shared_quant(self) -> bool:
-        """名字沿用历史命名（原来只有 FP8 一条血缘），现在 INT8/FP8 都可能是 True。"""
+        """GDN 两路输入投影是否同属一个 W8A8 方案、可共享一次 per-token 激活量化。"""
         modules = self._decode_input_projection_modules
         plans = {name: module.execution_plan for name, module in modules}
         if len(set(plans.values())) != 1:
@@ -540,6 +540,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         这里不能再调用 ``self.norm.forward_quantized``，否则会重复执行 norm 与 gate。
         ``gdn_quant_fused`` 两个分支调用同一组 per-token 量化与 W8A8 GEMM，只是量化调用位置
         不同；能力上报据此把这一段记为 ``gdn_decode_norm_in_core``，而非 producer 融合。
+        量化在本模块内显式调用而不交给 ``out_proj.forward``，使这一量化点可被单独观测与断言。
         """
         flattened = output.flatten(1)
         if self.gdn_quant_fused:

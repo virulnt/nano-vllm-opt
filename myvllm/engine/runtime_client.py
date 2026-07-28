@@ -1,4 +1,4 @@
-"""Scheduler Protocol 到 GPUWorker 公开方法的 typed 适配层。"""
+"""Scheduler 的 hybrid swap hook 到 GPUWorker 公开方法的 typed 适配层。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ from myvllm.engine.worker import GPUWorker
 
 
 class RuntimeClient:
-    """实现 hybrid swap/prefix hooks：把 ``Sequence`` 翻译成 worker 参数，并集中记账传输字节。"""
+    """实现 ``HybridSwapHooks``：把 ``Sequence`` 翻译成 worker 参数，并集中记账传输字节。
+
+    前缀检查点传输不需要翻译，scheduler 直接绑定 ``GPUWorker.prefix_transfer``。
+    """
 
     def __init__(self, worker: GPUWorker, stats: EvictionStats) -> None:
         self.worker = worker
@@ -41,39 +44,3 @@ class RuntimeClient:
 
     def discard_failed_hybrid_checkpoint(self, seq: Sequence) -> None:
         self.worker.discard_failed_hybrid_checkpoint(seq.seq_id, seq.swap_generation)
-
-    def prefix_capture_available(self) -> bool:
-        return self.worker.prefix_capture_available()
-
-    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
-        return self.worker.start_prefix_capture(seq_id, host_slot)
-
-    def poll_prefix_capture(self, host_slot: int) -> bool:
-        return self.worker.poll_prefix_capture(host_slot)
-
-    def release_prefix_capture(self, host_slot: int) -> None:
-        self.worker.release_prefix_capture(host_slot)
-
-    def prefix_staging_free(self) -> int:
-        return self.worker.prefix_staging_free()
-
-    def start_prefix_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
-        return self.worker.start_prefix_demotion(checkpoint_slot, host_slot)
-
-    def prefix_restore_available(self) -> bool:
-        return self.worker.prefix_restore_available()
-
-    def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
-        return self.worker.start_prefix_restore(seq_id, host_slot, backfill_slot)
-
-    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
-        return self.worker.poll_prefix_restore(seq_id, host_slot)
-
-    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
-        self.worker.order_prefix_restore_before_compute(seq_id, host_slot)
-
-    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        self.worker.release_prefix_restore(seq_id, host_slot)
-
-    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        self.worker.cancel_prefix_restore(seq_id, host_slot)

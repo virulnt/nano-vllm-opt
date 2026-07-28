@@ -392,7 +392,7 @@ class GDNPrefixState:
     # 前向前读取 / 前向后写回的 GPU checkpoint。
     load_slot: int = -1
     save_slot: int = -1
-    # reserve 前预览的链式哈希；只留在 scheduler 侧，不随 Sequence 过进 worker。
+    # reserve 前预览的链式哈希；只在 scheduler 侧使用，runner 不读。
     save_hash_hint: int = -1
     # 当前命中的检查点层级。
     tier: str = "none"
@@ -782,7 +782,7 @@ class GDNCheckpointManager:
         ``s < p < 步末``。每个候选向下取最近的合法点；取不到时本步截断到该候选，走步末保存，
         更深的候选留给下一步。候选按位置升序处理，截断后的候选自然不再考虑。
 
-        非收尾步先把本步 token 数向下取整到 64 的倍数（阶段 5）：decode 行挤占预算后步长不再
+        非收尾步先把本步 token 数向下取整到 64 的倍数：decode 行挤占预算后步长不再
         是 64 的倍数，会让下一步起点偏离导出网格（块 16 时起点模 64 须为 16 的倍数才有合法点），
         取整保持起点对齐，候选因此几乎总能导出而不再截断。收尾步不取整；取整后不足一个分块时
         保留原步长，按原有候选逻辑处理。
@@ -867,8 +867,8 @@ class GDNCheckpointManager:
         """本步边界是否从步末 active state 直写 CPU 层；GPU 层的放置不受影响。
 
         只在 GPU 预留因全部钉住（``no_evictable``）失败时兜底：GPU 存下的边界等被淘汰时
-        再由 selective demotion 决定是否降级，产生即写在 Mooncake 回放里不多复用一个
-        token（V4R §4.4）。重复预留说明该身份已在 GPU 层，同样不写。prefill 中途的
+        再由 selective demotion 决定是否降级，不在产生时重复写 CPU 层。重复预留说明该身份
+        已在 GPU 层，同样不写。prefill 中途的
         固定间隔边界只在恰好从那里分叉时才有用，只收语义点（见 ``placement``）。
         """
         return seq.gdn.save_no_evictable and self.placement(seq, self.boundary(seq)) != PLACEMENT_INTERVAL
@@ -889,20 +889,27 @@ class GDNCheckpointManager:
         if boundary == 0:
             return None
 
-        hash_hint = preview_block_hash_at(seq, boundary)
-        if hash_hint == -1:
-            raise RuntimeError(f"seq {seq.seq_id} 的 GDN 检查点边界 {boundary} 无法预览 canonical hash")
+        hash_hint = self._preview_hash(seq, boundary, preview_block_hash_at)
         result = self.gpu.admit(hash_hint, self.placement(seq, boundary))
-        slot = result.slot
-        if slot == -1:
-            seq.gdn.save_no_evictable = result.reason == RESERVE_NO_EVICTABLE
-            return None
+        self._bind_boundary_reservation(seq, boundary, hash_hint, result)
+        return result.victim
 
-        seq.gdn.save_slot = slot
+    @staticmethod
+    def _preview_hash(seq: "Sequence", tokens: int, preview_block_hash_at: "Callable[[Sequence, int], int]") -> int:
+        hash_hint = preview_block_hash_at(seq, tokens)
+        if hash_hint == -1:
+            raise RuntimeError(f"seq {seq.seq_id} 的 GDN 检查点位置 {tokens} 无法预览 canonical hash")
+        return hash_hint
+
+    def _bind_boundary_reservation(self, seq: "Sequence", boundary: int, hash_hint: int, result: ReserveResult) -> None:
+        """把步末边界的预留结果写回请求状态；预留失败时记下是否因全部钉住。"""
+        if result.slot == -1:
+            seq.gdn.save_no_evictable = result.reason == RESERVE_NO_EVICTABLE
+            return
+        seq.gdn.save_slot = result.slot
         seq.gdn.save_hash_hint = hash_hint
         if boundary % self.gpu.interval and boundary == seq.gdn.kv_frontier_tokens:
             self.gpu.stats.kv_frontier_reserved += 1
-        return result.victim
 
     def reserve_step(
         self,
@@ -929,18 +936,10 @@ class GDNCheckpointManager:
 
         victims = []
         for placement, tokens, seq, point in requests:
-            hash_hint = preview_block_hash_at(seq, tokens)
-            if hash_hint == -1:
-                raise RuntimeError(f"seq {seq.seq_id} 的 GDN 检查点位置 {tokens} 无法预览 canonical hash")
+            hash_hint = self._preview_hash(seq, tokens, preview_block_hash_at)
             result = self.gpu.admit(hash_hint, placement)
             if point is None:
-                if result.slot == -1:
-                    seq.gdn.save_no_evictable = result.reason == RESERVE_NO_EVICTABLE
-                else:
-                    seq.gdn.save_slot = result.slot
-                    seq.gdn.save_hash_hint = hash_hint
-                    if tokens % self.gpu.interval and tokens == seq.gdn.kv_frontier_tokens:
-                        self.gpu.stats.kv_frontier_reserved += 1
+                self._bind_boundary_reservation(seq, tokens, hash_hint, result)
             elif result.slot == -1:
                 # 内部点只写 GPU：没有步末活动槽可供 CPU 直写（那时活动槽已是步末状态）。
                 if result.reason == RESERVE_NO_EVICTABLE:

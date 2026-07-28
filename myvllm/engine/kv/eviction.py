@@ -95,7 +95,7 @@ class PagedEvictionRunner:
 
         scores = self.score_provider()
         if scores is None:
-            raise RuntimeError("active KV eviction 已启用，但 rank0 KV score tensor 尚未分配")
+            raise RuntimeError("active KV eviction 已启用，但 KV score tensor 尚未分配")
 
         block_ids = torch.tensor(
             [block_id for _, _, block_id in entries],

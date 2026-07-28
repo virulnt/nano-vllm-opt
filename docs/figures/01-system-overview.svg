@@ -1,22 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1800" height="1736" viewBox="0 0 1800 1736">
 <title>01-system-overview</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 01  /  NANO–VLLM OPT</text>
-<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">一条 token 流，两种持久历史</text>
-<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">Qwen3.5-4B：32 层 = 8 × (3 GDN + 1 Gated GQA)  /  GDN 留固定大小的 recurrent state，attention 留随长度增长的 paged KV  /  三条优化主线落在哪里</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 01  /  nano-vllm-opt</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">系统总览：调度、前向与两类请求状态</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">Qwen3.5-4B：32 层 = 8 × (3 GDN + 1 Gated GQA)  /  GDN 层保存固定大小的 recurrent state，attention 层保存随长度增长的 paged KV  /  三条优化主线的位置</text>
 <polyline points="48.00,143.00 1752.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="48.00" y="184.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">CPU  /  CONTROL</text>
+<text x="48.00" y="184.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">CPU  /  控制</text>
 <rect x="70.00" y="212.00" width="34.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="87.00" y="234.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">A</text>
 <rect x="110.00" y="212.00" width="34.00" height="34.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="127.00" y="234.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">B</text>
 <rect x="150.00" y="212.00" width="34.00" height="34.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <text x="167.00" y="234.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">C</text>
-<text x="70.00" y="266.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">ragged requests</text>
+<text x="70.00" y="266.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">变长请求</text>
 <rect x="230.00" y="196.00" width="250.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="355.00" y="219.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#4566a9" text-anchor="middle">Scheduler</text>
 <text x="355.00" y="241.58" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">decode 优先 · chunked prefill</text>
-<text x="355.00" y="258.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">抢占 / swap / prefix admission</text>
+<text x="355.00" y="258.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">抢占 / 换出换回 / 前缀准入</text>
 <polyline points="192.00,229.00 226.00,229.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="217.00,233.00 226.00,229.00 217.00,225.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="230.00" y="286.00" width="250.00" height="50.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
@@ -37,9 +37,9 @@
 <rect x="1240.00" y="196.00" width="500.00" height="70.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
 <text x="1490.00" y="218.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#728192" text-anchor="middle">Config → preflight</text>
 <text x="1490.00" y="240.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">启动时一次定好 backend / dtype / block size / GDN core</text>
-<text x="1490.00" y="256.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">不支持的组合直接报错，不会悄悄换一条路径</text>
+<text x="1490.00" y="256.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">不支持的组合启动即报错，运行时不切换路径</text>
 <polyline points="48.00,360.00 1752.00,360.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="48.00" y="384.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">GPU  /  TOKEN FLOW</text>
+<text x="48.00" y="384.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">GPU  /  token 流</text>
 <rect x="66.00" y="480.00" width="60.00" height="80.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <polyline points="66.00,493.33 126.00,493.33" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <polyline points="66.00,506.67 126.00,506.67" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
@@ -57,7 +57,7 @@
 <polyline points="92.00,467.00 96.00,476.00 100.00,467.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="700.00" y="384.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="start">packed inputs + Context（每层只读）</text>
 <rect x="370.00" y="410.00" width="700.00" height="220.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1"/>
-<text x="386.00" y="436.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="start">HYBRID DECODER GROUP  × 8（layer_types 驱动）</text>
+<text x="386.00" y="436.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="start">混合 decoder 组 × 8（按 layer_types 排列）</text>
 <rect x="400.00" y="450.00" width="130.00" height="120.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="465.00" y="501.70" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="24" fill="#8062aa" text-anchor="middle">GDN</text>
 <text x="465.00" y="525.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">norm + mixer</text>
@@ -105,8 +105,8 @@
 <polyline points="1034.00,279.00 1030.00,270.00 1026.00,279.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1300.00" y="342.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="middle">next token → postprocess → 下一步 decode</text>
 <text x="1650.00" y="510.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">纯 decode：</text>
-<text x="1650.00" y="527.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">exact-B CUDA</text>
-<text x="1650.00" y="543.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">graph replay</text>
+<text x="1650.00" y="527.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">按精确 B 回放</text>
+<text x="1650.00" y="543.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">CUDA graph</text>
 <rect x="432.00" y="688.00" width="150.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
 <rect x="426.00" y="694.00" width="150.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
 <rect x="420.00" y="700.00" width="150.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
@@ -142,8 +142,8 @@
 <polyline points="957.50,700.00 957.50,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
 <polyline points="978.75,700.00 978.75,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
 <text x="915.00" y="799.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">Paged K / V</text>
-<text x="915.00" y="818.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">k_cache/v_cache [2, 8, P, 16, 4, 256] FP8</text>
-<text x="915.00" y="836.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">k_scales/v_scales [2, 8, P, 16, 4] FP32</text>
+<text x="915.00" y="818.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV payload [2, 8, P, 16, 4, 256] FP8</text>
+<text x="915.00" y="836.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV scale [2, 8, P, 16, 4] FP32</text>
 <polyline points="930.00,572.00 930.00,684.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="926.00,675.00 930.00,684.00 934.00,675.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="934.00,581.00 930.00,572.00 926.00,581.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
@@ -163,7 +163,7 @@
 <polyline points="495.00,842.00 495.00,860.00 1315.00,860.00 1315.00,792.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="1319.00,801.00 1315.00,792.00 1311.00,801.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1080.00" y="752.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">D2H / H2D</text>
-<text x="900.00" y="878.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">compute stream 先 wait_event，再读恢复出来的 state；CPU 只轮询，不阻塞等待</text>
+<text x="900.00" y="878.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">compute stream 先 wait_event 再读恢复的 state；CPU 只轮询，staging 用尽时才等最老一趟</text>
 <text x="1510.00" y="716.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">GPU ckpt 层：</text>
 <text x="1510.00" y="734.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">HybridStateIndex</text>
 <text x="1510.00" y="752.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">pin-aware LRU（ARC 可选），默认 8 slot</text>
@@ -197,7 +197,7 @@
 <polyline points="432.00,1105.00 466.00,1105.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="457.00,1109.00 466.00,1105.00 457.00,1101.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="449.00" y="1086.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">A8</text>
-<text x="70.00" y="1162.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">residual：norm(x + residual) 在 FP32 里相加后再舍回，residual 直接传给下一层；</text>
+<text x="70.00" y="1162.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">residual：x 与 residual 在 FP32 中相加，舍回 BF16 作为新 residual；RMSNorm 用未舍入的 FP32 和；</text>
 <text x="70.00" y="1180.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">producer 键：rmsnorm_qkv · o_proj · gdn_norm_out_proj · rmsnorm_gate_up · silu_mul_down（图 10）</text>
 <text x="70.00" y="1198.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">每个 Linear 都是 W8A8 GEMM：per-token s_A × per-channel s_W 在 epilogue 里反量化（图 05 E）</text>
 <text x="730.00" y="935.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">每个请求要保留多少状态（Qwen3.5-4B，按几何推算）</text>
@@ -237,11 +237,9 @@
 <text x="1290.00" y="1141.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">KV block</text>
 <text x="1400.00" y="1141.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">16 token / 页（FP8 KV 固定）</text>
 <text x="1290.00" y="1169.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">CUDA graph</text>
-<text x="1400.00" y="1169.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">hybrid：B = 1..32 及 48, 64, …，只 replay exact B</text>
-<text x="1290.00" y="1212.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">exact B：GDN state 按 slot 原地更新，</text>
-<text x="1290.00" y="1230.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">padding 行会写到别人的 slot，所以不补齐。</text>
+<text x="1400.00" y="1169.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">B = 1..32 及 48, 64, …, max_num_seqs</text>
 <polyline points="48.00,1314.00 1752.00,1314.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="48.00" y="1345.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">三条主线（数字取自根目录 README 的表格：RTX 4070 SUPER 12 GB，只对其中写明的 workload 成立）</text>
+<text x="48.00" y="1345.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">三条主线（数字取自 README「性能」：RTX 4070 SUPER 12 GB，只对其中写明的 workload 成立）</text>
 <rect x="48.00" y="1364.00" width="552.00" height="196.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <ellipse cx="74.00" cy="1390.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
 <text x="74.00" y="1395.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">1</text>
@@ -267,18 +265,18 @@
 <text x="1222.00" y="1427.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">抢占时 KV + GDN state 作为同一份 checkpoint 异步换出到 pinned host</text>
 <text x="1222.00" y="1453.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">copy stream + CUDA event 排序；水位：提前换出 + 准入留一块余量</text>
 <text x="1222.00" y="1479.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">高压力输出间隔 p99 99.3 → 16.2 ms；单次恢复停顿 850.6 → 45.4 ms</text>
-<text x="1222.00" y="1505.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FIFO 恢复：swap 未清空前不接纳新请求</text>
+<text x="1222.00" y="1505.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FIFO 换回：有请求待换回或换回中时，不接纳新请求</text>
 <text x="1222.00" y="1531.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">图 04</text>
 <polyline points="48.00,1574.00 1752.00,1574.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1595.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
-<text x="67.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / control</text>
+<text x="67.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>
 <rect x="288.00" y="1595.00" width="11.00" height="11.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
-<text x="307.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">compute / GDN state</text>
+<text x="307.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">计算 / GDN state</text>
 <rect x="528.00" y="1595.00" width="11.00" height="11.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
-<text x="547.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">persistent KV</text>
+<text x="547.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">持久 KV</text>
 <rect x="768.00" y="1595.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
-<text x="787.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">transfer / quant</text>
-<text x="48.00" y="1631.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SOURCE myvllm/models/qwen3_5.py · myvllm/engine/{scheduler,model_runner,cudagraph}.py · myvllm/engine/kv/layout.py · myvllm/engine/hybrid/{state,prefix,swap}.py · README 实测结果</text>
+<text x="787.00" y="1604.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / 量化</text>
+<text x="48.00" y="1631.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · myvllm/engine/{scheduler,model_runner,cudagraph}.py · myvllm/engine/kv/layout.py · myvllm/engine/hybrid/{state,prefix,swap}.py</text>
 <text x="48.00" y="1677.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：T = cu_seqlens_q[-1] · d = hidden_size · R = HybridStatePool.capacity · P = num_blocks · H_q = num_heads · H_kv = num_kv_heads · D = head_dim · H_k = num_key_heads · H_v = num_value_heads · D_k = key_head_dim · D_v = value_head_dim · C = conv_dim</text>
 <text x="48.00" y="1697.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    w = conv_kernel_size · A_q / s_A = x_q / x_scale · W_q / s_W = weight / weight_scale</text>
 <text x="48.00" y="1717.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SiLU(gate)·up 中的 gate / up 是 gate_up_proj 输出的前后两半（MLP 专用），不是 attention 输出门或 GDN 衰减门</text>

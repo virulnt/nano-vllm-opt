@@ -24,10 +24,6 @@ from myvllm.engine.hybrid.state import (
     encode_state,
 )
 
-# 与既有测试和观测保持同名：字段名 → host / staging 属性名。
-_HOST_ATTR = {"conv_states": "conv_host", "recurrent_states": "recurrent_host"}
-_STAGING_ATTR = {"conv_states": "conv_staging", "recurrent_states": "recurrent_staging"}
-
 
 class HybridPrefixStagingBusy(RuntimeError):
     """当前没有可用 staging；调用方可跳过本次传输。"""
@@ -79,7 +75,6 @@ class HybridPrefixOffloadPool:
         hf_config,
         capacity: int,
         staging_slots: int,
-        world_size: int = 1,
         checkpoints: HybridStateCheckpointPool | None = None,
         checkpoint_dtype: str = "fp32",
     ) -> None:
@@ -98,7 +93,7 @@ class HybridPrefixOffloadPool:
             raise ValueError(f"host 层格式 {checkpoint_dtype!r} 与 GPU 检查点池 {checkpoints.dtype!r} 不一致")
         self.checkpoint_dtype = checkpoint_dtype
         self.device = state_pool.conv_states.device
-        self.layout = CheckpointLayout.from_config(hf_config, checkpoint_dtype, world_size)
+        self.layout = CheckpointLayout.from_config(hf_config, checkpoint_dtype)
 
         # 检查点字段的层内形状必须与 active state pool 一致，编码 / 解码才能直接对位。
         conv_shape = (state_pool.conv_states.shape[0], *state_pool.conv_states.shape[2:])
@@ -117,12 +112,8 @@ class HybridPrefixOffloadPool:
                 f"recurrent {fields[state_field]}"
             )
 
-        # pinned memory 必须显式分配在 CPU。
         self.host_fields = self.layout.alloc(capacity, "cpu", slot_first=True, pin_memory=True)
         self.staging_fields = self.layout.alloc(staging_slots, self.device, slot_first=True)
-        for name in self.host_fields:
-            setattr(self, _HOST_ATTR.get(name, f"{name}_host"), self.host_fields[name])
-            setattr(self, _STAGING_ATTR.get(name, f"{name}_staging"), self.staging_fields[name])
 
         self.copy_stream = torch.cuda.Stream(device=self.device)
         # 每份 staging 独占快照就绪和传输完成事件。

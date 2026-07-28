@@ -39,7 +39,7 @@ C=16 下降 32.3%，主要来自 CUDA kernel：FLA 路径每步要把状态从�
 
 ### 混合前缀缓存
 
-回放 [Mooncake Tool&Agent trace](https://github.com/kvcache-ai/Mooncake/tree/main/FAST25-release) 前 60 s（313 条请求，输入截断到 8K），GPU 快照池 8 槽，CPU 层 2 GiB，3 个 seed。
+回放 [Mooncake Tool&Agent trace](https://github.com/kvcache-ai/Mooncake/tree/main/FAST25-release) 前 60 s（313 条请求，前 10 s 预热；到达间隔拉长 6 倍，输入截断到 8K），GPU 快照池 8 槽，CPU 层 2 GiB，3 个 seed。6 槽对照和捕获率见明细。
 
 | 配置 | 每请求实际预填充 token | TTFT p50 | TTFT p95 |
 | --- | ---: | ---: | ---: |
@@ -51,7 +51,7 @@ C=16 下降 32.3%，主要来自 CUDA kernel：FLA 路径每步要把状态从�
 
 ### 抢占恢复
 
-泊松到达 0.55 req/s，输入 / 输出各 1,024，KV 限制在 1,024 块（约 8 条满长请求）以制造抢占。时延取 3 个 seed 的中位数，重算 token 为 3 个 seed 合计。
+泊松到达 0.55 req/s，输入 / 输出各 1,024，前缀缓存关闭，KV 限制在 1,024 块（约 8 条满长请求）以制造抢占。0.45 req/s 的中等压力档见明细。时延取 3 个 seed 的中位数，重算 token 为 3 个 seed 合计。
 
 | 恢复方式 | 请求完成时延 p95 | 输出间隔 p99 | 重算 token |
 | --- | ---: | ---: | ---: |
