@@ -10,9 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-# README 最终呈现的五张表；tableA 在落盘层拆成三个子协议（TPOT / 容量 / PPL），
+# README 呈现的表；tableA 在落盘层拆成三个子协议（TPOT / 容量 / PPL），
 # 因为它们的预算、样本单位和失败语义都不同，混在一个 cell 集合里无法各自校验。
-README_TABLES = ("table0", "table1", "table2", "table3", "tableA")
+# table3_pressure 是抢占恢复的主表（自然内存压力下的服务指标），table3 降为固定抢占的机制实验。
+README_TABLES = ("table0", "table1", "table2", "table3_pressure", "table3", "tableA")
 
 _HOME_MODELS = Path.home() / "huggingface"
 DEFAULT_FP8_MODEL = str(_HOME_MODELS / "Qwen3.5-4B-W8A8-FP8")
@@ -105,6 +106,8 @@ RESOLVED_CONFIG_FIELDS = (
     "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "enforce_eager",
     "enable_prefix_cache", "max_model_len", "max_num_batched_tokens", "max_num_seqs",
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
+    # GDN 检查点的格式与取得方式都有 auto 默认（INT8、in_kernel），不回填就看不出这一格跑的是哪条。
+    "hybrid_state_checkpoint_dtype", "hybrid_state_materialization",
 )
 
 _FUSION_FIELDS = frozenset({
@@ -178,7 +181,11 @@ TABLES: dict[str, TableSpec] = {
         statistic="reduction",
         # 各臂在 frozen 配置中显式钉同一个 num_kvcache_blocks；因此不能把它列为允许差异，
         # comparability 必须用 resolved 值逐 (scenario, seed) 验证实际 KV 容量相同。
-        allowed_diff_fields=_HOST_CHECKPOINT_FIELDS | {"enable_prefix_cache"},
+        # checkpoint dtype / materialization 的 auto 默认按 enable_prefix_cache 解析，no_prefix 没有
+        # checkpoint，解析值与另两臂不同是预期；两个 checkpoint 臂之间的一致性由 summary 按场景
+        # 核对（`checkpoint_budget`）。
+        allowed_diff_fields=_HOST_CHECKPOINT_FIELDS | {
+            "enable_prefix_cache", "hybrid_state_checkpoint_dtype", "hybrid_state_materialization"},
         min_pairs=6,
     ),
     "table3": TableSpec(
@@ -196,6 +203,20 @@ TABLES: dict[str, TableSpec] = {
         min_pairs=5,
         correctness_key="token_identical",
         reference_arms=("no_preempt",),
+    ),
+    "table3_pressure": TableSpec(
+        name="table3_pressure",
+        # 恢复方式 × 水位的 2×2；同一场景（offered rate）下四臂共用请求序列、到达时刻与 KV 块数。
+        arms=("recompute", "recompute_watermark", "hybrid_swap", "hybrid_swap_watermark"),
+        baseline_arm="recompute",
+        pair_keys=("scenario", "seed"),
+        value_key="e2e_p95_s",
+        statistic="reduction",
+        allowed_diff_fields=frozenset({"preemption_recovery", "preemption_watermark",
+                                       "hybrid_swap_host_bytes", "hybrid_swap_max_checkpoints"}),
+        min_pairs=3,
+        capacity_equal_arms=(("recompute", "recompute_watermark", "hybrid_swap",
+                              "hybrid_swap_watermark"),),
     ),
     "tableA_tpot": TableSpec(
         name="tableA_tpot",
@@ -255,11 +276,25 @@ PREEMPTION_ARMS: dict[str, dict] = {
                     "preemption_recovery": "hybrid_swap"},
 }
 
+# Table 3 主表：自然压力下的恢复方式 × 水位。prefix cache 关闭，压力只来自钉小的 KV 块数；
+# recompute 下水位只作用于准入余量，提前换出只存在于 hybrid_swap。
+PRESSURE_ARMS: dict[str, dict] = {
+    "recompute": {**FINAL_FP8_STACK, "enforce_eager": False,
+                  "preemption_recovery": "recompute", "preemption_watermark": False},
+    "recompute_watermark": {**FINAL_FP8_STACK, "enforce_eager": False,
+                            "preemption_recovery": "recompute", "preemption_watermark": True},
+    "hybrid_swap": {**FINAL_FP8_STACK, "enforce_eager": False,
+                    "preemption_recovery": "hybrid_swap", "preemption_watermark": False},
+    "hybrid_swap_watermark": {**FINAL_FP8_STACK, "enforce_eager": False,
+                              "preemption_recovery": "hybrid_swap", "preemption_watermark": True},
+}
+
 # 表 → 可执行臂定义。
 ARM_TABLES: dict[str, dict[str, dict]] = {
     "table1": FUSION_ARMS,
     "table2": PREFIX_ARMS,
     "table3": PREEMPTION_ARMS,
+    "table3_pressure": PRESSURE_ARMS,
     "tableA_tpot": QUANT_TPOT_ARMS,
     "tableA_capacity": QUANT_ARMS,
     "tableA_ppl": QUANT_ARMS,

@@ -75,6 +75,8 @@ class Sequence:
         self.speculation_disabled = False
         # 被抢占（换出或重算）的累计次数；Scheduler 据此统计同一请求被反复抢占。
         self.num_preemptions = 0
+        # 上次被抢占时的逻辑长度；再次被抢占时长度没变，说明恢复后一个 token 都没产出。
+        self.num_tokens_at_preemption = -1
         # GDN 前缀检查点状态。各字段含义与它们之间的成对约束见 ``GDNPrefixState``；
         # Sequence 本身不需要知道 linear attention 的任何细节，写入者仍然只有
         # Scheduler 与它委托的 BlockManager 分配路径。

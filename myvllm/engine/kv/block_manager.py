@@ -159,8 +159,19 @@ class BlockManager:
 
         ``reserve`` 是调用方为其它请求增长预留的块数（策略在 Scheduler），本方法只做容量判断。
         """
+        num_cached_blocks, num_new_blocks = self.allocation_plan(seq)
+        if len(self.free_block_ids) < num_new_blocks + reserve:
+            return -1
+        return num_cached_blocks
+
+    def allocation_plan(self, seq: Sequence) -> tuple[int, int]:
+        """返回 ``(可复用前缀块数, 需从空闲池取的块数)``，不判断容量。
+
+        前缀哈希要逐块重算整条 prompt；调用方需要按多个余量判断同一请求时，应只调用一次
+        再自行比较，而不是反复调 ``can_allocate``。
+        """
         if not self.enable_prefix_cache:
-            return 0 if len(self.free_block_ids) >= seq.num_blocks + reserve else -1
+            return 0, seq.num_blocks
 
         h = -1
         block_hashes: list[int] = []
@@ -180,10 +191,7 @@ class BlockManager:
         for i in range(num_cached_blocks):
             if self.hash_to_block_id[block_hashes[i]] in self.used_block_ids:
                 num_new_blocks -= 1
-
-        if len(self.free_block_ids) < num_new_blocks + reserve:
-            return -1
-        return num_cached_blocks
+        return num_cached_blocks, num_new_blocks
 
     def allocate(self, seq: Sequence, num_cached_blocks: int):
         """绑定命中前缀并分配剩余 KV blocks。"""

@@ -33,9 +33,12 @@ class EvictionStats:
     swap_overflow_pages: int = 0
     swap_release_waits: int = 0
     # 抢占水位：低水位提前发起的换出、因高水位推迟的准入/换回、同一请求被再次抢占的次数。
+    # headroom_deferrals 按调度步计：同一请求被连续推迟 N 步记 N 次，反映被挡的步数而非请求数。
     proactive_swap_preemptions: int = 0
     headroom_deferrals: int = 0
     repeat_preemptions: int = 0
+    # repeat_preemptions 的子集：自上次抢占以来未产出新 token 就再次被抢占（恢复被白做）。
+    repeat_preemptions_no_progress: int = 0
     swapped_requests_peak: int = 0
     swap_restore_reused_blocks: int = 0
     swap_restore_h2d_blocks: int = 0

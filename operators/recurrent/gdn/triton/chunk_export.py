@@ -52,8 +52,9 @@ CHUNK_SIZE = 64
 _FLA_VERSION = "0.5.2"
 _checked_dispatch = False
 
-# 与 FLA 0.5.2 的 autotune 空间逐项相同（同一组硬件判定），key 也相同：不同 BV / warp 数只改变
-# V 方向的切分与线程映射，逐 config 对拍覆盖它们是否改变数值。
+# 与 FLA 0.5.2 的 autotune 空间逐项相同（同一组硬件判定）：不同 BV / warp 数只改变 V 方向的
+# 切分与线程映射，逐 config 对拍覆盖它们是否改变数值。key 在 FLA 之外多一个 ``EXPORT_INT8``：
+# INT8 旁路多出列 absmax 与量化的寄存器压力，最优 config 不必与 FP32 旁路相同。
 FWD_H_CONFIGS = [
     triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
     for num_warps in ([2] if IS_NVIDIA_BLACKWELL else [2, 4])
@@ -287,7 +288,7 @@ def _fwd_h_export_kernel(
         tl.store(ht + o_k4[:, None] * V + o_v[None, :], b_h4.to(ht.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
 
 
-_fwd_h_export_autotuned = triton.autotune(configs=FWD_H_CONFIGS, key=["H", "HV", "K", "V", "BT"])(_fwd_h_export_kernel)
+_fwd_h_export_autotuned = triton.autotune(configs=FWD_H_CONFIGS, key=["H", "HV", "K", "V", "BT", "EXPORT_INT8"])(_fwd_h_export_kernel)
 
 
 def build_export_slot(

@@ -62,8 +62,10 @@ class Config:
     hybrid_state_host_lookup: bool = True
     hybrid_state_host_sync_restore: bool = False
     # 预填充中途检查点的取得方式。"step_end"：调度步停在检查点位置、取前向末态；
-    # "in_kernel"：GDN 分块算子在块起点旁路写出 FP32 状态，合法点不再截断调度步（V4R 阶段 3）。
-    hybrid_state_materialization: str = "step_end"
+    # "in_kernel"：GDN 分块算子在块起点旁路写出状态（INT8 池就地量化），合法点不再截断调度步。
+    # None（auto）：Qwen3.5、开启前缀缓存且 max_num_batched_tokens >= 64 时解析为 "in_kernel"，
+    # 否则为 "step_end"。
+    hybrid_state_materialization: str | None = None
     # GPU 检查点池与 host 层共用的递归状态格式。"int8"：每（层，头，v）一个 FP32 缩放因子，
     # 每份约 13.9 MiB（FP32 为 49.5 MiB），8 槽 FP32 的显存约可放 28 槽 INT8；卷积状态与活动池不变。
     # INT8 下前缀命中与不命中的输出可以不同；需要逐 token 一致时显式设 "fp32"。

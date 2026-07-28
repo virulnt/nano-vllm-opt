@@ -155,8 +155,10 @@ def _warmup_gdn_decode_core(config, rank: int) -> None:
 def _warmup_gdn_chunk_export(config, rank: int) -> None:
     """确认 FLA 派发路径与旁路导出 kernel 复刻的一致，并在服务前完成它的 autotune。
 
-    旁路 kernel 与 FLA 原 kernel 各自 autotune（key 相同）；不预热时第一次导出会在请求里
-    跑完 8 个 config。输入长度取模型 warmup 的 prefill 长度，与 FLA 自己的调优输入同尺寸。
+    旁路 kernel 与 FLA 原 kernel 各自 autotune；不预热时第一次导出会在请求里跑完 8 个 config。
+    导出目标按 ``hybrid_state_checkpoint_dtype`` 取：INT8 旁路是另一份 constexpr 特化（autotune key
+    含 ``EXPORT_INT8``），只预热 FP32 版会把它的编译与调优留到第一个请求里。输入长度取模型
+    warmup 的 prefill 长度，与 FLA 自己的调优输入同尺寸。
     """
     from operators.recurrent.gdn.triton.chunk_export import (
         build_export_slot,
@@ -173,6 +175,11 @@ def _warmup_gdn_chunk_export(config, rank: int) -> None:
     device = torch.device("cuda", rank)
     qk = torch.randn(1, tokens, heads, head_k, dtype=torch.bfloat16, device=device)
     states = torch.zeros(1, heads, head_k, head_v, dtype=torch.float32, device=device)
+    if config.hybrid_state_checkpoint_dtype == "int8":
+        export_states = torch.empty(1, heads, head_k, head_v, dtype=torch.int8, device=device)
+        export_scales = torch.empty(1, heads, head_v, dtype=torch.float32, device=device)
+    else:
+        export_states, export_scales = states, None
     chunk_gated_delta_rule_export_into(
         qk,
         qk,
@@ -182,8 +189,9 @@ def _warmup_gdn_chunk_export(config, rank: int) -> None:
         states.clone(),
         torch.tensor([0, tokens], dtype=torch.long, device=device),
         build_export_slot((tokens + 63) // 64, [(0, 0)], 1, device),
-        states,
+        export_states,
         use_qk_l2norm_in_kernel=True,
+        export_scales=export_scales,
     )
     torch.cuda.synchronize()
 

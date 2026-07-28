@@ -524,6 +524,8 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
         for arm in spec.arms:
             arm_rows = [row for row in scenario_rows
                         if row.get("arm") == arm and row.get("status") == "ok"]
+            if not any(row.get("arm") == arm for row in scenario_rows):
+                continue  # 该场景按白名单不展开此臂（例如与槽位无关的 no_prefix）。
             seeds = [row.get("seed") for row in arm_rows]
             if len(seeds) != len(set(seeds)):
                 blockers.append(f"table2/{label}/{arm} 出现重复 seed：{seeds}")
@@ -682,7 +684,19 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
                 "slo_attainment": slo_ok / len(requests),
                 "slo_ci_low": ci_low, "slo_ci_high": ci_high,
             }
-        if all(arm in scenario_entry["arms"] for arm in spec.arms):
+        # 预算档（GPU checkpoint 槽位 / dtype / 实际字节）取自真实分配与 resolved Config。
+        budget_rows = [row for row in scenario_rows
+                       if row.get("arm") != "no_prefix" and row.get("status") == "ok"]
+        budgets = {json.dumps({
+            "slots": _hybrid_state_allocation(row).get("checkpoint_slots"),
+            "bytes": _hybrid_state_allocation(row).get("checkpoint_bytes"),
+            "dtype": row.get("resolved_config", {}).get("hybrid_state_checkpoint_dtype"),
+            "materialization": row.get("resolved_config", {}).get("hybrid_state_materialization"),
+        }, sort_keys=True) for row in budget_rows}
+        if len(budgets) > 1:
+            blockers.append(f"table2/{label} 场景内 GPU checkpoint 预算不一致：{sorted(budgets)}")
+        scenario_entry["checkpoint_budget"] = json.loads(budgets.pop()) if len(budgets) == 1 else None
+        if all(arm in scenario_entry["arms"] for arm in ("gpu_only", "host_async")):
             try:
                 paired = paired_median_reduction(
                     scenario_rows, table=table, baseline_arm=spec.baseline_arm,
@@ -770,6 +784,80 @@ def _summarize_table3(cells: list[dict], blockers: list[str],
     return entry
 
 
+_PRESSURE_DIAGNOSTICS = (
+    "preemptions", "swap_preemptions", "swap_overflow_recompute", "recomputed_prefill_tokens",
+    "repeat_preemptions", "repeat_preemptions_no_progress", "proactive_swap_preemptions",
+    "headroom_deferrals", "swap_out_bytes", "swap_in_bytes",
+)
+_PRESSURE_SERVICE = ("output_throughput_tok_s", "e2e_p95_s", "itl_p99_s", "ttft_p95_s",
+                     "e2e_p50_s", "itl_p50_s")
+
+
+def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
+                               sample_gate: list[str] | None = None) -> dict:
+    """自然压力主表：每场景 × 臂取 seed 间中位数 [min–max]，诊断计数取 seed 合计。
+
+    超时 / 未完成请求不是 blocker（高压下它们本身就是结果），但必须逐臂报出；
+    measurement 段一次抢占都没有的场景说明压力没打出来，按 blocker 处理。
+    """
+    gate = blockers if sample_gate is None else sample_gate
+    table = "table3_pressure"
+    spec = TABLES[table]
+    entry, rows = _base_entry(cells, table, blockers)
+    entry["scenarios"] = {}
+    # 按 offered rate 从低到高排场景：压力轴要按强度读，不按场景名的字母序。
+    def offered_rate(scenario: str) -> float:
+        rates = [row.get("workload", {}).get("offered_rate_req_s") for row in rows
+                 if str(row.get("scenario", "")) == scenario]
+        return min((float(r) for r in rates if isinstance(r, (int, float))), default=math.inf)
+
+    for scenario in sorted({str(row.get("scenario", "")) for row in rows}, key=offered_rate):
+        scenario_rows = [row for row in rows if str(row.get("scenario", "")) == scenario]
+        scenario_entry: dict[str, Any] = {"arms": {}}
+        rates = {row.get("workload", {}).get("offered_rate_req_s") for row in scenario_rows}
+        scenario_entry["offered_rate_req_s"] = rates.pop() if len(rates) == 1 else None
+        for arm in spec.arms:
+            arm_rows = [row for row in scenario_rows
+                        if row.get("arm") == arm and row.get("status") == "ok"]
+            if not arm_rows:
+                continue
+            observations = [row["observation"] for row in arm_rows]
+            arm_entry: dict[str, Any] = {"n": len(arm_rows)}
+            for key in _PRESSURE_SERVICE:
+                values = [obs.get(key) for obs in observations]
+                if any(not isinstance(v, (int, float)) or isinstance(v, bool) for v in values):
+                    blockers.append(f"{table}/{scenario}/{arm} 缺少 {key}")
+                    continue
+                arm_entry[key] = _absolute_stats(values, allow_zero=True)
+            for key in _PRESSURE_DIAGNOSTICS:
+                values = [obs.get(key) for obs in observations]
+                arm_entry[key] = (sum(values) if all(isinstance(v, int) for v in values) else None)
+            for key in ("cohort_requests", "num_timed_out", "num_failed", "incomplete"):
+                arm_entry[key] = sum(int(obs.get(key) or 0) for obs in observations)
+            # stats.preemptions 只计走重算的抢占（含 swap 资源不足的退回），成功换出另计在
+            # swap_preemptions；两者之和才是这一臂的抢占总数。
+            arm_entry["total_preemptions"] = (
+                None if arm_entry["preemptions"] is None or arm_entry["swap_preemptions"] is None
+                else arm_entry["preemptions"] + arm_entry["swap_preemptions"])
+            if arm_entry["total_preemptions"] == 0:
+                blockers.append(f"{table}/{scenario}/{arm} measurement 段没有任何抢占，压力未打出")
+            if len(arm_rows) < spec.min_pairs:
+                gate.append(f"{table}/{scenario}/{arm} 仅 {len(arm_rows)} 个 seed，门槛 {spec.min_pairs}")
+            scenario_entry["arms"][arm] = arm_entry
+        paired = {}
+        for arm in spec.arms:
+            if arm == spec.baseline_arm or arm not in scenario_entry["arms"]:
+                continue
+            try:
+                paired[arm] = paired_median_reduction(
+                    scenario_rows, table=table, baseline_arm=spec.baseline_arm, arm=arm)
+            except SummaryError as exc:
+                blockers.append(f"{table}/{scenario}/{arm} 配对失败：{exc}")
+        scenario_entry["paired_e2e_p95"] = paired
+        entry["scenarios"][scenario] = scenario_entry
+    return entry
+
+
 def _summarize_table_a_absolute(cells: list[dict], table: str, blockers: list[str],
                                 sample_gate: list[str] | None = None) -> dict:
     gate = blockers if sample_gate is None else sample_gate
@@ -854,6 +942,8 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
     t2w = {**workload, **t2.get("workload", {})}
     t3 = matrix.get("table3", {})
     t3w = {**workload, **t3.get("workload", {})}
+    t3p = matrix.get("table3_pressure", {})
+    t3p_w = {**workload, **t3p.get("workload", {})}
     capa = matrix.get("tableA_capacity", {})
     ppl = matrix.get("tableA_ppl", {})
     tpot = matrix.get("tableA_tpot", {})
@@ -874,8 +964,11 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
                         for name, spec in t2.get("scenarios", {}).items())
             + f"; {t2.get('groups')} seeds (synthetic token seed); max_len/batched/seqs="
             f"{t2w.get('max_model_len')}/{t2w.get('max_num_batched_tokens')}/{t2w.get('max_num_seqs')}; "
-            f"cache interval/slots={t2o.get('hybrid_state_cache_interval')}/"
-            f"{t2o.get('hybrid_state_cache_slots')}; host={t2o.get('hybrid_state_host_bytes', 0) / 2**30:.0f} GiB; "
+            f"cache interval={t2o.get('hybrid_state_cache_interval')}; GPU slots="
+            + ", ".join(
+                f"{name}: {spec.get('engine_overrides', {}).get('hybrid_state_cache_slots', t2o.get('hybrid_state_cache_slots'))}"
+                for name, spec in t2.get("scenarios", {}).items())
+            + f"; host={t2o.get('hybrid_state_host_bytes', 0) / 2**30:.0f} GiB; "
             f"KV blocks 钉死={t2o.get('num_kvcache_blocks')}"
         )
     else:
@@ -919,6 +1012,17 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"GPU util={t3.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
          f"swap host={t3.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB; "
          f"KV blocks={blocks('table3')}"],
+        ["Table 3 pressure protocol",
+         f"unique prompts, {t3p_w.get('prompt_tokens')} / {t3p_w.get('output_tokens')} tokens, Poisson "
+         + ", ".join(f"{name}: {spec.get('offered_rate_req_s')} req/s"
+                     for name, spec in t3p.get("scenarios", {}).items())
+         + f"; warmup/measure/drain={int(t3p_w.get('warmup_duration_s', 0))}/"
+         f"{int(t3p_w.get('measurement_duration_s', 0))}/{int(t3p_w.get('drain_timeout_s', 0))} s × "
+         f"{t3p.get('groups')} seeds; max_len/batched/seqs={t3p_w.get('max_model_len')}/"
+         f"{t3p_w.get('max_num_batched_tokens')}/{t3p_w.get('max_num_seqs')}; prefix cache off; "
+         f"KV blocks 钉死={t3p.get('engine_overrides', {}).get('num_kvcache_blocks')}; swap host="
+         f"{t3p.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB"]
+        if t3p else ["Table 3 pressure protocol", "n/a"],
         ["Table A protocols",
          f"capacity: util={capa.get('engine_overrides', {}).get('gpu_memory_utilization')}, "
          f"max_len/batched/seqs={capa.get('engine_overrides', {}).get('max_model_len')}/"
@@ -932,8 +1036,8 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"{ppl.get('workload', {}).get('stride')}/{ppl.get('workload', {}).get('cache_chunk_size')}"],
     ]
     # 预算是请求值；以下逐臂行来自已构建引擎的 resolved config 和真实 tensor allocation。
-    for table in ("table1", "table2", "table3", "tableA_capacity", "tableA_tpot",
-                  "tableA_ppl"):
+    for table in ("table1", "table2", "table3_pressure", "table3", "tableA_capacity",
+                  "tableA_tpot", "tableA_ppl"):
         for arm in sorted({cell["arm"] for cell in rows(table)}):
             arm_rows = [cell for cell in rows(table, arm) if cell.get("status") == "ok"]
             allocations = [_hybrid_state_allocation(cell) for cell in arm_rows]
@@ -975,6 +1079,8 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
                 entry = _summarize_table2(cells, blockers, sample_gate=warnings)
             elif table == "table3":
                 entry = _summarize_table3(cells, blockers, sample_gate=warnings)
+            elif table == "table3_pressure":
+                entry = _summarize_table3_pressure(cells, blockers, sample_gate=warnings)
             elif table in ("tableA_capacity", "tableA_ppl"):
                 entry = _summarize_table_a_absolute(cells, table, blockers, sample_gate=warnings)
             else:
@@ -1008,6 +1114,28 @@ def _fmt_range(stats: dict, *, scale: float = 1.0, digits: int = 3) -> str:
             f"[{stats['min'] * scale:.{digits}f}–{stats['max'] * scale:.{digits}f}]")
 
 
+TABLE1_ROW_LABELS = {
+    "baseline": "Baseline（FLA recurrent + 独立 GatedNorm / producer）",
+    "core_only": "+ CUDA core / GatedNorm",
+    "producer_only": "+ Producer fusion（单独开启）",
+    "core_producer": "完整优化",
+}
+TABLE2_ARM_LABELS = {"no_prefix": "无 prefix cache", "gpu_only": "GPU-only", "host_async": "GPU + host"}
+TABLE2_BUDGET_LABELS = {"ample": "8 槽", "tight": "6 槽"}
+TABLE3_PRESSURE_LABELS = {"medium": "中等", "high": "高"}
+TABLE3_PRESSURE_ARM_LABELS = {
+    "recompute": ("Recompute", "关闭"),
+    "recompute_watermark": ("Recompute", "开启"),
+    "hybrid_swap": ("Hybrid swap", "关闭"),
+    "hybrid_swap_watermark": ("Hybrid swap", "开启"),
+}
+TABLEA_ROW_LABELS = {
+    "bf16_fp16kv": "BF16 / 原精度 KV",
+    "w8a8_fp16kv": "FP8 W8A8 / 原精度 KV",
+    "w8a8_fp8kv": "FP8 W8A8 / FP8 KV",
+}
+
+
 def render_tables(summary: dict) -> str:
     """渲染冻结的五张表；任何 blocker 存在时拒绝生成 headline。"""
     if not summary.get("headline_allowed"):
@@ -1026,220 +1154,281 @@ def render_tables(summary: dict) -> str:
                   f"| GPU | {hardware.get('gpu', '')}；driver {hardware.get('driver', '')} |",
                   f"| Runtime | PyTorch {software.get('torch', '')}；CUDA {software.get('cuda', '')}；"
                   f"Triton {software.get('triton', '')} |",
-                  "| Execution | eager；`TORCH_COMPILE_DISABLE=0` |"]
+                  "| Execution | `enforce_eager=False`（CUDA Graph 精确 batch bucket）；`TORCH_COMPILE_DISABLE=0` |"]
         lines += [f"| {name} | {value} |" for name, value in setup.get("table0_rows", ())]
         lines += [""]
+
+    def pct(value):
+        return "—" if value is None else f"{value * 100:.1f}%"
+
+    def ms(stats, digits=1):
+        return f"{stats['median'] * 1000:.{digits}f}"
+
+    def details(summary_text: str, body: list[str]) -> list[str]:
+        return ["<details>", f"<summary>{summary_text}</summary>", "", *body, "</details>", ""]
 
     if "table1" in tables:
         entry, spec = tables["table1"], TABLES["table1"]
         columns = [str(c) for c in spec.concurrencies]
-        lines += ["### 表 1：CUDA 融合消融（GDN frontend 固定 cuda）", "",
-                  "| GDN decode core | producer 融合 | "
-                  + " | ".join(f"稳态 TPOT，并发 {c}（ms/token）" for c in columns) + " | "
-                  + " | ".join(f"并发 {c} 成对降幅" for c in columns[1:]) + " |",
-                  "| --- | --- | " + " | ".join("---" for _ in columns) + " | "
-                  + " | ".join("---" for _ in columns[1:]) + " |"]
+        lines += ["### 表 1：GDN decode 执行路径（模型级 TPOT）", "",
+                  "| 执行路径 | " + " | ".join(f"TPOT C={c} ↓" for c in columns) + " |",
+                  "| --- | " + " | ".join("---:" for _ in columns) + " |"]
         for arm in spec.arms:
-            stats = {c: entry["concurrency"][c]["arms"][arm] for c in columns}
-            reductions = ["—" if arm == spec.baseline_arm else f"{stats[c]['paired']['reduction_pct']:.2f}%"
-                          for c in columns[1:]]
-            core = "✅" if arm in ("core_only", "core_producer") else "❌"
-            producer = "✅" if arm in ("producer_only", "core_producer") else "❌"
-            lines.append(f"| {core} | {producer} | "
-                         + " | ".join(_fmt_range(stats[c]["absolute"], scale=1000) for c in columns)
-                         + " | " + " | ".join(reductions) + " |")
+            cells_ = [entry["concurrency"][c]["arms"][arm]["absolute"] for c in columns]
+            text_ = [f"{ms(stats, 3)} ms" for stats in cells_]
+            if arm == "core_producer":
+                text_ = [f"**{value}**" for value in text_]
+            lines.append(f"| {TABLE1_ROW_LABELS[arm]} | " + " | ".join(text_) + " |")
         lines.append("")
+        lines.append("成对降幅（相对 Baseline，逐组配对后取中位数；两轴有重叠，不可相加）：")
+        lines.append("")
+        lines += ["| 执行路径 | " + " | ".join(f"C={c}" for c in columns) + " |",
+                  "| --- | " + " | ".join("---:" for _ in columns) + " |"]
+        for arm in spec.arms:
+            if arm == spec.baseline_arm:
+                continue
+            lines.append(f"| {TABLE1_ROW_LABELS[arm]} | " + " | ".join(
+                f"{entry['concurrency'][c]['arms'][arm]['paired']['reduction_pct']:.2f}%"
+                for c in columns) + " |")
+        lines.append("")
+        lines += details("表 1 明细：各档中位数与组间范围（ms/token）", [
+            "| 执行路径 | " + " | ".join(f"C={c}" for c in columns) + " |",
+            "| --- | " + " | ".join("---" for _ in columns) + " |",
+            *[f"| {TABLE1_ROW_LABELS[arm]} | " + " | ".join(
+                _fmt_range(entry["concurrency"][c]["arms"][arm]["absolute"], scale=1000)
+                for c in columns) + " |" for arm in spec.arms],
+            ""])
 
     if "table2" in tables:
         entry, spec = tables["table2"], TABLES["table2"]
-        def pct(value):
-            return "—" if value is None else f"{value * 100:.1f}%"
+        scenarios = entry.get("scenarios", {})
 
-        if any((stat.get("capture") is not None)
-               for scenario_entry in entry.get("scenarios", {}).values()
-               for stat in scenario_entry["arms"].values()):
-            scenarios = entry.get("scenarios", {})
-            # 主表只放负载最高（拉伸最小）的一档：拉伸不改变批内并发，各档结果近乎相同，
-            # 并列只会制造「负载轴」的假象；其余档保留在明细表。
-            stretched = {name: s["trace_time_stretch"] for name, s in scenarios.items()
-                         if isinstance(s.get("trace_time_stretch"), (int, float))}
-            headline = [min(stretched, key=stretched.get)] if len(stretched) == len(scenarios) and stretched \
-                else list(scenarios)
-            lines += ["### 表 2：混合前缀复用（Mooncake Tool&Agent trace 回放）", "",
-                      ("| 负载 | 配置 | 前缀复用捕获率 | GDN checkpoint 不可用 / oracle | "
-                       "实际预填充 token/请求 | TTFT p50 / p95（ms） | 请求级 TPOT p50 / p99（ms/token） | 请求数 |"),
-                      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
-            for scenario in headline:
-                scenario_entry = scenarios[scenario]
-                load = scenario or "default"
-                if scenario in stretched:
-                    load += f"（拉伸 {stretched[scenario]:g}×）"
-                for arm in spec.arms:
-                    stat = scenario_entry["arms"].get(arm)
-                    if stat is None:
-                        continue
-                    capture = stat.get("capture") or {}
-                    lines.append(
-                        f"| {load} | {arm} | {pct(capture.get('capture_ratio'))} | "
-                        f"{pct(capture.get('gdn_unavailable_ratio')) if arm != 'no_prefix' else '—'} | "
-                        f"{stat['prefill_tokens_per_request']:.1f} | "
-                        f"{stat['ttft_p50_s'] * 1000:.1f} / {stat['ttft_p95_s'] * 1000:.1f} | "
-                        f"{stat['request_tpot_p50_s'] * 1000:.2f} / {stat['request_tpot_p99_s'] * 1000:.2f} | "
-                        f"{stat['requests']} |"
-                    )
-            oracle = next((stat["capture"]["oracle_reuse_ratio"]
-                           for scenario_entry in scenarios.values()
-                           for stat in scenario_entry["arms"].values() if stat.get("capture")), None)
-            lines += ["", f"engine oracle（无限缓存可复用 token / 输入 token）：{pct(oracle)}", ""]
-            notes = []
-            trace_stats = entry.get("trace_stats")
-            if trace_stats:
-                notes.append(
-                    f"输入截断：窗口内 {trace_stats['truncated_requests']} / {trace_stats['requests']} 条请求超出上限，"
-                    f"截去 {pct(trace_stats['removed_input_fraction'])} 输入 token；被截去的多是长请求的独有尾部，"
-                    f"trace oracle（512 粒度）因此由 {pct(trace_stats['trace_oracle_before_truncation'])} "
-                    f"升至 {pct(trace_stats['trace_oracle_after_truncation'])}。复用比例只对截断后的负载成立。"
-                )
-            bursts = entry.get("arrival_bursts")
-            if bursts:
-                notes.append(
-                    f"成批到达：measurement 段 trace 时间戳只有 {bursts['arrival_instants']} 个取值，"
-                    f"间隔 {bursts['min_instant_gap_s']:g}–{bursts['max_instant_gap_s']:g} s（拉伸前），"
-                    f"每个时刻平均 {bursts['mean_requests_per_instant']:.1f}、最多 "
-                    f"{bursts['max_requests_per_instant']} 条请求同时到达。拉伸只放大批间空闲，"
-                    "不改变批内并发。"
-                )
-            if len(headline) < len(scenarios):
-                notes.append("其余拉伸档见明细表。")
-            if trace_stats:
-                notes.append("各 seed 只改变 hash→token 的合成内容，到达时刻与长度相同；请求数是同一批请求的"
-                             "重复测量，不是更多独立负载。")
-            interval = entry.get("checkpoint_interval")
-            if trace_stats and interval and MOONCAKE_BLOCK_TOKENS % interval == 0:
-                notes.append(
-                    f"trace 前缀粒度（{MOONCAKE_BLOCK_TOKENS}）是 checkpoint 间隔（{interval}）的整数倍，"
-                    "分叉点恰好落在 checkpoint 边界，捕获率因此偏乐观；任意位置分叉的真实文本"
-                    "每次命中最多多损失一个间隔。"
-                )
-            for note in notes:
-                lines += [f"> {note}", ""]
+        def budget_text(scenario: str, scenario_entry: dict) -> str:
+            # 只写实测的槽位 / dtype / 字节：「充足」「紧张」是否成立取决于写入量，要由结果说话。
+            budget = scenario_entry.get("checkpoint_budget") or {}
+            if not budget.get("slots"):
+                return TABLE2_BUDGET_LABELS.get(scenario, scenario or "default")
+            dtype = budget.get("dtype") or "?"
+            return f"{budget['slots']} 槽 · {dtype} · {_mib(budget['bytes'])}"
 
-        lines += ["#### 表 2 明细", "",
-                  "| 场景 | 配置 | TTFT p50 / p95 / p99（ms） | 实际预填充 token/请求 | "
-                  "请求级 TPOT p50 / p99（ms/token） | SLO 达标 / 总请求 [95% 区间] | "
-                  "超时 / 未完成 | 达标吞吐（请求/秒） |",
-                  "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-        for scenario, scenario_entry in entry.get("scenarios", {}).items():
-            label = scenario or "default"
+        lines += ["### 表 2：混合前缀复用（Mooncake Tool&Agent trace 回放）", "",
+                  "| GPU checkpoint 预算 | 缓存策略 | 实际 prefill token/请求 ↓ | TTFT p50 ↓ | "
+                  "TTFT p95 ↓ | 前缀复用捕获率 ↑ |",
+                  "| --- | --- | ---: | ---: | ---: | ---: |"]
+        for scenario, scenario_entry in scenarios.items():
             for arm in spec.arms:
                 stat = scenario_entry["arms"].get(arm)
                 if stat is None:
                     continue
-                goodput = "—" if stat.get("goodput_req_s") is None else f"{stat['goodput_req_s']:.3f}"
+                capture = stat.get("capture") or {}
+                budget = "—（不使用 checkpoint）" if arm == "no_prefix" \
+                    else budget_text(scenario, scenario_entry)
                 lines.append(
-                    f"| {label} | {arm} | {stat['ttft_p50_s'] * 1000:.1f} / "
-                    f"{stat['ttft_p95_s'] * 1000:.1f} / {stat['ttft_p99_s'] * 1000:.1f} | "
-                    f"{stat['prefill_tokens_per_request']:.1f} | "
-                    f"{stat['request_tpot_p50_s'] * 1000:.2f} / "
-                    f"{stat['request_tpot_p99_s'] * 1000:.2f} | {stat['slo_ok']} / "
-                    f"{stat['slo_total']} [{stat['slo_ci_low'] * 100:.1f}%, "
-                    f"{stat['slo_ci_high'] * 100:.1f}%] | {stat['timed_out']} / "
-                    f"{stat['incomplete']} | {goodput} |"
+                    f"| {budget} | {TABLE2_ARM_LABELS[arm]} | "
+                    f"{stat['prefill_tokens_per_request']:,.1f} | "
+                    f"{stat['ttft_p50_s'] * 1000:,.0f} ms | {stat['ttft_p95_s'] * 1000:,.0f} ms | "
+                    f"{pct(capture.get('capture_ratio')) if arm != 'no_prefix' else '0%'} |"
                 )
-        lines += ["", "#### 表 2 附表：同 seed 的 cell p95 与成对变化", "",
-                  "| 场景 | seed | gpu_only p95（ms） | host_async p95（ms） | 成对降幅 |",
-                  "| --- | ---: | ---: | ---: | ---: |"]
-        for scenario, scenario_entry in entry.get("scenarios", {}).items():
-            label = scenario or "default"
-            for pair in scenario_entry.get("paired_per_seed", ()):
-                lines.append(
-                    f"| {label} | {pair['seed']} | {pair['gpu_only_ttft_p95_s'] * 1000:.1f} | "
-                    f"{pair['host_async_ttft_p95_s'] * 1000:.1f} | {pair['reduction_pct']:.2f}% |"
-                )
+        oracle = next((stat["capture"]["oracle_reuse_ratio"]
+                       for scenario_entry in scenarios.values()
+                       for stat in scenario_entry["arms"].values() if stat.get("capture")), None)
+        lines += ["", f"engine oracle（无限缓存可复用 token / 输入 token）：{pct(oracle)}。"
+                  "TTFT 为 3 个 seed 合并后的逐请求分位数。", ""]
+        for scenario, scenario_entry in scenarios.items():
             paired = scenario_entry.get("paired")
             if paired is not None:
                 lines.append(
-                    f"| {label} | pooled paired statistic | — | — | "
-                    f"{paired['reduction_pct']:.2f}%（{paired['n_pairs']} 对的中位数） |"
+                    f"- {TABLE2_BUDGET_LABELS.get(scenario, scenario)}：GPU + host 相对 GPU-only 的 "
+                    f"TTFT p95 成对变化中位数 {-paired['reduction_pct']:+.2f}%（{paired['n_pairs']} 对，"
+                    "负数表示变快）。")
+        lines.append("")
+        notes = []
+        trace_stats = entry.get("trace_stats")
+        if trace_stats:
+            notes.append(
+                f"输入截断：窗口内 {trace_stats['truncated_requests']} / {trace_stats['requests']} 条请求超出上限，"
+                f"截去 {pct(trace_stats['removed_input_fraction'])} 输入 token；trace oracle（512 粒度）因此由 "
+                f"{pct(trace_stats['trace_oracle_before_truncation'])} 升至 "
+                f"{pct(trace_stats['trace_oracle_after_truncation'])}。复用比例只对截断后的负载成立。"
+            )
+        bursts = entry.get("arrival_bursts")
+        if bursts:
+            notes.append(
+                f"成批到达：measurement 段 trace 时间戳只有 {bursts['arrival_instants']} 个取值，"
+                f"每个时刻平均 {bursts['mean_requests_per_instant']:.1f}、最多 "
+                f"{bursts['max_requests_per_instant']} 条请求同时到达。"
+            )
+        interval = entry.get("checkpoint_interval")
+        if trace_stats and interval and MOONCAKE_BLOCK_TOKENS % interval == 0:
+            notes.append(
+                f"trace 前缀粒度（{MOONCAKE_BLOCK_TOKENS}）是 checkpoint 间隔（{interval}）的整数倍，"
+                "分叉点恰好落在 checkpoint 边界，捕获率因此偏乐观。"
+            )
+        diag = [line for note in notes for line in (f"> {note}", "")]
+        diag += ["| 预算 | 缓存策略 | GDN checkpoint 缺失 / 可复用 | TTFT p99 | 请求级 TPOT p50 / p99 | "
+                 "请求数 | 超时 / 未完成 |",
+                 "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        for scenario, scenario_entry in scenarios.items():
+            for arm in spec.arms:
+                stat = scenario_entry["arms"].get(arm)
+                if stat is None:
+                    continue
+                capture = stat.get("capture") or {}
+                diag.append(
+                    f"| {TABLE2_BUDGET_LABELS.get(scenario, scenario)} | {TABLE2_ARM_LABELS[arm]} | "
+                    f"{pct(capture.get('gdn_unavailable_ratio')) if arm != 'no_prefix' else '—'} | "
+                    f"{stat['ttft_p99_s'] * 1000:,.0f} ms | "
+                    f"{stat['request_tpot_p50_s'] * 1000:.1f} / {stat['request_tpot_p99_s'] * 1000:.1f} ms | "
+                    f"{stat['requests']} | {stat['timed_out']} / {stat['incomplete']} |"
                 )
-        lines += ["", "#### 表 2 机制统计（仅 measurement 窗口）", "",
-                  "| 场景 | 配置 | 前缀命中 / lookup（两层合计） | 其中 host 层命中 | GPU published（含 miss 补种） | "
-                  "host restore | host D2H / H2D（MiB） | seed host published / skipped_no_staging |",
-                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
 
         def window_total(per_seed, key, counter):
             return sum(int(((item.get(key) or {}).get("measurement", {}).get(counter, 0)) or 0)
                        for item in per_seed)
 
-        def seed_total(per_seed, key, counter):
-            return sum(int((item.get(key) or {}).get(counter, 0) or 0) for item in per_seed)
+        diag += ["", "| 预算 | 缓存策略 | 前缀命中 / lookup（两层合计） | 其中 host 命中 | host 恢复 | "
+                 "host 命中回填 GPU | host D2H / H2D |",
+                 "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        for scenario, scenario_entry in scenarios.items():
+            for arm in spec.arms:
+                stat = scenario_entry["arms"].get(arm)
+                if stat is None or arm == "no_prefix":
+                    continue
+                per_seed = stat.get("per_seed", ())
+                d2h = sum(item.get("host_d2h_measurement_bytes", 0) for item in per_seed)
+                h2d = sum(item.get("host_h2d_measurement_bytes", 0) for item in per_seed)
+                diag.append(
+                    f"| {TABLE2_BUDGET_LABELS.get(scenario, scenario)} | {TABLE2_ARM_LABELS[arm]} | "
+                    f"{window_total(per_seed, 'gpu_checkpoint_windows', 'hits')} / "
+                    f"{window_total(per_seed, 'gpu_checkpoint_windows', 'lookups')} | "
+                    f"{window_total(per_seed, 'host_checkpoint_windows', 'hits')} | "
+                    f"{window_total(per_seed, 'host_checkpoint_windows', 'completed')} | "
+                    f"{window_total(per_seed, 'host_checkpoint_windows', 'backfill_published')} | "
+                    f"{_mib(d2h)} / {_mib(h2d)} |"
+                )
+        diag += ["", "> 计数只取 measurement 窗口、3 个 seed 合计。前缀命中由 GPU 目录在每次真实分配时"
+                 "记账，命中落在哪一层都计入。", ""]
+        lines += details("表 2 诊断：checkpoint 缺失、host 命中与搬运字节、尾延迟", diag)
 
-        for scenario, scenario_entry in entry.get("scenarios", {}).items():
-            label = scenario or "default"
+    if "table3_pressure" in tables:
+        entry, spec = tables["table3_pressure"], TABLES["table3_pressure"]
+        scenarios = entry.get("scenarios", {})
+        lines += ["### 表 3：自然内存压力下的抢占恢复", "",
+                  "| 压力场景 | 恢复策略 | 水位策略 | 输出吞吐 ↑ | 请求完成时延 p95 ↓ | 输出间隔 p99 ↓ |",
+                  "| --- | --- | --- | ---: | ---: | ---: |"]
+        for scenario, scenario_entry in scenarios.items():
+            rate = scenario_entry.get("offered_rate_req_s")
+            label = TABLE3_PRESSURE_LABELS.get(scenario, scenario)
+            if rate is not None:
+                label += f"（{rate:g} req/s）"
             for arm in spec.arms:
                 stat = scenario_entry["arms"].get(arm)
                 if stat is None:
                     continue
-                per_seed = stat.get("per_seed", ())
-                gpu_hits = window_total(per_seed, "gpu_checkpoint_windows", "hits")
-                gpu_lookups = window_total(per_seed, "gpu_checkpoint_windows", "lookups")
-                gpu_published = window_total(per_seed, "gpu_checkpoint_windows", "published")
-                host_hits = window_total(per_seed, "host_checkpoint_windows", "hits")
-                host_restores = window_total(per_seed, "host_checkpoint_windows", "completed")
-                d2h = sum(item.get("host_d2h_measurement_bytes", 0) for item in per_seed) / 2**20
-                h2d = sum(item.get("host_h2d_measurement_bytes", 0) for item in per_seed) / 2**20
-                seed_published = seed_total(per_seed, "host_checkpoint_seed_delta", "published")
-                seed_skipped = seed_total(per_seed, "host_checkpoint_seed_delta", "skipped_no_staging")
+                recovery, watermark = TABLE3_PRESSURE_ARM_LABELS[arm]
                 lines.append(
-                    f"| {label} | {arm} | {gpu_hits} / {gpu_lookups} | {host_hits} | {gpu_published} | "
-                    f"{host_restores} | {d2h:.1f} / {h2d:.1f} | {seed_published} / {seed_skipped} |"
+                    f"| {label} | {recovery} | {watermark} | "
+                    f"{stat['output_throughput_tok_s']['median']:,.1f} tok/s | "
+                    f"{stat['e2e_p95_s']['median']:,.2f} s | "
+                    f"{ms(stat['itl_p99_s'])} ms |"
                 )
-        lines += ["", "> 前缀命中由 GPU 目录在每次真实分配时记账，命中落在哪一层都计入；"
-                  "GPU 层命中 = 两层合计 − host 层命中。", "",
-                  "> `published` 是该窗口目录计数，包含 KV/checkpoint miss 后的共享前缀补种；"
-                  "它不是“measurement 命中率”的分母，也不能单独解释为 decode 收尾污染。"
-                  "整段 warmup＋measurement＋drain 的 traffic delta 仅保留在原始 cell，不混入本表。", ""]
+        lines += ["", "每格为 seed 间中位数。输出间隔 p99 取 measurement cohort 全部逐 token 间隔，"
+                  "不是请求级平均 TPOT。", ""]
+        unfinished = [(scenario, arm, stat) for scenario, scenario_entry in scenarios.items()
+                      for arm, stat in scenario_entry["arms"].items()
+                      if stat["num_timed_out"] or stat["incomplete"] or stat["num_failed"]]
+        if unfinished:
+            lines += ["未完成请求（仍计入分母）：" + "；".join(
+                f"{TABLE3_PRESSURE_LABELS.get(s, s)}/{arm} 超时 {stat['num_timed_out']}、"
+                f"未完成 {stat['incomplete']}（共 {stat['cohort_requests']}）"
+                for s, arm, stat in unfinished), ""]
+        else:
+            lines += ["所有 measurement 请求均在 drain 内完成，无超时。", ""]
+
+        def count(value):
+            return "—" if value is None else f"{value:,}"
+
+        diag = ["| 压力场景 | 策略 | 抢占（换出 + 重算） | 重复抢占 | 恢复后未前进即再抢占 | 提前换出 | 重算 token | "
+                "D2H / H2D | 准入被余量推迟（步） | 请求数 |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for scenario, scenario_entry in scenarios.items():
+            for arm in spec.arms:
+                stat = scenario_entry["arms"].get(arm)
+                if stat is None:
+                    continue
+                recovery, watermark = TABLE3_PRESSURE_ARM_LABELS[arm]
+                d2h, h2d = stat.get("swap_out_bytes"), stat.get("swap_in_bytes")
+                bytes_text = "—" if d2h is None or h2d is None else f"{d2h / 2**30:.2f} / {h2d / 2**30:.2f} GiB"
+                diag.append(
+                    f"| {TABLE3_PRESSURE_LABELS.get(scenario, scenario)} | {recovery} · 水位{watermark} | "
+                    f"{count(stat['total_preemptions'])} | {count(stat['repeat_preemptions'])} | "
+                    f"{count(stat['repeat_preemptions_no_progress'])} | "
+                    f"{count(stat['proactive_swap_preemptions'])} | "
+                    f"{count(stat['recomputed_prefill_tokens'])} | {bytes_text} | "
+                    f"{count(stat['headroom_deferrals'])} | {stat['cohort_requests']} |"
+                )
+        diag += ["", "| 压力场景 | 策略 | TTFT p95 | 请求完成时延 p50 | 输出间隔 p50 | swap 资源不足退回重算 |",
+                 "| --- | --- | ---: | ---: | ---: | ---: |"]
+        for scenario, scenario_entry in scenarios.items():
+            for arm in spec.arms:
+                stat = scenario_entry["arms"].get(arm)
+                if stat is None:
+                    continue
+                recovery, watermark = TABLE3_PRESSURE_ARM_LABELS[arm]
+                diag.append(
+                    f"| {TABLE3_PRESSURE_LABELS.get(scenario, scenario)} | {recovery} · 水位{watermark} | "
+                    f"{stat['ttft_p95_s']['median']:,.2f} s | {stat['e2e_p50_s']['median']:,.2f} s | "
+                    f"{ms(stat['itl_p50_s'])} ms | {count(stat['swap_overflow_recompute'])} |"
+                )
+        diag += ["", "> 计数为 measurement 窗口、全部 seed 合计。swap 次数减少可能只是准入更保守、"
+                 "请求排队更久，必须与主表的吞吐和完成时延一起读。", ""]
+        lines += details("表 3 诊断：收益从哪里来", diag)
 
     if "table3" in tables:
         entry, spec = tables["table3"], TABLES["table3"]
-        lines += ["### 表 3：混合状态抢占恢复", "",
-                  "| 恢复策略 | 抢占恢复停顿（秒） | 额外重算 token | trace 总耗时（秒） |",
-                  "| --- | --- | --- | --- |"]
+        body = ["| 恢复策略 | 抢占恢复停顿 | 额外重算 token | trace 总耗时 |",
+                "| --- | ---: | ---: | ---: |"]
         for arm in spec.arms:
             stat = entry["arms"][arm]
-            stall = "—" if arm in spec.reference_arms else _fmt_range(stat["stall_s"], digits=4)
-            recompute = _fmt_range(stat["recomputed_prefill_tokens"], digits=0)
-            lines.append(f"| {arm} | {stall} | {recompute} | {_fmt_range(stat['wall_s'], digits=3)} |")
+            stall = "—" if arm in spec.reference_arms else f"{stat['stall_s']['median'] * 1000:.1f} ms"
+            body.append(f"| `{arm}` | {stall} | {stat['recomputed_prefill_tokens']['median']:,.0f} | "
+                        f"{stat['wall_s']['median']:.3f} s |")
         speedup = entry["arms"]["hybrid_swap"]["paired"]
-        lines += ["", f"> 主结论：逐组比值 `recompute 停顿 / hybrid_swap 停顿` 的中位数为 "
-                  f"{speedup['speedup']:.2f}×（{speedup['n_pairs']} 组）。"
-                  "所有有效样本均与同组 no_preempt 逐 token 一致。", ""]
+        body += ["", f"逐组比值 `recompute 停顿 / hybrid_swap 停顿` 的中位数为 {speedup['speedup']:.2f}×"
+                 f"（{speedup['n_pairs']} 组）。hybrid_swap 与同组 no_preempt 逐 token 一致。", ""]
+        lines += ["### 表 3b：固定抢占下的恢复成本（机制实验）", "", *body]
 
     required_a = {"tableA_tpot", "tableA_capacity", "tableA_ppl"}
     if required_a <= set(tables):
         tpot, capacity, ppl = (tables["tableA_tpot"], tables["tableA_capacity"],
                                tables["tableA_ppl"])
         spec = TABLES["tableA_tpot"]
-        lines += ["### 表 A：量化取舍", "",
-                  "| 精度路径 | 权重显存（GiB） | KV 容量（token） | 稳态 TPOT，并发 1（ms/token） "
-                  "| 稳态 TPOT，并发 8（ms/token） | WikiText-2 困惑度（经运行时 KV 路径） |",
-                  "| --- | --- | --- | --- | --- | --- |"]
+        base_ppl = ppl["arms"][spec.baseline_arm]["absolute"]["median"]
+        lines += ["### 表 A：量化取舍（配置组合对比）", "",
+                  "| 权重 / KV 配置 | 权重显存 ↓ | KV token 容量 ↑ | TPOT C=8 ↓ | WikiText-2 PPL ↓（ΔPPL） |",
+                  "| --- | ---: | ---: | ---: | ---: |"]
         for arm in spec.arms:
             cap = capacity["arms"][arm]
-            pp = ppl["arms"][arm]
-            c1 = tpot["concurrency"]["1"]["arms"][arm]
-            c8 = tpot["concurrency"]["8"]["arms"][arm]
-            c1_ratio = 1.0 if arm == spec.baseline_arm else c1["paired"]["ratio"]
-            c8_ratio = 1.0 if arm == spec.baseline_arm else c8["paired"]["ratio"]
+            value = ppl["arms"][arm]["absolute"]["median"]
+            delta = "—" if arm == spec.baseline_arm else f"{value - base_ppl:+.4f}"
             lines.append(
-                f"| {arm} | {cap['weight_gib']['median']:.2f} "
-                f"({cap['weight_gib']['median'] / capacity['arms'][spec.baseline_arm]['weight_gib']['median']:.2f}×) | "
-                f"{cap['absolute']['median']:.0f} ({cap['ratio_vs_bf16']:.2f}×) | "
-                f"{c1['absolute']['median'] * 1000:.3f} ({c1_ratio:.2f}×) | "
-                f"{c8['absolute']['median'] * 1000:.3f} ({c8_ratio:.2f}×) | "
-                f"{pp['absolute']['median']:.4f} ({pp['ratio_vs_bf16']:.2f}×) |"
+                f"| {TABLEA_ROW_LABELS[arm]} | {cap['weight_gib']['median']:.2f} GiB | "
+                f"{cap['absolute']['median']:,.0f} | "
+                f"{ms(tpot['concurrency']['8']['arms'][arm]['absolute'], 3)} ms | "
+                f"{value:.4f}（{delta}） |"
             )
         lines.append("")
+        body = ["| 权重 / KV 配置 | TPOT C=1 | TPOT C=1 / BF16 | TPOT C=8 / BF16 | KV 容量 / BF16 |",
+                "| --- | ---: | ---: | ---: | ---: |"]
+        for arm in spec.arms:
+            c1 = tpot["concurrency"]["1"]["arms"][arm]
+            c8 = tpot["concurrency"]["8"]["arms"][arm]
+            r1 = 1.0 if arm == spec.baseline_arm else c1["paired"]["ratio"]
+            r8 = 1.0 if arm == spec.baseline_arm else c8["paired"]["ratio"]
+            body.append(f"| {TABLEA_ROW_LABELS[arm]} | {ms(c1['absolute'], 3)} ms | {r1:.3f}× | "
+                        f"{r8:.3f}× | {capacity['arms'][arm]['ratio_vs_bf16']:.2f}× |")
+        body.append("")
+        lines += details("表 A 明细：C=1 TPOT 与相对 BF16 的成对比值", body)
 
     text = "\n".join(lines)
     for placeholder in _PLACEHOLDERS:

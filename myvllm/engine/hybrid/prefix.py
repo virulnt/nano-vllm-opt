@@ -759,6 +759,20 @@ class GDNCheckpointManager:
             end = frontier
         return end - start
 
+    def ends_prefill_admission(self, seq: "Sequence") -> bool:
+        """本步已定的计划是否结束本步 prefill 准入（``chunk_limit`` 之后调用）。
+
+        间隔边界与 KV frontier 的停靠 / 导出会让多条 prompt 同时处于分块中途、一起占着
+        检查点槽位，所以刻意串行：这类行结束本步准入。prompt 尾部停靠不同——余下至多
+        一块，下一步必然收尾——若也串行，每条超过一块的 prompt 都会独占一步准入，
+        同一步本可一起排的短 prompt 被拆成逐条推进。尾部导出同理。
+        """
+        tail = self.prompt_tail(seq)
+        end = seq.num_cached_tokens + seq.num_scheduled_tokens
+        if end < seq.num_tokens and end != tail:
+            return True
+        return any(point.origin_tokens != tail for point in seq.gdn.exports)
+
     def _plan_in_kernel(self, seq: "Sequence", num_tokens: int) -> int:
         """``in_kernel``：把本步的检查点候选换成前向中途的导出点，只在没有合法点时截断。
 

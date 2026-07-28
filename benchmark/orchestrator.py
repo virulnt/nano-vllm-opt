@@ -140,16 +140,28 @@ def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = No
         # 强行共用一份 workload 会让某个子协议悄悄跑在别人的预算上。
         workload = {**frozen.workload, **matrix.get("workload", {})}
         scenarios = matrix.get("scenarios")
+        # 场景对象里除 workload 覆盖外还可以带两个保留键：`engine_overrides`（场景级预算，
+        # 例如 GPU checkpoint 槽位数）与 `arms`（该场景展开的臂白名单，例如与槽位无关的
+        # no_prefix 只跑一个场景）。两者从 workload 里剥掉，否则同一配对单元的 workload
+        # 身份会带上引擎参数。
+        scenario_workloads: list[tuple[str, dict[str, Any], dict[str, Any], tuple[str, ...]]]
         if scenarios is None:
-            scenario_workloads: list[tuple[str, dict[str, Any]]] = [("", {})]
+            scenario_workloads = [("", {}, {}, spec.arms)]
         elif isinstance(scenarios, dict) and scenarios:
             scenario_workloads = []
-            for scenario, overrides_for_scenario in scenarios.items():
+            for scenario, scenario_spec in scenarios.items():
                 if not isinstance(scenario, str) or not scenario:
                     raise OrchestratorError(f"{table}.scenarios 含非法场景名 {scenario!r}")
-                if not isinstance(overrides_for_scenario, dict):
+                if not isinstance(scenario_spec, dict):
                     raise OrchestratorError(f"{table}.scenarios[{scenario!r}] 必须是 workload 对象")
-                scenario_workloads.append((scenario, overrides_for_scenario))
+                scenario_spec = dict(scenario_spec)
+                scenario_engine = scenario_spec.pop("engine_overrides", {})
+                scenario_arms = tuple(scenario_spec.pop("arms", spec.arms))
+                unknown = sorted(set(scenario_arms) - set(spec.arms))
+                if unknown or not scenario_arms:
+                    raise OrchestratorError(
+                        f"{table}.scenarios[{scenario!r}].arms 非法：{list(scenario_arms)}")
+                scenario_workloads.append((scenario, scenario_spec, scenario_engine, scenario_arms))
         else:
             raise OrchestratorError(f"{table}.scenarios 必须是非空对象")
         concurrencies = [int(c) for c in matrix.get("concurrency", [1])]
@@ -158,12 +170,14 @@ def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = No
         for group in range(groups):
             arms = _arm_order_for_group(matrix, spec.arms, group)
             seed = seeds[group % len(seeds)]
-            for scenario, scenario_overrides in scenario_workloads:
+            for scenario, scenario_overrides, scenario_engine, scenario_arms in scenario_workloads:
                 scenario_workload = {**workload, **scenario_overrides}
                 for arm in arms:
+                    if arm not in scenario_arms:
+                        continue
                     model_path, kwargs = arm_engine_kwargs(
                         table, arm, models=frozen.models,
-                        overrides={**overrides, **by_arm.get(arm, {})},
+                        overrides={**overrides, **scenario_engine, **by_arm.get(arm, {})},
                     )
                     for concurrency in concurrencies:
                         requests.append(CellRequest(
@@ -299,7 +313,7 @@ def _dataset_seed(request: CellRequest) -> int:
 def _manifest_warmup(request: CellRequest) -> int:
     if request.table == "table3":
         return int(request.workload.get("warmup_passes", 0))
-    if request.table in ("table1", "tableA_tpot", "table2"):
+    if request.table in ("table1", "tableA_tpot", "table2", "table3_pressure"):
         return 1
     return 0
 
@@ -582,6 +596,16 @@ def _table2_worker_request(payload: dict):
             "warmup_duration_s": warmup_trace_s * stretch,
             "measurement_duration_s": (window_s - warmup_trace_s) * stretch,
         })
+    elif workload.get("traffic_pattern") == "unique":
+        # 自然压力：互不共享前缀的固定长度请求，泊松到达；压力只来自钉小的 KV 块数。
+        config.update({
+            "traffic_pattern": "unique",
+            "offered_rate_req_s": float(workload["offered_rate_req_s"]),
+            "prompt_tokens": int(workload["prompt_tokens"]),
+            "output_tokens": int(workload["output_tokens"]),
+            "warmup_duration_s": float(workload["warmup_duration_s"]),
+            "measurement_duration_s": float(workload["measurement_duration_s"]),
+        })
     else:
         config.update({
             "traffic_pattern": "revisit",
@@ -643,6 +667,54 @@ def _table2_observation(cell: dict, workload: dict) -> dict:
     }
 
 
+def _window_delta(rows: list[dict], key: str) -> int | None:
+    """measurement 段内累计量的增量：以 warmup 最后一行为起点，不漏掉跨段第一个 bin 的事件。"""
+    warmup = [row[key] for row in rows if row.get("phase") == "warmup" and row.get(key) is not None]
+    measurement = [row[key] for row in rows
+                   if row.get("phase") == "measurement" and row.get(key) is not None]
+    if not measurement:
+        return None
+    return measurement[-1] - (warmup[-1] if warmup else 0)
+
+
+_PRESSURE_DELTAS = (
+    "preemptions", "swap_preemptions", "swap_overflow_recompute", "recomputed_prefill_tokens",
+    "repeat_preemptions", "repeat_preemptions_no_progress", "proactive_swap_preemptions",
+    "headroom_deferrals", "swap_out_bytes", "swap_in_bytes",
+)
+
+
+def _pressure_observation(cell: dict, workload: dict) -> dict:
+    """Table 3 主表一格：服务指标 + measurement 段的抢占诊断增量。
+
+    未完成 / 超时请求不从统计里消失：它们仍在 cohort 分母里，并单独计数。
+    """
+    rows = list(cell.get("timeline", ()))
+    cohort = [record for record in cell.get("records", ()) if record.get("phase") == "measurement"]
+    return {
+        "output_throughput_tok_s": cell["output_throughput_tok_s"],
+        "completed_rate_req_s": cell["completed_rate_req_s"],
+        "e2e_p50_s": cell["e2e_p50_s"], "e2e_p95_s": cell["e2e_p95_s"],
+        "ttft_p50_s": cell["ttft_p50_s"], "ttft_p95_s": cell["ttft_p95_s"],
+        "itl_p50_s": cell["itl_p50_s"], "itl_p99_s": cell["itl_p99_s"],
+        "request_tpot_p50_s": cell["request_tpot_p50_s"],
+        "cohort_requests": len(cohort),
+        "num_timed_out": cell["num_timed_out"], "num_failed": cell["num_failed"],
+        "incomplete": sum(record.get("completed_at_s") is None for record in cohort),
+        "kv_utilization_peak": max(
+            (row["kv_utilization_max"] for row in rows
+             if row.get("phase") == "measurement" and row.get("kv_utilization_max") is not None),
+            default=None),
+        "swapped_requests_peak": max(
+            (row.get("swapped_requests_max", 0) for row in rows if row.get("phase") == "measurement"),
+            default=0),
+        **{name: _window_delta(rows, f"{name}_cumulative") for name in _PRESSURE_DELTAS},
+        "hybrid_state_allocation": cell.get("hybrid_state_allocation", {}),
+        "measurement_duration_s": cell.get("measurement_duration_s"),
+        "offered_rate_req_s": float(workload["offered_rate_req_s"]),
+    }
+
+
 def _serving_worker(payload: dict, workdir: Path | str) -> dict:
     """Table 2 的一格：一次连续 warmup→measurement→drain 的 open-loop 会话。
 
@@ -662,7 +734,8 @@ def _serving_worker(payload: dict, workdir: Path | str) -> dict:
 
     resolved = _table2_resolved_config(payload, cell)
     # 队列、抢占和 SLO 都从 raw timeline/records 派生，并与 compact observation 一起落盘。
-    observation = _table2_observation(cell, workload)
+    observation = (_pressure_observation(cell, workload) if payload.get("table") == "table3_pressure"
+                   else _table2_observation(cell, workload))
     return {"status": "ok", "observation": observation, "resolved_config": resolved,
             "compile_mode": cell.get("compile_mode", {}),
             "dataset_fingerprint": cell.get("dataset_fingerprint", ""),
@@ -671,6 +744,7 @@ def _serving_worker(payload: dict, workdir: Path | str) -> dict:
 
 
 _TABLE_WORKERS["table2"] = _serving_worker
+_TABLE_WORKERS["table3_pressure"] = _serving_worker
 
 
 # --- Table 3：抢占恢复（一次引擎跑同一 recovery 下的多档） ---------------------------
