@@ -19,11 +19,8 @@ namespace {
 // 128x128 的 tile 大片落在 M 边界外，这部分线程只算被 mask 丢弃的结果；大 M 下
 // 64x64 让 block 数量翻倍，K 循环重复读 B 的次数随之上升。
 //
-// 阈值来自 RTX 4070 SUPER（sm_89）上 Qwen3-4B 四个 Linear 形状
-// (N, K) = (6144, 2560) / (2560, 4096) / (19456, 2560) / (2560, 9728) 的实测：
-// 四形状几何均值在 M <= 384 时 64x64 领先（M <= 128 处领先 1.3~1.6 倍），
-// M >= 448 转为 128x128 领先（M = 640 处领先 1.36 倍），384~448 之间两者相差在
-// 2% 以内。这是该卡、该组形状下的测量结果，换硬件或换形状族需要重测。
+// 阈值来自 RTX 4070 SUPER（sm_89）上 Qwen3-4B 四个 Linear 形状的微基准：两档的交叉点
+// 落在 M=384~448 之间。换硬件或换形状族需要重测。
 constexpr int kSmallTileMaxM = 384;
 
 void check_inputs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale) {

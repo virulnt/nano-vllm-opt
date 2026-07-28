@@ -78,7 +78,7 @@ def _paged_decode_quantized_split_kernel(
     accumulator = tl.zeros([HEAD_DIM], dtype=tl.float32)
     table_base = block_table_ptr + batch_idx * stride_btb
 
-    # ``kv_per_split`` 按 ``BLOCK_SIZE`` 对齐，且 ``BLOCK_SIZE`` 能整除 ``BLOCK_N``，
+    # ``kv_per_split`` 按 ``BLOCK_SIZE`` 对齐，且 ``BLOCK_N`` 整除 ``BLOCK_SIZE``，
     # 因而每个 tile 都落在一个物理页内。
     for block_start in range(split_start, split_end, BLOCK_N):
         physical_block = tl.load(table_base + block_start // BLOCK_SIZE).to(tl.int64)
@@ -99,11 +99,11 @@ def _paged_decode_quantized_split_kernel(
             + in_block_offsets * stride_ksn
             + kv_head_idx * stride_ksh
         )
-        # other=0.0：语义同单核路径（见 paged_decode_quantized 模块注释）。
+        # other=0.0：尾部无效行的 score 随后被 mask_n 换成 -1e38，不进 softmax。
         key_scales = tl.load(key_scale_ptrs, mask=mask_n, other=0.0)
         key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        # folded scale：与单核路径同一数学（见 paged_decode_quantized 模块注释）
+        # folded scale：先在整数格点上做点积，再乘 per-token 缩放（同单核路径）
         scores = tl.sum(q[None, :] * key_block, axis=1) * key_scales * softmax_scale
         scores = tl.where(mask_n, scores, -1e38)
         block_max = tl.max(scores[None, :], axis=1)
@@ -126,7 +126,7 @@ def _paged_decode_quantized_split_kernel(
             + in_block_offsets * stride_vsn
             + kv_head_idx * stride_vsh
         )
-        # other=0.0：语义同单核路径（见 paged_decode_quantized 模块注释）。
+        # other=0.0：无效行的权重归零，等价于不参与 PV 累加。
         value_scales = tl.load(value_scale_ptrs, mask=mask_n, other=0.0)
         value_block = tl.load(value_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
         weights = probabilities * value_scales
@@ -174,7 +174,9 @@ def paged_decode_quantized_splitk(
 
     Args:
         max_context_len: host-side 已知的 batch 内最大 context 长度，用于按
-            ``block_size`` 对齐重算实际 ``num_splits``。
+            ``block_size`` 对齐重算实际 ``num_splits``。必须不小于每条 ``context_lens``：
+            超出 ``num_splits * kv_per_split`` 的 token 不会被任何 split 覆盖（CUDA graph
+            capture 时应传 ``max_model_len``）。
         num_splits: 启发式或调用方给出的目标 split 数，可能被对齐后向下取整。
         scale: softmax 缩放。
 

@@ -17,7 +17,6 @@ struct ForwardKernelTraits {
     using MMA = std::conditional_t<std::is_same_v<Element, cutlass::half_t>, cute::SM80_16x8x16_F32F16F16F32_TN,
                                    cute::SM80_16x8x16_F32BF16BF16F32_TN>;
 
-    static constexpr bool CpAsyncSupported = true;
     static constexpr bool is_varlen = IsVarlen_;
 
     static constexpr int kNWarps = kNWarps_;

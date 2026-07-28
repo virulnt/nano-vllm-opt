@@ -152,30 +152,26 @@ void run_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scal
 }  // namespace
 
 // tile 分档。所有配置共用 FP32 accumulator 与同一 EVT；FastAccum 是 CUTLASS 的 SM89
-// 主循环调度 tag，不改变 mma.sync 的 FP32 累加 ABI。FP32 不满足结合律，因此分块或
-// Stream-K 会改变最低位，判据是各自与 float64 oracle 的容差，而非 tile 间逐位相同。
+// 主循环调度 tag，不改变 mma.sync 的 FP32 累加 ABI。FP32 不满足结合律，因此分块会改变
+// 最低位，判据是各自与 float64 oracle 的容差，而非 tile 间逐位相同。
 //
-// M<=512 的阈值由 RTX 4070 SUPER / Qwen3-4B 四类 Linear 冷 L2 实测钉死（原始数据
-// data/gemm_backend_fp8_cold_tiles.json）：
+// vllm_n4k_streamk 名义上用 ThreadblockSwizzleStreamK，但 mode 传的是 kGemmSplitKParallel：
+// CUTLASS 的 StreamK swizzle 只在 kGemm 模式下做 SK 负载均衡，其余模式全部按 data-parallel
+// 切分（threadblock_swizzle_streamk.h）。因此该档没有切 K，与 vllm_n4k 同 tile、同累加次序、
+// 输出逐位相同，只差 CTA 光栅化顺序。在 sm_89 上这一差异让它在大 M prefill 明显快于
+// vllm_n4k、在中等 M 略慢（交叉点约 M=4.6K），性能收益来自光栅化而不是 Stream-K；自动分档
+// 因此只在 M > kStreamkRasterMinM 时选它。
 //
-//   M      m16     m32    wide   triton_epilogue
-//     1  319.5   320.5   365.6   315.6
-//    17  334.8   319.5   364.2   319.3
-//    64  395.3   339.3   368.3   326.6
-//    65  434.2   375.8   365.7   341.7
-//   512 1939.8  1087.5   894.8   891.9
-//
-// - m16 全程不优于 m32 超过 0.3%（M=1 时 319.5 vs 320.5），按与 INT8 版同一条 5% 判据
-//   合并，只保留为显式 tile id；
-// - m32 与 wide 的交叉点在 M=64 与 65 之间：M=64 时 m32 领先 7.9%，M=65 起 wide 反超
-//   2.7%。故 max_m 取 64，而不是设计初值假设的 32。
-//
-// 换硬件或换形状族需要重测。M>512 的 shape 分档来自同卡端到端与四类投影微基准；
-// Stream-K 只用于 K>=8192、N<=4096 的长规约形状，其他形状继续用 identity swizzle。
+// M<=512 的阈值（m32 取到 M<=64，其后 wide）来自 RTX 4070 SUPER（sm_89）冷 L2 微基准
+// （本地 data/gemm_backend_fp8_cold_tiles.json，未入库）；m16 与 m32 差距在 5% 以内，只作为
+// 显式 tile id 保留。M>512 的 shape 分档来自同卡端到端与投影微基准。换硬件或换形状族需要重测。
 struct TileEntry {
     const char *id;
     int max_m;  // 含；wide 用 INT_MAX 兜底
 };
+
+// M 超过它时长规约（K>=8192、N<=4096）形状才切到 vllm_n4k_streamk；交叉点实测约 M=4.6K。
+constexpr int kStreamkRasterMinM = 4096;
 
 constexpr TileEntry kTileTable[] = {
     {"m32", 64},
@@ -191,9 +187,11 @@ const char *select_tile_for_shape(int m, int n, int k) {
             }
         }
     }
-    // 大 M 分档只改变 threadblock/调度，不改变 FP32 累加和 EVT scale 语义。
+    // 大 M 分档只改变 threadblock/调度，不改变 FP32 累加和 EVT scale 语义。长规约形状的
+    // StreamK 光栅化只在 M 超过交叉点后才占优（见上方分档说明），之前仍走 vllm_n4k；两档
+    // 输出逐位相同，换档不改变数值。
     if (n <= 4096) {
-        return k >= 8192 ? "vllm_n4k_streamk" : "vllm_n4k";
+        return (k >= 8192 && m > kStreamkRasterMinM) ? "vllm_n4k_streamk" : "vllm_n4k";
     }
     return n <= 8192 ? "vllm_n8k" : "vllm_big";
 }

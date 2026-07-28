@@ -4,6 +4,7 @@
 // 量化路径（INT8/FP8/fused QK）的分数在各自 store kernel 内融合归约，不经过本文件。
 
 // block_reduce / score_ratio / atomic_add_score 与 kv/cuda 的量化 store kernel 共用同一实现（include path 指向 operators/kv/cuda）。
+#include "kv_quant_policy.cuh"
 #include "reduce.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -14,6 +15,7 @@
 namespace nano_kv_scoring {
 namespace {
 
+using nano_kv_cache::absmax_with_nonfinite;
 using nano_kv_cache::atomic_add_score;
 using nano_kv_cache::block_reduce;
 using nano_kv_cache::kMaxWarps;
@@ -46,8 +48,8 @@ __global__ void store_fp16_score_kernel(const scalar_t *__restrict__ key, const 
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         const float key_value = static_cast<float>(key_row[d]);
         const float value_value = static_cast<float>(value_row[d]);
-        key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
-        value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
+        key_absmax = absmax_with_nonfinite(key_absmax, key_value);
+        value_absmax = absmax_with_nonfinite(value_absmax, value_value);
     }
     // 阶段 2: block_reduce 内部同步，保证各 warp 的 absmax 对全 CTA 可见。
     key_absmax = block_reduce(key_absmax, 0.0f, scratch, MaxOp{});

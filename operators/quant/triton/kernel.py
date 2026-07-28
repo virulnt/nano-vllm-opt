@@ -193,6 +193,16 @@ def _validate_rmsnorm_weight(weight: torch.Tensor, x: torch.Tensor, k: int) -> N
         raise ValueError("RMSNorm weight 必须与 x 同 device/dtype、shape=[K] 且连续")
 
 
+def _validate_residual(residual: torch.Tensor | None, x: torch.Tensor) -> None:
+    if residual is not None and (
+        residual.device != x.device
+        or residual.dtype != x.dtype
+        or residual.shape != x.shape
+        or residual.stride(-1) != 1
+    ):
+        raise ValueError("residual 必须与 x 的 device/dtype/shape 一致且最后一维连续")
+
+
 def _validate_fp_input(x: torch.Tensor, name: str) -> None:
     if not x.is_cuda:
         raise ValueError(f"{name} 必须位于 CUDA device")
@@ -208,17 +218,11 @@ def rmsnorm(
     eps: float,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Standalone optimized RMSNorm for the fair two-kernel fusion baseline."""
+    """独立 RMSNorm(+residual)，作为「RMSNorm + standalone 量化」两 kernel 对照基线，不量化输出。"""
     _validate_fp_input(x, "x")
     k = x.shape[-1]
     _validate_rmsnorm_weight(weight, x, k)
-    if residual is not None and (
-        residual.device != x.device
-        or residual.dtype != x.dtype
-        or residual.shape != x.shape
-        or residual.stride(-1) != 1
-    ):
-        raise ValueError("residual 必须与 x 的 device/dtype/shape 一致且最后一维连续")
+    _validate_residual(residual, x)
     x_2d = x.reshape(-1, k)
     m = x_2d.shape[0]
     out = torch.empty_like(x_2d)
@@ -239,7 +243,7 @@ def rmsnorm(
 
 
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
-    """Standalone optimized SiLU-and-Mul for the fair two-kernel baseline."""
+    """独立 SiLU-and-Mul，作为「SiluAndMul + standalone 量化」两 kernel 对照基线，不量化输出。"""
     _validate_fp_input(x, "x")
     if x.shape[-1] % 2:
         raise ValueError("SiluAndMul 输入最后一维必须是偶数")
@@ -266,13 +270,7 @@ def _rmsnorm_quantized(
     _validate_fp_input(x, "x")
     k = x.shape[-1]
     _validate_rmsnorm_weight(weight, x, k)
-    if residual is not None and (
-        residual.device != x.device
-        or residual.dtype != x.dtype
-        or residual.shape != x.shape
-        or residual.stride(-1) != 1
-    ):
-        raise ValueError("residual 必须与 x 的 device/dtype/shape 一致且最后一维连续")
+    _validate_residual(residual, x)
 
     x_2d = x.reshape(-1, k)                                                   # (M, K)
     m = x_2d.shape[0]

@@ -1,5 +1,5 @@
 // W8A8 INT8 GEMM 的 CUTLASS IMMA backend，EVT 融合逐行/逐列反量化。
-// 复用 CUTLASS 2.x GEMM 与 visitor tree；手写 dp4a 和 CuTe backend 是独立实现。
+// 复用 CUTLASS 2.x GEMM 与 visitor tree；与手写 dp4a backend 相互独立。
 // A[M,K] 与 B[N,K] 的 K 连续存储分别映射 RowMajor/ColumnMajor，int32 累加后由 EVT 写出。
 // 非 CUDA int8、非法 layout/scale/输出 dtype 或 CUTLASS 初始化失败均显式报错。
 
@@ -30,7 +30,7 @@ using namespace cute;
 /// \tparam kStages_ 主循环软件流水级数。
 ///
 /// 合法的 (TileShape, WarpShape, kStages) 组合由 dispatch_tile 的四个 tile id 枚举，
-/// 其中参与自动分档的两档见 kTileTable 及其上方的实测依据。
+/// 其中参与自动分档的两档见 kTileTable。
 /// Instruction tile 与 EVT 组装取自 CUTLASS 自带的 sm80 s8 tensorop 单测配置
 /// （test/unit/gemm/device/gemm_s8t_s8n_f16t_tensor_op_s32_sm80.cu）。
 template <typename ElementOutput_, typename TileShape_, typename WarpShape_, int kStages_>
@@ -38,7 +38,7 @@ struct Int8GemmEvt {
     using ElementA = int8_t;
     using LayoutA = cutlass::layout::RowMajor;
     using ElementB = int8_t;
-    using LayoutB = cutlass::layout::ColumnMajor;  // 见文件头：B[N,K] 行主序的逐字节等价视图
+    using LayoutB = cutlass::layout::ColumnMajor;  // B[N,K] 行主序即 [K,N] 列主序，同一块内存
     using ElementOutput = ElementOutput_;
     using LayoutC = cutlass::layout::RowMajor;
     using ElementAccumulator = int32_t;
@@ -155,33 +155,13 @@ void run_int8_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a
 // tile 分档。四组配置都是同一 EVT kernel 的不同模板实例，数值口径完全一致
 // （int32 累加精确、与顺序无关），不是精度或语义不同的路径。
 //
-// 分档解决的是 CTA 数不足：wide 的 BN=128 让 N=2560 的层只发 20 个 CTA，
-// 56 个 SM 里 36 个空转。实测固定 K=4096、M=1、冷 L2 扫 N，有效带宽随 CTA 数
-// 从 157 GB/s（20 CTA）单调升到 319 GB/s（112 CTA），CTA >= 56 后与 Triton
-// 收敛到 5% 以内。小 M 档把 BN 降到 64 使 CTA 翻倍，并用 5 级流水提高单 CTA 的
-// 访存并行度。
+// 分档解决的是小 M 下 CTA 数不足：wide 的 BN=128 让 N=2560 的层只发 20 个 CTA，远少于
+// SM 数。小 M 档把 BN 降到 64 使 CTA 翻倍，并用 5 级流水提高单 CTA 的访存并行度。
 //
-// 表里只有两档，是 data/gemm_backend_cold_tiles.json 的实测结论，不是 BM 边界的
-// 推断（Qwen3-4B 四个 Linear 形状、冷 L2、中位数 / 50 次重复、四层合计 us）：
-//
-//   M      m16     m32     m64    wide    triton
-//     1  317.6   320.4   320.5   388.7     315.9
-//    17  331.2   320.8   321.5   385.1     319.1
-//    33  365.3   340.7   323.5   388.0     321.5
-//   128  553.8   405.8   357.0   401.1     358.2
-//   512 1752.5  1111.5   759.3   517.0     823.1
-//
-// - m32 全程不优于 m64 超过 0.3%（M=17 时 320.8 vs 321.5），按 5% 合并判据去表；
-// - m16 只在 M <= 16 领先 m64 约 1~2%（M=1 时 317.6 vs 320.5），同样低于 5%，
-//   也去表 —— 收益来自 BN=64 与 5 级流水，不是更小的 BM；
-// - m64 与 wide 的交叉点在 M=128 与 129 之间：M=128 时 m64 领先 10%（357.0 vs
-//   401.1），M=129 起 N=6144/19456 两层转而偏好 wide（qkv 65.5 vs 58.1 us），
-//   四层合计两者进入 ±5% 的平局区，M>=352 后 wide 明显更优。故 max_m 取 128。
-// 两个被合并的 tile 仍作为显式 tile id 保留，供 tests/benchmarks/gemm_backend.py
-// 复现上表与回归 tile 间的逐位等价，只是不再参与自动分档。
-//
-// 这是 RTX 4070 SUPER（sm_89, 56 SM, 48 MB L2, 504 GB/s）上 Qwen3-4B 四个
-// Linear 形状的测量结果，换硬件或换形状族需要重测。
+// 自动分档只保留 m64（M<=128）与 wide 两档，阈值来自 RTX 4070 SUPER（sm_89）冷 L2
+// 微基准（本地 data/gemm_backend_cold_tiles.json，未入库）；m16 / m32 与 m64 差距在 5%
+// 以内，只作为显式 tile id 保留，供 benchmark 复现与 tile 间逐位等价回归。换硬件或换形状族
+// 需要重测。
 // split-K 不在候选内：Sm80 EVT 同时拒绝 SplitKParallel 与 SplitKSerial
 // （见 cutlass/gemm/kernel/gemm_universal_with_visitor.h 的两条 assert）。
 struct TileEntry {

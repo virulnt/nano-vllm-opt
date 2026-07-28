@@ -11,8 +11,8 @@
 ``k.dtype`` 写出、原样交给 ``chunk_fwd_o``，所以输出与末态应与公共入口逐位相同——由
 ``tests/kernels/test_gdn_chunk_export.py`` 逐 config 对拍证明。
 
-为什么不整份物化 FP32 ``h``：V4R §5.6 验收 0.5 实测它让 GDN 核心慢 43–46%（额外带宽与 ``h`` 等大），
-那条参考实现留在 ``chunk_states_ref.py`` 作 oracle。旁路只写被选中的块：每个导出点
+为什么不整份物化 FP32 ``h``：它额外写出与 ``h`` 等大的 FP32 流量，GDN 核心明显变慢；那条参考实现
+留在 ``chunk_states_ref.py`` 作 oracle。旁路只写被选中的块：每个导出点
 ``HV × K × V × 4`` 字节（Qwen3.5-4B 为 2 MiB/层）。
 
 只覆盖推理前向；公共入口会被 FLA 派发到可选 backend 时本入口不再与它等价，检测到即报错。

@@ -40,8 +40,8 @@ __device__ __forceinline__ float fp8_scale(float absmax) {
     return absmax == 0.0f ? 1.0f : __fdiv_rn(absmax, kFp8E4M3Max);
 }
 
-// NaN 保留给 E4M3 conversion；+-Inf 饱和为 E4M3 的最大有限值，不参与 scale 的 NaN
-// 污染由各 execution primitive 的 absmax reduction 以 fmaxf 保证。
+// NaN 原样交给 E4M3 conversion；+-Inf 饱和为 E4M3 的最大有限值。NaN 不污染 scale 由各
+// kernel 的 absmax 归约（fmaxf 忽略 NaN）保证，不在本函数内处理。
 __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float value, float scale, float inv_scale) {
     if (value != value) {
         return __nv_fp8_e4m3(value);

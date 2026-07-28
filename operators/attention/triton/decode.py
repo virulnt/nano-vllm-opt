@@ -1,4 +1,6 @@
-"""dense 与 paged KV 的单核 Triton decode attention：每个 program 处理一个 ``(batch, q_head)``。
+"""dense 与 paged KV 的单核 Triton decode attention：grid 为 ``(batch, num_q_heads)``，每个 program
+处理一个 ``(batch, q_head)``，以 online softmax 迭代 KV 块。paged 版的 BLOCK_N 整除 BLOCK_SIZE 且按
+BLOCK_N 步进，每个 tile 落在同一物理块，一次标量查表即可，K/V 加载仍是合并访存。
 本模块不做 split-K；量化 split-K decode 由专用模块实现。"""
 import torch
 import triton
@@ -22,11 +24,6 @@ def _decode_attn_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
-    """
-    Grid: (batch_size, num_q_heads)
-    每个 program 处理一个 (batch_idx, q_head_idx) 对。
-    使用 online softmax（Milakov & Gimelshein 2018）迭代 KV blocks。
-    """
     batch_idx  = tl.program_id(0)
     q_head_idx = tl.program_id(1)
 
@@ -84,13 +81,13 @@ def triton_decode_attention(
     Triton decode attention，query length = 1，dense KV。
 
     Args:
-        q:     (batch, 1, num_q_heads, head_dim)，float16，CUDA
-        k:     (batch, seq_len, num_kv_heads, head_dim)，float16，CUDA
-        v:     (batch, seq_len, num_kv_heads, head_dim)，float16，CUDA
+        q:     (batch, 1, num_q_heads, head_dim)，fp16/bf16，CUDA
+        k:     (batch, seq_len, num_kv_heads, head_dim)，与 q 同 dtype，CUDA
+        v:     (batch, seq_len, num_kv_heads, head_dim)，与 q 同 dtype，CUDA
         scale: 注意力缩放因子，默认 head_dim ** -0.5
 
     Returns:
-        out:   (batch, 1, num_q_heads, head_dim)，float16，CUDA
+        out:   (batch, 1, num_q_heads, head_dim)，与 q 同 dtype，CUDA
     """
     assert q.shape[1] == 1, "triton_decode_attention only supports query length = 1"
     batch, _, num_q_heads, head_dim = q.shape
@@ -142,14 +139,6 @@ def _paged_decode_attn_kernel(
     BLOCK_N: tl.constexpr,      # 每次迭代的 KV token 数，需整除 BLOCK_SIZE
     HEAD_DIM: tl.constexpr,
 ):
-    """
-    Grid: (batch_size, num_q_heads)
-    与 _decode_attn_kernel 唯一区别是 K/V 地址计算：
-    token 逻辑序号经 block table 翻译到物理块。
-    BLOCK_N 整除 BLOCK_SIZE 且 block_start 按 BLOCK_N 步进
-    => 每个 tile 的 token 全部落在同一物理块，一次标量查表即可，
-    K/V 加载仍是合并访存（对比 MinivLLM 逐 token 查表的写法）。
-    """
     batch_idx  = tl.program_id(0)
     q_head_idx = tl.program_id(1)
     kv_head_idx = q_head_idx * num_kv_heads // num_q_heads

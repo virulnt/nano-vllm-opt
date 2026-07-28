@@ -1,5 +1,7 @@
 #pragma once
 
+#include <c10/cuda/CUDAException.h>
+
 #include "decode.cuh"
 #include "dispatch.h"
 #include "flash.h"
@@ -29,10 +31,11 @@ static void run_mha_decode(const ForwardParams &params, cudaStream_t stream) {
     smem_size += kBlockN * kHeadDim * 2 * sizeof(Element);  // K/V tile
 
     if (smem_size > 48 * 1024) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     }
 
     kernel<<<grid, block, smem_size, stream>>>(params);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if constexpr (Split) {
         dim3 grid_combine(params.batch, params.heads);
@@ -40,6 +43,7 @@ static void run_mha_decode(const ForwardParams &params, cudaStream_t stream) {
         smem_size = kHeadDim * params.num_splits * sizeof(float) + params.num_splits * sizeof(float);
         flash_attention_fwd_split_kv_combine_kernel<KernelTraits>
             <<<grid_combine, KernelTraits::kNThreads, smem_size, stream>>>(params);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
 

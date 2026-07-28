@@ -14,8 +14,7 @@ struct ForwardParams {
     void *__restrict__ o_ptr;
 
     // q_batch_stride 只在 dense（非 varlen）路径有意义：varlen 用 cu_seqlens_q 定位序列
-    // 起点，此时该字段保持 0。上游工作树曾把它从结构体删掉，但 api.cpp / prefill.cuh /
-    // decode.cuh 三处仍在读，源树因此无法编译；迁入本仓库时按三处调用点恢复该字段。
+    // 起点，此时该字段保持 0。
     index_t q_batch_stride;
     index_t q_head_stride;
     index_t q_row_stride;

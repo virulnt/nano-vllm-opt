@@ -7,15 +7,10 @@ import torch
 import triton
 import triton.language as tl
 
+# autotune key 的 M 分桶与 INT8 版同一策略（配置表的 BLOCK_M 上限同为 128），直接复用。
+from operators.gemm.int8.triton.kernel import M_BUCKET_CAP, m_bucket
+
 __all__ = ["fp8_gemm_triton_epilogue", "m_bucket"]
-
-# 与 operators/gemm/int8/triton/kernel.py 同一分桶策略：把 autotune key 里的 M 归到
-# 2 的幂桶，避免每个新 M 都触发一次配置扫描（约 2 秒）。
-M_BUCKET_CAP = 128
-
-
-def m_bucket(m: int) -> int:
-    return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 
 
 # 配置表只定义可选 launch 形状；数值测试不依赖某个固定配置被选中。

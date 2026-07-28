@@ -246,39 +246,35 @@ def paged_prefill_quantized_cuda(
     cu_seqlens_k: torch.Tensor,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """Fused scale-only INT8/FP8 paged prefill CUDA kernel.
+    """融合 scale-only INT8/FP8 paged prefill 的 CUDA kernel。
 
-    Directly dereferences physical block table and FP32 scale pages; it neither
-    materializes dense K/V nor substitutes another backend. One CTA computes a
-    64-row query tile for one ``q_head``: the K/V tile is dequantized into shared
-    memory once and shared by all 64 rows, and QK/PV run on ``mma.m16n8k16``
-    through the CuTe prefill template. Dequantized K/V round to the model dtype
-    before the MMA (tensor-core operand precision, same as the Triton path), so
-    this is not bit-identical to an FP32-accumulating scalar implementation.
-    Because a CTA streams a full KV tile regardless of query length, ``q_len == 1``
-    rows in a mixed batch cost several times the dedicated decode kernel. The
-    causal mask is right-aligned for cached-prefix/chunked prefill and the call is
-    graph-capturable after the extension is built.
+    直接按物理 block table 读 payload 与 FP32 缩放页，不物化 dense K/V，也不换 backend。
+    一个 CTA 负责一个 ``q_head`` 的 64 行 query tile：K/V tile 反量化进 shared memory 一次，
+    被 64 行共享，QK/PV 经 CuTe prefill 模板走 ``mma.m16n8k16``。反量化后的 K/V 先舍回模型
+    dtype 再进 MMA（tensor core 操作数精度，与 Triton 路径相同），因此与 FP32 累加的标量实现
+    不逐位一致。CTA 无论 query 多长都要扫完整 KV tile，混批里 ``q_len == 1`` 的行比专用
+    decode kernel 贵。causal mask 对 cached-prefix / chunked prefill 右对齐；extension 构建后
+    可被 CUDA graph 捕获。
 
-    Requires ``head_dim`` in {64, 128, 256}, a power-of-two page ``block_size >= 16``,
-    and 16-byte aligned ``q`` rows; anything else raises instead of falling back.
+    要求 ``head_dim`` ∈ {64, 128, 256}、页 ``block_size`` 为 ≥16 的 2 的幂、``q`` 行首 16 字节
+    对齐；不满足时报错而不回退。
 
     Args:
-        q: FP16/BF16 ``[total_q, q_heads, head_dim]`` query rows.
-        k_cache: INT8 or E4M3FN ``[blocks, block_size, kv_heads, head_dim]``.
-        v_cache: Matching V payload pages.
-        k_scales: FP32 ``k_cache.shape[:-1]`` scale pages.
-        v_scales: FP32 ``v_cache.shape[:-1]`` scale pages.
-        block_table: int32 ``[batch, max_blocks]`` physical page indices.
-        cu_seqlens_q: int32 ``[batch + 1]`` new-query prefix sums.
-        cu_seqlens_k: int32 ``[batch + 1]`` total-KV prefix sums.
-        softmax_scale: Optional attention scale; defaults to ``1/sqrt(head_dim)``.
+        q: FP16/BF16 ``[total_q, q_heads, head_dim]``。
+        k_cache: INT8 或 E4M3FN ``[blocks, block_size, kv_heads, head_dim]``。
+        v_cache: 与 ``k_cache`` 匹配的 V payload 页。
+        k_scales: FP32 ``k_cache.shape[:-1]`` 缩放页。
+        v_scales: FP32 ``v_cache.shape[:-1]`` 缩放页。
+        block_table: int32 ``[batch, max_blocks]`` 物理页号。
+        cu_seqlens_q: int32 ``[batch + 1]`` 新 query 前缀和。
+        cu_seqlens_k: int32 ``[batch + 1]`` 总 KV 前缀和。
+        softmax_scale: 默认 ``1/sqrt(head_dim)``。
 
     Returns:
-        ``[total_q, q_heads, head_dim]`` in ``q.dtype``.
+        ``[total_q, q_heads, head_dim]``，dtype 同 ``q``。
 
     Raises:
-        TypeError: K/V payload dtypes do not form a supported matching pair.
+        TypeError: K/V payload dtype 不是匹配的 INT8 或 E4M3FN。
     """
     if k_cache.dtype not in (torch.int8, torch.float8_e4m3fn) or v_cache.dtype != k_cache.dtype:
         raise TypeError("quantized CUDA paged prefill requires matching int8 or float8_e4m3fn K/V payload")
@@ -390,7 +386,7 @@ def paged_decode_quantized_cuda(
         ``[batch, num_q_heads, head_dim]``，与 ``q`` 同 dtype。
 
     Raises:
-        RuntimeError: shape/dtype 不满足 v1 冻结工作点、payload 未 16 字节对齐，或
+        RuntimeError: shape/dtype 不满足冻结工作点、payload 未 16 字节对齐，或
             CUDA 不可用/extension 编译失败。
     """
     return load_extension().paged_decode_quantized(
@@ -422,13 +418,14 @@ def paged_decode_quantized_cuda_auto(
 
     路由先使用 backend-neutral 的 ``auto_quantized_decode_num_splits``，再对 SM89/D=256
     按当前 kernel 的 residency wave 收敛 CTA 总数；两步都只依赖 host 元数据。
-    ``max_context_len`` 语义与 Triton 版一致：runner 已知的 host-side 整数，提供它才会在
+    ``max_context_len`` 语义与 Triton 版一致：runner 已知的 host-side 整数，必须不小于每条
+    ``context_lens``（split-K 按它切分区间）；提供它才会在
     长上下文启用 split-K；不提供则固定单核，避免为设备 ``context_lens`` 做 host 同步。
     ``num_splits`` 显式给出时跳过启发式，便于复现 benchmark 或强制某条路径。
 
     Raises:
         ValueError: ``num_splits > 1`` 但未提供 ``max_context_len``。
-        RuntimeError: shape/dtype 不满足 v1 冻结工作点，或 CUDA 不可用。
+        RuntimeError: shape/dtype 不满足冻结工作点，或 CUDA 不可用。
     """
     if num_splits is None:
         num_splits = (
@@ -441,7 +438,7 @@ def paged_decode_quantized_cuda_auto(
     if max_context_len is None:
         raise ValueError("split-K decode 需要调用方提供 max_context_len")
 
-    block_size = 16  # v1 冻结工作点
+    block_size = k_cache.shape[1]
     # 对齐到 block_size，保证一个 split 内的 tile 不跨两个物理页；对齐后 splits 数
     # 可能比启发式给出的更小，与 Triton 版 paged_decode_quantized_splitk 同一处理。
     kv_per_split = -(-max_context_len // num_splits // block_size) * block_size

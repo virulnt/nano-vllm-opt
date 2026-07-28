@@ -1,5 +1,5 @@
-"""带显式 split-K 路由的 scale-only INT8 paged decode attention。
-每个 ``(token, kv_head)`` 的无零点 FP32 scale 在 QK 点积后折叠，INT8 payload 仍逐元素转换为 FP32。"""
+"""带显式 split-K 路由的 scale-only INT8 / FP8 paged decode attention。
+每个 ``(token, kv_head)`` 的无零点 FP32 scale 在 QK 点积后折叠，8-bit payload 仍逐元素转换为 FP32。"""
 
 import torch
 import triton
@@ -141,9 +141,10 @@ def paged_decode_quantized(
     max_context_len: int | None = None,
     num_splits: int | None = None,
 ) -> torch.Tensor:
-    """把 per-token 缩放折叠进 QK/PV 并完成对称 INT8 paged decode。
+    """把 per-token 缩放折叠进 QK/PV 并完成 scale-only INT8 / FP8 paged decode。
 
-    ``max_context_len`` 是 runner 已知的 host-side batch 元数据。提供它时，默认
+    ``max_context_len`` 是 runner 已知的 host-side batch 元数据，必须不小于每条
+    ``context_lens``（split-K 按它切分区间）。提供它时，默认
     路由会在长上下文、CTA 数不足的 eager decode 上选择 split-K；不提供时固定
     single-kernel，避免为设备 ``context_lens`` 做 host 同步。传入
     ``num_splits`` 可强制某一路径用于可复现 benchmark 或 CUDA graph capture。
@@ -157,7 +158,7 @@ def paged_decode_quantized(
         context_lens,
     )
     if not q.is_cuda or any(tensor.device != q.device for tensor in tensors):
-        raise ValueError("paged INT8 decode 的全部输入必须位于同一 CUDA device")
+        raise ValueError("paged 量化 decode 的全部输入必须位于同一 CUDA device")
     if q.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError("q 只支持 FP16/BF16")
     if k_cache.dtype != v_cache.dtype or k_cache.dtype not in (

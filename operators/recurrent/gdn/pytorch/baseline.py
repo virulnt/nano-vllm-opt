@@ -1,8 +1,9 @@
-"""GDN Gated RMSNorm + FP8 activation quant 与 decode core 的独立 PyTorch oracle。
+"""GDN Gated RMSNorm + per-token activation quant 与 decode core 的独立 PyTorch oracle。
 
-该实现刻意不导入 CUDA backend 或现有 fused-quant helper。它复现 Qwen3.5 reference
-的舍入顺序：每个 value head 独立 RMSNorm，先回到 model dtype 与权重相乘，再以
-FP32 SiLU gate 相乘并再次舍回 model dtype；量化 scale 覆盖同一 token 的全部 value heads。
+该实现刻意不导入 CUDA backend 或 kernel helper。它复现 Qwen3.5 reference 的舍入顺序：每个
+value head 独立 RMSNorm，先回到 model dtype 与权重相乘，再以 FP32 SiLU gate 相乘并再次舍回
+model dtype；量化 scale 覆盖同一 token 的全部 value heads，量化尾段复用
+``operators.quant.pytorch`` 的 per-token oracle。
 """
 
 from __future__ import annotations
@@ -10,10 +11,25 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from operators.quant.pytorch import fp8_quant_per_token_reference, quant_per_token_reference
+
 __all__ = ["gated_rmsnorm_quantized_fp8_ref", "gated_rmsnorm_quantized_ref", "gdn_decode_core_ref"]
 
-_FP8_E4M3_MAX = 448.0
-_SYM_MAX = 127.0
+
+def _gated_rmsnorm_ref(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """返回 ``[M, H*K]`` 的 model dtype gated 输出。"""
+    if x.shape != gate.shape:
+        raise ValueError(f"x 与 gate shape 必须相同，得到 {tuple(x.shape)} 与 {tuple(gate.shape)}")
+    if x.ndim != 3:
+        raise ValueError(f"x 必须为三维 [M, H, K]，得到 {x.ndim} 维")
+    if weight.shape != (x.shape[-1],):
+        raise ValueError(f"weight 必须为 [{x.shape[-1]}]，得到 {tuple(weight.shape)}")
+
+    variance = x.float().square().mean(dim=-1, keepdim=True)
+    normalized = x.float() * torch.rsqrt(variance + eps)
+    weighted = (normalized.to(x.dtype) * weight).to(x.dtype)
+    y = (weighted.float() * F.silu(gate.float())).to(x.dtype)
+    return y.flatten(1)
 
 
 def gated_rmsnorm_quantized_fp8_ref(
@@ -35,25 +51,8 @@ def gated_rmsnorm_quantized_fp8_ref(
         ``[M]`` 的 float32 per-token scale。全零或全 NaN token 的 scale 固定为 1.0。
         NaN 不进入 absmax，但保留 payload；Inf gated 输出饱和到 +/-448。
     """
-    if x.shape != gate.shape:
-        raise ValueError(f"x 与 gate shape 必须相同，得到 {tuple(x.shape)} 与 {tuple(gate.shape)}")
-    if x.ndim != 3:
-        raise ValueError(f"x 必须为三维 [M, H, K]，得到 {x.ndim} 维")
-    if weight.shape != (x.shape[-1],):
-        raise ValueError(f"weight 必须为 [{x.shape[-1]}]，得到 {tuple(weight.shape)}")
-
-    variance = x.float().square().mean(dim=-1, keepdim=True)
-    normalized = x.float() * torch.rsqrt(variance + eps)
-    weighted = (normalized.to(x.dtype) * weight).to(x.dtype)
-    y = (weighted.float() * F.silu(gate.float())).to(x.dtype)
-
-    y_f32 = y.float()
-    absmax = torch.where(torch.isnan(y_f32), 0.0, y_f32.abs()).flatten(1).amax(dim=-1)
-    scale = torch.where(absmax == 0, torch.ones_like(absmax), absmax / _FP8_E4M3_MAX)
-    scaled = y_f32 / scale[:, None, None]
-    # E4M3 无 Inf 编码；输出溢出时按既有 FP8 producer 协议饱和，而不是依赖 Inf/Inf。
-    scaled = torch.where(torch.isinf(y_f32), y_f32.sign() * _FP8_E4M3_MAX, scaled)
-    return scaled.clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn), scale
+    q, scale = fp8_quant_per_token_reference(_gated_rmsnorm_ref(x, gate, weight, eps))
+    return q.reshape(x.shape), scale
 
 
 def gated_rmsnorm_quantized_ref(
@@ -65,8 +64,8 @@ def gated_rmsnorm_quantized_ref(
     """计算 Qwen3.5 GDN Gated RMSNorm 并量化为 per-token 对称 INT8。
 
     与 `gated_rmsnorm_quantized_fp8_ref` 共用同一套 RMSNorm/SiLU-gate 数学与舍入顺序，
-    只有量化网格与非有限值口径不同：INT8 没有可表示的 Inf/NaN，NaN 走 rint 的 NaN
-    传播规则最终 clamp 到 -127；scale = absmax==0 ? 1.0 : absmax/127。
+    只有量化网格与非有限值口径不同：NaN 不进入 absmax、payload 落到 -127；
+    scale = absmax==0 ? 1.0 : absmax/127。
 
     Args:
         x: ``[M, H, K]`` FP16/BF16 tensor，GDN recurrent readout。
@@ -78,24 +77,8 @@ def gated_rmsnorm_quantized_ref(
         ``(q, scale)``：``q`` 为 ``x.shape`` 的 ``int8``；``scale`` 为 ``[M]`` 的
         float32 per-token scale。全零 token 的 scale 固定为 1.0。
     """
-    if x.shape != gate.shape:
-        raise ValueError(f"x 与 gate shape 必须相同，得到 {tuple(x.shape)} 与 {tuple(gate.shape)}")
-    if x.ndim != 3:
-        raise ValueError(f"x 必须为三维 [M, H, K]，得到 {x.ndim} 维")
-    if weight.shape != (x.shape[-1],):
-        raise ValueError(f"weight 必须为 [{x.shape[-1]}]，得到 {tuple(weight.shape)}")
-
-    variance = x.float().square().mean(dim=-1, keepdim=True)
-    normalized = x.float() * torch.rsqrt(variance + eps)
-    weighted = (normalized.to(x.dtype) * weight).to(x.dtype)
-    y = (weighted.float() * F.silu(gate.float())).to(x.dtype)
-
-    y_f32 = y.float()
-    absmax = torch.where(torch.isnan(y_f32), 0.0, y_f32.abs()).flatten(1).amax(dim=-1)
-    scale = torch.where(absmax == 0, torch.ones_like(absmax), absmax / _SYM_MAX)
-    ratio = y_f32 / scale[:, None, None]
-    quantized = ratio.round().clamp(-_SYM_MAX, _SYM_MAX)
-    return quantized.to(torch.int8), scale
+    q, scale = quant_per_token_reference(_gated_rmsnorm_ref(x, gate, weight, eps))
+    return q.reshape(x.shape), scale
 
 
 def gdn_decode_core_ref(
@@ -114,7 +97,7 @@ def gdn_decode_core_ref(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Qwen3.5 GDN 单 token decode core 的 FP64 oracle。
 
-    每个 ``(b, hv)``、``h = hv // (HV // H)``，按阶段 2 计划 §3.2：
+    每个 ``(b, hv)``、``h = hv // (HV // H)``：
 
         q̂ = q / sqrt(Σq² + eps) · scale        k̂ = k / sqrt(Σk² + eps)
         g  = -exp(A_log[hv]) · softplus(a + dt_bias)     （softplus 阈值 20，与 PyTorch 一致）

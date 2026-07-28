@@ -17,8 +17,7 @@ namespace nano_fused_quant {
 // RMSNorm(+residual) 融合 per-token 量化：一个 block 处理一行，FP32 行数据经 shared
 // memory 周转；对齐时整体使用向量化布局。weight_offset 在 FP32 里加到每个 weight 上，
 // 供 Qwen3.5 的 1-centered RMSNorm（y = x * inv_rms * (1 + w)）复用同一 kernel；
-// IEEE754 加法下 +0.0 对任意有限值、NaN、Inf 都是恒等操作，INT8 调用方固定传 0，
-// 与模板化前逐位相同（含全零行：符号位差异不影响 absmax 或量化结果）。
+// weight_offset=0 时 IEEE754 加 +0.0 是恒等操作，普通 RMSNorm 的数值不受影响。
 template <typename scalar_t, bool kVectorized, typename QuantPolicy>
 __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ weight,
                                      const scalar_t *__restrict__ residual, scalar_t *__restrict__ residual_out,

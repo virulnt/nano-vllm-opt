@@ -1,8 +1,8 @@
 // 在显式 CUDA backend 上将 FP16/BF16 K/V 融合量化为 scale-only INT8 / FP8 E4M3FN 并 scatter 到分页 payload。
 // grid=(tokens, kv_heads)：可均分且对齐时一个 warp 处理一个 (token, kv_head)，否则 128-thread scalar 路径覆盖尾元素；scale 与 payload 共用 (slot, head)。
 // INT8 与 FP8 共用同一份 kernel 模板、线程映射与校验，只有 KVInt8Policy / KVFp8Policy 决定 scale 与 payload 转换，互不作为对方的 fallback。
-// 两路径的 payload 与 scale 按构造逐位相等（同一 absmax、同一 Policy 公式），FP8 payload 的测试按既有 ULP 契约判定；
-// score 保留归约/atomic 次序容差；slot=-1 不写，非有限向量写 scale=1、payload=0 且 score 贡献为零。
+// warp 与 scalar 两路径的 payload 与 scale 按构造逐位相等（同一 absmax、同一 Policy 公式），score 只保证浮点容差；
+// slot=-1 不写，非有限向量写 scale=1、payload=0 且 score 贡献为零。
 // 仅接受校验过的 CUDA device、dtype、shape、layout 与量化常量；不支持的配置 TORCH_CHECK 拒绝，不切换 backend。
 
 #include "kv_quant_policy.cuh"
@@ -36,8 +36,8 @@ static_assert(sizeof(KVInt8Policy::payload_t) == 1 && sizeof(KVFp8Policy::payloa
 
 // warp 路径：一个满 warp 负责一个 (token, kv_head)，归约全部是 warp shuffle，因此既不需要
 // shared memory 也不需要 CTA barrier。ScoreMode::None 经 if constexpr 删除 score reduction 与 score
-// page 访问；max 重排不改变 absmax，因此 payload 与缩放页按构造与标量路径逐位相等（FP8 payload 的
-// 测试仍按既有 ULP 契约判定）；score_sum 沿用浮点容差判据——它的归约与 atomic 次序本就不是逐位契约。
+// page 访问；max 重排不改变 absmax，因此 payload 与缩放页与标量路径逐位相等；score_sum 的归约与
+// atomic 次序不是逐位契约。
 template <typename scalar_t, typename Policy, ScoreMode Mode>
 __global__ void store_quantized_warp_kernel(const scalar_t *__restrict__ key, const scalar_t *__restrict__ value,
                                             const int32_t *__restrict__ slot_mapping,
@@ -65,17 +65,16 @@ __global__ void store_quantized_warp_kernel(const scalar_t *__restrict__ key, co
     copy_lane_vector<scalar_t>(key_local, key_row + offset, count);
     copy_lane_vector<scalar_t>(value_local, value_row + offset, count);
 
-    // 阶段 2: absmax 与 scale。fmaxf 对 NaN 是 ignore-NaN 语义，会悄悄丢弃 NaN 而只让含它的那个
-    // lane 在 clamp 后错误收敛到 qmin；先用 isfinite 把 NaN/Inf 转成 +HUGE_VALF 再进 fmaxf，使整条
-    // (token, kv_head) 向量一起判定为非有限（真实发生过的缺陷）。
+    // 阶段 2: absmax 与 scale。非有限元素经 absmax_with_nonfinite 置为 +inf，使整条
+    // (token, kv_head) 向量一起判定为非有限（fmaxf 会丢弃 NaN，见 kv_quant_policy.cuh）。
     float key_absmax = 0.0f, value_absmax = 0.0f;
 #pragma unroll
     for (int i = 0; i < kMaxPerWarpLane; ++i) {
         if (i < count) {
             const float key_value = static_cast<float>(key_local[i]);
             const float value_value = static_cast<float>(value_local[i]);
-            key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
-            value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
+            key_absmax = absmax_with_nonfinite(key_absmax, key_value);
+            value_absmax = absmax_with_nonfinite(value_absmax, value_value);
         }
     }
     key_absmax = warp_reduce(key_absmax, MaxOp{});
@@ -158,7 +157,7 @@ __global__ void store_quantized_scalar_kernel(
     const scalar_t *value_row =
         value + static_cast<int64_t>(token) * stride_vt + static_cast<int64_t>(kv_head) * stride_vh;
 
-    // 阶段 1-2: 载入并求 absmax；NaN 转 +HUGE_VALF 的理由见 warp kernel。
+    // 阶段 1-2: 载入并求 absmax；非有限判定同 warp kernel。
     float key_local[kMaxPerScalarThread], value_local[kMaxPerScalarThread];
     int local_count = 0;
     float key_absmax = 0.0f, value_absmax = 0.0f;
@@ -169,8 +168,8 @@ __global__ void store_quantized_scalar_kernel(
         key_local[local_count] = key_value;
         value_local[local_count] = value_value;
         ++local_count;
-        key_absmax = isfinite(key_value) ? fmaxf(key_absmax, fabsf(key_value)) : HUGE_VALF;
-        value_absmax = isfinite(value_value) ? fmaxf(value_absmax, fabsf(value_value)) : HUGE_VALF;
+        key_absmax = absmax_with_nonfinite(key_absmax, key_value);
+        value_absmax = absmax_with_nonfinite(value_absmax, value_value);
     }
     key_absmax = block_reduce(key_absmax, 0.0f, scratch, MaxOp{});
     value_absmax = block_reduce(value_absmax, 0.0f, scratch, MaxOp{});
@@ -365,7 +364,7 @@ void store_quantized_cuda_impl(const char *name, const char *label, at::ScalarTy
 /// \param v_scales 同 k_scales 的 shape/dtype/连续性要求。
 /// \param score_sum 可选连续 float32 (num_blocks, block_size, kv_heads) 分数表。
 /// \param qmin 逻辑量化区间下界, 必须与 Triton/PyTorch oracle 同源
-///     (myvllm.engine.kv.quant.quant_bounds)。
+///     (operators.kv.contracts.quant_bounds)。
 /// \param qmax 逻辑量化区间上界, 同上。
 /// \param score_eps 驱逐分母下限, 仅 score_sum 存在时校验并使用。
 /// \param scale_min 对称量化 scale 下限, 必须与 Triton/PyTorch oracle 一致。

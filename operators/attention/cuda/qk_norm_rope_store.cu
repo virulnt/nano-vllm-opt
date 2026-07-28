@@ -19,6 +19,7 @@
 namespace nano_attention_preprocess {
 namespace {
 
+using nano_kv_cache::absmax_with_nonfinite;
 using nano_kv_cache::atomic_add_score;
 using nano_kv_cache::block_reduce;
 using nano_kv_cache::kMaxWarps;
@@ -48,39 +49,15 @@ struct TypeTag {
     using type = T;
 };
 
-template <typename payload_t>
-__device__ __forceinline__ payload_t quantize_payload(float value, float scale, float qmin, float qmax, bool invalid);
-template <typename payload_t>
-__device__ __forceinline__ float payload_scale(float absmax, float qmax, float scale_min, bool invalid);
-
-template <>
-__device__ __forceinline__ int8_t quantize_payload<int8_t>(float value, float scale, float qmin, float qmax,
-                                                           bool invalid) {
-    return nano_kv_cache::KVInt8Policy::quantize(value, scale, qmin, qmax, invalid);
-}
-template <>
-__device__ __forceinline__ float payload_scale<int8_t>(float absmax, float qmax, float scale_min, bool invalid) {
-    return nano_kv_cache::KVInt8Policy::scale(absmax, qmax, scale_min, invalid);
-}
-
-template <>
-__device__ __forceinline__ __nv_fp8_e4m3 quantize_payload<__nv_fp8_e4m3>(float value, float scale, float qmin,
-                                                                         float qmax, bool invalid) {
-    return nano_kv_cache::KVFp8Policy::quantize(value, scale, qmin, qmax, invalid);
-}
-template <>
-__device__ __forceinline__ float payload_scale<__nv_fp8_e4m3>(float absmax, float qmax, float scale_min, bool invalid) {
-    return nano_kv_cache::KVFp8Policy::scale(absmax, qmax, scale_min, invalid);
-}
-
-/// QK decode preprocessing v1：一个 warp 负责一个 Q 或 KV head，lane 连续持有 4 个元素。
+/// QK decode preprocessing：一个 warp 负责一个 Q 或 KV head，lane 连续持有 4 个元素。
 /// 每 CTA 先把同一 token 的 FP32 cos/sin 行搬进 shared；之后所有 norm、RoPE、量化
 /// 归约均为 warp-local。两次 scalar_t 往返固定生产舍入边界，K/V 不物化中间 tensor。
-template <typename scalar_t, typename payload_t, bool HasScore, bool IsFirstLayer>
+template <typename scalar_t, typename Policy, bool HasScore, bool IsFirstLayer>
 __global__ void fused_qk_norm_rope_quant_store_kernel(
     scalar_t *__restrict__ qkv, const int64_t *__restrict__ positions, const scalar_t *__restrict__ q_weight,
     const scalar_t *__restrict__ k_weight, float eps, const float *__restrict__ cos_sin_cache,
-    const int32_t *__restrict__ slots, payload_t *__restrict__ k_cache, payload_t *__restrict__ v_cache,
+    const int32_t *__restrict__ slots, typename Policy::payload_t *__restrict__ k_cache,
+    typename Policy::payload_t *__restrict__ v_cache,
     float *__restrict__ k_scales, float *__restrict__ v_scales, float *__restrict__ score_sum, float qmin, float qmax,
     float scale_min, float score_eps) {
     __shared__ float cos_sin[kHeadDim];         // (head_dim,) = (cos[64], sin[64])
@@ -177,8 +154,8 @@ __global__ void fused_qk_norm_rope_quant_store_kernel(
         k_values[i] = static_cast<scalar_t>(rotated);
         const float key = static_cast<float>(k_values[i]);
         const float value = static_cast<float>(v_values[i]);
-        k_absmax = isfinite(key) ? fmaxf(k_absmax, fabsf(key)) : HUGE_VALF;
-        v_absmax = isfinite(value) ? fmaxf(v_absmax, fabsf(value)) : HUGE_VALF;
+        k_absmax = absmax_with_nonfinite(k_absmax, key);
+        v_absmax = absmax_with_nonfinite(v_absmax, value);
     }
 
     // 阶段 3KV: K/V 独立归约 scale；任一侧 nonfinite 只清零该侧，不互相污染。
@@ -186,8 +163,8 @@ __global__ void fused_qk_norm_rope_quant_store_kernel(
     v_absmax = warp_reduce(v_absmax, MaxOp{});
     const bool k_invalid = !isfinite(k_absmax);
     const bool v_invalid = !isfinite(v_absmax);
-    const float k_scale = payload_scale<payload_t>(k_absmax, qmax, scale_min, k_invalid);
-    const float v_scale = payload_scale<payload_t>(v_absmax, qmax, scale_min, v_invalid);
+    const float k_scale = Policy::scale(k_absmax, qmax, scale_min, k_invalid);
+    const float v_scale = Policy::scale(v_absmax, qmax, scale_min, v_invalid);
 
     // 阶段 4KV: score 消费量化前、第二次舍回后的 K 与原始 V；无效任一侧贡献 0。
     if constexpr (HasScore) {
@@ -221,9 +198,9 @@ __global__ void fused_qk_norm_rope_quant_store_kernel(
 #pragma unroll
     for (int i = 0; i < kValuesPerLane; ++i) {
         k_cache[payload_base + i] =
-            quantize_payload<payload_t>(static_cast<float>(k_values[i]), k_scale, qmin, qmax, k_invalid);
+            Policy::quantize(static_cast<float>(k_values[i]), k_scale, qmin, qmax, k_invalid);
         v_cache[payload_base + i] =
-            quantize_payload<payload_t>(static_cast<float>(v_values[i]), v_scale, qmin, qmax, v_invalid);
+            Policy::quantize(static_cast<float>(v_values[i]), v_scale, qmin, qmax, v_invalid);
     }
     if (lane == 0) {
         const int64_t scale_index = static_cast<int64_t>(slot) * kNumKvHeads + kv_head;
@@ -258,7 +235,7 @@ at::Tensor fused_qk_norm_rope_quant_store_cuda(at::Tensor &qkv, const at::Tensor
     TORCH_CHECK(qkv.is_cuda(), "qkv 必须在 CUDA 上");
     const at::cuda::CUDAGuard guard(qkv.device());
     const auto *properties = at::cuda::getDeviceProperties(qkv.get_device());
-    TORCH_CHECK(properties->major == 8 && properties->minor == 9, "fused QK preprocess v1 只支持 sm_89，当前 sm_",
+    TORCH_CHECK(properties->major == 8 && properties->minor == 9, "fused QK preprocess 只支持 sm_89，当前 sm_",
                 properties->major, properties->minor);
     TORCH_CHECK(qkv.scalar_type() == at::kHalf || qkv.scalar_type() == at::kBFloat16, "qkv 必须为 FP16 或 BF16");
     TORCH_CHECK(qkv.dim() == 2 && qkv.size(1) == kQkvWidth && qkv.is_contiguous(), "qkv 必须为连续 [M,6144]");
@@ -322,12 +299,13 @@ at::Tensor fused_qk_norm_rope_quant_store_cuda(at::Tensor &qkv, const at::Tensor
     AT_DISPATCH_SWITCH(
         qkv.scalar_type(), "fused_qk_norm_rope_quant_store_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
             auto launch = [&](auto payload_tag, auto score_tag, auto first_layer_tag) {
-                using payload_t = typename decltype(payload_tag)::type;
+                using Policy = typename decltype(payload_tag)::type;
+                using payload_t = typename Policy::payload_t;
                 constexpr bool kHasScore = decltype(score_tag)::value;
                 constexpr bool kIsFirstLayer = decltype(first_layer_tag)::value;
                 auto *k_payload = reinterpret_cast<payload_t *>(k_cache.data_ptr());
                 auto *v_payload = reinterpret_cast<payload_t *>(v_cache.data_ptr());
-                fused_qk_norm_rope_quant_store_kernel<scalar_t, payload_t, kHasScore, kIsFirstLayer>
+                fused_qk_norm_rope_quant_store_kernel<scalar_t, Policy, kHasScore, kIsFirstLayer>
                     <<<grid, kThreads, 0, stream>>>(
                         qkv.data_ptr<scalar_t>(), positions.data_ptr<int64_t>(), q_weight.data_ptr<scalar_t>(),
                         k_weight.data_ptr<scalar_t>(), static_cast<float>(eps), cos_sin_cache.data_ptr<float>(),
@@ -344,7 +322,8 @@ at::Tensor fused_qk_norm_rope_quant_store_cuda(at::Tensor &qkv, const at::Tensor
                     launch(payload_tag, std::false_type{}, std::true_type{});
                 }
             };
-            is_int8 ? launch_payload(TypeTag<int8_t>{}) : launch_payload(TypeTag<__nv_fp8_e4m3>{});
+            is_int8 ? launch_payload(TypeTag<nano_kv_cache::KVInt8Policy>{})
+                    : launch_payload(TypeTag<nano_kv_cache::KVFp8Policy>{});
         }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return query;

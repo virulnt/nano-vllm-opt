@@ -112,9 +112,8 @@ __global__ void __launch_bounds__(kThreads)
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
 
     // 阶段 1: prologue——warp0 独占 Q/K 全部 128 维做 L2 norm，其余 warp 并行写 s_v，
-    // warp1 的 lane 0 算 decay 与 beta。4 个 32 维 chunk 的部分和仍按 (sum0+sum1)+(sum2+sum3)
-    // 分组（chunk i 的 lane 分布与历史上 warp i 的完全一致，部分和逐位相同），单 warp
-    // ownership 省掉原来 s_sq 就绪所需的一次 CTA barrier。
+    // warp1 的 lane 0 算 decay 与 beta。4 个 32 维 chunk 的部分和按 (sum0+sum1)+(sum2+sum3)
+    // 分组，固定归约次序；单 warp 持有 Q/K 使 norm 不需要 CTA barrier。
     const __nv_bfloat16 *token = mixed_qkv + sequence * qkv_stride;
     if (warp == 0) {
         float q01 = 0.0f;
@@ -419,7 +418,7 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
                 "gdn_decode_core: mixed_qkv [B,C], A_log/dt_bias [HV], recurrent_state [capacity,HV,K,V], "
                 "state_slots [B]");
     TORCH_CHECK(head_dim == kHeadDim && recurrent_state.size(2) == kHeadDim && recurrent_state.size(3) == kHeadDim,
-                "gdn_decode_core v1 only supports K = V = 128, got head_dim=", head_dim,
+                "gdn_decode_core only supports K = V = 128, got head_dim=", head_dim,
                 " state=", recurrent_state.sizes());
 
     const int64_t batch = mixed_qkv.size(0);
