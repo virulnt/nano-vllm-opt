@@ -164,7 +164,8 @@ void run_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scal
 //
 // M<=512 的阈值（m32 取到 M<=64，其后 wide）来自 RTX 4070 SUPER（sm_89）冷 L2 微基准
 // （本地 data/gemm_backend_fp8_cold_tiles.json，未入库）；m16 与 m32 差距在 5% 以内，只作为
-// 显式 tile id 保留。M>512 的 shape 分档来自同卡端到端与投影微基准。换硬件或换形状族需要重测。
+// 显式 tile id 保留。M>512 的 shape 分档来自同卡端到端与投影微基准。换硬件或换形状族需要重测；
+// sm_120 已重测，另用 select_tile_sm120（见下）。
 struct TileEntry {
     const char *id;
     int max_m;  // 含；wide 用 INT_MAX 兜底
@@ -178,8 +179,8 @@ constexpr TileEntry kTileTable[] = {
     {"wide", std::numeric_limits<int>::max()},
 };
 
-/// \brief 返回 (M,N,K) 在自动分档下选中的 tile id；Python 与生产分派同源。
-const char *select_tile_for_shape(int m, int n, int k) {
+/// \brief sm_89 分档（阈值来源见上方分档说明）。
+const char *select_tile_sm89(int m, int n, int k) {
     if (m <= 512) {
         for (const auto &entry : kTileTable) {
             if (m <= entry.max_m) {
@@ -194,6 +195,38 @@ const char *select_tile_for_shape(int m, int n, int k) {
         return (k >= 8192 && m > kStreamkRasterMinM) ? "vllm_n4k_streamk" : "vllm_n4k";
     }
     return n <= 8192 ? "vllm_n8k" : "vllm_big";
+}
+
+// sm_120（RTX PRO 6000，188 SM）上同一组 Sm89 tile 的交叉点整体前移，按 Qwen3.5-27B 的 7 个投影
+// 形状、M=48–1024 冷 L2 扫描重定（scripts/sm120_gemm_bench.py tiles），M<=64 的选择与 sm_89 相同。
+// - N<=128（GDN in_proj_ba）：大 tile 的 N 方向几乎全是空转，m32 在 M<=1024 全程最快；
+// - M<=128：N<=6144 仍是 m32，N 更大时 128x128 tile 已能铺满 SM；
+// - M<=256：N<=6144 用 wide，否则 128x128；
+// - M<=512：一律 128x128（vllm_big 与 vllm_n4k 是同一实例），不再用 wide；
+// - 更大 M 与 sm_89 相同。
+const char *select_tile_sm120(int m, int n, int k) {
+    if (n <= 128 && m <= 1024) {
+        return "m32";
+    }
+    if (m <= 64) {
+        return "m32";
+    }
+    if (m <= 128) {
+        return n <= 6144 ? "m32" : "vllm_big";
+    }
+    if (m <= 256) {
+        return n <= 6144 ? "wide" : "vllm_big";
+    }
+    if (m <= 512) {
+        return "vllm_big";
+    }
+    return select_tile_sm89(m, n, k);
+}
+
+/// \brief 返回 (M,N,K) 在当前设备上自动分档选中的 tile id；Python 与生产分派同源。
+const char *select_tile_for_shape(int m, int n, int k) {
+    const cudaDeviceProp *prop = at::cuda::getCurrentDeviceProperties();
+    return prop->major == 12 ? select_tile_sm120(m, n, k) : select_tile_sm89(m, n, k);
 }
 
 /// \brief 按 tile id 展开到对应的 run_gemm 模板实例，非法 id 显式报错。

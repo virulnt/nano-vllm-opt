@@ -50,7 +50,7 @@
 <text x="742.00" y="444.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">b₂</text>
 <text x="742.00" y="492.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">纯 decode B=3</text>
 <text x="742.00" y="510.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">→ CUDA graph</text>
-<text x="70.00" y="553.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">① decode 优先：running 里的每条序列本步先拿 1 个 token（投机时 1+draft）。</text>
+<text x="70.00" y="553.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">① decode 优先：running 里的每条序列本步先拿 1 个 token。</text>
 <text x="70.00" y="581.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    can_append 不足 → KV 回收 → 在途 swap-out 够就让一步 → 否则抢占队尾（水位开时提前一步换出）。</text>
 <text x="70.00" y="609.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">② 剩余预算排 waiting：只有本步第一个 prefill 能按预算分块；它没算完就停止准入（停在 prompt 尾部的除外），</text>
 <text x="70.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    step n−1 里 B 因此不进批。后续 prefill 必须整段放下，避免碎片。</text>
@@ -250,7 +250,7 @@
 <text x="70.00" y="1624.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">空步是合法结果</text>
 <text x="320.00" y="1624.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">开头的 poll 可能正好收完最后一笔传输；队首命中 host 快照但 staging 用尽时先等最老一趟恢复落地，active 持有者满了才推迟，不退回更浅的命中。</text>
 <text x="70.00" y="1674.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">release 顺序</text>
-<text x="320.00" y="1674.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">被抢占或已结束的请求，先在 worker 侧释放 draft 和 GDN active slot，再准备下一批，免得同一个 seq_id 在同一步重新进来时用到旧 slot。</text>
+<text x="320.00" y="1674.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">被抢占或已结束的请求，先在 worker 侧释放 GDN active slot，再准备下一批，免得同一个 seq_id 在同一步重新进来时用到旧 slot。</text>
 <polyline points="48.00,1744.00 1752.00,1744.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1765.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="67.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>
@@ -261,6 +261,6 @@
 <rect x="768.00" y="1765.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
 <text x="787.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / 条件分支</text>
 <text x="48.00" y="1801.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/engine/{scheduler,model_runner,llm_engine,cudagraph}.py · myvllm/layers/embed_head.py · myvllm/engine/kv/backend.py</text>
-<text x="48.00" y="1821.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">budget、block_table、slot 都是示例值，按 block_size=16 取，彼此对得上；不含 speculative draft</text>
+<text x="48.00" y="1821.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">budget、block_table、slot 都是示例值，按 block_size=16 取，彼此对得上</text>
 <text x="48.00" y="1847.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · T = cu_seqlens_q[-1] · q_i = seq.num_scheduled_tokens</text>
 </svg>

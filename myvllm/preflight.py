@@ -1,5 +1,6 @@
 """引擎启动前的配置解析与准入检查。"""
 
+import importlib.util
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from myvllm.engine.kv.backend import FLASH_ATTN_PAGE_SIZE
 from myvllm.engine.kv.quant import (
     KVQuantMode,
     get_kv_quant_mode,
@@ -38,8 +40,8 @@ def _cuda_gdn_decode_frontend_error(config: "Config") -> str | None:
         getattr(config.hf_config, "linear_value_head_dim", None),
         getattr(config.hf_config, "linear_conv_kernel_dim", None),
     )
-    if geometry != (16, 32, 128, 128, 4):
-        return f"CUDA GDN decode frontend v1 要求 16/32/128/128/4，当前 {geometry}"
+    if geometry not in {(16, 32, 128, 128, 4), (16, 48, 128, 128, 4)}:
+        return f"CUDA GDN decode frontend v1 要求 16/32 或 16/48 heads、128/128/4，当前 {geometry}"
     if getattr(config.hf_config, "dtype", None) is not torch.bfloat16:
         return f"CUDA GDN decode frontend v1 只支持 BF16，当前 {getattr(config.hf_config, 'dtype', None)}"
     return None
@@ -146,6 +148,47 @@ def _auto_hybrid_swap_error(config: "Config") -> str | None:
     return None
 
 
+def _flash_prefill_error(config: "Config") -> str | None:
+    """返回量化 KV 的 prefill 不能走 flash-attn 的原因；可用时返回 None。"""
+    if get_kv_quant_mode(config.kvcache_dtype) not in (
+        KVQuantMode.INT8_PER_TOKEN_HEAD,
+        KVQuantMode.FP8_PER_TOKEN_HEAD,
+    ):
+        return "quantized_prefill_backend='flash_attn' 要求量化 KV（int8 / fp8_per_token_head）"
+    if config.attention_backend != "cuda":
+        return "quantized_prefill_backend='flash_attn' 要求 attention_backend='cuda'（KV 写入与 decode 仍走 CUDA）"
+    # 反量化页按 flash-attn 的 256-token 分页重排，要求 cache block 能整拼或整分 256。
+    block = config.kvcache_block_size
+    if FLASH_ATTN_PAGE_SIZE % block and block % FLASH_ATTN_PAGE_SIZE:
+        return (
+            f"quantized_prefill_backend='flash_attn' 要求 kvcache_block_size 整除 {FLASH_ATTN_PAGE_SIZE} "
+            f"或是它的倍数，实际 {block}"
+        )
+    if importlib.util.find_spec("flash_attn") is None:
+        return "quantized_prefill_backend='flash_attn' 需要安装 flash-attn"
+    return None
+
+
+def _validate_quantized_prefill_backend(config: "Config") -> None:
+    """解析 / 校验量化 KV 的 prefill 消费端；显式 flash_attn 不满足前提时报错，不回退到 native。"""
+    backend = config.quantized_prefill_backend
+    if backend not in ("auto", "native", "flash_attn"):
+        raise ValueError(f"quantized_prefill_backend 必须是 'auto'、'native' 或 'flash_attn'，实际 {backend!r}")
+    if backend == "native":
+        return
+    error = _flash_prefill_error(config)
+    if backend == "auto":
+        config.quantized_prefill_backend = "native" if error else "flash_attn"
+        logger.info(
+            "quantized_prefill_backend='auto' 解析为 %r%s",
+            config.quantized_prefill_backend,
+            f"（{error}）" if error else "",
+        )
+        return
+    if error:
+        raise (ImportError if "需要安装" in error else ValueError)(error)
+
+
 def _resolve_operator_backend(config: "Config") -> None:
     """解析 operator preset；显式子配置优先。"""
     requested = config.operator_backend
@@ -224,10 +267,36 @@ def run_preflight(
             f"quantization 必须是 None、'w8a8_int8' 或 'w8a8_fp8'（compressed-tensors 产物），实际 {config.quantization!r}"
         )
 
+    # 先从 artifact 顶层格式推导量化执行方案，再解析 operator preset：preset 里 W8A8 相关字段
+    # 只对匹配的 quantization 生效，放在推导之前会让未显式传 quantization 的 FP8/INT8 产物
+    # 全部落到 Triton 默认值。
+    config_path = os.path.join(config.model, "config.json")
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            raw_quant = json.load(handle).get("quantization_config")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        raw_quant = None
+
+    detected_plan = None
+    if isinstance(raw_quant, dict) and raw_quant.get("quant_method") == "compressed-tensors":
+        detected_plan = FORMAT_TO_EXECUTION_PLAN.get(raw_quant.get("format"))
+
+    if detected_plan is not None:
+        expected = detected_plan.value
+        if config.quantization is None:
+            config.quantization = expected
+        elif config.quantization != expected:
+            raise ValueError(
+                f"compressed-tensors {raw_quant.get('format')!r} "
+                f"必须使用 quantization={expected!r}，"
+                f"当前 {config.quantization!r}"
+            )
+
     _resolve_operator_backend(config)
 
     if config.attention_backend not in ("flash_attn", "triton", "cuda"):
         raise ValueError(f"attention_backend 必须是 'flash_attn'、'triton' 或 'cuda'，实际 {config.attention_backend!r}")
+    _validate_quantized_prefill_backend(config)
     if config.kv_eviction_recent_window < 0:
         raise ValueError("kv_eviction_recent_window 必须 >= 0")
 
@@ -287,6 +356,8 @@ def run_preflight(
         raise ValueError("hybrid_state_materialization 必须是 'step_end'、'in_kernel' 或 None")
     if config.hybrid_state_checkpoint_dtype is not None and config.hybrid_state_checkpoint_dtype not in CHECKPOINT_DTYPES:
         raise ValueError(f"hybrid_state_checkpoint_dtype 必须是 {CHECKPOINT_DTYPES} 之一或 None")
+    if config.hybrid_state_active_dtype is not None and config.hybrid_state_active_dtype not in CHECKPOINT_DTYPES:
+        raise ValueError(f"hybrid_state_active_dtype 必须是 {CHECKPOINT_DTYPES} 之一或 None")
 
     if config.hybrid_swap_chunk_bytes < 1:
         raise ValueError("hybrid_swap_chunk_bytes 必须 >= 1")
@@ -295,15 +366,6 @@ def run_preflight(
             raise TypeError("hybrid_swap_host_bytes 必须为正整数或 None")
         if config.hybrid_swap_host_bytes < 1:
             raise ValueError("hybrid_swap_host_bytes 必须为正整数或 None")
-
-    if config.speculative_method not in ("ngram", "eagle3"):
-        raise ValueError(f"speculative_method 必须是 'ngram' 或 'eagle3'，实际 {config.speculative_method!r}")
-    if config.num_speculative_tokens < 1:
-        raise ValueError("num_speculative_tokens 必须 >= 1")
-    if not config.ngram_max >= config.ngram_min >= 1:
-        raise ValueError("ngram 窗口必须满足 ngram_max >= ngram_min >= 1")
-    if config.ngram_corpus_max_entries < 1:
-        raise ValueError("ngram_corpus_max_entries 必须 >= 1")
 
     if type(config.w8a8_producer_fusion) is not bool:
         raise TypeError("w8a8_producer_fusion 必须是 bool")
@@ -319,29 +381,6 @@ def run_preflight(
         raise ValueError("w8a8_fp8_producer_backend 必须是 'triton' 或 'cuda'")
     if config.w8a8_fp8_gemm_backend not in ("scaled_mm", "triton_epilogue", "cutlass", "cuda"):
         raise ValueError("w8a8_fp8_gemm_backend 必须是 'scaled_mm'、'triton_epilogue'、'cutlass' 或 'cuda'")
-
-    # 先从 artifact 顶层格式推导量化执行方案。
-    config_path = os.path.join(config.model, "config.json")
-    try:
-        with open(config_path, encoding="utf-8") as handle:
-            raw_quant = json.load(handle).get("quantization_config")
-    except (OSError, json.JSONDecodeError, AttributeError):
-        raw_quant = None
-
-    detected_plan = None
-    if isinstance(raw_quant, dict) and raw_quant.get("quant_method") == "compressed-tensors":
-        detected_plan = FORMAT_TO_EXECUTION_PLAN.get(raw_quant.get("format"))
-
-    if detected_plan is not None:
-        expected = detected_plan.value
-        if config.quantization is None:
-            config.quantization = expected
-        elif config.quantization != expected:
-            raise ValueError(
-                f"compressed-tensors {raw_quant.get('format')!r} "
-                f"必须使用 quantization={expected!r}，"
-                f"当前 {config.quantization!r}"
-            )
 
     if config.w8a8_fp8_gemm_backend != "triton_epilogue" and config.quantization != "w8a8_fp8":
         raise ValueError("w8a8_fp8_gemm_backend 显式后端只能与 quantization='w8a8_fp8' 一起使用")
@@ -408,6 +447,10 @@ def run_preflight(
             f"（{error}）" if error else "",
         )
 
+    if config.hybrid_state_active_dtype is None:
+        config.hybrid_state_active_dtype = "int8" if is_qwen35 else "fp32"
+        logger.info("hybrid_state_active_dtype=None 解析为 %r", config.hybrid_state_active_dtype)
+
     if config.preemption_recovery == "auto":
         error = _auto_hybrid_swap_error(config)
         config.preemption_recovery = "recompute" if error else "hybrid_swap"
@@ -446,8 +489,6 @@ def run_preflight(
             unsupported.append("权重量化仅支持 compressed-tensors W8A8 INT8/FP8")
         if config.kv_eviction_min_retained_tokens is not None:
             unsupported.append("暂不支持 KV eviction")
-        if config.speculative:
-            unsupported.append("暂不支持 speculative decoding")
         if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
             unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
         if config.hybrid_state_materialization == "in_kernel":
@@ -471,6 +512,8 @@ def run_preflight(
         raise ValueError("hybrid_state_materialization='in_kernel' 仅支持 Qwen3.5 text-only")
     elif config.hybrid_state_checkpoint_dtype != "fp32":
         raise ValueError("hybrid_state_checkpoint_dtype='int8' 仅支持 Qwen3.5 text-only")
+    elif config.hybrid_state_active_dtype != "fp32":
+        raise ValueError("hybrid_state_active_dtype='int8' 仅支持 Qwen3.5 text-only")
 
     frontend_error = _cuda_gdn_decode_frontend_error(config)
     if config.gdn_decode_frontend_backend == "auto":
@@ -510,33 +553,6 @@ def run_preflight(
         config.hf_config.max_position_embeddings,
     )
 
-    if config.speculative_method == "eagle3":
-        if config.eagle3_model is None or not os.path.isdir(config.eagle3_model):
-            raise ValueError("speculative_method='eagle3' 需要有效 eagle3_model 目录")
-
-        config_path = os.path.join(
-            config.eagle3_model,
-            "config.json",
-        )
-        with open(config_path, encoding="utf-8") as handle:
-            eagle_config = json.load(handle)
-
-        for key in (
-            "hidden_size",
-            "num_attention_heads",
-            "num_key_value_heads",
-            "head_dim",
-        ):
-            target = getattr(config.hf_config, key)
-            draft = eagle_config.get(key)
-            if draft != target:
-                raise ValueError(f"EAGLE-3 checkpoint {key}={draft!r} 与目标模型 {key}={target!r} 不一致")
-
-        if config.eagle3_draft_kv_max_tokens is None:
-            config.eagle3_draft_kv_max_tokens = config.max_model_len
-        if config.eagle3_draft_kv_max_tokens < 1:
-            raise ValueError("eagle3_draft_kv_max_tokens 必须 >= 1")
-
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
         # 放在 max_model_len 截断之后：index 行宽随它变。runtime_memory 构造 manager 后用同一个
         # planned_swap_geometry 逐项核对实际分配，推导前提不成立时显式报错。
@@ -548,6 +564,7 @@ def run_preflight(
             config.kvcache_dtype,
             config.max_model_len,
             config.hybrid_swap_chunk_bytes,
+            config.hybrid_state_active_dtype,
         )
         config.hybrid_swap_max_checkpoints = auto_max_checkpoints(
             config.hybrid_swap_host_bytes,

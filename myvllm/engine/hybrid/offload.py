@@ -20,8 +20,7 @@ from myvllm.engine.hybrid.state import (
     CheckpointLayout,
     HybridStateCheckpointPool,
     HybridStatePool,
-    decode_state,
-    encode_state,
+    transcode_state,
 )
 
 
@@ -95,21 +94,14 @@ class HybridPrefixOffloadPool:
         self.device = state_pool.conv_states.device
         self.layout = CheckpointLayout.from_config(hf_config, checkpoint_dtype)
 
-        # 检查点字段的层内形状必须与 active state pool 一致，编码 / 解码才能直接对位。
-        conv_shape = (state_pool.conv_states.shape[0], *state_pool.conv_states.shape[2:])
-        recurrent_shape = (state_pool.recurrent_states.shape[0], *state_pool.recurrent_states.shape[2:])
-        fields = {name: shape for name, shape, _ in self.layout.fields}
-        conv_dtype = self.layout.fields[0][2]
-        state_field = "recurrent_states" if checkpoint_dtype == "fp32" else "recurrent_q"
-        if (
-            fields["conv_states"] != conv_shape
-            or fields[state_field] != recurrent_shape
-            or conv_dtype != state_pool.conv_states.dtype
-        ):
+        # 检查点字段的层内形状必须与 active state pool 一致，编码 / 解码才能直接对位；两边格式可以
+        # 不同（FP32 活动态 + INT8 检查点等），但卷积状态与递归状态负载的层内形状必须相同。
+        active = state_pool.layout.fields
+        host = self.layout.fields
+        if active[0][1:] != host[0][1:] or active[1][1] != host[1][1]:
             raise RuntimeError(
-                f"GDN 检查点 geometry 不一致：active pool 为 conv {conv_shape} {state_pool.conv_states.dtype} / "
-                f"recurrent {recurrent_shape}，按 hf_config 为 conv {fields['conv_states']} {conv_dtype} / "
-                f"recurrent {fields[state_field]}"
+                f"GDN 检查点 geometry 不一致：active pool 为 conv {active[0][1]} {active[0][2]} / "
+                f"recurrent {active[1][1]}，按 hf_config 为 conv {host[0][1]} {host[0][2]} / recurrent {host[1][1]}"
             )
 
         self.host_fields = self.layout.alloc(capacity, "cpu", slot_first=True, pin_memory=True)
@@ -220,12 +212,10 @@ class HybridPrefixOffloadPool:
         """快照 active state，并异步写入 host。"""
         self._assert_outside_graph_capture()
         transfer = self._begin(TransferKind.CAPTURE, host_slot, sequence_id)
-        source_slot = transfer.state_slot
-        conv_source = self.state_pool.conv_states[:, source_slot]
-        recurrent_source = self.state_pool.recurrent_states[:, source_slot]
+        source = self.state_pool.slot_fields(transfer.state_slot)
         return self._snapshot_to_host(
             transfer,
-            lambda staging: encode_state(self.checkpoint_dtype, conv_source, recurrent_source, staging),
+            lambda staging: transcode_state(self.state_pool.dtype, source, self.checkpoint_dtype, staging),
         )
 
     def start_demotion(self, host_slot: int, checkpoint_slot: int) -> HybridPrefixTransfer:
@@ -302,11 +292,11 @@ class HybridPrefixOffloadPool:
                 for field, host in zip(staging_fields, self._host_at(host_slot), strict=True):
                     field.copy_(host, non_blocking=True)
                 # 解码在 copy stream 上、完成事件之前：事件同时覆盖解码对 staging 的读取。
-                decode_state(
+                transcode_state(
                     self.checkpoint_dtype,
                     staging_fields,
-                    self.state_pool.conv_states[:, destination_slot],
-                    self.state_pool.recurrent_states[:, destination_slot],
+                    self.state_pool.dtype,
+                    self.state_pool.slot_fields(destination_slot),
                 )
                 if backfill_slot != -1:
                     for destination, field in zip(

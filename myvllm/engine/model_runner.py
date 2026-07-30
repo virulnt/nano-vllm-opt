@@ -6,9 +6,7 @@ from myvllm.config import Config
 from myvllm.engine.cudagraph import CUDAGraphManager
 from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
 from myvllm.engine.sequence import Sequence
-from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.sampler import Sampler
-from myvllm.models.eagle3 import load_eagle3_checkpoint
 from myvllm.utils.context import GDNExportMetadata, PrefillGroup, get_context, reset_context, set_context
 
 
@@ -33,16 +31,6 @@ class ModelRunner:
         self.model = model
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        self.eagle3_proposer = None
-        if config.speculative and config.speculative_method == "eagle3":
-            # `GPUWorker` 已在与目标模型相同的 dtype/device 上下文中加载权重；embed_tokens
-            # 是目标模型词嵌入的引用，不是独立权重。
-            eagle3_model = load_eagle3_checkpoint(
-                config.eagle3_model, config.hf_config, model.model.embed_tokens
-            ).eval()
-            self.eagle3_proposer = Eagle3Proposer(
-                eagle3_model, config.num_speculative_tokens, config.eagle3_draft_kv_max_tokens
-            )
         self.sampler = Sampler()
         self.last_decode_execution: str | None = None
         self.decode_execution_counts: dict[str, int] = {"eager": 0, "graph": 0}
@@ -237,8 +225,7 @@ class ModelRunner:
             # 分组键决定 attention 的读取语义：fresh 读原精度 K/V，cache-backed 读分页 cache，
             # 而 cache-backed 且本步只有 1 个 query token 的行就是混批里的 decode 序列——它们
             # 的形状满足 decode kernel 的入参约定，单独成组后可以避开 tiled paged prefill
-            # 「一个 CTA 串完整条 KV」的固定开销。投机解码下 decode 行的 q_len 是 1+draft>1，
-            # 不落进这一支，仍走 prefill kernel。
+            # 「一个 CTA 串完整条 KV」的固定开销。
             group_keys.append((fresh, not fresh and seqlen_q == 1))
             has_cached |= not fresh
             block_table_rows.append(seq.block_table)
@@ -378,20 +365,12 @@ class ModelRunner:
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         is_prefill: bool,
-        return_eagle_features: bool = False,
     ):
         if is_prefill or not self._decode_replays_graph(input_ids.size(0)):
             if not is_prefill:
                 self._record_decode_execution("eager")
-            if return_eagle_features:
-                hidden_states, fused = self.model(input_ids, positions, True)
-                return self.model.compute_logits(hidden_states), fused
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
-            assert not return_eagle_features, (
-                "EAGLE-3 特征暴露只支持 eager/prefill 路径；CUDA graph 与 W8A8 融合"
-                "路径下取到的中间态不是训练时的浮点特征分布（见 Qwen3Model.forward）"
-            )
             view = self._decode_view
             if view is None or view.padded_batch != input_ids.size(0):
                 raise RuntimeError("CUDA graph replay 需要 prepare_decode 刚写入的 decode metadata 视图")
@@ -452,7 +431,7 @@ class ModelRunner:
     @torch.inference_mode()
     def prefill_logits(self, seq: Sequence) -> torch.Tensor:
         """对单个已分配 block 的序列做一次 prefill，返回全位置 logits (len, vocab)。
-        供 eval harness 的 PPL 用；复用 run_speculative 的 logits_indices 模式。
+        供 eval harness 的 PPL 用。
 
         注意：整段一次性 prefill 是 fresh 路径（block_tables=None），attention 读
         raw FP16 K/V，**不经过 INT8 KV cache 读取**。要度量 KV 量化质量须用
@@ -486,90 +465,7 @@ class ModelRunner:
             start = end
         return torch.cat(rows, dim=0)
 
-    def verify_seq(self, seq: Sequence, seq_logits: torch.Tensor) -> list[int]:
-        # 部分 prefill 未完成：本序列不产出 token
-        if seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_prompt_tokens:
-            return []
-        d = len(seq.draft_tokens)
-        rows = seq_logits if d > 0 else seq_logits[-1:]
-        if seq.temperature == 0:
-            # 贪心验证只比较 argmax；避免把零温度送入 softmax 的除法路径。
-            return rejection_verify(seq.draft_tokens, rows, self.sampler, temperature=0)
-        temps = torch.full((rows.size(0),), seq.temperature, dtype=torch.float32, device=rows.device)
-        probs = self.sampler.probs(rows, temps)
-        return rejection_verify(seq.draft_tokens, probs, self.sampler, temperature=seq.temperature)
-
-    @torch.inference_mode()
-    def run_speculative(self, seqs: list[Sequence]) -> list[list[int]]:
-        """执行一步投机验证；静态驱逐分数由每层 KV store 直接幂等写入。
-
-        死亡序列的 draft 状态已由引擎在本步前经 ``release_sequence_states`` 回收。
-        """
-        try:
-            is_eagle3 = self.eagle3_proposer is not None
-            if is_eagle3:
-                for seq in seqs:
-                    # k=0 的 closure step 没有占位，也不会调用 proposer。
-                    if not seq.is_prefill and seq.draft_tokens:
-                        assert self.eagle3_proposer.has_state(seq.seq_id), (
-                            f"seq {seq.seq_id} 预留了 draft 槽位但没有 draft 状态，说明其 prefill 阶段漏了 advance()"
-                        )
-                        seq.fill_draft_slots(self.eagle3_proposer.propose(seq))
-
-            input_ids, positions = self.prepare_prefill(seqs)
-            logits_indices: list[int] = []
-            kept: list[int] = []
-            spans: list[tuple[int, int]] = []
-            offset = 0
-            for seq in seqs:
-                q = seq.num_scheduled_tokens
-                spans.append((offset, q))
-                if seq.is_prefill:
-                    logits_indices.append(offset + q - 1)
-                    kept.append(1)
-                else:
-                    logits_indices.extend(range(offset, offset + q))
-                    kept.append(q)
-                offset += q
-
-            context = get_context()
-            context.logits_indices = torch.tensor(logits_indices, dtype=torch.int64, device=input_ids.device)
-            if is_eagle3:
-                logits, fused = self.run_model(input_ids, positions, True, return_eagle_features=True)
-            else:
-                logits = self.run_model(input_ids, positions, True)
-            self._save_hybrid_checkpoints(seqs)
-            chunks = torch.split(logits, kept, dim=0)
-            accepted_lists = [self.verify_seq(seq, chunk) for seq, chunk in zip(seqs, chunks)]
-            if is_eagle3:
-                for seq, accepted, span in zip(seqs, accepted_lists, spans):
-                    if seq.speculation_disabled:
-                        continue
-                    span_offset, query_rows = span
-                    seq_fused = fused[span_offset : span_offset + query_rows]
-                    if seq.is_prefill:
-                        # prefill query 都是真实 token，与 verify 是否产出 next 无关。
-                        start = seq.num_cached_tokens
-                        tokens = seq.token_ids[start : start + query_rows]
-                        self.eagle3_proposer.advance(seq.seq_id, seq_fused, start, tokens)
-                    else:
-                        # EAGLE 状态只接收 rejection_verify 接受前缀；最终 stop
-                        # 截断仍由 scheduler 处理，不影响物理尾槽的幂等静态分数。
-                        n = len(accepted)
-                        tokens = [seq.last_committed_token()] + accepted[: n - 1]
-                        self.eagle3_proposer.advance(
-                            seq.seq_id,
-                            seq_fused[:n],
-                            seq.num_cached_tokens,
-                            tokens,
-                        )
-            return accepted_lists
-        finally:
-            reset_context()
-
     def release_sequence_states(self, seq_ids: list[int]) -> None:
-        """释放 finish/abort/preempt 序列拥有的 draft 与 GDN persistent state。"""
-        if self.eagle3_proposer is not None:
-            self.eagle3_proposer.release(seq_ids)
+        """释放 finish/abort/preempt 序列拥有的 GDN persistent state。"""
         if self.hybrid_state_pool is not None:
             self.hybrid_state_pool.release(seq_ids)

@@ -18,16 +18,10 @@ class SequenceStatus(Enum):
     FINISHED = auto()
 
 
-# draft 占位值。只在「已预留槽位、worker 尚未回填」的窗口内出现在 token_ids 里，
-# 取 0 而非负数是因为 token_ids 会进 embedding lookup 的下标运算路径；真正的
-# 保护是 fill_draft_slots 必须在前向之前调用，见其 docstring。
-_DRAFT_SLOT_PLACEHOLDER = 0
-
-
 class Sequence:
     """调度器持有的一条请求序列及其分页 KV 状态。
 
-    ``num_tokens`` 记录包含已暂存 draft 的逻辑总长度；``num_cached_tokens`` 和
+    ``num_tokens`` 记录逻辑总长度；``num_cached_tokens`` 和
     ``num_scheduled_tokens`` 分别表示已写入 KV cache 与本轮待执行的 token 数。
     驱逐只压缩物理块表，不改变 token 的绝对位置，因此物理寻址必须使用
     ``retained_tokens``，RoPE 与停止条件仍使用逻辑总长度。
@@ -62,17 +56,11 @@ class Sequence:
         self.num_scheduled_tokens = 0
         self.is_prefill = True
         self.block_table = []
-        self.draft_tokens: list[int] = []
         # 发生过任何驱逐后置位：哈希链前缀断裂，本序列不再注册精确前缀。
         self.eviction_dirty = False
         # 整页驱逐蒸发的 token 数（块大小整数倍）。RoPE 位置按真实序号增长，
         # 物理寻址（槽位、块数、解码上下文长度）一律由保留长度驱动。
         self.num_evicted_tokens = 0
-        # eagle3 专用：本序列是否禁止投机。前缀缓存命中会让被命中位置的融合特征
-        # 在本次前向里根本不存在，draft KV 因此缺一段历史；显式禁用该序列的投机，
-        # 而不是拿残缺历史继续投机。
-        # 由 Scheduler 在分配 block 时写入（它是 Sequence 状态的唯一写入者）。
-        self.speculation_disabled = False
         # 被抢占（换出或重算）的累计次数；Scheduler 据此统计同一请求被反复抢占。
         self.num_preemptions = 0
         # 上次被抢占时的逻辑长度；再次被抢占时长度没变，说明恢复后一个 token 都没产出。
@@ -142,77 +130,3 @@ class Sequence:
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
-
-    def stage_drafts(self, draft: list[int]) -> None:
-        """把候选 token 暂存进逻辑序列，供一次变长 decode 验证。"""
-        self.draft_tokens = list(draft)
-        self.token_ids.extend(draft)
-        self.num_tokens = len(self.token_ids)
-        if self.token_ids:
-            self.last_token = self.token_ids[-1]
-
-    def reserve_draft_slots(self, k: int) -> None:
-        """为 worker 侧生成的 draft 预留 ``k`` 个占位槽。
-
-        eagle3 的 draft 依赖上一次目标前向的融合特征和一次 GPU 前向，只能在
-        worker 侧算出来。engine 侧因此只预留长度：
-        ``postprocess_speculative`` / ``commit_verified`` / ``_truncate_on_stop``
-        全程只读 ``len(draft_tokens)``，从不读 draft 的 token 值。
-
-        与 ``stage_drafts`` 的两处刻意差异：占位值不是真实提案，所以不更新
-        ``last_token``——worker 要靠它定位「最后一个已提交 token」作为 draft
-        递推的种子；且要求调用前没有未决 draft，避免重复预留。
-
-        Args:
-            k: 本步预留槽位数，不超过 ``Config.num_speculative_tokens``；组合
-                PagedEviction 时可能因下一个 block closure 动态缩短。
-
-        Raises:
-            AssertionError: ``k < 1``，或本序列已有未提交的 draft。
-        """
-        assert k >= 1, f"预留槽位数必须 >= 1，收到 {k}"
-        assert not self.draft_tokens, f"seq {self.seq_id} 已有 {len(self.draft_tokens)} 个未提交 draft，不能重复预留"
-        self.draft_tokens = [_DRAFT_SLOT_PLACEHOLDER] * k
-        self.token_ids.extend(self.draft_tokens)
-        self.num_tokens = len(self.token_ids)
-
-    def fill_draft_slots(self, drafts: list[int]) -> None:
-        """worker 侧用真实 draft 覆盖 ``reserve_draft_slots`` 留下的占位值。
-
-        必须在目标前向构造 ``input_ids`` **之前**调用：前向直接读
-        ``token_ids``，占位值不换掉就会让目标模型验证一段全是 0 的假 draft。
-
-        Args:
-            drafts: 真实 draft token id，长度必须与预留槽位数一致。
-
-        Raises:
-            AssertionError: 长度与预留数不符。
-        """
-        n = len(self.draft_tokens)
-        assert len(drafts) == n, f"draft 数 {len(drafts)} 与预留槽位 {n} 不一致"
-        if n == 0:
-            return
-        self.token_ids[self.num_tokens - n :] = drafts
-        self.draft_tokens = list(drafts)
-
-    def last_committed_token(self) -> int:
-        """已提交（非 draft 占位）的最后一个 token，用作 draft 递推的种子。"""
-        return self.token_ids[self.num_tokens - len(self.draft_tokens) - 1]
-
-    def drop_drafts(self) -> None:
-        """撤销未执行的候选 token，恢复到提案前的逻辑长度。"""
-        if self.draft_tokens:
-            del self.token_ids[len(self.token_ids) - len(self.draft_tokens) :]
-            self.num_tokens = len(self.token_ids)
-            self.last_token = self.token_ids[-1]
-        self.draft_tokens = []
-
-    def commit_verified(self, accepted: list[int]) -> None:
-        """用验证通过的 token 替换整段暂存 draft。"""
-        # 先撤销暂存的 draft（回到验证前长度），再追加接受结果
-        pre = self.num_tokens - len(self.draft_tokens)
-        del self.token_ids[pre:]
-        self.token_ids.extend(accepted)
-        self.num_tokens = len(self.token_ids)
-        self.last_token = self.token_ids[-1]
-        self.draft_tokens = []

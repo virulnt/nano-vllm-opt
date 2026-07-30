@@ -54,9 +54,11 @@ def materialize_quantized(
     block_table: torch.Tensor,
     out_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """物化 block table 引用的量化 K/V，供物化基线 benchmark 与 oracle 对照。
+    """物化 block table 引用的量化 K/V 为紧凑的 FP16/BF16 页。
 
-    返回紧凑的 FP16/BF16 K/V 和同形连续重映射 block table；此入口不接生产 attention。
+    返回 ``[table.numel(), block, kv_heads, head_dim]`` 的 K/V（第 r 行第 j 列 block 落在
+    ``r * max_blocks + j``）和同形连续重映射 block table；``-1`` 映射物理页 0。生产上只被
+    ``quantized_prefill_backend='flash_attn'`` 的分页 prefill 使用，另作物化基线与 oracle 对照。
     """
     if out_dtype not in (torch.float16, torch.bfloat16):
         raise TypeError("materialize_quantized 输出只能是 fp16/bf16")

@@ -16,6 +16,9 @@ from operators.attention.pytorch import (
 from operators.kv.pytorch import scatter_int8_reference
 from operators.kv_scoring.pytorch import accumulate_scores
 
+# flash-attn 2 的 paged KV 要求页大小是 256 的倍数（第三方约束）。
+FLASH_ATTN_PAGE_SIZE = 256
+
 
 def store_kvcache(k, v, slot_mapping, k_cache, v_cache):
     """延迟导入 Triton KV store。"""
@@ -205,6 +208,58 @@ def paged_prefill_quantized_cuda(q, storage, metadata, softmax_scale):
         metadata.cu_seqlens_q,
         metadata.cu_seqlens_k,
         softmax_scale=softmax_scale,
+    )
+
+
+def paged_prefill_quantized_flash(q, storage, metadata, softmax_scale):
+    """prefix 命中 / 分块 prefill：8-bit 页反量化成 q.dtype 的 256-token 临时页，再走 flash-attn。
+
+    ``materialize_quantized`` 按 block table 逐行输出 ``[rows * max_blocks, block, kv_heads, dim]``，
+    每行的逻辑 block 连续排布；把列数补齐到 256-token 的整数倍后，同一段内存可以原样重解释为
+    256-token 页，新页表就是逐行递增的连续编号，不需要读回 device 上的序列长度。补齐列填 -1，
+    materialize 把它映射到物理页 0，读到的内容落在 cu_seqlens_k 之外，被 causal/长度掩掉。
+
+    反量化与原 CUDA kernel 同口径（payload × FP32 scale 舍入到模型 dtype 后进 MMA），只有
+    attention 累加次序不同，因此两条路径不逐位一致。临时页只在本次调用内存活，大小为
+    ``rows × ceil(max_blocks·block / 256) × 256 × kv_heads × dim × 2（K/V）`` 个元素。
+    """
+    from operators.kv.cuda import materialize_quantized
+
+    table = metadata.block_tables
+    block_size = storage.k_cache.size(1)
+    if FLASH_ATTN_PAGE_SIZE % block_size == 0:
+        blocks_per_page = FLASH_ATTN_PAGE_SIZE // block_size
+        pad = (-table.size(1)) % blocks_per_page
+        if pad:
+            table = torch.nn.functional.pad(table, (0, pad), value=-1)
+        page_size = FLASH_ATTN_PAGE_SIZE
+    else:
+        # block 本身是 256 的倍数时，一个 cache block 就是一个合法的 flash-attn 页。
+        page_size = block_size
+    k, v, _ = materialize_quantized(
+        storage.k_cache,
+        storage.v_cache,
+        storage.k_scale_cache,
+        storage.v_scale_cache,
+        table.contiguous(),
+        q.dtype,
+    )
+    rows = table.size(0)
+    pages_per_row = table.size(1) * block_size // page_size
+    k = k.view(rows * pages_per_row, page_size, *k.shape[2:])
+    v = v.view(rows * pages_per_row, page_size, *v.shape[2:])
+    page_table = torch.arange(rows * pages_per_row, dtype=torch.int32, device=q.device).view(rows, pages_per_row)
+    return _import_flash_attn().flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        max_seqlen_q=metadata.max_seqlen_q,
+        cu_seqlens_q=metadata.cu_seqlens_q,
+        max_seqlen_k=metadata.max_seqlen_k,
+        cu_seqlens_k=metadata.cu_seqlens_k,
+        softmax_scale=softmax_scale,
+        causal=True,
+        block_table=page_table,
     )
 
 
@@ -672,6 +727,7 @@ class QuantizedKVBackend(_GroupedPrefillBackend):
         self,
         mode: KVQuantMode,
         attention_backend: str = "triton",
+        prefill_backend: str = "native",
     ):
         if mode not in self._PAYLOAD_DTYPE:
             raise ValueError(f"QuantizedKVBackend 不支持的 KV 量化模式: {mode}")
@@ -711,6 +767,14 @@ class QuantizedKVBackend(_GroupedPrefillBackend):
         else:
             raise ValueError(f"量化 KV 消费端只支持 triton 或 cuda，收到 {attention_backend!r}")
 
+        if prefill_backend == "flash_attn":
+            if attention_backend != "cuda":
+                raise ValueError("quantized_prefill_backend='flash_attn' 只支持 attention_backend='cuda'")
+            # 只替换两条 prefill 消费端；KV 写入与 decode 仍是上面的 CUDA 实现。
+            plan = (plan[0], varlen_prefill_flash, paged_prefill_quantized_flash, plan[3])
+        elif prefill_backend != "native":
+            raise ValueError(f"quantized_prefill_backend 只支持 native 或 flash_attn，收到 {prefill_backend!r}")
+
         (
             self._store_impl,
             self._fresh_prefill_impl,
@@ -720,6 +784,7 @@ class QuantizedKVBackend(_GroupedPrefillBackend):
         self._scored_store_impl = scored_impl
         self.mode = mode
         self.attention_backend = attention_backend
+        self.prefill_backend = prefill_backend
         self.payload_dtype = self._PAYLOAD_DTYPE[mode]
 
     def preprocess_and_store(
@@ -851,11 +916,13 @@ class QuantizedKVBackend(_GroupedPrefillBackend):
 def build_kv_backend(
     kvcache_dtype: str,
     attention_backend: str = "triton",
+    quantized_prefill_backend: str = "native",
 ) -> KVCacheBackend:
-    """按 KV dtype 和 attention backend 构造执行方案。"""
+    """按 KV dtype、attention backend 与量化 KV 的 prefill 消费端构造执行方案。"""
     return _build_kv_backend(
         get_kv_quant_mode(kvcache_dtype),
         attention_backend,
+        quantized_prefill_backend,
     )
 
 
@@ -863,15 +930,18 @@ def build_kv_backend(
 def _build_kv_backend(
     mode: KVQuantMode,
     attention_backend: str,
+    quantized_prefill_backend: str,
 ) -> KVCacheBackend:
     # 实例缓存会固定构造期绑定的 backend callable。
     if mode is KVQuantMode.NONE:
+        if quantized_prefill_backend != "native":
+            raise ValueError("quantized_prefill_backend 只对量化 KV 生效，原精度 KV 必须保持 'native'")
         return Fp16KVBackend(attention_backend)
     if mode not in QuantizedKVBackend._PAYLOAD_DTYPE:
         raise AssertionError(f"未处理的 KV 量化模式: {mode}")
     if attention_backend == "flash_attn":
         raise ValueError("8-bit KV Cache 不支持 flash_attn attention backend")
-    return QuantizedKVBackend(mode, attention_backend)
+    return QuantizedKVBackend(mode, attention_backend, quantized_prefill_backend)
 
 
 _KV_BACKEND: KVCacheBackend | None = None
