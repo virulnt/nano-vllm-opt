@@ -157,6 +157,12 @@ class TableSpec:
     reference_arms: tuple[str, ...] = ()
     # decode 表（table1 / tableA_tpot）要求出现的并发档；summary 用它校验并渲染列。
     concurrencies: tuple[int, ...] = (1, 8)
+    # 压力表是否以「测量段出现抢占」为有效前提。人为压力档必须打出抢占；真实负载档
+    # （例如 ServeGen 推理负载）是否抢占本身就是结果，零抢占只提示不否决。
+    require_preemption: bool = True
+    # 压力表的测量口径：serving 为测量窗口内的服务时延；burst 为背景流量 + 定时注入的 rollout
+    # 突发，主指标是突发批从注入到全部完成的耗时（运行到全部完成，恢复成本计入）。
+    measurement: str = "serving"
 
 
 TABLES: dict[str, TableSpec] = {
@@ -269,9 +275,25 @@ def table_spec(table: str, matrix: dict | None = None) -> TableSpec:
             or any(type(c) is not int or c < 1 for c in concurrency)
             or len(set(concurrency)) != len(concurrency)):
         raise ValueError(f"{table}.concurrency 必须是无重复的正整数列表")
-    equal_arms = tuple(tuple(a for a in group if a in arms) for group in spec.capacity_equal_arms)
+    # common：同组臂钉到相同 KV，只比较恢复机制；natural：各臂用各自自然容量，功能自身的
+    # 显存成本（如 swap staging）计入结果，回答「同样资源预算下启用该功能的服务表现」。
+    policy = matrix.get("capacity_policy", "common")
+    if policy not in ("common", "natural"):
+        raise ValueError(f"{table}.capacity_policy 只能是 common 或 natural，实际 {policy!r}")
+    require_preemption = matrix.get("require_preemption", spec.require_preemption)
+    if not isinstance(require_preemption, bool):
+        raise ValueError(f"{table}.require_preemption 必须是布尔值")
+    equal_arms = () if policy == "natural" else tuple(
+        tuple(a for a in group if a in arms) for group in spec.capacity_equal_arms)
+    measurement = matrix.get("measurement", spec.measurement)
+    if measurement not in ("serving", "burst"):
+        raise ValueError(f"{table}.measurement 只能是 serving 或 burst，实际 {measurement!r}")
+    allowed = spec.allowed_diff_fields | ({"num_kvcache_blocks"} if policy == "natural" else set())
     return replace(spec, arms=tuple(arms), concurrencies=tuple(sorted(concurrency)),
-                   capacity_equal_arms=tuple(group for group in equal_arms if len(group) > 1))
+                   capacity_equal_arms=tuple(group for group in equal_arms if len(group) > 1),
+                   require_preemption=require_preemption, allowed_diff_fields=frozenset(allowed),
+                   measurement=measurement,
+                   value_key="burst_makespan_s" if measurement == "burst" else spec.value_key)
 
 
 # Table 2 的生产前缀复用对照。host 层字节预算由配置的 `engine_overrides` 给出；

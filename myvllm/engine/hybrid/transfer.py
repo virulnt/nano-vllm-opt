@@ -52,7 +52,7 @@ class HybridPrefixTransferManager:
 
     def prefix_restore_available(self) -> bool:
         """是否有 staging 和 active slot 可发起 restore。"""
-        return self.offload.free_staging() > 0 and self.states.free_slots > 0
+        return self.offload.free_staging() > 0 and self.states.can_bind
 
     def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
         """预留 active slot 并发起 restore；``backfill_slot`` 为 -1 时不回填 GPU 检查点。"""

@@ -7,8 +7,8 @@ paths:
 # Benchmark 规则
 
 - `benchmark/` 是入库的编排层：`experiments.py`（`pilot` 跑全矩阵、`render` 只读结果出表）、
-  `readme-full.json`（固定工作点）、`config.py`（各表的臂与配对键）、`orchestrator.py`、
-  `summary.py`、`mooncake_trace.py`。测量实现在本地 `tests/benchmarks/`，经 `WorkerRequest`
+  `readme-4b.json`（4B 固定工作点）、`readme-9b.json`（9B 待标定模板）、`config.py`（各表的臂与配对键）、`orchestrator.py`、
+  `summary.py`、`mooncake_trace.py`、`servegen_trace.py`（ServeGen 推理负载生成）。测量实现在本地 `tests/benchmarks/`，经 `WorkerRequest`
   子进程调用；改 worker 输出字段时同步改 `orchestrator.py` 与 `summary.py`。
 - `render` 的输出用于更新 `README.md` 与 `docs/benchmark-details.md`；这些数字只代表其批次，
   不是当前工作树的可重跑结果。

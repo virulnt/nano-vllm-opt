@@ -223,10 +223,29 @@ const char *select_tile_sm120(int m, int n, int k) {
     return select_tile_sm89(m, n, k);
 }
 
+// 5090 上只为已测过的 Qwen3.5-9B 投影重定分档；其他 shape 与 RTX PRO 6000
+// 继续沿用现有 sm_120 分档。依据：5090 冷 L2 (256 MiB flush) 的 tile 交错复测。
+const char *select_tile_rtx5090(int m, int n, int k) {
+    if (k == 4096 && n == 8192) {
+        if (m > 64 && m <= 96) return "m32";
+        if (m > 96 && m <= 128) return "wide";
+        if (m > 256 && m <= 384) return "wide";
+    }
+    if (k == 4096 && n == 24576) {
+        if (m > 64 && m <= 96) return "m32";
+        if (m > 96 && m <= 384) return "wide";
+    }
+    return select_tile_sm120(m, n, k);
+}
+
 /// \brief 返回 (M,N,K) 在当前设备上自动分档选中的 tile id；Python 与生产分派同源。
 const char *select_tile_for_shape(int m, int n, int k) {
     const cudaDeviceProp *prop = at::cuda::getCurrentDeviceProperties();
-    return prop->major == 12 ? select_tile_sm120(m, n, k) : select_tile_sm89(m, n, k);
+    if (prop->major == 12) {
+        return std::string(prop->name) == "NVIDIA GeForce RTX 5090" ? select_tile_rtx5090(m, n, k)
+                                                                  : select_tile_sm120(m, n, k);
+    }
+    return select_tile_sm89(m, n, k);
 }
 
 /// \brief 按 tile id 展开到对应的 run_gemm 模板实例，非法 id 显式报错。

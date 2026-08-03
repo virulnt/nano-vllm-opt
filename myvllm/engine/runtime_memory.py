@@ -25,7 +25,8 @@ from myvllm.engine.hybrid.swap import (
     kv_block_transfer_bytes,
     planned_swap_geometry,
 )
-from myvllm.engine.kv.layout import bind_kv_cache_to_modules, build_kv_cache, kv_block_bytes
+from myvllm.engine.kv.backend import flash_prefill_workspace_tokens
+from myvllm.engine.kv.layout import _kv_dims, bind_kv_cache_to_modules, build_kv_cache, kv_block_bytes
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class RuntimeMemoryPlan:
     max_blocks_per_checkpoint: int
     num_kv_blocks: int
     kv_budget_bytes: int
+    prefill_workspace_reserve: int = 0
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,11 @@ def sample_memory_profile() -> MemoryProfile:
     return MemoryProfile(
         total=total, free=free, peak=stats["allocated_bytes.all.peak"], current=stats["allocated_bytes.all.current"]
     )
+
+
+def _spare_state_slots(config) -> int:
+    """每条序列在已提交槽之外需要的验证槽数：MTP 投机为 k，否则为 0。"""
+    return config.num_speculative_tokens if getattr(config, "speculative_method", None) == "mtp" else 0
 
 
 def plan_runtime_memory(
@@ -93,7 +100,8 @@ def plan_runtime_memory(
         else 0
     )
     staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
-    active_slots = config.max_num_seqs if is_hybrid_model(hf_config) else 0
+    # MTP 投机时每条序列额外持有 k 个验证槽（见 HybridStatePool），活动池按 1+k 倍规划。
+    active_slots = config.max_num_seqs * (1 + _spare_state_slots(config)) if is_hybrid_model(hf_config) else 0
     resident = (
         hybrid_state_bytes(hf_config, active_slots, config.hybrid_state_active_dtype)
         + hybrid_checkpoint_bytes(hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype)
@@ -124,11 +132,19 @@ def plan_runtime_memory(
             + hybrid_state_bytes(hf_config, 1, config.hybrid_state_active_dtype)
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
+    # 量化 KV 走 flash-attn 分页 prefill 时，每次调用把本段 8-bit 页反量化成模型 dtype 的 K/V 临时页。
+    # runner 按 flash_prefill_workspace_tokens 切段，所以峰值有界；预热只跑单行新鲜 prefill，采不到它，
+    # 不预留的话 KV 池吃满预算后，重算长上下文的分块 prefill 会在运行中 OOM。materialize 只输出
+    # fp16 / bf16，按 2 字节计。
+    workspace_reserve = 0
+    if config.quantized_prefill_backend == "flash_attn":
+        _, kv_heads, head_dim = _kv_dims(hf_config)
+        workspace_reserve = flash_prefill_workspace_tokens(config.max_model_len) * kv_heads * head_dim * 2 * 2
     profile = after_gdn or before_gdn
     budget = int(
         profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - profile.peak + profile.current
     )
-    auto_num_blocks = (budget - swap_reserve) // block_bytes
+    auto_num_blocks = (budget - swap_reserve - workspace_reserve) // block_bytes
     if config.num_kvcache_blocks == -1:
         num_blocks = auto_num_blocks
     elif config.num_kvcache_blocks <= 0:
@@ -155,6 +171,7 @@ def plan_runtime_memory(
         max_blocks,
         num_blocks,
         budget,
+        workspace_reserve,
     )
 
 
@@ -164,7 +181,13 @@ def allocate_hybrid_state_resources(
     """按规划分配 GDN 资源；KV 块数必须在随后第二次采样后推导。"""
     if not plan.gdn_active_slots:
         return None, None, None
-    state_pool = HybridStatePool(config.hf_config, plan.gdn_active_slots, device, config.hybrid_state_active_dtype)
+    state_pool = HybridStatePool(
+        config.hf_config,
+        plan.gdn_active_slots,
+        device,
+        config.hybrid_state_active_dtype,
+        spare_slots_per_sequence=_spare_state_slots(config),
+    )
     bind_hybrid_state_to_modules(model, state_pool)
     checkpoints = (
         HybridStateCheckpointPool(
@@ -211,8 +234,12 @@ def allocate_runtime_resources(
     device,
     state_resources: tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]
     | None = None,
+    extra_kv_modules: tuple = (),
 ) -> RuntimeResources:
-    """分配 KV/swap 并将唯一 resolved block 数回写给 scheduler 和 benchmark。"""
+    """分配 KV/swap 并将唯一 resolved block 数回写给 scheduler 和 benchmark。
+
+    ``extra_kv_modules`` 是主模型之外、共用同一 block table 的注意力模块（MTP draft），按顺序接续层号。
+    """
     if state_resources is None:
         state_resources = allocate_hybrid_state_resources(plan, config, model, device)
     state_pool, checkpoints, offload = state_resources
@@ -227,6 +254,8 @@ def allocate_runtime_resources(
         enable_score,
     )
     bound_layers = bind_kv_cache_to_modules(model, payload, scale_cache, score_sum)
+    for module in extra_kv_modules:
+        bound_layers = bind_kv_cache_to_modules(module, payload, scale_cache, score_sum, start_layer=bound_layers)
     if bound_layers != payload.shape[1]:
         raise RuntimeError(f"KV cache 绑定层数应为 {payload.shape[1]}，实际 {bound_layers}")
     swap = None

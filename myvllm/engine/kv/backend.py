@@ -20,6 +20,14 @@ from operators.kv_scoring.pytorch import accumulate_scores
 FLASH_ATTN_PAGE_SIZE = 256
 
 
+def flash_prefill_workspace_tokens(max_model_len: int) -> int:
+    """flash-attn 分页 prefill 单次调用的临时页上限（token）：恰好容下一条满长序列。
+
+    runner 按这个上限把分页行切段，运行时规划器按它预留显存；两处必须用同一个值。
+    """
+    return -(-max_model_len // FLASH_ATTN_PAGE_SIZE) * FLASH_ATTN_PAGE_SIZE
+
+
 def store_kvcache(k, v, slot_mapping, k_cache, v_cache):
     """延迟导入 Triton KV store。"""
     from operators.kv.triton import store_kvcache as impl
@@ -211,6 +219,31 @@ def paged_prefill_quantized_cuda(q, storage, metadata, softmax_scale):
     )
 
 
+def _flash_prefill_chunk(q, storage, chunk, softmax_scale):
+    """执行一个 `FlashPrefillChunk`：物化本段紧凑页，再对本段 query 行调用 flash-attn。"""
+    from operators.kv.cuda import materialize_quantized
+
+    k, v, _ = materialize_quantized(
+        storage.k_cache, storage.v_cache, storage.k_scale_cache, storage.v_scale_cache, chunk.block_table, q.dtype
+    )
+    # 每行已补齐到整页，所以 [num_blocks, block, ...] 可以原样重解释为 256-token 页。
+    pages = k.size(0) * k.size(1) // FLASH_ATTN_PAGE_SIZE
+    k = k.view(pages, FLASH_ATTN_PAGE_SIZE, *k.shape[2:])
+    v = v.view(pages, FLASH_ATTN_PAGE_SIZE, *v.shape[2:])
+    return _import_flash_attn().flash_attn_varlen_func(
+        q[chunk.query_start : chunk.query_end],
+        k,
+        v,
+        max_seqlen_q=chunk.max_seqlen_q,
+        cu_seqlens_q=chunk.cu_seqlens_q,
+        max_seqlen_k=chunk.max_seqlen_k,
+        cu_seqlens_k=chunk.cu_seqlens_k,
+        softmax_scale=softmax_scale,
+        causal=True,
+        block_table=chunk.page_table,
+    )
+
+
 def paged_prefill_quantized_flash(q, storage, metadata, softmax_scale):
     """prefix 命中 / 分块 prefill：8-bit 页反量化成 q.dtype 的 256-token 临时页，再走 flash-attn。
 
@@ -220,10 +253,19 @@ def paged_prefill_quantized_flash(q, storage, metadata, softmax_scale):
     materialize 把它映射到物理页 0，读到的内容落在 cu_seqlens_k 之外，被 causal/长度掩掉。
 
     反量化与原 CUDA kernel 同口径（payload × FP32 scale 舍入到模型 dtype 后进 MMA），只有
-    attention 累加次序不同，因此两条路径不逐位一致。临时页只在本次调用内存活，大小为
-    ``rows × ceil(max_blocks·block / 256) × 256 × kv_heads × dim × 2（K/V）`` 个元素。
+    attention 累加次序不同，因此两条路径不逐位一致。
+
+    runner 给出 ``flash_chunks`` 时按段执行：每段各行只物化自己的页，临时页不超过
+    `flash_prefill_workspace_tokens`，运行时规划器为它预留了显存。没有分段的调用方（投机验证
+    的 CUDA graph 需要静态形状）走下面的补齐布局：临时页为
+    ``rows × ceil(max_blocks·block / 256) × 256 × kv_heads × dim × 2（K/V）`` 个元素，随批内最长行
+    与行数一起增长，不在规划器预留之内。
     """
     from operators.kv.cuda import materialize_quantized
+
+    chunks = getattr(metadata, "flash_chunks", None)
+    if chunks:
+        return torch.cat([_flash_prefill_chunk(q, storage, chunk, softmax_scale) for chunk in chunks], dim=0)
 
     table = metadata.block_tables
     block_size = storage.k_cache.size(1)

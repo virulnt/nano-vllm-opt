@@ -191,6 +191,9 @@ class Scheduler:
         # 本步进入 FINISHED / 被 abort / 被 preempt 的 seq_id；worker 侧 GDN active slot
         # 只能由这里显式驱动回收，见 ``LLMEngine.step``。
         self.dead_seq_ids: list[int] = []
+        # MTP 投机：decode 行本步验证 1 + k 个位置，k 取上一步 MTP 给出的 draft 数。
+        self.speculative = config.speculative_method == "mtp"
+        self.num_speculative_tokens = config.num_speculative_tokens
 
     def set_eviction_runner(self, runner: PagedEvictionRunner) -> None:
         """绑定 active reclaim 执行器；CRITICAL 判定仍完全由 scheduler 持有。"""
@@ -374,7 +377,8 @@ class Scheduler:
             if seq is None:
                 continue
             seq.is_prefill = False
-            seq.num_scheduled_tokens = 1
+            self._stage_drafts(seq, self.max_num_batched_tokens - num_batched_tokens)
+            seq.num_scheduled_tokens = 1 + len(seq.draft_tokens)
             self.block_manager.may_append(seq)
             num_batched_tokens += seq.num_scheduled_tokens
             scheduled_seqs.append(seq)
@@ -900,6 +904,24 @@ class Scheduler:
                 self.stats.repeat_preemptions_no_progress += 1
         seq.num_tokens_at_preemption = seq.num_tokens
 
+    def _stage_drafts(self, seq: Sequence, token_budget: int) -> None:
+        """把上一步 MTP 给出的 draft 暂存进本步验证；容量不足时缩短或放弃提案。
+
+        ``token_budget`` 包含目标模型必跑的第 1 行，因此 draft 还必须给这一行留出预算。
+        少挂 draft 只降低本步能接受的 token 数，不影响输出分布。
+        """
+        pending, seq.pending_drafts = seq.pending_drafts, []
+        if not self.speculative or not pending:
+            return
+        # 本步最多提交 len(draft) + 1 个 token，同时受生成配额和 batch token budget 约束。
+        remaining = seq.max_tokens - seq.num_completion_tokens
+        draft = pending[: max(0, min(self.num_speculative_tokens, remaining - 1, token_budget - 1))]
+        if not draft:
+            return
+        seq.stage_drafts(draft)
+        if not self.block_manager.can_append(seq):
+            seq.drop_drafts()
+
     def preempt_recompute(self, seq: Sequence) -> None:
         """释放 KV/GDN state 并把请求放回 waiting 队首重新 prefill。"""
         recompute_tokens = seq.num_cached_tokens
@@ -930,6 +952,8 @@ class Scheduler:
         """
         if self._hybrid_swap_hooks is None:
             raise RuntimeError("hybrid_swap 已启用但没有 ModelRunner transfer hooks")
+        if seq.draft_tokens:
+            raise RuntimeError("hybrid_swap 不支持带未验证 draft 的 sequence：draft 只在调度与提交之间存在")
         if not seq.block_table:
             raise RuntimeError("hybrid_swap 需要已分配的 KV block table")
         seq.begin_hybrid_swap()
@@ -1101,6 +1125,110 @@ class Scheduler:
             seq.append_token(token_id)
             self._check_finish(seq, token_id)
 
+    def prepare_speculative_postprocess(
+        self, seqs: list[Sequence], accepted_lists: list[list[int]]
+    ) -> tuple[list[list[int]], set[int]]:
+        """提交 drafted token，并为接受区间内的 GDN checkpoint 预留槽位。
+
+        该阶段位于目标前向之后、checkpoint 保存之前：此时接受长度已知，而 KV 哈希尚未发布。
+        返回截断后的 token 列表及已完成逻辑提交的序列 id；调用方必须先保存预留的状态，再调用
+        ``postprocess_speculative`` 完成哈希和 checkpoint 发布。
+        """
+        if len(seqs) != len(accepted_lists):
+            raise RuntimeError("prepare_speculative_postprocess 的行数不一致")
+        normalized: list[list[int]] = []
+        prepared: set[int] = set()
+        for seq, accepted in zip(seqs, accepted_lists, strict=True):
+            accepted = list(accepted)
+            if seq.is_prefill or not seq.draft_tokens:
+                normalized.append(accepted)
+                continue
+            if not accepted:
+                raise RuntimeError(f"seq {seq.seq_id} 的投机验证没有返回 correction/bonus token")
+            accepted = self._truncate_on_stop(seq, accepted)
+            seq.commit_verified(accepted)
+            seq.num_scheduled_tokens = len(accepted)
+            prepared.add(seq.seq_id)
+            if not seq.is_finished and self.gdn is not None:
+                victim = self.gdn.reserve_speculative(
+                    seq, len(accepted), self.block_manager.preview_block_hash_at
+                )
+                if victim is not None:
+                    self._demote_gpu_victim(victim)
+            normalized.append(accepted)
+        return normalized, prepared
+
+    def abort_speculative_checkpoint_transaction(self, seqs: list[Sequence]) -> None:
+        """在投机 checkpoint 保存失败后回收本批所有未发布的 GDN 资源。
+
+        保存发生在接受边界已确定、KV 哈希发布之前。此时继续 postprocess 会把没有对应 state
+        的身份发布出去；直接丢弃本批 pending reservation（含 prefill 的中途导出）既不会让
+        半份 checkpoint 可见，也不会泄漏目录 pin。调用方随后必须传播原始保存异常。
+        """
+        if self.gdn is not None:
+            for seq in seqs:
+                self.gdn.drop(seq)
+
+    def postprocess_speculative(
+        self,
+        seqs: list[Sequence],
+        accepted_lists: list[list[int]],
+        draft_lists: list[list[int]],
+        prepared_seq_ids: set[int] | frozenset[int] = frozenset(),
+    ) -> None:
+        """提交一步 MTP 验证：prefill 行与普通 postprocess 相同，验证行按接受前缀推进。
+
+        验证行本步写了 1 + k 行 KV，只有前 n 行（n = 接受 token 数）对应已提交前缀；其余行留作
+        下一步覆盖，不进哈希。带 draft 的行在调度时不预留 GDN 检查点（``boundary`` 返回 0）。
+        """
+        if not (len(seqs) == len(accepted_lists) == len(draft_lists)):
+            raise RuntimeError("postprocess_speculative 的行数不一致")
+        for seq, accepted, draft in zip(seqs, accepted_lists, draft_lists, strict=True):
+            if seq.seq_id in prepared_seq_ids:
+                if not seq.is_finished:
+                    self.block_manager.hash_blocks(seq)
+                    self._settle_hybrid_checkpoint(seq)
+                    seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = 0
+            elif seq.is_prefill:
+                self.block_manager.hash_blocks(seq)
+                self._settle_hybrid_checkpoint(seq)
+                seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = 0
+                if not accepted:
+                    continue
+                seq.append_token(accepted[0])
+                self._check_finish(seq, accepted[0])
+            elif not seq.draft_tokens:
+                # k=0 的验证行就是普通 decode。
+                self.block_manager.hash_blocks(seq)
+                self._settle_hybrid_checkpoint(seq)
+                seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = 0
+                seq.append_token(accepted[0])
+                self._check_finish(seq, accepted[0])
+            else:
+                self._drop_hybrid_checkpoint(seq)
+                accepted = self._truncate_on_stop(seq, accepted)
+                seq.commit_verified(accepted)
+                seq.num_scheduled_tokens = len(accepted)
+                if not seq.is_finished:
+                    self.block_manager.hash_blocks(seq)
+                    seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = 0
+            if not seq.is_finished:
+                seq.pending_drafts = list(draft)
+
+    def _truncate_on_stop(self, seq: Sequence, accepted: list[int]) -> list[int]:
+        """在接受区间内逐 token 判 EOS / max_tokens，命中即截断并结束序列。"""
+        base = seq.num_tokens - len(seq.draft_tokens) - seq.num_prompt_tokens  # 本步之前已完成的 token 数
+        result = []
+        for token in accepted:
+            result.append(token)
+            if ((not seq.ignore_eos) and token == self.eos) or base + len(result) >= seq.max_tokens:
+                self._finish(seq)
+                return result
+        return result
     def _check_finish(self, seq: Sequence, token_id: int):
         if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
             self._finish(seq)

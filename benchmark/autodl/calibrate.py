@@ -18,6 +18,11 @@ from benchmark.config import TABLES
 
 PERFORMANCE_TABLES = ("table1", "table2", "table3_pressure", "table3")
 CALIBRATION_SEED = 20260900
+# S×(输入+输出) 与 KV token 容量之比的下限。≤1 时所有并发请求同时驻留也装得下，抢占在
+# 数学上不可能（首轮 27B pilot 即此情形）；略高于 1 只在请求末尾才偶发抢占，建立不了持续压力。
+MIN_PRESSURE_OVERSUBSCRIPTION = 1.2
+# ServeGen 容量探针的负载强度：只需让各类请求形状出现，不追求压力。
+PROBE_RATE_SCALE = 0.05
 
 
 def _load(path: Path | str) -> dict:
@@ -54,7 +59,11 @@ def _table(base: dict, table: str, *, drop_blocks: bool = True) -> dict:
     return settings
 
 
-def make_probe(base: dict, pressure_batched: list[int]) -> dict:
+def _is_servegen(base: dict) -> bool:
+    return base["matrix"]["table3_pressure"]["workload"].get("traffic_pattern") == "servegen"
+
+
+def make_probe(base: dict, pressure_batched: list[int], pressure_seqs: tuple[int, ...] = (128, 256)) -> dict:
     """容量探针：每张性能表各臂一次短运行，读取 resolved 的自然 KV 块数。
 
     除时长外保留一切影响容量的参数（S、max_len、步预算、快照槽、host/staging、swap
@@ -73,11 +82,23 @@ def make_probe(base: dict, pressure_batched: list[int]) -> dict:
     doc["matrix"]["table2"] = t2
 
     t3p = _table(base, "table3_pressure")
-    t3p["workload"].update({"output_tokens": 16, "warmup_duration_s": 5.0,
-                            "measurement_duration_s": 10.0, "drain_timeout_s": 300.0,
-                            "max_num_batched_tokens": pressure_batched[0]})
-    t3p["scenarios"] = {f"batched_{b}": {"offered_rate_req_s": 0.5, "max_num_batched_tokens": b}
-                        for b in pressure_batched}
+    if t3p["workload"].get("traffic_pattern") == "rollout":
+        # rollout 档只读各臂自然容量：30 s 即收尾。
+        t3p["workload"].update({"session_time_limit_s": 30.0})
+        t3p["scenarios"] = {"probe": {}}
+    elif _is_servegen(base):
+        # ServeGen 档按 S 候选各探一次：GDN 活动态按 S 分配，S 直接改变自然 KV 容量。
+        # 输出截到 16 只为让探针快速 drain；max_model_len 不变，所以不影响容量读数。
+        t3p["workload"].update({"servegen_output_cap": 16, "warmup_duration_s": 5.0,
+                                "measurement_duration_s": 20.0, "drain_timeout_s": 300.0})
+        t3p["scenarios"] = {f"s{s}": {"max_num_seqs": s, "servegen_rate_scale": PROBE_RATE_SCALE}
+                            for s in pressure_seqs}
+    else:
+        t3p["workload"].update({"output_tokens": 16, "warmup_duration_s": 5.0,
+                                "measurement_duration_s": 10.0, "drain_timeout_s": 300.0,
+                                "max_num_batched_tokens": pressure_batched[0]})
+        t3p["scenarios"] = {f"batched_{b}": {"offered_rate_req_s": 0.5, "max_num_batched_tokens": b}
+                            for b in pressure_batched}
     doc["matrix"]["table3_pressure"] = t3p
 
     doc["matrix"]["table3"] = _table(base, "table3")
@@ -94,6 +115,9 @@ def extract_capacity(batch: Path, base: dict) -> dict:
         found.setdefault(table, {}).setdefault(scenario, {})[cell["arm"]] = {
             "status": cell.get("status"), "num_kvcache_blocks": blocks,
             "error": cell.get("error") or None}
+    table3 = _table3_raw_capacity(batch, found.get("table3", {}).get("", {}))
+    if table3:
+        found["table3"] = {"": table3}
     report: dict[str, Any] = {"batch": str(batch), "tables": {}, "errors": []}
     for table, scenarios in found.items():
         for scenario, arms in scenarios.items():
@@ -109,6 +133,30 @@ def extract_capacity(batch: Path, base: dict) -> dict:
         if not any(key.split("/")[0] == table for key in report["tables"]):
             report["errors"].append(f"{table} 没有探针结果")
     return report
+
+
+# table3 一组里 recompute 与 hybrid_swap 各建一次引擎；主表臂 → 原始 harness 档。
+_TABLE3_RAW_ARMS = {"no_preempt": ("recompute", "A"), "recompute": ("recompute", "B"),
+                    "hybrid_swap": ("hybrid_swap", "D")}
+# 探针不钉 KV，两次引擎构建的自然容量本来就不同，组校验必然报这一条；它正是要读的量。
+_UNPINNED_TABLE3_ERROR = "的实际 KV blocks 不一致"
+
+
+def _table3_raw_capacity(batch: Path, pilot_arms: dict[str, dict]) -> dict[str, dict]:
+    """table3 的自然容量从 worker 原始结果读：组校验失败时落盘 cell 不带 resolved 容量。"""
+    arms = {}
+    for arm, (recovery, harness_arm) in _TABLE3_RAW_ARMS.items():
+        raw_path = batch / "workdir" / "pilot" / "table3" / "g0" / recovery / "result.json"
+        if not raw_path.is_file():
+            continue
+        raw = next((cell for cell in _load(raw_path).get("cells", ()) if cell.get("arm") == harness_arm), None)
+        if raw is None:
+            continue
+        pilot_error = (pilot_arms.get(arm) or {}).get("error") or ""
+        error = None if _UNPINNED_TABLE3_ERROR in pilot_error else (pilot_error or None)
+        status = raw.get("status") if error is None else "error"
+        arms[arm] = {"status": status, "num_kvcache_blocks": raw.get("kv_blocks"), "error": error}
+    return arms
 
 
 def _pin(capacity: dict, key: str) -> int:
@@ -130,10 +178,35 @@ def make_stretch(base: dict, capacity: dict, stretches: list[float], window_s: f
     return doc
 
 
+def pressure_oversubscription(max_num_seqs: int, prompt_tokens: int, output_tokens: int,
+                              num_kvcache_blocks: int, block_size: int) -> float:
+    """全部并发请求跑满时的 KV 需求与容量之比；只有 >1 才可能出现 KV 抢占。"""
+    return max_num_seqs * (prompt_tokens + output_tokens) / (num_kvcache_blocks * block_size)
+
+
+def make_servegen_pilot(base: dict, rate_scales: list[float], max_num_seqs: int,
+                        warmup_s: float, measurement_s: float) -> dict:
+    """ServeGen 基线 pilot：只跑 recompute 一臂，按候选 rate_scale 各跑一次，用自然容量。
+
+    选点看队列是否持续增长、完成是否跟得上、延迟是否可接受；抢占只报告，不作为条件。
+    """
+    doc = _base(base, "readme-27b-calib-servegen", f"ServeGen 基线 pilot（S={max_num_seqs}）")
+    t3p = _table(base, "table3_pressure")
+    t3p["arms"] = ["recompute"]
+    t3p.pop("engine_overrides_by_arm", None)
+    t3p["workload"].update({"max_num_seqs": max_num_seqs, "warmup_duration_s": warmup_s,
+                            "measurement_duration_s": measurement_s})
+    t3p["scenarios"] = {f"scale_{r:g}": {"servegen_rate_scale": float(r)} for r in rate_scales}
+    doc["matrix"]["table3_pressure"] = t3p
+    return doc
+
+
 def make_pressure(base: dict, capacity: dict, batched: int, rates: list[float],
                   prompt_tokens: int | None, output_tokens: int | None,
                   warmup_s: float, measurement_s: float) -> dict:
     """压力 pilot：recompute、水位关闭单臂，按候选到达率各跑一次，钉到压力表共同容量。"""
+    if _is_servegen(base):
+        raise SystemExit("ServeGen 负载用 make-servegen-pilot，不钉共同容量")
     doc = _base(base, "readme-27b-calib-pressure", f"压力档 pilot（步预算 {batched}）")
     t3p = _table(base, "table3_pressure", drop_blocks=False)
     t3p["arms"] = ["recompute"]
@@ -148,6 +221,15 @@ def make_pressure(base: dict, capacity: dict, batched: int, rates: list[float],
         workload["output_tokens"] = output_tokens
     if workload["prompt_tokens"] + workload["output_tokens"] > workload["max_model_len"]:
         raise SystemExit("prompt+output 超过 max_model_len；改输入长度时要同步 max_model_len 并重测容量")
+    ratio = pressure_oversubscription(
+        workload["max_num_seqs"], workload["prompt_tokens"], workload["output_tokens"],
+        t3p["engine_overrides"]["num_kvcache_blocks"],
+        base["metadata"]["execution_stack"]["kvcache_block_size"])
+    if ratio < MIN_PRESSURE_OVERSUBSCRIPTION:
+        raise SystemExit(
+            f"S×(输入+输出) 只有 KV 容量的 {ratio:.2f} 倍（下限 {MIN_PRESSURE_OVERSUBSCRIPTION}），"
+            "任何到达率都压不出持续抢占；改模板的 max_num_seqs 或负载长度并重测容量，"
+            "不通过降低 util 或缩小 KV 制造压力")
     t3p["scenarios"] = {f"rate_{r:g}": {"offered_rate_req_s": float(r)} for r in rates}
     doc["matrix"]["table3_pressure"] = t3p
     return doc
@@ -175,20 +257,53 @@ def stretch_report(batch: Path) -> list[dict]:
 
 
 def pressure_report(batch: Path) -> list[dict]:
-    keys = ("output_throughput_tok_s", "completed_rate_req_s", "offered_rate_req_s", "e2e_p95_s",
-            "ttft_p95_s", "itl_p99_s", "cohort_requests", "num_timed_out", "incomplete",
-            "preemptions", "repeat_preemptions", "recomputed_prefill_tokens",
-            "kv_utilization_peak", "headroom_deferrals")
+    keys = ("output_throughput_tok_s", "completed_rate_req_s", "offered_rate_req_s",
+            "servegen_rate_scale", "arrival_rate_req_s", "e2e_p95_s", "e2e_p99_s", "ttft_p50_s",
+            "ttft_p95_s", "itl_p99_s",
+            "max_itl_p99_s", "request_tpot_p50_s", "cohort_requests", "num_timed_out", "incomplete",
+            "preemptions", "cohort_preempted_requests", "repeat_preemptions",
+            "recomputed_prefill_tokens", "kv_utilization_peak", "running_requests_peak",
+            "waiting_first_quarter_mean", "waiting_last_quarter_mean", "in_system_first_quarter_mean",
+            "in_system_last_quarter_mean", "headroom_deferrals")
     rows = []
     for cell in _results(batch, "table3_pressure"):
         obs = cell.get("observation") or {}
+        resolved = cell.get("resolved_config") or {}
+        workload = cell.get("workload") or {}
+        try:
+            ratio = pressure_oversubscription(
+                resolved["max_num_seqs"], workload["prompt_tokens"], workload["output_tokens"],
+                resolved["num_kvcache_blocks"], resolved["kvcache_block_size"])
+        except (KeyError, TypeError):
+            ratio = None
         rows.append({"scenario": cell.get("scenario"), "status": cell.get("status"),
-                     "max_num_batched_tokens": (cell.get("resolved_config") or {}).get("max_num_batched_tokens"),
+                     "max_num_batched_tokens": resolved.get("max_num_batched_tokens"),
+                     "max_num_seqs": resolved.get("max_num_seqs"),
+                     "num_kvcache_blocks": resolved.get("num_kvcache_blocks"),
+                     "kv_oversubscription": ratio,
                      **{key: obs.get(key) for key in keys}})
-    return sorted(rows, key=lambda r: r.get("offered_rate_req_s") or 0)
+    return sorted(rows, key=lambda r: r.get("offered_rate_req_s") or r.get("servegen_rate_scale") or 0)
 
 
-def report(capacity: dict | None, stretch_batch: Path | None, pressure_batch: Path | None) -> dict:
+# ServeGen 基线 pilot 的可持续判据：完成跟得上到达、系统内请求数不持续增长、无超时/未完成。
+SUSTAINABLE_COMPLETION_RATIO = 0.9
+SUSTAINABLE_IN_SYSTEM_GROWTH = 1.25
+
+
+def _servegen_sustainable(row: dict) -> bool:
+    arrival, completed = row.get("arrival_rate_req_s"), row.get("completed_rate_req_s")
+    first, last = row.get("in_system_first_quarter_mean"), row.get("in_system_last_quarter_mean")
+    if row.get("status") != "ok" or row.get("num_timed_out") or row.get("incomplete"):
+        return False
+    if not arrival or completed is None or first is None or last is None:
+        return False
+    # 系统内请求数允许一个小的绝对余量：低负载下首段接近 0，纯比例会误判正常波动。
+    return (completed / arrival >= SUSTAINABLE_COMPLETION_RATIO
+            and last <= SUSTAINABLE_IN_SYSTEM_GROWTH * first + 2)
+
+
+def report(capacity: dict | None, stretch_batch: Path | None, pressure_batch: Path | None,
+           natural_pressure: bool = False) -> dict:
     """汇总建议值。只给依据，不代替判断：阈值见 docs/benchmark-27b.md 的标定步骤。"""
     out: dict[str, Any] = {"suggested": {}, "evidence": {}}
     if capacity:
@@ -198,10 +313,12 @@ def report(capacity: dict | None, stretch_batch: Path | None, pressure_batch: Pa
             "matrix.table1.engine_overrides.num_kvcache_blocks": pins.get("table1"),
             "matrix.table2.engine_overrides.num_kvcache_blocks": pins.get("table2/probe"),
             "matrix.table3.engine_overrides.num_kvcache_blocks": pins.get("table3"),
-            "matrix.table3_pressure.engine_overrides.num_kvcache_blocks（按所选步预算）": {
-                key.split("/", 1)[1]: pin for key, pin in pins.items()
-                if key.startswith("table3_pressure/")},
         })
+        # 自然容量协议下压力表不钉共同容量；各 S 候选的自然容量只作为证据留在 evidence 里。
+        if not natural_pressure:
+            out["suggested"]["matrix.table3_pressure.engine_overrides.num_kvcache_blocks（按所选步预算）"] = {
+                key.split("/", 1)[1]: pin for key, pin in pins.items()
+                if key.startswith("table3_pressure/")}
     if stretch_batch:
         rows = stretch_report(stretch_batch)
         out["evidence"]["stretch"] = rows
@@ -212,9 +329,21 @@ def report(capacity: dict | None, stretch_batch: Path | None, pressure_batch: Pa
     if pressure_batch:
         rows = pressure_report(pressure_batch)
         out["evidence"]["pressure"] = rows
+        if any(r.get("servegen_rate_scale") is not None for r in rows):
+            # ServeGen 档：只筛掉明显不可持续的点，是否抢占不参与；TTFT/TPOT 是否可接受由人判断，
+            # 所以候选连同这些指标一起列出，不是自动选点。
+            out["suggested"]["matrix.table3_pressure ServeGen 可持续候选（需人工确认延迟）"] = [
+                {key: r.get(key) for key in (
+                    "servegen_rate_scale", "max_num_seqs", "arrival_rate_req_s", "completed_rate_req_s",
+                    "in_system_first_quarter_mean", "in_system_last_quarter_mean", "ttft_p95_s",
+                    "request_tpot_p50_s", "e2e_p99_s", "cohort_preempted_requests")}
+                for r in rows if _servegen_sustainable(r)]
+            return out
+        # 测量窗内零完成说明单请求寿命长于窗口，pilot 还没进入稳态，其抢占计数不能当压力证据。
         established = [r for r in rows if r["status"] == "ok" and (r["preemptions"] or 0) > 0
+                       and (r["completed_rate_req_s"] or 0) > 0
                        and not r["num_timed_out"] and not r["incomplete"]]
-        out["suggested"]["matrix.table3_pressure 候选（已出现抢占且全部完成）"] = [
+        out["suggested"]["matrix.table3_pressure 候选（已出现抢占、窗内有完成且全部完成）"] = [
             {"offered_rate_req_s": r["offered_rate_req_s"],
              "max_num_batched_tokens": r["max_num_batched_tokens"]} for r in established]
     return out
@@ -227,6 +356,8 @@ def main(argv=None) -> int:
 
     probe = sub.add_parser("make-probe", help="生成容量探针配置")
     probe.add_argument("--pressure-batched", type=int, nargs="+", default=[1024, 2048])
+    probe.add_argument("--pressure-seqs", type=int, nargs="+", default=[128, 256],
+                       help="ServeGen 压力档的 S 候选")
     probe.add_argument("--out", required=True)
 
     cap = sub.add_parser("capacity", help="从探针批次提取自然容量与共同钉值")
@@ -249,6 +380,13 @@ def main(argv=None) -> int:
     pressure.add_argument("--measurement-s", type=float, default=180.0)
     pressure.add_argument("--out", required=True)
 
+    sgp = sub.add_parser("make-servegen-pilot", help="生成 ServeGen 基线 pilot 配置")
+    sgp.add_argument("--rate-scales", type=float, nargs="+", required=True)
+    sgp.add_argument("--max-num-seqs", type=int, default=128)
+    sgp.add_argument("--warmup-s", type=float, default=300.0)
+    sgp.add_argument("--measurement-s", type=float, default=600.0)
+    sgp.add_argument("--out", required=True)
+
     rep = sub.add_parser("report", help="汇总各 TBD 的建议值（不回填）")
     rep.add_argument("--capacity")
     rep.add_argument("--stretch-batch")
@@ -258,7 +396,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     base = _load(args.base)
     if args.command == "make-probe":
-        _write(make_probe(base, args.pressure_batched), args.out)
+        _write(make_probe(base, args.pressure_batched, tuple(args.pressure_seqs)), args.out)
     elif args.command == "capacity":
         result = extract_capacity(Path(args.batch), base)
         _write(result, args.out)
@@ -266,6 +404,9 @@ def main(argv=None) -> int:
         return 1 if result["errors"] else 0
     elif args.command == "make-stretch":
         _write(make_stretch(base, _load(args.capacity), args.stretch, args.window_s), args.out)
+    elif args.command == "make-servegen-pilot":
+        _write(make_servegen_pilot(base, args.rate_scales, args.max_num_seqs, args.warmup_s,
+                                   args.measurement_s), args.out)
     elif args.command == "make-pressure":
         _write(make_pressure(base, _load(args.capacity), args.batched, args.rates,
                              args.prompt_tokens, args.output_tokens, args.warmup_s,
@@ -273,7 +414,8 @@ def main(argv=None) -> int:
     else:
         result = report(_load(args.capacity) if args.capacity else None,
                         Path(args.stretch_batch) if args.stretch_batch else None,
-                        Path(args.pressure_batch) if args.pressure_batch else None)
+                        Path(args.pressure_batch) if args.pressure_batch else None,
+                        natural_pressure=base["matrix"]["table3_pressure"].get("capacity_policy") == "natural")
         text = json.dumps(result, ensure_ascii=False, indent=2)
         if args.out:
             Path(args.out).write_text(text + "\n", encoding="utf-8")

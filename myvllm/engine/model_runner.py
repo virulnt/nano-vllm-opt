@@ -1,13 +1,28 @@
+from dataclasses import replace
 from itertools import accumulate
 
 import torch
+import torch.nn.functional as F
 
 from myvllm.config import Config
 from myvllm.engine.cudagraph import CUDAGraphManager
 from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
 from myvllm.engine.sequence import Sequence
+from myvllm.engine.speculative import batched_rejection_verify, greedy_verify_tokens
 from myvllm.layers.sampler import Sampler
-from myvllm.utils.context import GDNExportMetadata, PrefillGroup, get_context, reset_context, set_context
+from myvllm.quant.mtp_draft_vocab import load_draft_vocab
+from myvllm.engine.kv.backend import FLASH_ATTN_PAGE_SIZE, flash_prefill_workspace_tokens
+from myvllm.utils.context import (
+    Context,
+    FlashPrefillChunk,
+    GDNExportMetadata,
+    GDNVerifyMetadata,
+    PrefillGroup,
+    get_context,
+    reset_context,
+    set_context,
+    use_context,
+)
 
 
 def _to_device(values, dtype: torch.dtype) -> torch.Tensor:
@@ -19,6 +34,82 @@ def _prepare_block_tables(block_tables: list[list[int]]) -> torch.Tensor:
     return _to_device([table + [-1] * (max_len - len(table)) for table in block_tables], torch.int32)
 
 
+def plan_flash_prefill_chunks(
+    block_tables: list[list[int]],
+    query_lengths: list[int],
+    key_lengths: list[int],
+    block_size: int,
+    workspace_tokens: int,
+) -> list[dict]:
+    """把一段分页 prefill 行按紧凑页布局切成若干次 flash-attn 调用（纯 host 计算）。
+
+    每行只取覆盖 ``key_lengths[r]`` 的 block，补齐到整个 256-token 页；按行顺序贪心装段，
+    段内页的 token 总数不超过 ``workspace_tokens``。单行最多 ``max_model_len`` 个 key，而上限
+    恰好容下一条满长序列，所以任何一行都能独占一段。
+
+    Returns:
+        每段一个 dict：``rows``（行区间）、``cu_q`` / ``cu_k``（段内前缀和）、``max_q`` / ``max_k``、
+        ``block_table``（各行物理 block 依次排开，补位 -1）与 ``page_table``（各行页号，补位 0）。
+
+    Raises:
+        ValueError: 某行的 key 数超过上限，或 block 表不够覆盖 key 数。
+    """
+    blocks_per_page = FLASH_ATTN_PAGE_SIZE // block_size
+    chunks: list[dict] = []
+    current: dict | None = None
+    for row, (table, seqlen_q, seqlen_k) in enumerate(zip(block_tables, query_lengths, key_lengths, strict=True)):
+        needed = -(-seqlen_k // block_size)
+        if needed > len(table):
+            raise ValueError(f"第 {row} 行 key 数 {seqlen_k} 需要 {needed} 个 block，block 表只有 {len(table)} 个")
+        pages = -(-needed // blocks_per_page)
+        if pages * FLASH_ATTN_PAGE_SIZE > workspace_tokens:
+            raise ValueError(f"第 {row} 行需要 {pages * FLASH_ATTN_PAGE_SIZE} token 的临时页，超过上限 {workspace_tokens}")
+        if current is None or current["tokens"] + pages * FLASH_ATTN_PAGE_SIZE > workspace_tokens:
+            current = {"rows": [row, row], "cu_q": [0], "cu_k": [0], "max_q": 0, "max_k": 0,
+                       "block_table": [], "row_pages": [], "tokens": 0}
+            chunks.append(current)
+        current["rows"][1] = row + 1
+        current["cu_q"].append(current["cu_q"][-1] + seqlen_q)
+        current["cu_k"].append(current["cu_k"][-1] + seqlen_k)
+        current["max_q"] = max(current["max_q"], seqlen_q)
+        current["max_k"] = max(current["max_k"], seqlen_k)
+        first_page = len(current["block_table"]) // blocks_per_page
+        current["block_table"].extend(table[:needed] + [-1] * (pages * blocks_per_page - needed))
+        current["row_pages"].append(list(range(first_page, first_page + pages)))
+        current["tokens"] += pages * FLASH_ATTN_PAGE_SIZE
+    for chunk in chunks:
+        row_pages = chunk.pop("row_pages")
+        width = max(map(len, row_pages))
+        chunk["page_table"] = [pages + [0] * (width - len(pages)) for pages in row_pages]
+        del chunk["tokens"]
+    return chunks
+
+
+def _flash_prefill_chunks(
+    block_tables: list[list[int]],
+    query_lengths: list[int],
+    key_lengths: list[int],
+    query_offsets: list[int],
+    block_size: int,
+    workspace_tokens: int,
+) -> tuple[FlashPrefillChunk, ...]:
+    """`plan_flash_prefill_chunks` 的结果搬上 device；``query_offsets`` 是各行在所属 q 里的起始行。"""
+    result = []
+    for chunk in plan_flash_prefill_chunks(block_tables, query_lengths, key_lengths, block_size, workspace_tokens):
+        first, last = chunk["rows"]
+        result.append(FlashPrefillChunk(
+            query_start=query_offsets[first],
+            query_end=query_offsets[first] + chunk["cu_q"][-1],
+            cu_seqlens_q=_to_device(chunk["cu_q"], torch.int32),
+            cu_seqlens_k=_to_device(chunk["cu_k"], torch.int32),
+            max_seqlen_q=chunk["max_q"],
+            max_seqlen_k=chunk["max_k"],
+            block_table=_to_device([chunk["block_table"]], torch.int32),
+            page_table=_to_device(chunk["page_table"], torch.int32),
+        ))
+    return tuple(result)
+
+
 class ModelRunner:
     """将 batch metadata 转为 device 输入，并执行 forward、sample 与 CUDA graph。
 
@@ -26,11 +117,32 @@ class ModelRunner:
     全局 ``Context`` 读取本轮不可变视图。设备、模型与资源生命周期由 ``GPUWorker`` 持有。
     """
 
-    def __init__(self, config: Config, model) -> None:
+    def __init__(self, config: Config, model, mtp=None) -> None:
         self.config = config
         self.model = model
+        # MTP draft 层；None 表示不投机。它与目标模型共用 embedding / lm_head 与 block table。
+        self.mtp = mtp
+        # draft 子集 lm_head：(子集权重 (n, hidden)，子集 → 整词表 id (n,))。构造期就切出来，
+        # 让这份拷贝早于 KV cache 按剩余显存定容。
+        self._draft_head: tuple[torch.Tensor, torch.Tensor] | None = None
+        if mtp is not None and config.mtp_draft_vocab is not None:
+            weight = model.lm_head.weight
+            ids = torch.tensor(
+                load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size),
+                dtype=torch.int64,
+                device=weight.device,
+            )
+            self._draft_head = (weight.index_select(0, ids).contiguous(), ids)
+        # 纯验证批的目标前向 graph；由 worker 在资源就绪后按需捕获。
+        self.spec_graphs = None
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
+        # 量化 KV 走 flash-attn 分页 prefill 时，分页行按这个 token 上限切段（见 FlashPrefillChunk）。
+        self.flash_prefill_workspace_tokens = (
+            flash_prefill_workspace_tokens(config.max_model_len)
+            if config.quantized_prefill_backend == "flash_attn"
+            else None
+        )
         self.sampler = Sampler()
         self.last_decode_execution: str | None = None
         self.decode_execution_counts: dict[str, int] = {"eager": 0, "graph": 0}
@@ -38,6 +150,8 @@ class ModelRunner:
         # Worker 在 warmup 后绑定 GDN state；warmup 必须能经过空 block table 分支。
         self.hybrid_state_pool = None
         self.hybrid_state_checkpoints = None
+        # 一次投机前向产生的逐位置物理槽；checkpoint 保存完成后立即清空，不跨 engine step 持有。
+        self._speculative_verify_slots: dict[int, tuple[int, ...]] = {}
         # decode metadata 的 persistent device 缓冲在 bind_state_resources 时按是否 hybrid 建好；
         # 当前 decode 视图由 runner 持有，prefill 时丢弃。
         self.decode_metadata: DecodeMetadataBuffers | None = None
@@ -282,10 +396,20 @@ class ModelRunner:
                         max_seqlen_k=max(key_lengths[run_start:run_end]),
                         block_tables=(None if run_fresh else block_tables[run_start:run_end].contiguous()),
                         context_lens=(_to_device(key_lengths[run_start:run_end], torch.int32) if run_decode else None),
+                        flash_chunks=(
+                            None if run_fresh or run_decode else self._flash_chunks(
+                                block_table_rows[run_start:run_end], query_lengths[run_start:run_end],
+                                key_lengths[run_start:run_end], local_cu_q[:-1])
+                        ),
                     )
                 )
                 run_start = run_end
             prefill_groups = tuple(groups)
+        flash_chunks = (
+            self._flash_chunks(block_table_rows, query_lengths, key_lengths, cu_seqlens_q_host[:-1])
+            if block_tables is not None and prefill_groups is None
+            else None
+        )
 
         state_slots = self._hybrid_state_slots(seqs)
         gdn_exports = self._gdn_export_metadata(seqs, cu_seqlens_q_host, query_lengths)
@@ -301,11 +425,20 @@ class ModelRunner:
             None,
             block_tables,
             prefill_groups=prefill_groups,
+            flash_chunks=flash_chunks,
             query_lengths=tuple(query_lengths),
             state_slots=state_slots,
             gdn_exports=gdn_exports,
         )
         return input_ids, positions
+
+    def _flash_chunks(self, block_tables, query_lengths, key_lengths, query_offsets):
+        """仅在量化 KV 走 flash-attn 分页 prefill 时切段；其他 backend 不读这个字段，返回 None。"""
+        if self.flash_prefill_workspace_tokens is None:
+            return None
+        return _flash_prefill_chunks(
+            block_tables, query_lengths, key_lengths, query_offsets, self.block_size,
+            self.flash_prefill_workspace_tokens)
 
     def _decode_replays_graph(self, batch: int) -> bool:
         return not self.enforce_eager and self.cudagraphs.can_replay(batch)
@@ -465,6 +598,307 @@ class ModelRunner:
             start = end
         return torch.cat(rows, dim=0)
 
+    # ---- MTP 投机 ----------------------------------------------------------------
+
+    def _lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """对给定行直接算整词表 logits，不经 Context 的行选择。"""
+        return F.linear(hidden, self.model.lm_head.weight)
+
+    def _draft_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
+        """draft 的贪心 token；配置了子集时只在子集上算 lm_head，再映射回整词表 id。"""
+        if self._draft_head is None:
+            return self._lm_head(hidden).argmax(dim=-1)
+        weight, ids = self._draft_head
+        return ids[F.linear(hidden, weight).argmax(dim=-1)]
+
+    def _gdn_verify_metadata(self, seqs: list[Sequence]) -> GDNVerifyMetadata | None:
+        """批首验证行的逐位置状态槽，以及批尾 prefill 行按行重新定基的 GDN Context。
+
+        调度器保证 decode（验证）行排在批首；验证行没有检查点导出点，导出点只按 prefill 子批重新编号。
+        """
+        pool = self.hybrid_state_pool
+        num_verify = 0
+        while num_verify < len(seqs) and not seqs[num_verify].is_prefill:
+            num_verify += 1
+        if any(not seq.is_prefill for seq in seqs[num_verify:]):
+            raise RuntimeError("MTP 验证行必须连续排在批首")
+        if num_verify == 0:
+            return None
+        if pool is None:
+            raise RuntimeError("MTP 验证需要已绑定的 GDN state pool")
+        verify_seqs, rest_seqs = seqs[:num_verify], seqs[num_verify:]
+        lengths = [seq.num_scheduled_tokens for seq in verify_seqs]
+        t_max = max(lengths)
+        out_slots = [pool.verify_slots(seq.seq_id)[:t_max] for seq in verify_seqs]
+        if any(len(row) < t_max for row in out_slots):
+            raise RuntimeError(f"验证行数 {t_max} 超过每序列 {1 + pool.spare_slots_per_sequence} 个状态槽")
+        rest = None
+        if rest_seqs:
+            rest_lengths = [seq.num_scheduled_tokens for seq in rest_seqs]
+            rest_cu = [0, *accumulate(rest_lengths)]
+            rest = Context(
+                is_prefill=True,
+                cu_seqlens_q=_to_device(rest_cu, torch.int32),
+                query_lengths=tuple(rest_lengths),
+                state_slots=_to_device([pool.slot_for(seq.seq_id) for seq in rest_seqs], torch.int64),
+                gdn_exports=self._gdn_export_metadata(rest_seqs, rest_cu, rest_lengths),
+            )
+        return GDNVerifyMetadata(
+            num_rows=sum(lengths),
+            state_slots=_to_device([pool.slot_for(seq.seq_id) for seq in verify_seqs], torch.int64),
+            out_slots=_to_device(out_slots, torch.int64),
+            verify_cu=_to_device([0, *accumulate(lengths)], torch.int64),
+            rest=rest,
+        )
+
+    @staticmethod
+    def _prefill_incomplete(seq: Sequence) -> bool:
+        """本步之后 prompt 仍未算完（chunked prefill 中间块）：该行不产出 token。"""
+        return seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_tokens
+
+    @staticmethod
+    def _speculative_presence_penalty(logits: torch.Tensor, seqs: list[Sequence], counts: list[int]) -> torch.Tensor:
+        """按位置施加 presence penalty：第 i 个待定位置的历史是已提交 token 加 ``drafts[:i]``。
+
+        验证时 draft 已暂存进 ``seq.token_ids``；直接复用 ``apply_presence_penalty`` 会让前面的
+        位置提前惩罚它之后才出现的 draft，改变目标分布。
+        """
+        if not any(seq.presence_penalty != 0 for seq in seqs):
+            return logits
+        adjusted = logits.float().clone()
+        offset = 0
+        for seq, count in zip(seqs, counts, strict=True):
+            if seq.presence_penalty != 0:
+                drafts = seq.draft_tokens
+                committed = set(seq.token_ids[: seq.num_tokens - len(drafts)])
+                index = torch.tensor(sorted(committed), dtype=torch.int64, device=logits.device)
+                adjusted[offset : offset + count, index] -= seq.presence_penalty
+                seen = set(committed)
+                for i in range(1, count):
+                    seen.add(drafts[i - 1])
+                    extra = [token for token in seen if token not in committed]
+                    if extra:
+                        adjusted[offset + i, extra] -= seq.presence_penalty
+            offset += count
+        return adjusted
+
+    def _verify_sampled(self, seqs: list[Sequence], logits: torch.Tensor) -> list[list[int]]:
+        """温度采样行的整批验证：与非投机同一个 ``Sampler.probs`` 构造目标分布，再拒绝采样。
+
+        ``logits`` 按序列依次排列，每条序列 ``len(draft_tokens) + 1`` 行，已施加 presence penalty。
+        """
+        counts = [len(seq.draft_tokens) + 1 for seq in seqs]
+
+        def per_row(values, dtype):
+            return _to_device([value for value, count in zip(values, counts) for _ in range(count)], dtype)
+
+        temperatures = per_row([seq.temperature for seq in seqs], torch.float32)
+        filters = ()
+        if any(seq.top_p < 1 or seq.top_k > 0 or seq.min_p > 0 for seq in seqs):
+            filters = (
+                per_row([seq.top_p for seq in seqs], torch.float32),
+                per_row([seq.top_k for seq in seqs], torch.int64),
+                per_row([seq.min_p for seq in seqs], torch.float32),
+            )
+        probs = self.sampler.probs(logits, temperatures, *filters)
+        return batched_rejection_verify([seq.draft_tokens for seq in seqs], probs, self.sampler)
+
+    @torch.inference_mode()
+    def run_speculative(self, seqs: list[Sequence]) -> tuple[list[list[int]], list[list[int]]]:
+        """执行一步 MTP 投机，返回每行的接受 token 与下一步的 draft。
+
+        1. 目标模型前向：批首验证行（1+k 个位置）逐位置写 GDN 状态槽，批尾 prefill 行照常；
+        2. 逐序列接受/拒绝，接受 n 个 token 的验证行把第 n-1 个位置的状态槽提升为已提交槽；
+        3. MTP 首遍复用本批 attention metadata，行 r 的输入是目标隐藏态 r 与其后一个 token，
+           写入 MTP 层 KV 并在「最后一个已提交位置」给出第 1 个 draft；
+        4. 其余 k-1 个 draft 以单 token decode 递推。
+
+        prefill 未完成的行没有接受 token，也没有 draft。
+        """
+        if self.mtp is None:
+            raise RuntimeError("run_speculative 需要已加载的 MTP 层")
+        if self.hybrid_state_pool is None:
+            raise RuntimeError("run_speculative 需要已绑定的 GDN state pool")
+        if self._speculative_verify_slots:
+            raise RuntimeError("上一步投机验证槽尚未完成 checkpoint 保存")
+        try:
+            graphs = self.spec_graphs
+            if graphs is not None and self.hybrid_state_pool is not None and graphs.can_replay(seqs):
+                # 纯验证批：metadata 写进持久缓冲后回放；checkpoint 等接受边界确定后在 graph 外保存。
+                hidden, context = graphs.replay(seqs, self.hybrid_state_pool)
+                rows = len(seqs) * graphs.tokens
+                input_ids, positions = graphs.input_ids[:rows], graphs.positions[:rows]
+            else:
+                input_ids, positions = self.prepare_prefill(seqs)
+                context = get_context()
+                context.gdn_verify = self._gdn_verify_metadata(seqs)
+                hidden = self.model(input_ids, positions)
+                self._save_hybrid_checkpoints(seqs)
+
+            # 每条序列需要验证的行：验证行全部，prefill 行只看末行。
+            spans, logit_rows = [], []
+            offset = 0
+            for seq in seqs:
+                rows = seq.num_scheduled_tokens
+                spans.append((offset, rows))
+                logit_rows.extend(range(offset + (0 if not seq.is_prefill else rows - 1), offset + rows))
+                offset += rows
+            counts = [1 if seq.is_prefill else seq.num_scheduled_tokens for seq in seqs]
+            # 贪心行与非投机一样，在 presence penalty 之后取 argmax。
+            logits = self._speculative_presence_penalty(
+                self._lm_head(hidden[_to_device(logit_rows, torch.int64)]), seqs, counts
+            )
+            # 贪心与采样行各自整批在 GPU 上算完、一次传回 host；逐行 ``int(argmax())`` 或
+            # ``float(p[x])`` 会为每个 draft 位置插入一次 host 同步。
+            greedy_tokens = logits.argmax(dim=-1).tolist() if any(seq.temperature == 0 for seq in seqs) else None
+            starts = [0, *accumulate(counts)]
+            # chunked prefill 中间块不能产出 token，否则会把预测值插进 prompt 中间。
+            sampled = [
+                index
+                for index, seq in enumerate(seqs)
+                if seq.temperature != 0 and not self._prefill_incomplete(seq)
+            ]
+            sampled_accepts = {}
+            if sampled:
+                rows = [row for index in sampled for row in range(starts[index], starts[index + 1])]
+                sampled_logits = logits[_to_device(rows, torch.int64)]
+                accepts = self._verify_sampled([seqs[index] for index in sampled], sampled_logits)
+                sampled_accepts = dict(zip(sampled, accepts, strict=True))
+            accepted_lists = []
+            for index, seq in enumerate(seqs):
+                if self._prefill_incomplete(seq):
+                    accepted_lists.append([])
+                elif seq.temperature == 0:
+                    assert greedy_tokens is not None
+                    accepted_lists.append(
+                        greedy_verify_tokens(seq.draft_tokens, greedy_tokens[starts[index] : starts[index + 1]])
+                    )
+                else:
+                    accepted_lists.append(sampled_accepts[index])
+
+            pool = self.hybrid_state_pool
+            for seq, accepted in zip(seqs, accepted_lists, strict=True):
+                if not seq.is_prefill and seq.draft_tokens:
+                    slots = tuple(pool.verify_slots(seq.seq_id)[: seq.num_scheduled_tokens])
+                    if len(slots) != seq.num_scheduled_tokens:
+                        raise RuntimeError(
+                            f"seq {seq.seq_id} 的 {len(slots)} 个验证槽不足以覆盖 "
+                            f"{seq.num_scheduled_tokens} 个位置"
+                        )
+                    self._speculative_verify_slots[seq.seq_id] = slots
+                if not seq.is_prefill:
+                    # 停止截断只会让请求 finish；活动请求的 accepted 不会在 scheduler 侧再缩短。
+                    pool.commit_position(seq.seq_id, len(accepted) - 1)
+
+            drafts = self._propose(seqs, spans, accepted_lists, hidden, input_ids, positions, context)
+            return accepted_lists, drafts
+        finally:
+            reset_context()
+
+    def _propose(self, seqs, spans, accepted_lists, hidden, input_ids, positions, context) -> list[list[int]]:
+        """MTP 出 draft：首遍覆盖本批全部行（补齐 MTP 层 KV），其后单 token 递推。"""
+        k = self.config.num_speculative_tokens
+        next_tokens = input_ids.new_empty(input_ids.shape)
+        host_next: list[int] = []
+        anchors: list[tuple[int, int, int]] = []  # (seq 下标, 首遍输出行, 该行位置)
+        for index, (seq, (offset, rows), accepted) in enumerate(zip(seqs, spans, accepted_lists, strict=True)):
+            start = seq.num_cached_tokens
+            if seq.is_prefill:
+                # 行 r 的后继 token 是 token_ids[start + r + 1]；末行若 prefill 完成则是刚采样的 token。
+                following = seq.token_ids[start + 1 : start + rows + 1]
+                if accepted:
+                    following = [*seq.token_ids[start + 1 : start + rows], accepted[0]]
+                    anchors.append((index, offset + rows - 1, start + rows - 1))
+                host_next.extend(following)
+            else:
+                # 验证行 r 的后继：接受段用 accepted[r]，其后用暂存 draft 补位（这些行的 MTP KV 下一步会被覆盖）。
+                following = [*accepted, *seq.draft_tokens][:rows]
+                following += [following[-1]] * (rows - len(following))
+                host_next.extend(following)
+                anchors.append((index, offset + len(accepted) - 1, start + len(accepted) - 1))
+        next_tokens.copy_(_to_device(host_next, torch.int64))
+        embeds = self.model.model.embed_tokens(next_tokens)
+        # 首遍与目标前向共用同一份 attention metadata（位置、slot、block table），MTP 层写自己那一层 KV。
+        with use_context(replace(context, gdn_verify=None, logits_indices=None)):
+            mtp_hidden = self.mtp(embeds, positions, hidden)
+
+        drafts: list[list[int]] = [[] for _ in seqs]
+        if not anchors:
+            return drafts
+        rows = _to_device([row for _, row, _ in anchors], torch.int64)
+        current_hidden = mtp_hidden[rows]
+        current_tokens = self._draft_argmax(current_hidden)
+        # 递推期间 draft 留在 device 上，结束后一次搬回 host，避免每步一次同步。
+        produced = [(list(range(len(anchors))), current_tokens)]
+        members = list(range(len(anchors)))
+        for step in range(1, k):
+            # 位置 = 锚点位置 + step；块表覆盖不到的序列停在这里（下一步 draft 变少）。
+            keep = [
+                i
+                for i, member in enumerate(members)
+                if anchors[member][2] + step < len(seqs[anchors[member][0]].block_table) * self.block_size
+            ]
+            if not keep:
+                break
+            members = [members[i] for i in keep]
+            keep_index = _to_device(keep, torch.int64)
+            current_hidden, current_tokens = current_hidden[keep_index], current_tokens[keep_index]
+            step_positions = [anchors[member][2] + step for member in members]
+            self._set_mtp_decode_context([seqs[anchors[member][0]] for member in members], step_positions)
+            current_hidden = self.mtp(
+                self.model.model.embed_tokens(current_tokens), _to_device(step_positions, torch.int64), current_hidden
+            )
+            current_tokens = self._draft_argmax(current_hidden)
+            produced.append((list(members), current_tokens))
+        host = torch.cat([tokens for _, tokens in produced]).tolist()
+        cursor = 0
+        for members_at_step, tokens in produced:
+            for member, token in zip(members_at_step, host[cursor : cursor + len(members_at_step)], strict=True):
+                drafts[anchors[member][0]].append(token)
+            cursor += len(members_at_step)
+        return drafts
+
+    def save_speculative_checkpoints(self, seqs: list[Sequence]) -> None:
+        """把 scheduler 已预留的投机边界从对应验证槽保存到 GPU checkpoint pool。
+
+        scheduler 在验证完成后才知道边界；``save_tokens`` 是绝对 token 数，减去本步旧的
+        ``num_cached_tokens`` 后定位验证位置。物理槽映射在 ``commit_position`` 轮转前已冻结。
+        """
+        try:
+            for seq in seqs:
+                slots = self._speculative_verify_slots.get(seq.seq_id)
+                if slots is None or seq.gdn.save_slot == -1:
+                    continue
+                if self.hybrid_state_checkpoints is None:
+                    raise RuntimeError("已预留 GDN checkpoint，但 runner 没有绑定 checkpoint pool")
+                position = seq.gdn.save_tokens - seq.num_cached_tokens - 1
+                if not 0 <= position < len(slots):
+                    raise RuntimeError(
+                        f"seq {seq.seq_id} 的 checkpoint 边界 {seq.gdn.save_tokens} "
+                        f"不在本步 {len(slots)} 个验证位置内"
+                    )
+                self.hybrid_state_checkpoints.save_from_slot(
+                    self.hybrid_state_pool, slots[position], seq.gdn.save_slot
+                )
+        finally:
+            self._speculative_verify_slots.clear()
+
+    def _set_mtp_decode_context(self, seqs: list[Sequence], positions: list[int]) -> None:
+        """MTP 递推步的单 token decode metadata：位置 p 读写 block table 上的第 p 个 slot。"""
+        slot_mapping = [
+            seq.block_table[position // self.block_size] * self.block_size + position % self.block_size
+            for seq, position in zip(seqs, positions, strict=True)
+        ]
+        set_context(
+            False,
+            cu_seqlens_q=_to_device(list(range(len(seqs) + 1)), torch.int32),
+            max_seqlen_q=1,
+            max_seqlen_k=max(positions) + 1,
+            slot_mapping=_to_device(slot_mapping, torch.int32),
+            context_lens=_to_device([position + 1 for position in positions], torch.int32),
+            block_tables=_prepare_block_tables([seq.block_table for seq in seqs]),
+            query_lengths=(1,) * len(seqs),
+        )
     def release_sequence_states(self, seq_ids: list[int]) -> None:
         """释放 finish/abort/preempt 序列拥有的 GDN persistent state。"""
         if self.hybrid_state_pool is not None:

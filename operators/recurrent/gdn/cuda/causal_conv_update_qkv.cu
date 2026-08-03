@@ -133,6 +133,40 @@ __global__ void causal_conv_update_packed_kernel(
     *element = conv_update_channel(state_row, taps, *element);
 }
 
+// 投机验证的逐位置变体：一条序列的 T_b 个 token（行 [cu[b], cu[b+1])）按时间顺序推进同一段寄存器 history，
+// 第 t 个 token 之后的 history 写进 out_slots[b, t] 的行；初始 history 从 state_slots[b] 读，
+// 只读不写（除非它恰好也是某个 out_slots）。逐 token 调用同一个 conv_update_channel，
+// 所以与「T 次单 token packed 调用」逐位一致。
+__global__ void causal_conv_update_packed_multi_kernel(
+    __nv_bfloat16 *__restrict__ projected,     // [N, C]，原地，行步长 projected_row_stride
+    __nv_bfloat16 *__restrict__ conv_state,    // [capacity, C, 4]
+    const __nv_bfloat16 *__restrict__ weight,  // [C, 4]
+    const int64_t *__restrict__ state_slots,   // [B]
+    const int64_t *__restrict__ out_slots,     // [B, T_max]
+    const int64_t *__restrict__ verify_cu,     // [B+1]
+    int max_tokens, int conv_dim, int64_t projected_row_stride, int capacity) {
+    const int channel = blockIdx.x * kThreads + threadIdx.x;
+    if (channel >= conv_dim) {
+        return;
+    }
+    const int64_t sequence = blockIdx.y;
+    const int64_t slot = state_slots[sequence];
+    assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
+    BF16x4 history = *(reinterpret_cast<const BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel);
+    const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
+    const int64_t row_begin = verify_cu[sequence];
+    const int num_tokens = static_cast<int>(verify_cu[sequence + 1] - row_begin);
+    assert(num_tokens >= 1 && num_tokens <= max_tokens && "投机验证行数越界");
+    for (int t = 0; t < num_tokens; ++t) {
+        const int64_t row = row_begin + t;
+        const int64_t out_slot = out_slots[sequence * max_tokens + t];
+        assert(out_slot >= 0 && out_slot < capacity && "GDN 投机状态槽越界");
+        __nv_bfloat16 *const element = projected + row * projected_row_stride + channel;
+        *element = conv_update_channel(&history, taps, *element);
+        *(reinterpret_cast<BF16x4 *>(conv_state) + out_slot * static_cast<int64_t>(conv_dim) + channel) = history;
+    }
+}
+
 // projected_qkv 的行步长：最后维必须连续，行步长可以大于 C——它通常是 in_proj_qkvz 输出
 // [B, C + value_dim] 的前 C 列视图（qkvz 合并 GEMM 的输出，不为 conv 单独 contiguous）。B<=1 时
 // stride(0) 不参与寻址，按 C 取。
@@ -304,6 +338,51 @@ at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const
         reinterpret_cast<const __nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), state_slots.data_ptr<int64_t>(),
         static_cast<int>(conv_dim), projected_row_stride("causal_conv_update_packed", projected_qkv),
         static_cast<int>(capacity));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return projected_qkv;
+}
+
+/// \brief 投机验证的逐位置 conv 更新：每条序列 T_b 个 token 顺序推进，逐位置写 conv 槽。
+/// \param projected_qkv [N, C] BF16，序列 b 占行 [verify_cu[b], verify_cu[b+1])；原地覆盖为
+///        conv+SiLU 输出，最后维连续、行步长可大于 C。
+/// \param state_slots [B] int64，初始 history 所在槽，只读。
+/// \param out_slots [B, T_max] int64 contiguous，第 t 个 token 之后的 history 写到 out_slots[b, t]。
+/// \param verify_cu [B+1] int64 device，行区间前缀和，1 <= T_b <= T_max。
+/// \return projected_qkv 本身。
+at::Tensor causal_conv_update_packed_multi_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
+                                                const at::Tensor &weight, const at::Tensor &state_slots,
+                                                const at::Tensor &out_slots, const at::Tensor &verify_cu) {
+    TORCH_CHECK(out_slots.is_cuda() && out_slots.scalar_type() == at::kLong && out_slots.dim() == 2 &&
+                    out_slots.is_contiguous(),
+                "out_slots must be contiguous int64 [B, T] on CUDA");
+    TORCH_CHECK(state_slots.dim() == 1 && state_slots.is_contiguous() && state_slots.scalar_type() == at::kLong &&
+                    state_slots.size(0) == out_slots.size(0),
+                "state_slots must be int64 [B] matching out_slots [B, T]");
+    TORCH_CHECK(verify_cu.is_cuda() && verify_cu.scalar_type() == at::kLong && verify_cu.dim() == 1 &&
+                    verify_cu.is_contiguous() && verify_cu.size(0) == out_slots.size(0) + 1,
+                "verify_cu must be contiguous int64 [B+1] matching out_slots [B, T_max]");
+    // dtype / 布局 / 对齐契约借单 token 入口校验：用与行数等长的 slot 视图满足它的 [rows] 约束。
+    const int64_t rows = projected_qkv.size(0);
+    const int64_t batch = out_slots.size(0);
+    const int64_t tokens = out_slots.size(1);
+    TORCH_CHECK(rows >= batch && rows <= batch * tokens, "projected_qkv rows ", rows,
+                " must lie in [B, B*T_max] for out_slots ", out_slots.sizes());
+    check_conv_update_contract("causal_conv_update_packed_multi", projected_qkv, conv_state, weight,
+                               out_slots.view({-1}).narrow(0, 0, rows));
+    const int64_t conv_dim = projected_qkv.size(1);
+    if (batch == 0 || tokens == 0) {
+        return projected_qkv;
+    }
+    const at::cuda::CUDAGuard guard(projected_qkv.device());
+    const dim3 grid(static_cast<unsigned int>((conv_dim + kThreads - 1) / kThreads), static_cast<unsigned int>(batch));
+    auto stream = at::cuda::getCurrentCUDAStream();
+    causal_conv_update_packed_multi_kernel<<<grid, kThreads, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16 *>(projected_qkv.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16 *>(conv_state.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), state_slots.data_ptr<int64_t>(),
+        out_slots.data_ptr<int64_t>(), verify_cu.data_ptr<int64_t>(), static_cast<int>(tokens),
+        static_cast<int>(conv_dim),
+        projected_row_stride("causal_conv_update_packed_multi", projected_qkv), static_cast<int>(conv_state.size(0)));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return projected_qkv;
 }

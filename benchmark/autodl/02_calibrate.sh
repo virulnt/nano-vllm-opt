@@ -6,10 +6,12 @@
 # 用法（依次执行，前一阶段看完结果再跑下一阶段）：
 #   02_calibrate.sh capacity [步预算候选...]    # 各性能表各臂自然 KV 容量；默认压力步预算 1024 2048
 #   02_calibrate.sh stretch [拉伸...]           # 表 2 no_prefix 拉伸 pilot；默认 6 9，窗口 WINDOW_S=60
-#   02_calibrate.sh pressure <步预算> <到达率...> # 压力档 pilot：recompute、水位关闭单臂
+#   02_calibrate.sh pressure <步预算> <到达率...> # 压力档 pilot：recompute、水位关闭单臂（固定长度负载）
+#   02_calibrate.sh servegen <S> <rate_scale...>  # ServeGen 基线 pilot：recompute 单臂、自然容量
 #   02_calibrate.sh report                       # 汇总各 TBD 建议值（纯 CPU）
 # 中断后原样重跑同一阶段即可：pilot 以 --resume 跳过已完成的格（表 3 固定抢占组除外，会重跑）。
-# 环境变量：WINDOW_S、PROMPT_TOKENS、OUTPUT_TOKENS、WARMUP_S、MEASUREMENT_S 覆盖 pilot 参数。
+# 环境变量：WINDOW_S、PROMPT_TOKENS、OUTPUT_TOKENS、WARMUP_S、MEASUREMENT_S 覆盖 pilot 参数；
+# PRESSURE_SEQS（默认 "128 256"）是 ServeGen 压力档容量探针的 S 候选。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=common.sh
@@ -39,7 +41,9 @@ case $stage in
     capacity)
         batched=("$@")
         [[ ${#batched[@]} -gt 0 ]] || batched=(1024 2048)
-        cal make-probe --pressure-batched "${batched[@]}" --out "$CALDIR/capacity-probe.json"
+        # shellcheck disable=SC2086
+        cal make-probe --pressure-batched "${batched[@]}" --pressure-seqs ${PRESSURE_SEQS:-128 256} \
+            --out "$CALDIR/capacity-probe.json"
         # 探针格失败不在这里中止：先落盘，再由 capacity 汇总逐格报出。
         run_pilot "$CALDIR/capacity-probe.json" "$CALDIR/capacity-run" || true
         cal capacity --batch "$CALDIR/capacity-run" --out "$CALDIR/capacity.json"
@@ -66,11 +70,23 @@ case $stage in
             --out "$CALDIR/pressure-$tag.json"
         run_pilot "$CALDIR/pressure-$tag.json" "$CALDIR/pressure-run-$tag"
         ;;
+    servegen)
+        seqs=${1:?需要 S，例如 128}
+        shift
+        [[ $# -gt 0 ]] || { echo "需要至少一个 rate_scale" >&2; exit 1; }
+        tag="s$seqs-r$(printf '%s-' "$@")"
+        tag=${tag%-}
+        cal make-servegen-pilot --rate-scales "$@" --max-num-seqs "$seqs" \
+            --warmup-s "${WARMUP_S:-300}" --measurement-s "${MEASUREMENT_S:-600}" \
+            --out "$CALDIR/servegen-$tag.json"
+        run_pilot "$CALDIR/servegen-$tag.json" "$CALDIR/servegen-run-$tag"
+        ;;
     report)
         args=(--capacity "$CALDIR/capacity.json")
         latest() { find "$CALDIR" -maxdepth 1 -type d -name "$1" -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-; }
         stretch_dir=${STRETCH_DIR:-$(latest 'stretch-run-*')}
-        pressure_dir=${PRESSURE_DIR:-$(latest 'pressure-run-*')}
+        pressure_dir=${PRESSURE_DIR:-$(latest 'servegen-run-*')}
+        pressure_dir=${pressure_dir:-$(latest 'pressure-run-*')}
         [[ -n $stretch_dir ]] && args+=(--stretch-batch "$stretch_dir")
         [[ -n $pressure_dir ]] && args+=(--pressure-batch "$pressure_dir")
         cal report "${args[@]}" --out "$CALDIR/suggested.json"

@@ -21,7 +21,7 @@ class SequenceStatus(Enum):
 class Sequence:
     """调度器持有的一条请求序列及其分页 KV 状态。
 
-    ``num_tokens`` 记录逻辑总长度；``num_cached_tokens`` 和
+    ``num_tokens`` 记录包含已暂存 draft 的逻辑总长度；``num_cached_tokens`` 和
     ``num_scheduled_tokens`` 分别表示已写入 KV cache 与本轮待执行的 token 数。
     驱逐只压缩物理块表，不改变 token 的绝对位置，因此物理寻址必须使用
     ``retained_tokens``，RoPE 与停止条件仍使用逻辑总长度。
@@ -56,6 +56,10 @@ class Sequence:
         self.num_scheduled_tokens = 0
         self.is_prefill = True
         self.block_table = []
+        # 本步暂存、尚待目标模型验证的 MTP draft；它们已计入 token_ids / num_tokens。
+        self.draft_tokens: list[int] = []
+        # 上一步 MTP 给出、下一次调度时才暂存的 draft；不计入逻辑长度。
+        self.pending_drafts: list[int] = []
         # 发生过任何驱逐后置位：哈希链前缀断裂，本序列不再注册精确前缀。
         self.eviction_dirty = False
         # 整页驱逐蒸发的 token 数（块大小整数倍）。RoPE 位置按真实序号增长，
@@ -130,3 +134,26 @@ class Sequence:
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
+
+    def stage_drafts(self, draft: list[int]) -> None:
+        """把 draft 暂存进逻辑序列，供一次 1+k 行的验证前向；``last_token`` 仍指向已提交 token。"""
+        assert not self.draft_tokens, f"seq {self.seq_id} 已有 {len(self.draft_tokens)} 个未提交 draft"
+        self.draft_tokens = list(draft)
+        self.token_ids.extend(draft)
+        self.num_tokens = len(self.token_ids)
+
+    def drop_drafts(self) -> None:
+        """撤销未执行的 draft，恢复到暂存前的逻辑长度。"""
+        if self.draft_tokens:
+            del self.token_ids[len(self.token_ids) - len(self.draft_tokens) :]
+            self.num_tokens = len(self.token_ids)
+        self.draft_tokens = []
+
+    def commit_verified(self, accepted: list[int]) -> None:
+        """用验证结果替换整段 draft：先回到暂存前长度，再追加接受前缀与 bonus token。"""
+        pre = self.num_tokens - len(self.draft_tokens)
+        del self.token_ids[pre:]
+        self.token_ids.extend(accepted)
+        self.num_tokens = len(self.token_ids)
+        self.last_token = self.token_ids[-1]
+        self.draft_tokens = []

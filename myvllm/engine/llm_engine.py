@@ -156,18 +156,28 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         if not seqs:
             return [], 0, 0
-        befores = [seq.num_completion_tokens for seq in seqs]
+        befores = [seq.num_completion_tokens - len(seq.draft_tokens) for seq in seqs]
         decode_tokens = sum(1 for seq in seqs if not seq.is_prefill)
         prefill_tokens = (
-            sum(seq.num_scheduled_tokens for seq in seqs) - decode_tokens
+            sum(seq.num_scheduled_tokens for seq in seqs) - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
         )
         dead_seq_ids = self.scheduler.drain_dead_seq_ids()
         if dead_seq_ids:
             # preempted 请求可能在同一 schedule 末尾重新入场；必须在 prepare_* 为它
             # 重新分配 state slot 之前释放旧状态。
             self.worker.release_sequence_states(dead_seq_ids)
-        token_ids = self.worker.execute(seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        if self.scheduler.speculative:
+            accepted, drafts = self.worker.execute_speculative(seqs)
+            accepted, prepared = self.scheduler.prepare_speculative_postprocess(seqs, accepted)
+            try:
+                self.worker.save_speculative_checkpoints(seqs)
+            except Exception:
+                self.scheduler.abort_speculative_checkpoint_transaction(seqs)
+                raise
+            self.scheduler.postprocess_speculative(seqs, accepted, drafts, prepared)
+        else:
+            token_ids = self.worker.execute(seqs, is_prefill)
+            self.scheduler.postprocess(seqs, token_ids, is_prefill)
         finished_seq_ids = self.scheduler.drain_dead_seq_ids()
         if finished_seq_ids:
             self.worker.release_sequence_states(finished_seq_ids)

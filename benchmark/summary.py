@@ -756,10 +756,16 @@ def _summarize_table3(cells: list[dict], blockers: list[str],
     entry, rows = _base_entry(cells, table, blockers, spec)
     # recompute 不参与逐 token 一致性门禁：它重新 prefill 走 chunk kernel，且另一条
     # 请求被抢占后本请求的 decode 批结构也随之改变，与 no_preempt 逐位等价从不是它的
-    # 设计保证，因此该差异只记录、不否决。
+    # 设计保证，因此该差异只记录、不否决。hybrid_swap 行是异步 swap，同样改变批结构，
+    # 门禁改看同组同步 swap（批结构与 no_preempt 相同）的逐 token 结果。
+    def _correct(row: dict) -> bool:
+        observation = row.get("observation", {})
+        if row.get("arm") == "hybrid_swap":
+            return observation.get("sync_swap_token_identical") is True
+        return observation.get(spec.correctness_key) is True
+
     bad = [row for row in _rows_for(cells, table)
-           if row.get("arm") != "recompute"
-           and row.get("observation", {}).get(spec.correctness_key) is not True]
+           if row.get("arm") != "recompute" and not _correct(row)]
     entry["correctness_failures"] = [
         {"arm": row.get("arm"), "group": row.get("group"), "path": row.get("_path")}
         for row in bad
@@ -797,6 +803,75 @@ _PRESSURE_SERVICE = ("output_throughput_tok_s", "e2e_p95_s", "itl_p99_s", "ttft_
                      "e2e_p50_s", "itl_p50_s")
 
 
+_BURST_SERVICE = ("burst_makespan_s", "burst_stall_p99_s", "background_ttft_p99_s", "background_e2e_p99_s")
+_BURST_COUNTS = ("burst_requests", "burst_preempted_requests", "burst_preemptions", "burst_swap_preemptions",
+                 "burst_recomputed_prefill_tokens", "burst_repeat_preemptions",
+                 "burst_repeat_preemptions_no_progress", "burst_proactive_swap_preemptions",
+                 "burst_swap_overflow_recompute", "burst_swap_out_bytes", "burst_swap_in_bytes")
+
+
+def _summarize_burst(cells: list[dict], blockers: list[str], gate: list[str], spec: TableSpec) -> dict:
+    """突发口径：每臂取突发批完成时间、停顿与背景请求时延，逐对比较完成时间。
+
+    运行到全部完成，所以有未完成请求的格没有 makespan，直接否决 headline；没有抢占说明
+    突发没压出显存压力，同样否决。突发规模与实测压力比随表报出，不隐藏人为参数。
+    """
+    table = "table3_pressure"
+    entry, rows = _base_entry(cells, table, blockers, spec)
+    entry["measurement"] = "burst"
+    entry["scenarios"] = {}
+    for scenario in sorted({str(row.get("scenario", "")) for row in rows}):
+        scenario_rows = [row for row in rows if str(row.get("scenario", "")) == scenario]
+        scenario_entry: dict[str, Any] = {"arms": {}}
+        for arm in spec.arms:
+            arm_rows = [row for row in scenario_rows if row.get("arm") == arm and row.get("status") == "ok"]
+            if not arm_rows:
+                continue
+            observations = [row["observation"] for row in arm_rows]
+            if not all(obs.get("burst_complete") is True for obs in observations):
+                blockers.append(f"{table}/{scenario}/{arm} 突发批有未完成请求，没有可比的完成时间")
+                continue
+            arm_entry: dict[str, Any] = {"n": len(arm_rows)}
+            for key in _BURST_SERVICE:
+                values = [obs.get(key) for obs in observations]
+                if any(not isinstance(v, (int, float)) or isinstance(v, bool) for v in values):
+                    blockers.append(f"{table}/{scenario}/{arm} 缺少 {key}")
+                    continue
+                arm_entry[key] = _absolute_stats(values, allow_zero=True)
+            for key in _BURST_COUNTS:
+                values = [obs.get(key) for obs in observations]
+                arm_entry[key] = sum(values) if all(isinstance(v, int) for v in values) else None
+            arm_entry["burst_unfinished_background"] = sum(
+                int(obs.get("background_unfinished") or 0) for obs in observations)
+            ratios = [obs.get("burst_demand_ratio") for obs in observations]
+            arm_entry["burst_demand_ratio"] = (
+                _absolute_stats(ratios, allow_zero=True)
+                if all(isinstance(v, (int, float)) for v in ratios) else None)
+            total = (None if arm_entry["burst_preemptions"] is None or arm_entry["burst_swap_preemptions"] is None
+                     else arm_entry["burst_preemptions"] + arm_entry["burst_swap_preemptions"])
+            arm_entry["burst_total_preemptions"] = total
+            if total == 0 and spec.require_preemption:
+                blockers.append(f"{table}/{scenario}/{arm} 突发期间没有任何抢占，压力未打出")
+            arm_entry["kv_blocks"] = sorted({
+                row.get("resolved_config", {}).get("num_kvcache_blocks") for row in arm_rows} - {None})
+            if len(arm_rows) < spec.min_pairs:
+                gate.append(f"{table}/{scenario}/{arm} 仅 {len(arm_rows)} 次观测，门槛 {spec.min_pairs}")
+            scenario_entry["arms"][arm] = arm_entry
+        paired = {}
+        for arm in spec.arms:
+            if arm == spec.baseline_arm or arm not in scenario_entry["arms"] \
+                    or spec.baseline_arm not in scenario_entry["arms"]:
+                continue
+            try:
+                paired[arm] = paired_median_reduction(scenario_rows, table=table, baseline_arm=spec.baseline_arm,
+                                                      arm=arm, value_key="burst_makespan_s")
+            except SummaryError as exc:
+                blockers.append(f"{table}/{scenario}/{arm} 配对失败：{exc}")
+        scenario_entry["paired_burst_makespan"] = paired
+        entry["scenarios"][scenario] = scenario_entry
+    return entry
+
+
 def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
                                sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
     """自然压力主表：每场景 × 臂取 seed 间中位数 [min–max]，诊断计数取 seed 合计。
@@ -807,12 +882,16 @@ def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
     gate = blockers if sample_gate is None else sample_gate
     table = "table3_pressure"
     spec = spec or TABLES[table]
+    if spec.measurement == "burst":
+        return _summarize_burst(cells, blockers, gate, spec)
     entry, rows = _base_entry(cells, table, blockers, spec)
     entry["scenarios"] = {}
     # 按 offered rate 从低到高排场景：压力轴要按强度读，不按场景名的字母序。
     def offered_rate(scenario: str) -> float:
-        rates = [row.get("workload", {}).get("offered_rate_req_s") for row in rows
-                 if str(row.get("scenario", "")) == scenario]
+        # ServeGen 档没有固定到达率，按 rate_scale 排序。
+        rates = [row.get("workload", {}).get("offered_rate_req_s",
+                                             row.get("workload", {}).get("servegen_rate_scale"))
+                 for row in rows if str(row.get("scenario", "")) == scenario]
         return min((float(r) for r in rates if isinstance(r, (int, float))), default=math.inf)
 
     for scenario in sorted({str(row.get("scenario", "")) for row in rows}, key=offered_rate):
@@ -844,7 +923,22 @@ def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
                 None if arm_entry["preemptions"] is None or arm_entry["swap_preemptions"] is None
                 else arm_entry["preemptions"] + arm_entry["swap_preemptions"])
             if arm_entry["total_preemptions"] == 0:
-                blockers.append(f"{table}/{scenario}/{arm} measurement 段没有任何抢占，压力未打出")
+                if spec.require_preemption:
+                    blockers.append(f"{table}/{scenario}/{arm} measurement 段没有任何抢占，压力未打出")
+                else:
+                    gate.append(f"{table}/{scenario}/{arm} measurement 段没有抢占（真实负载档，按结果报告）")
+            # 真实负载档的补充指标：旧批次没有这些字段时不渲染、不否决。
+            for key in ("e2e_p99_s", "max_itl_p99_s"):
+                values = [obs.get(key) for obs in observations]
+                if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+                    arm_entry[key] = _absolute_stats(values, allow_zero=True)
+            preempted = [obs.get("cohort_preempted_requests") for obs in observations]
+            arm_entry["cohort_preempted_requests"] = (
+                sum(preempted) if all(isinstance(v, int) for v in preempted) else None)
+            # natural 容量下各臂 KV 不同，容量本身是结果的一部分，必须随表报出。
+            arm_entry["kv_blocks"] = sorted({
+                row.get("resolved_config", {}).get("num_kvcache_blocks") for row in arm_rows}
+                - {None})
             if len(arm_rows) < spec.min_pairs:
                 gate.append(f"{table}/{scenario}/{arm} 仅 {len(arm_rows)} 个 seed，门槛 {spec.min_pairs}")
             scenario_entry["arms"][arm] = arm_entry
@@ -1049,6 +1143,17 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"GPU util={t3.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
          f"swap host={t3.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB; "
          f"KV blocks={blocks('table3')}"],
+        ["Table 3 pressure protocol",
+         f"DAPO rollout ({t3p_w.get('rollout_file')}, sha256 {str(t3p_w.get('rollout_sha256'))[:12]}; "
+         f"stage={t3p_w.get('rollout_stage')}); "
+         + (f"ServeGen background (rate_scale={t3p_w.get('servegen_rate_scale')}) with the rollout injected at "
+            f"t={t3p_w.get('burst_at_s')} s, run to completion; "
+            if t3p_w.get("traffic_pattern") == "burst" else "all sequences at t=0; ") +
+         f"{_seed_count_text(t3p)}; max_len/batched/seqs={t3p_w.get('max_model_len')}/"
+         f"{t3p_w.get('max_num_batched_tokens')}/{t3p_w.get('max_num_seqs')}; prefix cache off; "
+         f"KV capacity={t3p.get('capacity_policy', 'common')}; swap host="
+         f"{t3p.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB"]
+        if t3p and t3p_w.get("traffic_pattern") in ("rollout", "burst") else
         ["Table 3 pressure protocol",
          f"unique prompts, {t3p_w.get('prompt_tokens')} / {t3p_w.get('output_tokens')} tokens, Poisson "
          + ", ".join(f"{name}: {spec.get('offered_rate_req_s')} req/s"
@@ -1394,7 +1499,32 @@ def render_tables(summary: dict) -> str:
                  "记账，命中落在哪一层都计入。", ""]
         lines += details("表 2 诊断：checkpoint 缺失、host 命中与搬运字节、尾延迟", diag)
 
-    if "table3_pressure" in tables:
+    if "table3_pressure" in tables and tables["table3_pressure"].get("measurement") == "burst":
+        entry, spec = tables["table3_pressure"], table_spec("table3_pressure", summary.get("matrix", {}).get("table3_pressure"))
+        lines += ["### 表 3：突发负载下的抢占恢复", "",
+                  "| 恢复策略 | 水位策略 | 突发批完成时间 ↓ | 突发请求最长停顿 p99 ↓ | 背景 e2e p99 ↓ | 抢占 | "
+                  "无进展再抢占 | 重算 token | D2H / H2D |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for scenario_entry in entry.get("scenarios", {}).values():
+            for arm in spec.arms:
+                stat = scenario_entry["arms"].get(arm)
+                if stat is None:
+                    continue
+                recovery, watermark = TABLE3_PRESSURE_ARM_LABELS[arm]
+                d2h, h2d = stat.get("burst_swap_out_bytes"), stat.get("burst_swap_in_bytes")
+                bytes_text = ("—" if not d2h and not h2d else f"{(d2h or 0) / 2**30:.2f} / {(h2d or 0) / 2**30:.2f} GiB")
+                lines.append(
+                    f"| {recovery} | {watermark} | {stat['burst_makespan_s']['median']:,.1f} s | "
+                    f"{stat['burst_stall_p99_s']['median']:,.1f} s | "
+                    f"{stat['background_e2e_p99_s']['median']:,.1f} s | {stat['burst_total_preemptions']:,} | "
+                    f"{stat['burst_repeat_preemptions_no_progress']:,} | "
+                    f"{stat['burst_recomputed_prefill_tokens']:,} | {bytes_text} |")
+        single = _seed_count(summary.get("matrix", {}).get("table3_pressure", {})) == 1
+        lines += ["", "背景是 ServeGen 在线流量，突发是在固定时刻一次性注入的 DAPO rollout；运行到全部请求完成，"
+                  "抢占后的恢复成本计入完成时间。突发规模与注入时刻是人为参数，KV 容量为各臂自然容量。"
+                  + ("单次观测，不是多次运行的中位数。" if single else "每格为多次运行的中位数。")
+                  + "最长停顿含抢占后一直没恢复、直到收尾的截尾时长。", ""]
+    elif "table3_pressure" in tables:
         entry, spec = tables["table3_pressure"], table_spec("table3_pressure", summary.get("matrix", {}).get("table3_pressure"))
         scenarios = entry.get("scenarios", {})
         lines += ["### 表 3：自然内存压力下的抢占恢复", "",

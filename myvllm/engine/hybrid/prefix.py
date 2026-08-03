@@ -392,8 +392,9 @@ class GDNPrefixState:
     # 前向前读取 / 前向后写回的 GPU checkpoint。
     load_slot: int = -1
     save_slot: int = -1
-    # reserve 前预览的链式哈希；只在 scheduler 侧使用，runner 不读。
+    # reserve 前预览的链式哈希与绝对 token 边界；runner 只用边界定位投机验证的源槽。
     save_hash_hint: int = -1
+    save_tokens: int = -1
     # 当前命中的检查点层级。
     tier: str = "none"
     # 已 pin 的 Host checkpoint。
@@ -838,8 +839,11 @@ class GDNCheckpointManager:
         return -1
 
     def boundary(self, seq: "Sequence") -> int:
-        """返回本步结束时的检查点边界，否则返回 0。"""
-        if seq.eviction_dirty:
+        """返回本步结束时的检查点边界，否则返回 0。
+
+        带 draft 的验证行步末含未验证 token，边界改由 ``reserve_speculative`` 在接受后选定。
+        """
+        if seq.eviction_dirty or seq.draft_tokens:
             return 0
 
         boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
@@ -848,6 +852,27 @@ class GDNCheckpointManager:
         if boundary % self.gpu.interval and boundary not in (seq.gdn.kv_frontier_tokens, self.prompt_tail(seq)):
             return 0
         return boundary
+
+    def speculative_boundary(self, seq: "Sequence", accepted_tokens: int) -> int:
+        """返回一次投机提交区间内最值得保存的合法边界，否则返回 0。
+
+        验证步可能一次跨过多个 token；候选仍只来自固定间隔、KV frontier 与 prompt 尾部，
+        但状态源是验证产生的中间槽，不要求候选恰好等于本步末端。
+        """
+        if seq.eviction_dirty or accepted_tokens <= 0:
+            return 0
+        start = seq.num_cached_tokens
+        end = start + accepted_tokens
+        candidates = set()
+        interval = end // self.gpu.interval * self.gpu.interval
+        if start < interval <= end:
+            candidates.add(interval)
+        for boundary in (seq.gdn.kv_frontier_tokens, self.prompt_tail(seq)):
+            if start < boundary <= end:
+                candidates.add(boundary)
+        if not candidates:
+            return 0
+        return min(candidates, key=lambda boundary: (_PLACEMENT_PRIORITY[self.placement(seq, boundary)], -boundary))
 
     def placement(self, seq: "Sequence", boundary: int) -> str:
         """边界的放置原因。
@@ -868,27 +893,51 @@ class GDNCheckpointManager:
 
         只在 GPU 预留因全部钉住（``no_evictable``）失败时兜底：GPU 存下的边界等被淘汰时
         再由 selective demotion 决定是否降级，不在产生时重复写 CPU 层。重复预留说明该身份
-        已在 GPU 层，同样不写。prefill 中途的
-        固定间隔边界只在恰好从那里分叉时才有用，只收语义点（见 ``placement``）。
+        已在 GPU 层，同样不写。投机步的中间边界不能从最终 active state 捕获，GPU 预留失败时
+        直接跳过，而不是给中间边界发布错误状态。
         """
-        return seq.gdn.save_no_evictable and self.placement(seq, self.boundary(seq)) != PLACEMENT_INTERVAL
+        boundary = seq.gdn.save_tokens
+        step_end = seq.num_cached_tokens + seq.num_scheduled_tokens
+        return (
+            seq.gdn.save_no_evictable
+            and boundary == step_end
+            and self.placement(seq, boundary) != PLACEMENT_INTERVAL
+        )
 
     def reserve(
         self,
         seq: "Sequence",
         preview_block_hash_at: "Callable[[Sequence, int], int]",
     ) -> GPUCheckpointVictim | None:
-        """在检查点边界预留写回槽位，并冻结 ARC admission 使用的 hash hint.
+        """在检查点边界预留写回槽位，并冻结 ARC admission 使用的 hash hint。
 
         canonical 身份仍由 postprocess 中 ``hash_blocks`` 后的查询决定；preview 只在
         reserve 阶段为 replacement policy 提供 incoming key。返回被淘汰的已发布条目，
-        调用方决定是否在本步前向之前降级它。
+        调用方决定是否在新写入前降级它。
         """
         seq.gdn.save_no_evictable = False
+        seq.gdn.save_tokens = -1
         boundary = self.boundary(seq)
-        if boundary == 0:
-            return None
+        return None if boundary == 0 else self._reserve_boundary(seq, boundary, preview_block_hash_at)
 
+    def reserve_speculative(
+        self,
+        seq: "Sequence",
+        accepted_tokens: int,
+        preview_block_hash_at: "Callable[[Sequence, int], int]",
+    ) -> GPUCheckpointVictim | None:
+        """在已接受区间内预留一个检查点；调用方随后从对应验证槽保存状态。"""
+        seq.gdn.save_no_evictable = False
+        seq.gdn.save_tokens = -1
+        boundary = self.speculative_boundary(seq, accepted_tokens)
+        return None if boundary == 0 else self._reserve_boundary(seq, boundary, preview_block_hash_at)
+
+    def _reserve_boundary(
+        self,
+        seq: "Sequence",
+        boundary: int,
+        preview_block_hash_at: "Callable[[Sequence, int], int]",
+    ) -> GPUCheckpointVictim | None:
         hash_hint = self._preview_hash(seq, boundary, preview_block_hash_at)
         result = self.gpu.admit(hash_hint, self.placement(seq, boundary))
         self._bind_boundary_reservation(seq, boundary, hash_hint, result)
@@ -902,7 +951,8 @@ class GDNCheckpointManager:
         return hash_hint
 
     def _bind_boundary_reservation(self, seq: "Sequence", boundary: int, hash_hint: int, result: ReserveResult) -> None:
-        """把步末边界的预留结果写回请求状态；预留失败时记下是否因全部钉住。"""
+        """把边界预留结果写回请求状态；预留失败时记下是否因全部钉住。"""
+        seq.gdn.save_tokens = boundary
         if result.slot == -1:
             seq.gdn.save_no_evictable = result.reason == RESERVE_NO_EVICTABLE
             return
@@ -928,6 +978,7 @@ class GDNCheckpointManager:
         requests = []
         for seq in seqs:
             seq.gdn.save_no_evictable = False
+            seq.gdn.save_tokens = -1
             boundary = self.boundary(seq)
             if boundary:
                 requests.append((self.placement(seq, boundary), boundary, seq, None))
@@ -1005,10 +1056,14 @@ class GDNCheckpointManager:
             seq.gdn.load_slot = -1
         self._settle_exports(seq, block_hash_at, chain_hashes)
 
-        boundary = self.boundary(seq)
+        boundary = 0 if seq.eviction_dirty else seq.gdn.save_tokens
+        if boundary == -1:
+            boundary = self.boundary(seq)
         content_hash = block_hash_at(seq, boundary) if boundary else -1
         slot = seq.gdn.save_slot
         hash_hint = seq.gdn.save_hash_hint
+        # ``_start_host_capture`` 随后还要判断预留边界是否就是 active state 的步末位置；
+        # save_tokens 留到下一次 reserve 或 drop 再清理。
         if slot != -1:
             seq.gdn.save_slot = -1
             seq.gdn.save_hash_hint = -1
@@ -1035,6 +1090,7 @@ class GDNCheckpointManager:
             self.gpu.abort(seq.gdn.save_slot)
             seq.gdn.save_slot = -1
         seq.gdn.save_hash_hint = -1
+        seq.gdn.save_tokens = -1
         for point in seq.gdn.exports:
             if point.slot != -1:
                 self._abort_export(point)

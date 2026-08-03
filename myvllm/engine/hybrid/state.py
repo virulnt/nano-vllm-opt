@@ -136,6 +136,11 @@ class HybridStatePool:
     活动态与同格式检查点共用 ``CheckpointLayout`` 字段表（槽维在层维之后）：``"fp32"`` 为
     ``conv_states`` / ``recurrent_states``；``"int8"`` 为 ``conv_states`` / ``recurrent_q`` /
     ``recurrent_scale``，decode core 每步读 INT8 反量化、更新后按列 absmax 重新量化写回。
+
+    每条序列持有一个「已提交槽」（``slot_for`` 返回它，前缀检查点、swap 与普通前向都只读写
+    这一个槽）。开启 MTP 投机时另持 ``spare_slots_per_sequence`` 个备用槽：验证步把第 t 个
+    位置之后的状态写进 ``verify_slots`` 的第 t 个槽，接受 n 个 token 后由 ``commit_position``
+    把第 n-1 个槽提升为新的已提交槽，其余槽退回备用，不拷贝任何状态。
     """
 
     def __init__(
@@ -144,18 +149,23 @@ class HybridStatePool:
         capacity: int,
         device: torch.device,
         dtype: str = "fp32",
+        spare_slots_per_sequence: int = 0,
     ) -> None:
         if capacity < 1:
             raise ValueError("HybridStatePool capacity 必须 >= 1")
         if _gdn_dims(hf_config)[0] == 0:
             raise ValueError("HybridStatePool 只适用于包含 linear_attention 的模型")
+        if spare_slots_per_sequence < 0:
+            raise ValueError(f"spare_slots_per_sequence 必须 >= 0，实际 {spare_slots_per_sequence}")
         self.capacity = capacity
         self.dtype = dtype
         self.layout = CheckpointLayout.from_config(hf_config, dtype)
         self._fields = self.layout.alloc(capacity, device, slot_first=False)
         for name, tensor in self._fields.items():
             setattr(self, name, tensor)
+        self.spare_slots_per_sequence = spare_slots_per_sequence
         self._sequence_to_slot: dict[int, int] = {}
+        self._sequence_to_spares: dict[int, list[int]] = {}
         self._free_slots = deque(range(capacity))
 
     def slot_fields(self, slot: int) -> tuple[torch.Tensor, ...]:
@@ -170,6 +180,11 @@ class HybridStatePool:
     def free_slots(self) -> int:
         """当前可用 active slot 数。"""
         return len(self._free_slots)
+
+    @property
+    def can_bind(self) -> bool:
+        """空闲槽是否够再绑定一条序列（已提交槽加全部验证备用槽）。"""
+        return len(self._free_slots) >= 1 + self.spare_slots_per_sequence
 
     def slot_ids_for_with_new(
         self,
@@ -198,9 +213,15 @@ class HybridStatePool:
         return slots, tuple(newly_allocated)
 
     def _bind_new_slot(self, sequence_id: int, *, zero: bool) -> int:
-        if not self._free_slots:
+        needed = 1 + self.spare_slots_per_sequence
+        if len(self._free_slots) < needed:
             raise RuntimeError(f"GDN state pool 容量 {self.capacity} 已满；请降低 max_num_seqs 或结束现有请求")
         slot = self._free_slots.popleft()
+        # 备用槽内容在验证步被整片覆盖后才会被读，不需要清零。
+        if self.spare_slots_per_sequence:
+            self._sequence_to_spares[sequence_id] = [
+                self._free_slots.popleft() for _ in range(self.spare_slots_per_sequence)
+            ]
         # 从零开始的请求依赖零初值；整片覆盖的 restore 不读它，清零只是多一次 memset。
         if zero:
             # INT8 下负载与缩放因子同时清零：反量化结果为 0，与 FP32 零初值一致。
@@ -215,6 +236,25 @@ class HybridStatePool:
         if slot is None:
             raise RuntimeError(f"seq {sequence_id} 没有已分配的 GDN state slot")
         return slot
+
+    def verify_slots(self, sequence_id: int) -> list[int]:
+        """返回一次验证步的 1+k 个写入槽：第 0 个是已提交槽，其后是备用槽。"""
+        return [self.slot_for(sequence_id), *self._sequence_to_spares.get(sequence_id, ())]
+
+    def commit_position(self, sequence_id: int, position: int) -> int:
+        """验证步接受到第 ``position`` 个位置（0 基）后，把该位置的槽提升为已提交槽。
+
+        Returns:
+            新的已提交槽编号。
+        """
+        slots = self.verify_slots(sequence_id)
+        if not 0 <= position < len(slots):
+            raise ValueError(f"seq {sequence_id} 的提交位置 {position} 超出 {len(slots)} 个验证槽")
+        committed = slots.pop(position)
+        self._sequence_to_slot[sequence_id] = committed
+        if self.spare_slots_per_sequence:
+            self._sequence_to_spares[sequence_id] = slots
+        return committed
 
     def reserve_slot(self, sequence_id: int) -> int:
         """为 restore 预留 active slot，不清零。
@@ -235,6 +275,7 @@ class HybridStatePool:
             )
         self._sequence_to_slot.pop(sequence_id)
         self._free_slots.append(expected_slot)
+        self._free_slots.extend(self._sequence_to_spares.pop(sequence_id, ()))
 
     def release_slot_if_owned(self, sequence_id: int, expected_slot: int) -> bool:
         """仅在身份仍匹配时释放 slot。"""
@@ -286,15 +327,29 @@ class HybridStateCheckpointPool:
         if not 0 <= checkpoint_slot < self.capacity:
             raise IndexError(f"GDN 检查点槽位 {checkpoint_slot} 越界，容量 {self.capacity}")
 
+    def save_from_slot(
+        self,
+        pool: HybridStatePool,
+        state_slot: int,
+        checkpoint_slot: int,
+    ) -> None:
+        """把指定 active slot 保存到 GPU checkpoint slot。
+
+        投机验证会同时产生多个位置的状态；调用方必须传入待发布边界对应的物理槽，不能默认使用
+        请求最终提交的槽。
+        """
+        if not 0 <= state_slot < pool.capacity:
+            raise IndexError(f"GDN active 槽位 {state_slot} 越界，容量 {pool.capacity}")
+        transcode_state(pool.dtype, pool.slot_fields(state_slot), self.dtype, self.slot_fields(checkpoint_slot))
+
     def save_from(
         self,
         pool: HybridStatePool,
         sequence_id: int,
         checkpoint_slot: int,
     ) -> None:
-        """保存请求当前 GDN state。"""
-        slot = pool.slot_for(sequence_id)
-        transcode_state(pool.dtype, pool.slot_fields(slot), self.dtype, self.slot_fields(checkpoint_slot))
+        """保存请求当前已提交的 GDN state。"""
+        self.save_from_slot(pool, pool.slot_for(sequence_id), checkpoint_slot)
 
     def load_into(
         self,
