@@ -12,11 +12,12 @@
     "tableA_capacity": {
       "arms": [
         "bf16_fp16kv",
+        "w8a8_fp16kv",
         "w8a8_fp8kv"
       ],
       "groups": 1,
       "seeds": [
-        20260929
+        20261003
       ],
       "concurrency": [
         1
@@ -31,15 +32,37 @@
         "mode": "capacity"
       }
     },
+    "tableA_tpot": {
+      "arms": [
+        "bf16_fp16kv",
+        "w8a8_fp16kv",
+        "w8a8_fp8kv"
+      ],
+      "groups": 1,
+      "seeds": [
+        20261003
+      ],
+      "concurrency": [
+        1,
+        8
+      ],
+      "engine_overrides": {
+        "gpu_memory_utilization": 0.85,
+        "max_num_seqs": 8,
+        "max_model_len": 1344,
+        "max_num_batched_tokens": 1344
+      }
+    },
     "tableA_ppl": {
       "arms": [
         "bf16_fp16kv",
+        "w8a8_fp16kv",
         "w8a8_fp8kv"
       ],
       "arm_set": "production",
       "groups": 1,
       "seeds": [
-        20260929
+        20261003
       ],
       "concurrency": [
         1
@@ -67,36 +90,25 @@
     "table1": {
       "arms": [
         "baseline",
+        "core_only",
+        "producer_only",
         "core_producer"
       ],
-      "groups": 3,
+      "groups": 1,
       "seeds": [
-        20260929
+        20261003
       ],
       "concurrency": [
         1,
-        64
-      ],
-      "arm_order_by_group": [
-        [
-          "baseline",
-          "core_producer"
-        ],
-        [
-          "core_producer",
-          "baseline"
-        ],
-        [
-          "baseline",
-          "core_producer"
-        ]
+        8,
+        16
       ],
       "engine_overrides": {
         "gpu_memory_utilization": 0.85,
-        "max_num_seqs": 64,
+        "max_num_seqs": 16,
         "max_model_len": 1344,
         "max_num_batched_tokens": 1344,
-        "num_kvcache_blocks": "TBD_TABLE1_COMMON_KV_BLOCKS"
+        "num_kvcache_blocks": 8192
       }
     },
     "table2": {
@@ -107,19 +119,31 @@
       ],
       "groups": 1,
       "seeds": [
-        20260929
+        20261003
       ],
       "engine_overrides": {
         "gpu_memory_utilization": 0.9,
         "hybrid_state_cache_interval": 512,
-        "hybrid_state_cache_slots": "TBD_9B_CHECKPOINT_SLOTS",
-        "hybrid_state_host_bytes": 17179869184,
+        "hybrid_state_host_bytes": 34359738368,
         "hybrid_state_host_staging_slots": 2,
-        "num_kvcache_blocks": "TBD_TABLE2_COMMON_KV_BLOCKS"
+        "hybrid_swap_host_bytes": 8589934592
       },
       "scenarios": {
-        "budget_4gib": {
-          "trace_time_stretch": "TBD_TRACE_TIME_STRETCH"
+        "slots8": {
+          "trace_time_stretch": 5.0,
+          "engine_overrides": {
+            "hybrid_state_cache_slots": 8
+          },
+          "arms": [
+            "gpu_only",
+            "host_async"
+          ]
+        },
+        "slots73": {
+          "trace_time_stretch": 5.0,
+          "engine_overrides": {
+            "hybrid_state_cache_slots": 73
+          }
         }
       },
       "workload": {
@@ -127,120 +151,95 @@
         "trace_url": "https://github.com/kvcache-ai/Mooncake/blob/16b7ba3c7364eb8d36d04378bc7d28013bea1a1e/FAST25-release/traces/toolagent_trace.jsonl",
         "trace_sha256": "48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71",
         "trace_window_s": 120.0,
-        "trace_warmup_s": 10.0,
-        "trace_input_cap": 32768,
+        "trace_warmup_s": 24.0,
+        "trace_input_cap": 131072,
         "drain_timeout_s": 300.0,
-        "max_model_len": 33792,
+        "max_model_len": 133120,
         "max_num_batched_tokens": 2048,
-        "max_num_seqs": 32,
+        "max_num_seqs": 128,
         "slo_tpot_ms": 30.0,
         "slo_ttft_ms": 500.0,
         "timeline_bin_s": 1.0
-      }
+      },
+      "capacity_policy": "natural"
     },
     "table3_pressure": {
       "arms": [
         "recompute",
+        "recompute_watermark",
         "hybrid_swap",
         "hybrid_swap_watermark"
       ],
-      "groups": 2,
-      "seeds": [
-        20260929
-      ],
-      "engine_overrides": {
-        "gpu_memory_utilization": 0.9
-      },
-      "engine_overrides_by_arm": {
-        "hybrid_swap": {
-          "hybrid_swap_host_bytes": 34359738368
-        },
-        "hybrid_swap_watermark": {
-          "hybrid_swap_host_bytes": 34359738368
-        }
-      },
-      "scenarios": {
-        "dapo_burst": {}
-      },
-      "workload": {
-        "traffic_pattern": "burst",
-        "rollout_stage": "replay",
-        "rollout_file": "data/dapo/rollout-9b-10x16.json",
-        "rollout_sha256": "3d7cdd34091222f3fbb986ab7f79b19c6a2bee4f2cfcfbedfb9b30c8a16113b7",
-        "rollout_lengths_file": "TBD_9B_ROLLOUT_LENGTHS_FILE",
-        "rollout_lengths_sha256": "TBD_9B_ROLLOUT_LENGTHS_SHA256",
-        "servegen_dir": "data/servegen/deepseek-r1",
-        "servegen_sha256": "83a41493ae6ba7446ffabdeef861a3bfadfec496f302eb05236aa73627847a9e",
-        "servegen_start_s": 72000,
-        "servegen_rate_scale": "TBD_9B_BACKGROUND_RATE_SCALE",
-        "servegen_input_cap": 57284,
-        "servegen_output_cap": 32768,
-        "burst_at_s": "TBD_9B_BURST_AT_S",
-        "burst_background_after_s": "TBD_9B_BACKGROUND_AFTER_S",
-        "max_model_len": 90112,
-        "max_num_batched_tokens": 2048,
-        "max_num_seqs": 256,
-        "progress_interval_s": 10.0,
-        "session_time_limit_s": 2400.0,
-        "drain_timeout_s": 7200.0,
-        "slo_ttft_ms": 2000.0,
-        "slo_tpot_ms": 50.0,
-        "timeline_bin_s": 1.0
-      },
       "capacity_policy": "natural",
-      "require_preemption": true,
-      "measurement": "burst"
-    },
-    "table3": {
-      "arms": [
-        "no_preempt",
-        "recompute",
-        "hybrid_swap"
-      ],
-      "groups": 1,
-      "seeds": [
-        20260929
-      ],
       "engine_overrides": {
         "gpu_memory_utilization": 0.9,
-        "num_kvcache_blocks": "TBD_FIXED_COMMON_KV_BLOCKS",
-        "max_num_seqs": 2
+        "hybrid_state_active_dtype": "int8",
+        "quantized_prefill_backend": "flash_attn"
       },
       "engine_overrides_by_arm": {
         "hybrid_swap": {
-          "hybrid_swap_host_bytes": 4294967296
+          "hybrid_swap_host_bytes": 8589934592
+        },
+        "hybrid_swap_watermark": {
+          "hybrid_swap_host_bytes": 8589934592
         }
       },
+      "groups": 1,
+      "measurement": "serving",
+      "require_preemption": false,
+      "scenarios": {
+        "ramp": {
+          "servegen_rate_segments": [
+            [
+              120.0,
+              0.12
+            ],
+            [
+              120.0,
+              0.2
+            ],
+            [
+              120.0,
+              0.65
+            ],
+            [
+              180.0,
+              0.12
+            ]
+          ]
+        }
+      },
+      "seeds": [
+        20261003
+      ],
       "workload": {
-        "context": 32768,
-        "decode_tokens": 64,
-        "max_num_batched_tokens": 4096,
-        "trace_events": [
-          {
-            "boundary": "after_first_prefill_chunk",
-            "kind": "prefill_mid",
-            "target": 1
-          },
-          {
-            "after_output_tokens": 16,
-            "kind": "decode_mid",
-            "target": 0
-          }
-        ],
-        "warmup_passes": 1,
-        "weights": "fp8_w8a8"
+        "drain_timeout_s": 600.0,
+        "max_model_len": 49152,
+        "max_num_batched_tokens": 2048,
+        "max_num_seqs": 384,
+        "measurement_duration_s": 480.0,
+        "progress_interval_s": 15.0,
+        "servegen_dir": "data/servegen/deepseek-r1",
+        "servegen_input_cap": 32768,
+        "servegen_output_cap": 16384,
+        "servegen_sha256": "83a41493ae6ba7446ffabdeef861a3bfadfec496f302eb05236aa73627847a9e",
+        "servegen_start_s": 72000,
+        "session_time_limit_s": 900.0,
+        "slo_tpot_ms": 50.0,
+        "slo_ttft_ms": 2000.0,
+        "timeline_bin_s": 1.0,
+        "traffic_pattern": "servegen",
+        "warmup_duration_s": 60.0
       }
     }
   },
   "metadata": {
     "model_name": "Qwen3.5-9B",
     "target_gpu": "GeForce RTX 5090 32GB (sm_120)",
-    "note": "9B/5090 待标定模板，沿用 27B 的精简表结构而非工作点。解码 C=1/64 同 seed 三次成对重复，容量与 PPL 各一次；突发三臂同 seed 各重复两次。配置含 TBD，标定并冻结前不可正式运行。",
-    "calibration_note": "TBD_RECORD_GPU_UUID_9B_NATURAL_CAPACITIES_AND_WORKLOAD",
-    "capacity_contract": "表 1/2/固定抢占表须按 9B 各臂实测 auto 容量确定共同钉值；容量表使用 auto；突发压力表三臂各用自然容量，swap staging 的显存成本计入比较。",
-    "pressure_candidate_note": "ServeGen 背景 + 定时 DAPO rollout 突发，冻结 9B 自然长度后按 ignore_eos 重放并运行到全部完成。候选为 10 题 × 16 条、上限 8192：RTX 5090 的 eager/recompute、S=256 容量探针为 891440 KV token，对应名义压力比 1.50；正式 graph 与 swap 各臂容量、9B 长度、背景速率、注入时刻及实际抢占均待标定。不能使用 4B/27B 的冻结长度。",
-    "checkpoint_budget_bytes": 4294967296,
-    "checkpoint_budget_note": "4 GiB 为候选 GPU checkpoint 预算；9B INT8 快照实际大小与槽位数待测，不复用 27B 的 100 槽。",
+    "note": "9B/5090 README 主表配置：量化（容量 / TPOT / PPL）、GDN 解码、混合前缀缓存、抢占恢复。抢占恢复（table3_pressure）与 benchmark/servegen-9b.json 的矩阵相同，已由该单 seed 批次跑完；重测其余表时用不含 table3_pressure 的冻结子集，不重跑抢占恢复。",
+    "calibration_note": "RTX 5090 GPU-24511e51-f231-22ab-b28a-a52d6795b1c5。表 2 拉伸 5 倍：300 s 窗口、不截断时 no_prefix 每请求预填充 9,262 token，拉伸 3 倍需 ~1.84 万 token/s，而实测服务能力 ~1.4 万 token/s，队列涨到 465、TTFT p50 203 s、88 条超时（data/readme-9b-table2-20261003-diverged-s3）；5 倍时负载约为容量的 80%。KV 用自然容量。表 1 钉 8,192 块（C=16 下限 1,344）。",
+    "capacity_contract": "容量表使用 auto；表 1 三档并发共用钉值 8192 块；表 2 各臂取自然 KV 容量，快照池与 staging 的显存成本计入比较；抢占恢复表各臂自然容量。",
+    "checkpoint_budget_note": "README 前缀缓存表：Mooncake Tool&Agent 前 120 s（预热 24 s）、拉伸 5 倍、不截断、最大并发 128、自然 KV；GPU 快照池 8 槽（0.11 GiB）与 73 槽（1 GiB，Config 默认）两档，各对比仅 GPU 与 GPU + 32 GiB CPU 层，换出预算 8 GiB。已跑批次：data/readme-9b-l2-proof-20261003（8 槽）、data/readme-9b-l2-slots73-20261003（73 槽）、data/readme-9b-noprefix-w120-20261003（无前缀缓存，只在 slots73 场景跑一次）。README 表中 4 GiB（295 槽）两行来自 300 s 窗口的另一组负载，冻结配置见 data/readme-9b-table2-20261003/pilot-config.json，明细在 docs/benchmark-details.md 第 0 节。",
     "ppl_note": "完整 WikiText-2 test；两臂 arm_set=production，显式 enforce_eager=true。只覆盖 teacher-forced cache-aware PPL，不代表 decode 路径或 INT8 前缀快照质量。",
     "slo_note": "SLO 阈值仅为诊断参考，不是 9B 部署承诺，不用于挑选工作点。",
     "torch_compile_disable": "0",
@@ -252,7 +251,6 @@
       "attention_backend": "cuda",
       "w8a8_fp8_gemm_backend": "cutlass",
       "w8a8_fp8_producer_backend": "cuda"
-    },
-    "pressure_headline": "9B 尚未标定或实测；零抢占或突发未全部完成时不得给出 swap/watermark 完成时间收益。"
+    }
   }
 }

@@ -58,6 +58,32 @@ GEMM_SHAPES_27B = (
 )
 CUTLASS_TILES = ("m16", "m32", "wide", "vllm_n4k", "vllm_big", "vllm_n8k", "vllm_n4k_streamk")
 
+# 9B（RTX 5090）几何：hidden 4096、intermediate 12288；full attention Q/KV heads 16/4、head_dim 256；
+# GDN H/HV/K/V/conv = 16/32/128/128/4（conv_dim 8192）。q_proj 带输出门所以 N 翻倍，k/v 各 1024。
+GEOMETRIES = {
+    "27b": dict(HIDDEN=5120, INTERMEDIATE=17408, ATTN_Q_HEADS=24, ATTN_KV_HEADS=4, GDN_HV=48,
+                GEMM_SHAPES_27B=GEMM_SHAPES_27B),
+    "9b": dict(HIDDEN=4096, INTERMEDIATE=12288, ATTN_Q_HEADS=16, ATTN_KV_HEADS=4, GDN_HV=32,
+               GEMM_SHAPES_27B=(
+                   ("attn_q_proj", 8192, 4096),
+                   ("attn_kv_proj", 1024, 4096),
+                   ("attn_o_proj", 4096, 4096),
+                   ("gdn_in_proj_qkvz", 12288, 4096),
+                   ("gdn_in_proj_ba", 64, 4096),
+                   ("gate_up_proj", 24576, 4096),
+                   ("down_proj", 4096, 12288),
+                   ("gdn_out_proj", 4096, 4096),
+               )),
+}
+
+
+def use_geometry(name: str) -> None:
+    """改写模块级几何常量；各检查在调用时才读这些名字，因此必须在跑检查前调用。"""
+    globals().update(GEOMETRIES[name])
+    global GDN_KEY_DIM, GDN_CONV_DIM
+    GDN_KEY_DIM = GDN_H * GDN_K
+    GDN_CONV_DIM = 2 * GDN_KEY_DIM + GDN_HV * GDN_V
+
 
 class CheckFailure(AssertionError):
     pass
@@ -886,7 +912,9 @@ def main() -> int:
     parser.add_argument("--only", nargs="+", choices=sorted(CHECKS), help="只跑这些检查")
     parser.add_argument("--list", action="store_true", help="列出检查项后退出（不需要 GPU）")
     parser.add_argument("--any-arch", action="store_true", help="允许在 sm_120 以外的卡上运行")
+    parser.add_argument("--geometry", choices=sorted(GEOMETRIES), default="27b", help="模型几何")
     args = parser.parse_args()
+    use_geometry(args.geometry)
     if args.list:
         for name, fn in CHECKS.items():
             print(f"{name:24s} {(fn.__doc__ or '').strip().splitlines()[0]}")

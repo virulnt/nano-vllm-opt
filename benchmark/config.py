@@ -117,11 +117,12 @@ _FUSION_FIELDS = frozenset({
     "w8a8_fp8_producer_backend",
 })
 # 换量化路径必然一起变的字段。它们同时变化是能力矩阵的结果，不是实验设计的选择，
-# 因此 Table A 的结论只能落在整条路径上。
+# 因此 Table A 的结论只能落在整条路径上。quantized_prefill_backend 的 auto 只在量化 KV 上
+# 解析为 flash_attn，原精度 KV 恒为 native，同样随 KV 路径变化。
 _PATH_FIELDS = frozenset({
     "model", "quantization", "kvcache_dtype", "attention_backend", "kvcache_block_size",
     "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "w8a8_producer_fusion",
-    "num_kvcache_blocks",
+    "num_kvcache_blocks", "quantized_prefill_backend",
 })
 _HOST_CHECKPOINT_FIELDS = frozenset({
     "hybrid_state_host_bytes", "hybrid_state_host_lookup", "hybrid_state_host_staging_slots",

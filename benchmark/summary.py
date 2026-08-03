@@ -504,8 +504,10 @@ def _table2_arrival_bursts(rows: Sequence[dict]) -> dict | None:
         return None
     requests = load_trace(path)
     start = requests[0].arrival_s
+    offset = float(workload.get("trace_window_offset_s", 0.0))
     measured = [r for r in requests
-                if float(workload["trace_warmup_s"]) <= r.arrival_s - start < float(workload["trace_window_s"])]
+                if offset + float(workload["trace_warmup_s"])
+                <= r.arrival_s - start < offset + float(workload["trace_window_s"])]
     return arrival_burst_stats(measured)
 
 
@@ -932,6 +934,18 @@ def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
                 values = [obs.get(key) for obs in observations]
                 if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
                     arm_entry[key] = _absolute_stats(values, allow_zero=True)
+            # 分段速率负载的洪峰口径；旧批次或单段负载没有这些字段，不渲染、不否决。
+            for key in ("surge_e2e_p95_s", "surge_stall_p95_s"):
+                values = [obs.get(key) for obs in observations]
+                if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+                    arm_entry[key] = _absolute_stats(values, allow_zero=True)
+            if all("recovery_clear_s" in obs for obs in observations):
+                # 没清空的 seed 是 None：不能剔除后取中位数，否则把「没恢复」读成「恢复得快」。
+                cleared = [obs["recovery_clear_s"] for obs in observations]
+                arm_entry["recovery_not_cleared"] = sum(v is None for v in cleared)
+                if arm_entry["recovery_not_cleared"] == 0:
+                    arm_entry["recovery_clear_s"] = _absolute_stats(cleared, allow_zero=True)
+            arm_entry["surge_incomplete"] = sum(int(obs.get("surge_incomplete") or 0) for obs in observations)
             preempted = [obs.get("cohort_preempted_requests") for obs in observations]
             arm_entry["cohort_preempted_requests"] = (
                 sum(preempted) if all(isinstance(v, int) for v in preempted) else None)
@@ -1089,7 +1103,8 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
     if "trace_path" in t2w:
         t2_protocol = (
             f"Mooncake FAST'25 Tool&Agent trace ({t2w.get('trace_path')}, sha256 "
-            f"{str(t2w.get('trace_sha256'))[:12]}); first {t2w.get('trace_window_s')} s, "
+            f"{str(t2w.get('trace_sha256'))[:12]}); window start={t2w.get('trace_window_offset_s', 0)} s, "
+            f"{t2w.get('trace_window_s')} s window, "
             f"first {t2w.get('trace_warmup_s')} s as cache warmup; input capped at "
             f"{t2w.get('trace_input_cap')} (512-aligned); original output lengths; stretch="
             + ", ".join(f"{name}: {spec.get('trace_time_stretch')}x"
@@ -1155,6 +1170,26 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"{t3p.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB"]
         if t3p and t3p_w.get("traffic_pattern") in ("rollout", "burst") else
         ["Table 3 pressure protocol",
+         f"ServeGen production-parameter-driven synthetic workload ({t3p_w.get('servegen_dir')}, "
+         f"sha256 {str(t3p_w.get('servegen_sha256'))[:12]}; start={t3p_w.get('servegen_start_s')} s); "
+         f"variable input/output lengths, caps={t3p_w.get('servegen_input_cap')}/"
+         f"{t3p_w.get('servegen_output_cap')} tokens; "
+         + "; ".join(
+             f"{name}: controlled rate segments={settings['servegen_rate_segments']}"
+             if settings.get("servegen_rate_segments") is not None
+             else f"{name}: rate_scale={settings.get('servegen_rate_scale')}"
+             for name, scenario in (t3p.get("scenarios") or {"default": {}}).items()
+             for settings in [{**t3p_w, **scenario}])
+         + f"; warmup/measure/drain={t3p_w.get('warmup_duration_s')}/"
+         f"{t3p_w.get('measurement_duration_s')}/{t3p_w.get('drain_timeout_s')} s; "
+         f"{_seed_count_text(t3p)}; max_len/batched/seqs={t3p_w.get('max_model_len')}/"
+         f"{t3p_w.get('max_num_batched_tokens')}/{t3p_w.get('max_num_seqs')}; prefix cache off; "
+         f"GPU util={t3p.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
+         f"KV capacity={t3p.get('capacity_policy', 'common')}; "
+         f"requested blocks={t3p.get('engine_overrides', {}).get('num_kvcache_blocks', 'auto')}; "
+         f"swap host={t3p.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB"]
+        if t3p and t3p_w.get("traffic_pattern") == "servegen" else
+        ["Table 3 pressure protocol",
          f"unique prompts, {t3p_w.get('prompt_tokens')} / {t3p_w.get('output_tokens')} tokens, Poisson "
          + ", ".join(f"{name}: {spec.get('offered_rate_req_s')} req/s"
                      for name, spec in t3p.get("scenarios", {}).items())
@@ -1181,6 +1216,14 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"{ppl.get('workload', {}).get('stride')}/{ppl.get('workload', {}).get('cache_chunk_size')}; "
          f"resolved enforce_eager={_values_text(cell['resolved_config'].get('enforce_eager') for cell in rows('tableA_ppl') if cell.get('status') == 'ok')}"],
     ]
+    # 单表标定没有执行其它协议，不能用 None 占位行暗示跑过 Poisson / 固定抢占。
+    protocol_tables = {
+        "Table 1 protocol": {"table1"}, "Table 2 protocol": {"table2"},
+        "Table 3 protocol": {"table3"}, "Table 3 pressure protocol": {"table3_pressure"},
+        "Table A protocols": {"tableA_capacity", "tableA_tpot", "tableA_ppl"},
+    }
+    table_rows = [row for row in table_rows
+                  if row[0] not in protocol_tables or protocol_tables[row[0]] & matrix.keys()]
     # 预算是请求值；以下逐臂行来自已构建引擎的 resolved config 和真实 tensor allocation。
     for table in ("table1", "table2", "table3_pressure", "table3", "tableA_capacity",
                   "tableA_tpot", "tableA_ppl"):
@@ -1337,6 +1380,9 @@ def render_tables(summary: dict) -> str:
                   f"| Runtime | PyTorch {software.get('torch', '')}；CUDA {software.get('cuda', '')}；"
                   f"Triton {software.get('triton', '')} |",
                   "| Execution | 以各表 resolved 配置为准；decode 使用精确 batch CUDA Graph，PPL 配置单列 |"]
+        if setup.get("note"):
+            note = str(setup["note"]).replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| Batch note | {note} |")
         lines += [f"| {name} | {value} |" for name, value in setup.get("table0_rows", ())]
         lines += [""]
 
@@ -1527,9 +1573,32 @@ def render_tables(summary: dict) -> str:
     elif "table3_pressure" in tables:
         entry, spec = tables["table3_pressure"], table_spec("table3_pressure", summary.get("matrix", {}).get("table3_pressure"))
         scenarios = entry.get("scenarios", {})
-        lines += ["### 表 3：自然内存压力下的抢占恢复", "",
-                  "| 压力场景 | 恢复策略 | 水位策略 | 输出吞吐 ↑ | 请求完成时延 p95 ↓ | 输出间隔 p99 ↓ |",
-                  "| --- | --- | --- | ---: | ---: | ---: |"]
+        title = ("### 表 3：ServeGen 工作点标定（非正式性能结果）"
+                 if setup.get("benchmark_mode") == "calibration"
+                 else "### 表 3：自然内存压力下的抢占恢复")
+        # 有分段速率时多给三列洪峰口径：整段窗口的 p95 / p99 会稀释洪峰损失。
+        surge_cols = any("surge_e2e_p95_s" in stat and "surge_stall_p95_s" in stat
+                         for scenario_entry in scenarios.values()
+                         for stat in scenario_entry["arms"].values())
+        lines += [title, "",
+                  "| 压力场景 | 恢复策略 | 水位策略 | 输出吞吐 ↑ | 请求完成时延 p95 ↓ | 输出间隔 p99 ↓ |"
+                  + (" 洪峰请求完成时延 p95 ↓ | 每请求最大停顿 p95 ↓ | 洪峰后队列清空 ↓ |" if surge_cols else ""),
+                  "| --- | --- | --- | ---: | ---: | ---: |" + (" ---: | ---: | ---: |" if surge_cols else "")]
+
+        def surge_cells(stat):
+            if not surge_cols:
+                return ""
+            e2e, stall = stat.get("surge_e2e_p95_s"), stat.get("surge_stall_p95_s")
+            if "recovery_clear_s" in stat:
+                clear = f"{stat['recovery_clear_s']['median']:,.0f} s"
+            elif stat.get("recovery_not_cleared"):
+                clear = f"未清空（{stat['recovery_not_cleared']} 个 seed）"
+            else:
+                clear = "—"
+            e2e_text = "—" if e2e is None else f"{e2e['median']:,.2f} s"
+            stall_text = "—" if stall is None else f"{stall['median']:,.2f} s"
+            return f" {e2e_text} | {stall_text} | {clear} |"
+
         for scenario, scenario_entry in scenarios.items():
             rate = scenario_entry.get("offered_rate_req_s")
             label = TABLE3_PRESSURE_LABELS.get(scenario, scenario)
@@ -1544,7 +1613,7 @@ def render_tables(summary: dict) -> str:
                     f"| {label} | {recovery} | {watermark} | "
                     f"{stat['output_throughput_tok_s']['median']:,.1f} tok/s | "
                     f"{stat['e2e_p95_s']['median']:,.2f} s | "
-                    f"{ms(stat['itl_p99_s'])} ms |"
+                    f"{ms(stat['itl_p99_s'])} ms |" + surge_cells(stat)
                 )
         single_seed = _seed_count(summary.get("matrix", {}).get("table3_pressure", {})) == 1
         lines += ["", ("单 seed：每格是该固定负载下的一次观测，不是 seed 间中位数，尾延迟只代表该负载。"

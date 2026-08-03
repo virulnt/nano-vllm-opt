@@ -61,7 +61,10 @@ class Config:
     enable_prefix_cache: bool = True
 
     # Hybrid prefix：GPU / Host GDN checkpoints。
-    hybrid_state_cache_slots: int = 8
+    # GPU 检查点池默认 73 槽：Qwen3.5 INT8 检查点每槽 14,548,992 B，约 1 GiB。9B / RTX 5090 的 Mooncake
+    # Tool&Agent 回放中，73 槽单靠 GPU 只缺约 3% 可复用快照，CPU 层补齐后与 8 槽 + CPU 的复用相同；
+    # 再往上加槽只占显存、挤掉 KV。只开前缀缓存时才分配。
+    hybrid_state_cache_slots: int = 73
     hybrid_state_cache_interval: int = 512
     hybrid_state_gpu_eviction_policy: str = "lru"
     hybrid_state_host_bytes: int | None = None

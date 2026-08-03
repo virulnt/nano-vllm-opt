@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1800" height="1366" viewBox="0 0 1800 1366">
 <title>04-gdn-layer</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 04  ·  主线 1 · 量化与解码</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 04  ·  主线 1 · 量化与解码 · 9B / RTX 5090</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">GDN 层：张量形状与执行路径</text>
-<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">Qwen3.5-4B 实际维度  /  投影 → 卷积 → delta rule → Gated RMSNorm → W8A8 out_proj  /  prefill 与 cached decode 的两条执行路径</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">Qwen3.5-9B 实际维度  /  投影 → 卷积 → delta rule → Gated RMSNorm → W8A8 out_proj  /  prefill 与 cached decode 的两条执行路径</text>
 <polyline points="48.00,143.00 1752.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="170.00" width="1704.00" height="500.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">A  /  一个 GDN 层的前向  ·  T = 本步 packed token 数  ·  R = active pool 容量  ·  括号内为 Qwen3.5-4B 取值</text>
+<text x="66.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">A  /  一个 GDN 层的前向  ·  T = 本步 packed token 数  ·  R = active pool 容量  ·  括号内为 Qwen3.5-9B 取值</text>
 <rect x="66.00" y="339.00" width="56.00" height="84.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <polyline points="66.00,353.00 122.00,353.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <polyline points="66.00,367.00 122.00,367.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
@@ -17,7 +17,7 @@
 <polyline points="94.00,339.00 94.00,423.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <polyline points="108.00,339.00 108.00,423.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <text x="94.00" y="445.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">X</text>
-<text x="94.00" y="464.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">[T, 2560]</text>
+<text x="94.00" y="464.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">[T, 4096]</text>
 <rect x="150.00" y="337.00" width="150.00" height="88.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <text x="225.00" y="367.99" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="middle">input_layernorm</text>
 <text x="225.00" y="389.51" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">W8A8：一次 kernel</text>
@@ -26,10 +26,10 @@
 <polyline points="137.00,385.00 146.00,381.00 137.00,377.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="340.00" y="285.00" width="180.00" height="70.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="430.00" y="315.32" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">in_proj_qkvz</text>
-<text x="430.00" y="338.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">2560 → 12288</text>
+<text x="430.00" y="338.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">4096 → 12288</text>
 <rect x="340.00" y="409.00" width="180.00" height="70.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="430.00" y="439.32" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">in_proj_ba</text>
-<text x="430.00" y="462.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">2560 → 64</text>
+<text x="430.00" y="462.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">4096 → 64</text>
 <polyline points="302.00,365.00 320.00,365.00 320.00,320.00 336.00,320.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="327.00,324.00 336.00,320.00 327.00,316.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="302.00,397.00 320.00,397.00 320.00,444.00 336.00,444.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
@@ -63,7 +63,7 @@
 <polyline points="1307.00,324.00 1316.00,320.00 1307.00,316.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="1545.00" y="285.00" width="120.00" height="70.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="1605.00" y="315.64" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">out_proj</text>
-<text x="1605.00" y="337.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">4096 → 2560</text>
+<text x="1605.00" y="337.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">4096 → 4096</text>
 <polyline points="1502.00,320.00 1541.00,320.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="1532.00,324.00 1541.00,320.00 1532.00,316.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1522.00" y="261.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">A8 [T,4096]</text>
@@ -76,7 +76,7 @@
 <polyline points="1715.33,290.00 1715.33,350.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <polyline points="1667.00,320.00 1684.00,320.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="1675.00,324.00 1684.00,320.00 1675.00,316.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1708.00" y="367.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[T,2560]</text>
+<text x="1708.00" y="367.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[T,4096]</text>
 <polyline points="430.00,283.00 430.00,233.00 1410.00,233.00 1410.00,271.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="1406.00,262.00 1410.00,271.00 1414.00,262.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1010.00" y="224.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">z = qkvz[:, C:] → [T, 32, 128]，以 strided view 直接送进 Gated RMSNorm</text>
@@ -106,13 +106,13 @@
 <text x="300.00" y="619.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">每步读 3 列历史 + 本 token，窗口左移写回</text>
 <rect x="1060.00" y="545.00" width="300.00" height="64.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <text x="1210.00" y="568.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">recurrent_state_cache  (S)</text>
-<text x="1210.00" y="590.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">[R, 32, 128, 128]  FP32 · 每层一份</text>
+<text x="1210.00" y="590.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">[R, 32, 128, 128] INT8 + scale · 每层一份</text>
 <polyline points="1245.00,543.00 1245.00,367.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="1249.00,376.00 1245.00,367.00 1241.00,376.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="1241.00,534.00 1245.00,543.00 1249.00,534.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1370.00" y="566.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">每层每请求 32·128·128·4 B = 2 MiB</text>
-<text x="1370.00" y="588.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">24 层合计 48 MiB，与上下文长度无关</text>
-<text x="66.00" y="658.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">维度：d=2560 · H_k=16 · H_v=32 · D_k=D_v=128 · C = 2·H_k·D_k + H_v·D_v = 8192 · w=4 · 32 层中 24 层 GDN · state_slots[B] 把请求映射到池中的行</text>
+<text x="1370.00" y="566.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">每层每请求 INT8 512 KiB + FP32 scales</text>
+<text x="1370.00" y="588.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">24 层含 conv 共约 13.9 MiB，与长度无关</text>
+<text x="66.00" y="658.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">维度：d=4096 · H_k=16 · H_v=32 · D_k=D_v=128 · C = 2·H_k·D_k + H_v·D_v = 8192 · w=4 · 32 层中 24 层 GDN · state_slots[B] 把请求映射到池中的行</text>
 <rect x="48.00" y="700.00" width="860.00" height="500.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="731.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">B  /  一个 value head 的一步：记忆 S（128×128）每 token 只做一次 rank-1 修正</text>
 <rect x="86.00" y="774.00" width="90.00" height="72.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
@@ -234,7 +234,7 @@
 <rect x="768.00" y="1245.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
 <text x="787.00" y="1254.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / 量化</text>
 <text x="48.00" y="1281.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · myvllm/engine/hybrid/state.py · operators/recurrent/gdn/cuda/{gdn_decode_core,causal_conv_update_qkv,gated_rmsnorm_quant}.cu · operators/gemm/{int8,fp8}/cutlass/</text>
-<text x="48.00" y="1301.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">维度取自 Qwen/Qwen3.5-4B config.json；公式与 FLA gated_delta_rule 一致（use_qk_l2norm_in_kernel=True）</text>
+<text x="48.00" y="1301.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">维度取自 Qwen/Qwen3.5-9B text_config；活动态默认 INT8。公式与 FLA gated_delta_rule 一致（use_qk_l2norm_in_kernel=True）</text>
 <text x="48.00" y="1327.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：T = cu_seqlens_q[-1] · B = len(seqs) · R = HybridStatePool.capacity · d = hidden_size · H_k = num_key_heads · H_v = num_value_heads · D_k = key_head_dim · D_v = value_head_dim · C = conv_dim · w = conv_kernel_size</text>
 <text x="48.00" y="1347.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    β = beta · g = gate（GDN 衰减门） · S_t = recurrent_state_cache[state_slots[b]] · q_hat / k_hat = L2 归一化后的 query / key · A_q / s_A = x_q / x_scale</text>
 </svg>

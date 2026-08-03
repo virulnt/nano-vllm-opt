@@ -58,6 +58,28 @@ SHAPE_LAYERS = {
     "down_proj": 64,
     "gdn_out_proj": 48,
 }
+# 9B（RTX 5090）：8 层 full attention（q 带输出门，k/v 各一个 N=1024 投影）、24 层 GDN、32 层 MLP。
+GEMM_SHAPES_9B = (
+    ("attn_q_proj", 8192, 4096),
+    ("attn_kv_proj", 1024, 4096),
+    ("attn_o_proj", 4096, 4096),
+    ("gdn_in_proj_qkvz", 12288, 4096),
+    ("gdn_in_proj_ba", 64, 4096),
+    ("gate_up_proj", 24576, 4096),
+    ("down_proj", 4096, 12288),
+    ("gdn_out_proj", 4096, 4096),
+)
+SHAPE_LAYERS_9B = {
+    "attn_q_proj": 8,
+    "attn_kv_proj": 16,
+    "attn_o_proj": 8,
+    "gdn_in_proj_qkvz": 24,
+    "gdn_in_proj_ba": 24,
+    "gate_up_proj": 32,
+    "down_proj": 32,
+    "gdn_out_proj": 24,
+}
+SHAPE_SETS = {"27b": (GEMM_SHAPES_27B, SHAPE_LAYERS), "9b": (GEMM_SHAPES_9B, SHAPE_LAYERS_9B)}
 # PRO 6000 L2 为 128 MB；刷 256 MB 保证挤掉最大的 gate_up 权重（178 MB 的一部分已放不下 L2）。
 FLUSH_BYTES = 256 * 1024 * 1024
 MODEL = "/root/autodl-tmp/models/Qwen3.5-27B-W8A8-FP8"
@@ -193,11 +215,12 @@ def run_tiles(args) -> int:
     from operators.gemm.fp8.cutlass import fp8_gemm, select_tile
 
     flush = torch.empty(FLUSH_BYTES, dtype=torch.int8, device="cuda")
+    shapes, shape_layers = SHAPE_SETS[args.shapes]
     rows = []
-    for layer, n, k in GEMM_SHAPES_27B:
+    for layer, n, k in shapes:
         b = (torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 2.0).to(torch.float8_e4m3fn)
         sb = torch.rand(n, device="cuda") * 0.02 + 1e-3
-        for m in (SMALL_M_LADDER if args.small_m else TILE_M_LADDER):
+        for m in (args.m or (SMALL_M_LADDER if args.small_m else TILE_M_LADDER)):
             a = (torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 2.0).to(torch.float8_e4m3fn)
             sa = torch.rand(m, device="cuda") * 0.02 + 1e-3
             auto = select_tile(m, n, k)
@@ -220,25 +243,27 @@ def run_tiles(args) -> int:
                 flush=True,
             )
 
-    print("\n按 27B 层数加权的每步总耗时（一次 forward 全部投影，us），auto 为现行分档：")
+    print(f"\n按 {args.shapes} 层数加权的每步总耗时（一次 forward 全部投影，us），auto 为现行分档：")
     header = f"  {'M':>5s} {'auto':>9s} {'oracle':>9s} " + " ".join(f"{t:>16s}" for t in CUTLASS_TILES)
     print(header)
     for m in sorted({r["m"] for r in rows}):
         sel = [r for r in rows if r["m"] == m]
-        auto_total = sum(r["us"][r["auto"]] * SHAPE_LAYERS[r["layer"]] for r in sel)
-        oracle_total = sum(r["us"][r["best"]] * SHAPE_LAYERS[r["layer"]] for r in sel)
-        per_tile = [sum(r["us"][t] * SHAPE_LAYERS[r["layer"]] for r in sel) for t in CUTLASS_TILES]
+        auto_total = sum(r["us"][r["auto"]] * shape_layers[r["layer"]] for r in sel)
+        oracle_total = sum(r["us"][r["best"]] * shape_layers[r["layer"]] for r in sel)
+        per_tile = [sum(r["us"][t] * shape_layers[r["layer"]] for r in sel) for t in CUTLASS_TILES]
         print(f"  {m:5d} {auto_total:9.0f} {oracle_total:9.0f} " + " ".join(f"{v:16.0f}" for v in per_tile))
 
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
-    out = RESULT_DIR / ("tiles-small-m.json" if args.small_m else "tiles.json")
+    ladder = "custom-m" if args.m else ("small-m" if args.small_m else "large-m")
+    out = RESULT_DIR / (f"tiles-{args.shapes}-{ladder}{args.tag}.json")
     payload = {
         "gpu": torch.cuda.get_device_name(),
         "cold_l2": True,
         "flush_bytes": FLUSH_BYTES,
         "warmup": args.warmup,
         "repeats": args.repeats,
-        "shape_layers": SHAPE_LAYERS,
+        "shape_layers": shape_layers,
+        "shapes": args.shapes,
         "rows": rows,
     }
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -456,6 +481,9 @@ def main() -> int:
     tiles.add_argument("--small-m", action="store_true", help="改扫 decode 区间 M=1–128")
     tiles.add_argument("--warmup", type=int, default=10)
     tiles.add_argument("--repeats", type=int, default=50)
+    tiles.add_argument("--shapes", choices=sorted(SHAPE_SETS), default="27b", help="投影形状集")
+    tiles.add_argument("--m", type=int, nargs="+", help="自定义 M 阶梯（覆盖 --small-m）")
+    tiles.add_argument("--tag", default="", help="结果文件名后缀，用于区分重复轮次")
     prefill = sub.add_parser("prefill")
     prefill.add_argument("--arm", choices=sorted(PREFILL_ARMS), required=True)
     prefill.add_argument("--lens", type=int, nargs="+", default=[2048, 8192])

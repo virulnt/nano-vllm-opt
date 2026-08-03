@@ -111,14 +111,23 @@ def arrival_burst_stats(requests: Sequence[TraceRequest]) -> dict[str, float | i
     }
 
 
-def select_window(requests: Sequence[TraceRequest], *, window_s: float, input_cap: int
+def select_window(requests: Sequence[TraceRequest], *, window_s: float, input_cap: int,
+                  start_s: float = 0.0
                   ) -> tuple[list[TraceRequest], dict[str, float | int]]:
-    """取 trace 开头 ``window_s`` 秒并截断，返回请求与截断偏差统计。"""
-    window = [r for r in requests if r.arrival_s - requests[0].arrival_s < window_s]
+    """取 trace 相对起点 ``[start_s, start_s + window_s)`` 的窗口并截断，返回请求与截断偏差统计。
+
+    ``start_s`` 相对第一条请求的到达时刻；分窗口实验用它选取后续窗口而不改变请求内容。
+    """
+    if start_s < 0:
+        raise ValueError(f"start_s={start_s} 不能为负")
+    t0 = requests[0].arrival_s
+    window = [r for r in requests
+              if start_s <= r.arrival_s - t0 < start_s + window_s]
     cut = [truncate(r, input_cap) for r in window]
     raw_tokens = sum(r.input_length for r in window)
     stats = {
         "requests": len(window),
+        "window_start_s": start_s,
         "truncated_requests": sum(r.input_length > input_cap for r in window),
         "removed_input_fraction": 1 - sum(r.input_length for r in cut) / raw_tokens if raw_tokens else 0.0,
         "trace_oracle_before_truncation": trace_oracle_ratio(window),

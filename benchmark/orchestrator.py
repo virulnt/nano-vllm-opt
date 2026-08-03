@@ -565,7 +565,7 @@ def _servegen_config(workload: dict) -> dict:
     output_cap = workload.get("servegen_output_cap")
     # 上限必须显式：要保留完整长尾就填数据最大值。否则超长请求会在引擎入口失败，
     # 等于静默改变了负载。
-    if not isinstance(input_cap, int) or not isinstance(output_cap, int) \
+    if type(input_cap) is not int or type(output_cap) is not int \
             or input_cap < 1 or output_cap < 1:
         raise OrchestratorError("ServeGen 负载必须显式给出正整数 servegen_input_cap / servegen_output_cap")
     if input_cap + output_cap > int(workload["max_model_len"]):
@@ -574,13 +574,24 @@ def _servegen_config(workload: dict) -> dict:
             f"超过 max_model_len={workload['max_model_len']}")
     # 分段速率（平稳 → 洪峰 → 回落）与单一 rate_scale 二选一。段首尾相接铺满整个会话，
     # 所以总时长必须等于 warmup + measurement，否则有一段到达会落在会话之外或留出空白。
+    start_s = workload.get("servegen_start_s")
+    if (not isinstance(start_s, (int, float)) or isinstance(start_s, bool)
+            or not math.isfinite(start_s) or start_s < 0):
+        raise OrchestratorError("servegen_start_s 必须是有限非负数")
+    for field in ("warmup_duration_s", "measurement_duration_s"):
+        value = workload.get(field)
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not math.isfinite(value) or value < 0
+                or (field == "measurement_duration_s" and value == 0)):
+            raise OrchestratorError(f"ServeGen {field} 必须是有限数，预热非负、测量为正")
     segments = workload.get("servegen_rate_segments")
     if segments is not None:
         if "servegen_rate_scale" in workload:
             raise OrchestratorError("servegen_rate_segments 与 servegen_rate_scale 只能给一个")
         if (not isinstance(segments, list) or not segments
                 or any(not isinstance(seg, list) or len(seg) != 2
-                       or any(not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0 for v in seg)
+                       or any(not isinstance(v, (int, float)) or isinstance(v, bool)
+                              or not math.isfinite(v) or v <= 0 for v in seg)
                        for seg in segments)):
             raise OrchestratorError("servegen_rate_segments 必须是非空的 [时长 s, rate_scale] 正数对列表")
         total = sum(float(seg[0]) for seg in segments)
@@ -588,6 +599,11 @@ def _servegen_config(workload: dict) -> dict:
         if abs(total - expected) > 1e-6:
             raise OrchestratorError(
                 f"servegen_rate_segments 总时长 {total} s 必须等于 warmup + measurement = {expected} s")
+    else:
+        scale = workload.get("servegen_rate_scale")
+        if (not isinstance(scale, (int, float)) or isinstance(scale, bool)
+                or not math.isfinite(scale) or scale <= 0):
+            raise OrchestratorError("servegen_rate_scale 必须是有限正数")
     return {
         "traffic_pattern": "servegen",
         "servegen_dir": str(directory),
@@ -682,6 +698,7 @@ def _table2_worker_request(payload: dict):
             "traffic_pattern": "mooncake",
             "trace_path": str(trace_path),
             "trace_window_s": window_s,
+            "trace_window_offset_s": float(workload.get("trace_window_offset_s", 0.0)),
             "trace_input_cap": int(workload["trace_input_cap"]),
             "trace_time_stretch": stretch,
             "prompt_tokens": int(workload["trace_input_cap"]),
@@ -829,6 +846,43 @@ def _cohort_request_stats(cohort: list[dict]) -> list[dict]:
     return stats
 
 
+def _surge_metrics(rows: list[dict], cohort: list[dict], per_request: list[dict],
+                   workload: dict) -> dict:
+    """分段速率负载的洪峰口径：整段窗口的 p95 / p99 把平稳、洪峰、回落混在一起，会稀释洪峰损失。
+
+    洪峰取 rate_scale 最大的一段（并列取最早）；洪峰请求按计划到达时刻落在该段内划分，
+    只含 measurement 段到达的请求。队列清空时间从洪峰段结束起算，到首个等待队列为 0 的采样 bin；
+    直到运行结束都没清空时为 None，不能当 0 读。未完成请求不进分位数，但单独计数。
+    """
+    segments = workload.get("servegen_rate_segments")
+    if not segments or len(segments) < 2:
+        return {}
+    lo = 0.0
+    surge_lo = surge_hi = None
+    peak = -math.inf
+    for duration, scale in segments:
+        if scale > peak:
+            peak, surge_lo, surge_hi = scale, lo, lo + float(duration)
+        lo += float(duration)
+    surge = [(record, row) for record, row in zip(cohort, per_request)
+             if record.get("planned_arrival_s") is not None
+             and surge_lo <= record["planned_arrival_s"] < surge_hi]
+    clear = None
+    if surge_hi < lo:
+        clear = next((row["bin_start_s"] - surge_hi for row in rows
+                      if row["bin_start_s"] >= surge_hi and row.get("waiting_requests_max") == 0), None)
+    return {
+        "surge_rate_scale": float(peak),
+        "surge_window_s": [surge_lo, surge_hi],
+        "surge_requests": len(surge),
+        "surge_incomplete": sum(record.get("completed_at_s") is None for record, _ in surge),
+        "surge_e2e_p95_s": _percentile([r["e2e_s"] for _, r in surge if r["e2e_s"] is not None], 0.95),
+        "surge_stall_p95_s": _percentile(
+            [r["max_itl_s"] for _, r in surge if r["max_itl_s"] is not None], 0.95),
+        "recovery_clear_s": clear,
+    }
+
+
 def _whole_run_metrics(rows: list[dict], cohort: list[dict]) -> dict:
     """整段运行（含 drain）的累计量：批处理负载的测量窗接近 0，窗口增量没有意义。"""
     last = rows[-1] if rows else {}
@@ -930,6 +984,7 @@ def _pressure_observation(cell: dict, workload: dict) -> dict:
     return {
         **_whole_run_metrics(rows, cohort),
         **_burst_metrics(cell),
+        **_surge_metrics(rows, cohort, per_request, workload),
         "waiting_first_quarter_mean": (sum(waiting[:quarter]) / quarter) if waiting else None,
         "waiting_last_quarter_mean": (sum(waiting[-quarter:]) / quarter) if waiting else None,
         "in_system_first_quarter_mean": (sum(in_system[:quarter]) / quarter) if in_system else None,

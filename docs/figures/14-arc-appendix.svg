@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1800" height="1676" viewBox="0 0 1800 1676">
 <title>14-arc-appendix</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 14  ·  附录</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 14  ·  附录 · 9B / RTX 5090</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">ARC 替换策略：根据淘汰历史调整前缀缓存</text>
-<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">可选策略，默认 LRU：prefix_cache_eviction_policy 或 hybrid_state_gpu_eviction_policy 设为 arc 时启用    ·    CPU 侧元数据决定复用哪个 GPU 物理块</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">9B / 5090 仍默认 LRU；可选策略：prefix_cache_eviction_policy 或 hybrid_state_gpu_eviction_policy 设为 arc 时启用    ·    CPU 侧元数据决定复用哪个 GPU 物理块</text>
 <polyline points="48.00,143.00 1752.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <text x="60.00" y="183.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">A  /  free 驻留分区 + ghost 反馈</text>
 <text x="1140.00" y="186.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">c = 物理块容量    p = T1 目标    初始 p = 0</text>

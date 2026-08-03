@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1606" viewBox="0 0 1640 1606">
 <title>07-w8a8-fusion</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 07  ·  主线 1 · 量化与解码</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 07  ·  主线 1 · 量化与解码 · 9B / RTX 5090</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">W8A8 与生产者融合：上游算子直接产出 A8</text>
-<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">一个 decoder layer 里的 5 个 producer fusion 点    /    INT8 与 FP8 共用同一套接线，只换量化尾段 policy</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">9B / 5090 · 一个 decoder layer 里的 5 个 producer fusion 点    /    INT8 与 FP8 共用同一套接线，只换量化尾段 policy</text>
 <polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="170.00" width="1544.00" height="700.00" rx="10" fill="#fcf3e6" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">A  /  decoder layer · 橙色框 = producer（上游算子 + per-token 量化融合成一个 kernel）</text>
@@ -174,7 +174,7 @@
 <rect x="972.00" y="900.00" width="620.00" height="330.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
 <text x="990.00" y="931.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">C  /  backend preset · 由 Config 固定，不做运行时探测</text>
 <text x="1000.00" y="966.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">operator_backend</text>
-<text x="1210.00" y="966.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">cutlass（默认）</text>
+<text x="1210.00" y="966.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">cutlass（5090 FP8 tile 独立分档）</text>
 <text x="1370.00" y="966.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">triton</text>
 <polyline points="996.00,978.00 1570.00,978.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
 <text x="1000.00" y="1004.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">attention</text>
