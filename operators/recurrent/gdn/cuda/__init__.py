@@ -14,9 +14,15 @@ from .kernel import (
     gdn_decode_core_gated_norm_multi_kernel_attributes,
     gdn_decode_core_gated_norm_multi_packed,
     gdn_decode_core_gated_norm_packed,
+    gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes,
+    gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes,
+    gdn_decode_core_gated_norm_quant_multi_packed,
+    gdn_decode_core_gated_norm_quant_packed,
     gdn_decode_core_kernel_attributes,
     gdn_decode_core_packed,
     load_extension,
+    programmatic_launch_active,
+    set_programmatic_launch,
 )
 
 __all__ = [
@@ -33,7 +39,13 @@ __all__ = [
     "gdn_decode_core_gated_norm_multi_kernel_attributes",
     "gdn_decode_core_gated_norm_multi_packed",
     "gdn_decode_core_gated_norm_packed",
+    "gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
+    "gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes",
+    "gdn_decode_core_gated_norm_quant_multi_packed",
+    "gdn_decode_core_gated_norm_quant_packed",
     "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
     "load_extension",
+    "programmatic_launch_active",
+    "set_programmatic_launch",
 ]

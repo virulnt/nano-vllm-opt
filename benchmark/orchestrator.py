@@ -252,7 +252,7 @@ def run_cell(request: CellRequest, *, batch_dir: Path | str, phase: str,
     失败格照样落盘且**不截断** stdout/stderr：只留成功臂的结果表答不出「哪些配置
     根本跑不起来」，而那恰恰是最该出现在报告里的信息。
     """
-    from tests.benchmarks.protocol import fingerprint_dataset, write_result_document
+    from benchmark.protocol import fingerprint_dataset, write_result_document
 
     if not dataset_fingerprint and request.table in SYNTHETIC_PROMPT_TABLES:
         # 合成 prompt 也是"实际喂进模型的样本"：没有指纹的运行按 protocol 的判定
@@ -334,7 +334,7 @@ def write_cell_document(cell: dict, request: CellRequest, *, batch_dir: Path | s
     `subdir` 用于把非主表观测（例如 Table 3 的 blocking 档）写进 diagnostics，
     它们同样要有 manifest 与索引，只是不参与主表统计。
     """
-    from tests.benchmarks.protocol import write_result_document
+    from benchmark.protocol import write_result_document
 
     root = Path(batch_dir) / (subdir or phase)
     cell_dir = root / request.table / request.cell_dirname
@@ -356,7 +356,7 @@ def write_cell_document(cell: dict, request: CellRequest, *, batch_dir: Path | s
 
 
 def _decode_worker(payload: dict, workdir: Path | str) -> dict:
-    from tests.benchmarks.subprocess_quant import WorkerRequest, run_worker
+    from benchmark.subprocess_quant import WorkerRequest, run_worker
 
     engine_kwargs = payload["engine_kwargs"]
     request = WorkerRequest(
@@ -375,7 +375,7 @@ def _ppl_worker(payload: dict, workdir: Path | str) -> dict:
     PPL 与 TPOT、容量各有自己的显存预算（2048 上下文的输出 logits 在 Qwen3.5 的
     248,320 词表上就要约 970 MiB），因此它是独立子协议，不共用 TPOT 的 workload。
     """
-    from tests.benchmarks.subprocess_quant import WorkerRequest, run_worker
+    from benchmark.subprocess_quant import WorkerRequest, run_worker
 
     engine_kwargs = dict(payload["engine_kwargs"])
     workload = payload["workload"]
@@ -529,7 +529,7 @@ def _table2_resolved_config(payload: dict, cell: dict) -> dict:
 
 
 def _table2_request_observations(cell: dict, workload: dict) -> list[dict]:
-    from tests.benchmarks.serving_metrics import meets_joint_slo, request_tpot_s, ttft_s
+    from benchmark.serving_metrics import meets_joint_slo, request_tpot_s, ttft_s
 
     cohort = [record for record in cell.get("records", ()) if record.get("phase") == "measurement"]
     prompt_tokens = cell.get("request_prompt_tokens") or []
@@ -624,7 +624,8 @@ def _servegen_config(workload: dict) -> dict:
 
 def _rollout_config(workload: dict) -> dict:
     """DAPO rollout 的 worker 配置：全部序列一次性提交，natural 阶段自然结束，replay 阶段按冻结长度重放。"""
-    from benchmark.rollout_workload import file_sha256
+    from hashlib import sha256
+    file_sha256 = lambda path: sha256(Path(path).read_bytes()).hexdigest()
 
     stage = workload["rollout_stage"]
     if stage not in ("natural", "replay"):
@@ -650,7 +651,7 @@ def _rollout_config(workload: dict) -> dict:
 
 
 def _table2_worker_request(payload: dict):
-    from tests.benchmarks.subprocess_quant import WorkerRequest
+    from benchmark.subprocess_quant import WorkerRequest
 
     engine_kwargs = dict(payload["engine_kwargs"])
     workload = payload["workload"]
@@ -688,7 +689,7 @@ def _table2_worker_request(payload: dict):
         window_s = float(workload["trace_window_s"])
         warmup_trace_s = float(workload["trace_warmup_s"])
         trace_path = _REPO_ROOT / workload["trace_path"]
-        # trace 不入库：文件缺失或内容与冻结的 sha256 不符时中止，不在另一份数据上出表。
+        # trace 由 prepare_9b 下载：文件缺失或内容与冻结的 sha256 不符时中止。
         if not trace_path.is_file():
             raise OrchestratorError(f"缺少 trace 文件 {trace_path}；下载地址见当前配置的 trace_url")
         digest = hashlib.sha256(trace_path.read_bytes()).hexdigest()
@@ -1035,7 +1036,7 @@ def _serving_worker(payload: dict, workdir: Path | str) -> dict:
     prefill 主列来自 `serving_runner.PrefillAccountant` 的逐请求实测（含抢占重算），
     不是引擎生命周期的命中计数除以 measurement 请求数——后者分子分母口径不一致。
     """
-    from tests.benchmarks.subprocess_quant import run_worker
+    from benchmark.subprocess_quant import run_worker
 
     workload = payload["workload"]
     request = _table2_worker_request(payload)
@@ -1466,7 +1467,7 @@ def _table3_cell(request: CellRequest, phase: str, frozen_fingerprint: str, *, s
 
 def _swap_worker(payload: dict, workdir: Path | str) -> dict:
     """Table 3 的一次调用：一个 recovery 配置下的两档，共用一次引擎构建。"""
-    from tests.benchmarks.subprocess_quant import WorkerRequest, run_worker
+    from benchmark.subprocess_quant import WorkerRequest, run_worker
 
     engine_kwargs = dict(payload["engine_kwargs"])
     workload = payload["workload"]

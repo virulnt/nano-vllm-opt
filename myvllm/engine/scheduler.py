@@ -100,7 +100,7 @@ class Scheduler:
 
     def __init__(self, config: Config):
         # 所有字段直接从 config 读取，不在本类里重复 Config 的默认值——Config 是
-        # 执行路径的唯一事实源（见 CLAUDE.md）。传非 Config 对象（测试桩）必须显式
+        # 执行路径的唯一事实源。传非 Config 对象（测试桩）必须显式
         # 提供 Scheduler 会读到的全部字段，见 `tests/helpers/scheduler_config.py`。
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens

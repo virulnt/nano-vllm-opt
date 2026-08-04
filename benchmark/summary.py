@@ -101,7 +101,7 @@ def load_cells(batch_dir: Path | str, *, phase: str = "pilot",
 
     cells: list[dict] = []
     fingerprints: set[str] = set()
-    from tests.benchmarks.protocol import RunManifest
+    from benchmark.protocol import RunManifest
 
     for result_path in result_paths:
         manifest_path = result_path.with_name("result.manifest.json")
@@ -514,7 +514,7 @@ def _table2_arrival_bursts(rows: Sequence[dict]) -> dict | None:
 def _summarize_table2(cells: list[dict], blockers: list[str],
                       sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
     """按 scenario × arm 合并 Table 2 的逐请求 cohort，绝不把 S1/S2 混入同一池。"""
-    from tests.benchmarks.serving_metrics import quantile, wilson_interval
+    from benchmark.serving_metrics import quantile, wilson_interval
 
     gate = blockers if sample_gate is None else sample_gate
     table = "table2"

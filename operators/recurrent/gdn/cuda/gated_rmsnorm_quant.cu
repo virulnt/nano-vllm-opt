@@ -230,10 +230,11 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
                                                     const at::Tensor &weight, const at::Tensor &state_slots,
                                                     int64_t num_key_heads, int64_t head_dim);
 at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
-                                          const at::Tensor &weight, const at::Tensor &state_slots);
+                                          const at::Tensor &weight, const at::Tensor &state_slots, bool programmatic);
 at::Tensor causal_conv_update_packed_multi_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                                 const at::Tensor &weight, const at::Tensor &state_slots,
-                                                const at::Tensor &out_slots, const at::Tensor &verify_cu);
+                                                const at::Tensor &out_slots, const at::Tensor &verify_cu,
+                                                bool programmatic);
 // 定义在 gdn_decode_core.cu。
 at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &A_log,
                                        const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
@@ -247,7 +248,8 @@ at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, c
                                                   double state_scale_min, const at::Tensor &state_slots,
                                                   const at::Tensor &norm_weight, int64_t num_key_heads,
                                                   int64_t head_dim, double scale, double recurrence_eps,
-                                                  double norm_eps);
+                                                  double norm_eps, const c10::optional<at::Tensor> &conv_state,
+                                                  const c10::optional<at::Tensor> &conv_weight, bool programmatic);
 std::map<std::string, int64_t> gdn_decode_core_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_kernel_attributes();
@@ -259,7 +261,25 @@ at::Tensor gdn_decode_core_gated_norm_multi_packed_cuda(const at::Tensor &mixed_
                                                         const at::Tensor &state_slots, const at::Tensor &out_slots,
                                                         const at::Tensor &verify_cu, const at::Tensor &norm_weight,
                                                         int64_t num_key_heads, int64_t head_dim, double scale,
-                                                        double recurrence_eps, double norm_eps);
+                                                        double recurrence_eps, double norm_eps, bool programmatic);
+void set_programmatic_launch(bool enabled);
+bool programmatic_launch_active();
+std::vector<at::Tensor> gdn_decode_core_gated_norm_quant_packed_cuda(
+    const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &output_gate, const at::Tensor &A_log,
+    const at::Tensor &dt_bias, const at::Tensor &recurrent_state, const c10::optional<at::Tensor> &state_scale,
+    double state_qmax, double state_scale_min, const at::Tensor &state_slots, const at::Tensor &norm_weight,
+    const at::Tensor &token_counters, int64_t num_key_heads, int64_t head_dim, double scale, double recurrence_eps,
+    double norm_eps, bool fp8, const c10::optional<at::Tensor> &conv_state,
+    const c10::optional<at::Tensor> &conv_weight, bool programmatic);
+std::vector<at::Tensor> gdn_decode_core_gated_norm_quant_multi_packed_cuda(
+    const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &output_gate, const at::Tensor &A_log,
+    const at::Tensor &dt_bias, const at::Tensor &recurrent_state, const c10::optional<at::Tensor> &state_scale,
+    double state_qmax, double state_scale_min, const at::Tensor &state_slots, const at::Tensor &out_slots,
+    const at::Tensor &verify_cu, const at::Tensor &norm_weight, const at::Tensor &token_counters,
+    int64_t num_key_heads, int64_t head_dim, double scale, double recurrence_eps, double norm_eps, bool fp8,
+    bool programmatic);
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes();
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_int8_kernel_attributes();
 // 定义在 checkpoint_quant.cu。
@@ -278,7 +298,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"), py::arg("num_key_heads"),
           py::arg("head_dim"));
     m.def("causal_conv_update_packed", &nano_gdn::causal_conv_update_packed_cuda, py::arg("projected_qkv"),
-          py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"));
+          py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"), py::arg("programmatic"));
     m.def("gdn_decode_core_packed", &nano_gdn::gdn_decode_core_packed_cuda, py::arg("mixed_qkv"), py::arg("ba"),
           py::arg("A_log"), py::arg("dt_bias"), py::arg("recurrent_state"), py::arg("state_scale"),
           py::arg("state_qmax"), py::arg("state_scale_min"), py::arg("state_slots"), py::arg("num_key_heads"),
@@ -287,16 +307,36 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("mixed_qkv"), py::arg("ba"), py::arg("output_gate"), py::arg("A_log"), py::arg("dt_bias"),
           py::arg("recurrent_state"), py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"),
           py::arg("state_slots"), py::arg("norm_weight"), py::arg("num_key_heads"), py::arg("head_dim"),
-          py::arg("scale"), py::arg("recurrence_eps"), py::arg("norm_eps"));
+          py::arg("scale"), py::arg("recurrence_eps"), py::arg("norm_eps"), py::arg("conv_state"),
+          py::arg("conv_weight"), py::arg("programmatic"));
     m.def("causal_conv_update_packed_multi", &nano_gdn::causal_conv_update_packed_multi_cuda,
           py::arg("projected_qkv"), py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"),
-          py::arg("out_slots"), py::arg("verify_cu"));
+          py::arg("out_slots"), py::arg("verify_cu"), py::arg("programmatic"));
     m.def("gdn_decode_core_gated_norm_multi_packed", &nano_gdn::gdn_decode_core_gated_norm_multi_packed_cuda,
           py::arg("mixed_qkv"), py::arg("ba"), py::arg("output_gate"), py::arg("A_log"), py::arg("dt_bias"),
           py::arg("recurrent_state"), py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"),
           py::arg("state_slots"), py::arg("out_slots"), py::arg("verify_cu"), py::arg("norm_weight"),
           py::arg("num_key_heads"), py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"),
-          py::arg("norm_eps"));
+          py::arg("norm_eps"), py::arg("programmatic"));
+    m.def("gdn_decode_core_gated_norm_quant_packed", &nano_gdn::gdn_decode_core_gated_norm_quant_packed_cuda,
+          py::arg("mixed_qkv"), py::arg("ba"), py::arg("output_gate"), py::arg("A_log"), py::arg("dt_bias"),
+          py::arg("recurrent_state"), py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"),
+          py::arg("state_slots"), py::arg("norm_weight"), py::arg("token_counters"), py::arg("num_key_heads"),
+          py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"), py::arg("norm_eps"), py::arg("fp8"),
+          py::arg("conv_state"), py::arg("conv_weight"), py::arg("programmatic"));
+    m.def("gdn_decode_core_gated_norm_quant_multi_packed",
+          &nano_gdn::gdn_decode_core_gated_norm_quant_multi_packed_cuda, py::arg("mixed_qkv"), py::arg("ba"),
+          py::arg("output_gate"), py::arg("A_log"), py::arg("dt_bias"), py::arg("recurrent_state"),
+          py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"), py::arg("state_slots"),
+          py::arg("out_slots"), py::arg("verify_cu"), py::arg("norm_weight"), py::arg("token_counters"),
+          py::arg("num_key_heads"), py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"),
+          py::arg("norm_eps"), py::arg("fp8"), py::arg("programmatic"));
+    m.def("gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes);
+    m.def("gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes);
+    m.def("set_programmatic_launch", &nano_gdn::set_programmatic_launch, py::arg("enabled"));
+    m.def("programmatic_launch_active", &nano_gdn::programmatic_launch_active);
     m.def("gdn_decode_core_gated_norm_multi_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_multi_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_multi_int8_kernel_attributes",
