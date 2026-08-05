@@ -56,8 +56,8 @@ def hybrid_state_allocation(engine) -> dict[str, int]:
 def compile_mode() -> dict[str, Any]:
     """记录本进程的 compile 环境。
 
-    `tests/conftest.py` 对 `TORCH_COMPILE_DISABLE` 用 `setdefault("1")`，那是 pytest
-    路径下的取值；本 worker 不经 pytest 运行，所以这里记的是进程里真实生效的值，
+    pytest 路径会把 `TORCH_COMPILE_DISABLE` 默认设为 `"1"`；本 worker 不经 pytest
+    运行，所以这里记的是进程里真实生效的值，
     而不是某个默认约定。
     """
     return {

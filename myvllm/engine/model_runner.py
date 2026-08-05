@@ -477,14 +477,15 @@ class ModelRunner:
 
     @staticmethod
     def apply_presence_penalty(logits: torch.Tensor, seqs: list[Sequence]) -> torch.Tensor:
-        """对每条序列历史中出现过的 token 各减一次 presence penalty。"""
+        """对每条序列已生成过的 token 各减一次 presence penalty；prompt 中的 token 不计入。"""
         if not any(seq.presence_penalty != 0 for seq in seqs):
             return logits
         adjusted = logits.float().clone()
         for row, seq in enumerate(seqs):
-            if seq.presence_penalty == 0:
+            generated = set(seq.completion_token_ids)
+            if seq.presence_penalty == 0 or not generated:
                 continue
-            token_ids = torch.tensor(list(set(seq.token_ids)), dtype=torch.int64, device=logits.device)
+            token_ids = torch.tensor(sorted(generated), dtype=torch.int64, device=logits.device)
             adjusted[row, token_ids] -= seq.presence_penalty
         return adjusted
 
@@ -658,7 +659,7 @@ class ModelRunner:
 
     @staticmethod
     def _speculative_presence_penalty(logits: torch.Tensor, seqs: list[Sequence], counts: list[int]) -> torch.Tensor:
-        """按位置施加 presence penalty：第 i 个待定位置的历史是已提交 token 加 ``drafts[:i]``。
+        """按位置施加 presence penalty：第 i 个待定位置的历史是已提交的生成 token 加 ``drafts[:i]``。
 
         验证时 draft 已暂存进 ``seq.token_ids``；直接复用 ``apply_presence_penalty`` 会让前面的
         位置提前惩罚它之后才出现的 draft，改变目标分布。
@@ -670,9 +671,11 @@ class ModelRunner:
         for seq, count in zip(seqs, counts, strict=True):
             if seq.presence_penalty != 0:
                 drafts = seq.draft_tokens
-                committed = set(seq.token_ids[: seq.num_tokens - len(drafts)])
-                index = torch.tensor(sorted(committed), dtype=torch.int64, device=logits.device)
-                adjusted[offset : offset + count, index] -= seq.presence_penalty
+                # 与非投机路径同口径：prompt 中的 token 不计入历史。
+                committed = set(seq.token_ids[seq.num_prompt_tokens : seq.num_tokens - len(drafts)])
+                if committed:
+                    index = torch.tensor(sorted(committed), dtype=torch.int64, device=logits.device)
+                    adjusted[offset : offset + count, index] -= seq.presence_penalty
                 seen = set(committed)
                 for i in range(1, count):
                     seen.add(drafts[i - 1])

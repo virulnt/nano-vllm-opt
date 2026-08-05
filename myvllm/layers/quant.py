@@ -2,8 +2,6 @@
 
 import torch
 
-from operators.quant import SYM_MAX as _SYM_MAX
-
 _INT8_QUANT_BACKEND: str | None = None
 _FP8_QUANT_BACKEND: str | None = None
 
@@ -52,9 +50,3 @@ def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return impl(x)
 
 
-def quant_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-output-channel INT8 RTN 权重量化；只供 SmoothQuant 等离线 oracle 使用，运行时不在线量化。"""
-    absmax = w.abs().amax(dim=-1)
-    scale = (absmax / _SYM_MAX).clamp(min=torch.finfo(torch.float16).tiny)
-    w_q = (w / scale[:, None]).round().clamp(-_SYM_MAX, _SYM_MAX).to(torch.int8)
-    return w_q, scale.to(torch.float16)

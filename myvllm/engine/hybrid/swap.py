@@ -294,7 +294,6 @@ class HybridSwapManager:
         self.host_page_capacity = geometry.page_count
         self.index_bytes = geometry.index_bytes
         self.arena_bytes = geometry.arena_bytes
-        self.minimum_host_bytes = geometry.minimum_bytes
         self.gdn_checkpoint_bytes = geometry.gdn_bytes
         self.gdn_pages_per_checkpoint = geometry.gdn_pages_per_checkpoint
 
@@ -367,10 +366,6 @@ class HybridSwapManager:
     @property
     def leased_page_count(self) -> int:
         return sum(len(record.host_chunks) + len(record.gdn_pages) for record in self._records.values())
-
-    @property
-    def leased_host_bytes(self) -> int:
-        return self.leased_page_count * self.host_page_bytes
 
     def host_pool_stats(self) -> dict[str, int]:
         """返回 Host pool 分配统计。"""
@@ -524,11 +519,13 @@ class HybridSwapManager:
         return ready
 
     def _fill_indexes(self, lease: int, block_ids: list[int]) -> torch.Tensor:
-        for offset, block_id in enumerate(block_ids):
-            self.index_host[lease, offset] = block_id
-        indexes = self.index_staging[lease, : len(block_ids)]
+        count = len(block_ids)
+        # 整行一次写入：逐元素赋值每个元素都是一次 tensor 调用，开销随块数线性落在调度线程上。
+        # 上一次读这一行的传输在 lease 归还或开始换回之前已确认完成，CPU 改写它不会与在途拷贝竞争。
+        self.index_host[lease, :count] = torch.tensor(block_ids, dtype=torch.int64)
+        indexes = self.index_staging[lease, :count]
         indexes.copy_(
-            self.index_host[lease, : len(block_ids)],
+            self.index_host[lease, :count],
             non_blocking=True,
         )
         return indexes
@@ -844,10 +841,6 @@ class HybridSwapManager:
             record.source_released = True
 
         self._release_lease(record)
-
-    def checkpoint_record(self, seq_id: int, generation: int) -> HybridStateCheckpoint:
-        """返回 checkpoint 记录，供观测传输时间戳。"""
-        return self._record(seq_id, generation)
 
     def checkpoint_bytes(self, seq_id: int, generation: int) -> dict[str, int]:
         """返回 checkpoint 内容字节数，不含内部 index staging。"""

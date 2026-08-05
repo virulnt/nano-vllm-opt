@@ -306,13 +306,6 @@ class SessionTrace:
     prefill_accounting_mismatches: list[dict[str, Any]] = field(default_factory=list)
     discarded_prefill_steps: int = 0
 
-    def measurement_records(self) -> list[dict[str, Any]]:
-        """measurement cohort：仅在 measurement 窗口内计划到达的请求。"""
-        return [record for record in self.records if record["phase"] == "measurement"]
-
-    def measurement_timeline(self) -> list[dict[str, Any]]:
-        return [sample for sample in self.timeline if sample["phase"] == "measurement"]
-
 
 def _write_progress(path: str, *, now: float, num_steps: int, planned: int,
                     records: dict[int, dict[str, Any]], sequences: dict[int, Any],

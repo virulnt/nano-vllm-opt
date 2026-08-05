@@ -236,7 +236,7 @@
   "metadata": {
     "model_name": "Qwen3.5-9B",
     "target_gpu": "GeForce RTX 5090 32GB (sm_120)",
-    "note": "9B/5090 README 主表配置：量化（容量 / TPOT / PPL）、GDN 解码、混合前缀缓存、抢占恢复。抢占恢复（table3_pressure）与 benchmark/servegen-9b.json 的矩阵相同，已由该单 seed 批次跑完；重测其余表时用不含 table3_pressure 的冻结子集，不重跑抢占恢复。",
+    "note": "9B/5090 README 主表配置：量化（容量 / TPOT / PPL）、GDN 解码、混合前缀缓存、抢占恢复。抢占恢复（table3_pressure）已由单独批次跑完；重测其余表时用不含 table3_pressure 的冻结子集，不重跑抢占恢复。",
     "calibration_note": "RTX 5090 GPU-24511e51-f231-22ab-b28a-a52d6795b1c5。表 2 拉伸 5 倍：300 s 窗口、不截断时 no_prefix 每请求预填充 9,262 token，拉伸 3 倍需 ~1.84 万 token/s，而实测服务能力 ~1.4 万 token/s，队列涨到 465、TTFT p50 203 s、88 条超时（data/readme-9b-table2-20261003-diverged-s3）；5 倍时负载约为容量的 80%。KV 用自然容量。表 1 钉 8,192 块（C=16 下限 1,344）。",
     "capacity_contract": "容量表使用 auto；表 1 三档并发共用钉值 8192 块；表 2 各臂取自然 KV 容量，快照池与 staging 的显存成本计入比较；抢占恢复表各臂自然容量。",
     "checkpoint_budget_note": "README 前缀缓存表：Mooncake Tool&Agent 前 120 s（预热 24 s）、拉伸 5 倍、不截断、最大并发 128、自然 KV；GPU 快照池 8 槽（0.11 GiB）与 73 槽（1 GiB，Config 默认）两档，各对比仅 GPU 与 GPU + 32 GiB CPU 层，换出预算 8 GiB。已跑批次：data/readme-9b-l2-proof-20261003（8 槽）、data/readme-9b-l2-slots73-20261003（73 槽）、data/readme-9b-noprefix-w120-20261003（无前缀缓存，只在 slots73 场景跑一次）。README 表中 4 GiB（295 槽）两行来自 300 s 窗口的另一组负载，冻结配置见 data/readme-9b-table2-20261003/pilot-config.json，明细在 docs/benchmark-details.md 第 0 节。",

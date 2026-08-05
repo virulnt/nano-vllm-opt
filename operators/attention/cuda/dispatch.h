@@ -5,7 +5,7 @@
 
 namespace mfa {
 
-// 主线只用 head_dim 64 / 128 / 256（Qwen3-4B 是 128，Qwen3.5-4B 是 256）。上游
+// 主线只用 head_dim 64 / 128 / 256（Qwen3 是 128，Qwen3.5 是 256）。上游
 // HEAD_DIM_SWITCH 覆盖 32~256 共 8 档，配合 dtype / varlen / paged-BlockN 的组合会让 CuTe
 // 模板实例化数量与编译时间成倍上升，因此这里显式收窄到三档。其余 head_dim 在 wrapper 处
 // 报错而不是悄悄走近似档位——静默 fallback 会让 correctness 结论失真。

@@ -135,7 +135,6 @@ def _arm_order_for_group(matrix: dict[str, Any], arms: tuple[str, ...], group: i
 
 def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = None) -> list[CellRequest]:
     """展开冻结矩阵。正式批次读取预存顺序，pilot 缺省时按组交替。"""
-    # 空元组是「没有按格编排的表」（例如只含 table3 的批次），不能回退成全部表。
     tables = tuple(frozen.matrix) if tables is None else tables
     requests: list[CellRequest] = []
     for table in tables:
@@ -252,7 +251,7 @@ def run_cell(request: CellRequest, *, batch_dir: Path | str, phase: str,
     失败格照样落盘且**不截断** stdout/stderr：只留成功臂的结果表答不出「哪些配置
     根本跑不起来」，而那恰恰是最该出现在报告里的信息。
     """
-    from benchmark.protocol import fingerprint_dataset, write_result_document
+    from benchmark.protocol import fingerprint_dataset
 
     if not dataset_fingerprint and request.table in SYNTHETIC_PROMPT_TABLES:
         # 合成 prompt 也是"实际喂进模型的样本"：没有指纹的运行按 protocol 的判定
@@ -290,8 +289,8 @@ def run_cell(request: CellRequest, *, batch_dir: Path | str, phase: str,
         "status": status,
         "observation": dict(result.get("observation", {})),
         "resolved_config": resolved,
-        # compile 模式由 worker 进程回报：入口不经 pytest 运行，进程环境与
-        # `tests/conftest.py` 的 setdefault 取值并不相同，落盘的必须是实际生效的那个。
+        # compile 模式由 worker 进程回报：入口不经 pytest 运行，进程环境与 pytest
+        # 路径的默认取值并不相同，落盘的必须是实际生效的那个。
         "compile_mode": dict(result.get("compile_mode", {})),
         "requested_engine_kwargs": dict(request.engine_kwargs),
         "workload": dict(request.workload),
@@ -309,18 +308,12 @@ def run_cell(request: CellRequest, *, batch_dir: Path | str, phase: str,
 
 def _dataset_seed(request: CellRequest) -> int:
     """返回实际生成数据的 seed；group seed 只用于配对，不能冒充数据 seed。"""
-    if request.table == "table3":
-        from tests.benchmarks.hybrid_swap_bench import PROMPT_SEED
-
-        return PROMPT_SEED
     if request.table in SYNTHETIC_PROMPT_TABLES or request.table == "tableA_capacity":
         return 0
     return request.seed
 
 
 def _manifest_warmup(request: CellRequest) -> int:
-    if request.table == "table3":
-        return int(request.workload.get("warmup_passes", 0))
     if request.table in ("table1", "tableA_tpot", "table2", "table3_pressure"):
         return 1
     return 0
@@ -328,15 +321,11 @@ def _manifest_warmup(request: CellRequest) -> int:
 
 def write_cell_document(cell: dict, request: CellRequest, *, batch_dir: Path | str, phase: str,
                         frozen_fingerprint: str, artifact_path: Path | str | None = None,
-                        dataset_fingerprint: str = "", subdir: str | None = None) -> Path:
-    """原子写一格：结果 + protocol manifest + 批次索引条目。
-
-    `subdir` 用于把非主表观测（例如 Table 3 的 blocking 档）写进 diagnostics，
-    它们同样要有 manifest 与索引，只是不参与主表统计。
-    """
+                        dataset_fingerprint: str = "") -> Path:
+    """原子写一格：结果 + protocol manifest + 批次索引条目。"""
     from benchmark.protocol import write_result_document
 
-    root = Path(batch_dir) / (subdir or phase)
+    root = Path(batch_dir) / phase
     cell_dir = root / request.table / request.cell_dirname
     cell_dir.mkdir(parents=True, exist_ok=True)
     result_path = cell_dir / "result.json"
@@ -350,7 +339,7 @@ def write_cell_document(cell: dict, request: CellRequest, *, batch_dir: Path | s
         warmup=_manifest_warmup(request),
         repeats=int(request.workload.get("repeats", 1)),
     )
-    record_in_index(batch_dir, result_path, phase=(subdir or phase),
+    record_in_index(batch_dir, result_path, phase=phase,
                     frozen_fingerprint=frozen_fingerprint)
     return result_path
 
@@ -426,7 +415,7 @@ _TABLE_WORKERS = {
 }
 
 
-def subprocess_worker(payload: dict, *, workdir: Path | str, timeout_s: float = 3600.0) -> dict:
+def subprocess_worker(payload: dict, *, workdir: Path | str) -> dict:
     """真实 worker：每格一个刚启动的子进程，按表分派到对应的既有测量入口。
 
     子进程崩溃时 `run_worker` 会把完整 stdout/stderr 放进异常——原样保留，不截断：
@@ -578,12 +567,12 @@ def _servegen_config(workload: dict) -> dict:
     if (not isinstance(start_s, (int, float)) or isinstance(start_s, bool)
             or not math.isfinite(start_s) or start_s < 0):
         raise OrchestratorError("servegen_start_s 必须是有限非负数")
-    for field in ("warmup_duration_s", "measurement_duration_s"):
-        value = workload.get(field)
+    for key in ("warmup_duration_s", "measurement_duration_s"):
+        value = workload.get(key)
         if (not isinstance(value, (int, float)) or isinstance(value, bool)
                 or not math.isfinite(value) or value < 0
-                or (field == "measurement_duration_s" and value == 0)):
-            raise OrchestratorError(f"ServeGen {field} 必须是有限数，预热非负、测量为正")
+                or (key == "measurement_duration_s" and value == 0)):
+            raise OrchestratorError(f"ServeGen {key} 必须是有限数，预热非负、测量为正")
     segments = workload.get("servegen_rate_segments")
     if segments is not None:
         if "servegen_rate_scale" in workload:
@@ -622,39 +611,20 @@ def _servegen_config(workload: dict) -> dict:
     }
 
 
-def _rollout_config(workload: dict) -> dict:
-    """DAPO rollout 的 worker 配置：全部序列一次性提交，natural 阶段自然结束，replay 阶段按冻结长度重放。"""
-    from hashlib import sha256
-    file_sha256 = lambda path: sha256(Path(path).read_bytes()).hexdigest()
-
-    stage = workload["rollout_stage"]
-    if stage not in ("natural", "replay"):
-        raise OrchestratorError(f"rollout_stage 只能是 natural 或 replay，实际 {stage!r}")
-    files = {"rollout_file": "rollout_sha256"}
-    if stage == "replay":
-        files["rollout_lengths_file"] = "rollout_lengths_sha256"
-    resolved_files = {}
-    for key, sha_key in files.items():
-        path = _REPO_ROOT / workload[key]
-        if not path.is_file():
-            raise OrchestratorError(f"缺少 rollout 文件 {path}")
-        if file_sha256(path) != workload[sha_key]:
-            raise OrchestratorError(f"{path} 指纹不符：期望 {workload[sha_key]}")
-        resolved_files[key] = str(path)
-        resolved_files[sha_key] = workload[sha_key]
-    return {
-        "traffic_pattern": "rollout", "rollout_stage": stage, **resolved_files,
-        "prompt_tokens": 512, "output_tokens": 0, "offered_rate_req_s": 0.0,
-        # 到达全部在 t=0，测量窗只需覆盖这一刻；整段运行指标另从 timeline 取。
-        "warmup_duration_s": 0.0, "measurement_duration_s": 1.0,
-    }
-
-
 def _table2_worker_request(payload: dict):
     from benchmark.subprocess_quant import WorkerRequest
 
     engine_kwargs = dict(payload["engine_kwargs"])
     workload = payload["workload"]
+    # 旧 trace 配置靠 trace_path 选择 Mooncake；无 trace 的旧配置默认 revisit。
+    # 仅缺省时沿用这些约定，显式给出的未知类型不能被替换成另一种负载。
+    traffic_pattern = workload.get("traffic_pattern", "mooncake" if "trace_path" in workload else "revisit")
+    if traffic_pattern not in ("mooncake", "servegen", "unique", "revisit"):
+        raise OrchestratorError(f"不支持 traffic_pattern={traffic_pattern!r}")
+    if "trace_path" in workload and traffic_pattern != "mooncake":
+        raise OrchestratorError(f"trace_path 与 traffic_pattern={traffic_pattern!r} 冲突；trace 只能使用 mooncake")
+    if traffic_pattern == "mooncake" and "trace_path" not in workload:
+        raise OrchestratorError("traffic_pattern='mooncake' 必须提供 trace_path")
     # kvcache_block_size 与 quantization/kvcache_dtype 由 op_serving_cell 单独取，
     # 不能同时留在 engine_kwargs 里，否则 LLM(...) 会收到重复关键字。
     block_size = engine_kwargs.pop("kvcache_block_size")
@@ -708,26 +678,9 @@ def _table2_worker_request(payload: dict):
             "warmup_duration_s": warmup_trace_s * stretch,
             "measurement_duration_s": (window_s - warmup_trace_s) * stretch,
         })
-    elif workload.get("traffic_pattern") == "servegen":
+    elif traffic_pattern == "servegen":
         config.update(_servegen_config(workload))
-    elif workload.get("traffic_pattern") == "rollout":
-        config.update(_rollout_config(workload))
-    elif workload.get("traffic_pattern") == "burst":
-        # 背景 ServeGen + 定时注入的 DAPO rollout 突发：warmup 段是突发前的背景，
-        # measurement 段从注入时刻起，含突发与之后的背景到达。
-        burst_at_s = float(workload["burst_at_s"])
-        after_s = float(workload["burst_background_after_s"])
-        if burst_at_s <= 0 or after_s <= 0:
-            raise OrchestratorError("burst_at_s 与 burst_background_after_s 必须为正")
-        if workload.get("rollout_stage") != "replay":
-            raise OrchestratorError("burst 负载的 rollout 必须是 replay 阶段（按冻结长度重放）")
-        config.update({
-            **_servegen_config({**workload, "warmup_duration_s": burst_at_s, "measurement_duration_s": after_s}),
-            **_rollout_config(workload),
-            "traffic_pattern": "burst", "burst_at_s": burst_at_s,
-            "warmup_duration_s": burst_at_s, "measurement_duration_s": after_s,
-        })
-    elif workload.get("traffic_pattern") == "unique":
+    elif traffic_pattern == "unique":
         # 自然压力：互不共享前缀的固定长度请求，泊松到达；压力只来自钉小的 KV 块数。
         config.update({
             "traffic_pattern": "unique",
@@ -737,7 +690,7 @@ def _table2_worker_request(payload: dict):
             "warmup_duration_s": float(workload["warmup_duration_s"]),
             "measurement_duration_s": float(workload["measurement_duration_s"]),
         })
-    else:
+    elif traffic_pattern == "revisit":
         config.update({
             "traffic_pattern": "revisit",
             "offered_rate_req_s": float(workload["offered_rate_req_s"]),
@@ -902,68 +855,6 @@ def _whole_run_metrics(rows: list[dict], cohort: list[dict]) -> dict:
     }
 
 
-def _burst_metrics(cell: dict) -> dict:
-    """突发负载：突发批完成时间、突发期背景请求的时延、未恢复请求的停顿与抢占增量。
-
-    运行到全部完成为止，所以抢占后的恢复成本计入 makespan。停顿把「最后一次交付到收尾」
-    也算进去：只统计两次交付之间的间隔会漏掉一直没恢复的请求（幸存者偏差）。
-    """
-    trace_stats = cell.get("trace_stats") or {}
-    burst_ids = set(trace_stats.get("burst_request_ids") or ())
-    if not burst_ids:
-        return {}
-    burst_at = float(trace_stats["burst_at_s"])
-    end_s = cell.get("wall_s")
-    records = cell.get("records", ())
-    burst = [r for r in records if r.get("request_id") in burst_ids]
-    background = [r for r in records if r.get("request_id") not in burst_ids
-                  and (r.get("planned_arrival_s") or 0.0) >= burst_at]
-
-    def stall(record: dict) -> float | None:
-        offsets = record.get("token_delivery_offsets_s") or []
-        points = [record.get("planned_arrival_s") or 0.0, *offsets]
-        if record.get("completed_at_s") is None and end_s is not None:
-            points.append(end_s)  # 截尾：到收尾都没再交付的请求按未恢复计入
-        return max((b - a for a, b in zip(points, points[1:])), default=None)
-
-    def latency(record: dict, key: str) -> float | None:
-        value, arrival = record.get(key), record.get("planned_arrival_s")
-        return None if value is None or arrival is None else value - arrival
-
-    completed = [r["completed_at_s"] for r in burst if r.get("completed_at_s") is not None]
-    unfinished = len(burst) - len(completed)
-    stalls = [v for v in map(stall, burst) if v is not None]
-    rows = list(cell.get("timeline", ()))
-    before = [row for row in rows if row.get("phase") == "warmup"]
-    last = rows[-1] if rows else {}
-    prompt_tokens = cell["request_prompt_tokens"]  # 按 request_id 下标对齐
-    burst_tokens = sum(prompt_tokens[r["request_id"]] + int(r.get("num_output_tokens") or 0) for r in burst)
-    capacity = cell.get("kv_tokens_capacity")
-    return {
-        "burst_requests": len(burst),
-        "burst_unfinished": unfinished,
-        "burst_complete": unfinished == 0 and bool(burst),
-        "burst_makespan_s": (max(completed) - burst_at) if completed else None,
-        "burst_output_tokens": sum(int(r.get("num_output_tokens") or 0) for r in burst),
-        "burst_demand_ratio": (burst_tokens / capacity) if capacity else None,
-        "burst_stall_p50_s": _percentile(stalls, 0.5),
-        "burst_stall_p99_s": _percentile(stalls, 0.99),
-        "burst_stall_max_s": max(stalls, default=None),
-        "burst_preempted_requests": sum(1 for r in burst if (r.get("num_preemptions") or 0) > 0),
-        "background_requests": len(background),
-        "background_unfinished": sum(r.get("completed_at_s") is None for r in background),
-        "background_ttft_p99_s": _percentile([v for v in (latency(r, "first_token_at_s") for r in background)
-                                              if v is not None], 0.99),
-        "background_e2e_p99_s": _percentile([v for v in (latency(r, "completed_at_s") for r in background)
-                                             if v is not None], 0.99),
-        "background_stall_p99_s": _percentile([v for v in map(stall, background) if v is not None], 0.99),
-        # 增量以注入前（warmup 段末行）为起点，覆盖整个 drain，不像 measurement 窗口增量会漏掉尾段。
-        **{f"burst_{name}": (last.get(f"{name}_cumulative", 0)
-                             - (before[-1].get(f"{name}_cumulative", 0) if before else 0))
-           for name in _PRESSURE_DELTAS},
-    }
-
-
 def _pressure_observation(cell: dict, workload: dict) -> dict:
     """Table 3 主表一格：服务指标 + measurement 段的抢占诊断增量。
 
@@ -984,7 +875,6 @@ def _pressure_observation(cell: dict, workload: dict) -> dict:
     duration = cell.get("measurement_duration_s")
     return {
         **_whole_run_metrics(rows, cohort),
-        **_burst_metrics(cell),
         **_surge_metrics(rows, cohort, per_request, workload),
         "waiting_first_quarter_mean": (sum(waiting[:quarter]) / quarter) if waiting else None,
         "waiting_last_quarter_mean": (sum(waiting[-quarter:]) / quarter) if waiting else None,
@@ -1060,442 +950,3 @@ def _serving_worker(payload: dict, workdir: Path | str) -> dict:
 
 _TABLE_WORKERS["table2"] = _serving_worker
 _TABLE_WORKERS["table3_pressure"] = _serving_worker
-
-
-# --- Table 3：抢占恢复（一次引擎跑同一 recovery 下的多档） ---------------------------
-
-# 主表三行 → 既有 harness 的档位。C 档是同步（blocking）swap：它继续采集，但只进
-# diagnostics，不作主表行——主表要回答的是"生产异步 swap 比 recompute 少等多久"，
-# 多一行 blocking 会把这个问题变成两个。
-TABLE3_ARM_TO_HARNESS = {"no_preempt": "A", "recompute": "B", "hybrid_swap": "D"}
-TABLE3_DIAGNOSTIC_ARMS = {"C": "sync_swap"}
-# 同一个 recovery 配置下的档共用一次引擎构建，这是既有 harness 的结构，也是同组
-# 容量与 trace 指纹能严格相同的前提。
-TABLE3_RECOVERY_ARMS = {"recompute": ("A", "B"), "hybrid_swap": ("C", "D")}
-
-# 按组编排（一次引擎多档）的表；其余表按格编排。
-GROUP_TABLES = ("table3",)
-
-
-@dataclass(frozen=True, slots=True)
-class GroupRequest:
-    """Table 3 的一组：同一 group 下按 recovery 分两次 worker 调用。"""
-
-    batch_id: str
-    table: str
-    group: int
-    seed: int
-    model_path: str
-    workload: dict[str, Any]
-    engine_kwargs_by_recovery: dict[str, dict[str, Any]]
-    recovery_order: tuple[str, ...]
-
-    def payload_for(self, recovery: str) -> dict:
-        return {
-            "batch_id": self.batch_id, "table": self.table, "group": self.group,
-            "seed": self.seed, "model_path": self.model_path,
-            "recovery": recovery,
-            "harness_arms": list(TABLE3_RECOVERY_ARMS[recovery]),
-            "engine_kwargs": dict(self.engine_kwargs_by_recovery[recovery]),
-            "workload": dict(self.workload),
-        }
-
-
-def build_table3_groups(frozen: FrozenBatch) -> list[GroupRequest]:
-    matrix = frozen.table_matrix("table3")
-    overrides = matrix.get("engine_overrides", {})
-    workload = {**frozen.workload, **matrix.get("workload", {})}
-    seeds = [int(s) for s in matrix.get("seeds", [0])]
-    groups = int(matrix.get("groups", len(seeds)))
-
-    by_arm = matrix.get("engine_overrides_by_arm", {})
-    kwargs_by_recovery: dict[str, dict[str, Any]] = {}
-    for arm, recovery in (("recompute", "recompute"), ("hybrid_swap", "hybrid_swap")):
-        # 只有 swap 档拿 host 预算：把它挂在表级 overrides 上会让 recompute 档也带着
-        # 一个它用不到的字段，两档之间就多出一个未声明的非目标差异。
-        model_path, kwargs = arm_engine_kwargs(
-            "table3", arm, models=frozen.models,
-            overrides={**overrides, **by_arm.get(arm, {})},
-        )
-        kwargs_by_recovery[recovery] = kwargs
-    saved_orders = matrix.get("recovery_order_by_group")
-    requests = []
-    for group in range(groups):
-        order = (("recompute", "hybrid_swap") if group % 2 == 0
-                 else ("hybrid_swap", "recompute"))
-        if saved_orders is not None:
-            if len(saved_orders) <= group:
-                raise OrchestratorError(f"recovery_order_by_group 缺少 group={group} 的顺序")
-            order = tuple(saved_orders[group])
-            if len(order) != 2 or set(order) != {"recompute", "hybrid_swap"}:
-                raise OrchestratorError(
-                    f"Table 3 group={group} 的 recovery 顺序非法：{list(order)}"
-                )
-        requests.append(GroupRequest(
-            batch_id=frozen.batch_id, table="table3", group=group,
-            seed=seeds[group % len(seeds)], model_path=model_path,
-            workload=workload, engine_kwargs_by_recovery=kwargs_by_recovery,
-            recovery_order=order,
-        ))
-    return requests
-
-
-def _stall_from_events(harness_cell: dict, kind: str) -> float | None:
-    """取指定语义事件的「抢占→下一 token」。
-
-    起点是注入抢占的 host 时刻，终点是目标请求下一 token 可见的时刻，中间包含提交、
-    恢复与恢复后的调度/forward。不用 `resume_observed_s`：状态发布不等于 token 恢复。
-    """
-    for event in harness_cell.get("events", ()):
-        if event.get("kind") == kind:
-            return event.get("next_token_s")
-    return None
-
-
-def _output_fingerprints(harness_cell: dict) -> list[str]:
-    return [request["output_sha256"] for request in harness_cell.get("requests", ())]
-
-
-def _validate_table3_harness_group(group: GroupRequest, harness_cells: dict[str, dict]) -> dict:
-    """按冻结 trace 校验原始 A/B/C/D；不能只信 worker 预计算的 hash 或状态。"""
-    expected_arms = set("ABCD")
-    if set(harness_cells) != expected_arms:
-        raise OrchestratorError(
-            f"Table 3 g{group.group} 缺失或重复原始档：{sorted(harness_cells)}"
-        )
-    workload = group.workload
-    context = int(workload["context"])
-    decode_tokens = int(workload["decode_tokens"])
-    max_batched = int(workload["max_num_batched_tokens"])
-    warmup_passes = int(workload.get("warmup_passes", 1))
-    trace_events = workload.get("trace_events")
-    if not isinstance(trace_events, list) or len(trace_events) != 2 \
-            or {event.get("kind") for event in trace_events} != {"prefill_mid", "decode_mid"}:
-        raise OrchestratorError(f"Table 3 g{group.group}: frozen trace_events 不完整")
-    prefill_spec = next(event for event in trace_events if event["kind"] == "prefill_mid")
-    decode_spec = next(event for event in trace_events if event["kind"] == "decode_mid")
-    if prefill_spec.get("boundary") != "after_first_prefill_chunk":
-        raise OrchestratorError(f"Table 3 g{group.group}: 未知 prefill boundary")
-    decode_at_fire = int(decode_spec["after_output_tokens"])
-    expected_events = {
-        "prefill_mid": (int(prefill_spec["target"]), max_batched - 1, 0),
-        "decode_mid": (int(decode_spec["target"]), context + decode_at_fire - 1,
-                       decode_at_fire),
-    }
-    from tests.benchmarks.hybrid_swap_bench import (
-        make_prompts, output_fingerprint, prompt_fingerprint,
-    )
-    expected_prompt_fingerprint = prompt_fingerprint(make_prompts(context, 2))
-    baseline_outputs = None
-    kv_blocks = set()
-    for arm in "ABCD":
-        cell = harness_cells[arm]
-        if cell.get("status") != "ok":
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: {cell.get('status')}")
-        if cell.get("prompt_seed") != _table3_prompt_seed() \
-                or cell.get("prompt_fingerprint") != expected_prompt_fingerprint:
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: prompt 身份不符")
-        expected_recovery = "hybrid_swap" if arm in "CD" else "recompute"
-        expected_host = group.engine_kwargs_by_recovery[expected_recovery].get(
-            "hybrid_swap_host_bytes"
-        )
-        expected_config = {
-            "weights": workload["weights"],
-            "kvcache_dtype": group.engine_kwargs_by_recovery[expected_recovery]["kvcache_dtype"],
-            "kvcache_block_size": group.engine_kwargs_by_recovery[expected_recovery]["kvcache_block_size"],
-            "context": context, "decode_tokens": decode_tokens,
-            "warmup_passes": warmup_passes,
-            "hybrid_swap_host_bytes": expected_host,
-            "gpu_memory_utilization": group.engine_kwargs_by_recovery[expected_recovery][
-                "gpu_memory_utilization"
-            ],
-            "max_num_batched_tokens": max_batched,
-            "preemption_recovery": expected_recovery,
-        }
-        drift = {key: {"expected": expected, "actual": cell.get(key)}
-                 for key, expected in expected_config.items() if cell.get(key) != expected}
-        if drift:
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm} 配置漂移：{drift}")
-        steps = cell.get("steps")
-        idle = cell.get("idle_poll_steps")
-        if not isinstance(steps, int) or steps <= 0 or not isinstance(idle, int) \
-                or idle < 0 or idle / steps >= 0.5:
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: idle spin")
-        kv_blocks.add(cell.get("kv_blocks"))
-        requests = cell.get("requests")
-        if not isinstance(requests, list) or len(requests) != 2:
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: 请求不完整")
-        outputs = []
-        for index, request in enumerate(requests):
-            token_ids = request.get("output_token_ids", ())
-            if request.get("index") != index or request.get("prompt_tokens") != context \
-                    or len(token_ids) != decode_tokens \
-                    or request.get("output_sha256") != output_fingerprint(token_ids):
-                raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: 请求长度/hash/顺序不符")
-            outputs.append((index, token_ids))
-        if arm == "A":
-            baseline_outputs = outputs
-        elif arm == "C" and outputs != baseline_outputs:
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: output mismatch")
-        # 只有 C（同步 swap）逐 token 否决：它在同一步边界换回，批结构与 A 相同，且与 D 走
-        # 同一套 gather / staging / scatter 与 GDN 字段拷贝，swap 数据的精确性由它承担。
-        # B（recompute）与 D（异步 swap）只记录差异：两者都改变另一条请求的 decode 批结构，
-        # 混批 decode 行走 FLA chunk、纯 decode 走 CUDA decode core，近平局 token 会翻。
-        # 2026-09-29 27B 诊断：不做 swap、只把请求 1 拿开 3 步即逐 token 复现 D 的输出。
-        # 代价是端到端不再覆盖「拷贝在途时计算流改写相关内存」的异步竞态。
-
-        stats = cell.get("stats", {})
-        if stats.get("swap_failures") or stats.get("swap_overflow_recompute"):
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: swap failure/overflow")
-        expected_preemptions = 2 if arm == "B" else 0
-        expected_swap_preemptions = 2 if arm in "CD" else 0
-        if stats.get("preemptions", 0) != expected_preemptions \
-                or stats.get("swap_preemptions", 0) != expected_swap_preemptions:
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: 额外或缺失抢占")
-        recomputed = stats.get("recomputed_prefill_tokens")
-        expected_recomputed = sum(boundary for _, boundary, _ in expected_events.values())
-        if arm == "B" and recomputed != expected_recomputed:
-            raise OrchestratorError(
-                f"Table 3 g{group.group} arm B: recompute 记账应为 {expected_recomputed}，"
-                f"实际 {recomputed}"
-            )
-        if arm in "ACD" and recomputed != 0:
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: unexpected recompute")
-
-        events = cell.get("events")
-        if arm == "A":
-            if events:
-                raise OrchestratorError(f"Table 3 g{group.group} arm A 不应有抢占事件")
-            continue
-        if not isinstance(events, list) or len(events) != 2 \
-                or {event.get("kind") for event in events} != set(expected_events):
-            raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: 语义事件不完整")
-        for event in events:
-            observed = (event.get("target"), event.get("boundary_tokens"),
-                        event.get("tokens_at_fire"))
-            if observed != expected_events[event["kind"]]:
-                raise OrchestratorError(
-                    f"Table 3 g{group.group} arm {arm}: preemption boundary mismatch {observed}"
-                )
-            target = int(event["target"])
-            if event.get("seq_id") != requests[target].get("seq_id"):
-                raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: 抢占请求不符")
-            next_token = event.get("next_token_s")
-            if not isinstance(next_token, (int, float)) or not 0 < float(next_token) < math.inf:
-                raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: token stall 无效")
-            if arm in "CD":
-                ready = event.get("restore_ready_s")
-                if not isinstance(ready, (int, float)) or not 0 <= float(ready) <= float(next_token):
-                    raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: restore 时序无效")
-                parts = event.get("checkpoint_bytes")
-                required_parts = ("kv_payload", "kv_scale", "gdn_conv", "gdn_recurrent")
-                if not isinstance(parts, dict) or any(
-                        not isinstance(parts.get(name), int) or parts[name] <= 0
-                        for name in required_parts):
-                    raise OrchestratorError(
-                        f"Table 3 g{group.group} arm {arm}: checkpoint 分项不完整"
-                    )
-                if parts.get("total") != sum(parts[name] for name in required_parts):
-                    raise OrchestratorError(
-                        f"Table 3 g{group.group} arm {arm}: checkpoint total 不一致"
-                    )
-                host_pool = event.get("host_pool")
-                expected_budget = group.engine_kwargs_by_recovery["hybrid_swap"][
-                    "hybrid_swap_host_bytes"
-                ]
-                if not isinstance(host_pool, dict) or host_pool.get("budget_bytes") != expected_budget \
-                        or not 0 < host_pool.get("allocated_bytes", 0) <= expected_budget \
-                        or not 0 < host_pool.get("leased_bytes", 0) <= host_pool["allocated_bytes"]:
-                    raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: host pool 记账无效")
-                blocking = event.get("blocking_wait_s")
-                if (arm == "C" and (not isinstance(blocking, (int, float)) or blocking <= 0)) \
-                        or (arm == "D" and blocking is not None):
-                    raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: blocking 模式不符")
-    if len(kv_blocks) != 1 or None in kv_blocks:
-        raise OrchestratorError(f"Table 3 g{group.group} 的实际 KV blocks 不一致：{kv_blocks}")
-    return {
-        "passed": True,
-        "warmup_passes": warmup_passes,
-        "prompt_seed": _table3_prompt_seed(),
-        "event_contract": {kind: list(values) for kind, values in expected_events.items()},
-    }
-
-
-def _table3_prompt_seed() -> int:
-    from tests.benchmarks.hybrid_swap_bench import PROMPT_SEED
-
-    return PROMPT_SEED
-
-
-def _table3_observation(harness_cell: dict, reference: list[str] | None,
-                        validation: dict) -> dict:
-    fingerprints = _output_fingerprints(harness_cell)
-    return {
-        "stall_s": _stall_from_events(harness_cell, "decode_mid"),
-        "prefill_stall_s": _stall_from_events(harness_cell, "prefill_mid"),
-        "recomputed_prefill_tokens": harness_cell["stats"]["recomputed_prefill_tokens"],
-        "wall_s": harness_cell["wall_s"],
-        "steps": harness_cell["steps"],
-        "idle_poll_steps": harness_cell["idle_poll_steps"],
-        "swap_failures": harness_cell["stats"].get("swap_failures", 0),
-        "swap_overflow_recompute": harness_cell["stats"].get("swap_overflow_recompute", 0),
-        "kv_blocks": harness_cell["kv_blocks"],
-        "hybrid_state_allocation": harness_cell.get("hybrid_state_allocation", {}),
-        "events": harness_cell.get("events", []),
-        "token_identical": (fingerprints == reference) if reference is not None else False,
-        "output_sha256": fingerprints,
-        "trace_validated": validation.get("passed") is True,
-        "trace_validation": validation,
-    }
-
-
-def run_table3_group(group: GroupRequest, *, batch_dir: Path | str, phase: str,
-                     frozen_fingerprint: str, worker: Worker,
-                     artifact_path: Path | str | None = None,
-                     dataset_fingerprint: str = "") -> list[dict]:
-    """跑完一组：两次 worker 调用（两个 recovery），落盘三个主表格 + 一个 diagnostics 格。
-
-    逐 token 一致性在**计时全部结束之后**比对：原始 token 序列先落盘，再与同组的
-    no-preempt 参考比较。比对失败不过滤样本，而是把该格标成不一致，由汇总层的门禁
-    拒绝发布 headline。
-    """
-    harness_cells: dict[str, dict] = {}
-    resolved_by_recovery: dict[str, dict] = {}
-    compile_by_recovery: dict[str, dict] = {}
-    fingerprints_by_recovery: dict[str, str] = {}
-    stdout_by_recovery: dict[str, str] = {}
-    stderr_by_recovery: dict[str, str] = {}
-    errors: dict[str, str] = {}
-    duplicate_arms: set[str] = set()
-
-    for recovery in group.recovery_order:
-        result = worker(group.payload_for(recovery))
-        compile_by_recovery[recovery] = dict(result.get("compile_mode", {}))
-        stdout_by_recovery[recovery] = result.get("stdout", "")
-        stderr_by_recovery[recovery] = result.get("stderr", "")
-        if result.get("status") != "ok":
-            errors[recovery] = result.get("error", "unknown")
-            continue
-        resolved_by_recovery[recovery] = dict(result.get("resolved_config", {}))
-        fingerprints_by_recovery[recovery] = str(result.get("dataset_fingerprint", ""))
-        for cell in result.get("cells", ()):
-            if cell["arm"] in harness_cells:
-                duplicate_arms.add(cell["arm"])
-            harness_cells[cell["arm"]] = cell
-
-    reference = _output_fingerprints(harness_cells["A"]) if "A" in harness_cells else None
-    actual_fingerprints = {value for value in fingerprints_by_recovery.values() if value}
-    validation_error = ""
-    validation = {}
-    if duplicate_arms:
-        validation_error = f"Table 3 g{group.group} 出现重复原始档：{sorted(duplicate_arms)}"
-    elif len(actual_fingerprints) > 1:
-        validation_error = (
-            f"Table 3 g{group.group} 的两次引擎调用拿到不同 trace 指纹："
-            f"{fingerprints_by_recovery}"
-        )
-    else:
-        try:
-            validation = _validate_table3_harness_group(group, harness_cells)
-        except OrchestratorError as exc:
-            validation_error = str(exc)
-    actual_dataset_fingerprint = next(iter(actual_fingerprints), dataset_fingerprint)
-
-    written: list[dict] = []
-    everything = {**TABLE3_ARM_TO_HARNESS,
-                  **{name: code for code, name in TABLE3_DIAGNOSTIC_ARMS.items()}}
-    for arm, harness_arm in everything.items():
-        subdir = None if arm in TABLE3_ARM_TO_HARNESS else "diagnostics"
-        recovery = "recompute" if harness_arm in TABLE3_RECOVERY_ARMS["recompute"] else "hybrid_swap"
-        harness_cell = harness_cells.get(harness_arm)
-        request = CellRequest(
-            batch_id=group.batch_id, table="table3", arm=arm, group=group.group,
-            concurrency=0, seed=group.seed, model_path=group.model_path,
-            engine_kwargs=group.engine_kwargs_by_recovery[recovery], workload=group.workload,
-        )
-        if validation_error or harness_cell is None or harness_cell.get("status") != "ok":
-            cell = _table3_cell(
-                request, phase, frozen_fingerprint, status="error", observation={}, resolved={},
-                compile_mode=compile_by_recovery.get(recovery, {}),
-                error=validation_error or (harness_cell or {}).get("status")
-                or errors.get(recovery, "missing_arm"),
-                stdout=stdout_by_recovery.get(recovery, ""),
-                stderr=stderr_by_recovery.get(recovery, ""),
-            )
-        else:
-            observation = _table3_observation(harness_cell, reference, validation)
-            if arm == "hybrid_swap":
-                # 主表行是异步 swap（D），其逐 token 结果受批结构影响；正确性门禁看同组 C。
-                observation["sync_swap_token_identical"] = (
-                    _output_fingerprints(harness_cells["C"]) == reference
-                )
-            resolved = dict(resolved_by_recovery.get(recovery, {}))
-            resolved["num_kvcache_blocks"] = harness_cell["kv_blocks"]
-            cell = _table3_cell(
-                request, phase, frozen_fingerprint, status="ok",
-                observation=observation, resolved=resolved,
-                compile_mode=compile_by_recovery.get(recovery, {}),
-                stdout=stdout_by_recovery.get(recovery, ""),
-                stderr=stderr_by_recovery.get(recovery, ""),
-            )
-            if arm in TABLE3_ARM_TO_HARNESS:
-                _check_resolved(request, resolved)
-
-        write_cell_document(cell, request, batch_dir=batch_dir, phase=phase,
-                            frozen_fingerprint=frozen_fingerprint,
-                            artifact_path=artifact_path,
-                            dataset_fingerprint=actual_dataset_fingerprint, subdir=subdir)
-        written.append(cell)
-    return written
-
-
-def _table3_cell(request: CellRequest, phase: str, frozen_fingerprint: str, *, status: str,
-                 observation: dict, resolved: dict, error: str = "",
-                 compile_mode: dict | None = None, stdout: str = "", stderr: str = "") -> dict:
-    return {
-        "schema": CELL_SCHEMA, "batch_id": request.batch_id, "phase": phase,
-        "table": request.table, "arm": request.arm, "group": request.group,
-        "concurrency": request.concurrency, "seed": request.seed,
-        "dataset_seed": _dataset_seed(request), "status": status,
-        "observation": observation, "resolved_config": resolved,
-        "compile_mode": dict(compile_mode or {}),
-        "requested_engine_kwargs": dict(request.engine_kwargs),
-        "workload": dict(request.workload), "stdout": stdout, "stderr": stderr, "error": error,
-        "frozen_fingerprint": frozen_fingerprint,
-    }
-
-
-def _swap_worker(payload: dict, workdir: Path | str) -> dict:
-    """Table 3 的一次调用：一个 recovery 配置下的两档，共用一次引擎构建。"""
-    from benchmark.subprocess_quant import WorkerRequest, run_worker
-
-    engine_kwargs = dict(payload["engine_kwargs"])
-    workload = payload["workload"]
-    config = {
-        "weights": workload["weights"],
-        "kvcache_dtype": engine_kwargs["kvcache_dtype"],
-        "context": int(workload["context"]),
-        "decode_tokens": int(workload["decode_tokens"]),
-        "arms": list(payload["harness_arms"]),
-        "preemption_recovery": payload["recovery"],
-        "hybrid_swap_host_bytes": engine_kwargs.get("hybrid_swap_host_bytes"),
-        "hybrid_swap_max_checkpoints": engine_kwargs.get("hybrid_swap_max_checkpoints", 2),
-        "gpu_memory_utilization": engine_kwargs["gpu_memory_utilization"],
-        "max_num_batched_tokens": int(workload["max_num_batched_tokens"]),
-        "warmup_passes": int(workload.get("warmup_passes", 1)),
-        "trace_events": workload["trace_events"],
-        "engine_kwargs": engine_kwargs,
-    }
-    request = WorkerRequest(
-        operation="hybrid_swap_cell", model_path=payload["model_path"],
-        quantization=None, kvcache_dtype=engine_kwargs["kvcache_dtype"], config=config,
-    )
-    result = run_worker(request, str(workdir))
-    return {"status": "ok", "cells": result["cells"],
-            "resolved_config": result.get("resolved_config", {}),
-            "compile_mode": result.get("compile_mode", {}),
-            "dataset_fingerprint": result.get("prompt_fingerprint", ""),
-            "stdout": result.get("stdout", ""), "stderr": result.get("stderr", ""), "error": ""}
-
-
-_TABLE_WORKERS["table3"] = _swap_worker

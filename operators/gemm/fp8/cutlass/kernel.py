@@ -1,4 +1,4 @@
-"""Ada SM89 CUTLASS FP8 tensor-core GEMM backend。
+"""CUTLASS FP8 tensor-core GEMM backend（Sm89 tile，sm_89 与 sm_120 共用）。
 
 EVT epilogue 应用 per-row/per-channel scale；不物化 FP16/BF16 操作数或回退至其他 backend。
 """
@@ -28,7 +28,7 @@ _EXTENSION = LazyCudaExtension(
         "-Xptxas=-w",
     ],
     min_capability=(8, 9),
-    capability_reason="requires Ada SM89 FP8 tensor cores",
+    capability_reason="requires SM89+ FP8 tensor cores",
 )
 
 

@@ -158,18 +158,6 @@ class HybridStateIndex:
         """查询已发布槽位；未命中返回 -1。"""
         return self._hash_to_slot.get(content_hash, -1)
 
-    def entry_reused(self, content_hash: int) -> bool:
-        """已发布条目是否发生过成功复用；未命中返回 False。"""
-        slot = self._hash_to_slot.get(content_hash, -1)
-        return slot != -1 and self._meta[slot] is not None and self._meta[slot].reused
-
-    def longest_checkpointed_prefix(self, block_hashes: list[int]) -> int:
-        """返回 KV 命中范围内最深的 GDN 检查点边界。"""
-        for num_blocks in range(len(block_hashes), 0, -1):
-            if self.lookup(block_hashes[num_blocks - 1]) != -1:
-                return num_blocks
-        return 0
-
     def record_allocation(self, kv_hit_blocks: int, cached_blocks: int) -> None:
         """记录一次真实的前缀分配结果。"""
         self.stats.lookups += 1
@@ -179,14 +167,6 @@ class HybridStateIndex:
             self.stats.hits += 1
         self.stats.reused_blocks += cached_blocks
         self.stats.clamped_blocks += kv_hit_blocks - cached_blocks
-
-    def orphan_slots(self, live_block_hashes) -> int:
-        """统计已无对应 KV 哈希的已发布槽位。"""
-        return sum(1 for content_hash in self._hash_to_slot if content_hash not in live_block_hashes)
-
-    def policy_stats(self) -> dict[str, int | str]:
-        """返回 replacement policy 的瞬时分区快照。"""
-        return self._replacement.stats()
 
     def acquire(self, content_hash: int) -> int:
         """命中并 pin 槽位；未命中返回 -1。"""
@@ -715,14 +695,10 @@ class GDNCheckpointManager:
         if self.host is not None:
             self.host.reset()
 
-    def orphan_slots(self, live_block_hashes) -> int:
-        """统计已失去对应 KV 块的 GPU 检查点。"""
-        return self.gpu.orphan_slots(live_block_hashes)
-
     def prompt_tail(self, seq: "Sequence") -> int:
         """prompt 的尾部检查点位置：最后一个可共享 KV 块的边界。
 
-        ``can_allocate`` 不共享最后一块，同一 prompt 重放时 KV 最多命中到
+        ``BlockManager.allocation_plan`` 不共享最后一块，同一 prompt 重放时 KV 最多命中到
         ``floor((L - 1) / block_size)`` 块；尾部检查点放在这里，重放最多重算一个块。
         按间隔取整会让长度恰为间隔倍数的 prompt 把检查点落在输入末端，重放用不上。
         """
@@ -1056,9 +1032,9 @@ class GDNCheckpointManager:
             seq.gdn.load_slot = -1
         self._settle_exports(seq, block_hash_at, chain_hashes)
 
-        boundary = 0 if seq.eviction_dirty else seq.gdn.save_tokens
-        if boundary == -1:
-            boundary = self.boundary(seq)
+        # 每个调度到的请求本步都经过 reserve / reserve_step / reserve_speculative，save_tokens 为 -1
+        # 就是本步没有检查点边界，不再重算 ``boundary``。
+        boundary = 0 if seq.eviction_dirty or seq.gdn.save_tokens == -1 else seq.gdn.save_tokens
         content_hash = block_hash_at(seq, boundary) if boundary else -1
         slot = seq.gdn.save_slot
         hash_hint = seq.gdn.save_hash_hint

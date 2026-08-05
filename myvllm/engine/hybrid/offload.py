@@ -5,7 +5,8 @@ Demote:  GPU checkpoint 槽 -> GPU staging -> pinned host（GPU 淘汰降级）
 Restore: pinned host -> GPU staging -> [解码] -> active state [-> GPU checkpoint 回填槽]
 
 staging 隔离 active state，保证异步传输期间数据稳定。host 池、staging 与 GPU 检查点池同一格式
-（``CheckpointLayout``）：检查点之间只搬字节，编码与解码只发生在与 FP32 活动态交界的两处。
+（``CheckpointLayout``）：检查点之间只搬字节，编码与解码只发生在与活动态交界的两处，且只在
+两边格式不同时发生（``transcode_state`` 对同格式逐字段拷贝）。
 """
 
 from collections import deque
@@ -61,7 +62,6 @@ class HybridPrefixTransfer:
     started_at: float
     event: torch.cuda.Event | None = None
     error: BaseException | None = None
-    ready_at: float | None = None
     cleanup_ready: bool = False
 
 
@@ -331,7 +331,6 @@ class HybridPrefixOffloadPool:
         if not ready:
             return False
         transfer.phase = TransferPhase.DONE
-        transfer.ready_at = monotonic()
         transfer.cleanup_ready = True
         return True
 

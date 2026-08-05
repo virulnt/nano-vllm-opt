@@ -1,0 +1,254 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1800" height="1476" viewBox="0 0 1800 1476">
+<title>01-overview</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 01  ·  背景 · 9B / RTX 5090</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">系统总览：调度、前向与两类请求状态</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">Qwen3.5-9B：32 层 = 8 × (3 GDN + 1 Gated GQA)  /  GDN 层保存固定大小的 recurrent state，attention 层保存随长度增长的 paged KV  /  三条优化主线的位置</text>
+<polyline points="48.00,143.00 1752.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<text x="48.00" y="184.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">CPU  /  控制</text>
+<rect x="70.00" y="212.00" width="34.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="87.00" y="234.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">A</text>
+<rect x="110.00" y="212.00" width="34.00" height="34.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="127.00" y="234.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">B</text>
+<rect x="150.00" y="212.00" width="34.00" height="34.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="167.00" y="234.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">C</text>
+<text x="70.00" y="266.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">变长请求</text>
+<rect x="230.00" y="196.00" width="250.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="355.00" y="219.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#4566a9" text-anchor="middle">Scheduler</text>
+<text x="355.00" y="241.58" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">decode 优先 · chunked prefill</text>
+<text x="355.00" y="258.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">抢占 / 换出换回 / 前缀准入</text>
+<polyline points="192.00,229.00 226.00,229.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="217.00,233.00 226.00,229.00 217.00,225.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="230.00" y="286.00" width="250.00" height="50.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="355.00" y="316.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">BlockManager + GDN 快照目录</text>
+<polyline points="355.00,268.00 355.00,284.00" fill="none" stroke="#287e78" stroke-width="1.2" stroke-linejoin="round"/>
+<polyline points="351.00,275.00 355.00,284.00 359.00,275.00" fill="none" stroke="#287e78" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="359.00,277.00 355.00,268.00 351.00,277.00" fill="none" stroke="#287e78" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="560.00" y="196.00" width="260.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="690.00" y="220.11" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">ModelRunner.prepare</text>
+<text x="690.00" y="241.21" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">input_ids · positions · slot_mapping</text>
+<text x="690.00" y="256.39" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">cu_seqlens · block_tables · state_slots</text>
+<polyline points="482.00,229.00 556.00,229.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="547.00,233.00 556.00,229.00 547.00,225.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="900.00" y="196.00" width="260.00" height="70.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="1030.00" y="218.73" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#287e78" text-anchor="middle">postprocess</text>
+<text x="1030.00" y="240.89" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">hash_blocks → settle 快照</text>
+<text x="1030.00" y="257.45" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ append / finish / release</text>
+<rect x="1240.00" y="196.00" width="500.00" height="70.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
+<text x="1490.00" y="218.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#728192" text-anchor="middle">Config → preflight</text>
+<text x="1490.00" y="240.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">启动时一次定好 backend / dtype / block size / GDN core</text>
+<text x="1490.00" y="256.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">不支持的组合启动即报错，运行时不切换路径</text>
+<polyline points="48.00,360.00 1752.00,360.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<text x="48.00" y="384.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">GPU  /  token 流</text>
+<rect x="66.00" y="480.00" width="60.00" height="80.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<polyline points="66.00,493.33 126.00,493.33" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="66.00,506.67 126.00,506.67" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="66.00,520.00 126.00,520.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="66.00,533.33 126.00,533.33" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="66.00,546.67 126.00,546.67" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
+<text x="96.00" y="582.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">token IDs</text>
+<text x="96.00" y="600.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[T]</text>
+<rect x="160.00" y="490.00" width="160.00" height="60.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="240.00" y="516.01" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">Embedding</text>
+<text x="240.00" y="538.17" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[T, 4096]</text>
+<polyline points="128.00,520.00 156.00,520.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="147.00,524.00 156.00,520.00 147.00,516.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="690.00,268.00 690.00,398.00 96.00,398.00 96.00,476.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="92.00,467.00 96.00,476.00 100.00,467.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="700.00" y="384.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="start">packed inputs + Context（每层只读）</text>
+<rect x="370.00" y="410.00" width="700.00" height="220.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1"/>
+<text x="386.00" y="436.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="start">混合 decoder 组 × 8（按 layer_types 排列）</text>
+<rect x="400.00" y="450.00" width="130.00" height="120.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="465.00" y="501.70" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="24" fill="#8062aa" text-anchor="middle">GDN</text>
+<text x="465.00" y="525.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">norm + mixer</text>
+<text x="465.00" y="540.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">+ residual + MLP</text>
+<rect x="568.00" y="450.00" width="130.00" height="120.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="633.00" y="501.70" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="24" fill="#8062aa" text-anchor="middle">GDN</text>
+<text x="633.00" y="525.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">norm + mixer</text>
+<text x="633.00" y="540.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">+ residual + MLP</text>
+<polyline points="532.00,510.00 564.00,510.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="555.00,514.00 564.00,510.00 555.00,506.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="736.00" y="450.00" width="130.00" height="120.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="801.00" y="501.70" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="24" fill="#8062aa" text-anchor="middle">GDN</text>
+<text x="801.00" y="525.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">norm + mixer</text>
+<text x="801.00" y="540.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">+ residual + MLP</text>
+<polyline points="700.00,510.00 732.00,510.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="723.00,514.00 732.00,510.00 723.00,506.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="904.00" y="450.00" width="130.00" height="120.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="969.00" y="501.70" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="24" fill="#287e78" text-anchor="middle">GQA</text>
+<text x="969.00" y="525.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">norm + mixer</text>
+<text x="969.00" y="540.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">+ residual + MLP</text>
+<polyline points="868.00,510.00 900.00,510.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="891.00,514.00 900.00,510.00 891.00,506.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<ellipse cx="400.00" cy="450.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="400.00" y="455.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">1</text>
+<ellipse cx="904.00" cy="450.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="904.00" y="455.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">1</text>
+<polyline points="322.00,520.00 396.00,520.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="387.00,524.00 396.00,520.00 387.00,516.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1054.00" y="436.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="end">hidden [T, 4096] 层间流动</text>
+<rect x="1110.00" y="490.00" width="110.00" height="60.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="1165.00" y="526.29" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">Norm</text>
+<polyline points="1072.00,510.00 1106.00,510.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="1097.00,514.00 1106.00,510.00 1097.00,506.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1260.00" y="490.00" width="190.00" height="60.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1355.00" y="516.70" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">LM head</text>
+<text x="1355.00" y="537.80" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">tied · [rows, 248320]</text>
+<polyline points="1222.00,520.00 1256.00,520.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="1247.00,524.00 1256.00,520.00 1247.00,516.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1490.00" y="490.00" width="130.00" height="60.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1555.00" y="526.29" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">Sampler</text>
+<polyline points="1452.00,520.00 1486.00,520.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="1477.00,524.00 1486.00,520.00 1477.00,516.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1355.00" y="572.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">prefill 只取每段最后一行</text>
+<polyline points="1555.00,488.00 1555.00,280.00 1030.00,280.00 1030.00,270.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="1034.00,279.00 1030.00,270.00 1026.00,279.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1300.00" y="342.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="middle">next token → postprocess → 下一步 decode</text>
+<text x="1650.00" y="510.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">纯 decode：</text>
+<text x="1650.00" y="527.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">按精确 B 回放</text>
+<text x="1650.00" y="543.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">CUDA graph</text>
+<rect x="432.00" y="688.00" width="150.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
+<rect x="426.00" y="694.00" width="150.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
+<rect x="420.00" y="700.00" width="150.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<polyline points="420.00,717.50 570.00,717.50" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="420.00,735.00 570.00,735.00" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="420.00,752.50 570.00,752.50" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="445.00,700.00 445.00,770.00" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="470.00,700.00 470.00,770.00" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="495.00,700.00 495.00,770.00" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="520.00,700.00 520.00,770.00" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="545.00,700.00 545.00,770.00" fill="none" stroke="#8062aa" stroke-width="0.55" stroke-linejoin="round"/>
+<text x="495.00" y="799.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">GDN active state pool</text>
+<text x="495.00" y="818.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">recurrent_states [24, R, 32, 128, 128] INT8 + FP32 scales</text>
+<text x="495.00" y="836.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">conv_states [24, R, 8192, 4] BF16</text>
+<ellipse cx="420.00" cy="770.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="420.00" y="775.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">2</text>
+<polyline points="560.00,572.00 560.00,684.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="556.00,675.00 560.00,684.00 564.00,675.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="564.00,581.00 560.00,572.00 556.00,581.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="570.00" y="662.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">index by state_slots</text>
+<text x="570.00" y="679.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">原地读写</text>
+<rect x="842.00" y="688.00" width="170.00" height="70.00" fill="#eaf6f3" stroke="#287e78" stroke-width="1.2"/>
+<rect x="836.00" y="694.00" width="170.00" height="70.00" fill="#eaf6f3" stroke="#287e78" stroke-width="1.2"/>
+<rect x="830.00" y="700.00" width="170.00" height="70.00" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<polyline points="830.00,717.50 1000.00,717.50" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="830.00,735.00 1000.00,735.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="830.00,752.50 1000.00,752.50" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="851.25,700.00 851.25,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="872.50,700.00 872.50,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="893.75,700.00 893.75,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="915.00,700.00 915.00,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="936.25,700.00 936.25,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="957.50,700.00 957.50,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<polyline points="978.75,700.00 978.75,770.00" fill="none" stroke="#287e78" stroke-width="0.55" stroke-linejoin="round"/>
+<text x="915.00" y="799.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">Paged K / V</text>
+<text x="915.00" y="818.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV payload [2, 8, P, 16, 4, 256] FP8</text>
+<text x="915.00" y="836.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV scale [2, 8, P, 16, 4] FP32</text>
+<polyline points="930.00,572.00 930.00,684.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="926.00,675.00 930.00,684.00 934.00,675.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="934.00,581.00 930.00,572.00 926.00,581.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="940.00" y="662.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">slot_mapping 写</text>
+<text x="940.00" y="679.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">block_table 读</text>
+<rect x="1150.00" y="694.00" width="330.00" height="96.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="1315.00" y="729.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">Pinned host memory</text>
+<text x="1315.00" y="751.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">GDN 状态快照 LRU（默认 2 GiB；9B 实测 32 GiB）</text>
+<text x="1315.00" y="767.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">hybrid_swap arena：KV 页 + GDN 字节流</text>
+<ellipse cx="1150.00" cy="694.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="1150.00" y="699.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">2</text>
+<ellipse cx="1180.00" cy="694.00" rx="12.00" ry="12.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
+<text x="1180.00" y="699.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">3</text>
+<polyline points="1012.00,730.00 1146.00,730.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="1137.00,734.00 1146.00,730.00 1137.00,726.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1021.00,726.00 1012.00,730.00 1021.00,734.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="495.00,842.00 495.00,860.00 1315.00,860.00 1315.00,792.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="1319.00,801.00 1315.00,792.00 1311.00,801.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1080.00" y="752.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">D2H / H2D</text>
+<text x="900.00" y="878.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">compute stream 先 wait_event 再读恢复的 state；CPU 只轮询，staging 用尽时才等最老一趟</text>
+<text x="1510.00" y="716.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">GPU 快照层：</text>
+<text x="1510.00" y="734.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">HybridStateIndex</text>
+<text x="1510.00" y="752.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">pin-aware LRU（ARC 可选），默认 73 slot</text>
+<text x="1510.00" y="770.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">与 KV 前缀共用链式 hash</text>
+<polyline points="48.00,900.00 1752.00,900.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<text x="48.00" y="935.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">单个 decoder layer：两段 pre-norm residual，W8A8 下 norm 直接产出 A8</text>
+<rect x="70.00" y="970.00" width="150.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="145.00" y="1000.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">input_layernorm</text>
+<rect x="260.00" y="970.00" width="160.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="340.00" y="1000.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">GDN 或 GQA</text>
+<rect x="460.00" y="970.00" width="190.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="555.00" y="999.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">post_attention_layernorm</text>
+<rect x="70.00" y="1080.00" width="180.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="160.00" y="1100.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">gate_up_proj</text>
+<text x="160.00" y="1118.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">4096 → 2×12288</text>
+<rect x="290.00" y="1080.00" width="140.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="360.00" y="1110.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">SiLU(gate)·up</text>
+<rect x="470.00" y="1080.00" width="160.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="550.00" y="1100.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">down_proj</text>
+<text x="550.00" y="1118.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">12288 → 4096</text>
+<polyline points="222.00,995.00 256.00,995.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="247.00,999.00 256.00,995.00 247.00,991.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="239.00" y="968.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">A8</text>
+<polyline points="422.00,995.00 456.00,995.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="447.00,999.00 456.00,995.00 447.00,991.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="545.00,1022.00 545.00,1050.00 160.00,1050.00 160.00,1076.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="156.00,1067.00 160.00,1076.00 164.00,1067.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="350.00" y="1066.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">A8（rmsnorm_gate_up）</text>
+<polyline points="252.00,1105.00 286.00,1105.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="277.00,1109.00 286.00,1105.00 277.00,1101.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="432.00,1105.00 466.00,1105.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="457.00,1109.00 466.00,1105.00 457.00,1101.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="449.00" y="1086.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">A8</text>
+<text x="70.00" y="1162.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">residual：x 与 residual 在 FP32 中相加，舍回 BF16 作为新 residual；RMSNorm 用未舍入的 FP32 和；</text>
+<text x="70.00" y="1180.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">producer 键：rmsnorm_qkv · o_proj · gdn_norm_out_proj · rmsnorm_gate_up · silu_mul_down（图 07）</text>
+<text x="70.00" y="1198.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">每个 Linear 都是 W8A8 GEMM：per-token s_A × per-channel s_W 在 epilogue 里反量化（图 07 B）</text>
+<text x="730.00" y="935.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">每个请求要保留多少状态（Qwen3.5-9B，按几何推算）</text>
+<polyline points="760.00,970.00 760.00,1170.00 1090.00,1170.00" fill="none" stroke="#728192" stroke-width="1.2" stroke-linejoin="round"/>
+<polyline points="760.00,1170.00 1090.00,973.08" fill="none" stroke="#287e78" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="760.00,1170.00 1090.00,1070.00" fill="none" stroke="#287e78" stroke-width="2.2" stroke-linejoin="round"/>
+<polyline points="760.00,1148.65 1090.00,1148.65" fill="none" stroke="#8062aa" stroke-width="2.2" stroke-linejoin="round"/>
+<text x="760.00" y="1187.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">0</text>
+<text x="842.50" y="1187.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">1024</text>
+<text x="925.00" y="1187.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">2048</text>
+<text x="1007.50" y="1187.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">3072</text>
+<text x="1090.00" y="1187.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">4096</text>
+<text x="754.00" y="1173.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="end">0</text>
+<text x="754.00" y="1096.74" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="end">50</text>
+<text x="754.00" y="1019.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="end">100</text>
+<text x="925.00" y="1206.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">上下文 token 数</text>
+<text x="730.00" y="959.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="start">MiB</text>
+<text x="1098.00" y="979.80" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">BF16 KV 32 KiB/token</text>
+<text x="1098.00" y="1074.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">FP8 KV 16,640 B/token</text>
+<text x="1098.00" y="1162.97" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">GDN INT8 13.9 MiB 恒定</text>
+<text x="730.00" y="1228.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">GDN：24 层 × (32·128·128·1 B + scales + 8192·4·2 B) ≈ 13.9 MiB，与长度无关</text>
+<text x="730.00" y="1250.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">FP8 KV 在约 874 token 超过 INT8 GDN；BF16 KV 在约 444 token</text>
+<text x="730.00" y="1268.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">→ 前缀复用必须同时恢复两种历史，只存 KV 仍要重算全部 GDN 层</text>
+<text x="1290.00" y="935.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">Qwen3.5-9B 关键维度</text>
+<text x="1290.00" y="973.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">hidden d</text>
+<text x="1400.00" y="973.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">4096</text>
+<text x="1290.00" y="1001.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">层数</text>
+<text x="1400.00" y="1001.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">32 = 24 GDN + 8 attention</text>
+<text x="1290.00" y="1029.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">attention</text>
+<text x="1400.00" y="1029.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">H_q 16 · H_kv 4 · D 256 · RoPE 前 64 维</text>
+<text x="1290.00" y="1057.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">GDN</text>
+<text x="1400.00" y="1057.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">H_k 16 · H_v 32 · D_k = D_v = 128 · conv w = 4</text>
+<text x="1290.00" y="1085.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">MLP</text>
+<text x="1400.00" y="1085.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">intermediate 12288 · SiLU gate</text>
+<text x="1290.00" y="1113.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">vocab</text>
+<text x="1400.00" y="1113.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">248,320 · embedding 与 LM head 共享</text>
+<text x="1290.00" y="1141.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">KV block</text>
+<text x="1400.00" y="1141.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">16 token / 页（FP8 KV 固定）</text>
+<text x="1290.00" y="1169.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">CUDA graph</text>
+<text x="1400.00" y="1169.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">B = 1..32 及 48, 64, …, max_num_seqs</text>
+<polyline points="48.00,1314.00 1752.00,1314.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="1335.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
+<text x="67.00" y="1344.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>
+<rect x="288.00" y="1335.00" width="11.00" height="11.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="307.00" y="1344.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">计算 / GDN state</text>
+<rect x="528.00" y="1335.00" width="11.00" height="11.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
+<text x="547.00" y="1344.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">持久 KV</text>
+<rect x="768.00" y="1335.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="787.00" y="1344.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / 量化</text>
+<text x="48.00" y="1371.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · myvllm/engine/{scheduler,model_runner,cudagraph}.py · myvllm/engine/kv/layout.py · myvllm/engine/hybrid/{state,prefix,swap}.py</text>
+<text x="48.00" y="1417.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：T = cu_seqlens_q[-1] · d = hidden_size · R = HybridStatePool.capacity · P = num_blocks · H_q = num_heads · H_kv = num_kv_heads · D = head_dim · H_k = num_key_heads · H_v = num_value_heads · D_k = key_head_dim</text>
+<text x="48.00" y="1437.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    D_v = value_head_dim · C = conv_dim · w = conv_kernel_size · A_q / s_A = x_q / x_scale · W_q / s_W = weight / weight_scale</text>
+<text x="48.00" y="1457.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SiLU(gate)·up 中的 gate / up 是 gate_up_proj 输出的前后两半（MLP 专用），不是 attention 输出门或 GDN 衰减门</text>
+</svg>

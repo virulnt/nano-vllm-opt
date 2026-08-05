@@ -58,6 +58,10 @@ class HybridPrefixTransferManager:
         """预留 active slot 并发起 restore；``backfill_slot`` 为 -1 时不回填 GPU 检查点。"""
         if not self.prefix_restore_available():
             return False
+        if (seq_id, host_slot) in self._prefix_restores:
+            # 同键再登记会顶掉在途的那一趟：它的 staging 再也没人归还。scheduler 对重新入场的
+            # 请求会推迟到旧租约落地，走到这里说明调用方违反了这个约定。
+            raise RuntimeError(f"seq {seq_id} 对 host 槽位 {host_slot} 已有一趟未归还的 restore")
 
         destination_slot = self.states.reserve_slot(seq_id)
         try:

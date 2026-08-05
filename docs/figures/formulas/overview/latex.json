@@ -1,6 +1,0 @@
-{
-  "gdn-state-shape": "[L_G,R,H_v,D_k,D_v]",
-  "gdn-conv-shape": "+\\ \\mathrm{conv}\\ [L_G,R,C,w]\\cdot\\mathrm{model\\ dtype}",
-  "kv-payload-shape": "[2,L_A,P,S,H_{\\mathrm{kv}},D]",
-  "kv-scale-shape": "\\mathrm{scale}\\ [2,L_A,P,S,H_{\\mathrm{kv}}]\\cdot\\mathrm{FP32}"
-}

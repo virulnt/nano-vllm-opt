@@ -3,7 +3,7 @@
 // 原生 CUDA 融合 INT8/FP8 scale-only paged decode 的参数、线程映射常量与入口声明。
 // 它独立于上游 CuTe M=1 decode；INT8/FP8 共用 16-byte payload 访存和归约，仅 widening 不同。
 // 参数描述 Q、分页 payload/FP32 scale、block table 与输出布局；不为其他量化格式提供替代路径。
-// head_dim 支持 128 与 256 两档（Qwen3-4B / Qwen3.5-4B），由 run_* 入口按 head_dim 实例化。
+// head_dim 支持 128 与 256 两档（Qwen3 / Qwen3.5），由 run_* 入口按 head_dim 实例化。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>

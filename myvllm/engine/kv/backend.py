@@ -8,13 +8,6 @@ import torch
 
 from myvllm.engine.kv.quant import KVQuantMode, get_kv_quant_mode
 from myvllm.utils.context import Context, PrefillGroup
-from operators.attention.pytorch import (
-    paged_attention_int8_reference,
-    paged_prefill_attention_int8_reference,
-    varlen_attention_ref,
-)
-from operators.kv.pytorch import scatter_int8_reference
-from operators.kv_scoring.pytorch import accumulate_scores
 
 # flash-attn 2 的 paged KV 要求页大小是 256 的倍数（第三方约束）。
 FLASH_ATTN_PAGE_SIZE = 256
@@ -657,104 +650,6 @@ class _GroupedPrefillBackend:
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
         return self.decode_cached(q, storage, metadata, softmax_scale)
-
-
-class TorchReferenceKVBackend(_GroupedPrefillBackend):
-    """PyTorch INT8 correctness reference backend。"""
-
-    @staticmethod
-    def _store(
-        k: torch.Tensor,
-        v: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-    ) -> None:
-        _require_int8_storage(storage)
-        if not _has_storage(storage):
-            return
-
-        scatter_int8_reference(
-            k,
-            v,
-            metadata.slot_mapping,
-            storage.k_cache,
-            storage.v_cache,
-            storage.k_scale_cache,
-            storage.v_scale_cache,
-        )
-        if storage.score_sum is not None:
-            accumulate_scores(
-                k,
-                v,
-                metadata.slot_mapping,
-                storage.k_cache,
-                storage.score_sum,
-                layer_id=storage.layer_id,
-            )
-
-    def preprocess_and_store(
-        self,
-        qkv: torch.Tensor,
-        positions: torch.Tensor,
-        q_norm_weight: torch.Tensor,
-        k_norm_weight: torch.Tensor,
-        eps: float,
-        cos_sin_cache: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-    ) -> torch.Tensor:
-        raise RuntimeError("融合 Qwen3 decode 前处理只支持原生量化 KV backend")
-
-    @staticmethod
-    def _prefill_attention(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context | PrefillGroup,
-        softmax_scale: float,
-    ) -> torch.Tensor:
-        if metadata.block_tables is None:
-            return varlen_attention_ref(
-                q,
-                k,
-                v,
-                metadata.cu_seqlens_q,
-                metadata.cu_seqlens_k,
-                scale=softmax_scale,
-            )
-
-        return paged_prefill_attention_int8_reference(
-            q,
-            storage.k_cache,
-            storage.v_cache,
-            storage.k_scale_cache,
-            storage.v_scale_cache,
-            metadata.block_tables,
-            metadata.cu_seqlens_q,
-            metadata.cu_seqlens_k,
-            scale=softmax_scale,
-        )
-
-    def decode_cached(
-        self,
-        q: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-        softmax_scale: float,
-    ) -> torch.Tensor:
-        _require_decode_metadata(metadata)
-        _require_int8_storage(storage)
-        return paged_attention_int8_reference(
-            q,
-            storage.k_cache,
-            storage.v_cache,
-            storage.k_scale_cache,
-            storage.v_scale_cache,
-            metadata.block_tables,
-            metadata.context_lens,
-            scale=softmax_scale,
-        )
 
 
 class QuantizedKVBackend(_GroupedPrefillBackend):

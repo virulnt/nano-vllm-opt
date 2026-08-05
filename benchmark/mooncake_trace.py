@@ -155,7 +155,7 @@ def synthesize_prompt(request: TraceRequest, seed: int) -> list[int]:
 def engine_oracle_tokens(prompts: Sequence[Sequence[int]], block_size: int) -> list[int]:
     """按引擎前缀缓存规则计算每条请求的无限缓存可复用 token 数。
 
-    与 `BlockManager.can_allocate` 对齐：查找只覆盖前 ``ceil(L/bs) - 1`` 个块（尾块可能继续
+    与 `BlockManager.allocation_plan` 对齐：查找只覆盖前 ``ceil(L/bs) - 1`` 个块（尾块可能继续
     追加，恒不复用）；注册覆盖全部 ``floor(L/bs)`` 个满块。注意 `prefix_trace.oracle_reuse_tokens`
     假定 prompt 恒为块整数倍，对任意长度会少算一个块，不能复用在这里。
     """

@@ -21,8 +21,6 @@ from .kernel import (
     gdn_decode_core_kernel_attributes,
     gdn_decode_core_packed,
     load_extension,
-    programmatic_launch_active,
-    set_programmatic_launch,
 )
 
 __all__ = [
@@ -46,6 +44,4 @@ __all__ = [
     "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
     "load_extension",
-    "programmatic_launch_active",
-    "set_programmatic_launch",
 ]

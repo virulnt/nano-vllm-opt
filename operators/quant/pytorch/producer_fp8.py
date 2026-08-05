@@ -1,6 +1,6 @@
 """Producer-fused FP8 E4M3 量化的独立 PyTorch 公式 oracle，不复用 kernel 符号。
 
-producer 前半段与 INT8 oracle 共用 ``baseline.rmsnorm_output_ref`` / ``silu_and_mul_output_ref``；
+producer 前半段复用 ``baseline.rmsnorm_output_ref`` / ``silu_and_mul_output_ref``；
 量化尾段即 ``per_token_fp8.fp8_quant_per_token_reference``（忽略 NaN 的 absmax/448，零行取 1.0、
 NaN 保留且 ±Inf 饱和到 ±448）。
 """

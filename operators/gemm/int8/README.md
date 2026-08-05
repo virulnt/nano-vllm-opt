@@ -27,13 +27,7 @@ oracle。
 EVT 使用 128-bit 向量化访存，要求 K 为 16 的整数倍。非对齐 K 会在
 `can_implement` 阶段显式拒绝；Qwen3 / Qwen3.5 线性层的实际 K 都满足该约束。
 
-## 运行正确性对拍
+## 正确性对拍
 
-```bash
-git submodule update --init third_party/cutlass
-uv run --with ninja pytest tests/kernels/test_int8_gemm.py -q
-```
-
-`tests/kernels/test_int8_gemm.py` 覆盖三个 GPU backend 与 oracle 的对拍、Triton autotune
-分桶、CUDA graph 捕获与 CUTLASS tile 间逐位等价；非连续 scale 的入口拒绝在
-`tests/kernels/test_kernel_input_contracts.py`（`tests/` 本地保留、不入库）。
+本地测试（不入库）覆盖三个 GPU backend 与 oracle 的对拍、Triton autotune 分桶、CUDA graph
+捕获、CUTLASS tile 间逐位等价，以及非连续 scale 的入口拒绝。

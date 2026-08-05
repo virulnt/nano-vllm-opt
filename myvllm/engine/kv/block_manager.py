@@ -21,8 +21,6 @@ class PrefixConstraint(Protocol):
 
     def reset(self) -> None: ...
 
-    def orphan_slots(self, live_block_hashes) -> int: ...
-
 
 @dataclass
 class BlockManagerStats:
@@ -31,7 +29,6 @@ class BlockManagerStats:
     prefix_cached_blocks_reused: int = 0
     prefix_cached_blocks_overwritten: int = 0
     pure_free_blocks_allocated: int = 0
-    swap_restore_reused_blocks: int = 0
 
 
 class Block:
@@ -82,20 +79,9 @@ class BlockManager:
         return len(self.blocks)
 
     @property
-    def num_free_blocks(self) -> int:
-        return len(self.free_block_ids)
-
-    @property
     def kv_utilization(self) -> float:
         total = self.num_blocks
         return 0.0 if total == 0 else len(self.used_block_ids) / total
-
-    @property
-    def orphan_checkpoint_slots(self) -> int:
-        """返回 constraint 中已失去对应 KV 前缀的槽位数。"""
-        if self.constraint is None:
-            return 0
-        return self.constraint.orphan_slots(self.hash_to_block_id)
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
@@ -154,21 +140,11 @@ class BlockManager:
         # policy 可能持有独立索引，必须整体 reset。
         self.free_block_ids.reset(block.block_id for block in self.blocks)
 
-    def can_allocate(self, seq: Sequence, reserve: int = 0) -> int:
-        """返回可复用前缀块数；分配后剩余空闲块少于 ``reserve`` 时返回 -1。
-
-        ``reserve`` 是调用方为其它请求增长预留的块数（策略在 Scheduler），本方法只做容量判断。
-        """
-        num_cached_blocks, num_new_blocks = self.allocation_plan(seq)
-        if len(self.free_block_ids) < num_new_blocks + reserve:
-            return -1
-        return num_cached_blocks
-
     def allocation_plan(self, seq: Sequence) -> tuple[int, int]:
         """返回 ``(可复用前缀块数, 需从空闲池取的块数)``，不判断容量。
 
         前缀哈希要逐块重算整条 prompt；调用方需要按多个余量判断同一请求时，应只调用一次
-        再自行比较，而不是反复调 ``can_allocate``。
+        再自行比较，而不是反复调用本方法。
         """
         if not self.enable_prefix_cache:
             return 0, seq.num_blocks
@@ -359,8 +335,6 @@ class BlockManager:
                 block.ref_count = 1
                 self.free_block_ids.remove(block_id)
                 self.used_block_ids.add(block_id)
-
-            self.stats.swap_restore_reused_blocks += 1
 
         chain = self._swap_chain_hashes(seq)
         for i, block_id in enumerate(plan):

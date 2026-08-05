@@ -8,7 +8,7 @@ import triton
 import triton.language as tl
 
 # autotune key 的 M 分桶与 INT8 版同一策略（配置表的 BLOCK_M 上限同为 128），直接复用。
-from operators.gemm.int8.triton.kernel import M_BUCKET_CAP, m_bucket
+from operators.gemm.int8.triton.kernel import m_bucket
 
 __all__ = ["fp8_gemm_triton_epilogue", "m_bucket"]
 

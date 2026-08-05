@@ -43,7 +43,7 @@ class GPUWorker:
 
             torch.set_default_dtype(config.hf_config.dtype)
             torch.set_default_device("cuda")
-            self.model, self.load_report = build_and_load_model(config)
+            self.model, _ = build_and_load_model(config)
             # MTP draft 与主模型共用 embedding / lm_head，但有自己的一层 KV，随主模型一起绑定。
             self.mtp = build_and_load_mtp(config)
             self.runner = ModelRunner(config, self.model, self.mtp)

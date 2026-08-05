@@ -1,6 +1,0 @@
-{
-  "query-shape": "[T,H_q,D]",
-  "key-value-shape": "K,V\\ [T,H_{\\mathrm{kv}},D]",
-  "output-shape": "[T,H_qD]\\longrightarrow[T,d]",
-  "activation": "A_q"
-}

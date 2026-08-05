@@ -1,8 +1,7 @@
-"""Producer-fused INT8 量化的独立 PyTorch 公式 oracle，不复用生产 helper。
+"""Producer-fused 量化 oracle 的共用前半段，不复用生产 helper。
 
-Residual add 与 RMSNorm 在 FP32 计算，producer 输出先舍回模型 dtype，再交给
-``per_token.quant_per_token_reference`` 量化（量化尾段口径见该模块）。producer 前半段
-（``rmsnorm_output_ref`` / ``silu_and_mul_output_ref``）与 FP8 oracle 共用。
+Residual add 与 RMSNorm 在 FP32 计算，producer 输出先舍回模型 dtype，再交给各自的量化尾段
+（INT8 见 ``per_token.quant_per_token_reference``，FP8 见 ``producer_fp8``）。
 """
 
 from __future__ import annotations
@@ -13,8 +12,6 @@ from .per_token import quant_per_token_reference
 
 __all__ = [
     "quantize_per_token_ref",
-    "rmsnorm_quantized_ref",
-    "silu_and_mul_quantized_ref",
 ]
 
 # producer-fused 与 standalone 量化尾段是同一数学契约，只保留一份实现。
@@ -55,45 +52,3 @@ def silu_and_mul_output_ref(x: torch.Tensor) -> torch.Tensor:
     up = x_2d[:, k:].float()
     return (gate * torch.sigmoid(gate) * up).to(x.dtype)
 
-
-def rmsnorm_quantized_ref(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    residual: torch.Tensor | None = None,
-    *,
-    weight_offset: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """RMSNorm(+residual) + per-token A8 的参考实现。
-
-    Args:
-        x: ``[..., K]``，FP16/BF16。
-        weight: ``[K]``，与 ``x`` 同 dtype。
-        eps: RMSNorm 的方差 epsilon。
-        residual: 与 ``x`` 同形；给出时先做 residual add，并额外返回相加结果。
-        weight_offset: 在 FP32 里加到每个 weight 上（1-centered RMSNorm 传 1.0）。
-
-    Returns:
-        ``(q, scale)``，或给了 ``residual`` 时的 ``(q, scale, residual_out)``。
-        ``q`` 为 int8 且与 ``x`` 同形，``scale`` 为 ``x.shape[:-1]`` 的 float32。
-    """
-    y, residual_out = rmsnorm_output_ref(x, weight, eps, residual, weight_offset)
-    q, scale = quantize_per_token_ref(y)
-    q = q.reshape(x.shape)
-    scale = scale.reshape(x.shape[:-1])
-    if residual_out is None:
-        return q, scale
-    return q, scale, residual_out.reshape(x.shape)
-
-
-def silu_and_mul_quantized_ref(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """SiLU-and-Mul + per-token A8 的参考实现。
-
-    Args:
-        x: ``[..., 2K]``，前 K 列是 gate，后 K 列是 up。
-
-    Returns:
-        ``(q, scale)``：``q`` 为 ``[..., K]`` int8，``scale`` 为 ``x.shape[:-1]`` float32。
-    """
-    q, scale = quantize_per_token_ref(silu_and_mul_output_ref(x))
-    return q.reshape(*x.shape[:-1], x.shape[-1] // 2), scale.reshape(x.shape[:-1])

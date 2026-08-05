@@ -1,4 +1,4 @@
-"""五张表的冻结定义：路径、臂、配对键、允许差异字段与样本门槛。
+"""README 各表的冻结定义：路径、臂、配对键、允许差异字段与样本门槛。
 
 这里是「表结构」的唯一事实源。允许差异字段是刻意逐表写死的白名单而不是黑名单：
 新加一个引擎旋钮时，默认行为是「两臂之间它必须相同」，需要它变化的人得显式登记，
@@ -8,16 +8,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from pathlib import Path
-
-# README 呈现的表；tableA 在落盘层拆成三个子协议（TPOT / 容量 / PPL），
-# 因为它们的预算、样本单位和失败语义都不同，混在一个 cell 集合里无法各自校验。
-# table3_pressure 是抢占恢复的主表（自然内存压力下的服务指标），table3 降为固定抢占的机制实验。
-README_TABLES = ("table0", "table1", "table2", "table3_pressure", "table3", "tableA")
-
-_HOME_MODELS = Path.home() / "huggingface"
-DEFAULT_FP8_MODEL = str(_HOME_MODELS / "Qwen3.5-4B-W8A8-FP8")
-DEFAULT_BF16_MODEL = str(_HOME_MODELS / "Qwen3.5-4B")
 
 # 量化路径。KV dtype、attention backend 与 block size 在 `myvllm/config.py` 的 Qwen3.5
 # 能力矩阵里是绑死的一组（原精度 KV 必须配 flash_attn 且 block 是 256 的倍数，FP8 KV
@@ -26,7 +16,7 @@ DEFAULT_BF16_MODEL = str(_HOME_MODELS / "Qwen3.5-4B")
 #
 # 五表固定 `enforce_eager=False`，与生产默认值一致。host 检查点层与 hybrid_swap 的异步传输
 # 在 capture 之外排队，因此能与 graph 共存；Qwen3.5 hybrid decode 只回放精确 batch bucket，
-# 其余 batch 仍 eager。§4.7 的 `cu_seqlens_q` 生命周期缺陷已修复并在最大 bucket 条件下回归。
+# 其余 batch 仍 eager。
 PATHS: dict[str, dict] = {
     "bf16_fp16kv": {
         "model_key": "bf16_model",
@@ -56,8 +46,7 @@ PATHS: dict[str, dict] = {
 # 静默跑在 `enable_prefix_cache=True`，与冻结协议不符。Table 2 在自己的臂定义里重新开启。
 _FUSION_OFF = {"gdn_decode_frontend_backend": "unfused", "w8a8_producer_fusion": False,
                "enable_prefix_cache": False}
-# 最终 FP8 stack 融合全开，含 decode core（2026-09-15 切默认）。README 表 2/3/A 的历史批次是
-# core=fla 时冻结的，须按「复现」段重 freeze 后才能与当前 stack 并列（spec §7.1）。
+# 最终 FP8 stack 融合全开，含 decode core。
 _FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "gdn_decode_core_backend": "cuda",
               "w8a8_producer_fusion": True, "w8a8_fp8_producer_backend": "cuda",
               "enable_prefix_cache": False}
@@ -146,24 +135,15 @@ class TableSpec:
     statistic: str
     allowed_diff_fields: frozenset[str]
     min_pairs: int
-    # 该表的正确性门禁字段：为 False 时禁止发布 headline（None 表示本表无门禁）。
-    correctness_key: str | None = None
     # 必须拿到相同实际 KV 容量的臂组。用于 `num_kvcache_blocks` 允许跨方案不同、
     # 但同一方案内部不许有人偷偷多拿预算的情况（Table 2 的 sync/async 就是这样：
     # 它们与 gpu_only 的容量差是方案的真实成本，彼此之间的差则是不公平对照）。
     capacity_equal_arms: tuple[tuple[str, ...], ...] = ()
-    # 出现在表里、但不参与配对 headline 统计的参考行。Table 3 的 No preemption 就是
-    # 这样一行：它没有抢占事件，因此没有"抢占→下一 token"这个量，强行给它算一个
-    # 配对比值等于凭空发明一个不存在的观测。它仍是逐 token 一致性的比较基准。
-    reference_arms: tuple[str, ...] = ()
     # decode 表（table1 / tableA_tpot）要求出现的并发档；summary 用它校验并渲染列。
     concurrencies: tuple[int, ...] = (1, 8)
     # 压力表是否以「测量段出现抢占」为有效前提。人为压力档必须打出抢占；真实负载档
     # （例如 ServeGen 推理负载）是否抢占本身就是结果，零抢占只提示不否决。
     require_preemption: bool = True
-    # 压力表的测量口径：serving 为测量窗口内的服务时延；burst 为背景流量 + 定时注入的 rollout
-    # 突发，主指标是突发批从注入到全部完成的耗时（运行到全部完成，恢复成本计入）。
-    measurement: str = "serving"
 
 
 TABLES: dict[str, TableSpec] = {
@@ -196,22 +176,6 @@ TABLES: dict[str, TableSpec] = {
         allowed_diff_fields=_HOST_CHECKPOINT_FIELDS | {
             "enable_prefix_cache", "hybrid_state_checkpoint_dtype", "hybrid_state_materialization"},
         min_pairs=6,
-    ),
-    "table3": TableSpec(
-        name="table3",
-        # 三行：No preemption / Recompute / Hybrid swap。同步（blocking）swap 只进
-        # diagnostics，不作主表行——主表要回答的是「已经发生抢占后，生产异步 swap
-        # 比 recompute 少等多久」，多一行 blocking 会让这个问题变成两个。
-        arms=("no_preempt", "recompute", "hybrid_swap"),
-        baseline_arm="recompute",
-        pair_keys=("group",),
-        value_key="stall_s",
-        statistic="ratio",
-        allowed_diff_fields=frozenset({"preemption_recovery", "hybrid_swap_host_bytes",
-                                       "hybrid_swap_max_checkpoints"}),
-        min_pairs=5,
-        correctness_key="token_identical",
-        reference_arms=("no_preempt",),
     ),
     "table3_pressure": TableSpec(
         name="table3_pressure",
@@ -267,10 +231,8 @@ def table_spec(table: str, matrix: dict | None = None) -> TableSpec:
     arms = matrix.get("arms", list(spec.arms))
     if (not isinstance(arms, list) or not arms or any(not isinstance(a, str) for a in arms)
             or len(set(arms)) != len(arms) or not set(arms) <= set(spec.arms)
-            or spec.baseline_arm not in arms or not set(spec.reference_arms) <= set(arms)):
-        raise ValueError(f"{table}.arms 必须是保留基线和参考臂的非空、无重复子集")
-    if table == "table3" and set(arms) != set(spec.arms):
-        raise ValueError("table3 必须保留完整的固定抢占正确性对照")
+            or spec.baseline_arm not in arms):
+        raise ValueError(f"{table}.arms 必须是保留基线臂的非空、无重复子集")
     concurrency = matrix.get("concurrency", list(spec.concurrencies))
     if (not isinstance(concurrency, list) or not concurrency
             or any(type(c) is not int or c < 1 for c in concurrency)
@@ -286,15 +248,10 @@ def table_spec(table: str, matrix: dict | None = None) -> TableSpec:
         raise ValueError(f"{table}.require_preemption 必须是布尔值")
     equal_arms = () if policy == "natural" else tuple(
         tuple(a for a in group if a in arms) for group in spec.capacity_equal_arms)
-    measurement = matrix.get("measurement", spec.measurement)
-    if measurement not in ("serving", "burst"):
-        raise ValueError(f"{table}.measurement 只能是 serving 或 burst，实际 {measurement!r}")
     allowed = spec.allowed_diff_fields | ({"num_kvcache_blocks"} if policy == "natural" else set())
     return replace(spec, arms=tuple(arms), concurrencies=tuple(sorted(concurrency)),
                    capacity_equal_arms=tuple(group for group in equal_arms if len(group) > 1),
-                   require_preemption=require_preemption, allowed_diff_fields=frozenset(allowed),
-                   measurement=measurement,
-                   value_key="burst_makespan_s" if measurement == "burst" else spec.value_key)
+                   require_preemption=require_preemption, allowed_diff_fields=frozenset(allowed))
 
 
 # Table 2 的生产前缀复用对照。host 层字节预算由配置的 `engine_overrides` 给出；
@@ -307,19 +264,6 @@ PREFIX_ARMS: dict[str, dict] = {
                  "hybrid_state_host_bytes": 0},
     "host_async": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": False,
                    "hybrid_state_host_sync_restore": False},
-}
-
-# Table 3 的两档。hybrid_swap 档位 prefix cache 关闭以隔离变量（两者正交但共用显存预算），
-# 两档都显式写出，否则「另一档用的是 Config 默认」会让对照多出一个未声明的变量。
-PREEMPTION_ARMS: dict[str, dict] = {
-    # no_preempt 与 recompute 共用同一份引擎配置：两者的差别在 trace（是否注入抢占），
-    # 不在配置。它同时是逐 token 一致性的比较基准。
-    "no_preempt": {**FINAL_FP8_STACK, "enable_prefix_cache": False, "enforce_eager": False,
-                   "preemption_recovery": "recompute"},
-    "recompute": {**FINAL_FP8_STACK, "enable_prefix_cache": False, "enforce_eager": False,
-                  "preemption_recovery": "recompute"},
-    "hybrid_swap": {**FINAL_FP8_STACK, "enable_prefix_cache": False, "enforce_eager": False,
-                    "preemption_recovery": "hybrid_swap"},
 }
 
 # Table 3 主表：自然压力下的恢复方式 × 水位。prefix cache 关闭，压力只来自钉小的 KV 块数；
@@ -339,7 +283,6 @@ PRESSURE_ARMS: dict[str, dict] = {
 ARM_TABLES: dict[str, dict[str, dict]] = {
     "table1": FUSION_ARMS,
     "table2": PREFIX_ARMS,
-    "table3": PREEMPTION_ARMS,
     "table3_pressure": PRESSURE_ARMS,
     "tableA_tpot": QUANT_TPOT_ARMS,
     "tableA_capacity": QUANT_ARMS,

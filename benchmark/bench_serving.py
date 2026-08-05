@@ -41,7 +41,7 @@ from benchmark.serving_common import (
 )
 from benchmark.serving_metrics import SCHEMA_VERSION, SchemaError, aggregate_seed_cells, validate_schema
 
-# workload → (TTFT, request TPOT) 联合 SLO 目标（§4.3）；不再挂 MLPerf 档位名，
+# workload → (TTFT, request TPOT) 联合 SLO 目标；不挂 MLPerf 档位名，
 # 两档阈值只是借用同一套数量级，本入口不满足 MLPerf 提交要求。
 _WORKLOAD_SLO: dict[str, tuple[float, float]] = {
     "short": (500.0, 30.0),
@@ -137,67 +137,13 @@ def _servegen_plan(cfg: Mapping[str, Any], seed: int, *, duration_s: float, para
     return planned, stats
 
 
-def _rollout_plan(cfg: Mapping[str, Any], *, arrival_s: float = 0.0, first_request_id: int = 0):
-    """DAPO rollout 的计划请求表：全部序列在 `arrival_s` 一次性到达。
-
-    natural 阶段按真实采样自然结束；replay 阶段按 natural 冻结的逐序列长度 ignore_eos 重放，
-    保证各臂工作量相同。
-    """
-    raise OrchestratorError("rollout 压力档不在 README 复现链")
-    from myvllm import SamplingParams
-    from benchmark.serving_runner import PlannedRequest
-
-    if file_sha256(cfg["rollout_file"]) != cfg["rollout_sha256"]:
-        raise ValueError(f"rollout 负载指纹不符：{cfg['rollout_file']}")
-    workload = json.loads(Path(cfg["rollout_file"]).read_text(encoding="utf-8"))
-    expanded = sequences(workload)
-    temperature = float(workload["temperature"])
-    if cfg["rollout_stage"] == "natural":
-        params = [SamplingParams(temperature=temperature, ignore_eos=False,
-                                 max_tokens=int(workload["max_new_tokens"])) for _ in expanded]
-    else:
-        if file_sha256(cfg["rollout_lengths_file"]) != cfg["rollout_lengths_sha256"]:
-            raise ValueError(f"rollout 冻结长度指纹不符：{cfg['rollout_lengths_file']}")
-        frozen = json.loads(Path(cfg["rollout_lengths_file"]).read_text(encoding="utf-8"))
-        if frozen["workload_sha256"] != cfg["rollout_sha256"] or len(frozen["lengths"]) != len(expanded):
-            raise ValueError("冻结长度与 rollout 负载不匹配")
-        params = [SamplingParams(temperature=temperature, ignore_eos=True, max_tokens=int(n))
-                  for n in frozen["lengths"]]
-    planned = [
-        PlannedRequest(request_id=first_request_id + index, planned_arrival_s=arrival_s,
-                       prompt=list(token_ids), sampling_params=params[index])
-        for index, (_prompt_index, token_ids) in enumerate(expanded)
-    ]
-    stats = {"algorithm": workload["algorithm"], "stage": cfg["rollout_stage"],
-             "sequences": len(planned), "prompts": len(workload["prompts"])}
-    return planned, stats
-
-
-def _burst_plan(cfg: Mapping[str, Any], seed: int, *, params_factory):
-    """ServeGen 背景流量 + 在 `burst_at_s` 一次性注入的 rollout 突发。
-
-    背景到达覆盖 [0, burst_at_s + 突发后背景时长)，突发请求排在同一时刻的背景请求之后。
-    合并后按到达时刻稳定排序并重新编号，突发请求的 id 区间与注入时刻写进统计，
-    供汇总把两类请求分开读。
-    """
-    from dataclasses import replace
-
-    burst_at_s = float(cfg["burst_at_s"])
-    background, background_stats = _servegen_plan(
-        cfg, seed, duration_s=burst_at_s + float(cfg["measurement_duration_s"]),
-        params_factory=params_factory)
-    burst, burst_stats = _rollout_plan(cfg, arrival_s=burst_at_s)
-    tagged = [(item, False) for item in background] + [(item, True) for item in burst]
-    tagged.sort(key=lambda pair: pair[0].planned_arrival_s)  # 稳定排序：同刻的背景请求先入场
-    planned = [replace(item, request_id=index) for index, (item, _) in enumerate(tagged)]
-    burst_ids = [index for index, (_, is_burst) in enumerate(tagged) if is_burst]
-    return planned, {"algorithm": "servegen-rollout-burst-v1", "burst_at_s": burst_at_s,
-                     "burst_request_ids": burst_ids, "background": background_stats,
-                     "burst": burst_stats}
-
-
 def op_serving_cell(req) -> dict:
     """子进程：建一份 LLM，跑一次连续 warmup→measurement→drain 会话，返回单 cell。"""
+    cfg = req.config
+    traffic_pattern = cfg.get("traffic_pattern", "unique")
+    if traffic_pattern not in ("unique", "revisit", "mooncake", "servegen"):
+        raise ValueError(f"不支持 traffic_pattern={traffic_pattern!r}")
+
     import torch
 
     from myvllm import LLM, SamplingParams
@@ -222,7 +168,6 @@ def op_serving_cell(req) -> dict:
     )
     from benchmark.serving_runner import build_open_loop_plan, run_open_loop_session
 
-    cfg = req.config
     rate = float(cfg["offered_rate_req_s"])
     seed = int(cfg["seed"])
     prompt_tokens = int(cfg["prompt_tokens"])
@@ -292,7 +237,6 @@ def op_serving_cell(req) -> dict:
     except errors as e:
         return {"cell": {**base, **capacity, "status": f"warmup_failed:{e!r}"[:300]}}
 
-    traffic_pattern = str(cfg.get("traffic_pattern", "unique"))
     revisit_pattern = str(cfg.get("revisit_pattern", "round_robin"))
     documents = None
     host_index = None
@@ -351,10 +295,6 @@ def op_serving_cell(req) -> dict:
         planned, trace_stats = _servegen_plan(
             cfg, seed, duration_s=float(cfg["warmup_duration_s"]) + float(cfg["measurement_duration_s"]),
             params_factory=params_factory)
-    elif traffic_pattern == "rollout":
-        planned, trace_stats = _rollout_plan(cfg)
-    elif traffic_pattern == "burst":
-        planned, trace_stats = _burst_plan(cfg, seed, params_factory=params_factory)
     else:
         planned = build_open_loop_plan(
             rate,
@@ -672,7 +612,7 @@ def format_rate_table(stage_label: str, rate_entries: Sequence[Mapping[str, Any]
             f"| {aggregate.get('num_timed_out', 0)} |"
         )
     lines.append(
-        "\n`profile=exploratory` 表示未满足 §5.2 样本门槛（聚合 ≥1000 条且每 seed ≥100 条），"
+        "\n`profile=exploratory` 表示未满足样本门槛（聚合 ≥1000 条且每 seed ≥100 条），"
         "只能用于定位边界，不得写入 README headline；`confirmation` 才是正式结果。"
     )
     lines.append(
@@ -729,7 +669,9 @@ def _parser() -> argparse.ArgumentParser:
         _ATTENTION_CHOICES,
         _KV_DTYPE_CHOICES,
         _OPERATOR_CHOICES,
+        _PREFIX_POLICY_CHOICES,
         _QUANT_CHOICES,
+        _RECOVERY_CHOICES,
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -782,13 +724,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preemption-recovery",
         default="recompute",
-        choices=("recompute", "hybrid_swap"),
+        choices=_RECOVERY_CHOICES,
         help="Level 2 抢占后的恢复方式；对照两级请用 --stage 而不是改这个默认值",
     )
     parser.add_argument(
         "--prefix-cache-eviction-policy",
         default="lru",
-        choices=("legacy", "lru", "arc"),
+        choices=_PREFIX_POLICY_CHOICES,
         help="prefix cache 块回收策略；策略对照两级请用 --stage 而不是改这个默认值",
     )
     parser.add_argument(
@@ -828,9 +770,9 @@ def _parser() -> argparse.ArgumentParser:
         help="1=开启；0=关闭。跨级共享，不是消融轴——Qwen3.5 两档都要求关闭",
     )
     parser.add_argument(
-        "--slo-ttft-ms", type=float, default=None, help="缺省按 workload 取 §4.3 阈值表（short=500ms，long=2000ms）"
+        "--slo-ttft-ms", type=float, default=None, help="缺省按 workload 取阈值表（short=500ms，long=2000ms）"
     )
-    parser.add_argument("--slo-tpot-ms", type=float, default=None, help="缺省按 workload 取 §4.3 阈值表")
+    parser.add_argument("--slo-tpot-ms", type=float, default=None, help="缺省按 workload 取阈值表")
     parser.add_argument("--json", default=None, help="结果 JSON 路径（同时写 manifest）")
     parser.add_argument("--from-json", default=None, help="只渲染已有 JSON，不跑实验；要求新 schema")
     return parser
