@@ -74,7 +74,7 @@
 <text x="1030.00" y="791.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">够</text>
 <rect x="1140.00" y="768.00" width="430.00" height="64.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <text x="1355.00" y="797.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">SWAPPING_OUT：D2H 入 copy stream</text>
-<text x="1355.00" y="814.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV 块 + INT8 GDN slot 保留到 D2H 完成；lease + host 页</text>
+<text x="1355.00" y="814.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV 块 + FP8 GDN slot 保留到 D2H 完成；lease + host 页</text>
 <polyline points="860.00,847.00 860.00,880.00" fill="none" stroke="#b65869" stroke-width="1.4" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="856.00,871.00 860.00,880.00 864.00,871.00" fill="none" stroke="#b65869" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="870.00" y="863.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#b65869" text-anchor="start">不够（默认 overflow=recompute）</text>

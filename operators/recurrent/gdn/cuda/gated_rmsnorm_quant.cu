@@ -253,6 +253,7 @@ at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, c
 std::map<std::string, int64_t> gdn_decode_core_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_kernel_attributes();
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_kernel_attributes();
 at::Tensor gdn_decode_core_gated_norm_multi_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba,
                                                         const at::Tensor &output_gate, const at::Tensor &A_log,
                                                         const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
@@ -278,8 +279,11 @@ std::vector<at::Tensor> gdn_decode_core_gated_norm_quant_multi_packed_cuda(
     bool programmatic);
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes();
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes();
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_int8_kernel_attributes();
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_fp8_kernel_attributes();
 // 定义在 checkpoint_quant.cu。
 void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, const at::Tensor &scale, double qmax,
                                     double scale_min);
@@ -333,14 +337,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes);
+    m.def("gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes);
+    m.def("gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_multi_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_multi_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_multi_int8_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_multi_int8_kernel_attributes);
+    m.def("gdn_decode_core_gated_norm_multi_fp8_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_multi_fp8_kernel_attributes);
     m.def("gdn_decode_core_kernel_attributes", &nano_gdn::gdn_decode_core_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_kernel_attributes", &nano_gdn::gdn_decode_core_gated_norm_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_int8_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_int8_kernel_attributes);
+    m.def("gdn_decode_core_gated_norm_fp8_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_fp8_kernel_attributes);
     m.def("checkpoint_quantize_state", &nano_gdn::checkpoint_quantize_state_cuda, py::arg("src"), py::arg("q"),
           py::arg("scale"), py::arg("qmax"), py::arg("scale_min"));
     m.def("checkpoint_dequantize_state", &nano_gdn::checkpoint_dequantize_state_cuda, py::arg("q"),

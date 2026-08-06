@@ -849,7 +849,7 @@ class HybridSwapManager:
         result = {
             "kv_payload": (self.payload[:, :, :blocks].numel() * self.payload.element_size()),
             "gdn_conv": self.gdn_staging[0].numel() * self.gdn_staging[0].element_size(),
-            # INT8 活动态时含负载与缩放因子两段。
+            # INT8 / FP8 活动态时含负载与缩放因子两段。
             "gdn_recurrent": sum(field.numel() * field.element_size() for field in self.gdn_staging[1:]),
             "kv_scale": (
                 0

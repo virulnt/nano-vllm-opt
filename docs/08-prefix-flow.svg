@@ -78,7 +78,7 @@
 <text x="680.00" y="899.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">gdn.reserve：为本步写入点预留 GPU 槽</text>
 <text x="680.00" y="916.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">schedule 末尾、晚于全部 allocate；按「KV 分叉点 &gt; prompt 尾部 &gt; decode 边界 &gt; 间隔点」排队</text>
 <rect x="330.00" y="970.00" width="700.00" height="64.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
-<text x="680.00" y="999.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">前向：只 prefill 后缀 [τ*, prompt)（9B 默认 INT8 活动态，状态同格式恢复）</text>
+<text x="680.00" y="999.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">前向：只 prefill 后缀 [τ*, prompt)（9B 默认 FP8 活动态，状态同格式恢复）</text>
 <text x="680.00" y="1016.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">in_kernel：FLA 分块算子在 64 token 块起点顺路导出快照</text>
 <rect x="330.00" y="1070.00" width="700.00" height="64.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="680.00" y="1099.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">postprocess：hash_blocks → settle</text>

@@ -4,11 +4,11 @@
 
 ## 0. 9B / RTX 5090 重测（2026-10-03）
 
-RTX 5090 32 GB（sm_120，GPU-24511e51），CUDA 12.8，PyTorch 2.10，Qwen3.5-9B。BF16 PPL 已按录入勘误更正，其余数字直接取自各格 `result.json`。主配置是 `benchmark/readme-9b.json`，各批次的冻结配置保存在结果目录的 `pilot-config.json`。
+RTX 5090 32 GB（sm_120，GPU-24511e51），CUDA 12.8，PyTorch 2.10，Qwen3.5-9B。BF16 PPL 已按录入勘误更正，其余数字直接取自各格 `result.json`。主配置是 `benchmark/readme-9b.json`，各批次的冻结配置保存在结果目录的 `pilot-config.json`。本节全部批次测量时 GDN 活动递归状态与快照均为 FP8
 
 ### 量化与 GDN 解码
 
-批次 `readme-9b-5090-rerun-20261003`（配置指纹 `84a5c8fd`，本地 `data/readme-9b-rerun-20261003/`）。该批次原含 table2，按计划在 GDN 解码最后一格完成后停止、改由下面的单独批次重测，因此 `render` 会因 table2 缺格拒绝出表；量化与 GDN 解码的 24 格全部成功。
+批次 `readme-9b-5090-rerun-20261003`（配置指纹 `a7493a31`，本地 `data/readme-9b-rerun-20261003/`）。该批次原含 table2，按计划在 GDN 解码最后一格完成后停止、改由下面的单独批次重测，因此 `render` 会因 table2 缺格拒绝出表；量化与 GDN 解码的 24 格全部成功。
 
 | 权重 / KV | 权重显存 | KV 容量（token） | TPOT C=1 | TPOT C=8 | C=8 / BF16 | KV 容量 / BF16 | WikiText-2 PPL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -36,7 +36,7 @@ GDN 解码表：输入 1,024 / 输出 256，最大并发 16，三档并发共用
 
 ### 混合前缀缓存：部署预算
 
-批次 `readme-9b-5090-table2-20261003-v3`（配置指纹 `0a2c339f`，本地 `data/readme-9b-table2-20261003/`）。Mooncake Tool&Agent 前 300 s（1,788 条，前 60 s 预热、后 240 s 计入 1,475 条），到达间隔拉伸 5 倍，输入不截断（最长 121,924 token，`max_model_len=133,120`），最大并发 128；GPU 快照 295 槽（4 GiB）、CPU 层 32 GiB、换出预算 8 GiB；KV 取各臂自然容量（快照池与 staging 的显存计入比较）。三臂 1,788 条全部完成，无超时。
+批次 `readme-9b-5090-table2-20261003-v3`（配置指纹 `aeb55398`，本地 `data/readme-9b-table2-20261003/`）。Mooncake Tool&Agent 前 300 s（1,788 条，前 60 s 预热、后 240 s 计入 1,475 条），到达间隔拉伸 5 倍，输入不截断（最长 121,924 token，`max_model_len=133,120`），最大并发 128；GPU 快照 295 槽（4 GiB）、CPU 层 32 GiB、换出预算 8 GiB；KV 取各臂自然容量（快照池与 staging 的显存计入比较）。三臂 1,788 条全部完成，无超时。
 
 | 配置 | 自然 KV（块） | 每请求实际预填充 | TTFT p50 | TTFT p95 | 捕获率 | GDN 快照缺失 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

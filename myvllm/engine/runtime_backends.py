@@ -25,6 +25,7 @@ from myvllm.models.llama import LlamaForCausalLM
 from myvllm.models.qwen3 import Qwen3ForCausalLM, set_decode_qkv_preprocess_backend
 from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM
 from myvllm.utils.loader import load_model
+from operators.recurrent.gdn.checkpoint_contracts import QUANTIZED_CHECKPOINT_DTYPES, checkpoint_payload_dtype
 
 MODEL_REGISTRY = {
     "Qwen3ForCausalLM": Qwen3ForCausalLM,
@@ -169,11 +170,12 @@ def _warmup_gdn_decode_core(config) -> None:
     conv_dim = 2 * key_heads * head_dim + value_heads * hf_config.linear_value_head_dim
     device = torch.device("cuda", torch.cuda.current_device())
     value_dim = hf_config.linear_value_head_dim
-    # 按活动态格式预热对应模板实例：INT8 实例有独立的零 spill 门禁，也要在 capture 前触发。
-    int8_state = config.hybrid_state_active_dtype == "int8"
-    state = torch.zeros(
-        1, value_heads, head_dim, value_dim, dtype=torch.int8 if int8_state else torch.float32, device=device
+    # 按活动态格式预热对应模板实例：8-bit 实例各有独立的零 spill 门禁，也要在 capture 前触发。
+    quantized_state = config.hybrid_state_active_dtype in QUANTIZED_CHECKPOINT_DTYPES
+    state_dtype = (
+        checkpoint_payload_dtype(config.hybrid_state_active_dtype) if quantized_state else torch.float32
     )
+    state = torch.zeros(1, value_heads, head_dim, value_dim, dtype=state_dtype, device=device)
     gdn_decode_core_gated_norm_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
@@ -184,7 +186,9 @@ def _warmup_gdn_decode_core(config) -> None:
         torch.zeros(1, dtype=torch.int64, device=device),
         torch.ones(value_dim, dtype=torch.bfloat16, device=device),
         # 显式 FP32：模型构造期把进程默认 dtype 设成了 BF16。
-        state_scale=torch.zeros(1, value_heads, value_dim, dtype=torch.float32, device=device) if int8_state else None,
+        state_scale=(
+            torch.zeros(1, value_heads, value_dim, dtype=torch.float32, device=device) if quantized_state else None
+        ),
         num_key_heads=key_heads,
         head_dim=head_dim,
         norm_eps=hf_config.rms_norm_eps,
@@ -196,8 +200,8 @@ def _warmup_gdn_chunk_export(config) -> None:
     """确认 FLA 派发路径与旁路导出 kernel 复刻的一致，并在服务前完成它的 autotune。
 
     旁路 kernel 与 FLA 原 kernel 各自 autotune；不预热时第一次导出会在请求里跑完 8 个 config。
-    导出目标按 ``hybrid_state_checkpoint_dtype`` 取：INT8 旁路是另一份 constexpr 特化（autotune key
-    含 ``EXPORT_INT8``），只预热 FP32 版会把它的编译与调优留到第一个请求里。输入长度取模型
+    导出目标按 ``hybrid_state_checkpoint_dtype`` 取：INT8 / FP8 旁路是另外的 constexpr 特化（autotune key
+    含 ``EXPORT_QUANT`` / ``EXPORT_FP8``），只预热 FP32 版会把它们的编译与调优留到第一个请求里。输入长度取模型
     warmup 的 prefill 长度，与 FLA 自己的调优输入同尺寸。
     """
     from operators.recurrent.gdn.triton.chunk_export import (
@@ -215,8 +219,10 @@ def _warmup_gdn_chunk_export(config) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     qk = torch.randn(1, tokens, heads, head_k, dtype=torch.bfloat16, device=device)
     states = torch.zeros(1, heads, head_k, head_v, dtype=torch.float32, device=device)
-    if config.hybrid_state_checkpoint_dtype == "int8":
-        export_states = torch.empty(1, heads, head_k, head_v, dtype=torch.int8, device=device)
+    if config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES:
+        export_states = torch.empty(
+            1, heads, head_k, head_v, dtype=checkpoint_payload_dtype(config.hybrid_state_checkpoint_dtype), device=device
+        )
         export_scales = torch.empty(1, heads, head_v, dtype=torch.float32, device=device)
     else:
         export_states, export_scales = states, None

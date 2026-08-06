@@ -95,9 +95,9 @@ RESOLVED_CONFIG_FIELDS = (
     "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "enforce_eager",
     "enable_prefix_cache", "max_model_len", "max_num_batched_tokens", "max_num_seqs",
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
-    # GDN 检查点的格式与取得方式都有 auto 默认（INT8、in_kernel），不回填就看不出这一格跑的是哪条。
+    # GDN 检查点的格式与取得方式都有 auto 默认（FP8、in_kernel），不回填就看不出这一格跑的是哪条。
     "hybrid_state_checkpoint_dtype", "hybrid_state_materialization",
-    # GDN 活动态格式（Qwen3.5 auto → INT8）与量化 KV 的 prefill 消费端（auto → flash_attn）同理。
+    # GDN 活动态格式（Qwen3.5 auto → FP8）与量化 KV 的 prefill 消费端（auto → flash_attn）同理。
     "hybrid_state_active_dtype", "quantized_prefill_backend",
 )
 

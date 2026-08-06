@@ -1520,7 +1520,7 @@ def render_tables(summary: dict) -> str:
             lines.append(f"| {TABLEA_ROW_LABELS[arm]} | {cap['weight_gib']['median']:.2f} GiB | "
                          f"{cap['absolute']['median']:,.0f} | {value:.4f} | {value - base:+.4f} | "
                          f"{(value / base - 1) * 100:+.2f}% | {token_text} |")
-        lines += ["", "PPL 只覆盖所列语料与配置；不覆盖前缀 INT8 状态快照的质量影响。", ""]
+        lines += ["", "PPL 只覆盖所列语料与配置；不覆盖前缀 FP8 状态快照的质量影响。", ""]
 
     if summary.get("warnings"):
         lines += ["### 样本量提示", "", *[f"- {w}" for w in summary["warnings"]], ""]

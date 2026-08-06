@@ -319,13 +319,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # warmup 后由 HybridStatePool 绑定。
         self.conv_state_cache = torch.tensor([])
         self.recurrent_state_cache = torch.tensor([])
-        # INT8 活动态时为本层缩放因子视图 (capacity, HV, V)，recurrent_state_cache 为 int8 负载；
+        # INT8 / FP8 活动态时为本层缩放因子视图 (capacity, HV, V)，recurrent_state_cache 为 8-bit 负载；
         # FP32 活动态时为空，recurrent_state_cache 就是 FP32 状态。
         self.recurrent_scale_cache = torch.tensor([])
         # 本层在 GDN 检查点池里的视图，仅供 in_kernel 前向中途导出；由 HybridStateCheckpointPool 绑定。
         self.checkpoint_conv_states = torch.tensor([])
         self.checkpoint_recurrent_states = torch.tensor([])
-        # INT8 检查点池时为本层缩放因子视图 (capacity, HV, V)，FP32 池时为空。
+        # INT8 / FP8 检查点池时为本层缩放因子视图 (capacity, HV, V)，FP32 池时为空。
         self.checkpoint_recurrent_scales = torch.tensor([])
 
         # core 内 per-token 量化的计数器（int32，全 0、自复位）；只在 graph capture 之外分配或扩容，
@@ -772,7 +772,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return self._project_output(output, z)
 
     def _read_recurrent_state(self, slots: torch.Tensor) -> torch.Tensor:
-        """取 ``slots`` 行的 FP32 递归状态 ``(n, HV, K, V)``；INT8 活动态在这里反量化。"""
+        """取 ``slots`` 行的 FP32 递归状态 ``(n, HV, K, V)``；8-bit 活动态在这里反量化。"""
         if self.recurrent_scale_cache.numel() == 0:
             return self.recurrent_state_cache.index_select(0, slots)
         from operators.recurrent.gdn.cuda import checkpoint_dequantize_state
@@ -783,7 +783,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return state
 
     def _write_recurrent_state(self, slots: torch.Tensor, state: torch.Tensor) -> None:
-        """把 FP32 递归状态写回 ``slots`` 行；INT8 活动态按与 decode core 相同的列 absmax 量化。"""
+        """把 FP32 递归状态写回 ``slots`` 行；8-bit 活动态按与 decode core 相同的列 absmax 量化。"""
         state = state.float()
         if self.recurrent_scale_cache.numel() == 0:
             self.recurrent_state_cache.index_copy_(0, slots, state)
@@ -791,15 +791,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         from operators.recurrent.gdn.cuda import checkpoint_quantize_state
 
         state = state.contiguous()
-        payload = torch.empty(state.shape, dtype=torch.int8, device=state.device)
+        payload = torch.empty(state.shape, dtype=self.recurrent_state_cache.dtype, device=state.device)
         scale = torch.empty(state.shape[:-2] + state.shape[-1:], dtype=torch.float32, device=state.device)
         checkpoint_quantize_state(state, payload, scale)
-        self.recurrent_state_cache.index_copy_(0, slots, payload)
+        # float8 没有 index_copy_ 实现，按字节视图拷贝；两种 8-bit 负载都是纯字节搬运。
+        self.recurrent_state_cache.view(torch.uint8).index_copy_(0, slots, payload.view(torch.uint8))
         self.recurrent_scale_cache.index_copy_(0, slots, scale)
 
 
     def _chunk_with_exports(self, query, key, value, gate, beta, initial_state, context):
-        """与 FLA 公共入口逐位相同的分块前向，另把导出点的块起点状态写进检查点池本层（INT8 池就地量化）。"""
+        """与 FLA 公共入口逐位相同的分块前向，另把导出点的块起点状态写进检查点池本层（8-bit 池就地量化）。"""
         from operators.recurrent.gdn.triton.chunk_export import chunk_gated_delta_rule_export_into
 
         if not context.is_prefill or initial_state is None:

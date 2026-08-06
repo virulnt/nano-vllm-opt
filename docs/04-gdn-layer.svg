@@ -104,11 +104,11 @@
 <text x="300.00" y="619.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">每步读 3 列历史 + 本 token，窗口左移写回</text>
 <rect x="1060.00" y="545.00" width="300.00" height="64.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <text x="1210.00" y="568.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">recurrent_state_cache  (S)</text>
-<text x="1210.00" y="590.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">[R, 32, 128, 128] INT8 + scale · 每层一份</text>
+<text x="1210.00" y="590.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">[R, 32, 128, 128] FP8 + scale · 每层一份</text>
 <polyline points="1245.00,543.00 1245.00,367.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="1249.00,376.00 1245.00,367.00 1241.00,376.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="1241.00,534.00 1245.00,543.00 1249.00,534.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1370.00" y="566.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">每层每请求 INT8 512 KiB + FP32 scales</text>
+<text x="1370.00" y="566.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">每层每请求 FP8 512 KiB + FP32 scales</text>
 <text x="1370.00" y="588.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">24 层含 conv 共约 13.9 MiB，与长度无关</text>
 <text x="66.00" y="658.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">维度：d=4096 · H_k=16 · H_v=32 · D_k=D_v=128 · C = 2·H_k·D_k + H_v·D_v = 8192 · w=4 · 32 层中 24 层 GDN · state_slots[B] 把请求映射到池中的行</text>
 <rect x="48.00" y="700.00" width="860.00" height="500.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
@@ -232,7 +232,7 @@
 <rect x="768.00" y="1245.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
 <text x="787.00" y="1254.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / 量化</text>
 <text x="48.00" y="1281.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · myvllm/engine/hybrid/state.py · operators/recurrent/gdn/cuda/{gdn_decode_core,causal_conv_update_qkv,gated_rmsnorm_quant}.cu · operators/gemm/{int8,fp8}/cutlass/</text>
-<text x="47.37" y="1301.47" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">维度取自 Qwen/Qwen3.5-9B text_config；活动态默认 INT8。公式与 FLA gated_delta_rule 一致（use_qk_l2norm_in_kernel=True）</text>
+<text x="47.37" y="1301.47" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">维度取自 Qwen/Qwen3.5-9B text_config；活动态默认 FP8。公式与 FLA gated_delta_rule 一致（use_qk_l2norm_in_kernel=True）</text>
 <text x="48.00" y="1327.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：T = cu_seqlens_q[-1] · B = len(seqs) · R = HybridStatePool.capacity · d = hidden_size · H_k = num_key_heads · H_v = num_value_heads · D_k = key_head_dim · D_v = value_head_dim · C = conv_dim · w = conv_kernel_size</text>
 <text x="48.00" y="1347.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    β = beta · g = gate（GDN 衰减门） · S_t = recurrent_state_cache[state_slots[b]] · q_hat / k_hat = L2 归一化后的 query / key · A_q / s_A = x_q / x_scale</text>
 </svg>

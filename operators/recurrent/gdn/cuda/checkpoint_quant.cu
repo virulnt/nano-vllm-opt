@@ -1,11 +1,12 @@
-// GDN 前缀检查点递归状态的 INT8 量化 / 反量化：每（层，头，v）列沿 K 归约一个 FP32 缩放因子。
+// GDN 前缀检查点递归状态的 INT8 / FP8 量化与反量化：每（层，头，v）列沿 K 归约一个 FP32 缩放因子。
 //
-//   FP32 state (L, HV, K, V) --列 absmax over K--> scale (L, HV, V) --KVInt8Policy--> int8 (L, HV, K, V)
+//   FP32 state (L, HV, K, V) --列 absmax over K--> scale (L, HV, V) --KVInt8Policy / KVFp8Policy--> payload
 //
 // 每个 warp 处理一个（层，头）的 32 列 V 段，lane 独占一列、顺序扫完整列 K：列 absmax 不需要跨线程
-// 归约，每一行 32 个 lane 的访问是连续的 128 B。舍入、缩放因子下限与非有限列收敛沿用 KV 的
-// KVInt8Policy（__fdiv_rn、round-half-up），与 PyTorch oracle（operators/recurrent/gdn/pytorch/
-// checkpoint_quant.py）逐位一致。层维允许任意步长（检查点池 [:, slot] 视图），层内 (HV, K, V) 连续。
+// 归约，每一行 32 个 lane 的访问是连续的 128 B。舍入、缩放因子下限与非有限列收敛沿用 KV 的 policy
+// （__fdiv_rn；INT8 round-half-up，FP8 钳位到 ±qmax 后 RN 转 E4M3），与 PyTorch oracle
+// （operators/recurrent/gdn/pytorch/checkpoint_quant.py）逐位一致。负载格式由目标张量 dtype 决定。
+// 层维允许任意步长（检查点池 [:, slot] 视图），层内 (HV, K, V) 连续。
 
 #include "../../../kv/cuda/kv_quant_policy.cuh"
 
@@ -22,6 +23,7 @@ namespace nano_gdn {
 namespace {
 
 using nano_kv_cache::absmax_with_nonfinite;
+using nano_kv_cache::KVFp8Policy;
 using nano_kv_cache::KVInt8Policy;
 
 constexpr int kLanes = 32;
@@ -45,10 +47,11 @@ __device__ __forceinline__ ColumnIndex column_index(int heads, int key_dim, int 
             tile < num_tiles && v < value_dim};
 }
 
-// 检查点量化：一个 lane 两遍扫同一列 K，第一遍求 absmax，第二遍按 KVInt8Policy 写 int8。
+// 检查点量化：一个 lane 两遍扫同一列 K，第一遍求 absmax，第二遍按 Policy 写 8-bit 负载。
 // 列之间没有 warp 级同步，尾段（v >= V）与多余 warp 直接退出。
+template <typename Policy>
 __global__ void quantize_state_kernel(const float *__restrict__ src,  // (L, HV, K, V):(src_layer_stride, K*V, V, 1)
-                                      int8_t *__restrict__ q,         // (L, HV, K, V):(q_layer_stride, K*V, V, 1)
+                                      typename Policy::payload_t *__restrict__ q,  // (L, HV, K, V):(q_layer_stride, K*V, V, 1)
                                       float *__restrict__ scale,      // (L, HV, V):(scale_layer_stride, V, 1)
                                       int64_t src_layer_stride, int64_t q_layer_stride, int64_t scale_layer_stride,
                                       int heads, int key_dim, int value_dim, int value_tiles, int64_t num_tiles,
@@ -65,19 +68,20 @@ __global__ void quantize_state_kernel(const float *__restrict__ src,  // (L, HV,
         absmax = absmax_with_nonfinite(absmax, column[static_cast<int64_t>(k) * value_dim]);
     }
     const bool invalid = !isfinite(absmax);
-    const float column_scale = KVInt8Policy::scale(absmax, qmax, scale_min, invalid);
+    const float column_scale = Policy::scale(absmax, qmax, scale_min, invalid);
 
     // 阶段 2: 按列缩放因子量化；第二遍读同一列，命中 L1/L2。
-    int8_t *out = q + col.layer * q_layer_stride + col.head_offset;
+    typename Policy::payload_t *out = q + col.layer * q_layer_stride + col.head_offset;
     for (int k = 0; k < key_dim; ++k) {
         const int64_t offset = static_cast<int64_t>(k) * value_dim;
-        out[offset] = KVInt8Policy::quantize(column[offset], column_scale, -qmax, qmax, invalid);
+        out[offset] = Policy::quantize(column[offset], column_scale, -qmax, qmax, invalid);
     }
     scale[col.layer * scale_layer_stride + col.scale_offset] = column_scale;
 }
 
-// 检查点反量化：映射与 quantize_state_kernel 相同，每列一次载入缩放因子，逐行 int8 × scale 写 FP32。
-__global__ void dequantize_state_kernel(const int8_t *__restrict__ q,     // (L, HV, K, V):(q_layer_stride, K*V, V, 1)
+// 检查点反量化：映射与 quantize_state_kernel 相同，每列一次载入缩放因子，逐行 float(负载) × scale 写 FP32。
+template <typename Payload>
+__global__ void dequantize_state_kernel(const Payload *__restrict__ q,    // (L, HV, K, V):(q_layer_stride, K*V, V, 1)
                                         const float *__restrict__ scale,  // (L, HV, V):(scale_layer_stride, V, 1)
                                         float *__restrict__ dst,  // (L, HV, K, V):(dst_layer_stride, K*V, V, 1)
                                         int64_t q_layer_stride, int64_t scale_layer_stride, int64_t dst_layer_stride,
@@ -87,7 +91,7 @@ __global__ void dequantize_state_kernel(const int8_t *__restrict__ q,     // (L,
         return;
     }
     const float column_scale = scale[col.layer * scale_layer_stride + col.scale_offset];
-    const int8_t *column = q + col.layer * q_layer_stride + col.head_offset;
+    const Payload *column = q + col.layer * q_layer_stride + col.head_offset;
     float *out = dst + col.layer * dst_layer_stride + col.head_offset;
     for (int k = 0; k < key_dim; ++k) {
         const int64_t offset = static_cast<int64_t>(k) * value_dim;
@@ -132,9 +136,9 @@ LaunchShape launch_shape(const at::Tensor &state) {
 
 /// \brief 量化 GDN 检查点递归状态：每（层，头，v）列沿 K 一个 FP32 缩放因子。
 /// \param src (L, HV, K, V) FP32 CUDA，层内连续（strides[1:] = (K*V, V, 1)），层维步长任意。
-/// \param q 与 src 同形状、同布局约束的 int8 目标，原地写入。
+/// \param q 与 src 同形状、同布局约束的 int8 或 float8_e4m3fn 目标，原地写入；dtype 决定负载格式。
 /// \param scale (L, HV, V) FP32 目标，层内连续，原地写入。
-/// \param qmax 对称量化上界（127）；负载钳位到 [-qmax, qmax]。
+/// \param qmax 对称量化上界（INT8 为 127，FP8 为 448）；负载钳位到 [-qmax, qmax]。
 /// \param scale_min 缩放因子下限。
 ///
 /// 在调用方当前 CUDA stream 上 launch，无同步、无内部分配，可进入 CUDA graph；引擎只在 graph 外调用。
@@ -143,22 +147,31 @@ void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, 
                                     double scale_min) {
     const LaunchShape shape = launch_shape(src);
     const int64_t layers = src.size(0);
+    const bool fp8 = q.scalar_type() == at::kFloat8_e4m3fn;
+    TORCH_CHECK(fp8 || q.scalar_type() == at::kChar, "q must be int8 or float8_e4m3fn, got ", q.scalar_type());
     check_state_view("src", src, at::kFloat, src.sizes(), src.device());
-    check_state_view("q", q, at::kChar, src.sizes(), src.device());
+    check_state_view("q", q, q.scalar_type(), src.sizes(), src.device());
     check_state_view("scale", scale, at::kFloat, {layers, shape.heads, shape.value_dim}, src.device());
     if (shape.num_tiles == 0 || shape.key_dim == 0) {
         return;
     }
     const c10::cuda::CUDAGuard guard(src.device());
-    quantize_state_kernel<<<shape.grid, kLanes * kWarpsPerBlock, 0, at::cuda::getCurrentCUDAStream()>>>(
-        src.data_ptr<float>(), q.data_ptr<int8_t>(), scale.data_ptr<float>(), src.stride(0), q.stride(0),
-        scale.stride(0), shape.heads, shape.key_dim, shape.value_dim, shape.value_tiles, shape.num_tiles,
-        static_cast<float>(qmax), static_cast<float>(scale_min));
+    auto launch = [&](auto kernel, auto *payload) {
+        kernel<<<shape.grid, kLanes * kWarpsPerBlock, 0, at::cuda::getCurrentCUDAStream()>>>(
+            src.data_ptr<float>(), payload, scale.data_ptr<float>(), src.stride(0), q.stride(0), scale.stride(0),
+            shape.heads, shape.key_dim, shape.value_dim, shape.value_tiles, shape.num_tiles,
+            static_cast<float>(qmax), static_cast<float>(scale_min));
+    };
+    if (fp8) {
+        launch(quantize_state_kernel<KVFp8Policy>, static_cast<__nv_fp8_e4m3 *>(q.data_ptr()));
+    } else {
+        launch(quantize_state_kernel<KVInt8Policy>, q.data_ptr<int8_t>());
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 /// \brief checkpoint_quantize_state_cuda 的逆：dst = float(q) * scale，按列广播缩放因子。
-/// \param q (L, HV, K, V) int8 CUDA，层内连续，层维步长任意。
+/// \param q (L, HV, K, V) int8 或 float8_e4m3fn CUDA，层内连续，层维步长任意。
 /// \param scale (L, HV, V) FP32，层内连续。
 /// \param dst 与 q 同形状的 FP32 目标（通常是活动池 [:, slot] 视图），原地写入。
 ///
@@ -166,16 +179,25 @@ void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, 
 void checkpoint_dequantize_state_cuda(const at::Tensor &q, const at::Tensor &scale, const at::Tensor &dst) {
     const LaunchShape shape = launch_shape(q);
     const int64_t layers = q.size(0);
-    check_state_view("q", q, at::kChar, q.sizes(), q.device());
+    const bool fp8 = q.scalar_type() == at::kFloat8_e4m3fn;
+    TORCH_CHECK(fp8 || q.scalar_type() == at::kChar, "q must be int8 or float8_e4m3fn, got ", q.scalar_type());
+    check_state_view("q", q, q.scalar_type(), q.sizes(), q.device());
     check_state_view("scale", scale, at::kFloat, {layers, shape.heads, shape.value_dim}, q.device());
     check_state_view("dst", dst, at::kFloat, q.sizes(), q.device());
     if (shape.num_tiles == 0 || shape.key_dim == 0) {
         return;
     }
     const c10::cuda::CUDAGuard guard(q.device());
-    dequantize_state_kernel<<<shape.grid, kLanes * kWarpsPerBlock, 0, at::cuda::getCurrentCUDAStream()>>>(
-        q.data_ptr<int8_t>(), scale.data_ptr<float>(), dst.data_ptr<float>(), q.stride(0), scale.stride(0),
-        dst.stride(0), shape.heads, shape.key_dim, shape.value_dim, shape.value_tiles, shape.num_tiles);
+    auto launch = [&](auto kernel, const auto *payload) {
+        kernel<<<shape.grid, kLanes * kWarpsPerBlock, 0, at::cuda::getCurrentCUDAStream()>>>(
+            payload, scale.data_ptr<float>(), dst.data_ptr<float>(), q.stride(0), scale.stride(0), dst.stride(0),
+            shape.heads, shape.key_dim, shape.value_dim, shape.value_tiles, shape.num_tiles);
+    };
+    if (fp8) {
+        launch(dequantize_state_kernel<__nv_fp8_e4m3>, static_cast<const __nv_fp8_e4m3 *>(q.data_ptr()));
+    } else {
+        launch(dequantize_state_kernel<int8_t>, q.data_ptr<int8_t>());
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

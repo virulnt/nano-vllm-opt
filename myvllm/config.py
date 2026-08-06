@@ -61,7 +61,7 @@ class Config:
     enable_prefix_cache: bool = True
 
     # Hybrid prefix：GPU / Host GDN checkpoints。
-    # GPU 检查点池默认 73 槽：Qwen3.5 INT8 检查点每槽 14,548,992 B，约 1 GiB。9B / RTX 5090 的 Mooncake
+    # GPU 检查点池默认 73 槽：Qwen3.5 8-bit（INT8 / FP8 同字节数）检查点每槽 14,548,992 B，约 1 GiB。9B / RTX 5090 的 Mooncake
     # Tool&Agent 回放中，73 槽单靠 GPU 只缺约 3% 可复用快照，CPU 层补齐后与 8 槽 + CPU 的复用相同；
     # 再往上加槽只占显存、挤掉 KV。只开前缀缓存时才分配。
     hybrid_state_cache_slots: int = 73
@@ -72,21 +72,23 @@ class Config:
     hybrid_state_host_lookup: bool = True
     hybrid_state_host_sync_restore: bool = False
     # 预填充中途检查点的取得方式。"step_end"：调度步停在检查点位置、取前向末态；
-    # "in_kernel"：GDN 分块算子在块起点旁路写出状态（INT8 池就地量化），合法点不再截断调度步。
+    # "in_kernel"：GDN 分块算子在块起点旁路写出状态（8-bit 池就地量化），合法点不再截断调度步。
     # None（auto）：Qwen3.5、开启前缀缓存且 max_num_batched_tokens >= 64 时解析为 "in_kernel"，
     # 否则为 "step_end"。
     hybrid_state_materialization: str | None = None
-    # GPU 检查点池与 host 层共用的递归状态格式。"int8"：每（层，头，v）一个 FP32 缩放因子，
-    # 每份约 13.9 MiB（FP32 为 49.5 MiB），8 槽 FP32 的显存约可放 28 槽 INT8；卷积状态与活动池不变。
-    # INT8 下前缀命中与不命中的输出可以不同；需要逐 token 一致时显式设 "fp32"。
-    # in_kernel 导出点由分块 kernel 旁路就地量化，与步末保存同一格式。
-    # None（auto）：Qwen3.5 且开启前缀缓存时解析为 "int8"，否则为 "fp32"。
+    # GPU 检查点池与 host 层共用的递归状态格式。"fp8" / "int8"：E4M3FN / int8 负载 + 每（层，头，v）
+    # 一个 FP32 缩放因子，每份约 13.9 MiB（FP32 为 49.5 MiB），8 槽 FP32 的显存约可放 28 槽 8-bit；卷积状态与
+    # 活动池不变。8-bit 下前缀命中与不命中的输出可以不同；需要逐 token 一致时显式设 "fp32"。
+    # in_kernel 导出点由分块 kernel 旁路就地量化，与步末保存同一格式。与 8-bit 活动态同时使用时两者必须同格式。
+    # None（auto）：Qwen3.5 且开启前缀缓存时解析为 "fp8"（活动态显式为 "int8" 时跟随为 "int8"），
+    # 否则为 "fp32"。
     hybrid_state_checkpoint_dtype: str | None = None
     # GDN 活动递归状态（每条运行中序列一份，decode 每步整份读写）的存储格式。"fp32"：原样。
-    # "int8"：与 INT8 检查点同一字段表与量化公式（每（层，头，v）列沿 K 取 absmax），decode core
-    # 每步反量化 → 更新 → 重新量化写回，读写字节约为 FP32 的 1/4；卷积状态不变。与 INT8 检查点
-    # 同时使用时保存 / 恢复都是逐字段拷贝，前缀命中与不命中的状态逐位一致。"int8" 仅 Qwen3.5。
-    # None（auto）：Qwen3.5 解析为 "int8"，否则为 "fp32"。
+    # "fp8" / "int8"：与同格式检查点同一字段表与量化公式（每（层，头，v）列沿 K 取 absmax），
+    # decode core 每步反量化 → 更新 → 重新量化写回，读写字节约为 FP32 的 1/4；卷积状态不变。与同格式检查点
+    # 同时使用时保存 / 恢复都是逐字段拷贝，前缀命中与不命中的状态逐位一致；不能与另一种 8-bit 检查点混用。
+    # 8-bit 格式仅 Qwen3.5。None（auto）：Qwen3.5 解析为 "fp8"（检查点显式为 "int8" 时跟随为 "int8"），
+    # 否则为 "fp32"。
     hybrid_state_active_dtype: str | None = None
 
     # Preemption recovery / hybrid swap。
