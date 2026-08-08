@@ -93,7 +93,7 @@
 <polyline points="1097.00,514.00 1106.00,510.00 1097.00,506.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="1260.00" y="490.00" width="190.00" height="60.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="1355.00" y="516.70" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">LM head</text>
-<text x="1355.00" y="537.80" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">tied · [rows, 248320]</text>
+<text x="1355.00" y="537.80" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">[rows, 248320]</text>
 <polyline points="1222.00,520.00 1256.00,520.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="1247.00,524.00 1256.00,520.00 1247.00,516.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="1490.00" y="490.00" width="130.00" height="60.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
@@ -233,7 +233,7 @@
 <text x="1290.00" y="1085.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">MLP</text>
 <text x="1400.00" y="1085.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">intermediate 12288 · SiLU gate</text>
 <text x="1290.00" y="1113.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">vocab</text>
-<text x="1400.00" y="1113.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">248,320 · embedding 与 LM head 共享</text>
+<text x="1400.00" y="1113.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">248,320 · embedding 与 LM head 不共享</text>
 <text x="1290.00" y="1141.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">KV block</text>
 <text x="1400.00" y="1141.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">16 token / 页（FP8 KV 固定）</text>
 <text x="1290.00" y="1169.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">CUDA graph</text>

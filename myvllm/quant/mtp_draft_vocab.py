@@ -1,11 +1,8 @@
-"""MTP draft 词表子集：用目标模型自己的生成统计输出 token 频率，导出前 N 个高频 token id。
+"""用目标模型非投机生成的 token 频率，导出 MTP draft 高频词表子集。
 
-draft 每个位置都要算一次整词表 lm_head；限制到高频子集后 draft 只在子集上取 argmax。验证仍用
-整词表，输出分布不变，子集只影响接受率。语料来自目标模型（非投机）在给定 prompt 上的生成，
-prompt 文件是 JSONL，每行 ``{"prompt": 文本}``，按 chat template（关闭 thinking）包装。
-
-产物 ``draft_vocab_<N>.json``：``{"token_ids": [...按频率降序], "source": {...}}``；不足 N 个
-已见 token 时只写已见的部分，并在 ``source.distinct_tokens`` 里记录。
+输入 JSONL 每行含 prompt，应用关闭 thinking 的聊天模板；输出 draft_vocab_<N>.json 含
+按频率降序的 token_ids 与 source，不足 N 时仅写已见 token，并记录 distinct_tokens。
+draft 在子集取 argmax，验证仍用整词表；不改变目标采样分布，但会影响接受率。
 """
 
 from __future__ import annotations

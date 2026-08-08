@@ -206,7 +206,8 @@
 <rect x="1040.00" y="1310.00" width="520.00" height="70.00" rx="10" fill="#fbeef0" stroke="#b65869" stroke-width="1.5"/>
 <text x="1300.00" y="1339.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b65869" text-anchor="middle">packed module 两个 source 必须同精度</text>
 <text x="1300.00" y="1361.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">in_proj_qkv / z、in_proj_b / a 不一致即报错</text>
-<text x="80.00" y="1414.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">真实引擎只加载 compressed-tensors 产物：w8a8_int8（int-quantized）与 w8a8_fp8（float-quantized）；RTN / SmoothQuant 只用来对拍数学结果。</text>
+<text x="80.00" y="1414.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">权重量化只加载 compressed-tensors 产物：w8a8_int8（int-quantized）与 w8a8_fp8（float-quantized）。</text>
+<text x="80.00" y="1434.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">权重离线量化，推理时不重新量化；lm_head 保持原精度。</text>
 <text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">GEMM 在 CUTLASS EVT epilogue 里反量化：acc × ColBroadcast(s_A) × RowBroadcast(s_W) → BF16，结果不单独写回显存。</text>
 <polyline points="48.00,1454.00 1592.00,1454.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1475.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>

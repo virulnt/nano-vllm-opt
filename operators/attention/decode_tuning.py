@@ -41,14 +41,13 @@ def auto_quantized_decode_num_splits(
 ) -> int:
     """按 host-side shape 返回有界 split 数，不读取 device tensor。
 
-    取两个下界的较大者：填满机器所需的切分数，和把单 CTA 串行 token 数压到
-    ``TOKENS_PER_SPLIT`` 所需的切分数。两者刻画的是不同瓶颈——前者管低并发下 CTA 太少，
-    后者管高并发下单条 online softmax 依赖链太长——只看其中一个都会漏掉另一半，
-    且两者的上限不同（见 ``MAX_SERIAL_SPLITS``）。
+        batch * q_heads -> 补足并行 CTA 数 --+
+                                           +-> max -> split 数
+        context 长度 -> 限制每 CTA 扫描量 --+
 
-    这是 INT8 / FP8 的 CUDA 路径与 Triton 路径共用的唯一 split 路由（kernel 各自独立，
-    CUDA 侧另按 residency wave 微调）。CUDA graph 调用方传显式 split 数，或保留
-    capture 时的路由；这里绝不对 ``context_lens`` 做 ``.item()`` 等 device-to-host 同步。
+    两项分别受 MAX_QUANTIZED_DECODE_SPLITS 和 MAX_SERIAL_SPLITS 限制。
+    CUDA / Triton 共用此规则，CUDA 另按驻留 CTA 数调整。
+    CUDA graph 使用显式 split 数或捕获时的结果，不从设备读取 context_lens。
     """
     if max_context_len <= 0 or batch <= 0 or num_q_heads <= 0:
         return 1

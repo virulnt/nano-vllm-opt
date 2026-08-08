@@ -501,16 +501,8 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
     Context<KernelTraits> ctx(params);
 
     if (ctx.n_block_min >= ctx.n_block_max) {
-        // 这个 (batch, head[, split]) 没有任何有效 KV block。
-        //
-        // Split 路径可以直接返回：softmax_lse_accum 已被 host 预填成 -inf，combine kernel
-        // 会跳过这些 split；若某行的全部 split 都是空的，combine 得到 o_accum_sum == 0，
-        // 输出自然是零。
-        //
-        // 非 Split 路径没有 combine 这一步，直接返回会把 torch::empty_like 分配的未初始化
-        // 显存当成结果交出去——context_len == 0 时表现为一行随机小数，且随分配器复用而变，
-        // 只检查 finite 的测试完全看不出来。这里显式写零，与 Triton backend 的 safe_l
-        // 兜底保持同一契约。
+        // 无有效 KV：split 的 LSE 已预填 -inf，由 combine 输出零。
+        // 非 split 必须在这里写零，否则会返回 empty_like 的未初始化内容。
         if constexpr (!Split) {
             using Element = typename KernelTraits::Element;
             // get_o_gmem_ptr 返回 void*（非 split 分支内部按 half* 做指针算术，
@@ -610,13 +602,8 @@ __global__ void flash_attention_fwd_split_kv_kernel(__grid_constant__ const Forw
         O.zero();
     }
 
-    // warp_max_val / warp_expsum_val 就放在 smem_data 开头，而下面的 warp_output 复用同一
-    // 块 shared memory。上面每个线程都要遍历读完全部 warp 的 max/expsum，这里必须挡一道
-    // barrier：否则先算完的 warp 会在慢 warp 还在读归约结果时就把它们覆盖掉，得到偏小的
-    // global max/expsum 和错误的归一化。
-    //
-    // 这个竞争与 split 无关，但是否显形取决于 warp 调度，所以表现为"某些 num_splits 下
-    // 结果偏差 1e-1、换个配置又正常"——只跑单一配置或只检查 finite 的测试看不出来。
+    // warp_output 复用 max/expsum 的 shared memory。
+    // 必须等全部 warp 读完归约结果，才能覆盖为输出，避免跨 warp 读写竞争。
     __syncthreads();
 
     // 将归一化输出从寄存器复制到 shared memory，以便归约。

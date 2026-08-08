@@ -1,4 +1,4 @@
-"""Decode / sampling metadata 的 persistent device buffers 与 pinned staging。"""
+"""decode / 采样元数据的持久设备缓冲与 pinned staging。"""
 
 from __future__ import annotations
 

@@ -199,8 +199,9 @@
 <polyline points="695.00,1312.00 704.00,1308.00 695.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="706.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="801.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">chunked prefill</text>
-<text x="801.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">can_allocate→clamp</text>
-<text x="801.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ chunk_limit</text>
+<text x="801.00" y="1308.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">allocation_plan</text>
+<text x="801.00" y="1325.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">（含 clamp）→ 容量</text>
+<text x="801.00" y="1342.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ chunk_limit</text>
 <ellipse cx="710.00" cy="1260.00" rx="12.00" ry="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="710.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">4</text>
 <polyline points="898.00,1308.00 916.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>

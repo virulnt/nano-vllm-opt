@@ -36,8 +36,7 @@ inline int lane_vector_required_bytes(int count, int elem_bytes) {
 ///        一级是 2 字节，1 字节元素 count=1 时不会搬运任何数据），两侧地址都已对齐到
 ///        lane_vector_required_bytes(count, sizeof(T))。
 ///
-/// 各宽度分支搬运的字节完全相同，只是访问粒度不同，因此结果逐位相等；宽度级联不是
-/// "kernel 不可用时的 fallback"，不改变任何数值语义。
+/// 按 16/8/4/2 字节依次搬运，改变访问宽度但不改变内容。
 template <typename T>
 __device__ __forceinline__ void copy_lane_vector(T *dst, const T *src, int count) {
     constexpr int kPerU4 = 16 / static_cast<int>(sizeof(T));

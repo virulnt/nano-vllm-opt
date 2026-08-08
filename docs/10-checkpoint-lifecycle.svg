@@ -190,7 +190,7 @@
 <text x="296.00" y="1840.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">④ CPU 命中：H2D → staging → slot</text>
 <polyline points="700.00,1748.00 700.00,1654.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="704.00,1663.00 700.00,1654.00 696.00,1663.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="714.00" y="1690.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">⑤ 回填：CPU 命中时顺带预留一个 GPU 槽，</text>
+<text x="714.00" y="1690.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">⑤ 回填：CPU 命中时尝试预留 GPU 槽，</text>
 <text x="714.00" y="1708.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">restore 落地后一起发布（记为已复用）</text>
 <text x="1170.00" y="1533.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">GPU 淘汰的 victim → 降级过滤（_demote_gpu_victim）</text>
 <rect x="1170.00" y="1550.00" width="310.00" height="30.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.2"/>

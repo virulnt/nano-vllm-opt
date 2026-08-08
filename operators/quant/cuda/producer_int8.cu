@@ -1,6 +1,4 @@
-// INT8 producer-fused activation quant 的公开 CUDA 入口。
-// 线程映射和数值 policy 分别位于 producer_kernels.cuh 与公共 Activation QuantPolicy；本文件
-// 只固定 INT8 payload ABI，公共 host validation/allocation/launch 由 producer_dispatch.cuh 复用。
+// INT8 融合激活量化入口；校验和发射复用 producer_dispatch.cuh，计算见 producer_kernels.cuh。
 
 #include "producer_dispatch.cuh"
 

@@ -1,6 +1,8 @@
-"""驱逐分数页的 CUDA 入口：原精度 K/V 的分数由本包独立 extension 归约；INT8 / FP8 / fused QK 的分数由
-``operators.kv.cuda`` 与 ``operators.attention.cuda.qk_norm_rope_store`` 的 store kernel 内融合分支产出，本模块只校验分数页并
-把它交给同一个 extension ABI。缺 CUDA 或构建失败显式报错而不回退。"""
+"""KV 驱逐评分的 CUDA 入口。
+
+原精度 K/V 使用独立评分 kernel；INT8/FP8/fused QK 复用对应 store 的评分分支。
+本模块校验并传入分数页；CUDA 或构建不可用时直接报错。
+"""
 
 from __future__ import annotations
 

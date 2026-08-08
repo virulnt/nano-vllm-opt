@@ -1,10 +1,7 @@
 #pragma once
 
-// producer-fused activation quant 的 host dispatch 模板。
-//
-// QuantPolicy 只选择 payload 与量化尾段；本 header 集中 INT8/FP8 完全相同的 validation、
-// allocation、alignment predicate、dynamic shared-memory 属性设置和当前 stream launch。各
-// kernel 的 execution mapping 仍在 producer_kernels.cuh，不能由 host 抽象改变。
+// 融合激活量化的 host 分派：校验 -> 分配输出 -> 检查对齐/smem -> 当前 stream 发射。
+// INT8/FP8 共用此流程，QuantPolicy 决定量化格式；线程映射见 producer_kernels.cuh。
 
 #include "producer_kernels.cuh"
 
@@ -20,11 +17,9 @@
 namespace nano_fused_quant::detail {
 
 constexpr int kProducerThreads = 256;
-// SiLU×Mul 与 attention gate 只做行内 absmax 归约（与归约顺序无关），线程数不影响输出位，
-// 可以按 M 取值：一行一个 CTA，小 M 时每线程串行遍历整行是延迟瓶颈，加线程缩短循环；大 M
-// 时 1024 线程的 block 降低每 SM 驻留数，attention gate 在 M=2048 反而变慢，保持 256。阈值
-// 来自 RTX PRO 6000 上 27B 形状（K=17408、H*D=6144）的线程数扫描。RMSNorm 的平方和归约随
-// 线程数改变舍入，固定用 kProducerThreads。
+// SiLU*Mul / attention gate 只归约 absmax，可调线程数而不改舍入；小 M 缩短行内循环，大 M 保留驻留数。
+// 阈值来自 RTX PRO 6000、27B 形状（K=17408、H*D=6144）的扫描。
+// RMSNorm 的平方和会随线程数改变舍入，固定用 kProducerThreads。
 inline int max_reduce_producer_threads(int64_t m) { return m <= 512 ? 1024 : kProducerThreads; }
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),

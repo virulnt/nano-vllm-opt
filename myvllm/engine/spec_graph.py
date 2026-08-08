@@ -1,11 +1,7 @@
-"""MTP 验证步的 CUDA graph：纯验证批（每条序列 1+k 行）的目标模型前向。
+"""MTP 纯验证批的目标前向图：每条序列固定 1+k 行。
 
-与 decode graph（``cudagraph.py``）分开管理：验证批是 q_len = 1+k 的 cached prefill，attention 走
-paged prefill kernel，GDN 走逐位置 kernel，metadata 形状与 decode 不同。只捕获「批内全部是
-验证行且每行恰好 1+k 个位置」的情形；含 prefill 行或某些行 draft 不足 k 个的步照旧 eager。
-
-GDN 状态槽不能按 padding 行写入别的序列的槽，所以与 hybrid decode graph 一样只回放 exact bucket。
-logits 不进 graph：整词表输出按 bucket 常驻会随 bucket 数线性占显存，而 lm_head 只是一次 GEMM。
+attention 走 paged prefill，GDN 逐位置写状态；禁止填充批大小，避免误写其他序列的槽。
+混有 prefill 或 draft 不足 k 时走 eager；logits 留在图外，避免每个 bucket 常驻整词表输出。
 """
 
 from __future__ import annotations

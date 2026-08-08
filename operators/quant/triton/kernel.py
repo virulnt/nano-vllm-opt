@@ -1,10 +1,9 @@
-"""producer fusion：RMSNorm / SiluAndMul 直接产生动态 per-token INT8 或 FP8 E4M3。
+"""RMSNorm / SiluAndMul 融合激活量化。
 
-INT8 与 FP8 共用 producer 主体与 absmax/scale/reciprocal 口径，只有量化尾段由 ``QUANT_FP8``
-constexpr 选择，两者各自编译，互不作为对方的 fallback：
+    FP32 计算 -> 舍回模型 dtype -> absmax / scale -> INT8 或 FP8
 
-- INT8：round-half-to-even 后限制到 [-127, 127]。
-- FP8：scale 忽略 NaN；NaN 保留、±Inf 饱和到 ±448，其余值 cast 前限制到 [-448, 448]。
+QUANT_FP8 编译期选择格式：INT8 用 round-half-to-even，限制到 [-127, 127]；
+FP8 保留 NaN、将 Inf 饱和到 +/-448，转换前钳位。scale 归约忽略 NaN。
 """
 
 from __future__ import annotations
@@ -32,9 +31,7 @@ def _store_quantized_row(output_f32, q_ptrs, scale_ptr, row, mask, QUANT_FP8: tl
     tl.store(scale_ptr + row, scale)
 
     inv_scale = 1.0 / scale
-    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
-    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成下界。条件是逐行标量，分支对整个
-    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    # 极小 scale 的倒数可能溢出；此时改用除法，避免小值饱和或 0*Inf 产生 NaN。
     if inv_scale < float("inf"):
         ratio = output_f32 * inv_scale
     else:
@@ -181,8 +178,7 @@ def _silu_and_mul_kernel(
 def _validate_rmsnorm_weight(weight: torch.Tensor, x: torch.Tensor, k: int) -> None:
     """校验 RMSNorm weight 与 ``x`` 同 device/dtype、shape=[K] 且连续。
 
-    kernel 按元素序读 ``weight_ptr + offsets``（不传 weight stride），非连续视图会静默
-    读到相邻元素，输出错得没有任何运行期迹象；这里拒绝而不是支持任意 stride。
+    kernel 不接收 weight stride，非连续视图会读错元素。
     """
     if (
         weight.device != x.device

@@ -10,19 +10,15 @@ import triton.language as tl
 __all__ = ["int8_gemm", "m_bucket", "M_BUCKET_CAP"]
 
 
-# autotune 的 M 分桶上限：配置表里最大的 BLOCK_M 就是 128，M 超过它之后
-# 最优配置不再随 M 变化，故所有 M>128 共用一个桶。
+# M>128 共用一个调优桶，限制首次扫描次数；不保证桶内每个 M 都选到最优配置。
 M_BUCKET_CAP = 128
 
 
 def m_bucket(m: int) -> int:
     """把 M 归到 2 的幂桶（上限 M_BUCKET_CAP），作为 autotune 的 key。
 
-    autotune 若直接按 key=["M",...] 分档，每个未见 M 都会触发一次配置扫描。M 在
-    预填充是本步 token 数、解码是本步序列数，线上取值连续；首次扫描属于调优，不能
-    混入推理延迟。
-    分桶把档数钉死为 8 个（1/2/4/…/128），扫描总次数因此有界。
-    配置表按 BLOCK_M 的 2 倍关系分档，桶内选同一配置不损失性能。
+    M 只产生 1/2/4/.../128 八个调优桶，避免每个新 M 都触发扫描。
+    首次调优不应计入稳态推理延迟。
     """
     return min(1 << max(0, m - 1).bit_length(), M_BUCKET_CAP) if m > 1 else 1
 

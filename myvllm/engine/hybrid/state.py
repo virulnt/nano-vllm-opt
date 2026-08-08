@@ -83,12 +83,10 @@ class CheckpointLayout:
 def transcode_state(
     src_dtype: str, src: tuple[torch.Tensor, ...], dst_dtype: str, dst: tuple[torch.Tensor, ...]
 ) -> None:
-    """按字段表在两种状态格式之间搬运一份 GDN state；活动态、检查点、host 与 staging 共用。
+    """按 CheckpointLayout 字段顺序搬运状态，各字段以层维开头。
 
-    ``src`` / ``dst`` 按 ``CheckpointLayout`` 字段顺序、每个字段以层维开头。同格式逐字段拷贝（8-bit
-    活动态与同格式检查点之间因此逐位一致）；FP32 → INT8 / FP8 是量化点，反向是反量化点，两者与
-    活动态 8-bit 的 decode core 共用同一套每（层，头，v）列 absmax 公式。INT8 与 FP8 之间不直接转换（会叠加
-    两次量化误差），由 preflight 拒绝这种组合。
+    同格式逐字段拷贝；FP32 与 8-bit 间按（层，头，v）列 absmax 编解码，与 decode core 一致。
+    INT8 / FP8 互转会叠加量化误差，已由 preflight 禁止。
     """
     dst[0].copy_(src[0])
     if src_dtype == dst_dtype:
@@ -129,16 +127,11 @@ def host_checkpoint_capacity(hf_config, host_bytes: int, dtype: str = "fp32") ->
 
 
 class HybridStatePool:
-    """固定容量的 active GDN state pool。
+    """固定容量的 GDN 活动池，与同格式检查点共用字段表，槽维位于层维之后。
 
-    活动态与同格式检查点共用 ``CheckpointLayout`` 字段表（槽维在层维之后）：``"fp32"`` 为
-    ``conv_states`` / ``recurrent_states``；``"int8"`` / ``"fp8"`` 为 ``conv_states`` / ``recurrent_q`` /
-    ``recurrent_scale``，decode core 每步读 8-bit 负载反量化、更新后按列 absmax 重新量化写回。
-
-    每条序列持有一个「已提交槽」（``slot_for`` 返回它，前缀检查点、swap 与普通前向都只读写
-    这一个槽）。开启 MTP 投机时另持 ``spare_slots_per_sequence`` 个备用槽：验证步把第 t 个
-    位置之后的状态写进 ``verify_slots`` 的第 t 个槽，接受 n 个 token 后由 ``commit_position``
-    把第 n-1 个槽提升为新的已提交槽，其余槽退回备用，不拷贝任何状态。
+    FP32 存 conv_states / recurrent_states；8-bit 存 conv_states / recurrent_q / recurrent_scale。
+    每条序列的已提交槽供普通前向、前缀保存与 swap 使用。MTP 另持备用槽逐位置写入；
+    接受 n 个 token 后将 verify_slots[n-1] 提升为已提交槽，其余归为备用，无状态拷贝。
     """
 
     def __init__(

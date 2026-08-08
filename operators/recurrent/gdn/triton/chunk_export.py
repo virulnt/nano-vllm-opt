@@ -1,22 +1,17 @@
-"""GDN 分块预填充 + 块起点 FP32 状态的紧凑旁路导出。
+"""GDN 分块预填充：只导出选中块起点的状态。
 
-血缘：``flash-linear-attention==0.5.2`` 的 ``chunk_gated_delta_rule`` 前向
-（``fla/ops/gated_delta_rule/chunk.py`` 的 ``ChunkGatedDeltaRuleFunction.forward`` →
-``chunk_gated_delta_rule_fwd``）。除块间 recurrence 外全部原样调用 FLA；recurrence kernel 复制自
-``fla/ops/common/chunk_delta_h.py::chunk_gated_delta_rule_fwd_kernel_h_blockdim64``，只保留模型用到的
-分支（varlen、标量门 ``g``、无 ``gk``、``state_v_first=False``、保存 ``v_new``），算术与存储顺序不变，
-并加一处旁路：块起点若被选为导出点，把寄存器里的 FP32 状态额外写进紧凑缓冲区；目标为 INT8 / FP8 检查点池时，
-同一旁路就地按每（头，v）列量化后写 8-bit 负载与 FP32 缩放因子（``EXPORT_QUANT``，``EXPORT_FP8`` 选负载格式；
-量化 helper 取自 ``checkpoint_quant.py``，与 PyTorch oracle、引擎 CUDA kernel 逐位一致）。``h`` 仍按
-``k.dtype`` 写出、原样交给 ``chunk_fwd_o``，所以输出与末态应与公共入口逐位相同——由逐 config
-对拍测试证明。
+    块起点 FP32 状态 -> 递归更新 -> 下一块
+            |
+            +-> h (k.dtype) -> chunk_fwd_o
+            |
+            +-> 选中时导出 FP32，或按列量化为 INT8/FP8 + scale
 
-为什么不整份物化 FP32 ``h``：它额外写出与 ``h`` 等大的 FP32 流量，GDN 核心明显变慢；那条参考实现
-留在 ``chunk_states_ref.py`` 作 oracle。旁路只写被选中的块：每个导出点
-``HV × K × V × 4`` 字节（Qwen3.5-4B 为 2 MiB/层）。
-
-只覆盖推理前向；公共入口会被 FLA 派发到可选 backend 时本入口不再与它等价，检测到即报错。
-FLA 升级后必须重新核对 kernel 与调用顺序并重跑对拍。
+递归 kernel 来自 FLA 0.5.2 的
+``fla/ops/common/chunk_delta_h.py::chunk_gated_delta_rule_fwd_kernel_h_blockdim64``，
+其余步骤调用原 FLA。保留 varlen、标量 g、无 gk、state_v_first=False 和 v_new 分支。
+不改原算术和存储顺序；量化复用 checkpoint_quant.py，每 (head, v) 沿 K 求 scale。
+对照实现 chunk_states_ref.py 导出全部 FP32 状态；这里仅写选中块，避免额外写出整份状态。
+仅支持推理前向与原 Triton 后端；版本或派发路径不符时报错，升级 FLA 后须重新对拍。
 """
 
 from __future__ import annotations
@@ -321,8 +316,7 @@ def build_export_slot(
             raise ValueError(f"导出目标行 {row} 越界或重复（共 {num_rows} 行）")
         slot_of_chunk[chunk] = row
         rows.add(row)
-    # pageable 内存的 H2D 会让 host 等设备队列排空，之后的 kernel 全部变成现排现跑；
-    # 经 pinned 缓冲异步拷贝，host 不等设备。
+    # 用 pinned 缓冲支持异步 H2D，避免 pageable 拷贝阻塞 host 提交后续 kernel。
     return torch.tensor(slot_of_chunk, dtype=torch.int32, pin_memory=True).to(device, non_blocking=True)
 
 

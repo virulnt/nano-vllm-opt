@@ -1,4 +1,4 @@
-"""单卡 GPU runtime 的所有权边界。"""
+"""单卡 GPU 运行时的资源所有权与生命周期。"""
 
 from __future__ import annotations
 
@@ -21,12 +21,9 @@ from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_mani
 
 
 class GPUWorker:
-    """拥有本进程的设备、模型与 runtime resource 生命周期。
+    """拥有单卡设备、模型与运行时资源；不管理 scheduler 的主机状态。
 
-    公开方法是 engine 侧（``LLMEngine`` 与 ``RuntimeClient``）直接调用的 typed 接口；
-    GDN 检查点 CPU 层的传输由 ``prefix_transfer`` 直接实现 scheduler 的 hook 协议。
-    只支持单卡（``preflight`` 已拒绝 tensor_parallel_size != 1），没有跨进程 RPC；
-    Scheduler 的 host-side 状态不进入 worker。
+    引擎直接调用公开方法，无跨进程 RPC；前缀传输 hook 由 ``prefix_transfer`` 实现。
     """
 
     def __init__(self, config) -> None:
@@ -73,13 +70,9 @@ class GPUWorker:
             torch.set_default_dtype(default_dtype)
 
     def _assert_cudagraph_capture_ready(self) -> None:
-        """确认 transfer resource 全部空闲，整个 runtime 才适合 capture。
+        """捕获前检查传输资源已清空，含已完成但未释放的 swap 快照。
 
-        当前唯一的 capture 时机是 init（scheduler 尚不存在），这些检查恒真；它为未来
-        recapture 预留。``active_count`` 把已完成的 SWAPPED checkpoint 也算在内，口径比
-        「in-flight DMA」严格：recapture 前必须先 drain/discard，而不是带着驻留 checkpoint 放行。
-        GDN active slot 的空闲检查由 ``CUDAGraphManager.capture`` 自己负责，这里只补它
-        不知道的 transfer resource。
+        重新捕获前须 drain/discard；GDN 活动槽的空闲检查由 graph manager 负责。
         """
         offload = self.resources.hybrid_prefix_offload
         if offload is not None and offload.in_flight() != 0:
@@ -114,9 +107,7 @@ class GPUWorker:
                     "artifact_path": metadata.path if metadata else self.config.model,
                     "artifact_triple": artifact_triple,
                     "producer_fusion_enabled": self.config.w8a8_producer_fusion,
-                    # 由模型报告实际接线的融合路径。开关为真不等于每条 producer 都
-                    # 融合（Qwen3.5 只融合 GDN 一段），把开关当能力会让 benchmark
-                    # 日志与报告引用到并不存在的融合。模型没实现该接口时报 null。
+                    # 开关不代表所有路径均已融合；由模型报告实际能力，无接口则记 null。
                     "producer_fusion_capability": (
                         capability()
                         if (capability := getattr(self.model, "producer_fusion_capability", None))
@@ -185,8 +176,7 @@ class GPUWorker:
     def exit(self) -> None:
         """结束 DMA 并释放 CUDA graph 持有的 stable inputs。"""
         if self.resources.hybrid_prefix_offload is not None:
-            # 先结束 in-flight 的 GDN 传输再拆环境：pinned host 与 staging 都会随进程销毁，
-            # 而一趟还没停的 DMA 写进已释放的显存是未定义行为。drain 内部允许同步。
+            # 先结束 DMA，防止继续写入已释放的 host / staging；drain 允许同步。
             self.resources.hybrid_prefix_offload.drain()
         if not self.config.enforce_eager:
             self.runner.cudagraphs.destroy()

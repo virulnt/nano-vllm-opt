@@ -42,11 +42,9 @@ class HybridSwapHooks(Protocol):
 
 
 class HybridPrefixHooks(Protocol):
-    """Scheduler 与持有 CUDA 传输资源的 runtime 之间的窄接口（GDN 检查点 CPU 层）。
+    """GDN 前缀 CPU 层的传输接口。
 
-    与 ``HybridSwapHooks`` 分开是因为两者搬的不是同一种东西：swap 绑定一个被冻结的
-    请求，这里搬的是内容寻址、可被任意请求命中的前缀检查点。scheduler 只认 host
-    槽位号，pinned 张量、stream 与 event 全在 runner 那边。
+    前缀按内容共享，swap 则绑定请求；scheduler 只持槽号，CUDA 资源归 worker。
     """
 
     def prefix_capture_available(self) -> bool: ...
@@ -72,14 +70,10 @@ class HybridPrefixHooks(Protocol):
 
 @dataclass
 class PrefixRestoreLease:
-    """一趟已在 GPU 侧排好序、但 staging 与 host pin 尚未归还的 H2D 恢复。
+    """已排序的 H2D 恢复租约；DMA 完成后才归还 staging 与 host pin。
 
-    请求本身已经回到普通的 waiting/running 生命周期，这里只跟资源走：请求提前结束
-    或被 abort 都不影响归还时机——归还只看 DMA 是否落地。
-
-    ``backfill_slot`` 是同一趟 DMA 顺带写入的 GPU 检查点槽（pending，pin 由租约持有）。
-    内容来自按内容寻址的 host 检查点，请求 abort 不使它失效，因此落地后照常发布；
-    只有传输本身终止且已确认停止时才 abort。
+    租约持有 pending 回填槽的 pin；请求结束或 abort 不影响回填发布，
+    仅传输终止且确认停止后才放弃回填。
     """
 
     seq_id: int
@@ -99,9 +93,7 @@ class Scheduler:
     """
 
     def __init__(self, config: Config):
-        # 所有字段直接从 config 读取，不在本类里重复 Config 的默认值——Config 是
-        # 执行路径的唯一事实源。传非 Config 对象（测试桩）必须显式
-        # 提供 Scheduler 会读到的全部字段。
+        # 默认值只在 Config 定义；测试桩也须提供全部必需字段。
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
@@ -128,16 +120,14 @@ class Scheduler:
             else None
         )
         # 两层目录与「本步该在哪里停、停下之后发布什么」这套边界策略的所有者。
-        # 纯 attention 模型恒为 None，所有 GDN 路径都不存在。搬运不归它——排队、
-        # staging 与 CUDA event 仍在本类里，见 _start_host_capture / poll_*。
+        # 纯 attention 模型恒为 None，不进入 GDN 路径。传输发起与完成提交由本类协调，
+        # staging 与 CUDA event 则由 worker 的传输池持有，目录只管理内容身份与 pin。
         self.gdn = (
             GDNCheckpointManager(
                 gpu_index,
                 host_index,
                 config.kvcache_block_size,
-                # 查找可见性与 reset 所有权是两件事：关掉可见性只是让 match 看不见
-                # 它，目录本身仍归约束在 reset 时清空。混在一起会让对照组的 reset
-                # 漏清 host 层，warmup 之后的写入成本随之消失。
+                # 禁用查找不免除 reset：CPU 目录仍须清空，避免对照组残留 warmup 缓存。
                 config.hybrid_state_host_lookup,
                 config.hybrid_state_materialization,
             )
@@ -153,9 +143,7 @@ class Scheduler:
         # 上一次 schedule 里有恢复因为拿不到资源而被推迟。周期性写入据此让位，
         # 否则连续的 CPU 直写与降级会把 H2D 饿死（staging 是有界的）。
         self._restore_deferred = False
-        # 前缀传输的 fail-stop：隔离（不能确认 DMA 已停，相关存储保留到 teardown）与恢复
-        # 失败（请求可能已按 event 顺序跑过前向、本轮 batch 可能已部分组装）都在此记下，
-        # 此后引擎不得继续调度——与 hybrid swap 的 fatal 处理同一套原则。
+        # 传输隔离或恢复失败后停止调度；无法确认 DMA 已停的存储保留到 teardown。
         self._hybrid_prefix_fatal_error: BaseException | None = None
         # 对照臂：命中 CPU 检查点时 CPU 就地等 H2D 落地再排序。见 Config 注释。
         self.host_sync_restore = bool(config.hybrid_state_host_sync_restore)
@@ -171,6 +159,7 @@ class Scheduler:
         self.preemption_recovery = config.preemption_recovery
         self.hybrid_swap_overflow = config.hybrid_swap_overflow
         self.preemption_watermark = config.preemption_watermark
+        self.hybrid_swap_restore_headroom_tokens = config.hybrid_swap_restore_headroom_tokens
         self.swapping_out: deque[Sequence] = deque()
         self.swapped: deque[Sequence] = deque()
         self.restoring: deque[Sequence] = deque()
@@ -230,16 +219,9 @@ class Scheduler:
 
     @property
     def _holds_resources_outside_run_queues(self) -> bool:
-        """是否还有持有资源、却不在 waiting/running 里的请求。
+        """检查队列外的资源占用：在途传输、恢复租约及已换出的请求。
 
-        in-flight 的 capture 与恢复 lease 都要算：请求走完不等于后台传输走完。提前宣告
-        空闲，那份已经付过的 DMA 就再也没人 poll——capture 的 host 槽位永远停在
-        CAPTURING，恢复的 staging 与 host pin 永远不归还。多转几步等它落地是有界的
-        （一份检查点的传输）。
-
-        ``swapping_out``/``restoring``/``prefix_restore_leases``/``_host_captures`` 是
-        真正 in-flight 的传输；``swapped`` 不是——它是 D2H 已落地、稳定停靠在 host 的请求，
-        没有 DMA 在跑，但同样持有 host 检查点资源、既不在 waiting 也不在 running。
+        请求结束后仍须轮询 DMA，归还 staging / pin；swapped 无在途 DMA，但仍占 host 快照。
         """
         return bool(
             self.swapping_out or self.swapped or self.restoring or self.prefix_restore_leases or self._host_captures
@@ -260,7 +242,7 @@ class Scheduler:
         return None if self.gdn is None else self.gdn.host
 
     def set_hybrid_swap_hooks(self, hooks: HybridSwapHooks) -> None:
-        """绑定唯一可持有 CUDA tensor/stream 的 ModelRunner owner。"""
+        """绑定通往 GPUWorker 的 swap 接口；调度器不直接持有 CUDA 张量或 stream。"""
         if self.preemption_recovery != "hybrid_swap":
             raise ValueError("recompute 配置不能绑定 hybrid swap hooks")
         self._hybrid_swap_hooks = hooks
@@ -273,10 +255,8 @@ class Scheduler:
         self.waiting.append(seq)
 
     def abort(self, seq_id: int) -> bool:
-        # 调用契约：外部取消只允许在两次 step 之间（引擎线程），与调度中的批次无竞争。
-        # 唯一的内部例外是前缀恢复故障的清理：调用方已记下 fail-stop，当前 schedule 必定
-        # 抛出、引擎不再继续执行，所以半组装的本轮 batch 不会被返回或复用。
-        # waiting 中 chunked prefill 中途的序列也可能持块，统一 deallocate（空 block_table 无害）
+        # 外部仅在引擎线程的两步之间取消；内部仅允许已标记 fail-stop 的恢复故障清理。
+        # waiting 中的分块 prefill 也可能持块，须统一回收。
         for q in (self.waiting, self.running):
             for seq in q:
                 if seq.seq_id == seq_id:
@@ -350,11 +330,8 @@ class Scheduler:
                         self.stats.preemptions_avoided += 1
                         self._update_pressure_state()
                         continue
-                # swap-out 只在 D2H 完成后的 poll 里归还块，本步 can_append 不会因此变真。
-                # 已在途的换出足够覆盖本序列时就让它等一步，而不是再抢占一个受害者——释放
-                # 马上就到，多抢的那个只是白付一次换出往返。低水位预检正常时会提前一步发起
-                # 换出，这里是预测失准时的安全网。只用在途换出单独覆盖完整需求，不借当前
-                # 空闲块：同一步的其他序列仍可能在本步把它们用掉。
+                # 在途 D2H 足以覆盖需求时等下一步回收，避免重复抢占。
+                # 不计当前空闲块：同批其他请求仍可能消耗它们。
                 demand = self.block_manager.append_demand(seq)
                 if demand <= self._swap_out_release_estimate() - reserved_swap_release:
                     reserved_swap_release += demand
@@ -390,11 +367,8 @@ class Scheduler:
         while index < len(self.waiting) and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[index]
             if self.preemption_recovery == "hybrid_swap" and (self.swapped or self.restoring) and not seq.block_table:
-                # FIFO restore 尚未取得/写完 destination 时不接纳新请求，否则它可抢走
-                # 刚释放的 KV/GDN capacity，使最老 checkpoint 永久无法恢复。已持有
-                # block_table 的 chunked prefill 是已接纳的在途工作，拦它并不腾出
-                # 容量，只会让异步恢复窗口没有任何可调度工作而空转；开启水位时它的增长
-                # 余量由 _start_one_hybrid_restore 里的 _headroom 一并预留。
+                # 换回优先于新请求，防止最老快照缺资源而饥饿。
+                # 已持块的分块 prefill 可继续，其增长余量已计入恢复侧 _headroom。
                 break
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining <= 0:
@@ -538,18 +512,10 @@ class Scheduler:
         self._host_captures[host_slot] = content_hash
 
     def _admit_prefix_restore(self, seq: Sequence, num_cached_blocks: int) -> bool:
-        """接纳一个命中 CPU 检查点的请求：领 KV 引用与 active slot，排一趟 H2D。
+        """为 CPU 前缀命中领取 KV / GDN 槽并发起 H2D；调用方须已检查活动池容量。
 
-        拿不到传输资源时**原样推迟，不降级成更浅的命中**：降级会立刻把
-        ``[C_gpu, C*)`` 重算掉，而那一段的 state 下一步就再也换不回来了。推迟只是
-        多等一步，代价可逆。
-
-        接纳成功即提交 ``num_cached_tokens``，请求留在 waiting 原位，**本步**就按普通
-        prefill 排进 batch。H2D 与前向的先后由 CUDA event 在 GPU 侧表达
-        （``order_prefix_restore_before_compute``），CPU 不等它落地：等到下一步再放行
-        会把一趟 DMA 量化成整整一个 engine step 的可见延迟。
-
-        调用方已确认 GDN active pool 还有空位（``schedule`` 的准入循环统一把关）。
+        缺传输资源则原样推迟，不降级重算。成功后提交缓存长度，本步即可排入 prefill；
+        CUDA event 保证 H2D 先于前向，默认不阻塞 CPU。
         """
         hooks = self._hybrid_prefix_hooks
         if hooks is None:
@@ -609,27 +575,18 @@ class Scheduler:
         return True
 
     def _prior_run_holds_restore_resources(self, seq: Sequence) -> bool:
-        """被抢占后重新入场的请求，上一次运行是否还占着 host 恢复要用的资源。
+        """旧活动槽或恢复租约未释放时，推迟同一请求再次恢复。
 
-        host 恢复在 schedule 内就为 ``seq_id`` 预留 active slot，而本步被抢占者的旧 slot 要等
-        engine 在 schedule 返回后按 ``dead_seq_ids`` 释放；同一 ``seq_id`` 再预留会被 state pool
-        拒绝。上一次运行的恢复租约未落地时，transfer 层按 ``(seq_id, host_slot)`` 登记的那一趟
-        也还在，再发起同键的一趟会把它顶掉。旧 slot 在本步结束前释放，租约在 DMA 落地后的
-        poll 里归还，所以推迟是有界的，不必降级成更浅的命中。
+        dead_seq_ids 的槽在 schedule 返回后释放；租约在 DMA 完成后回收，不能重复占槽或覆盖同键传输。
         """
         return seq.seq_id in self.dead_seq_ids or any(
             lease.seq_id == seq.seq_id for lease in self.prefix_restore_leases
         )
 
     def _wait_for_prefix_staging(self) -> bool:
-        """staging 已耗尽且有在途恢复时，忙等最老一趟落地，返回是否等过。
+        """staging 耗尽时忙等最老恢复，返回是否等待，避免把准入推迟整步。
 
-        等待有界（一趟 DMA），好过把请求推到下一步——否则 staging 份数就成了每步准入
-        上限，多出来的请求整整晚一步。调度侧 active pool 已满时准入循环不会走到这里。
-        只看 staging：落地的恢复只交还 staging（``release_prefix_restore``），缺的若是
-        transfer 层的 active slot，等多久都换不来，其余资源仍由 ``_admit_prefix_restore``
-        完整检查。staging 与 active slot 同时不足时这一趟仍可能白等，调用方的
-        「每请求至多等一次」把它限在一趟。
+        仅回收 staging，不释放活动槽；其他资源仍须检查。调用方限制每请求至多等一趟 DMA。
         """
         hooks = self._hybrid_prefix_hooks
         if hooks is None or not self.prefix_restore_leases or hooks.prefix_staging_free() > 0:
@@ -798,19 +755,12 @@ class Scheduler:
             try:
                 done = hooks.poll_prefix_capture(host_slot)
             except HybridPrefixTransferQuarantined as error:
-                # 隔离意味着**无法确认 DMA 已停止**：那块 host 存储可能还在被写，
-                # 放回空闲池会让下一次 capture 写坏它。槽位保持 CAPTURING 直到
-                # teardown，并且引擎不得继续调度。
-                # 条目**保留**在待发布表里：它让 is_finished() 保持 False，于是
-                # generate 会再走一次 step 并在 schedule 入口响亮失败，而不是静默返回。
+                # DMA 是否停止未知，保留 CAPTURING 槽至 teardown，禁止复用或继续调度。
+                # 保留待发布条目，避免 is_finished() 静默返回成功。
                 self._hybrid_prefix_fatal_error = error
                 raise
             except RuntimeError:
-                # 已确认停止的传输故障：单独计账后原样抛出。调度器不能把设备错误
-                # 当成一次 cache miss 继续跑，那正是不允许的 silent fallback。
-                # 两层一起回收：只清调度器这一层，transfer 层的 staging 会一直挂在
-                # in-flight 里，调用方接住异常后继续用引擎就少一份 staging。poll 抛出
-                # 非隔离错误前已确认 copy stream 停止（offload.poll），release 因此不会再抛隔离。
+                # poll 已确认 DMA 停止；同时回收 staging 与目录槽，再原样抛错，不当作 cache miss。
                 hooks.release_prefix_capture(host_slot)
                 del self._host_captures[host_slot]
                 index.fail_capture(host_slot)
@@ -826,18 +776,11 @@ class Scheduler:
         if self.gdn is not None:
             self.gdn.drop(seq)
 
-    def _headroom(self, candidates: list[Sequence]) -> int:
-        """高水位：准入或换回 ``candidates`` 后，让每个活动请求（含候选）都还能再长一块。
+    def _headroom(self, candidates: list[Sequence], *, growth_tokens: int | None = None) -> int:
+        """计算增长余量，默认一块；换回可缩短视野，0 仍覆盖活动请求欠的尾页。
 
-        decode 每写满一块才要新块，所以「再长 block_size 个 token 的需求」是精确值。候选只计
-        增长，它当前所需的块由调用方的容量判断负责。
-
-        这是 best-effort 的防乒乓：余量只是准入时刻的快照，不会为谁持续保留——running 请求的
-        decode 增长不受它约束。换回跨一步才落地，期间别人照常前进、用掉各自那一块；换回者又
-        排在 running 队尾，正是下一个受害者，所以它可能不到一块就再被换出（CPU 状态机上复现过
-        14–15 个 token）。它减少而不消除乒乓；硬保证需要改受害者顺序。
-
-        活动集合为空时返回 0：这是规则本身的活性豁免，否则池子只比 prompt 大一点时会死锁。
+        候选仅计增长，当前块需求由调用方检查。余量不持续预留，不能保证免于再次抢占。
+        活动集合为空时豁免，避免小池无法准入。
         """
         if not self.preemption_watermark:
             return 0
@@ -845,8 +788,9 @@ class Scheduler:
         if not active:
             return 0
         bm = self.block_manager
-        return sum(bm.demand_after(s, self.block_size) for s in active) + sum(
-            bm.growth_after(s, self.block_size) for s in candidates
+        growth = self.block_size if growth_tokens is None else growth_tokens
+        return sum(bm.demand_after(s, growth) for s in active) + sum(
+            bm.growth_after(s, growth) for s in candidates
         )
 
     def _next_step_covered(self) -> bool:
@@ -873,14 +817,10 @@ class Scheduler:
         return supply_now >= demand_now and supply_now + released >= demand_through_next
 
     def _proactive_swap_out(self) -> None:
-        """低水位：下一步的确定需求盖不住时，本步就从队尾发起换出。
+        """hybrid_swap 下预判下一步缺页，从队尾提前换出，但保留最后一条 running。
 
-        换出的块要等下一步 poll 才归还；反应式抢占因此总让发起请求停一步。提前一步发起，
-        块恰好在需要时回池。预测成立时受害者本来也会在下一步被反应式抢占，只是提前一步；
-        下一步有请求 EOS 时预测会落空，多付的是一次换出往返。只对 hybrid_swap 生效：重算当步
-        释放，没有停顿可省，而同样的误判在重算下要付整段 prefill——所以换出容量不足时预检
-        直接放弃（不走 overflow），缺口留给反应式路径。本步需求仍不足时，decode 循环的反应式
-        路径照常兜底，这里只改时机不改正确性。
+        提前 EOS 可能使预测多换出；容量不足时直接放弃，不触发 overflow 重算。
+        未覆盖的缺口由 decode 循环的反应式抢占兜底。
         """
         if not (self.preemption_watermark and self.preemption_recovery == "hybrid_swap"):
             return
@@ -1098,8 +1038,11 @@ class Scheduler:
         restored_headroom = max(0, seq.num_blocks - seq.swap_num_blocks)
         required_free = self.block_manager.swap_restore_free_demand(plan) + restored_headroom
         free = len(self.block_manager.free_block_ids)
-        # 高水位覆盖 running_headroom（后者是各请求当前一步欠的尾块，H 的特例），关水位时照旧。
-        headroom = self._headroom([seq]) if self.preemption_watermark else running_headroom
+        # 换回视野可短于准入的一整块，但 demand_after(..., 0) 仍覆盖当前欠尾页。
+        headroom = (
+            self._headroom([seq], growth_tokens=self.hybrid_swap_restore_headroom_tokens)
+            if self.preemption_watermark else running_headroom
+        )
         if free < required_free + headroom:
             if free >= required_free + running_headroom:
                 self.stats.headroom_deferrals += 1

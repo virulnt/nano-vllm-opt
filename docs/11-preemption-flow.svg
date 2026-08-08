@@ -84,9 +84,9 @@
 <rect x="90.00" y="744.00" width="440.00" height="70.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
 <text x="310.00" y="776.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">⑤ 准入新请求（剩余预算）</text>
 <text x="310.00" y="793.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">swapped / restoring 非空时暂停；free ≥ 新块 + 高水位余量才接纳</text>
-<text x="90.00" y="848.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">高水位余量 = 每个活动请求再长 block_size 个 token 所需的块，</text>
-<text x="90.00" y="866.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">准入与换回共用（_headroom）；低水位只在 hybrid_swap 下预检</text>
-<text x="90.00" y="884.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">（_proactive_swap_out）。高低水位的推导见图 12 E。</text>
+<text x="90.00" y="848.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">默认高水位：活动请求再长一块所需的块（_headroom）。</text>
+<text x="90.00" y="866.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">换回视野可配置；准入、主动换出不变。详见图 12 E。</text>
+<text x="90.00" y="884.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">低水位仅 hybrid_swap 预检（_proactive_swap_out）。</text>
 <text x="90.00" y="922.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#26364a" text-anchor="start">两个恢复路径都绑在同一 token 边界：</text>
 <text x="90.00" y="940.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#26364a" text-anchor="start">换回后从被抢占时的位置继续 decode，不重算已处理的 token。</text>
 <rect x="48.00" y="1030.00" width="1544.00" height="346.00" rx="10" fill="#eaf6f3" stroke="#d6e0e9" stroke-width="1"/>

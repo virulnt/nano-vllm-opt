@@ -88,7 +88,7 @@ def _paged_decode_quantized_kernel(
         key_scales = tl.load(key_scale_ptrs, mask=mask_n, other=0.0)
         key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        # folded：先在整数格点上做点积，再乘 per-token 缩放（BN 次而非 BN×D 次）
+        # K payload 转 FP32 后做点积，再乘 scale；每 token 缩放一次，不逐元素缩放。
         scores = tl.sum(q[None, :] * key_block, axis=1) * key_scales * softmax_scale
         scores = tl.where(mask_n, scores, -1e38)
         block_max = tl.max(scores[None, :], axis=1)
@@ -114,7 +114,7 @@ def _paged_decode_quantized_kernel(
         # other=0.0：无效行的权重归零，等价于不参与 PV 累加。
         value_scales = tl.load(value_scale_ptrs, mask=mask_n, other=0.0)
         value_block = tl.load(value_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
-        # folded：缩放并进概率权重，PV 仍在整数格点的 fp32 值上累加
+        # V scale 并入概率权重，V payload 只转 FP32，不逐元素乘 scale。
         weights = probabilities * value_scales
         accumulator += tl.sum(weights[:, None] * value_block, axis=0)
         running_max = new_max

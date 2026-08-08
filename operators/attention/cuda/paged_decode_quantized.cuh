@@ -32,14 +32,10 @@ static_assert(kThreadsPerWarp % kLanesPerToken == 0, "token 组不得跨 warp，
 // 理由见 accumulate_quantized_page。
 static_assert(kTokensPerBlock == kBlockSize, "CTA 的 token 组数必须等于页长");
 
-// 按 head_dim 派生的每 lane 常量。支持的档位由 run_* 入口的 dispatch 决定（128 / 256），
-// 其余 head_dim 在 host 侧显式拒绝。
-//
-// lane 持有的 kElemsPerThread 个元素不是 head_dim 上连续的一段，而是 kVecsPerThread 个
-// 相距 kLanesPerToken*16 的 16 字节向量：第 v 个向量覆盖
-// [v*128 + dim_slot*16, +16)。这样同一 token 组的 8 个 lane 在同一条 LDG 上读到的是
-// 连续的 128 字节，而不是各自间隔 32 字节的碎片；q_reg / acc / 输出都按同一映射编号
-// （lane_dim_offset）。head_dim=128 时 kVecsPerThread=1，退化为 dim_slot*16 的连续段。
+// 支持 D=128/256。每次 8 个 lane 合并读取连续 128 字节：
+//   vec 0: [lane0: 0..15] [lane1: 16..31] ... [lane7: 112..127]
+//   vec 1: [lane0:128..143] ...              [lane7: 240..255]  (仅 D=256)
+// Q、acc 和输出共用 lane_dim_offset，不把每 lane 的两段误当成连续 32 字节。
 template <int kHeadDim_>
 struct DecodeHeadDim {
     static constexpr int kHeadDim = kHeadDim_;
@@ -93,21 +89,11 @@ struct PagedDecodeQuantizedPageOffsets {
     int64_t vs_block_stride, vs_thread_offset;
 };
 
-// 一个物理页对 (m, l, acc) 的在线 softmax 累加，单核与 split-K 共用。
-//
-// kPredicated 是编译期的，决定这一页要不要带 active 谓词：
-//   false —— 整页 token 都有效的主循环。循环体里没有分支，ptxas 才会把 K/V payload 与
-//            两个 scale 的载入排到页首一起发，它们的延迟互相重叠。
-//   true  —— 只有尾页。非活跃 slot 读到的是同一物理页内的未初始化字节（始终在张量界内），
-//            载入寄存器无害，但 E4M3FN 的 NaN 字节不能进 widening 与累加，故在归约之后
-//            按 active 提前返回。
-//
-// 谓词必须只留在尾页：整个页循环都带谓词时，ptxas 会把被谓词覆盖的载入沉回分支内部
-// （实测 SASS：V 与两个 scale 落在 `@P0 BRA` 之后），每页只剩一路访存并发，多暴露一次
-// 完整访存延迟。剥离后主循环 BSSY/BSYNC 归零，全部 LDG 在页首发出。
-//
-// 组内 XOR-shuffle 归约必须在提前返回之前完成：一个 token 组的 8 个 lane 共享 token_slot，
-// 整组同时活跃或同时不活跃，所以归约本身不会把尾页的 NaN 传给其他组。
+// 单核与 split-K 共用的一页 online softmax 更新。
+//   kPredicated=false: 整页有效，无分支，允许 K/V 和 scale 载入并行。
+//   kPredicated=true:  尾页，归约后按 active 返回，未用字节不得参与最终累加。
+// 尾页读址仍在张量内，但 FP8 字节可能是 NaN；同组 8 lane 共用 active，不会串到其它组。
+// XOR-shuffle 必须在提前返回前完成。仅尾页带谓词，避免主循环的载入被下沉到分支中。
 template <typename HD, typename payload_t, bool kPredicated>
 __device__ __forceinline__ void accumulate_quantized_page(
     const PagedDecodeQuantizedPageOffsets &off, const payload_t *__restrict__ k_cache,
@@ -299,12 +285,9 @@ struct PagedDecodeQuantizedParams {
 // launch 用调用方当前 CUDA stream，内部不做任何主机同步，可被 CUDA graph 捕获。
 void run_paged_decode_quantized(PagedDecodeQuantizedParams &params, cudaStream_t stream);
 
-// Split-K 第一阶段：每个 (batch, q_head, split) 一个 CTA，只在
-// [split*kv_per_split, min((split+1)*kv_per_split, context_len)) 范围内跑在线
-// softmax，写出 partial_out/partial_lse（与线程映射同 paged_decode_quantized.cu
-// 文件头一致：4 warp 交错 token 子集、CTA 内四路合并成该 split 自己的
-// (m, l, acc)）。kv_per_split 必须由主机侧按 block_size 对齐，保证一个 tile
-// 不跨两个物理页（与 paged_decode_quantized_splitk.py 同一约束）。
+// Split-K 第一阶段：1 CTA = (batch, q_head, split)，只扫描本 split 的 KV 区间。
+//   交错 token 子集 -> CTA 内合并 (m, l, acc) -> partial_out / partial_lse
+// host 必须将 kv_per_split 按 block_size 对齐，使 tile 不跨物理页；与 Triton 分片规则一致。
 struct PagedDecodeQuantizedSplitKParams {
     using index_t = int64_t;
 

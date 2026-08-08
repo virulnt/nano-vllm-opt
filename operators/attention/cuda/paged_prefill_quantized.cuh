@@ -1,14 +1,11 @@
-// INT8/FP8 scale-only paged prefill 的 tiled 实现：把量化 payload 接进本仓库既有的 CuTe
-// prefill 模板（prefill.cuh），复用它的 ldmatrix + mma.m16n8k16、online softmax 与
-// 右对齐 causal mask，只替换 K/V 的 shared memory 填充方式。
+// INT8/FP8 分页 prefill，复用 prefill.cuh 的 CuTe 计算与右对齐因果掩码。
 //
-// 它取代的是「一个 CTA 算一行输出」的 SIMT 映射：那种映射下 kBlockM 行 query 各自重扫
-// 一遍可见 KV，KV 的读取与反量化被放大 kBlockM 倍，且每 token 都要 5 次 warp shuffle 归约
-// 一个标量点积。这里一个 CTA 负责 kBlockM 行 query，K/V tile 在 smem 中被这 kBlockM 行共享。
+//   payload + scale -> 反量化 -> smem K/V tile -> QK -> softmax -> PV
+//                                      ^
+//                           一个 CTA 的 kBlockM 行 Q 共用
 //
-// 数值口径：payload 与 FP32 scale 的乘积在写入 smem 时舍入到 Element（fp16/bf16），QK 与 PV
-// 的累加仍是 FP32。这与 Triton backend 的 consumer-fused read 一致，但不同于被取代的 SIMT
-// 实现（那条路径全程 FP32），因此两者不是逐位等价，判据是数值容差而非 bit-exact。
+// 只替换 K/V 填充方式。反量化结果舍回 FP16/BF16，QK/PV 用 FP32 累加；
+// 与全 FP32 标量实现按容差比较，不要求逐位相同。
 #pragma once
 
 #include <cuda_fp8.h>

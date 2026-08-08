@@ -2,24 +2,23 @@
 
 // GDN decode 链上的 Programmatic Dependent Launch（PDL，sm_90+）。
 //
-//   in_proj_ba GEMM ──PDL──> causal_conv_update_packed ──PDL──> gdn_decode_core
+//   in_proj_ba GEMM --PDL--> packed conv --PDL--> decode core
+//                              |                    |
+//                         读 conv 权重         读 slot、预取状态
+//                              |                    |
+//                         wait(GEMM)            wait(conv)
+//                              |                    |
+//                         放行 core             读取激活并计算
+//                              |
+//                         conv + SiLU
 //
-// 以 cudaLaunchAttributeProgrammaticStreamSerialization 发射的 kernel 可以在流内前一个 kernel 尚未结束时
-// 被调度：它的 CTA 先做与前驱无关的工作（slot 读取、状态行 L2 预取），再在 griddepcontrol.wait 处等前驱
-// 整个 grid 完成且写入可见。前驱执行 griddepcontrol.launch_dependents 后，依赖者即可开始 launch。
+// launch_dependents 只允许后继启动；wait 才保证前驱完成且写入可见。
+// 调用方通过 programmatic=True 开启，须保证 wait 前读取的数据不被前驱修改，
+// 并在 forward 前写好 state_slots / out_slots / verify_cu。
+// core 的激活与状态读写均在 wait 后；wait 前的状态预取只是缓存提示。
 //
-// PDL 由调用点显式 opt-in（各入口的 programmatic 参数，默认关闭）。打开它的调用方保证：
-//   - 流内前驱 kernel 不写本 kernel 在 wait 之前读取的任何数据；
-//   - state_slots / out_slots / verify_cu 在 forward 开始前已写好（引擎由 H2D 拷贝写入 metadata 缓冲）。
-// kernel 侧不变式：
-//   - causal_conv_update_packed(_multi)：wait 之前只读 conv 权重；wait 之后才 launch_dependents，于是
-//     decode core 开始执行时 conv 的前驱已完成，core 在 wait 之前读 slot 不会与之竞争；
-//   - gdn_decode_core：wait 之前只读 slot / verify_cu，并对递归状态发 L2 预取（缓存提示，不读入寄存器）；
-//     mixed_qkv、ba、z 与 conv / recurrent state 的读写全部排在 wait 之后。
-// 未以 PDL 发射时 wait 立即返回、launch_dependents 无效果，数值与普通 launch 逐位相同。
-//
-// CUDA graph：stream capture 把该属性记成 programmatic 依赖边（CUDA 12.3+），可直接被 torch.cuda.graph 捕获。
-// cc < 9.0 的设备没有 PDL，launch 侧不设该属性（只是调度差异，不改变执行路径或数值）。
+// 需要 sm_90+ 和 CUDA 12.3+；stream capture 会记录 PDL 依赖。
+// 未启用或设备不支持时按普通 launch 排序，wait / launch_dependents 不改变结果。
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>

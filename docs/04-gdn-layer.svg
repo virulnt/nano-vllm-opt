@@ -221,7 +221,7 @@
 <text x="960.00" y="1067.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">per-head RMSNorm ⊙ SiLU(z) → 跨 32 head 取 amax → A8 + s_A。</text>
 <text x="960.00" y="1101.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">core=cuda：per-head norm/gate 进 core；W8A8 producer + CUDA 量化 backend 时，</text>
 <text x="960.00" y="1119.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">最后完成的 CTA 跨 head 归约，core 直接产出 A8 + s_A；否则 BF16 后独立量化。</text>
-<text x="960.00" y="1153.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="start">CUDA frontend/core 要求 H_k/H_v/D_k/D_v/w = 16/32/128/128/4 与 BF16：auto 下不满足即用 fla，显式设 cuda 则报错。</text>
+<text x="960.00" y="1153.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="start">CUDA 要求 H_k/H_v/D_k/D_v/w = 16/32/128/128/4、BF16；auto 不满足时选 frontend=unfused、core=fla，显式 cuda 则报错。</text>
 <polyline points="48.00,1224.00 1752.00,1224.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1245.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="67.00" y="1254.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>

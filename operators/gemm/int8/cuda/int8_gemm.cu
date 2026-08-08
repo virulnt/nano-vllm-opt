@@ -14,13 +14,8 @@ namespace nano_gemm {
 
 namespace {
 
-// 按 M 选 block tile 的分界。两组形状都是 256 线程，区别只在每线程负责的输出子块：
-// 小 M 用 64x64 tile（每线程 4x4），大 M 用 128x128 tile（每线程 8x8）。小 M 下
-// 128x128 的 tile 大片落在 M 边界外，这部分线程只算被 mask 丢弃的结果；大 M 下
-// 64x64 让 block 数量翻倍，K 循环重复读 B 的次数随之上升。
-//
-// 阈值来自 RTX 4070 SUPER（sm_89）上 Qwen3-4B 四个 Linear 形状的微基准：两档的交叉点
-// 落在 M=384~448 之间。换硬件或换形状族需要重测。
+// 小 M 用 64x64 减少边界空算；大 M 用 128x128 复用更多 A/B 数据，均为 256 线程。
+// 阈值来自 RTX 4070 SUPER / Qwen3-4B 投影测量，换硬件或形状需重测。
 constexpr int kSmallTileMaxM = 384;
 
 void check_inputs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale) {

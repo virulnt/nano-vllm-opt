@@ -27,9 +27,7 @@ class Sequence:
     ``retained_tokens``，RoPE 与停止条件仍使用逻辑总长度。
     """
 
-    # 与 Config.kvcache_block_size 默认值同步；引擎与 worker 初始化时按 config 覆盖。
-    # 绕过引擎直接构造 Sequence 的场景（测试、工具脚本）必须自行设置，否则物理寻址
-    # 会静默按错误的块大小计算。
+    # 引擎按 Config 覆盖；直接构造 Sequence 时须自行设置，避免块寻址错误。
     block_size = 16
     counter = count()
 
@@ -43,10 +41,7 @@ class Sequence:
         # 本 generation checkpoint 的链式 hash，由 block manager 首次 plan 时惰性填充；
         # 换出期间 token 历史冻结，plan / allocate / publish 与 restore 重试共用一份。
         self.swap_chain_hashes: list[int] | None = None
-        # 这条外部请求的逻辑访问时刻，构造后不可变。它不表示 engine 内部的重试、
-        # 抢占或恢复时刻：若在 preempt 里刷新，系统越忙 → 抢占越多 → 块看起来越
-        # 「新」→ 越不易被淘汰，等于把 scheduler pressure 混进 cache reuse 模型。
-        # 取构造时刻（≈ 请求到达）而非入场时刻，也让入场排队不污染 reuse interval。
+        # 固定为请求到达时刻，避免排队、重试或抢占刷新缓存热度。
         self.cache_access_time = time.monotonic()
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
@@ -69,9 +64,7 @@ class Sequence:
         self.num_preemptions = 0
         # 上次被抢占时的逻辑长度；再次被抢占时长度没变，说明恢复后一个 token 都没产出。
         self.num_tokens_at_preemption = -1
-        # GDN 前缀检查点状态。各字段含义与它们之间的成对约束见 ``GDNPrefixState``；
-        # Sequence 本身不需要知道 linear attention 的任何细节，写入者仍然只有
-        # Scheduler 与它委托的 BlockManager 分配路径。
+        # 字段约束见 GDNPrefixState；仅由 Scheduler 及其委托的 BlockManager 写入。
         self.gdn = GDNPrefixState()
         self.temperature = sampling_params.temperature
         self.top_p = sampling_params.top_p

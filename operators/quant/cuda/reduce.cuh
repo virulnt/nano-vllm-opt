@@ -18,9 +18,7 @@ using nano_reduce::kMaxWarps;
 using nano_reduce::MaxOp;
 using nano_reduce::SumOp;
 
-// 16 字节向量化访问对应的 16-bit 元素个数。producer-fused 的两个 kernel 与
-// nano_quant::quant_per_token 用同一个宽度，但各自持有常量：两边的线程配置与缓存策略不同，
-// 共享一个符号只会让任一方调 tile 时意外牵动另一方。
+// 每次向量访问 16 字节，即 8 个 FP16/BF16；独立量化 kernel 的配置另行维护。
 constexpr int kVec = 8;
 
 // 向量化路径要求行首地址而非仅张量基址对齐；行首是 base + row * stride，所以 stride

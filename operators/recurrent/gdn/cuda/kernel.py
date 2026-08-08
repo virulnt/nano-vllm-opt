@@ -1,34 +1,14 @@
-"""Qwen3.5 GDN CUDA backend 的加载与包装。
+"""Qwen3.5 GDN CUDA 入口，共用一个惰性加载的 extension。
 
-计算入口共用同一个 extension（另有两个 kernel 资源属性查询入口）：
+    projected Q/K/V -> conv + SiLU -> decode core -> Gated RMSNorm -> INT8/FP8
+                          |               |                              |
+                      conv pool      recurrent pool                   out_proj
 
-- `gated_rmsnorm_quantized_fp8` / `gated_rmsnorm_quantized`：入口只接受
-  ``x/gate: [M, H, K]`` FP16/BF16 CUDA layout；每个 head 独立 RMSNorm，同一 token 的
-  全部 heads 共用一个 scale（FP8 E4M3 或对称 INT8），结果可直接展平为 ``[M, H*K]``
-  交给 out_proj。
-- `causal_conv_update_qkv`：decode frontend，按 slot 原地更新 conv state 并直接产出连续
-  grouped Q/K/V，工作点冻结为 BF16、conv kernel 宽度 4。
-- `causal_conv_update_packed`：同一 frontend 的原地 packed 变体，输出留在 ``projected_qkv``。
-- `gdn_decode_core_packed`：单 token decode 的 recurrent core（Raw epilogue，独立基线），按 slot 直接
-  原地读写 recurrent pool，gate 以 ``[b | a]`` packed 布局传入（`in_proj_ba` 的输出）。
-- `gdn_decode_core_gated_norm_packed`：recurrent core + Gated RMSNorm epilogue，返回 BF16
-  gated 输出，是生产 decode 路径；量化仍交给 per-token producer，因为 scale 需要跨全部 value
-  heads 归约。
-- `causal_conv_update_packed_multi` / `gdn_decode_core_gated_norm_multi_packed`：投机验证用的逐位置
-  变体，每条序列 T 个 token 顺序推进，第 t 个 token 之后的 conv / recurrent 状态写进 ``out_slots[b, t]``，
-  与 T 次单 token 调用逐位一致。
-- `checkpoint_quantize_state` / `checkpoint_dequantize_state`：前缀检查点递归状态的 INT8 / FP8 编解码，
-  每（层，头，v）列沿 K 一个 FP32 缩放因子，舍入沿用 KV 的 ``KVInt8Policy`` / ``KVFp8Policy``。
-- `gdn_decode_core_gated_norm_quant_packed` / `gdn_decode_core_gated_norm_quant_multi_packed`：在 GatedNorm
-  之后由每个 token 最后完成的 CTA 做 per-token INT8/FP8 量化，直接产出 out_proj 的 ``(payload, scale)``，
-  与「GatedNorm 输出 → standalone per-token producer」逐位一致。
-- 两个 GatedNorm 单 token 入口都可选 ``conv_state`` / ``conv_weight``：sm_90+ 上把 causal conv 融进 core，
-  同一 key head 的 HV / H 个 CTA 组成 cluster，只由 rank 0 写回 Q/K 的 conv history。
-- packed conv 与 GatedNorm core 的 ``programmatic=True`` 调用在 sm_90+ 上以 Programmatic Dependent
-  Launch 发射，契约见 ``programmatic_launch.cuh``。
-
-Raw 与 GatedNorm 共用同一个 templated core；不支持的布局、dtype 或宽度显式报错，
-不转交 PyTorch 或 Triton。
+conv 支持拆分 Q/K/V 或原地 packed 输出；core 可直接返回 BF16，也可融合归一化与激活量化。
+单 token core 可在 sm_90+ 融合 conv；packed conv / core 可选 PDL，依赖见 programmatic_launch.cuh。
+``*_multi`` 用于投机验证，逐 token 将状态写入 ``out_slots[b, t]``。
+检查点编解码支持 INT8/FP8，每 (层, 头, v) 沿 K 共用一个 FP32 scale。
+不支持的 dtype、布局或宽度直接报错，不切换后端。
 """
 
 from __future__ import annotations
@@ -339,8 +319,7 @@ def gdn_decode_core_gated_norm_packed(
     数值边界与「`gdn_decode_core_packed` → standalone `gated_rmsnorm_quant_*` 的 norm/gate 段」一致：
     head 输出先舍到 BF16 再升回 FP32，normalize / ×weight / ×SiLU(z) 逐级舍回 BF16。
 
-    该入口是 CUDA decode 的生产 epilogue；若 out_proj 为 W8A8，调用方再用现有 per-token
-    producer 量化这个 BF16 gated 输出。token-wide scale 不属于 per-head recurrent CTA 的职责。
+    此入口只返回 BF16；W8A8 调用方需另做 per-token 量化，或改用融合量化入口 *_quant_packed。
     """
     return load_extension().gdn_decode_core_gated_norm_packed(
         mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_scale, _state_qmax(recurrent_state),

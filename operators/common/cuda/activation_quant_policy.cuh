@@ -1,11 +1,7 @@
 #pragma once
 
-// Activation INT8/FP8 的数值 policy。
-//
-// 此文件只定义 scale 与 payload conversion 的数值契约；block/warp 归约见同目录
-// block_reduce.cuh，线程映射与 shared-memory 布局由各 producer 或 standalone quant kernel
-// 保持本地控制。它不适用于 KV quantization：KV 的 rounding、最小 scale 与 non-finite
-// collapse 是独立契约。
+// 激活 INT8/FP8 的 scale 与量化规则；归约见 block_reduce.cuh。
+// 不用于 KV：KV 的舍入、最小 scale 和非有限值处理规则不同。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>

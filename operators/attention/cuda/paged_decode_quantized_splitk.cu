@@ -1,8 +1,10 @@
-// 原生 CUDA INT8/FP8 paged decode 的 split-K 第一阶段，复用单核路径的 token 组映射
-// （kLanesPerToken 个 lane 一组、一个 CTA 一步一页，见 paged_decode_quantized.cu 文件头）。
-// 每个 CTA 处理一个 (batch,q_head,split) 区间并写出 partial_out/partial_lse，跨 split 归并由专属 TU 完成。
-// kv_per_split 必须按 block_size 对齐，避免单个 split 的 tile 跨物理页。
-// 该路径不直接生成最终输出，也不为未对齐分页布局提供替代执行。
+// INT8/FP8 分页 decode 的 split-K 第一阶段。
+//
+//   KV 页 -> split 0 -> partial_out / partial_lse --+
+//         -> split 1 -> partial_out / partial_lse --+-> merge kernel -> 输出
+//
+// 一个 CTA 处理 (batch, q_head, split)，线程映射同单核路径。
+// kv_per_split 必须按 block_size 对齐，不能从页中间切分。
 
 #include "paged_decode_quantized.cuh"
 

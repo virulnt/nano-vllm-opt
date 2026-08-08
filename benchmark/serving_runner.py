@@ -23,10 +23,13 @@ from __future__ import annotations
 import os
 
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from random import Random
 from time import perf_counter
 from typing import Any
+
+from benchmark.serving_diagnostics import ServingDiagnostics
 
 # --- 到达计划 --------------------------------------------------------------------
 
@@ -221,6 +224,8 @@ class PrefillAccountant:
         self._original = None
         self._pending: list[tuple[int, int]] = []
         self._pending_total = 0
+        # 最近一次 schedule 的批构成（prefill 请求数，decode 请求数），供可选诊断读取。
+        self.last_batch_requests = (0, 0)
         self.executed_prefill_tokens: dict[int, int] = {}
         self.total_prefill_tokens = 0
         self.mismatches: list[dict[str, Any]] = []
@@ -260,6 +265,7 @@ class PrefillAccountant:
                 total += tokens
         self._pending = pending
         self._pending_total = total
+        self.last_batch_requests = (len(pending), len(seqs) - len(pending))
 
     def commit(self, reported_prefill_tokens: int) -> None:
         """step 成功返回后记账，并与引擎自报的 prefill 总量交叉校验。"""
@@ -305,6 +311,8 @@ class SessionTrace:
     total_prefill_tokens: int = 0
     prefill_accounting_mismatches: list[dict[str, Any]] = field(default_factory=list)
     discarded_prefill_steps: int = 0
+    # `collect_diagnostics=True` 时才有；见 `serving_diagnostics.ServingDiagnostics.data`。
+    diagnostics: dict[str, Any] | None = None
 
 
 def _write_progress(path: str, *, now: float, num_steps: int, planned: int,
@@ -345,6 +353,7 @@ def run_open_loop_session(
     progress_interval_s: float = 60.0,
     stop_path: str | None = None,
     time_limit_s: float | None = None,
+    collect_diagnostics: bool = False,
 ) -> SessionTrace:
     """驱动一次连续的 open-loop 会话：traffic warmup → measurement → drain。
 
@@ -363,6 +372,9 @@ def run_open_loop_session(
     drain。drain 阶段停止一切新到达，只推进已入场请求直到全部完成或
     `elapsed` 超过 `measurement_end_s + drain_timeout_s`；超时后仍未完成的请求
     保留在结果里并标记 `timed_out=True`，不予丢弃。
+
+    `collect_diagnostics=True` 时额外在 `SessionTrace.diagnostics` 返回逐步 host 开销、GC、
+    进度写盘与抢占恢复观测；它只读取，不改变 records、timeline 与调度，默认关闭。
 
     Args:
         engine: 满足模块 docstring 描述接口的引擎（或桩）。
@@ -414,7 +426,13 @@ def run_open_loop_session(
     completed_cumulative = 0
     output_tokens_cumulative = 0
 
-    with PrefillAccountant(engine) as accountant:
+    with ExitStack() as stack:
+      accountant = stack.enter_context(PrefillAccountant(engine))
+      diagnostics = None
+      if collect_diagnostics:
+          diagnostics = stack.enter_context(
+              ServingDiagnostics(engine, clock=clock, start=start, records=records))
+          sleep = diagnostics.timed_sleep(sleep)
       while True:
           elapsed = clock() - start
           while pending < len(planned) and planned[pending].planned_arrival_s <= elapsed:
@@ -457,6 +475,7 @@ def run_open_loop_session(
               # 失败步已经 schedule 过，但没有真正执行完：本步的量一律不记账。
               accountant.discard()
               raise
+          step_ended = clock() if diagnostics is not None else 0.0
           accountant.commit(prefill_tokens)
           now = clock() - start
           num_steps += 1
@@ -489,6 +508,7 @@ def run_open_loop_session(
                   record["completed_at_s"] = now
                   completed_cumulative += 1
           output_tokens_cumulative += delivered_tokens
+          timeline_started = clock() if diagnostics is not None else 0.0
           timeline.append(
               _timeline_sample(
                   engine,
@@ -499,10 +519,20 @@ def run_open_loop_session(
                   max_step_s=clock() - step_started,
               )
           )
+          if diagnostics is not None:
+              diagnostics.observe_outputs(outputs, now=now)
+              prefill_requests, decode_requests = accountant.last_batch_requests
+              diagnostics.record_step(
+                  step_started=step_started, step_ended=step_ended, timeline_s=clock() - timeline_started,
+                  prefill_tokens=prefill_tokens, prefill_requests=prefill_requests,
+                  decode_requests=decode_requests, delivered_tokens=delivered_tokens)
           if progress_path and now - last_progress_s >= progress_interval_s:
               last_progress_s = now
+              progress_started = clock() if diagnostics is not None else 0.0
               _write_progress(progress_path, now=now, num_steps=num_steps, planned=len(planned),
                               records=records, sequences=sequences, sample=timeline[-1])
+              if diagnostics is not None:
+                  diagnostics.record_progress_write(started=progress_started, ended=clock())
 
     for seq_id, record in records.items():
         if record["completed_at_s"] is None:
@@ -538,4 +568,5 @@ def run_open_loop_session(
         total_prefill_tokens=accountant.total_prefill_tokens,
         prefill_accounting_mismatches=list(accountant.mismatches),
         discarded_prefill_steps=accountant.discarded_steps,
+        diagnostics=diagnostics.data if diagnostics is not None else None,
     )

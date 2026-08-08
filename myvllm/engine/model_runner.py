@@ -156,8 +156,7 @@ class ModelRunner:
         # 当前 decode 视图由 runner 持有，prefill 时丢弃。
         self.decode_metadata: DecodeMetadataBuffers | None = None
         self._decode_view: DecodeMetadataView | None = None
-        # sampling 参数与 decode metadata 不同：prefill / decode 每步都要，且 warmup 早于
-        # bind_state_resources，所以在构造期就按 max_num_seqs 建好（worker 已 set_device）。
+        # 采样缓冲也用于 prefill / warmup，须早于 bind_state_resources 分配。
         self.sampling_metadata = SamplingMetadataBuffers(
             config.max_num_seqs, torch.device("cuda", torch.cuda.current_device())
         )
@@ -221,9 +220,7 @@ class ModelRunner:
     def _hybrid_state_slot_ids(self, seqs: list[Sequence]) -> "list[int] | None":
         """绑定本批的 GDN active slot（host 编号），并把命中的前缀检查点载入新建的 slot。
 
-        载入必须发生在本次前向之前，且只对本次新建的 slot 生效：已在跑的请求 slot 里是它
-        自己一路算过来的历史，覆盖它等于把序列的状态回拨到别的前缀。命中请求的新 slot
-        会被 ``load_into`` 整片覆盖，因此分配时跳过清零。
+        只在前向前覆盖新建槽，不能回拨运行中请求的状态；命中新槽由 ``load_into`` 整片覆盖，免清零。
         """
         pool = self.hybrid_state_pool
         if pool is None:
@@ -336,10 +333,7 @@ class ModelRunner:
             query_lengths.append(seqlen_q)
             key_lengths.append(seqlen_k)
             fresh = start == 0
-            # 分组键决定 attention 的读取语义：fresh 读原精度 K/V，cache-backed 读分页 cache，
-            # 而 cache-backed 且本步只有 1 个 query token 的行就是混批里的 decode 序列——它们
-            # 的形状满足 decode kernel 的入参约定，单独成组后可以避开 tiled paged prefill
-            # 「一个 CTA 串完整条 KV」的固定开销。
+            # fresh 读原精度 K/V，其余读分页缓存；单 query 的缓存行单独走 decode kernel。
             group_keys.append((fresh, not fresh and seqlen_q == 1))
             has_cached |= not fresh
             block_table_rows.append(seq.block_table)
@@ -710,13 +704,9 @@ class ModelRunner:
     def run_speculative(self, seqs: list[Sequence]) -> tuple[list[list[int]], list[list[int]]]:
         """执行一步 MTP 投机，返回每行的接受 token 与下一步的 draft。
 
-        1. 目标模型前向：批首验证行（1+k 个位置）逐位置写 GDN 状态槽，批尾 prefill 行照常；
-        2. 逐序列接受/拒绝，接受 n 个 token 的验证行把第 n-1 个位置的状态槽提升为已提交槽；
-        3. MTP 首遍复用本批 attention metadata，行 r 的输入是目标隐藏态 r 与其后一个 token，
-           写入 MTP 层 KV 并在「最后一个已提交位置」给出第 1 个 draft；
-        4. 其余 k-1 个 draft 以单 token decode 递推。
-
-        prefill 未完成的行没有接受 token，也没有 draft。
+        批首验证行逐位置写 GDN 槽，接受 n 个 token 后提交第 n-1 个槽；批尾 prefill 照常。
+        MTP 首遍用目标隐藏态及其后 token 补齐 KV，再从已提交末位递推 draft。
+        未完成 prefill 的行不产出 token 或 draft。
         """
         if self.mtp is None:
             raise RuntimeError("run_speculative 需要已加载的 MTP 层")

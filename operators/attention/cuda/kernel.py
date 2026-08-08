@@ -248,16 +248,12 @@ def paged_prefill_quantized_cuda(
 ) -> torch.Tensor:
     """融合 scale-only INT8/FP8 paged prefill 的 CUDA kernel。
 
-    直接按物理 block table 读 payload 与 FP32 缩放页，不物化 dense K/V，也不换 backend。
-    一个 CTA 负责一个 ``q_head`` 的 64 行 query tile：K/V tile 反量化进 shared memory 一次，
-    被 64 行共享，QK/PV 经 CuTe prefill 模板走 ``mma.m16n8k16``。反量化后的 K/V 先舍回模型
-    dtype 再进 MMA（tensor core 操作数精度，与 Triton 路径相同），因此与 FP32 累加的标量实现
-    不逐位一致。CTA 无论 query 多长都要扫完整 KV tile，混批里 ``q_len == 1`` 的行比专用
-    decode kernel 贵。causal mask 对 cached-prefix / chunked prefill 右对齐；extension 构建后
-    可被 CUDA graph 捕获。
+        block table -> payload + scale -> 反量化到共享内存 -> QK / softmax / PV
 
-    要求 ``head_dim`` ∈ {64, 128, 256}、页 ``block_size`` 为 ≥16 的 2 的幂、``q`` 行首 16 字节
-    对齐；不满足时报错而不回退。
+    每个 CTA 处理一个 q_head 的 64 行 Q，共享 K/V tile，不生成完整 dense KV。
+    K/V 先舍回模型 dtype 再做 MMA，不保证与 FP32 标量实现逐位相同。
+    q_len=1 仍使用整块计算；因果掩码右对齐，构建后支持 CUDA graph。
+    要求 head_dim 为 64/128/256，block_size 为 >=16 的 2 次幂，Q 行首 16 字节对齐；否则报错。
 
     Args:
         q: FP16/BF16 ``[total_q, q_heads, head_dim]``。
@@ -368,8 +364,8 @@ def paged_decode_quantized_cuda(
 ) -> torch.Tensor:
     """原生 CUDA 融合量化（INT8/FP8）paged decode（单核，无 split-K）。
 
-    冻结工作点之外显式报错，不静默降级或走近似档位：payload 为 signed INT8 或
-    E4M3FN、head_dim∈{128, 256}、block_size=16、num_q_heads 整除 num_kv_heads。
+    支持 INT8/E4M3FN、head_dim 为 128/256、block_size=16，Q 头数必须是 KV 头数的整数倍。
+    不满足这些条件时报错。
 
     Args:
         q: ``[batch, num_q_heads, head_dim]``，fp16/bf16，最后一维连续。

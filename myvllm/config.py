@@ -34,12 +34,9 @@ class Config:
     # Operator backend。
     operator_backend: str = "cutlass"
     attention_backend: str | None = None
-    # 量化 KV（INT8/FP8）下 prefill 的 attention 消费端。"native"：与 attention_backend 同一套
-    # kernel。"flash_attn"：新鲜 prefill 把原精度 K/V 交给 flash-attn；prefix 命中 / 分块 prefill
-    # 先把引用到的 8-bit 页反量化成模型 dtype 的 256-token 临时页，再走 flash-attn 分页 prefill。
-    # KV 写入、decode 与 cache 布局不变，仅支持 attention_backend='cuda'。
-    # "auto"：量化 KV + attention_backend='cuda' + block 与 256 可对齐 + 已装 flash-attn 时解析为
-    # "flash_attn"，否则为 "native"（原精度 KV 恒为 native）。
+    # 仅选择量化 KV 的 prefill 消费端，不改变写入、decode 或布局。
+    # native 沿用 attention 后端；flash_attn 直读新鲜 K/V，缓存页先反量化并按 256 token 对齐。
+    # auto 在量化 KV + cuda、页可对齐且已安装 flash-attn 时选它，否则选 native。
     quantized_prefill_backend: str = "auto"
     decode_qkv_preprocess_backend: str = "auto"
 
@@ -60,10 +57,7 @@ class Config:
     prefix_cache_eviction_policy: str = "lru"
     enable_prefix_cache: bool = True
 
-    # Hybrid prefix：GPU / Host GDN checkpoints。
-    # GPU 检查点池默认 73 槽：Qwen3.5 8-bit（INT8 / FP8 同字节数）检查点每槽 14,548,992 B，约 1 GiB。9B / RTX 5090 的 Mooncake
-    # Tool&Agent 回放中，73 槽单靠 GPU 只缺约 3% 可复用快照，CPU 层补齐后与 8 槽 + CPU 的复用相同；
-    # 再往上加槽只占显存、挤掉 KV。只开前缀缓存时才分配。
+    # GDN 前缀检查点：仅开启前缀缓存时分配；GPU 槽位与 KV 共用显存预算。
     hybrid_state_cache_slots: int = 73
     hybrid_state_cache_interval: int = 512
     hybrid_state_gpu_eviction_policy: str = "lru"
@@ -71,24 +65,16 @@ class Config:
     hybrid_state_host_staging_slots: int = 2
     hybrid_state_host_lookup: bool = True
     hybrid_state_host_sync_restore: bool = False
-    # 预填充中途检查点的取得方式。"step_end"：调度步停在检查点位置、取前向末态；
-    # "in_kernel"：GDN 分块算子在块起点旁路写出状态（8-bit 池就地量化），合法点不再截断调度步。
-    # None（auto）：Qwen3.5、开启前缀缓存且 max_num_batched_tokens >= 64 时解析为 "in_kernel"，
-    # 否则为 "step_end"。
+    # step_end 停步取末态；in_kernel 在 GDN 块起点导出，合法点不截断调度步。
+    # None：Qwen3.5 + 前缀缓存 + token 预算 >= 64 时选 in_kernel，否则选 step_end。
     hybrid_state_materialization: str | None = None
-    # GPU 检查点池与 host 层共用的递归状态格式。"fp8" / "int8"：E4M3FN / int8 负载 + 每（层，头，v）
-    # 一个 FP32 缩放因子，每份约 13.9 MiB（FP32 为 49.5 MiB），8 槽 FP32 的显存约可放 28 槽 8-bit；卷积状态与
-    # 活动池不变。8-bit 下前缀命中与不命中的输出可以不同；需要逐 token 一致时显式设 "fp32"。
-    # in_kernel 导出点由分块 kernel 旁路就地量化，与步末保存同一格式。与 8-bit 活动态同时使用时两者必须同格式。
-    # None（auto）：Qwen3.5 且开启前缀缓存时解析为 "fp8"（活动态显式为 "int8" 时跟随为 "int8"），
-    # 否则为 "fp32"。
+    # GPU / CPU 检查点共用格式，卷积状态不变；8-bit 递归状态按（层，头，v）存 FP32 scale。
+    # in_kernel 与步末保存同格式；8-bit 活动态与检查点必须同格式，FP32 转 8-bit 会引入量化误差。
+    # None：Qwen3.5 + 前缀缓存选 fp8（跟随显式 int8 活动态），否则选 fp32。
     hybrid_state_checkpoint_dtype: str | None = None
-    # GDN 活动递归状态（每条运行中序列一份，decode 每步整份读写）的存储格式。"fp32"：原样。
-    # "fp8" / "int8"：与同格式检查点同一字段表与量化公式（每（层，头，v）列沿 K 取 absmax），
-    # decode core 每步反量化 → 更新 → 重新量化写回，读写字节约为 FP32 的 1/4；卷积状态不变。与同格式检查点
-    # 同时使用时保存 / 恢复都是逐字段拷贝，前缀命中与不命中的状态逐位一致；不能与另一种 8-bit 检查点混用。
-    # 8-bit 格式仅 Qwen3.5。None（auto）：Qwen3.5 解析为 "fp8"（检查点显式为 "int8" 时跟随为 "int8"），
-    # 否则为 "fp32"。
+    # 递归状态支持 fp32 / fp8 / int8，卷积状态不变；8-bit 仅支持 Qwen3.5。
+    # decode 每步反量化、更新、按（层，头，v）沿 K 取 absmax 重量化；同格式快照逐字段拷贝。
+    # None：Qwen3.5 选 fp8（跟随显式 int8 检查点），否则选 fp32。
     hybrid_state_active_dtype: str | None = None
 
     # Preemption recovery / hybrid swap。
@@ -97,9 +83,12 @@ class Config:
     # hybrid_swap_host_bytes 决定、lease 不会先于页耗尽；显式整数供对照与回归。
     hybrid_swap_max_checkpoints: int | None = None
     hybrid_swap_overflow: str = "recompute"
-    # 抢占水位（两种恢复方式都生效）：准入与换回要给每个活动请求留出再长一块的余量（高水位），
+    # 抢占水位（两种恢复方式都生效）：默认准入与换回给每个活动请求留出再长一块的余量（高水位），
     # hybrid_swap 下按下一步的确定需求提前一步换出（低水位）。False 时与旧行为逐位一致，供对照。
     preemption_watermark: bool = True
+    # 仅 hybrid_swap 换回的增长预留视野；None 保持一整块，显式 0..block_size 用于受控对照。
+    # 不改变新请求准入或主动换出；0 仍预留本步欠的尾页，不保证恢复后免于再次抢占。
+    hybrid_swap_restore_headroom_tokens: int | None = None
     hybrid_swap_chunk_bytes: int = 16 * 2**20
     hybrid_swap_host_bytes: int | None = None
 

@@ -1,12 +1,7 @@
-"""从 Qwen3.5 base checkpoint 只抽取 ``mtp.*`` 张量，生成独立的 BF16 MTP 产物。
+"""从 Qwen3.5 base 按 HTTP Range 抽取 mtp.*，避免下载完整模型。
 
-自量化的 compressed-tensors 产物不含 MTP 层（recipe ignore ``mtp.*``，transformers 的
-Qwen3.5 类加载时也丢弃它），而完整 base 有几十 GB。这里按 safetensors 表头记录的字节区间
-发 HTTP Range 请求，只下载 ``mtp.*``（27B 约 1.7 GB），原样写回一个 ``mtp.safetensors``，
-不做任何数值转换；产物附 ``artifact_manifest.json``，记录来源仓库与 revision。
-
-``HF_ENDPOINT`` 与 ``HF_TOKEN`` 按 huggingface_hub 的约定读取，镜像站（如 AutoDL 常用的
-hf-mirror）也可用。
+张量不作数值转换，写入 mtp.safetensors；manifest 记录来源仓库与 revision。
+HF_ENDPOINT / HF_TOKEN 遵循 huggingface_hub 约定，支持镜像。
 """
 
 from __future__ import annotations

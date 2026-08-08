@@ -36,8 +36,7 @@ def fp8_quant_per_token_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.
     scale = torch.where(absmax == 0, torch.ones_like(absmax), absmax / _FP8_MAX)
 
     scaled = x_f32 / scale[..., None]
-    # ±Inf 显式饱和到 ±448：FP8 E4M3 没有 inf 编码，不依赖除法在 scale=Inf 时
-    # 自然产生的 inf/inf=NaN，而是直接给出该输入在网格里唯一合理的值。
+    # E4M3 无 Inf 编码；显式饱和到 +/-448，避免 inf/inf 产生 NaN。
     scaled = torch.where(x_f32 == float("inf"), torch.full_like(scaled, _FP8_MAX), scaled)
     scaled = torch.where(x_f32 == float("-inf"), torch.full_like(scaled, -_FP8_MAX), scaled)
     clamped = scaled.clamp(-_FP8_MAX, _FP8_MAX)

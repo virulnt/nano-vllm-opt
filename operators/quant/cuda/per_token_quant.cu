@@ -1,9 +1,11 @@
-// 原生 CUDA 的 per-token INT8/FP8 activation quantization。
+// 每 token 的 INT8/FP8 激活量化，一个 CTA 处理一行。
 //
-// 一个 CTA 映射一行 [..., K]：先按 vectorized/scalar 映射求 FP32 absmax，再用
-// QuantPolicy 写第二遍 payload。policy 只控制 scale 与 conversion，block 归约来自公共
-// block_reduce.cuh；thread count、对齐和 stride 契约保持 standalone kernel 本地定义。
-// 非 CUDA FP16/BF16、非连续末维或低秩输入由入口显式拒绝，不提供 backend fallback。
+//   FP16/BF16 行 -> FP32 absmax -> scale
+//         |                         |
+//         +---- 缓存 / 回读 ---------+-> 量化 payload
+//
+// QuantPolicy 定义量化规则，block_reduce.cuh 完成归约。
+// 输入须为 CUDA FP16/BF16 且末维连续；其它输入报错。
 
 #include "reduce.cuh"
 

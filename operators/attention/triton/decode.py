@@ -1,7 +1,11 @@
-"""dense 与 paged KV 的单核 Triton decode attention：grid 为 ``(batch, num_q_heads)``，每个 program
-处理一个 ``(batch, q_head)``，以 online softmax 迭代 KV 块。paged 版的 BLOCK_N 整除 BLOCK_SIZE 且按
-BLOCK_N 步进，每个 tile 落在同一物理块，一次标量查表即可，K/V 加载仍是合并访存。
-本模块不做 split-K；量化 split-K decode 由专用模块实现。"""
+"""dense / paged KV 的单核 Triton decode，不做 split-K。
+
+    Q + KV 块 -> QK -> online softmax -> 累加 V -> 输出
+              <--------- 逐块循环 ---------
+
+一个 program 处理 (batch, q_head)。分页时 BLOCK_N 整除 BLOCK_SIZE，tile 不跨物理页。
+量化 split-K 见 paged_decode_quantized_splitk.py。
+"""
 import torch
 import triton
 import triton.language as tl

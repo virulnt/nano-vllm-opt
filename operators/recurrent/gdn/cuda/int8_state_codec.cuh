@@ -1,23 +1,15 @@
 #pragma once
 
-// GDN INT8 递归状态的 XU-free 编解码：decode core 每步「反量化 → 更新 → 重新量化」的元素级路径。
+// GDN INT8 状态编解码，避免逐元素整数转换与除法慢路径。
 //
-// 数值契约与 KVInt8Policy / checkpoint_dequantize_state 完全相同（逐位一致），只换指令选择：
-//   反量化 float(q)            I2F            -> PRMT 把 u8 放进 2^23 的尾数，再减 (2^23 + 128)
-//   列 absmax + 非有限判定     FSETP+FMNMX+FSEL -> max.NaN（NaN/Inf 原样传播，归约后 !isfinite 即 invalid）
-//   floor(__fdiv_rn(v, s)+0.5) MUFU+FCHK+slowpath+FRND+F2I
-//                              -> 列倒数提出循环 + __fdiv_rn 快路径的两步 FFMA 修正 + FADD.RM magic floor
-// sm_120 上 MUFU 与 I2F/F2I/FRND 同为 16 ops/clk/SM（FFMA 的 1/8），原实现每个元素 4 条；FCHK 的
-// slowpath 调用还让 invalid 选择编成两层分支。
+//   int8 x4 -> 字节重排 + 浮点偏置 -> float4
+//   value / scale -> 列倒数 + 两步 FFMA 修正 -> floor(x + 0.5) -> int8 x4
 //
-// 逐位一致的前提（decode core 由构造保证）：
-//   - scale 来自 KVInt8Policy::scale(column_absmax, qmax, scale_min, false)，scale_min 为正规数；
-//   - 被量化的值 |value| <= column_absmax，故 |value / scale| <= qmax * (1 + 2^-23)；
-//   - qmax <= 127，钳位后的 t 落在 magic floor 的精确区间内。
-// 在此域内，|商| >= 2^-25 时所有中间量都是正规数，两步 FFMA 修正给出与 div.rn 相同的正确舍入商；
-// |商| < 2^-25 时快路径不保证正确舍入，但两边 floor(商 + 0.5) 都是 0。域外（例如 |value| 远大于
-// column_absmax）不保证一致，调用方不得这样使用。逐位一致已对全部 2^32 个 FP32 位型
-// 穷举验证。
+// 保持 KVInt8Policy 的量化规则，调用方必须保证：
+//   scale = KVInt8Policy::scale(column_absmax, qmax, scale_min, false)，scale_min 为正规数；
+//   |value| <= column_absmax，qmax <= 127。
+// |商| >= 2^-25 时修正结果与 div.rn 相同；更小时商可能不同，但量化均为 0。
+// 不适用于超出上述范围的任意除法。max_nan 保留 NaN/Inf，供调用方判定无效列。
 
 #include <cuda_runtime.h>
 

@@ -1,12 +1,7 @@
-"""Qwen3.5 自带的 MTP（multi-token prediction）draft 层。
+"""Qwen3.5 MTP draft 层，对应 HF 的 mtp.* 权重。
 
-结构与 HF ``mtp.*`` 张量一一对应：``pre_fc_norm_embedding(embed(token_{p+1}))`` 与
-``pre_fc_norm_hidden(hidden_p)`` 拼接后经 ``fc`` 降回 hidden，走一层与主模型同构的
-full-attention decoder layer，再经 ``norm`` 得到预测 ``token_{p+2}`` 的隐藏态。
-``embed_tokens`` 与 ``lm_head`` 复用目标模型的同一份权重，不在本模块注册参数。
-
-MTP 权重是独立的 BF16 产物（见 ``myvllm/quant/mtp_artifact.py``），主模型即便是 FP8
-W8A8，MTP 层也按浮点构造：构造期间把进程级量化模式临时置空。
+归一化的 hidden_p 与 embed(token_(p+1)) 拼接，经 fc、全注意力层和 norm 预测 token_(p+2)。
+embedding / lm_head 共享目标模型权重，不重复注册；MTP 独立加载 BF16，构造时临时禁用量化。
 """
 
 from __future__ import annotations

@@ -137,11 +137,64 @@ def _servegen_plan(cfg: Mapping[str, Any], seed: int, *, duration_s: float, para
     return planned, stats
 
 
+def _rollout_plan(cfg: Mapping[str, Any]):
+    """构建有界 rollout；replay 按提交顺序映射冻结长度。
+
+    缺省全部在 t=0 提交；给出 `rollout_group_interarrival_s` 时每题的 rollout 作为一组同刻提交，
+    组间按 cell seed 错开（与编排侧算测量窗口用同一个 `group_arrivals`）。
+    本地 workload helper 延迟导入，不让可选数据准备依赖影响其它 serving 路径。
+    未知阶段、数据指纹或冻结长度不匹配时显式拒绝。
+    """
+    stage = cfg["rollout_stage"]
+    if stage not in ("natural", "replay"):
+        raise ValueError(f"rollout_stage 只能是 natural 或 replay，实际 {stage!r}")
+
+    from benchmark.rollout_workload import file_sha256, group_arrivals, sequences
+    from benchmark.serving_runner import PlannedRequest
+    from myvllm import SamplingParams
+
+    if file_sha256(cfg["rollout_file"]) != cfg["rollout_sha256"]:
+        raise ValueError(f"rollout 负载指纹不符：{cfg['rollout_file']}")
+    workload = json.loads(Path(cfg["rollout_file"]).read_text(encoding="utf-8"))
+    expanded = sequences(workload)
+    cap = workload["max_new_tokens"]
+    if not expanded or type(cap) is not int or cap < 1:
+        raise ValueError("rollout 负载为空或 max_new_tokens 非正整数")
+    lengths = [cap] * len(expanded)
+    if stage == "replay":
+        if file_sha256(cfg["rollout_lengths_file"]) != cfg["rollout_lengths_sha256"]:
+            raise ValueError(f"rollout 冻结长度指纹不符：{cfg['rollout_lengths_file']}")
+        frozen = json.loads(Path(cfg["rollout_lengths_file"]).read_text(encoding="utf-8"))
+        lengths = frozen["lengths"]
+        if (frozen["workload_sha256"] != cfg["rollout_sha256"]
+                or len(lengths) != len(expanded)
+                or any(type(n) is not int or not 1 <= n <= cap for n in lengths)):
+            raise ValueError("冻结长度与 rollout 负载不匹配或长度超出上限")
+    per_group = int(workload["rollouts_per_prompt"])
+    interarrival = cfg.get("rollout_group_interarrival_s")
+    arrivals = ([0.0] * len(workload["prompts"]) if interarrival is None
+                else group_arrivals(len(workload["prompts"]), interarrival, int(cfg["seed"])))
+    planned = [
+        PlannedRequest(
+            request_id=index, planned_arrival_s=arrivals[index // per_group], prompt=list(token_ids),
+            sampling_params=SamplingParams(
+                temperature=float(workload["temperature"]), ignore_eos=stage == "replay",
+                max_tokens=lengths[index]),
+        )
+        for index, (_prompt_index, token_ids) in enumerate(expanded)
+    ]
+    stats = {"algorithm": workload["algorithm"], "stage": stage,
+             "sequences": len(planned), "prompts": len(workload["prompts"])}
+    if interarrival is not None:
+        stats.update(group_interarrival_s=float(interarrival), group_arrivals_s=arrivals)
+    return planned, stats
+
+
 def op_serving_cell(req) -> dict:
     """子进程：建一份 LLM，跑一次连续 warmup→measurement→drain 会话，返回单 cell。"""
     cfg = req.config
     traffic_pattern = cfg.get("traffic_pattern", "unique")
-    if traffic_pattern not in ("unique", "revisit", "mooncake", "servegen"):
+    if traffic_pattern not in ("unique", "revisit", "mooncake", "servegen", "rollout"):
         raise ValueError(f"不支持 traffic_pattern={traffic_pattern!r}")
 
     import torch
@@ -291,6 +344,8 @@ def op_serving_cell(req) -> dict:
             for index, request in enumerate(trace_requests)
         ]
         oracle_reuse = engine_oracle_tokens([item.prompt for item in planned], llm.config.kvcache_block_size)
+    elif traffic_pattern == "rollout":
+        planned, trace_stats = _rollout_plan(cfg)
     elif traffic_pattern == "servegen":
         planned, trace_stats = _servegen_plan(
             cfg, seed, duration_s=float(cfg["warmup_duration_s"]) + float(cfg["measurement_duration_s"]),
@@ -378,6 +433,7 @@ def op_serving_cell(req) -> dict:
                            if os.environ.get("NVO_PROGRESS_PATH") else None),
                 time_limit_s=(float(cfg["session_time_limit_s"])
                               if cfg.get("session_time_limit_s") is not None else None),
+                collect_diagnostics=bool(cfg.get("collect_diagnostics", False)),
             )
         torch.cuda.synchronize()
         host_traffic_after = None if host_index is None else asdict(host_index.stats)
@@ -438,6 +494,8 @@ def op_serving_cell(req) -> dict:
             "session_prefill_tokens": trace.total_prefill_tokens,
             "prefill_accounting_mismatches": trace.prefill_accounting_mismatches,
             "discarded_prefill_steps": trace.discarded_prefill_steps,
+            # 仅 `collect_diagnostics` 打开时非 None：逐步 host 开销、GC、进度写盘与抢占恢复观测。
+            "diagnostics": trace.diagnostics,
             "num_planned_requests": trace.num_planned,
             "measurement_start_s": measurement_start_s,
             "measurement_end_s": measurement_end_s,

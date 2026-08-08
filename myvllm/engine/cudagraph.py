@@ -1,4 +1,4 @@
-"""CUDA graph capture/replay 与 persistent decode metadata 管理。"""
+"""CUDA graph 捕获、回放与持久 decode 元数据管理。"""
 
 from __future__ import annotations
 

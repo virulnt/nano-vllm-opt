@@ -399,15 +399,11 @@ class Score {
 
     __device__ __forceinline__ ElementAccum &operator()(int n, int idx) { return score_(n, idx); }
 
-    // is_causal=true 时，掩盖 col > row 或 col >= seqlen_k 的位置。
-    // is_causal=false 时，仅掩盖 col >= seqlen_k 的位置。
-    // causal_offset = actual_seqlen_k - actual_seqlen_q，即这条序列已缓存的 KV 长度。
-    //
-    // 上游把因果掩码写成 `col > row`（左上对齐），只有 seqlen_q == seqlen_k 时才对。
-    // nano-vLLM 的 paged prefill 是 chunked / prefix-hit 场景：本轮只送新 token 作为
-    // query，K/V 却是 cached+new 的全量，query 局部行 i 的真实位置是 causal_offset + i。
-    // 不加这个偏移会把本该可见的 cached 前缀全部掩掉，输出与 Triton backend 和
-    // flash_attn 的语义都对不上。
+    // 因果掩码右对齐，query i 的位置为 causal_offset + i。
+    //   KV: [cached prefix | new tokens]
+    //   Q:                 [new tokens]
+    // causal_offset = actual_seqlen_k - actual_seqlen_q；不加偏移会误屏蔽缓存前缀。
+    // 非 causal 仅屏蔽 col >= seqlen_k。
     __device__ void set_mask(int row_offset, int col_offset, int seqlen_k, bool is_causal, int causal_offset) {
         const int warp_idx = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
@@ -471,13 +467,9 @@ class Softmax {
         auto new_row_max = cute::make_tensor<ElementAccum>(RowMaxTensorLayout{});
         score.compute_row_max(new_row_max);
 
-        // 阶段 2: 对已有累加状态计算重标定系数.
-        // 两处 -inf 需要单独处理, 否则 (-inf) - (-inf) 会产生 NaN:
-        //   - row_max_ 仍是 -inf 表示此前没有任何未被 mask 的列, expsum_ 与 rmem_ 都是 0,
-        //     重标定系数取 0 (即 exp(-inf - finite)) 既数学正确又不会放大出 inf;
-        //   - new_max 仍是 -inf 表示整行至今全被 mask (causal 下 kBlockN < kBlockM 时,
-        //     同一 M block 靠前的 warp 会遇到整块位于对角线右侧的 N tile),
-        //     指数化基准取 0, 使该行所有 exp2f 结果保持 0.
+        // 阶段 2: 重标定已有累加值，单独处理全 mask 行，避免 -Inf - (-Inf) 产生 NaN。
+        // 旧 max 为 -Inf：旧累加值为 0，重标定系数取 0。
+        // 新 max 仍为 -Inf：指数基准取 0，使所有被 mask 的 score 指数化后仍为 0。
         constexpr ElementAccum kNegInf = -cuda::std::numeric_limits<ElementAccum>::infinity();
         ElementAccum max_scaled[2];
 #pragma unroll

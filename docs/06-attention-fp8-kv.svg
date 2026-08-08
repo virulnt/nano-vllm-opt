@@ -214,8 +214,8 @@
 <text x="960.00" y="1139.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">的入参要求，就不必付 tiled paged prefill「一个 CTA 串完整条 KV」的固定开销。整批仍是</text>
 <text x="960.00" y="1157.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">一次 model forward，只有 attention metadata 分段（例子见图 02）。</text>
 <text x="960.00" y="1202.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">backend / dtype / block 必须成套选（preflight 校验）</text>
-<text x="960.00" y="1227.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">原精度 KV ↔ flash_attn ↔ block 为 256 的倍数</text>
-<text x="960.00" y="1245.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FP8 KV ↔ cuda（默认）或 triton ↔ block = 16（decode kernel 把页长写死为 16）</text>
+<text x="960.00" y="1227.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">原精度 KV：flash_attn，block 为 256 的倍数</text>
+<text x="960.00" y="1245.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FP8 KV：cuda 或 triton；图中 CUDA decode 只支持 block=16</text>
 <text x="960.00" y="1279.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="start">显式 native 用量化分页 prefill；auto 缺 flash-attn 等条件时解析为 native。</text>
 <rect x="48.00" y="1330.00" width="860.00" height="580.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="1361.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">D  /  paged_decode_quantized：1 CTA = (序列, q_head[, split])，一步吃一整页</text>

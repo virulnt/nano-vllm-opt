@@ -1,9 +1,14 @@
-// INT8/FP8 scale-only paged decode 的原生 CUDA 融合实现，独立于上游 CuTe decode 模板。
-// grid=(batch,q_head)；kLanesPerToken=8 个 lane 一组算一个 token，一个 CTA 一步吃掉一整页，
-// 每 lane 一条 LDG.E.128 取 16 字节 payload，QK 归约只在组内做 3 步 XOR-shuffle。
-// INT8/FP8 仅在 payload widening 分化，分页寻址、scale folding 与 online softmax 共用。
-// 只支持 FP16/BF16 Q、D∈{128,256}、page=16 与 num_q_heads 整除 num_kv_heads 的 GQA；
-// 其他组合必须由入口显式拒绝。
+// INT8/FP8 分页 decode，独立于 CuTe 原精度实现。
+//
+//   block table -> 一页 16 token -> QK * K_scale -> online softmax
+//                         |                            |
+//                  每 token 8 lane              P * V_scale -> 累加 V
+//                  每次各读 16 字节
+//
+// 两个 scale 都按 token 应用；不能把 V_scale 移到跨 token 累加之后。
+//
+// grid=(batch, q_head)，QK 在 8 lane 内归约。INT8/FP8 仅 payload 转换不同。
+// 支持 FP16/BF16 Q、D=128/256、page=16；Q 头数必须是 KV 头数的整数倍。
 
 #include "paged_decode_quantized.cuh"
 

@@ -22,8 +22,7 @@ constexpr int kWarpSize = 32;
 /// \param a_scale 该行（token）的激活 scale。
 /// \param b_scale 该列（输出通道）的权重 scale。
 ///
-/// 乘法顺序固定为 `acc * a_scale * b_scale`，与 PyTorch oracle 一致。改成
-/// `acc * (a_scale * b_scale)` 会在最后一位上产生差异，让四方对拍出现无谓的噪声。
+/// 固定顺序为 `(acc * a_scale) * b_scale`；先乘两侧 scale 会改变舍入。
 template <typename scalar_t>
 __device__ __forceinline__ scalar_t dequantize(int32_t acc, float a_scale, float b_scale) {
     return static_cast<scalar_t>(static_cast<float>(acc) * a_scale * b_scale);

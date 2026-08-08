@@ -152,18 +152,10 @@ void run_int8_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a
                 "operators.gemm.int8.cutlass: run 失败, status=", cutlass::cutlassGetStatusString(status));
 }
 
-// tile 分档。四组配置都是同一 EVT kernel 的不同模板实例，数值口径完全一致
-// （int32 累加精确、与顺序无关），不是精度或语义不同的路径。
-//
-// 分档解决的是小 M 下 CTA 数不足：wide 的 BN=128 让 N=2560 的层只发 20 个 CTA，远少于
-// SM 数。小 M 档把 BN 降到 64 使 CTA 翻倍，并用 5 级流水提高单 CTA 的访存并行度。
-//
-// 自动分档只保留 m64（M<=128）与 wide 两档，阈值来自 RTX 4070 SUPER（sm_89）冷 L2
-// 微基准（本地 data/gemm_backend_cold_tiles.json，未入库）；m16 / m32 与 m64 差距在 5%
-// 以内，只作为显式 tile id 保留，供 benchmark 复现与 tile 间逐位等价回归。换硬件或换形状族
-// 需要重测。
-// split-K 不在候选内：Sm80 EVT 同时拒绝 SplitKParallel 与 SplitKSerial
-// （见 cutlass/gemm/kernel/gemm_universal_with_visitor.h 的两条 assert）。
+// 小 M 用较窄 BN 增加 CTA 数；各 tile 共用 INT32 累加和 EVT 缩放。
+// 自动选择 m64 / wide，m16 / m32 仅供显式选择。
+// 阈值来源：RTX 4070 SUPER 冷 L2 测量，本地 data/gemm_backend_cold_tiles.json；换硬件需重测。
+// 不用 split-K：Sm80 EVT 拒绝 SplitKParallel / SplitKSerial，见 gemm_universal_with_visitor.h。
 struct TileEntry {
     const char *id;
     int max_m;  // 含；wide 用 INT_MAX 兜底
