@@ -17,7 +17,7 @@ tags: [architecture, inference, w8a8, kv-cache]
 |---|---|---|
 | 调度和前缀复用 | `Scheduler`、`BlockManager`、`Sequence` 负责本仓库的接线、INT8 适配和驱逐协同 | 前缀链式哈希、引用计数、空闲队列来自 nano-vLLM 的既有设计；不是本项目原创 |
 | W8A8 | compressed-tensors `int-quantized` 与 `float-quantized` 分别匹配正式 `w8a8_int8`、`w8a8_fp8`；`config_groups` 语义与存储格式必须一致，见 [W8A8 工件与执行](../quantization/w8a8.md) | `rtn.py`、`smoothquant.py` 和在线 `int8` 不能替代该生产血缘；FP8_BLOCK 被明确拒绝 |
-| 注意力/融合量化 | 默认引擎走 Triton；`attention_backend="cuda"` 显式选择原生 CUDA。producer 融合量化由 `operators.fused_quant.triton` 提供 | 后端注册表只声明角色，不自动择优；PyTorch 多数入口是 oracle，CUDA study 入口不会自动接入引擎 |
+| 注意力/融合量化 | `Config.operator_backend` 默认 `"cutlass"`，在配置期将 attention 与 producer 子后端解析为 CUDA；`"triton"` 明确保留 Triton 路径，`attention_backend="cuda"` 也可直接指定原生 CUDA | 算子包不自动择优；PyTorch 多数入口是 oracle。已解析目标 backend 不可用必须报错，不能在运行期退回 |
 | 8-bit KV | INT8 使用 signed `torch.int8`、FP8 使用 `torch.float8_e4m3fn`；两者都将逐 token、逐 KV head 的 FP32 scale 与 payload 分页同槽绑定；Triton 与显式 CUDA consumer 都直接融合读取 | 旧 asymmetric `uint8 + [scale,zero]` 仅是冻结对照；8-bit KV 不支持 FlashAttention；CUDA 正确性证据不能外推性能 |
 | W4A16 | `myvllm.layers.linear` 直接调用项目内 `myvllm.layers.w4a16_triton.w4a16_gemm`，GPTQ packed 权重当前仅支持 TP=1 | Marlin 已删除；不存在 `w4a16_backend` 配置、`marlin` extra 或 `operators/w4a16/` 多后端族 |
 | PD 与投机 | N-gram 在 scheduler 侧提案；EAGLE-3 由 scheduler 预留槽位并在 worker 侧维护 draft KV、生成提案；PD 是双 worker 原型 | EAGLE-3 尚无接受长度、W8A8/INT8 KV 组合或端到端性能结论；PD 不共享主引擎的 prefix cache/BlockManager |

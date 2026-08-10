@@ -21,3 +21,12 @@ paths:
   opmath、程序映射和 mask 的中性值，并在 kernel 体内仅为 load / transform / reduce / store 等
   真实边界保留短标题。`tl.constexpr` 必须说明对齐与取值约束。
 - autotune config 注释只说明 shape/硬件约束，不把未验证的性能结论写进代码。
+
+## 数值缺陷排查
+
+先按 `superpowers:systematic-debugging` 的四阶段走；以下是本仓库特有的补充。
+
+- 缩小复现输入：最小 shape、最小数据集、单线程、关掉编译优化；随机用例固定 seed。
+- 用 `compute-sanitizer` 查越界与竞态，用 profiler 定位热点，不靠猜。
+- 不通过放宽断言、加 try/except 或调大 tolerance 掩盖数值问题；误差门限必须写出来源。
+- 回归测试先在修复前的代码上跑一次、确认它真的失败，再验证修复后通过。

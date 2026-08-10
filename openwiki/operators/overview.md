@@ -1,7 +1,7 @@
 ---
 type: 算子架构
 title: 算子抽象、后端实现与生产接线
-description: 说明 operators/ 的算子族边界、PyTorch/Triton/CUDA/CUTLASS/CuTe 平级显式后端、独立对拍框架，以及注意力、量化、INT8/FP8 GEMM 与 KV Cache 的张量和失败契约。
+description: 说明 operators/ 的算子族边界、由 Config 显式解析的 PyTorch/Triton/CUDA/CUTLASS/CuTe 后端、独立对拍框架，以及注意力、量化、INT8/FP8 GEMM 与 KV Cache 的张量和失败契约。
 tags: [operators, triton, cuda, attention, gemm, quantization]
 openwiki:
   roles: [architecture, integration]
@@ -20,7 +20,7 @@ openwiki:
 ## 三层结构：契约、后端、kernel
 
 1. **算子族契约**：每个族的 `__init__.py` 记录共同 dtype、shape、layout 和后端能力，并以 PEP 562 惰性暴露后端子包。当前源码**没有**集中式 `operators/_registry.py`、`OperatorSpec`、`SPEC` 或自动注册发现机制；包级 docstring、具体导出、独立测试和真实 consumer 共同构成可核验边界。
-2. **后端包**：`pytorch/`、`triton/`、`cuda/` 以及部分 GEMM 的 `cutlass/`、`cute/` 是平级实现。PyTorch 通常担当独立数学 oracle；Triton 是主要生产实现；CUDA 只有在调用方或 `Config` 明确选择时可达。目录存在不等于已被引擎消费，也不表示性能优先级。
+2. **后端包**：`pytorch/`、`triton/`、`cuda/` 以及部分 GEMM 的 `cutlass/`、`cute/` 是平级实现。PyTorch 通常担当独立数学 oracle；Triton、CUDA 与 CUTLASS 是否成为生产路径由 `Config` 的显式字段及其配置期默认解析决定。目录存在不等于已被引擎消费，也不单独表示性能优先级。
 3. **具体 kernel**：后端包中的 `kernel.py`、Triton JIT 函数和 `csrc`/`.cu` 文件拥有 launch、tile、对齐与硬件约束。CUDA extension 延迟到首次调用才构建；仅导入算子族不应触发 nvcc。
 
 `operators/_harness.py` 的 `Case`、`Report`、`time_op()` 为算子本地 `test.py` 和其中的计时报告提供薄框架。默认存在跳过项时返回非零，只有显式 `--allow-skip` 才允许跳过后成功，避免缺 GPU 或缺 extension 被误报为通过。该框架证明算子实现间的数值关系；`tests/` 仍负责证明 [引擎执行路径](../architecture/engine.md)确实调用目标后端。
@@ -29,14 +29,14 @@ openwiki:
 
 | 算子族 | 共同契约 | 引擎生产接线 | 对照与边界 |
 |---|---|---|---|
-| `mini_flash_attention` | `q:[T,Hq,D]`；分页 KV `[B,S,Hkv,D]`；`block_tables` 与长度张量为 `int32` | 默认 Triton；`attention_backend="cuda"` 显式走 CUDA；FlashAttention 仅 FP16/BF16 对照 | PyTorch 是 oracle；CUDA 的量化 prefill/FP8 路径定位为正确性优先 |
-| `fused_quant` | FP16/BF16 producer 或已物化激活 → A8 payload + 逐 token FP32 scale；全零行 scale 为 1 | INT8/FP8 的 Triton 逐 token、RMSNorm 融合、SwiGLU 融合 | CUDA 是显式对拍实现，不因 Triton 不可用而接管 |
-| `gemm` | `a:int8[M,K]`、`b:int8[N,K]`，逐行/逐输出通道 FP32 scale，INT32 累加 | `operators.gemm.triton.int8_gemm` | PyTorch oracle；CUDA 为单一 `__dp4a` block-tiling kernel，host 按 M 选 tile；CUTLASS/CuTe 仍须直接选择，CUTLASS 对 K 有对齐约束 |
-| `quant_fp8` | `a/b:float8_e4m3fn`，布局为 `[M,K]` 与 `[N,K]`；scale 分别 `[M]`、`[N]` FP32，FP32 累加 | `torch._scaled_mm` 或 Triton 尾声，由 `w8a8_fp8_gemm_backend` 明确选择 | CUDA/CUTLASS/CuTe 不参加引擎 `auto_probe` |
+| `mini_flash_attention` | `q:[T,Hq,D]`；分页 KV `[B,S,Hkv,D]`；`block_tables` 与长度张量为 `int32` | `operator_backend="cutlass"` 默认在配置期解析为 CUDA；`"triton"` 或显式 `attention_backend` 决定替代路径；FlashAttention 仅 FP16/BF16 对照 | PyTorch 是 oracle；CUDA 的量化 prefill/FP8 路径定位为正确性优先 |
+| `fused_quant` | FP16/BF16 producer 或已物化激活 → A8 payload + 逐 token FP32 scale；全零行 scale 为 1 | `operator_backend="cutlass"` 默认解析为 CUDA；显式 producer 字段或 `"triton"` 选择对应实现 | CUDA 不因 Triton 失败而接管；路径由配置预先固定 |
+| `gemm` | `a:int8[M,K]`、`b:int8[N,K]`，逐行/逐输出通道 FP32 scale，INT32 累加 | `w8a8_int8_gemm_backend` 明确选择 Triton、CUDA 或 CUTLASS；默认 `operator_backend="cutlass"` 解析为 CUTLASS | PyTorch oracle；CUDA 为单一 `__dp4a` block-tiling kernel，host 按 M 选 tile；CuTe 未接入该引擎选择面 |
+| `quant_fp8` | `a/b:float8_e4m3fn`，布局为 `[M,K]` 与 `[N,K]`；scale 分别 `[M]`、`[N]` FP32，FP32 累加 | `w8a8_fp8_gemm_backend` 明确选择；默认 `operator_backend="cutlass"` 解析为 CUTLASS | `auto_probe` 只测 `scaled_mm` 与 Triton 尾声；CUDA/CUTLASS/CuTe 不参加探测，CuTe 未接入引擎选择面 |
 | `kv_cache` | 单层 payload `[B,S,Hkv,D]`；scale `[B,S,Hkv] float32`；同槽、同生命周期 | Triton 或显式 CUDA 写入；attention consumer 在 `mini_flash_attention` | materialize/dequant 是评测入口，不是生产 attention |
 | W4A16 | `qweight:int32[K/8,N]`、`scales:[K/group_size,N]`、FP16/BF16 激活，固定零点 8 | `LinearBase` 直接调用 `myvllm.layers.w4a16_triton.w4a16_gemm` | 唯一 Triton 实现，packed 权重断言 TP=1；无 Marlin、无后端字段 |
 
-PyTorch、Triton、CUDA 是平级的**显式实现选择**，没有“目标实现失败后换另一个”的分派。算子族本身也不提供自动择优 wrapper；实际生产选择由 `build_kv_backend()`、`resolve_linear_backend()` 或直接 import 决定。
+PyTorch、Triton、CUDA、CUTLASS 与 CuTe 在算子层均是平级的**显式实现**；没有在目标实现失败后改走另一个实现的分派。算子族本身不提供自动择优 wrapper。生产选择先由 `Config._resolve_operator_backend()` 在配置期把 `operator_backend`（默认 `"cutlass"`）解析为具体子字段，再由 `build_kv_backend()`、`resolve_linear_backend()` 或固定 direct import 消费：`operator_backend="triton"` 保持 Triton 复现路径；`"cuda"` 和 `"cutlass"` 当前都把 attention/producer 解析为 CUDA、W8A8 GEMM 解析为 CUTLASS。显式传入子字段优先；解析结果写入日志。配置期的声明式默认值不是运行期 fallback，已解析 backend 的 extension、形状或 dtype 不可用仍必须报错。
 
 ## 注意力与分页 KV 执行图
 
@@ -44,7 +44,7 @@ PyTorch、Triton、CUDA 是平级的**显式实现选择**，没有“目标实�
 flowchart TD
     Config["Config 的 KV dtype 与 attention backend"] --> Build["build_kv_backend"]
     Build --> Fresh{"fresh prefill"}
-    Fresh -->|是| Varlen["原精度 K 和 V 进入 Triton varlen"]
+    Fresh -->|是| Varlen["原精度 K 和 V 进入已选 Triton 或 CUDA varlen"]
     Fresh -->|否且 Triton| TConsumer["Triton 分页量化 consumer"]
     Fresh -->|否且 CUDA| CConsumer["CUDA 分页量化 consumer"]
     Build --> Store{"写入后端"}
@@ -56,7 +56,7 @@ flowchart TD
     Cache --> CConsumer
 ```
 
-图示体现格式和消费端是正交的显式字段。fresh prefill 使用本轮原精度 K/V 并固定走 Triton varlen，这是执行图的语义分支，不是 CUDA 失败后的回落；prefix/chunked paged prefill 与 decode 才读取量化页。
+图示体现格式和消费端是正交的显式字段。fresh prefill 使用本轮原精度 K/V，并按已解析的 `attention_backend` 调用 Triton 或 CUDA varlen；这是执行图的语义分支，不是任一后端失败后的回落。prefix/chunked paged prefill 与 decode 才读取量化页。
 
 `attention_backend="cuda"` 已接通以下路径：
 
@@ -68,9 +68,9 @@ flowchart TD
 
 [正式 W8A8](../quantization/w8a8.md)先由 `QuantScheme` 匹配执行方案，再由 `resolve_linear_backend()` 接线：
 
-- `W8A8_INT8` 固定解析到 `operators.gemm.triton.int8_gemm`。
-- `W8A8_FP8` 的 Config 字段 `w8a8_fp8_gemm_backend` 可取 `auto_probe`、`scaled_mm`、`triton_epilogue`。显式后端不可用时直接报错；`auto_probe` 是用户明确选取的测量型路由，在真实 `(N,K,out_dtype)` 与预设 M 点上测量两个生产候选并缓存决策，不是失败回退。
-- `scaled_mm` 仅接受 BF16 输出且 K、N 均整除 16；FP16 输出会显式拒绝。Triton 尾声支持 FP16/BF16 输出。CUDA/CUTLASS/CuTe FP8 GEMM 即使有独立正确性实现，也未加入该引擎选择面。
+- `W8A8_INT8` 的 `w8a8_int8_gemm_backend` 可显式取 `triton`、`cuda`、`cutlass`，分别解析至 `operators.gemm` 的同名后端；默认 `operator_backend="cutlass"` 会解析为 `cutlass`。三者共享 INT8 输入、FP32 scale 和输出 dtype 契约；后端不可用或不满足自身约束时直接报错。
+- `W8A8_FP8` 的 `w8a8_fp8_gemm_backend` 可取 `auto_probe`、`scaled_mm`、`triton_epilogue`、`cutlass`、`cuda`。`auto_probe` 只实测 `scaled_mm` 与 `triton_epilogue` 两个候选并缓存按 M bucket 的决策；CUTLASS/CUDA 只能由 Config 显式选择，不会被探测带入默认路径。显式后端不可用时直接报错，`auto_probe` 是用户明确选取的测量型路由，不是失败回退。
+- `scaled_mm` 仅接受 BF16 输出且 K、N 均整除 16；FP16 输出会显式拒绝。Triton 尾声支持 FP16/BF16 输出。CuTe 保留为独立对照，未加入引擎选择面。
 
 ## W4A16 的当前边界
 
@@ -82,8 +82,8 @@ flowchart TD
 
 - 未知 backend、格式或 dtype/shape/layout 不符，以及 CUDA 冻结工作点不满足时显式报错，不切换实现。
 - 量化 KV 与 `flash_attn` 的组合由 `build_kv_backend()` 拒绝；CUDA extension 构建依赖缺失也不能被 Triton 掩盖。
-- CUDA GEMM 的维护点是 `operators/gemm/cuda/int8_gemm.cu` 与 `kernels/dp4a_blocktiling.cuh`：`int8_gemm()` 不接受版本选择参数，launcher 按 M 在 64×64 与 128×128 tile 间选择；不得重新引入面向调用方的教学版本阶梯或自动回落。它要求 CUDA、sm_61+、同设备连续的 int8 `a/b` 与 FP32 scale，输出只支持 FP16/BF16；契约不成立即报错。
-- 新增后端时，在算子族后端目录实现并由该族 `__init__.py` 惰性暴露，更新直接调用具体 backend 的本地 `test.py`；若需要进入引擎，还必须更新 `kv_backend.py`、`quant/backend.py` 或模型层的实际 consumer、Config 校验和 `tests/` 的接线测试。
+- CUDA INT8 GEMM 的维护点是 `operators/gemm/cuda/int8_gemm.cu` 与 `kernels/dp4a_blocktiling.cuh`：`int8_gemm()` 不接受版本选择参数，launcher 按 M 在 64×64 与 128×128 tile 间选择；不得重新引入面向调用方的教学版本阶梯或自动回落。它要求 CUDA、sm_61+、同设备连续的 int8 `a/b` 与 FP32 scale，输出只支持 FP16/BF16；契约不成立即报错。CUTLASS 实现是另一条显式生产选择，修改其 tile 或性能结论时用 `tests/benchmarks/gemm_backend.py` 的冷 L2 口径先做算子层归因，不能直接宣称引擎收益。
+- 新增后端时，在算子族后端目录实现并由该族 `__init__.py` 惰性暴露，更新直接调用具体 backend 的本地 `test.py`；若需要进入引擎，还必须更新 `Config` 的合法值和 `_OPERATOR_BACKEND_DEFAULTS`（若它应成为默认取向）、`kv_backend.py`、`quant/backend.py` 或模型层的实际 consumer，以及 `tests/` 的接线测试。
 - 内部数学正确不等于交付面正确：算子本地 oracle 对拍验证 kernel；真实 consumer import、配置选路和引擎测试才验证用户可达路径。只有更改性能声明时，才进一步执行[性能分析](../profiling/benchmarks.md)的算子→引擎→端到端链条。
 
 ```bash

@@ -3,6 +3,8 @@
 `.claude/agents/*.md` 是两个 harness 共用的角色定义事实源：Claude Code 直接作为子代理
 调用，pi 由 `.pi/bin/` 的启动脚本把同一份文件追加进系统提示词。文件里的 frontmatter
 （`tools` / `model`）只对 Claude Code 生效，pi 侧的工具与写入边界由启动脚本执行。
+注意 `.pi/` 被 `.gitignore` 排除：只有本目录随仓库分发，新 clone 里 `.pi/bin/` 的角色入口
+需要本地重建。
 
 | 角色 | 用途 | Claude Code | pi |
 | ---- | ---- | ----------- | -- |

@@ -1,9 +1,9 @@
 """动态 per-token FP8 E4M3 激活量化（单 Triton kernel）。
 
-结构与 `per_token.py`（INT8 版）逐条对齐：两遍分块归约（K 最大到 9728，一次展开
-会造成寄存器 spill）、第二遍乘 scale 倒数而不是除法、全零行 scale 取 1.0。
-唯一的算法差异是量化网格从整数 [-127,127] 换成 FP8 E4M3 的浮点网格 [-448,448]，
-但网格本身的舍入由 `.to(tl.float8e4nv)` 原生完成，不需要 `rint`。
+两遍分块归约（K 最大到 9728，一次展开会造成寄存器 spill）：第一遍求整行
+absmax，第二遍乘 scale 倒数而不是除法，全零行 scale 取 1.0。量化网格是
+FP8 E4M3 的浮点网格 [-448,448]，舍入由 `.to(tl.float8e4nv)` 原生完成，
+不需要 `rint`。
 
 FP8 E4M3（``torch.float8_e4m3fn``）契约（实测钉死，不是假设）：
 ``torch.finfo(torch.float8_e4m3fn).max == 448.0``，往上没有 inf 编码——
@@ -71,11 +71,12 @@ def _per_token_quant_fp8_kernel(
         vals = tl.load(x_row + offs, mask=offs < K, other=0.0).to(tl.float32)
         absmax = tl.maximum(absmax, tl.max(tl.abs(vals)))
 
-    # 全零行：q 全 0、scale 取 1.0（与 INT8 版同一理由：避免 epsilon 在低精度下溢成 0）。
+    # 全零行：q 全 0、scale 取 1.0，避免 epsilon 在低精度下溢成 0。
     scale = tl.where(absmax == 0.0, 1.0, absmax / _FP8_MAX_TL)
     tl.store(scale_ptr + row, scale)
 
-    # 第二遍：乘以 scale 的倒数而不是逐元素除法，理由同 INT8 版。
+    # 第二遍：乘以 scale 的倒数而不是逐元素除法——除法在 SM 上比乘法贵得多，
+    # 一行只算一次倒数，引入的误差远小于 1 LSB。
     # absmax 为 Inf 时 scale=Inf、inv_scale=0，Inf 元素自身会在下面被显式绕开。
     inv_scale = 1.0 / scale
     for k0 in range(0, K, BLOCK_K):

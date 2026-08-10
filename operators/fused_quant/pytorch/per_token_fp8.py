@@ -1,12 +1,10 @@
 """per-token 对称 FP8 E4M3 量化的独立 PyTorch oracle。
 
 期望值由公式**直接**算出，不调用 triton backend 的任何 helper 或常量
-（`.claude/rules/kernels.md` 的 oracle 独立性）；与 `per_token.py`（INT8 oracle）
-同一套"先 `.float()` 再算 absmax/scale"的理由——直接在 FP16 上算，极小激活的
-`absmax / 448` 会下溢成 0。
+（`.claude/rules/kernels.md` 的 oracle 独立性）。先 `.float()` 再算 absmax/scale：
+直接在 FP16 上算，极小激活的 `absmax / 448` 会下溢成 0。
 
-数值契约与 `operators/fused_quant/triton/per_token_fp8.py` 逐条对齐（该文件的
-docstring 记录了各条契约的实测依据，这里只重申调用约定，不重复推导）：
+数值契约（实测依据见 `operators/fused_quant/triton/per_token_fp8.py` 模块 docstring）：
 
 * 全零行：``scale = 1.0``（不是 epsilon）；
 * NaN 元素：只污染它自己，同行其它元素的 scale 按"忽略 NaN 的 absmax"计算
