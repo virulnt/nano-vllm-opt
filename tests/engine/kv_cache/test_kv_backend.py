@@ -64,7 +64,7 @@ def test_fp16_backend_preserves_store_then_kernel_order(
     monkeypatch.setattr(
         kv_backend,
         "store_kvcache",
-        lambda *args: calls.append("store"),
+        lambda *args, **kwargs: calls.append("store"),
     )
 
     def fake_kernel(*args, **kwargs):
@@ -85,6 +85,37 @@ def test_fp16_backend_preserves_store_then_kernel_order(
     assert calls == ["store", kernel_name]
 
 
+def test_decode_cached_consumes_without_store(monkeypatch):
+    calls = []
+    expected = torch.randn(2, 4, 64)
+    monkeypatch.setattr(kv_backend, "store_kvcache", lambda *args: calls.append("store"))
+    monkeypatch.setattr(
+        kv_backend,
+        "paged_decode_triton",
+        lambda *args, **kwargs: calls.append("consume") or expected,
+    )
+    backend = Fp16KVBackend("triton")
+
+    actual = backend.decode_cached(
+        torch.randn(2, 4, 64),
+        _storage(),
+        _metadata(prefill=False, paged=True),
+        0.125,
+    )
+
+    assert actual is expected
+    assert calls == ["consume"]
+
+    with pytest.raises(RuntimeError, match="只允许 decode"):
+        backend.decode_cached(
+            torch.randn(2, 4, 64),
+            _storage(),
+            _metadata(prefill=True, paged=True),
+            0.125,
+        )
+    assert calls == ["consume"]
+
+
 def test_attention_forward_only_delegates_to_current_backend():
     class RecordingBackend:
         def __init__(self):
@@ -97,6 +128,10 @@ def test_attention_forward_only_delegates_to_current_backend():
 
         def decode(self, q, k, v, storage, metadata, softmax_scale):
             self.call = ("decode", q, k, v, storage, metadata, softmax_scale)
+            return self.output
+
+        def decode_cached(self, q, storage, metadata, softmax_scale):
+            self.call = ("decode_cached", q, storage, metadata, softmax_scale)
             return self.output
 
     backend = RecordingBackend()
@@ -121,6 +156,7 @@ def test_attention_forward_only_delegates_to_current_backend():
         assert storage.v_cache is attention.v_cache
         assert storage.k_scale_cache is None
         assert storage.v_scale_cache is None
+        assert storage.layer_id == -1
         assert backend.call[5].is_prefill
         assert backend.call[6] == attention.scale
     finally:
@@ -128,29 +164,75 @@ def test_attention_forward_only_delegates_to_current_backend():
         set_kv_backend(previous)
 
 
+def test_attention_decode_cached_delegates_and_rejects_prefill():
+    class RecordingBackend:
+        def __init__(self):
+            self.call = None
+            self.output = torch.randn(2, 4, 64)
+
+        def decode_cached(self, q, storage, metadata, softmax_scale):
+            self.call = (q, storage, metadata, softmax_scale)
+            return self.output
+
+    backend = RecordingBackend()
+    previous = get_kv_backend()
+    set_kv_backend(backend)
+    try:
+        attention = Attention(4, 64, 0.125, 2)
+        attention.k_cache = torch.empty(3, 256, 2, 64)
+        attention.v_cache = torch.empty_like(attention.k_cache)
+        query = torch.randn(2, 4, 64)
+        set_context(False)
+
+        assert attention.decode_cached(query) is backend.output
+        assert backend.call[0] is query
+        assert backend.call[1].k_cache is attention.k_cache
+        assert backend.call[2].is_prefill is False
+
+        set_context(True)
+        with pytest.raises(RuntimeError, match="只允许 decode"):
+            attention.decode_cached(query)
+    finally:
+        reset_context()
+        set_kv_backend(previous)
+
+
+@pytest.mark.parametrize("with_score", [False, True])
+def test_fp16_store_dispatches_score_and_layer_id(monkeypatch, with_score):
+    storage = _storage()
+    storage.score_sum = torch.zeros(3, 256, 2, dtype=torch.float32) if with_score else None
+    storage.layer_id = 3
+    metadata = SimpleNamespace(slot_mapping=torch.tensor([0, 1], dtype=torch.int32))
+    calls = []
+    monkeypatch.setattr(
+        kv_backend,
+        "store_kvcache",
+        lambda *args, **kwargs: calls.append(kwargs),
+    )
+
+    Fp16KVBackend("triton")._store(
+        torch.randn(2, 2, 64), torch.randn(2, 2, 64), storage, metadata
+    )
+
+    assert calls[0]["score_sum"] is storage.score_sum
+    assert calls[0]["layer_id"] == 3
+
+
 def test_fp16_backend_rejects_unknown_attention_backend():
     with pytest.raises(ValueError, match="attention_backend"):
         Fp16KVBackend("unknown")
 
 
-@pytest.mark.parametrize(
-    ("formal_score", "query_delta", "expected_target", "expected_by_query"),
-    [
-        (True, False, "formal", False),
-        (True, True, "delta", True),
-        (False, False, None, False),
-    ],
-)
-def test_quantized_store_dispatches_score_target_three_states(
-    monkeypatch, formal_score, query_delta, expected_target, expected_by_query
+@pytest.mark.parametrize("with_score", [False, True])
+def test_quantized_store_dispatches_idempotent_score_and_layer_id(
+    monkeypatch, with_score
 ):
     storage = _int8_storage(torch.float16, heads=2, head_dim=64)
-    storage.score_sum = torch.zeros(2) if formal_score else None
-    delta = torch.zeros(2) if query_delta else None
-    metadata = SimpleNamespace(
-        slot_mapping=torch.tensor([0, 1], dtype=torch.int32),
-        kv_score_delta=delta,
+    storage.score_sum = (
+        torch.zeros(2, 256, 2, dtype=torch.float32) if with_score else None
     )
+    storage.layer_id = 3
+    metadata = SimpleNamespace(slot_mapping=torch.tensor([0, 1], dtype=torch.int32))
     calls = []
 
     monkeypatch.setattr(
@@ -163,14 +245,8 @@ def test_quantized_store_dispatches_score_target_three_states(
         key, key, storage, metadata
     )
 
-    target = calls[0]["score_target"]
-    if expected_target == "formal":
-        assert target is storage.score_sum
-    elif expected_target == "delta":
-        assert target is delta
-    else:
-        assert target is None
-    assert calls[0]["by_query"] is expected_by_query
+    assert calls[0]["score_sum"] is storage.score_sum
+    assert calls[0]["layer_id"] == 3
 
 
 def test_quantized_backend_rejects_unknown_attention_backend():
@@ -554,10 +630,25 @@ def test_quantized_backend_cuda_store_matches_triton_store(dtype):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype):
-    """T8：新鲜 prefill 有意用原精度、与消费端后端无关——两个 backend 走同一条
-    Triton varlen kernel，输出必须逐位相同，不是容差意义上的"接近"。
+@pytest.mark.parametrize(
+    ("dtype", "tolerance"), [(torch.float16, 1e-2), (torch.bfloat16, 5e-2)]
+)
+def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype, tolerance):
+    """新鲜 prefill 用原精度 K/V，两个 backend 在数值容差内等价。
+
+    **判据变更记录**：这条用例原先要求两个 backend 的输出**逐位相同**，依据是当时
+    二者走同一条 Triton varlen kernel（T8）。之后新鲜 prefill 改为按
+    ``attention_backend`` 显式派发（量化 KV 路径不再强制依赖 Triton），两个 kernel
+    的累加顺序不同，逐位一致不再成立也不应再要求。
+
+    实测差异（seed=21、5 token、4/2 head、head_dim=64）：fp16 最大绝对差 9.8e-4、
+    bf16 7.8e-3，均在本用例容差内；容差取值与同族的
+    ``test_quantized_backend_cuda_paged_prefill_matches_triton_backend`` 一致。
+    真实 Qwen3-4B 上短 prompt 与 2304-token 长 prompt 的贪心生成逐 token 相同，
+    是这次放宽的端到端依据。
+
+    不变式本身没有放宽：新鲜 prefill 仍然只读本轮**原精度** K/V，量化 payload 不
+    参与本路径——那一条由下方的 store 断言与 `test_reference_backend_*` 覆盖。
     """
     torch.manual_seed(21)
     q = torch.randn(5, 4, 64, dtype=dtype, device="cuda")
@@ -569,6 +660,8 @@ def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype):
         cu_seqlens_q=torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
         cu_seqlens_k=torch.tensor([0, 5], dtype=torch.int32, device="cuda"),
         max_seqlen_q=5,
+        # CUDA varlen kernel 需要 max_seqlen_k；新鲜 prefill 下它恒等于 max_seqlen_q。
+        max_seqlen_k=5,
     )
 
     triton_storage = _int8_storage(dtype, device="cuda")
@@ -585,7 +678,14 @@ def test_quantized_backend_cuda_fresh_prefill_matches_triton_backend(dtype):
         q, k, v, cuda_storage, metadata, 0.125
     )
 
-    assert torch.equal(actual, expected)
+    torch.testing.assert_close(
+        actual.float(), expected.float(), atol=tolerance, rtol=tolerance
+    )
+    # 写入侧不受本次派发变更影响：两条路径的量化 payload 与缩放页仍必须逐位相同。
+    assert torch.equal(cuda_storage.k_cache, triton_storage.k_cache)
+    assert torch.equal(cuda_storage.v_cache, triton_storage.v_cache)
+    assert torch.equal(cuda_storage.k_scale_cache, triton_storage.k_scale_cache)
+    assert torch.equal(cuda_storage.v_scale_cache, triton_storage.v_scale_cache)
 
 
 @pytest.mark.gpu
@@ -711,3 +811,84 @@ def test_materialize_symbol_not_referenced_in_production_engine():
         if "materialize_paged_quantized_kv" in path.read_text(encoding="utf-8")
     ]
     assert not offenders, f"生产路径引用了评测专用符号: {offenders}"
+
+
+# --- 新鲜 prefill 的 backend 派发（P5） ---------------------------------------
+
+
+def _fresh_prefill_metadata(num_new=2):
+    """block_tables=None 即新鲜 prefill：K/V 全新，seqlen_k == seqlen_q。"""
+    return SimpleNamespace(
+        slot_mapping=torch.arange(num_new, dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, num_new], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, num_new], dtype=torch.int32),
+        max_seqlen_q=num_new,
+        max_seqlen_k=num_new,
+        block_tables=None,
+        is_prefill=True,
+    )
+
+
+def test_quantized_fresh_prefill_uses_triton_varlen_by_default(monkeypatch):
+    """默认 attention_backend='triton' 的新鲜 prefill 行为不变。"""
+    storage = _int8_storage(torch.float16, heads=2, head_dim=64)
+    metadata = _fresh_prefill_metadata()
+    expected = torch.randn(2, 2, 64)
+    calls = []
+
+    monkeypatch.setattr(
+        kv_backend, "quantize_and_scatter_per_token_head", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        kv_backend, "varlen_prefill_triton",
+        lambda *a, **k: (calls.append("triton"), expected)[1],
+    )
+
+    q = torch.randn(2, 2, 64, dtype=torch.float16)
+    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton").prefill(
+        q, q, q, storage, metadata, 0.125
+    )
+    assert calls == ["triton"]
+    assert out is expected
+
+
+def test_quantized_fresh_prefill_dispatches_to_cuda_varlen(monkeypatch):
+    """attention_backend='cuda' 时新鲜 prefill 走 CUDA varlen，不再无条件用 Triton。
+
+    不变式约束的是「新鲜 prefill 读本轮原精度 K/V」这一**数值**性质，不是由哪个
+    后端执行；派发错了会让 `attention_backend="cuda"` 的量化 KV 路径仍然依赖
+    Triton，这正是本用例要挡住的回退。
+    """
+    import operators.kv_cache.cuda as kv_cuda
+    import operators.mini_flash_attention.cuda as mfa_cuda
+
+    storage = _int8_storage(torch.float16, heads=2, head_dim=64)
+    metadata = _fresh_prefill_metadata()
+    expected = torch.randn(2, 2, 64)
+    seen = {}
+
+    # cuda backend 的 _store 是函数内 import，必须打模块属性而不是 kv_backend 的符号。
+    monkeypatch.setattr(kv_cuda, "store_int8", lambda *a, **k: None)
+
+    def _fake_cuda_varlen(q, k, v, cu_q, cu_k, max_q, max_k, **kwargs):
+        seen.update(
+            max_q=max_q, max_k=max_k,
+            block_table=kwargs.get("block_table"), causal=kwargs.get("causal"),
+        )
+        return expected
+
+    monkeypatch.setattr(mfa_cuda, "flash_attn_varlen_func_cuda", _fake_cuda_varlen)
+    monkeypatch.setattr(
+        kv_backend, "varlen_prefill_triton",
+        lambda *a, **k: pytest.fail("cuda backend 的新鲜 prefill 不应走 Triton"),
+    )
+
+    q = torch.randn(2, 2, 64, dtype=torch.float16)
+    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "cuda").prefill(
+        q, q, q, storage, metadata, 0.125
+    )
+    assert out is expected
+    assert seen["causal"] is True
+    # 新鲜 prefill 不经 block table 寻址，K/V 就是本轮张量。
+    assert seen["block_table"] is None
+    assert seen["max_q"] == 2 and seen["max_k"] == 2

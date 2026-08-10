@@ -187,6 +187,10 @@ cython_debug/
 # CI 安装清单：由 scripts/ci_requirements.py 在 runner 上现生成，不入库
 ci-requirements.txt
 
+# 本地 benchmark / profiler 产物不是版本化事实源；协议 manifest 与原始样本保留在本机。
+/data/
+/logs/
+
 # PyPI configuration file
 .pypirc
 
@@ -199,3 +203,7 @@ ci-requirements.txt
 .codegraph
 # 已确认 spec 是可移植事实源，进入版本控制；历史计划、日志与本地执行状态继续忽略。
 /.superpowers/*
+
+# Pi 跨 session 草稿是本地运行态；只保留目录用途说明。
+/.pi/work/*
+!/.pi/work/README.md

@@ -16,10 +16,10 @@ score_sum 判据用 `max_abs_error`：多个 (token, kv_head) 原子加到同一
 浮点加法不满足结合律，累加顺序（由 CUDA/Triton 的调度决定）不保证与 oracle 的
 `index_add_` 顺序一致，允许有界的浮点噪声，不要求逐位相等。
 
-覆盖 `.claude/rules/kv-cache.md` 与迁移 spec §7.3 的边界：block_size 覆盖非 256
-的合法值（16/32/64）、乱序物理块、``-1`` padding slot（跳过写入）、payload 必须是
-signed ``torch.int8``、缩放页必须是 ``torch.float32``、``score_sum`` 数值对齐、
-payload 不含 ``-128``（T3+T7，逻辑量化区间 ``[-127,127]``）、非有限输入收敛到
+覆盖 `.claude/rules/kv-cache.md` 的边界：block_size 覆盖非 256 的合法值
+（16/32/64）、乱序物理块、``-1`` padding slot（跳过写入）、payload 必须是 signed
+``torch.int8``、缩放页必须是 ``torch.float32``、``score_sum`` 数值对齐、payload
+不含 ``-128``（逻辑量化区间 ``[-127,127]``）、非有限输入收敛到
 ``scale=1, payload=0, score_sum+=0``，以及 Triton 与原生 CUDA 两条路径的 CUDA graph
 capture/replay。
 
@@ -100,8 +100,8 @@ def _make_kv(kind: str, tokens: int, kv_heads: int, head_dim: int, dtype: torch.
             value[:, :, head_dim // 2] = -40.0
         return key, value
     if kind in ("nan", "inf"):
-        # 单个 (token, kv_head) 向量含 NaN/Inf：整条向量收敛到 scale=1, payload=0
-        # （T3+T7，spec §2.2）；oracle 与 backend 必须逐位一致。
+        # 单个 (token, kv_head) 向量含 NaN/Inf：整条向量收敛到 scale=1, payload=0；
+        # oracle 与 backend 必须逐位一致。
         key = (torch.randn(tokens, kv_heads, head_dim, device=DEV) * 0.5).to(dtype)
         value = (torch.randn(tokens, kv_heads, head_dim, device=DEV) * 0.5).to(dtype)
         bad = float("nan") if kind == "nan" else float("inf")
@@ -128,8 +128,8 @@ def _make_slots(tokens: int, num_blocks: int, block_size: int, order: str,
 
 def _check_case(report: Report, name: str, k_cache_a, v_cache_a, ks_a, vs_a, score_a,
                 k_cache_b, v_cache_b, ks_b, vs_b, score_b) -> None:
-    # 逻辑量化区间收紧到 [-127,127]（T3+T7，spec §2.2/§3.3）：-128 是不使用的
-    # 存储编码，任何有限或非有限输入都不应产出它。两侧 payload 都要覆盖。
+    # 逻辑量化区间收紧到 [-127,127]：-128 是不使用的存储编码，任何有限或
+    # 非有限输入都不应产出它。两侧 payload 都要覆盖。
     min_payload = min(
         int(k_cache_a.min()), int(v_cache_a.min()),
         int(k_cache_b.min()), int(v_cache_b.min()),

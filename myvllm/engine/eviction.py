@@ -2,8 +2,8 @@
 
 决策在调度器侧执行：CPU 收集候选块表下标，对 GPU 旁挂分数张量做一次
 小规模 gather + 排序拷回，每序列每 block_size 步至多一次，不进前向热路径。
-分数张量由融合写入核在量化前原子累加（见 store_kvcache_int8），
-候选恒为整块且层数相同，总和可直接作排序键，无需归一化。
+分数张量由融合写入核在量化前按物理 slot/head 幂等写入并跨层累加。
+候选恒为整块；块分数是跨层累加后的 token/head 算术均值。
 """
 
 from dataclasses import dataclass
@@ -22,7 +22,6 @@ class EvictionStats:
     freed_blocks: int = 0  # 引用归零真实回收的块数（显存回收口径）
     prefill_evictions: int = 0  # 预填充收口触发次数
     decode_evictions: int = 0  # 解码期新块封闭触发次数
-    protection_shortfalls: int = 0  # 超预算但候选不足（保护优先于预算）的次数
 
 
 class PagedEvictionRunner:
@@ -30,8 +29,8 @@ class PagedEvictionRunner:
 
     阶段一（预填充收口）：序列转入解码的时刻一次性驱逐至预算以内；
     阶段二（解码期）：保留长度整除块大小（新块封闭）且超预算时驱逐一块。
-    保护规则按优先级：沉没块（可消融）、最近 recent_window 个已封闭块、
-    未封闭尾块；共享块由 BlockManager.evict 统一按解引用语义处理。
+    最近 recent_window 个已封闭块与未封闭尾块不进入候选；共享块由
+    BlockManager.evict 统一按解引用语义处理。
     """
 
     def __init__(
@@ -40,21 +39,19 @@ class PagedEvictionRunner:
         block_size: int,
         budget_tokens: int,
         recent_window: int,
-        protect_sink: bool,
         score_provider,
         strategy: str = "score",
     ):
         assert budget_tokens % block_size == 0
-        # score：范数比分数最低者被逐（本设计）；oldest：最旧候选被逐——
-        # 配合 protect_sink=False 即滑动窗口基线，protect_sink=True 即
-        # StreamingLLM 的块级等价物（实验 4.1 对照组）。
+        budget_blocks = budget_tokens // block_size
+        assert budget_blocks >= recent_window + 1
+        # score：V/K page mean 最低者被逐；oldest：滑动窗口对照基线。
         assert strategy in ("score", "oldest")
         self.block_manager = block_manager
         self.block_size = block_size
-        self.budget_blocks = budget_tokens // block_size
+        self.budget_blocks = budget_blocks
         self.recent_window = recent_window
-        self.protect_sink = protect_sink
-        # () -> float32[num_blocks]：驱逐分数张量（engine 侧绑定 rank0 runner）
+        # () -> float32[num_blocks, block_size, kv_heads]（engine 侧绑定 rank0 runner）
         self.score_provider = score_provider
         self.strategy = strategy
         self.stats = EvictionStats()
@@ -64,9 +61,8 @@ class PagedEvictionRunner:
         num_blocks = len(seq.block_table)
         tail_open = seq.retained_tokens % self.block_size != 0
         protected_suffix = self.recent_window + (1 if tail_open else 0)
-        start = 1 if self.protect_sink else 0
         end = num_blocks - protected_suffix
-        return list(range(start, max(start, end)))
+        return list(range(max(0, end)))
 
     def step(self, seqs: list[Sequence]) -> None:
         for seq in seqs:
@@ -89,8 +85,6 @@ class PagedEvictionRunner:
         if excess <= 0:
             return
         candidate_indices = self.candidates(seq)
-        if len(candidate_indices) < excess:
-            self.stats.protection_shortfalls += 1
         if self.strategy == "oldest":
             victims = candidate_indices[:excess]
         else:
@@ -117,5 +111,6 @@ class PagedEvictionRunner:
             dtype=torch.int64,
             device=scores.device,
         )
-        order = scores[block_ids].argsort()[:count].cpu().tolist()
+        block_scores = scores[block_ids].mean(dim=(1, 2))
+        order = block_scores.argsort()[:count].cpu().tolist()
         return [candidate_indices[i] for i in order]

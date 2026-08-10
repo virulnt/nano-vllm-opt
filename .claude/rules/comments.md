@@ -66,7 +66,7 @@ shape/layout/opmath，禁止为满足形式把大段 docstring 塞进 JIT kernel
 ## 张量布局标注
 
 多张量代码在**每个张量的定义行右侧**标注形状，相关张量纵向对齐，让读者不必回溯就能比对
-维度。这是 CUTLASS/CuTe 的做法，`operators/mini_flash_attention/triton/flash_decode.py`
+维度。这是 CUTLASS/CuTe 的做法，`operators/kv_cache/triton/store_per_token_head.py`
 是仓库内样板。
 
 - 记号：圆括号元组 `(batch, num_heads, head_dim)`，标量写 `()`，需要 stride 时写

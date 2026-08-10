@@ -27,6 +27,7 @@ import torch
 
 from helpers import grid_steps, sqnr_db
 from operators.fused_quant.pytorch import (
+    quantize_per_token_fp8_ref,
     rmsnorm_quantized_fp8_ref,
     silu_and_mul_quantized_fp8_ref,
 )
@@ -319,3 +320,176 @@ def test_silu_cuda_graph_capture_and_replay_matches_eager():
         eager_q, eager_s = silu_and_mul_quantized_fp8(new_in)
         assert torch.equal(graph_q.float(), eager_q.float())
         assert torch.equal(graph_s, eager_s)
+
+
+# --------------------------------------------------------------------------
+# CUDA backend（P4）：与 Triton 平级的第二个 FP8 producer 实现。
+# 判据与上面的 Triton 用例完全相同——两个 backend 面对同一份数值契约，
+# 各自独立对齐 `operators/fused_quant/pytorch/producer_fp8.py`，互相不当 oracle。
+# --------------------------------------------------------------------------
+
+
+def _cuda_producers():
+    from operators.fused_quant.cuda import (
+        rmsnorm_quantized_fp8 as rms_fn,
+        silu_and_mul_quantized_fp8 as silu_fn,
+    )
+
+    return rms_fn, silu_fn
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m", [1, 8, 33])
+@pytest.mark.parametrize("k", [128, 2560, 999])
+@pytest.mark.parametrize("has_residual", [False, True])
+def test_cuda_rmsnorm_matches_oracle_across_shapes_and_dtypes(dtype, m, k, has_residual):
+    """K=999 走标量路径、128/2560 走 16 字节向量化路径；两条同语义，判据不放宽。"""
+    rms_fn, _ = _cuda_producers()
+    torch.manual_seed(0)
+    x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
+    w = (torch.randn(k, device="cuda", dtype=torch.float32) * 0.5 + 1.0).to(dtype)
+    residual = (
+        (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
+        if has_residual
+        else None
+    )
+
+    out = rms_fn(x, w, 1e-6, residual)
+    ref = rmsnorm_quantized_fp8_ref(x, w, 1e-6, residual)
+
+    if has_residual:
+        # residual_out 是模型 dtype 的确定性加法，没有量化环节，必须逐位相同。
+        assert torch.equal(out[2], ref[2]), "residual_out 必须与 oracle 逐位相同"
+
+    # signal 用 oracle 的反量化值，与 Triton 用例同口径：SQNR 衡量的是量化损失，
+    # 参照必须是量化前的 y，而不是 kernel 的原始输入 x——给了 residual 时 y 来自
+    # (x + residual)，拿 x 当参照会得到无意义的低 SQNR。
+    _assert_matches_oracle(
+        out[0], out[1], ref[0], ref[1], ref[0].float() * ref[1].unsqueeze(-1)
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m", [1, 8, 33])
+@pytest.mark.parametrize("k", [128, 2560, 999])
+def test_cuda_silu_matches_oracle_across_shapes_and_dtypes(dtype, m, k):
+    _, silu_fn = _cuda_producers()
+    torch.manual_seed(1)
+    x = (torch.randn(m, 2 * k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
+    q, scale = silu_fn(x)
+    q_ref, scale_ref = silu_and_mul_quantized_fp8_ref(x)
+    # 同上：signal 取 oracle 的反量化值，而不是 x 的 gate 段。
+    _assert_matches_oracle(
+        q, scale, q_ref, scale_ref, q_ref.float() * scale_ref.unsqueeze(-1)
+    )
+
+
+def test_cuda_rmsnorm_zero_output_row_scale_is_one():
+    rms_fn, _ = _cuda_producers()
+    x = torch.zeros(3, 512, device="cuda", dtype=torch.bfloat16)
+    w = torch.ones(512, device="cuda", dtype=torch.bfloat16)
+    q, scale = rms_fn(x, w, 1e-6)
+    assert float(q.float().abs().max()) == 0.0
+    assert torch.equal(scale, torch.ones_like(scale))
+
+
+def test_cuda_silu_zero_row_scale_is_one():
+    _, silu_fn = _cuda_producers()
+    x = torch.zeros(3, 1024, device="cuda", dtype=torch.bfloat16)
+    q, scale = silu_fn(x)
+    assert float(q.float().abs().max()) == 0.0
+    assert torch.equal(scale, torch.ones_like(scale))
+
+
+def test_cuda_silu_nan_element_only_poisons_itself_not_row_scale():
+    """MaxOp 的 fmaxf 必须跳过 NaN，否则整行 scale 被污染成 NaN。"""
+    _, silu_fn = _cuda_producers()
+    x = torch.full((2, 256), 1.0, device="cuda", dtype=torch.bfloat16)
+    x[0, 3] = float("nan")  # gate 侧 NaN
+    q, scale = silu_fn(x)
+    assert torch.isnan(q[0, 3].float())
+    assert bool(torch.isfinite(scale).all()), "单个 NaN 不得污染该行 scale"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cuda_producers_are_cuda_graph_capturable(dtype):
+    rms_fn, silu_fn = _cuda_producers()
+    x = torch.randn(8, 2560, device="cuda", dtype=dtype)
+    w = torch.ones(2560, device="cuda", dtype=dtype)
+    gate_up = torch.randn(8, 2 * 2560, device="cuda", dtype=dtype)
+
+    eager_rms = rms_fn(x, w, 1e-6)  # extension 构建不进 capture
+    eager_silu = silu_fn(gate_up)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cap_rms = rms_fn(x, w, 1e-6)
+        cap_silu = silu_fn(gate_up)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(cap_rms[0].view(torch.uint8), eager_rms[0].view(torch.uint8))
+    assert torch.equal(cap_rms[1], eager_rms[1])
+    assert torch.equal(cap_silu[0].view(torch.uint8), eager_silu[0].view(torch.uint8))
+    assert torch.equal(cap_silu[1], eager_silu[1])
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_layer_fp8_producer_backend_is_captured_at_construction(dtype):
+    """层在构造期捕获 producer backend，而不是在 forward_quantized 里重读全局状态。
+
+    ModelRunner 常在 set_quant_mode 的上下文里构造完各层后把开关重置；构造期捕获是
+    RMSNorm/SiluAndMul 既有的不变式，FP8 分支必须遵守同一条。
+    """
+    from myvllm.layers.activation import SiluAndMul
+    from myvllm.layers.layernorm import RMSNorm
+    from myvllm.layers.linear import set_quant_mode, set_w8a8_fp8_producer_backend
+
+    set_quant_mode("w8a8_fp8")
+    set_w8a8_fp8_producer_backend("cuda")
+    try:
+        norm = RMSNorm(2560, eps=1e-6).cuda().to(dtype)
+        activation = SiluAndMul().cuda()
+        assert norm.fp8_producer_backend == activation.fp8_producer_backend == "cuda"
+
+        norm.weight.data.uniform_(0.5, 1.5)
+        x = torch.randn(33, 2560, device="cuda", dtype=dtype)
+        gate_up = torch.randn(33, 2 * 2560, device="cuda", dtype=dtype)
+
+        q_norm, s_norm = norm.forward_quantized(x)
+        ref_norm = rmsnorm_quantized_fp8_ref(x, norm.weight, 1e-6)
+        _assert_matches_oracle(
+            q_norm, s_norm, ref_norm[0], ref_norm[1],
+            ref_norm[0].float() * ref_norm[1].unsqueeze(-1),
+        )
+
+        q_silu, s_silu = activation.forward_quantized(gate_up)
+        ref_silu = silu_and_mul_quantized_fp8_ref(gate_up)
+        _assert_matches_oracle(
+            q_silu, s_silu, ref_silu[0], ref_silu[1],
+            ref_silu[0].float() * ref_silu[1].unsqueeze(-1),
+        )
+    finally:
+        set_w8a8_fp8_producer_backend("triton")
+        set_quant_mode(None)
+
+
+def test_fp8_quant_per_token_entry_dispatches_on_backend():
+    """未融合路径的 FP8 激活量化同样受 Config 的 producer backend 控制。"""
+    from myvllm.layers import quant as quant_module
+
+    x = torch.randn(16, 2560, device="cuda", dtype=torch.bfloat16)
+    assert quant_module.get_fp8_quant_backend() == "triton"
+    try:
+        quant_module.set_fp8_quant_backend("cuda")
+        assert quant_module.get_fp8_quant_backend() == "cuda"
+        q, scale = quant_module.fp8_quant_per_token(x)
+        q_ref, scale_ref = quantize_per_token_fp8_ref(x)
+        _assert_matches_oracle(
+            q, scale, q_ref, scale_ref, q_ref.float() * scale_ref.unsqueeze(-1)
+        )
+        with pytest.raises(ValueError, match="必须是"):
+            quant_module.set_fp8_quant_backend("cutlass")
+    finally:
+        quant_module.set_fp8_quant_backend("triton")

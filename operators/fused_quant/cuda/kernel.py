@@ -13,8 +13,11 @@ import torch
 
 __all__ = [
     "quant_per_token",
+    "fp8_quant_per_token",
     "rmsnorm_quantized",
+    "rmsnorm_quantized_fp8",
     "silu_and_mul_quantized",
+    "silu_and_mul_quantized_fp8",
     "load_extension",
 ]
 
@@ -46,6 +49,8 @@ def load_extension(verbose: bool = False):
             name=_EXTENSION_NAME,
             sources=[
                 str(_NATIVE_DIR / "quant_per_token.cu"),
+                str(_NATIVE_DIR / "quant_per_token_fp8.cu"),
+                str(_NATIVE_DIR / "producer_fp8.cu"),
                 str(_NATIVE_DIR / "rmsnorm_quant.cu"),
                 str(_NATIVE_DIR / "silu_mul_quant.cu"),
             ],
@@ -68,6 +73,15 @@ def load_extension(verbose: bool = False):
 def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """量化已物化的 FP16/BF16 激活为 per-token 对称 INT8。"""
     return tuple(load_extension().quant_per_token(x))
+
+
+def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """量化已物化的 FP16/BF16 激活为 per-token 对称 FP8 E4M3。
+
+    非有限输入的口径与 Triton backend 一致：+-Inf 饱和到 +-448，NaN 原样透传且不
+    污染同行 scale。完整依据见 `operators/fused_quant/triton/per_token_fp8.py`。
+    """
+    return tuple(load_extension().fp8_quant_per_token(x))
 
 
 def rmsnorm_quantized(
@@ -103,3 +117,41 @@ def silu_and_mul_quantized(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     """
     out = load_extension().silu_and_mul_quantized(x)
     return tuple(out)
+
+
+def rmsnorm_quantized_fp8(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """融合 RMSNorm、可选 residual add 与 per-token FP8 E4M3 A8。
+
+    与 `rmsnorm_quantized` 的唯一差异是量化网格与非有限值口径（见
+    `operators/fused_quant/triton/per_token_fp8.py`）；`(normalized * weight)` 先舍回
+    模型 dtype 再决定 absmax 这一顺序两者相同，不可省。
+
+    Args:
+        x: ``[..., K]`` FP16/BF16 CUDA tensor，最后一维连续。
+        weight: ``[K]``，与 ``x`` 同 dtype/device。
+        eps: RMSNorm 方差 epsilon。
+        residual: 与 ``x`` 同形；给出时先做 residual add 并额外返回相加结果。
+
+    Returns:
+        ``(q, scale)``，或给了 ``residual`` 时的 ``(q, scale, residual_out)``。
+        ``q`` 为 ``float8_e4m3fn`` 与 ``x`` 同形；``scale`` float32，形状 ``x.shape[:-1]``。
+    """
+    return tuple(load_extension().rmsnorm_quantized_fp8(x, weight, float(eps), residual))
+
+
+def silu_and_mul_quantized_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """融合 SiLU-and-Mul 与 per-token FP8 E4M3 A8，不物化 FP 激活。
+
+    Args:
+        x: ``[..., 2K]`` FP16/BF16 CUDA tensor，最后一维连续。
+
+    Returns:
+        ``(q, scale)``：``q`` 为 ``[..., K]`` ``float8_e4m3fn``，``scale`` float32、
+        形状 ``x.shape[:-1]``。
+    """
+    return tuple(load_extension().silu_and_mul_quantized_fp8(x))

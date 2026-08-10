@@ -1,5 +1,5 @@
-"""native CUDA backend：CuTe FlashAttention（FP16/BF16）+ 原生 CUDA 融合量化 decode
-（INT8，T9/T10/T11）。两条实现完全独立编译单元，共用同一个 extension 与 Python
+"""native CUDA backend：CuTe FlashAttention（FP16/BF16）+ 原生 CUDA 融合量化
+（INT8）decode。两条实现完全独立编译单元，共用同一个 extension 与 Python
 包装模块，见 `kernel.py` 与 `paged_decode_quantized.cu` 文件头的边界说明。
 
 顶层只导出符号，不在 import 时加载或编译 extension——CPU-only 环境、pytest 收集阶段和

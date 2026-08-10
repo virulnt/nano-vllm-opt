@@ -165,9 +165,9 @@ def _make_prompts(seed: int, repeat_index: int, concurrency: int, prompt_tokens:
 def _clear_prefix_cache_metadata(engine) -> None:
     """清掉空闲块的前缀哈希元数据，让普通 serving 表不被 prefix cache 污染。
 
-    Prefix cache 有专门的 ``tests.benchmarks.prefix_ttft`` 归因表；本入口的 baseline / KV
-    scaling 要隔离容量与调度效应。清理只发生在两次请求之间，此时所有序列已结束，
-    不触碰 payload，也不改变生产执行路径。
+    本入口的 baseline / KV scaling 要隔离容量与调度效应，不能被前缀命中干扰。
+    清理只发生在两次请求之间，此时所有序列已结束，不触碰 payload，也不改变
+    生产执行路径。
     """
     manager = engine.scheduler.block_manager
     manager.hash_to_block_id.clear()
@@ -274,9 +274,11 @@ def op_serving_cell(req) -> dict:
 
     block_size = llm.config.kvcache_block_size
     kv_blocks = llm.config.num_kvcache_blocks
-    enable_eviction_score = cfg.get("engine_kwargs", {}).get(
-        "kv_eviction_budget_tokens"
-    ) is not None
+    eviction_kwargs = cfg.get("engine_kwargs", {})
+    enable_eviction_score = (
+        eviction_kwargs.get("kv_eviction_budget_tokens") is not None
+        and eviction_kwargs.get("kv_eviction_strategy", "score") == "score"
+    )
     memory = kv_cache_memory_report(
         llm.config.hf_config,
         block_size,
@@ -387,6 +389,13 @@ def _parser() -> argparse.ArgumentParser:
         help="cuda 只支持 8-bit KV（QuantizedKVBackend，迁移 spec §3.7）；"
              "cuda + fp16 KV 会在 Config 构造期显式报错，不静默回落",
     )
+    parser.add_argument(
+        "--operator-backend",
+        default="cutlass",
+        choices=("cutlass", "cuda", "triton"),
+        help="算子后端主开关，透传到 LLM(operator_backend=...)；"
+             "cuda 预设的 GEMM 字段指向对拍基线而非性能路径，见 myvllm/config.py",
+    )
     parser.add_argument("--concurrency", default="1,4,8,16,32")
     parser.add_argument("--prompt-tokens", type=int, default=512)
     parser.add_argument("--output-tokens", type=int, default=256)
@@ -402,7 +411,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--kv-eviction-budget-tokens", type=int, default=None)
     parser.add_argument("--kv-eviction-strategy", default="score", choices=("score", "oldest"))
     parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
-    parser.add_argument("--kv-eviction-protect-sink", default="1")
     parser.add_argument("--json", default=None, help="结果 JSON 路径（同时写 manifest）")
     parser.add_argument("--from-json", default=None, help="只渲染已有 JSON，不跑实验")
     return parser
@@ -436,12 +444,14 @@ def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int]) -> list[di
     engine_kwargs: dict[str, Any] = {}
     if args.attention_backend != "triton":
         engine_kwargs["attention_backend"] = args.attention_backend
+    # 与 --attention-backend 同款约定：只在非默认值时注入，不改变未传该参数的既有调用。
+    if args.operator_backend != "cutlass":
+        engine_kwargs["operator_backend"] = args.operator_backend
     if args.kv_eviction_budget_tokens is not None:
         engine_kwargs.update(
             kv_eviction_budget_tokens=args.kv_eviction_budget_tokens,
             kv_eviction_strategy=args.kv_eviction_strategy,
             kv_eviction_recent_window=args.kv_eviction_recent_window,
-            kv_eviction_protect_sink=args.kv_eviction_protect_sink == "1",
         )
 
     rows: list[dict[str, Any]] = []
@@ -502,6 +512,7 @@ def _config_for_manifest(args: argparse.Namespace, concurrencies: Sequence[int])
         "quantization": None if args.quantization == "none" else args.quantization,
         "kvcache_dtype": args.kvcache_dtype,
         "attention_backend": args.attention_backend,
+        "operator_backend": args.operator_backend,
         "concurrency": list(concurrencies),
         "prompt_tokens": args.prompt_tokens,
         "output_tokens": args.output_tokens,
@@ -519,7 +530,6 @@ def _config_for_manifest(args: argparse.Namespace, concurrencies: Sequence[int])
         "kv_eviction_budget_tokens": args.kv_eviction_budget_tokens,
         "kv_eviction_strategy": args.kv_eviction_strategy,
         "kv_eviction_recent_window": args.kv_eviction_recent_window,
-        "kv_eviction_protect_sink": args.kv_eviction_protect_sink == "1",
     }
 
 

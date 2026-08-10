@@ -27,9 +27,12 @@ def kv_cache_memory_report(
     # 每 token-head 一个 FP32 scale；BF16 模型下与旧非对称契约的 [scale, zero]
     # 同为 4 B，因此本表的字节数与重构前逐字节相同（spec §2.1）。
     scale_bytes = slots * 4
-    score_bytes = 4 if enable_eviction_score else 0  # 每物理块 1 个 float32 驱逐分数
+    # 每物理 slot、每 KV head 一个 FP32 分数；跨层聚合，不再乘 num_layers。
+    score_bytes = block_size * num_kv_heads * 4 if enable_eviction_score else 0
 
-    fp16_block = kv_block_bytes(hf_config, block_size, "fp16", world_size)
+    fp16_block = kv_block_bytes(
+        hf_config, block_size, "fp16", world_size, enable_eviction_score
+    )
     int8_block = kv_block_bytes(
         hf_config, block_size, "int8", world_size, enable_eviction_score
     )

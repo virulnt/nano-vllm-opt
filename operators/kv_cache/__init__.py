@@ -6,8 +6,8 @@
 两档数学不同，不合并成一句「对称整数量化」：INT8 是对称均匀整数量化，绝对分辨率
 `absmax/127`；FP8 是缩放后的 E4M3FN 浮点表示，相对精度约 `2^-4`，无 Inf 编码，
 转换前必须显式钳位。量化质量必须按 K/V 和量化 kind 分开判读；这些生命周期语义
-不属于本次迁移范围，本 family 只负责 store/gather/dequant 的 kernel 实现位置，
-不改 block manager、scheduler 或引用计数（迁移 spec §2.3、§4）。
+不属于本 family 的范围，这里只负责 store/gather/dequant 的 kernel 实现，
+不改 block manager、scheduler 或引用计数。
 
 三个 backend 的分工：
 

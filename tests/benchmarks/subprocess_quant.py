@@ -13,8 +13,7 @@ import sys
 
 @dataclasses.dataclass
 class WorkerRequest:
-    operation: str            # "dump_logits" | "needle" | "perf" | "kv_tier_scan" | "prefix_ttft"
-                              # | "eviction_matrix" | "serving_cell"
+    operation: str            # "kv_tier_scan" | "eviction_matrix" | "serving_cell"
     model_path: str
     quantization: str | None
     config: dict
@@ -51,21 +50,9 @@ def run_worker(request: "WorkerRequest", workdir: str) -> dict:
 
 def worker_main(req_path: str, res_path: str) -> None:
     req = WorkerRequest.from_json(open(req_path, encoding="utf-8").read())
-    if req.operation == "dump_logits":
-        from tests.benchmarks.fidelity_gate import op_dump_logits
-        result = op_dump_logits(req)
-    elif req.operation == "needle":
-        from tests.benchmarks.needle_probe import op_needle
-        result = op_needle(req)
-    elif req.operation == "perf":
-        from tests.benchmarks.perf_matrix import op_perf
-        result = op_perf(req)
-    elif req.operation == "kv_tier_scan":
+    if req.operation == "kv_tier_scan":
         from tests.benchmarks.kv_engine_scan import op_kv_tier_scan
         result = op_kv_tier_scan(req)
-    elif req.operation == "prefix_ttft":
-        from tests.benchmarks.prefix_ttft import op_prefix_ttft
-        result = op_prefix_ttft(req)
     elif req.operation == "eviction_matrix":
         from tests.benchmarks.eviction_matrix import op_eviction_matrix
         result = op_eviction_matrix(req)

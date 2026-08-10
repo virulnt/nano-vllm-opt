@@ -31,7 +31,7 @@ openwiki:
 |---|---|---|---|
 | `mini_flash_attention` | `q:[T,Hq,D]`；分页 KV `[B,S,Hkv,D]`；`block_tables` 与长度张量为 `int32` | 默认 Triton；`attention_backend="cuda"` 显式走 CUDA；FlashAttention 仅 FP16/BF16 对照 | PyTorch 是 oracle；CUDA 的量化 prefill/FP8 路径定位为正确性优先 |
 | `fused_quant` | FP16/BF16 producer 或已物化激活 → A8 payload + 逐 token FP32 scale；全零行 scale 为 1 | INT8/FP8 的 Triton 逐 token、RMSNorm 融合、SwiGLU 融合 | CUDA 是显式对拍实现，不因 Triton 不可用而接管 |
-| `gemm` | `a:int8[M,K]`、`b:int8[N,K]`，逐行/逐输出通道 FP32 scale，INT32 累加 | `operators.gemm.triton.int8_gemm` | PyTorch oracle；CUDA/CUTLASS/CuTe 需直接选择，CUTLASS 对 K 有对齐约束 |
+| `gemm` | `a:int8[M,K]`、`b:int8[N,K]`，逐行/逐输出通道 FP32 scale，INT32 累加 | `operators.gemm.triton.int8_gemm` | PyTorch oracle；CUDA 为单一 `__dp4a` block-tiling kernel，host 按 M 选 tile；CUTLASS/CuTe 仍须直接选择，CUTLASS 对 K 有对齐约束 |
 | `quant_fp8` | `a/b:float8_e4m3fn`，布局为 `[M,K]` 与 `[N,K]`；scale 分别 `[M]`、`[N]` FP32，FP32 累加 | `torch._scaled_mm` 或 Triton 尾声，由 `w8a8_fp8_gemm_backend` 明确选择 | CUDA/CUTLASS/CuTe 不参加引擎 `auto_probe` |
 | `kv_cache` | 单层 payload `[B,S,Hkv,D]`；scale `[B,S,Hkv] float32`；同槽、同生命周期 | Triton 或显式 CUDA 写入；attention consumer 在 `mini_flash_attention` | materialize/dequant 是评测入口，不是生产 attention |
 | W4A16 | `qweight:int32[K/8,N]`、`scales:[K/group_size,N]`、FP16/BF16 激活，固定零点 8 | `LinearBase` 直接调用 `myvllm.layers.w4a16_triton.w4a16_gemm` | 唯一 Triton 实现，packed 权重断言 TP=1；无 Marlin、无后端字段 |
@@ -82,6 +82,7 @@ flowchart TD
 
 - 未知 backend、格式或 dtype/shape/layout 不符，以及 CUDA 冻结工作点不满足时显式报错，不切换实现。
 - 量化 KV 与 `flash_attn` 的组合由 `build_kv_backend()` 拒绝；CUDA extension 构建依赖缺失也不能被 Triton 掩盖。
+- CUDA GEMM 的维护点是 `operators/gemm/cuda/int8_gemm.cu` 与 `kernels/dp4a_blocktiling.cuh`：`int8_gemm()` 不接受版本选择参数，launcher 按 M 在 64×64 与 128×128 tile 间选择；不得重新引入面向调用方的教学版本阶梯或自动回落。它要求 CUDA、sm_61+、同设备连续的 int8 `a/b` 与 FP32 scale，输出只支持 FP16/BF16；契约不成立即报错。
 - 新增后端时，在算子族后端目录实现并由该族 `__init__.py` 惰性暴露，更新直接调用具体 backend 的本地 `test.py`；若需要进入引擎，还必须更新 `kv_backend.py`、`quant/backend.py` 或模型层的实际 consumer、Config 校验和 `tests/` 的接线测试。
 - 内部数学正确不等于交付面正确：算子本地 oracle 对拍验证 kernel；真实 consumer import、配置选路和引擎测试才验证用户可达路径。只有更改性能声明时，才进一步执行[性能分析](../profiling/benchmarks.md)的算子→引擎→端到端链条。
 

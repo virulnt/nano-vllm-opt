@@ -22,6 +22,7 @@ KV_SCALE_MIN = 1e-6
 # Triton 核内只能访问 constexpr 形式的全局量。
 _SCORE_EPS = tl.constexpr(SCORE_EPS)
 _KV_SCALE_MIN = tl.constexpr(KV_SCALE_MIN)
+_FP32_MAX = tl.constexpr(torch.finfo(torch.float32).max)
 
 
 def _payload_dtype_to_mode(payload_dtype: torch.dtype):
@@ -69,7 +70,7 @@ def _quantize_symmetric(
     # padding 位取 |0|，不影响 absmax 归约。非有限元素（NaN/Inf）显式转成 +inf 再
     # 参与归约：`tl.max` 对 NaN 是 ignore-NaN（minNum/maxNum）语义，把裸 NaN 混进
     # `tl.where` 会被静默丢弃而不会让 amax 变 non-finite——只有 +inf 才是 NaN 也
-    # 不会被吞掉的哨兵（与 store_int8.cu 的同一缺陷、同一修法，见迁移 spec §2.2）。
+    # 不会被吞掉的哨兵（与 store_int8.cu 的同一缺陷、同一修法）。
     abs_values = tl.abs(values)
     nonfinite = (values != values) | (abs_values == float("inf"))
     reduced = tl.where(nonfinite, float("inf"), abs_values)
@@ -97,7 +98,7 @@ def _quantize_and_scatter_per_token_head_kernel(
     v_cache_ptr,                # 同 k_cache
     k_scales_ptr,               # (num_blocks, block_size, kv_heads) fp32
     v_scales_ptr,               # 同 k_scales
-    score_sum_ptr,              # (num_blocks,) 或 (tokens,) fp32，HAS_SCORE=False 时不解引用
+    score_sum_ptr,              # (num_blocks, block_size, kv_heads) fp32；HAS_SCORE=False 时不解引用
     stride_kt,
     stride_kh,
     stride_vt,
@@ -107,9 +108,8 @@ def _quantize_and_scatter_per_token_head_kernel(
     BLOCK_D: tl.constexpr,      # head_dim 向上取整到 2 的幂
     QMIN: tl.constexpr,
     QMAX: tl.constexpr,
-    CACHE_BLOCK: tl.constexpr,
     HAS_SCORE: tl.constexpr,
-    SCORE_BY_QUERY: tl.constexpr,
+    IS_FIRST_LAYER: tl.constexpr,
     INTEGER_PAYLOAD: tl.constexpr,
 ):
     token = tl.program_id(0)
@@ -136,20 +136,42 @@ def _quantize_and_scatter_per_token_head_kernel(
         # 驱逐分数取量化前 BF16/FP16 的范数比；padding 位为 0 不影响平方和。
         # 非有限 K/V 向量的 payload/scale 会收敛到 0/1，分数也须贡献 0：NaN 进入
         # atomic_add 会污染整个物理块，令 PagedEviction 的 argsort 没有排序语义。
-        key_norm = tl.sqrt(tl.sum(key * key, axis=0))
-        value_norm = tl.sqrt(tl.sum(value * value, axis=0))
-        score_valid = (
-            (key_norm == key_norm)
-            & (value_norm == value_norm)
-            & (key_norm != float("inf"))
-            & (value_norm != float("inf"))
+        key_abs = tl.abs(key)
+        value_abs = tl.abs(value)
+        key_nonfinite = (key != key) | (key_abs == float("inf"))
+        value_nonfinite = (value != value) | (value_abs == float("inf"))
+        key_amax = tl.max(tl.where(mask, tl.where(key_nonfinite, float("inf"), key_abs), 0.0), axis=0)
+        value_amax = tl.max(tl.where(mask, tl.where(value_nonfinite, float("inf"), value_abs), 0.0), axis=0)
+        score_valid = (key_amax != float("inf")) & (value_amax != float("inf"))
+        key_divisor = tl.where((key_amax > 0.0) & score_valid, key_amax, 1.0)
+        value_divisor = tl.where((value_amax > 0.0) & score_valid, value_amax, 1.0)
+        key_rms = tl.sqrt(tl.sum((key / key_divisor) * (key / key_divisor), axis=0))
+        value_rms = tl.sqrt(tl.sum((value / value_divisor) * (value / value_divisor), axis=0))
+        # score = value_norm/(key_norm+eps)，norm=amax*rms。按 key_amax 单边
+        # 归一（(value_amax/key_amax)*rms 之比）在 key_amax 极小时会把
+        # value_amax/key_amax 和 eps/key_amax 本身推出 fp32 值域，把真实有限值
+        # 算成 inf（例如 key=1e-38, value=1.0，真值约 1.13e7，实测触发）。
+        # 改为按两个 amax 中较大者 m 归一：两个比值 amax/m 都落在 [0,1]，不会
+        # 反向放大。amax 双零时 m 钳到 1.0，score 恒为 0；key_amax==0 时
+        # m=value_amax、key_amax/m=0，与旧的零 key 分支代数等价，不再需要
+        # 单独分支。真值超出 FP32 值域时饱和到 finfo.max；score 页是持久
+        # 排序元数据，有限模型输入和跨层累加都不能留下 inf。
+        m = tl.maximum(key_amax, value_amax)
+        m_safe = tl.where(m > 0.0, m, 1.0)
+        key_ratio = key_amax / m_safe
+        value_ratio = value_amax / m_safe
+        scaled_score = (value_ratio * value_rms) / (
+            key_ratio * key_rms + _SCORE_EPS / m_safe
         )
-        score = value_norm / (key_norm + _SCORE_EPS)
-        score_index = token if SCORE_BY_QUERY else slot // CACHE_BLOCK
-        tl.atomic_add(
-            score_sum_ptr + score_index,
-            tl.where(score_valid, score, 0.0),
+        score = tl.where(
+            score_valid & (m > 0.0), tl.minimum(scaled_score, _FP32_MAX), 0.0
         )
+        score_index = slot * num_kv_heads + kv_head
+        if IS_FIRST_LAYER:
+            tl.store(score_sum_ptr + score_index, score)
+        else:
+            tl.atomic_add(score_sum_ptr + score_index, score)
+            tl.atomic_min(score_sum_ptr + score_index, _FP32_MAX)
 
     quantized_key, key_scale = _quantize_symmetric(
         key, mask, QMIN, QMAX, INTEGER_PAYLOAD
@@ -184,8 +206,7 @@ def quantize_and_scatter_per_token_head(
     v_scales: torch.Tensor,
     score_sum: torch.Tensor | None = None,
     *,
-    score_target: torch.Tensor | None = None,
-    by_query: bool = False,
+    layer_id: int = 0,
 ) -> None:
     """融合量化 K/V 并写入共享 physical slot 的 8-bit payload 与缩放页。
 
@@ -195,10 +216,8 @@ def quantize_and_scatter_per_token_head(
         k_cache/v_cache: ``(num_blocks, block_size, kv_heads, head_dim)``，dtype 同为
             signed int8 或 FP8 E4M3FN。
         k_scales/v_scales: ``payload.shape[:-1]`` 的 float32 缩放页。
-        score_sum: 兼容的正式 ``(num_blocks,)`` float32 分数表。
-        score_target: 显式分数目标；``by_query=False`` 时为 ``(num_blocks,)``，
-            ``by_query=True`` 时为 ``(tokens,)``。不能与 ``score_sum`` 同时提供。
-        by_query: 是否按 flattened query 行聚合；None 目标仍走 ``HAS_SCORE=False``。
+        score_sum: 可选连续 ``(num_blocks, block_size, kv_heads)`` float32 分数表。
+        layer_id: 当前 attention 层号；0 覆盖最近写入，后续层累加本轮贡献。
 
     Raises:
         TypeError: dtype 不满足 scale-only 对称 8-bit 契约。
@@ -244,18 +263,15 @@ def quantize_and_scatter_per_token_head(
         raise ValueError("K/V 缩放页必须连续")
     if slot_mapping.dtype != torch.int32 or slot_mapping.numel() != key.shape[0]:
         raise ValueError("slot_mapping 必须为长度等于 token 数的 int32 tensor")
-    if score_sum is not None and score_target is not None:
-        raise ValueError("score_sum 与 score_target 不能同时提供")
-    target = score_target if score_target is not None else score_sum
-    if target is not None:
-        if target.dtype != torch.float32:
-            raise TypeError("score_target 必须为 float32")
-        expected = key.shape[0] if by_query else k_cache.shape[0]
-        if target.ndim != 1 or not target.is_contiguous() or target.numel() != expected:
-            kind = "query 行数" if by_query else "物理块数"
-            raise ValueError(f"score_target 必须为长度等于{kind}的一维连续 tensor")
-        if target.device != key.device:
-            raise ValueError("score_target 必须与输入位于同一 CUDA device")
+    if score_sum is not None:
+        if score_sum.dtype != torch.float32:
+            raise TypeError("score_sum 必须为 float32")
+        if tuple(score_sum.shape) != tuple(k_cache.shape[:-1]) or not score_sum.is_contiguous():
+            raise ValueError("score_sum 必须为连续 [num_blocks, block_size, kv_heads]")
+        if score_sum.device != key.device:
+            raise ValueError("score_sum 必须与输入位于同一 CUDA device")
+        if type(layer_id) is not int or layer_id < 0:
+            raise ValueError("启用 score_sum 时 layer_id 必须是非负 int")
 
     num_tokens, num_kv_heads, head_dim = key.shape
     if not num_tokens:
@@ -274,7 +290,7 @@ def quantize_and_scatter_per_token_head(
         v_cache,
         k_scales,
         v_scales,
-        target if target is not None else k_scales,
+        score_sum if score_sum is not None else k_scales,
         key.stride(0),
         key.stride(1),
         value.stride(0),
@@ -284,9 +300,8 @@ def quantize_and_scatter_per_token_head(
         BLOCK_D=block_d,
         QMIN=qmin,
         QMAX=qmax,
-        CACHE_BLOCK=k_cache.shape[1],
-        HAS_SCORE=target is not None,
-        SCORE_BY_QUERY=by_query,
+        HAS_SCORE=score_sum is not None,
+        IS_FIRST_LAYER=layer_id == 0,
         INTEGER_PAYLOAD=integer_payload,
         num_warps=4,
     )
@@ -302,8 +317,7 @@ def quantize_and_scatter_int8(
     v_scales: torch.Tensor,
     score_sum: torch.Tensor | None = None,
     *,
-    score_target: torch.Tensor | None = None,
-    by_query: bool = False,
+    layer_id: int = 0,
 ) -> None:
     """INT8 兼容入口；新调用方应使用泛化的 per-token-head 写入函数。"""
     if k_cache.dtype != torch.int8 or v_cache.dtype != torch.int8:
@@ -317,6 +331,5 @@ def quantize_and_scatter_int8(
         k_scales,
         v_scales,
         score_sum,
-        score_target=score_target,
-        by_query=by_query,
+        layer_id=layer_id,
     )

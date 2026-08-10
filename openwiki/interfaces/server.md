@@ -17,7 +17,7 @@ tags: [server, api, openai, streaming]
 流式顺序不可交换：completion 先按 delta 发内容 JSON，chat 在内容前额外发 role 为 `assistant` 的首 chunk；生成结束后两者都发带 `finish_reason` 的空 delta。若请求 `stream_options.include_usage`，再发一个仅含 usage 的 chunk，最后才发 `data: [DONE]`。非流式则将 token/text 累积进单个响应。
 - `GET /v1/models`：仅返回配置的 served model；`GET /health` 在线程死亡时为 503，否则 200。
 
-`build_sampling_params()` 将 `max_tokens` 截到 `max_model_len-prompt_len`。空 prompt、超上下文、`max_tokens<1`、负 temperature、`n!=1`、`best_of>1`、`echo=True` 都是 400；投机加 greedy 也是 400。
+`build_sampling_params()` 将 `max_tokens` 截到 `max_model_len-prompt_len`。空 prompt、超上下文、`max_tokens<1`、负 temperature、`n!=1`、`best_of>1`、`echo=True` 都是 400。投机请求允许 `temperature=0`：`rejection_verify()` 的确定性分支保证贪心投机与非投机逐 token 一致；HTTP 层不得额外拒绝这一组合。
 
 ## 受限兼容而非 silent fallback
 

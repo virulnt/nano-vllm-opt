@@ -2,18 +2,28 @@ import torch
 from torch import nn
 
 from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_quantized_cuda
+from operators.fused_quant.cuda import rmsnorm_quantized_fp8 as rmsnorm_quantized_fp8_cuda
 from operators.fused_quant.triton import rmsnorm_quantized, rmsnorm_quantized_fp8
-from myvllm.layers.linear import get_execution_plan, get_w8a8_int8_producer_backend
+from myvllm.layers.linear import (
+    get_execution_plan,
+    get_w8a8_fp8_producer_backend,
+    get_w8a8_int8_producer_backend,
+)
 from myvllm.quant.scheme import ExecutionPlan
 
 # producer fusion 的量化目标按当前进程级执行方案选择；INT8/FP8 两条融合核共用
 # 同一调用约定 `(x, weight, eps, residual) -> (q, scale[, residual_out])`。
+# 每条方案内再按 Config 的 producer backend 选实现，两层选择互相正交。
 _RMSNORM_INT8_BY_BACKEND = {
     "triton": rmsnorm_quantized,
     "cuda": rmsnorm_quantized_cuda,
 }
+_RMSNORM_FP8_BY_BACKEND = {
+    "triton": rmsnorm_quantized_fp8,
+    "cuda": rmsnorm_quantized_fp8_cuda,
+}
 _RMSNORM_QUANT_BY_PLAN = {
-    ExecutionPlan.W8A8_FP8: rmsnorm_quantized_fp8,
+    ExecutionPlan.W8A8_FP8: _RMSNORM_FP8_BY_BACKEND,
 }
 
 
@@ -40,6 +50,11 @@ class RMSNorm(nn.Module):
         self.int8_producer_backend = (
             get_w8a8_int8_producer_backend()
             if self.execution_plan is ExecutionPlan.W8A8_INT8
+            else None
+        )
+        self.fp8_producer_backend = (
+            get_w8a8_fp8_producer_backend()
+            if self.execution_plan is ExecutionPlan.W8A8_FP8
             else None
         )
 
@@ -95,4 +110,6 @@ class RMSNorm(nn.Module):
             f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
             f"方案 {self.execution_plan!r} 未注册融合量化核"
         )
-        return _RMSNORM_QUANT_BY_PLAN[self.execution_plan](x, self.weight, self.eps, residual)
+        return _RMSNORM_QUANT_BY_PLAN[self.execution_plan][self.fp8_producer_backend](
+            x, self.weight, self.eps, residual
+        )

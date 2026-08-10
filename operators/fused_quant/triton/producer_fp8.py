@@ -8,7 +8,7 @@ NaN 但正确传播 Inf），不重新推导，直接复用同一策略。
 
 与 `per_token_fp8.py` 的一处有意差异：这里不做两遍分块归约，沿用 INT8 融合核
 既有的单 block 整行加载（`BLOCK_K = triton.next_power_of_2(k)`）——RMSNorm/SiLU
-融合路径已经用这个结构量产 INT8 W8A8，Commit 5 只把量化目标从 INT8 网格换成
+融合路径已经用这个结构量产 INT8 W8A8，这里只把量化目标从 INT8 网格换成
 FP8 网格，不改变这个已验证的执行结构。
 
 **RMSNorm 与 SiLU 两个融合核在 NaN/Inf 传播上并不对称，用真实 GPU 探针钉死**（不是

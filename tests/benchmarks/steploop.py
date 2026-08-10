@@ -12,8 +12,8 @@ step 循环。零引擎改动：只消费 `add_request` / `step` / `is_finished`
     首字延迟 = 首个 token 时刻 − 该序列的 add_request 时刻；
     逐 token 延迟 = 相邻 token 时刻之差（不含首字那一段）。
 
-阶段一矩阵 v2（`perf_matrix.py`）与阶段三冷/热首字表（`prefix_ttft.py`）共用本
-助手，两张表口径天然一致。
+`bench_serving.py`、`eviction_matrix.py`、`kv_engine_scan.py` 共用本助手，
+各表口径天然一致。
 """
 
 import math

@@ -25,13 +25,14 @@ from operators.kv_cache.triton import quantize_and_scatter_per_token_head, store
 
 @dataclass(slots=True)
 class KVCacheStorage:
-    """单层 K/V payload、可选 8-bit 缩放页与可选跨层驱逐分数的轻量视图。"""
+    """单层 K/V、可选缩放页和共享 token-head 驱逐分数的轻量视图。"""
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
     k_scale_cache: torch.Tensor | None
     v_scale_cache: torch.Tensor | None
     score_sum: torch.Tensor | None = None
+    layer_id: int = -1
 
 
 class KVCacheBackend(Protocol):
@@ -61,6 +62,16 @@ class KVCacheBackend(Protocol):
         softmax_scale: float,
     ) -> torch.Tensor: ...
 
+    def decode_cached(
+        self,
+        q: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+        softmax_scale: float,
+    ) -> torch.Tensor:
+        """只消费已经写入的 paged cache，不触发 K/V store。"""
+        ...
+
 
 def _import_flash_attn():
     """延迟导入可选的 flash-attn 对照后端。"""
@@ -77,8 +88,10 @@ def _import_flash_attn():
 class Fp16KVBackend:
     """保持模型 dtype KV Cache 的无状态 backend。
 
-    ``attention_backend="cuda"`` 走原生 CUDA FP16/BF16 scatter、varlen/paged
-    prefill 与 paged decode；这是显式选择的完整原精度路径，不会回落 Triton。
+    开启 score 驱逐时，FP16/BF16 scatter 与量化路径一样在写入前的 K/V 上更新独立
+    FP32 分数页；payload 不量化不等于省略驱逐元数据。``attention_backend="cuda"``
+    走原生 CUDA FP16/BF16 scatter、score、varlen/paged prefill 与 paged decode，
+    不会回落 Triton。
     """
 
     def __init__(self, attention_backend: str = "triton"):
@@ -98,7 +111,15 @@ class Fp16KVBackend:
         if self.attention_backend == "cuda":
             from operators.kv_cache.cuda import store_fp16
 
-            store_fp16(k, v, metadata.slot_mapping, storage.k_cache, storage.v_cache)
+            store_fp16(
+                k,
+                v,
+                metadata.slot_mapping,
+                storage.k_cache,
+                storage.v_cache,
+                score_sum=storage.score_sum,
+                layer_id=storage.layer_id,
+            )
             return
         store_kvcache(
             k,
@@ -106,6 +127,8 @@ class Fp16KVBackend:
             storage.k_cache,
             storage.v_cache,
             metadata.slot_mapping,
+            score_sum=storage.score_sum,
+            layer_id=storage.layer_id,
         )
 
     def prefill(
@@ -182,6 +205,16 @@ class Fp16KVBackend:
         softmax_scale: float,
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
+        return self.decode_cached(q, storage, metadata, softmax_scale)
+
+    def decode_cached(
+        self,
+        q: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+        softmax_scale: float,
+    ) -> torch.Tensor:
+        _require_decode_metadata(metadata)
         if self.attention_backend == "triton":
             return paged_decode_triton(
                 q,
@@ -218,6 +251,11 @@ def _has_storage(storage: KVCacheStorage) -> bool:
     return bool(storage.k_cache.numel() and storage.v_cache.numel())
 
 
+def _require_decode_metadata(metadata: Context) -> None:
+    if getattr(metadata, "is_prefill", False):
+        raise RuntimeError("decode_cached 只允许 decode metadata")
+
+
 def _require_int8_storage(
     storage: KVCacheStorage, payload_dtype: torch.dtype = torch.int8
 ) -> None:
@@ -252,7 +290,6 @@ class TorchReferenceKVBackend:
     ) -> None:
         _require_int8_storage(storage)
         if _has_storage(storage):
-            score_delta = getattr(metadata, "kv_score_delta", None)
             scatter_int8_reference(
                 k,
                 v,
@@ -261,8 +298,8 @@ class TorchReferenceKVBackend:
                 storage.v_cache,
                 storage.k_scale_cache,
                 storage.v_scale_cache,
-                score_target=score_delta if score_delta is not None else storage.score_sum,
-                by_query=score_delta is not None,
+                score_sum=storage.score_sum,
+                layer_id=storage.layer_id,
             )
 
     def prefill(
@@ -306,6 +343,17 @@ class TorchReferenceKVBackend:
         softmax_scale: float,
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
+        return self.decode_cached(q, storage, metadata, softmax_scale)
+
+    def decode_cached(
+        self,
+        q: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+        softmax_scale: float,
+    ) -> torch.Tensor:
+        _require_decode_metadata(metadata)
+        _require_int8_storage(storage)
         return paged_attention_int8_reference(
             q,
             storage.k_cache,
@@ -326,9 +374,11 @@ class QuantizedKVBackend:
     实例化，不可实现的组合在那里显式报错。``attention_backend`` 接受
     ``"triton"`` 或 ``"cuda"``。CUDA 的 INT8 写入与单核/split-K decode 已接线；
     FP8 写入与单核/split-K decode 也已接入，但 FP8 decode 仍是 correctness-first study，
-    未有性能结论。新鲜 prefill 有意读本轮原精度 K/V，统一走 varlen
-    Triton kernel，与 payload/attention backend 无关；分页（prefix/chunked 命中）
-    prefill 则按显式 backend 走 consumer-fused CUDA/Triton kernel，不静默切换。
+    未有性能结论。新鲜 prefill 有意读本轮**原精度** K/V——该不变式约束的是数值
+    精度而非执行后端，因此与分页分支一样按 attention_backend 派发到 varlen
+    CUDA/Triton kernel；分页（prefix/chunked 命中）prefill 走 consumer-fused
+    CUDA/Triton kernel。两处都不静默切换。跨 backend 的等价性判据是数值容差与
+    端到端 token 一致，不是逐位相同（见 prefill 内注释）。
     """
 
     _PAYLOAD_DTYPE = {
@@ -357,9 +407,6 @@ class QuantizedKVBackend:
         _require_int8_storage(storage, self.payload_dtype)
         if not _has_storage(storage):
             return
-        score_delta = getattr(metadata, "kv_score_delta", None)
-        score_target = score_delta if score_delta is not None else storage.score_sum
-        by_query = score_delta is not None
         if self.attention_backend == "cuda":
             if self.mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
                 from operators.kv_cache.cuda import store_int8 as store_cuda
@@ -374,8 +421,8 @@ class QuantizedKVBackend:
                 storage.v_cache,
                 storage.k_scale_cache,
                 storage.v_scale_cache,
-                score_target=score_target,
-                by_query=by_query,
+                score_sum=storage.score_sum,
+                layer_id=storage.layer_id,
             )
             return
         quantize_and_scatter_per_token_head(
@@ -386,8 +433,8 @@ class QuantizedKVBackend:
             storage.v_cache,
             storage.k_scale_cache,
             storage.v_scale_cache,
-            score_target=score_target,
-            by_query=by_query,
+            score_sum=storage.score_sum,
+            layer_id=storage.layer_id,
         )
 
     def prefill(
@@ -401,9 +448,32 @@ class QuantizedKVBackend:
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
         if metadata.block_tables is None:
-            # fresh prefill：K/V 全新且未量化，有意用原精度、与格式和消费端后端
-            # 无关（不变式）——INT8×cuda 的新鲜 prefill 走的是同一条 Triton
-            # varlen kernel，不是静默回落，是分页/新鲜两条不同路径本就该同源。
+            # fresh prefill：K/V 全新且未量化，按不变式用**原精度**计算。该不变式
+            # 约束的是数值精度，不是由哪个后端执行，因此这里与分页分支一样按
+            # attention_backend 显式派发，两条路径同源。
+            #
+            # 这曾经是"两个 backend 都走 Triton、输出逐位相同"（T8）。放宽为按
+            # backend 派发是有意的设计变更：代价是跨 backend 不再逐位一致（实测
+            # 最大绝对差 fp16 9.8e-4 / bf16 7.8e-3，属累加顺序差异），收益是
+            # 量化 KV 路径不再强制依赖 Triton。等价性判据相应降为数值容差 +
+            # 真实模型端到端 token 一致，与同族的分页 prefill 对拍口径一致。
+            #
+            # 新鲜 prefill 下 seqlen_k == seqlen_q（num_cached_tokens 为 0），故
+            # K/V 就是本轮的 [total_k, kv_heads, head_dim]，不经 block table 寻址。
+            if self.attention_backend == "cuda":
+                from operators.mini_flash_attention.cuda import flash_attn_varlen_func_cuda
+
+                return flash_attn_varlen_func_cuda(
+                    q,
+                    k,
+                    v,
+                    metadata.cu_seqlens_q,
+                    metadata.cu_seqlens_k,
+                    metadata.max_seqlen_q,
+                    metadata.max_seqlen_k,
+                    causal=True,
+                    softmax_scale=softmax_scale,
+                )
             return varlen_prefill_triton(
                 q,
                 k,
@@ -451,6 +521,17 @@ class QuantizedKVBackend:
         softmax_scale: float,
     ) -> torch.Tensor:
         self._store(k, v, storage, metadata)
+        return self.decode_cached(q, storage, metadata, softmax_scale)
+
+    def decode_cached(
+        self,
+        q: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+        softmax_scale: float,
+    ) -> torch.Tensor:
+        _require_decode_metadata(metadata)
+        _require_int8_storage(storage, self.payload_dtype)
         if self.attention_backend == "cuda":
             if self.mode is KVQuantMode.FP8_PER_TOKEN_HEAD:
                 # FP32 scale pages, and selects its explicit split-K path from host
@@ -467,7 +548,7 @@ class QuantizedKVBackend:
                     softmax_scale=softmax_scale,
                     max_context_len=getattr(metadata, "max_seqlen_k", 0) or None,
                 )
-            # v1 单核（T9）+ split-K（T10/T11）：任意 context 长度都能正确算，
+            # v1 单核 + split-K：任意 context 长度都能正确算，
             # 长上下文由 auto 路由自动切到 split-K（与 Triton 侧同一启发式）。
             # 形状不满足 v1 冻结工作点（head_dim=128/num_q_heads=32/
             # num_kv_heads=8/block_size=16）时，原生 CUDA 层的 TORCH_CHECK 会
@@ -502,9 +583,8 @@ def build_kv_backend(
     kvcache_dtype: str,
     attention_backend: str = "triton",
 ) -> KVCacheBackend:
-    """根据配置构造无状态 backend。完整能力矩阵见 `QuantizedKVBackend` 类
-    docstring 与 `.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md`
-    §3.7；这里只负责按 `(mode, attention_backend)` 派发，不可实现的组合显式报错，
+    """根据配置构造无状态 backend。完整能力矩阵见 `QuantizedKVBackend` 类 docstring；
+    这里只负责按 `(mode, attention_backend)` 派发，不可实现的组合显式报错，
     不静默回落到其它组合。
     """
     mode = get_kv_quant_mode(kvcache_dtype)

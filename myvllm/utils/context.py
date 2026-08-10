@@ -22,9 +22,6 @@ class Context:
     # 投机验证：需要保留 logits 的行下标（进入 F.linear 的 query 行）。
     # None 时走默认 LMHead 归约（prefill 仅每序列末位）。
     logits_indices: torch.Tensor | None = None
-    # 组合投机路径的临时 ``(query_rows,)`` FP32 分数目标；正式 block score
-    # 仍由 KVCacheStorage.score_sum 持有，reset_context 会在 step 末解除引用。
-    kv_score_delta: torch.Tensor | None = None
 
 _CONTEXT = Context()
 
@@ -42,7 +39,6 @@ def set_context(
     context_lens=None,
     block_tables=None,
     logits_indices=None,
-    kv_score_delta=None,
 ):
     """用 runner 准备好的批次元数据替换当前上下文。"""
     global _CONTEXT
@@ -56,7 +52,6 @@ def set_context(
         context_lens,
         block_tables,
         logits_indices,
-        kv_score_delta,
     )
 
 def reset_context():

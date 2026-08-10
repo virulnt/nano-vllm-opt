@@ -96,7 +96,7 @@ __global__ void paged_decode_quantized_kernel(
         }
         k_scale = __shfl_sync(0xffffffffu, k_scale, 0);
 
-        // K 侧 scale folding：Q·(s_k K) = s_k (Q·K)，折叠到点积之后（前置 spec §2.6）。
+        // K 侧 scale folding：Q·(s_k K) = s_k (Q·K)，折叠到点积之后。
         const float score = partial * k_scale * softmax_scale;
 
         const float new_m = fmaxf(m, score);
@@ -122,7 +122,7 @@ __global__ void paged_decode_quantized_kernel(
         }
         v_scale = __shfl_sync(0xffffffffu, v_scale, 0);
 
-        // V 侧 scale folding：P·(s_v V) = (P·s_v)·V，折叠进概率权重（前置 spec §2.6）。
+        // V 侧 scale folding：P·(s_v V) = (P·s_v)·V，折叠进概率权重。
         const float weight = p * v_scale;
 #pragma unroll
         for (int i = 0; i < kElemsPerThread; ++i) {

@@ -3,8 +3,8 @@
 // 原生 CUDA 融合量化（INT8）paged decode attention 的参数与入口声明。
 //
 // 与 decode.cuh（CuTe FlashAttention）完全独立：本文件不依赖 CuTe，也不被
-// decode.cuh 引用。选择另开一条 SIMT 路径而不是在 CuTe decode 里加 INT8 特化，
-// 理由见迁移 spec §3.6.1——decode 的 M=1 下 MMA tile 利用率上限约 6%，且
+// decode.cuh 引用。选择另开一条 SIMT 路径而不是在 CuTe decode 里加 INT8 特化：
+// decode 的 M=1 下 MMA tile 利用率上限约 6%，且
 // CuTe 的 cp.async 通道按 Element（half）类型走，INT8 payload 需要先反量化才能
 // 进管线，会打断它赖以工作的流水线设计。
 
@@ -61,7 +61,7 @@ struct PagedDecodeQuantizedParams {
 // launch 用调用方当前 CUDA stream，内部不做任何主机同步，可被 CUDA graph 捕获。
 void run_paged_decode_quantized(PagedDecodeQuantizedParams& params, cudaStream_t stream);
 
-// Split-K 第一阶段（T10）：每个 (batch, q_head, split) 一个 CTA，只在
+// Split-K 第一阶段：每个 (batch, q_head, split) 一个 CTA，只在
 // [split*kv_per_split, min((split+1)*kv_per_split, context_len)) 范围内跑在线
 // softmax，写出 partial_out/partial_lse（与线程映射同 paged_decode_quantized.cu
 // 文件头一致：4 warp 交错 token 子集、CTA 内四路合并成该 split 自己的
@@ -112,7 +112,7 @@ struct PagedDecodeQuantizedSplitKParams {
 
 void run_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams& params, cudaStream_t stream);
 
-// LSE 归并第二阶段（T11）：把 split-K 第一阶段的 partial_out/partial_lse 归并成
+// LSE 归并第二阶段：把 split-K 第一阶段的 partial_out/partial_lse 归并成
 // 最终输出，数学与 paged_decode_quantized_merge.py（Triton 版）一致：
 // m=max_s L_s；w_s=exp(L_s-m)；out=sum_s w_s O_s / sum_s w_s。
 struct PagedDecodeQuantizedMergeParams {

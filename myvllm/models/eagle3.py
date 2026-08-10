@@ -1,7 +1,6 @@
 """EAGLE-3 draft head（Stage A，非 engine 集成）。
 
-只覆盖 chain 模式（``top_k=1`` 贪心单链，官方树形算法的合法退化，见
-``.superpowers/specs/2026-07-30-eagle3-speculative-decoding-design.md``）。
+只覆盖 chain 模式（``top_k=1`` 贪心单链，官方树形算法的合法退化）。
 draft 自身的 K/V（``prime``/``forward_chain`` 的 ``kv_cache`` 参数）由调用方
 以普通 Python 局部变量持有、跨多次调用增量扩展，不接入 ``Sequence``/
 ``BlockManager`` 的分页生命周期，也不读写 ``myvllm.utils.context`` 的全局
@@ -42,8 +41,7 @@ _CHECKPOINT_FIELDS = (
 # 根本不保存 `rope_theta`，`hasattr` 判定为 False）。checkpoint 里那个
 # `rope_theta: 1000000` 是从 target Qwen3-4B 的配置抄下来的惰性字段，AngelSlim
 # 自身从未读取；照它建 RoPE 会让 draft 的注意力与训练分布不一致。
-# 该常量与 `config.rope_theta` 的分歧是有意的，验证见
-# `results/system/speculative/report.md`。
+# 该常量与 `config.rope_theta` 的分歧是有意的：draft 训练时用的就是这个默认值。
 _ANGELSLIM_DRAFT_ROPE_THETA = 10000.0
 # 与目标模型必须一致的字段：不一致说明 draft head 与 target 不是配对训练的
 # checkpoint，继续跑只会产出无意义的 draft。
@@ -56,7 +54,7 @@ class Eagle3Attention(nn.Module):
     qkv 输入宽度（``2*hidden``，token embedding ⊕ 融合特征拼接）、注意力头
     输出宽度（``num_heads*head_dim``）、o_proj 输出宽度（``hidden``）三者
     两两不等——现有 ``myvllm.models.llama.LlamaAttention`` 假设三者相等，
-    不能直接套用（已用 checkpoint 实测张量形状确认，见 spec 3.2 节）。
+    不能直接套用（已用 checkpoint 实测张量形状确认）。
 
     KV 由调用方以 ``(k_cache, v_cache)`` 显式传入/返回，形状
     ``(cached_len, num_kv_heads, head_dim)``；不做 TP，不经过分页 KV。

@@ -3,8 +3,8 @@
 - triton_decode_attention: dense KV，每个 program 处理一个 (batch, q_head)
 - paged_decode_triton:     分页 KV，经 block table 寻址
 
-长序列场景下并行度不足（grid 只有 batch*num_q_heads），
-需要更高 SM 占用时用同目录 `flash_decode.py` 的 split-K 版本。
+grid 只有 batch*num_q_heads，长序列低 batch 场景并行度有限；这里不做 split-K，
+量化 decode 的 split-K 见 `paged_decode_quantized_splitk.py`（引擎实际接线的量化路径）。
 
 数值判据在 `operators.mini_flash_attention.pytorch.baseline`，不在本模块——待测 kernel 与它的
 oracle 放同一个文件容易让两者共享同一个寻址假设，那样对拍就失去意义。

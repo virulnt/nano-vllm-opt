@@ -30,7 +30,7 @@ sequenceDiagram
 
 引擎线程是运行状态唯一写入者：启动失败向构造器重抛；线程异常会向所有活跃 stream 注入异常；event loop 已关闭会 abort 对应 sequence；`shutdown()` 幂等地停止线程、通知在飞请求并关闭底层 engine。已 shutdown 或线程死亡的请求立即 `RuntimeError`，不允许永久等待。
 
-投机请求仍禁止 `temperature=0`，因为 rejection sampling 不支持贪心。
+投机请求允许 `temperature=0`。底层 `rejection_verify()` 对贪心采用确定性逐行 argmax 比较：首次不一致时提交此前匹配前缀和 target token，全部一致时附加 bonus token，因此投机与非投机贪心输出必须逐 token 一致。该性质由条件性 GPU 测试覆盖；它是正确性契约，不是性能结论。
 
 ```bash
 MYVLLM_TEST_MODEL=/path/to/model uv run pytest tests/engine/test_async_engine.py -q

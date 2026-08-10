@@ -139,7 +139,11 @@ def test_profile_change_invalidates_runner_graph_registry(tmp_path):
     from myvllm.engine.model_runner import ModelRunner
 
     runner = ModelRunner.__new__(ModelRunner)
-    runner.config = SimpleNamespace(model=str(tmp_path / "artifact-a"))
+    runner.config = SimpleNamespace(
+        model=str(tmp_path / "artifact-a"),
+        kvcache_dtype="int8_per_token_head",
+        decode_qkv_preprocess_backend="unfused",
+    )
     runner.w8a8_execution_profile = SimpleNamespace(profile_id="profile-a")
     runner.graphs = {1: object(), 8: object(), 16: object()}
     runner.graph_pool = object()
@@ -148,6 +152,8 @@ def test_profile_change_invalidates_runner_graph_registry(tmp_path):
     old_signature = runner._current_cudagraph_signature()
     runner.cudagraph_signature = old_signature
 
+    runner.config.decode_qkv_preprocess_backend = "cuda"
+    assert runner._current_cudagraph_signature() != old_signature
     runner.config.model = str(tmp_path / "artifact-b")
     runner.w8a8_execution_profile = SimpleNamespace(profile_id="profile-b")
     assert runner._current_cudagraph_signature() != old_signature

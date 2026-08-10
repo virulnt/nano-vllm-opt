@@ -1,7 +1,6 @@
-"""FP8 GEMM 两个后端（`operators/quant_fp8/`）数值正确性测试。
-
-对应 `.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §6/Commit 4。oracle 是
-`operators/quant_fp8/pytorch/baseline.py`（float64 精确累加），不 import 任一后端。
+"""FP8 GEMM 五个后端（`operators/quant_fp8/`：scaled_mm、triton_epilogue、cuda、
+cutlass、cute）数值正确性测试。oracle 是 `operators/quant_fp8/pytorch/baseline.py`
+（float64 精确累加），不 import 任一后端。
 
 与 INT8 版 `test_int8_gemm.py` 的关键差异：INT32 累加逐位精确，可以用 `rtol=2e-3` 之类
 的小容差直接对拍；FP8 路径是 FP32 累加 + bf16/fp16 输出舍入，量级判据用 SQNR
@@ -64,12 +63,20 @@ def _assert_matches_oracle(gemm_fn, m, n, k, out_dtype=torch.bfloat16):
     torch.testing.assert_close(out.float(), ref.float(), atol=0.5, rtol=0.15)
 
 
-@pytest.mark.parametrize("backend_name", ["scaled_mm", "triton_epilogue"])
+# 四个都是 `Config.w8a8_fp8_gemm_backend` 的合法取值，因此都必须在 Qwen3-4B 的真实
+# 层形状上独立对齐 oracle；cutlass/cuda 只是不参与 auto_probe 的实测选路，不代表
+# 它们的正确性要求更低。
+@pytest.mark.parametrize(
+    "backend_name", ["scaled_mm", "triton_epilogue", "cutlass", "cuda"]
+)
 @pytest.mark.parametrize("m", [1, 8, 33, 512])
 def test_matches_oracle_across_real_shapes(backend_name, m):
-    gemm_fn = {"scaled_mm": fp8_gemm_scaled_mm, "triton_epilogue": fp8_gemm_triton_epilogue}[
-        backend_name
-    ]
+    gemm_fn = {
+        "scaled_mm": fp8_gemm_scaled_mm,
+        "triton_epilogue": fp8_gemm_triton_epilogue,
+        "cutlass": fp8_gemm_cutlass,
+        "cuda": fp8_gemm_cuda,
+    }[backend_name]
     for _, n, k in QWEN3_4B_SHAPES:
         _assert_matches_oracle(gemm_fn, m, n, k)
 
@@ -258,3 +265,44 @@ def test_both_backends_agree_within_sqnr():
     out_b = fp8_gemm_triton_epilogue(a, b, a_scale, b_scale, out_dtype=torch.bfloat16)
     sqnr = _sqnr_db(out_a.float(), out_b.float())
     assert sqnr >= SQNR_MIN_DB, f"两后端 SQNR {sqnr:.1f} dB 低于门限 {SQNR_MIN_DB} dB"
+
+
+# --- CUTLASS tile 分档 -------------------------------------------------------
+#
+# 与 INT8 版的关键差异：FP8 走 FP32 累加，换 tile 就换累加顺序，因此判据只能是各自
+# 与 float64 oracle 的容差（SQNR + 逐元素上界），不能像 INT8 那样要求逐位相同。
+
+FP8_CUTLASS_TILE_IDS = ("m16", "m32", "wide")
+
+
+@pytest.mark.parametrize("tile", FP8_CUTLASS_TILE_IDS)
+@pytest.mark.parametrize("m", [1, 17, 33, 512])
+def test_fp8_cutlass_tiles_match_oracle(tile, m):
+    """每个 tile 都独立对齐 oracle；tile 只影响性能，不构成新的数值口径。"""
+    for _, n, k in QWEN3_4B_SHAPES:
+        _assert_matches_oracle(
+            lambda *args, out_dtype, _t=tile: fp8_gemm_cutlass(
+                *args, out_dtype=out_dtype, tile=_t
+            ),
+            m, n, k,
+        )
+
+
+@pytest.mark.parametrize(
+    ("m", "expected"),
+    [(1, "m32"), (16, "m32"), (32, "m32"), (64, "m32"), (65, "wide"), (512, "wide")],
+)
+def test_fp8_cutlass_m_ladder_boundaries(m, expected):
+    """自动分档只有 m32/wide 两档，边界 64 由实测定（见 kTileTable 上方的表）。
+
+    m16 仍是合法的显式 tile id，但按 5% 合并判据不参与自动分档。
+    """
+    from operators.quant_fp8.cutlass import select_tile
+
+    assert select_tile(m) == expected
+
+
+def test_fp8_cutlass_rejects_unknown_tile():
+    a, b, a_scale, b_scale = _make_operands(1, 128, 256)
+    with pytest.raises(RuntimeError, match="未知的 tile"):
+        fp8_gemm_cutlass(a, b, a_scale, b_scale, tile="nope")

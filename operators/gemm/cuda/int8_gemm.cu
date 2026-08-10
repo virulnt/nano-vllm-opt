@@ -1,28 +1,14 @@
 // W8A8 INT8 GEMM 的 launch 配置与 host 侧校验。
 //
-// 每一级 kernel 的 tile 参数、grid/block 与设计取舍写在各自的 kernels/*.cuh 里；
-// 本文件只负责：校验输入契约、按 out_dtype 分派、选一级 kernel 发射。
+// kernel 本体在 kernels/dp4a_blocktiling.cuh；本文件只负责校验输入契约、按 out_dtype
+// 分派、按 M 选 block tile 形状后发射。
 //
 // 为什么 launcher 用 pybind 而不是 extern "C" + ctypes：ctypes 只能传裸指针，拿不到
-// PyTorch 的当前 CUDA stream，kernel 会跑在默认流上——既违反 spec §3.5「使用当前
-// CUDA stream」，也让 CUDA graph 捕获直接失败（捕获中的流上不能有默认流操作）。
-//
-// 阶梯与上游 siboehm/SGEMM_CUDA 的对应关系、每一级引入的手法见各 kernels/*.cuh
-// 文件头；v9"Autotuned"不新增机制，是 v6 模板换一套 tile 参数的实例化，
-// 因此没有独立的 .cuh 文件，直接在下面用不同模板参数调用 v6 的 kernel。
+// PyTorch 的当前 CUDA stream，kernel 会跑在默认流上——既违反"使用当前 CUDA
+// stream"的约定，也让 CUDA graph 捕获直接失败（捕获中的流上不能有默认流操作）。
 
 #include "common.cuh"
-#include "kernels/10_warptiling.cuh"
-#include "kernels/11_double_buffer_split.cuh"
-#include "kernels/12_double_buffer_async.cuh"
-#include "kernels/1_naive.cuh"
-#include "kernels/2_coalesce.cuh"
-#include "kernels/3_smem.cuh"
-#include "kernels/4_blocktiling_1d.cuh"
-#include "kernels/5_blocktiling_2d.cuh"
-#include "kernels/6_vectorize.cuh"
-#include "kernels/7_bank_padding.cuh"
-#include "kernels/8_bank_swizzle.cuh"
+#include "kernels/dp4a_blocktiling.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -32,11 +18,17 @@ namespace nano_gemm {
 
 namespace {
 
-// 默认对外暴露的实现级别。改这个值等于改 `operators.gemm.cuda.int8_gemm` 的行为。
-// 默认级别固定为已验证的向量化实现；优化阶梯不保证单调，因此不得由单点冒烟
-// 结果推断其他形状上的行为。
-constexpr int kDefaultVersion = 6;
-constexpr int kMaxVersion = 12;
+// 按 M 选 block tile 的分界。两组形状都是 256 线程，区别只在每线程负责的输出子块：
+// 小 M 用 64x64 tile（每线程 4x4），大 M 用 128x128 tile（每线程 8x8）。小 M 下
+// 128x128 的 tile 大片落在 M 边界外，这部分线程只算被 mask 丢弃的结果；大 M 下
+// 64x64 让 block 数量翻倍，K 循环重复读 B 的次数随之上升。
+//
+// 阈值来自 RTX 4070 SUPER（sm_89）上 Qwen3-4B 四个 Linear 形状
+// (N, K) = (6144, 2560) / (2560, 4096) / (19456, 2560) / (2560, 9728) 的实测：
+// 四形状几何均值在 M <= 384 时 64x64 领先（M <= 128 处领先 1.3~1.6 倍），
+// M >= 448 转为 128x128 领先（M = 640 处领先 1.36 倍），384~448 之间两者相差在
+// 2% 以内。这是该卡、该组形状下的测量结果，换硬件或换形状族需要重测。
+constexpr int kSmallTileMaxM = 384;
 
 void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
                   const at::Tensor& b_scale) {
@@ -61,19 +53,21 @@ void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_
                 "all inputs must live on the same CUDA device");
 }
 
-// v10/v11/v12 共用的 warptile 形状：128x128 block、64x64 warp tile，
-// 2x2 warp 网格（4 warp = 128 线程）。TM=TN=8 时 32 个线程只能覆盖
-// (WSUBM/TM)*(WSUBN/TN)=32 个 cell，64x64 平分成 WMITER=2/WNITER=1 才满足
-// WSUBM=32、WSUBN=64 -> (32/8)*(64/8)=32；WMITER=WNITER=1（64x64 直接分）
-// 会要求 64 个 cell，超出一个 warp 的线程数，编译期 static_assert 会挡住这个配置。
-constexpr int kWtBM = 128, kWtBN = 128, kWtBK = 32;
-constexpr int kWtWM = 64, kWtWN = 64, kWtWMITER = 2, kWtWNITER = 1;
-constexpr int kWtTM = 8, kWtTN = 8, kWtThreads = 128;
+template <typename scalar_t, int BM, int BN, int BK, int TM, int TN>
+void launch_tiled(const int8_t* a_ptr, const int8_t* b_ptr, const float* as_ptr,
+                  const float* bs_ptr, scalar_t* c_ptr, int M, int N, int K, int64_t lda,
+                  int64_t ldb, int64_t ldc, cudaStream_t stream) {
+    constexpr int kThreads = (BM * BN) / (TM * TN);
+    const dim3 block(kThreads);
+    const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
+    int8_gemm_dp4a<scalar_t, BM, BN, BK, TM, TN, kThreads>
+        <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda, ldb, ldc);
+}
 
 template <typename scalar_t>
-void dispatch_version(int version, const at::Tensor& a, const at::Tensor& b,
-                      const at::Tensor& a_scale, const at::Tensor& b_scale, at::Tensor& c, int M,
-                      int N, int K, cudaStream_t stream) {
+void dispatch_tile(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
+                   const at::Tensor& b_scale, at::Tensor& c, int M, int N, int K,
+                   cudaStream_t stream) {
     const int8_t* a_ptr = a.data_ptr<int8_t>();
     const int8_t* b_ptr = b.data_ptr<int8_t>();
     const float* as_ptr = a_scale.data_ptr<float>();
@@ -83,121 +77,12 @@ void dispatch_version(int version, const at::Tensor& a, const at::Tensor& b,
     const int64_t ldb = b.stride(0);
     const int64_t ldc = c.stride(0);
 
-    switch (version) {
-        case 1: {
-            const dim3 block(16, 16);
-            const dim3 grid(NANO_CEIL_DIV(M, 16), NANO_CEIL_DIV(N, 16));
-            int8_gemm_v1_naive<scalar_t><<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr,
-                                                                     c_ptr, M, N, K, lda, ldb, ldc);
-            break;
-        }
-        case 2: {
-            constexpr int kTile = 32;
-            const dim3 block(kTile * kTile);
-            const dim3 grid(NANO_CEIL_DIV(N, kTile), NANO_CEIL_DIV(M, kTile));
-            int8_gemm_v2_coalesce<scalar_t, kTile><<<grid, block, 0, stream>>>(
-                a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda, ldb, ldc);
-            break;
-        }
-        case 3: {
-            constexpr int kTile = 32;
-            const dim3 block(kTile * kTile);
-            const dim3 grid(NANO_CEIL_DIV(N, kTile), NANO_CEIL_DIV(M, kTile));
-            int8_gemm_v3_smem<scalar_t, kTile><<<grid, block, 0, stream>>>(
-                a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda, ldb, ldc);
-            break;
-        }
-        case 4: {
-            constexpr int BM = 64, BN = 64, BK = 8, TM = 8;
-            constexpr int kThreads = (BM * BN) / TM;
-            const dim3 block(kThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
-            int8_gemm_v4_blocktiling_1d<scalar_t, BM, BN, BK, TM, kThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 5: {
-            constexpr int BM = 128, BN = 128, BK = 8, TM = 8, TN = 8;
-            constexpr int kThreads = (BM * BN) / (TM * TN);
-            const dim3 block(kThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
-            int8_gemm_v5_blocktiling_2d<scalar_t, BM, BN, BK, TM, TN, kThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 6: {
-            constexpr int BM = 128, BN = 128, BK = 32, TM = 8, TN = 8;
-            constexpr int kThreads = (BM * BN) / (TM * TN);
-            const dim3 block(kThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
-            int8_gemm_v6_vectorize<scalar_t, BM, BN, BK, TM, TN, kThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 7: {
-            constexpr int BM = 128, BN = 128, BK = 32, TM = 8, TN = 8;
-            constexpr int kThreads = (BM * BN) / (TM * TN);
-            const dim3 block(kThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
-            int8_gemm_v7_bank_padding<scalar_t, BM, BN, BK, TM, TN, kThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 8: {
-            constexpr int BM = 128, BN = 128, BK = 32, TM = 8, TN = 8;
-            constexpr int kThreads = (BM * BN) / (TM * TN);
-            const dim3 block(kThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
-            int8_gemm_v8_bank_swizzle<scalar_t, BM, BN, BK, TM, TN, kThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 9: {
-            // "Autotuned"：v6 模板换一套 tile 参数，不是新机制。
-            // sm_89 手工挑选的起点；不预设它对所有形状都更优。
-            constexpr int BM = 64, BN = 64, BK = 32, TM = 4, TN = 4;
-            constexpr int kThreads = (BM * BN) / (TM * TN);
-            const dim3 block(kThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, BN), NANO_CEIL_DIV(M, BM));
-            int8_gemm_v6_vectorize<scalar_t, BM, BN, BK, TM, TN, kThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 10: {
-            const dim3 block(kWtThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, kWtBN), NANO_CEIL_DIV(M, kWtBM));
-            int8_gemm_v10_warptiling<scalar_t, kWtBM, kWtBN, kWtBK, kWtWM, kWtWN, kWtWMITER,
-                                     kWtWNITER, kWtTM, kWtTN, kWtThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 11: {
-            const dim3 block(kWtThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, kWtBN), NANO_CEIL_DIV(M, kWtBM));
-            int8_gemm_v11_double_buffer_split<scalar_t, kWtBM, kWtBN, kWtBK, kWtWM, kWtWN,
-                                              kWtWMITER, kWtWNITER, kWtTM, kWtTN, kWtThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        case 12: {
-            const dim3 block(kWtThreads);
-            const dim3 grid(NANO_CEIL_DIV(N, kWtBN), NANO_CEIL_DIV(M, kWtBM));
-            int8_gemm_v12_double_buffer_async<scalar_t, kWtBM, kWtBN, kWtBK, kWtWM, kWtWN,
-                                              kWtWMITER, kWtWNITER, kWtTM, kWtTN, kWtThreads>
-                <<<grid, block, 0, stream>>>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
-                                             ldb, ldc);
-            break;
-        }
-        default:
-            TORCH_CHECK(false, "unknown operators.gemm.cuda kernel version: ", version);
+    if (M <= kSmallTileMaxM) {
+        launch_tiled<scalar_t, 64, 64, 32, 4, 4>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K, lda,
+                                                 ldb, ldc, stream);
+    } else {
+        launch_tiled<scalar_t, 128, 128, 32, 8, 8>(a_ptr, b_ptr, as_ptr, bs_ptr, c_ptr, M, N, K,
+                                                   lda, ldb, ldc, stream);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -210,20 +95,17 @@ void dispatch_version(int version, const at::Tensor& a, const at::Tensor& b,
 /// \param a_scale [M] float32，per-token 激活 scale。
 /// \param b_scale [N] float32，per-channel 权重 scale。
 /// \param out_dtype 输出浮点类型，须为 fp16 或 bf16。
-/// \param version 优化阶梯的级别（1-12）；<=0 表示用当前默认级别。
 /// \return [M, N] 的 out_dtype 张量。
 ///
+/// block tile 形状由 M 在 host 侧选定（见 kSmallTileMaxM），对调用方不可见：两组形状
+/// 是同一 kernel 的不同模板实例，数值口径完全一致，不是精度或语义不同的两条路径。
 /// 全程在当前 CUDA stream 上执行，无 host 同步，可被 CUDA graph 捕获。
 at::Tensor int8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                          const at::Tensor& b_scale, at::ScalarType out_dtype, int64_t version) {
+                          const at::Tensor& b_scale, at::ScalarType out_dtype) {
     const at::cuda::CUDAGuard guard(a.device());
     check_inputs(a, b, a_scale, b_scale);
     TORCH_CHECK(out_dtype == at::kHalf || out_dtype == at::kBFloat16,
                 "operators.gemm.cuda only supports fp16/bf16 output, got ", out_dtype);
-
-    const int level = version > 0 ? static_cast<int>(version) : kDefaultVersion;
-    TORCH_CHECK(level >= 1 && level <= kMaxVersion, "operators.gemm.cuda version must be in [1, ",
-                kMaxVersion, "], got ", level);
 
     const int M = static_cast<int>(a.size(0));
     const int N = static_cast<int>(b.size(0));
@@ -236,14 +118,10 @@ at::Tensor int8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Te
 
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_SWITCH(out_dtype, "int8_gemm_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                           dispatch_version<scalar_t>(level, a, b, a_scale, b_scale, c, M, N, K,
-                                                      stream);
+                           dispatch_tile<scalar_t>(a, b, a_scale, b_scale, c, M, N, K, stream);
                        }));
     return c;
 }
-
-/// \brief 当前默认对外的实现级别，供 test/benchmark 打印路径用。
-int64_t default_version() { return kDefaultVersion; }
 
 } // namespace nano_gemm
 
@@ -255,15 +133,12 @@ int64_t default_version() { return kDefaultVersion; }
 namespace nano_gemm {
 
 at::Tensor int8_gemm_cuda(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                          const at::Tensor& b_scale, at::ScalarType out_dtype, int64_t version);
-
-int64_t default_version();
+                          const at::Tensor& b_scale, at::ScalarType out_dtype);
 
 } // namespace nano_gemm
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.gemm CUDA backend (INT8 W8A8)";
     m.def("int8_gemm", &nano_gemm::int8_gemm_cuda, py::arg("a"), py::arg("b"), py::arg("a_scale"),
-          py::arg("b_scale"), py::arg("out_dtype"), py::arg("version") = 0);
-    m.def("default_version", &nano_gemm::default_version);
+          py::arg("b_scale"), py::arg("out_dtype"));
 }

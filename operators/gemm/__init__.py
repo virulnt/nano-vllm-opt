@@ -2,7 +2,7 @@
 
 W8A8 线性层的矩阵乘核心：``int8 @ int8 -> int32``，反量化融进 epilogue。
 
-共同契约（四个 backend 必须一致，来自 spec §2.2）：
+共同契约（五个 backend 必须一致）：
 
 * ``a: int8[M, K]``、``b: int8[N, K]``——``b`` 与 ``nn.Linear`` 权重同布局，
   算的是 ``a @ b.T``。**任何 backend 都不得要求调用方额外转置或重排**。
@@ -12,7 +12,7 @@ W8A8 线性层的矩阵乘核心：``int8 @ int8 -> int32``，反量化融进 ep
 * ``M = 0`` 合法，返回空张量；``K`` / ``N`` 不整除 tile 时由各 backend 自行 mask。
 
 ``b: [N, K]`` 沿 K 连续，对 tensor core 恰好是天然的 TN layout（A/B 都沿归约维
-连续），这是 ``cuda/`` 与 ``cutlass/`` 都不需要预重排权重的原因。
+连续），这是 ``cuda/``、``cutlass/`` 与 ``cute/`` 都不需要预重排权重的原因。
 
 惰性导入子模块（PEP 562），理由同 `operators.mini_flash_attention`：CPU-only 环境下
 ``import operators.gemm`` 不应触发 Triton 编译或 CUDA/CUTLASS extension 构建。

@@ -12,7 +12,7 @@ import torch
 from operators.kv_cache.triton.store_per_token_head import KV_SCALE_MIN, SCORE_EPS
 
 # attention 公式的唯一事实源在 operators；这里只负责 INT8 KV 的量化/gather 语义，
-# 不复制一份 softmax 实现（spec §8.2）。
+# 不复制一份 softmax 实现。
 from operators.mini_flash_attention.pytorch import decode_attention_ref, varlen_attention_ref
 
 
@@ -176,33 +176,23 @@ def dequantize_symmetric_fp8(
     return (payload.float() * scales.unsqueeze(-1)).to(out_dtype)
 
 
-def _resolve_score_target(
+def _validate_score_sum(
     score_sum: torch.Tensor | None,
-    score_target: torch.Tensor | None,
-) -> torch.Tensor | None:
-    if score_sum is not None and score_target is not None:
-        raise ValueError("score_sum 与 score_target 不能同时提供")
-    return score_target if score_target is not None else score_sum
-
-
-def _validate_score_target(
-    target: torch.Tensor | None,
     *,
-    by_query: bool,
-    num_tokens: int,
-    num_blocks: int,
+    expected_shape: tuple[int, int, int],
     device: torch.device,
+    layer_id: int,
 ) -> None:
-    if target is None:
+    if score_sum is None:
         return
-    if target.dtype != torch.float32:
-        raise TypeError("score_target 必须为 float32")
-    expected = num_tokens if by_query else num_blocks
-    if target.ndim != 1 or not target.is_contiguous() or target.numel() != expected:
-        kind = "query 行数" if by_query else "物理块数"
-        raise ValueError(f"score_target 必须为长度等于{kind}的一维连续 tensor")
-    if target.device != device:
-        raise ValueError("score_target 必须与 storage 位于同一 device")
+    if score_sum.dtype != torch.float32:
+        raise TypeError("score_sum 必须为 float32")
+    if tuple(score_sum.shape) != expected_shape or not score_sum.is_contiguous():
+        raise ValueError("score_sum 必须为连续 [num_blocks, block_size, kv_heads]")
+    if score_sum.device != device:
+        raise ValueError("score_sum 必须与 storage 位于同一 device")
+    if type(layer_id) is not int or layer_id < 0:
+        raise ValueError("启用 score_sum 时 layer_id 必须是非负 int")
 
 
 def _accumulate_scores(
@@ -210,26 +200,50 @@ def _accumulate_scores(
     value: torch.Tensor,
     slots: torch.Tensor,
     valid: torch.Tensor,
-    target: torch.Tensor | None,
+    score_sum: torch.Tensor | None,
     *,
-    by_query: bool,
-    block_size: int,
+    layer_id: int,
 ) -> None:
-    if target is None or not bool(valid.any()):
+    if score_sum is None or not bool(valid.any()):
         return
-    key_norm = key.float().norm(dim=-1)  # (tokens, heads)
-    value_norm = value.float().norm(dim=-1)
-    ratio = value_norm / (key_norm + SCORE_EPS)
-    finite = torch.isfinite(key).all(dim=-1) & torch.isfinite(value).all(dim=-1)
+    key_f = key.float()
+    value_f = value.float()
+    finite = torch.isfinite(key_f).all(dim=-1) & torch.isfinite(value_f).all(dim=-1)
+
+    def absmax_rms(vectors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        cleaned = torch.where(finite[..., None], vectors, torch.zeros_like(vectors))
+        absmax = cleaned.abs().amax(dim=-1)
+        divisor = torch.where(absmax > 0.0, absmax, torch.ones_like(absmax))
+        rms = (cleaned / divisor[..., None]).square().sum(dim=-1).sqrt()  # 恒 >= 1（absmax>0 时）
+        return absmax, rms
+
+    key_absmax, key_rms = absmax_rms(key_f)
+    value_absmax, value_rms = absmax_rms(value_f)
+    # ratio = value_norm/(key_norm+eps)，norm = absmax*rms。按 key_absmax 单边
+    # 归一（(value_absmax/key_absmax)*rms 之比）在 key_absmax 极小时会把
+    # value_absmax/key_absmax 和 eps/key_absmax 本身推出 fp32 值域，把一个
+    # 真实有限值（如 key=1e-38, value=1.0，真值约 1.13e7）算成 inf——
+    # 这是比 bf16 极值 NaN 更隐蔽的回归，同一 head_dim=128 实测触发。
+    # 改为按两个 absmax 中较大者 m 归一：两个比值 absmax/m 都落在 [0,1]，
+    # 不会反向放大。key_absmax==0（key 恒零）时 m=value_absmax，
+    # key_absmax/m=0，与旧的 zero_key 分支代数等价，因此不再需要单独分支；
+    # 真值超出 FP32 值域时饱和到 finfo.max：score 页是持久排序元数据，
+    # 有限模型输入和跨层累加都不能把 inf 留给 eviction。
+    m = torch.maximum(key_absmax, value_absmax)
+    m_safe = torch.where(m > 0.0, m, torch.ones_like(m))
+    key_ratio = key_absmax / m_safe
+    value_ratio = value_absmax / m_safe
+    scaled_ratio = (value_ratio * value_rms) / (key_ratio * key_rms + SCORE_EPS / m_safe)
+    scaled_ratio = scaled_ratio.clamp_max(torch.finfo(torch.float32).max)
+    ratio = torch.where(m > 0.0, scaled_ratio, torch.zeros_like(scaled_ratio))
     ratio = torch.where(finite, ratio, torch.zeros_like(ratio))
-    num_heads = key.shape[1]
-    if by_query:
-        indices = torch.arange(key.shape[0], device=key.device, dtype=torch.long)[
-            valid
-        ].repeat_interleave(num_heads)
+    flat_score = score_sum.view(-1, key.shape[1])
+    valid_slots = slots[valid]
+    if layer_id == 0:
+        flat_score[valid_slots] = ratio[valid]
     else:
-        indices = (slots[valid] // block_size).repeat_interleave(num_heads)
-    target.index_add_(0, indices, ratio[valid].reshape(-1))
+        flat_score.index_add_(0, valid_slots, ratio[valid])
+        flat_score.clamp_max_(torch.finfo(torch.float32).max)
 
 
 def scatter_int8_reference(
@@ -242,13 +256,12 @@ def scatter_int8_reference(
     v_scales: torch.Tensor,
     score_sum: torch.Tensor | None = None,
     *,
-    score_target: torch.Tensor | None = None,
-    by_query: bool = False,
+    layer_id: int = 0,
 ) -> None:
-    """参考量化并按扁平 slot 同步写入 payload 与缩放页。
+    """参考量化并按扁平 slot 同步写入 payload、缩放页与可选分数。
 
-    score_sum 非 None 时与融合核同语义：把量化前的 ‖V‖₂/(‖K‖₂+ε)
-    按 (token, kv_head) 累加到 slot 所在物理块。"""
+    layer 0 按物理 slot/head 覆盖量化前范数比，后续层只累加本轮贡献。
+    """
     _validate_storage(k_cache, v_cache, k_scales, v_scales)
     if key.shape != value.shape or key.ndim != 3:
         raise ValueError("key/value 必须同 shape 且为 [tokens, heads, dim]")
@@ -266,13 +279,11 @@ def scatter_int8_reference(
         raise ValueError("slot_mapping 必须为长度等于 token 数的一维 int32 tensor")
     if slot_mapping.device != k_cache.device:
         raise ValueError("slot_mapping 必须与 storage 位于同一 device")
-    target = _resolve_score_target(score_sum, score_target)
-    _validate_score_target(
-        target,
-        by_query=by_query,
-        num_tokens=key.shape[0],
-        num_blocks=k_cache.shape[0],
+    _validate_score_sum(
+        score_sum,
+        expected_shape=tuple(k_cache.shape[:-1]),
         device=k_cache.device,
+        layer_id=layer_id,
     )
 
     flat_k = k_cache.view(-1, *k_cache.shape[2:])
@@ -299,9 +310,8 @@ def scatter_int8_reference(
         value,
         slots,
         valid,
-        target,
-        by_query=by_query,
-        block_size=k_cache.shape[1],
+        score_sum,
+        layer_id=layer_id,
     )
 
 
@@ -315,10 +325,9 @@ def scatter_fp8_reference(
     v_scales: torch.Tensor,
     score_sum: torch.Tensor | None = None,
     *,
-    score_target: torch.Tensor | None = None,
-    by_query: bool = False,
+    layer_id: int = 0,
 ) -> None:
-    """参考 FP8 E4M3FN 量化并按扁平 slot 写入 payload 与缩放页。"""
+    """参考 FP8 E4M3FN 量化并按扁平 slot 写入 payload、缩放页与可选分数。"""
     _validate_storage(
         k_cache, v_cache, k_scales, v_scales, payload_dtype=torch.float8_e4m3fn
     )
@@ -338,13 +347,11 @@ def scatter_fp8_reference(
         raise ValueError("slot_mapping 必须为长度等于 token 数的一维 int32 tensor")
     if slot_mapping.device != k_cache.device:
         raise ValueError("slot_mapping 必须与 storage 位于同一 device")
-    target = _resolve_score_target(score_sum, score_target)
-    _validate_score_target(
-        target,
-        by_query=by_query,
-        num_tokens=key.shape[0],
-        num_blocks=k_cache.shape[0],
+    _validate_score_sum(
+        score_sum,
+        expected_shape=tuple(k_cache.shape[:-1]),
         device=k_cache.device,
+        layer_id=layer_id,
     )
 
     flat_k = k_cache.view(-1, *k_cache.shape[2:])
@@ -371,9 +378,8 @@ def scatter_fp8_reference(
         value,
         slots,
         valid,
-        target,
-        by_query=by_query,
-        block_size=k_cache.shape[1],
+        score_sum,
+        layer_id=layer_id,
     )
 
 

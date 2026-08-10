@@ -6,28 +6,26 @@ tags: [evaluation, quality-gate, ppl, fidelity, recovery]
 openwiki:
   roles: [testing, workflow]
   change_kinds: [quality, evaluation]
-  source_paths: [tests/benchmarks/eval_harness.py, tests/benchmarks/fidelity_gate.py, tests/benchmarks/metrics.py, tests/benchmarks/lm_eval_adapter.py]
-  symbols: [compute_ppl, compute_ppl_chunked, compute_fidelity, recovery_pct, NanoVLLMLM]
-  test_paths: [tests/benchmarks/test_fidelity_gate.py, tests/benchmarks/test_quality_utils.py, tests/benchmarks/test_baselines.py]
+  source_paths: [myvllm/engine/llm_engine.py, results/]
+  symbols: [LLMEngine.forward_logits, LLMEngine.forward_logits_chunked]
   invariants: [fresh PPL 不读取分页量化 KV，量化 KV 质量必须通过 chunked 路径测量。, fp16 存储的 logits fidelity 是回归门禁而非可对外引用的精确 KL。, 性能结论必须在相同模型工件、样本和执行路径下通过质量门禁。]
-  validation_commands: [uv run pytest tests/benchmarks/test_fidelity_gate.py tests/benchmarks/test_quality_utils.py tests/benchmarks/test_baselines.py -q]
 ---
 
 # 性能优化的质量门禁
 
-性能优化只有在输出质量未发生未解释退化时才可进入[三层性能归因](benchmarks.md)。本仓库保留 PPL、逐 logits fidelity、任务 Recovery、生成 token 对齐和 lm-eval adapter；它们回答不同问题，不能用单一指标替代全部门禁，也不能把数学 oracle 的通过误写成真实 compressed-tensors W8A8 引擎已通过。
+性能优化只有在输出质量未发生未解释退化时才可进入[三层性能归因](benchmarks.md)。本页保留 PPL、逐 logits fidelity、任务 Recovery、生成 token 对齐和 adapter parity 的门禁口径；当前工作树不再保留其中独立的 PPL/fidelity/lm-eval 执行器。它们回答不同问题，不能用单一指标替代全部门禁，也不能把数学 oracle 的通过误写成真实 compressed-tensors W8A8 引擎已通过。
 
 ## 门禁矩阵
 
 | 门禁 | 入口与输出 | 适用变化 | 关键边界 |
 |---|---|---|---|
-| PPL | `eval_harness.compute_ppl()` / `compute_ppl_chunked()` | 权重量化、KV 量化、attention consumer | fresh 整段 prefill 读取本轮原精度 K/V，不会测到量化 KV；只有 chunked 后续块真正消费分页 KV |
-| 逐 logits fidelity | `fidelity_gate.compute_fidelity()`：finite ratio、mean/median/p95/max KL、top-1 agreement | W8A8 权重、量化 KV、backend 接线回归 | 子进程保存 FP16 logits，父进程 FP32 计算；适合作相对回归门禁，不是可对外引用的精确 KL |
-| Recovery | `metrics.recovery_pct()`、`macro_recovery()`、`worst_task_recovery()` | lm-eval 任务分数相对 FP 基线 | 必须同任务、filter、样本和基线；`FP16=0` 返回 NaN，不能伪造百分比 |
-| 生成对齐 | `output_equal()`、贪心逐 token 比较；EAGLE-3 e2e 测试 | 执行路径、采样/投机正确性 | 贪心逐 token 相等是强 correctness 探针，不等同于开放式任务质量 |
-| adapter parity | `NanoVLLMLM.loglikelihood()` / `generate_until()` | lm-eval 接入与用户消费面 | BPE 边界采用联合分词；不支持 rolling PPL，`until` 在字符串层截断 |
+| PPL | 使用相同语料、模型工件和运行身份的 fresh 与 chunked 前向测量 | 权重量化、KV 量化、attention consumer | fresh 整段 prefill 读取本轮原精度 K/V，不会测到量化 KV；只有 chunked 后续块真正消费分页 KV |
+| 逐 logits fidelity | 对齐位置上的 finite ratio、KL 与 top-1 agreement | W8A8 权重、量化 KV、backend 接线回归 | 适合作相对回归门禁，不是可对外引用的精确 KL；当前工作树没有独立执行器 |
+| Recovery | 同一任务、filter 和样本下相对 FP 基线的每任务、macro 与最差任务比较 | 任务级质量 | 必须保留基线与候选的配对身份；当前工作树没有 lm-eval adapter |
+| 生成对齐 | 贪心逐 token 比较；EAGLE-3 端到端正确性测试 | 执行路径、采样/投机正确性 | 贪心逐 token 相等是强 correctness 探针，不等同于开放式任务质量 |
+| adapter parity | 真实任务框架经公开 LLM 接口消费模型 | lm-eval 接入与用户消费面 | 当前工作树没有 adapter 实现；不能静默模拟 rolling PPL 或字符串截断行为 |
 
-`NanoVLLMLM` 通过真实 `LLM.forward_logits()` 和 `generate()` 接入任务框架，因此 adapter 层通过比只测 `metrics.py` 更接近用户消费面；但任务结果仍必须与结构化运行身份绑定，不能从单元测试生成性能或精度结论。
+历史 adapter 设计通过真实 `LLM.forward_logits()` 和 `generate()` 接入任务框架，因此 adapter parity 比单独的公式检查更接近用户消费面；当前工作树没有 `NanoVLLMLM` 实现。若恢复该能力，任务结果仍必须与结构化运行身份绑定，不能从单元测试生成性能或精度结论。
 
 ## 路径隔离：权重与 KV
 
@@ -46,25 +44,19 @@ flowchart TD
 ## 质量门禁工作流
 
 1. **固定身份。** 记录 FP 基线与候选的模型工件血缘、量化方案、KV dtype、attention backend、样本指纹、seed 和 revision。
-2. **先做 finite/logits 探针。** 非有限位置必须由 `finite_ratio` 暴露；全非有限时 `compute_fidelity()` 返回 0 个有效位置和 NaN 指标，而不是在 reduction 中崩溃。
+2. **先做 finite/logits 探针。** 非有限位置应单独报告；有效位置上的 KL 与 top-1 比较不得以 reduction 崩溃或伪造数值掩盖全非有限情形。
 3. **按变化选择 fresh/chunked PPL。** 改权重/GEMM 先 fresh；改 KV store、scale 或分页 consumer 必须 chunked；跨两者则两档都跑。
-4. **跑任务 Recovery 与 adapter parity。** 对公开质量结论，报告每任务绝对差、Recovery、macro 和 worst-task，不只报平均值。adapter 行为变化需验证真实 `NanoVLLMLM` 消费路径。
+4. **跑任务 Recovery 与 adapter parity。** 对公开质量结论，报告每任务绝对差、Recovery、macro 和最差任务，不只报平均值。adapter 行为变化需验证真实用户消费路径。
 5. **最后关联性能。** 只有在相同候选配置通过质量门禁后，才能把[算子→引擎→端到端](benchmarks.md)的性能证据归于该优化。门禁阈值必须由 feature spec 或实验协议事先给定；源码没有统一阈值时应写“未覆盖”，不能临时发明。
 
 RTN/SmoothQuant 测试只证明公式与 fold 行为，它们是[量化数学参考](../quantization/other-paths.md)，不是正式 W8A8 的 artifact、loader 或用户导入面验证。
 
-## 变更导航与最小验证
+## 变更导航与验证边界
 
-- 改 PPL 位置对齐或 chunked 语义：`tests/benchmarks/eval_harness.py` 的 `compute_ppl*`，同时核对 `LLMEngine.forward_logits*`；需要真实模型时条件性运行 GPU 探针。
-- 改 KL/top-1/Recovery 公式：`metrics.py`、`fidelity_gate.py`；先跑纯 CPU `test_fidelity_gate.py`。
-- 改 lm-eval 对接：`lm_eval_adapter.py` 的 `encode_pair()`、`NanoVLLMLM._score()`、`generate_until()`；注意 rolling PPL 明确不支持，不能静默模拟。
-- 改样本抽取或配置矩阵：从 `quality_utils.py`、`baselines.py` 开始，保持数据指纹和 FP/candidate 配对。
+本次仓库精简已移除 `tests/benchmarks/eval_harness.py`、`fidelity_gate.py`、`metrics.py`、`lm_eval_adapter.py` 及其独立 `test_*.py`。上表保留的是质量门禁**方法论和历史结果的判读口径**，不是当前工作树可执行的脚本/API 清单；不要按旧路径寻找或恢复评测入口。
 
-```bash
-# CPU：质量公式、非有限值、样本与矩阵协议
-uv run pytest tests/benchmarks/test_fidelity_gate.py tests/benchmarks/test_quality_utils.py tests/benchmarks/test_baselines.py -q
-```
-
-真实模型质量实验是条件性长检查：调用 `compute_ppl*`、`op_dump_logits` 或 `NanoVLLMLM` 的上层实验必须显式提供模型工件、语料/任务、输出位置和运行身份；不要把模块导入或纯函数测试当成模型门禁已经执行。
+- 改 `LLMEngine.forward_logits()` 或 `LLMEngine.forward_logits_chunked()`：先按本页 fresh/chunked 隔离原则审查，运行拥有该路径的引擎聚焦测试；真实 PPL/logits/Recovery 工具在当前工作树未覆盖。
+- 改量化权重、KV store 或 attention consumer：除了正确性测试，若需要发表质量或性能结论，必须先补齐可复现的质量测量及运行身份，再进入[三层性能归因](benchmarks.md)；不能以历史脚本或结果替代当前验证。
+- 当前可执行的最小通用回归是 `uv run pytest tests -q`。真实模型质量实验仍是条件性长检查，必须显式提供模型工件、语料/任务、输出位置和运行身份。
 
 `results/` 中历史数值只在报告写明的样本、环境和路径下成立。当前工具存在不表示旧实验可直接重跑；缺少对应结构化结果或 manifest 时，任何性能/质量数字都应标为“未覆盖”。

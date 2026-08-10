@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <float.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace nano_fused_quant {
@@ -82,6 +84,33 @@ __device__ __forceinline__ float symmetric_scale(float absmax) {
 __device__ __forceinline__ int8_t quantize_symmetric(float y, float inv_scale) {
     const float q = fminf(fmaxf(rintf(y * inv_scale), -kSymMax), kSymMax);
     return static_cast<int8_t>(q);
+}
+
+// 对称 per-token FP8 E4M3 的公共量化尾段。口径与 Triton 的 producer_fp8.py 及
+// PyTorch oracle 一致，非有限值的三条规则见 per_token_reduce.cuh 的同名 helper
+// （那里记录了定这套规则所依据的标量探针实测）：
+//   scale = absmax == 0 ? 1.0 : absmax / 448
+//   +-Inf -> 饱和到 +-448；NaN -> 原样透传且不进 clamp；其余 -> clamp 后 cast。
+//
+// scale 的除法用 __fdiv_rn 强制正确舍入：nvcc 在 -O3 下会把常量除数换成倒数乘，
+// 那条路径相对精确值的误差是正确舍入的约 6 倍（实测 3.99e-10 vs 6.65e-11）。
+constexpr float kFp8Max = 448.0f;
+
+__device__ __forceinline__ float fp8_scale(float absmax) {
+    return absmax == 0.0f ? 1.0f : __fdiv_rn(absmax, kFp8Max);
+}
+
+__device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float y, float inv_scale) {
+    if (y != y) {
+        return __nv_fp8_e4m3(y); // NaN 透传：fminf/fmaxf 遇 NaN 会返回另一个操作数
+    }
+    if (y == INFINITY) {
+        return __nv_fp8_e4m3(kFp8Max);
+    }
+    if (y == -INFINITY) {
+        return __nv_fp8_e4m3(-kFp8Max);
+    }
+    return __nv_fp8_e4m3(fminf(fmaxf(y * inv_scale, -kFp8Max), kFp8Max));
 }
 
 } // namespace nano_fused_quant

@@ -195,9 +195,8 @@ class Scheduler:
 
     def postprocess_speculative(
         self, seqs: list[Sequence], accepted_lists: list[list[int]]
-    ) -> dict[int, int]:
-        """提交投机验证结果并返回每序列可提交的 query score 行数。"""
-        commit_rows: dict[int, int] = {}
+    ) -> None:
+        """提交投机验证结果并维护 block-boundary 与开放尾块边界。"""
         for seq, accepted in zip(seqs, accepted_lists):
             query_rows = seq.num_scheduled_tokens
             if seq.is_prefill:
@@ -208,23 +207,19 @@ class Scheduler:
                 if accepted:
                     seq.append_token(accepted[0])
                     self._check_finish(seq, accepted[0])
-                commit_rows[seq.seq_id] = 0 if seq.is_finished else query_rows
             else:
-                # decode 段：EOS/max_tokens 二次截断后才是最终 score 提交前缀。
+                # decode 段：EOS/max_tokens 二次截断后才是逻辑接受前缀。
                 accepted = self._truncate_on_stop(seq, accepted)
                 seq.commit_verified(accepted)
                 if self.corpus is not None:                # eagle3 模式没有共享语料
                     self.corpus.record(seq.token_ids)      # 喂给共享语料，供其它序列复用
                 if seq.is_finished:
                     seq.num_scheduled_tokens = 0
-                    commit_rows[seq.seq_id] = 0
                 else:
                     seq.num_scheduled_tokens = len(accepted)
                     self.block_manager.hash_blocks(seq)
                     seq.num_cached_tokens += seq.num_scheduled_tokens
                     seq.num_scheduled_tokens = 0
-                    commit_rows[seq.seq_id] = len(accepted)
-            rows = commit_rows[seq.seq_id]
             start_retained = self._eviction_step_starts.pop(seq.seq_id, None)
             if start_retained is not None and not seq.is_finished:
                 distance = self.block_size - start_retained % self.block_size
@@ -232,9 +227,6 @@ class Scheduler:
                     f"seq {seq.seq_id} speculative step 从 retained={start_retained} "
                     f"跨过 eviction closure 到 {seq.retained_tokens}"
                 )
-            assert 0 <= rows <= query_rows, (
-                f"seq {seq.seq_id} score 提交行数 {rows} 超出 query_rows={query_rows}"
-            )
             if self.eviction_enabled and not seq.is_finished:
                 # active 序列始终有一个尚未写 KV 的逻辑尾 token；它恰好开启新块时，
                 # scheduler 可等到下一步再分配该块，也可能因本步 staged draft 已提前
@@ -248,8 +240,6 @@ class Scheduler:
                     f"seq {seq.seq_id} block_table={len(seq.block_table)} 不在 "
                     f"cached_blocks={cached_blocks}..num_blocks={seq.num_blocks}"
                 )
-        return commit_rows
-
     def _truncate_on_stop(self, seq: Sequence, accepted: list[int]) -> list[int]:
         # 在接受区间内逐 token 判 EOS / max_tokens，命中即截断并 FINISH。
         base = (seq.num_tokens - len(seq.draft_tokens)) - seq.num_prompt_tokens  # 本步前已有的完成数
