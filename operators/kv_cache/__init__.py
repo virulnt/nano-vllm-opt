@@ -17,8 +17,8 @@
   ``store_per_token_head``（融合 INT8/FP8 量化 + scatter，含 `PagedEviction` 依赖的
   ``score_sum`` 旁挂统计）、``materialize_quantized``（"乙档"评测对照，不进生产推理路径）。
 * ``cuda``：``store_fp16`` 与原生 FP16/BF16 attention、``store_int8``（含
-  ``score_sum``）与原生 INT8 decode，以及 ``store_fp8`` 与 correctness-first FP8 decode
-  都在显式 ``attention_backend="cuda"`` 下可达；INT8/FP8 decode 都有 split-K，量化分页
+  ``score_sum``）与原生 INT8 decode，以及 ``store_fp8`` 与 warp 协作 FP8 decode
+  都在显式 ``attention_backend="cuda"`` 下可达；INT8/FP8 decode 共用 split-K，量化分页
   prefill 也走 correctness-first CUDA kernel。``materialize_quantized`` 仅是"乙档"评测
   对照，不接生产 attention。
 

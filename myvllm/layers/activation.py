@@ -6,7 +6,6 @@ from operators.fused_quant.cuda import silu_and_mul_quantized as silu_and_mul_qu
 from operators.fused_quant.cuda import (
     silu_and_mul_quantized_fp8 as silu_and_mul_quantized_fp8_cuda,
 )
-from operators.fused_quant.triton import silu_and_mul_quantized, silu_and_mul_quantized_fp8
 from myvllm.layers.linear import (
     get_execution_plan,
     get_w8a8_fp8_producer_backend,
@@ -14,19 +13,26 @@ from myvllm.layers.linear import (
 )
 from myvllm.quant.scheme import ExecutionPlan
 
-# producer fusion 的量化目标按当前进程级执行方案选择，与 layernorm.py 同一模式：
-# 先按执行方案选 INT8/FP8，再按 Config 的 producer backend 选实现。
-_SILU_AND_MUL_INT8_BY_BACKEND = {
-    "triton": silu_and_mul_quantized,
-    "cuda": silu_and_mul_quantized_cuda,
-}
-_SILU_AND_MUL_FP8_BY_BACKEND = {
-    "triton": silu_and_mul_quantized_fp8,
-    "cuda": silu_and_mul_quantized_fp8_cuda,
-}
-_SILU_AND_MUL_QUANT_BY_PLAN = {
-    ExecutionPlan.W8A8_FP8: _SILU_AND_MUL_FP8_BY_BACKEND,
-}
+def _silu_and_mul_quantized_impl(plan: ExecutionPlan, backend: str):
+    """只导入显式选择的 producer backend，CUDA 主线不加载 Triton 模块。"""
+    if backend == "cuda":
+        return (
+            silu_and_mul_quantized_cuda
+            if plan is ExecutionPlan.W8A8_INT8
+            else silu_and_mul_quantized_fp8_cuda
+        )
+    if backend != "triton":
+        raise ValueError(f"未知 fused activation producer backend: {backend!r}")
+    from operators.fused_quant.triton import (
+        silu_and_mul_quantized,
+        silu_and_mul_quantized_fp8,
+    )
+
+    return (
+        silu_and_mul_quantized
+        if plan is ExecutionPlan.W8A8_INT8
+        else silu_and_mul_quantized_fp8
+    )
 
 
 class SiluAndMul(nn.Module):
@@ -61,10 +67,16 @@ class SiluAndMul(nn.Module):
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """SiluAndMul 直接产生 A8，避免写回 FP 中间激活。"""
-        if self.execution_plan is ExecutionPlan.W8A8_INT8:
-            return _SILU_AND_MUL_INT8_BY_BACKEND[self.int8_producer_backend](x)
-        assert self.execution_plan in _SILU_AND_MUL_QUANT_BY_PLAN, (
+        assert self.execution_plan in (
+            ExecutionPlan.W8A8_INT8,
+            ExecutionPlan.W8A8_FP8,
+        ), (
             f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
             f"方案 {self.execution_plan!r} 未注册融合量化核"
         )
-        return _SILU_AND_MUL_QUANT_BY_PLAN[self.execution_plan][self.fp8_producer_backend](x)
+        backend = (
+            self.int8_producer_backend
+            if self.execution_plan is ExecutionPlan.W8A8_INT8
+            else self.fp8_producer_backend
+        )
+        return _silu_and_mul_quantized_impl(self.execution_plan, backend)(x)

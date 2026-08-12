@@ -17,17 +17,14 @@ import triton.language as tl
 # tests/kernels/test_paged_decode_quantized.py::test_decode_num_warps_is_tuned 的注释里。
 DECODE_NUM_WARPS = 4
 
-# split-K 归并核（paged_decode_quantized_merge.py）与路由（本文件、splitk 模块）
-# 共用的槽位上限：单 program 一次性 tl.load 全部 [MAX_SPLITS, HEAD_DIM]，定义在
-# 此处而非 splitk 模块，避免 splitk ↔ merge 之间形成模块级循环 import
-# （两者都要拿这个常量，同时 splitk 又要导入 merge 的归并函数）。
-MAX_SPLITS = 8
-
-# 延迟到常量定义之后导入，split-K 模块复用同一 launch 配置而不形成循环初始化。
-from .paged_decode_quantized_splitk import (  # noqa: E402
+from operators.mini_flash_attention.quantized_decode import (
+    MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
     auto_quantized_decode_num_splits,
-    paged_decode_quantized_splitk,
 )
+
+# split-K kernel 反向复用本模块的 launch 配置，因此延迟导入具体实现以避免循环初始化；
+# host 路由契约已在 backend-neutral 模块中，不参与这个循环。
+from .paged_decode_quantized_splitk import paged_decode_quantized_splitk  # noqa: E402
 
 
 @triton.jit

@@ -11,6 +11,11 @@ serving 表，而不是替代 kernel 微基准。它固定一组 synthetic 多�
 每格单起进程是刻意的：引擎持有全局 process group / 固定 shm，且 KV 池大小受当时
 显存环境影响。失败格保留在 JSON 里，不因为后续格成功而删除。
 
+`--stage` 打开消融模式：按「每级只多开一个变量」的阶梯逐级重跑整条并发阶梯，汇总成
+一张消融表（每级的 KV 容量、满足 SLO 的最大并发、固定单用户出词速率处的吞吐、该点
+的 P99）。裸吞吐跨配置不可比——把 batch 调大总能把它做高，代价是每个用户变慢；固定
+单用户速率处取值才是可比口径。
+
 
 测试入口：
     uv run pytest tests/benchmarks -q
@@ -24,15 +29,33 @@ import os
 import statistics
 import sys
 import tempfile
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from random import Random
 from typing import Any, Mapping, Sequence
 
-from tests.benchmarks.kv_cache_memory import kv_cache_memory_report
 from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
+from tests.benchmarks.kv_cache_memory import kv_cache_memory_report
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
+
+# 枚举值由 CLI 与 --stage 解析共用：两处各写一份迟早会漂移，而消融表最怕的就是
+# 某一级悄悄跑了个和标签不符的配置。
+_QUANT_CHOICES = ("none", "int8", "w8a8", "w8a8_fp8", "w4a16")
+_KV_DTYPE_CHOICES = ("fp16", "int8", "int8_per_token_head", "fp8_per_token_head")
+_ATTENTION_CHOICES = ("triton", "flash_attn", "cuda")
+_OPERATOR_CHOICES = ("cutlass", "cuda", "triton")
+_EVICTION_CHOICES = ("score", "oldest")
+
+# MLPerf Inference v5.1 Llama3.1-8B 的 Interactive 档阈值（TTFT 0.5s / TPOT 30ms）。
+# 借的是阈值口径，不是合规声明：MLPerf 提交还要求 LoadGen 驱动、精度门槛与
+# early-stopping 判定，本入口都不具备。
+_DEFAULT_SLO_TTFT_MS = 500.0
+_DEFAULT_SLO_TPOT_MS = 30.0
+
+# 未传 --stage 时那一级的标签；用它把单配置运行的输出保持成改动前的样子。
+_DEFAULT_STAGE_LABEL = "default"
 
 
 # --- 纯函数：CLI 与汇总 --------------------------------------------------------
@@ -51,13 +74,326 @@ def parse_int_list(text: str, *, name: str) -> list[int]:
     return values
 
 
+@dataclass(frozen=True)
+class StageSpec:
+    """消融阶梯的一级：一组固定引擎配置，跑与其它级完全相同的并发阶梯。
+
+    字段缺省时继承顶层 CLI 的同名参数，所以阶梯里只需写出「本级新增的那个变量」。
+    非目标变量（prompt/output 长度、seed、warmup、repeats、并发阶梯）刻意不提供
+    per-stage 入口：跨级相同应由结构保证，而不是靠调用者每次自觉写对。
+    """
+
+    label: str
+    model: str
+    quantization: str                   # "none" 表示原精度权重
+    kvcache_dtype: str
+    attention_backend: str
+    operator_backend: str
+    kv_eviction_budget_tokens: int | None
+    kv_eviction_strategy: str
+    kv_eviction_recent_window: int
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
+    """显式传递 stage 的后端选择，不能把 CLI 默认误当作 Config 默认。"""
+    kwargs: dict[str, Any] = {
+        "attention_backend": stage.attention_backend,
+        "operator_backend": stage.operator_backend,
+    }
+    if stage.kv_eviction_budget_tokens is not None:
+        kwargs.update(
+            kv_eviction_budget_tokens=stage.kv_eviction_budget_tokens,
+            kv_eviction_strategy=stage.kv_eviction_strategy,
+            kv_eviction_recent_window=stage.kv_eviction_recent_window,
+        )
+    return kwargs
+
+
+def _resolved_backend_fields(
+    config, *, requested_attention_backend: str, requested_operator_backend: str
+) -> dict[str, Any]:
+    """从真实 Config 回填执行路径，并拒绝请求值与解析值漂移。"""
+    mismatches = {
+        name: (requested, getattr(config, name))
+        for name, requested in (
+            ("attention_backend", requested_attention_backend),
+            ("operator_backend", requested_operator_backend),
+        )
+        if getattr(config, name) != requested
+    }
+    if mismatches:
+        raise RuntimeError(f"stage 请求与实际 Config 后端不一致：{mismatches}")
+    fields = {
+        "attention_backend": config.attention_backend,
+        "operator_backend": config.operator_backend,
+        "decode_qkv_preprocess_backend": config.decode_qkv_preprocess_backend,
+        "resolved_quantization": config.quantization,
+    }
+    # Config 必须保存所有模式的默认值，但 benchmark manifest 只记录本次运行真正可达的
+    # backend；否则 W8A8 INT8 结果会看起来像使用了完全无关的 FP8-weight producer。
+    if config.quantization == "w8a8_int8":
+        fields.update(
+            w8a8_int8_gemm_backend=config.w8a8_int8_gemm_backend,
+            w8a8_int8_producer_backend=config.w8a8_int8_producer_backend,
+        )
+    elif config.quantization == "w8a8_fp8":
+        fields.update(
+            w8a8_fp8_gemm_backend=config.w8a8_fp8_gemm_backend,
+            w8a8_fp8_producer_backend=config.w8a8_fp8_producer_backend,
+        )
+    return fields
+
+
+# --stage 的短键 → StageSpec 字段。短键是给命令行手写用的，字段名同时也接受。
+_STAGE_FIELDS: dict[str, str] = {
+    "model": "model",
+    "quant": "quantization",
+    "quantization": "quantization",
+    "kv": "kvcache_dtype",
+    "kvcache_dtype": "kvcache_dtype",
+    "attn": "attention_backend",
+    "attention_backend": "attention_backend",
+    "op": "operator_backend",
+    "operator_backend": "operator_backend",
+    "evict": "kv_eviction_budget_tokens",
+    "evict_strategy": "kv_eviction_strategy",
+    "evict_window": "kv_eviction_recent_window",
+}
+
+_STAGE_ENUMS: dict[str, tuple[str, ...]] = {
+    "quantization": _QUANT_CHOICES,
+    "kvcache_dtype": _KV_DTYPE_CHOICES,
+    "attention_backend": _ATTENTION_CHOICES,
+    "operator_backend": _OPERATOR_CHOICES,
+    "kv_eviction_strategy": _EVICTION_CHOICES,
+}
+
+_STAGE_INT_FIELDS = ("kv_eviction_budget_tokens", "kv_eviction_recent_window")
+
+
+def parse_stage_spec(text: str, defaults: StageSpec) -> StageSpec:
+    """解析一条 `--stage` 规格：`标签:key=value,key=value`；未写的键继承 defaults。
+
+    未知键与非法枚举值一律报错而不是忽略。消融表的全部价值来自「只有一个变量变了」，
+    静默丢弃一个拼错的键会得到一张没人看得出错的表——那比不做消融更糟。
+    """
+    label, sep, body = text.partition(":")
+    label = label.strip()
+    if not sep or not label:
+        raise argparse.ArgumentTypeError(f"--stage 必须写成 `标签:key=value,...`：{text!r}")
+
+    values: dict[str, Any] = {}
+    for item in body.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        key, eq, raw = item.partition("=")
+        key, raw = key.strip(), raw.strip()
+        if not eq or key not in _STAGE_FIELDS:
+            raise argparse.ArgumentTypeError(
+                f"--stage {label!r} 无法解析 {item!r}；可用键："
+                f"{', '.join(sorted(set(_STAGE_FIELDS)))}"
+            )
+        field = _STAGE_FIELDS[key]
+        if field in _STAGE_ENUMS and raw not in _STAGE_ENUMS[field]:
+            raise argparse.ArgumentTypeError(
+                f"--stage {label!r} 的 {key}={raw!r} 不在 {_STAGE_ENUMS[field]}"
+            )
+        if field in _STAGE_INT_FIELDS:
+            # 只有驱逐预算允许显式关掉：阶梯里「上一级开了驱逐、这一级要关」必须写得出来。
+            if field == "kv_eviction_budget_tokens" and raw in ("none", ""):
+                values[field] = None
+                continue
+            try:
+                values[field] = int(raw)
+            except ValueError as exc:
+                raise argparse.ArgumentTypeError(
+                    f"--stage {label!r} 的 {key}={raw!r} 必须是整数"
+                ) from exc
+        else:
+            values[field] = raw
+    return replace(defaults, label=label, **values)
+
+
+# --- 纯函数：消融汇总 ----------------------------------------------------------
+
+
+def interactivity_tok_s(row: Mapping[str, Any]) -> float | None:
+    """单用户出词速率 tok/s/user = 1 / 观测到的 token 间隔均值。
+
+    口径对齐 vLLM `benchmark serve` 的 ITL 与 NVIDIA AIPerf 的 interactivity：用
+    **全部**间隔，不剔除被他人预填充污染的那些步——用户感知到的就是这个速率。
+    `tpot_steady_mean_s` 剔除污染后是纯解码速率，那是归因用的量，两者在表里分列，
+    不互相替代。
+
+    本入口一次性提交全部请求（闭环定并发），预填充集中在开头，与持续到达的线上负载
+    分布不同：跨配置横比有效，不能当作线上 ITL 的预测值。
+    """
+    tpot = row.get("tpot_mean_s")
+    if not isinstance(tpot, (int, float)) or isinstance(tpot, bool) or tpot <= 0:
+        return None
+    return 1.0 / tpot
+
+
+def iso_interactivity_throughput(
+    rows: Sequence[Mapping[str, Any]], target_tok_s_per_user: float
+) -> dict[str, Any]:
+    """在固定单用户出词速率处读出系统输出吞吐，跨并发格线性插值。
+
+    并发升高时吞吐升、单用户速率降，二者是一条 trade-off 曲线。只报某个并发下的裸
+    吞吐无法跨配置比较，因为把 batch 调大总能把吞吐做高；固定 target 处取值才可比
+    （SemiAnalysis InferenceX 与 NVIDIA 的 throughput-vs-interactivity 帕累托曲线
+    是同一读法）。
+
+    不外推：target 落在实测区间外只返回原因，因为端点外的斜率没有实测支撑。抢占会
+    让吞吐随并发回落，曲线因此可能非单调；此时取所有合法插值里的最大值，即帕累托
+    读数。
+
+    Returns:
+        `throughput` 为插值出的 output tok/s，读不出时为 None 且 `reason` 说明原因；
+        `bracket` 是插值所用的两个并发格，便于回查原始行。
+    """
+    points: list[tuple[int, float, float]] = []
+    for row in rows:
+        if row.get("status") != "ok":
+            continue
+        inter = interactivity_tok_s(row)
+        tput = row.get("output_tok_s")
+        if inter is None or not isinstance(tput, (int, float)) or isinstance(tput, bool):
+            continue
+        points.append((int(row["concurrency"]), inter, tput))
+    points.sort(key=lambda point: point[0])
+
+    if len(points) < 2:
+        return {"throughput": None, "reason": "need_two_ok_concurrency_points", "bracket": None}
+
+    best: tuple[float, tuple[int, int]] | None = None
+    for (c_a, i_a, t_a), (c_b, i_b, t_b) in zip(points, points[1:]):
+        if not min(i_a, i_b) <= target_tok_s_per_user <= max(i_a, i_b):
+            continue
+        if i_a == i_b:
+            value = max(t_a, t_b)
+        else:
+            weight = (target_tok_s_per_user - i_a) / (i_b - i_a)
+            value = t_a + weight * (t_b - t_a)
+        if best is None or value > best[0]:
+            best = (value, (c_a, c_b))
+    if best is not None:
+        return {"throughput": best[0], "reason": None, "bracket": list(best[1])}
+
+    measured = [inter for _, inter, _ in points]
+    # 指明越界方向，让人去调 --concurrency，而不是把读不出误当成 0。
+    reason = (
+        "target_above_measured" if target_tok_s_per_user > max(measured)
+        else "target_below_measured"
+    )
+    return {"throughput": None, "reason": reason, "bracket": None}
+
+
+def meets_slo(row: Mapping[str, Any], *, ttft_ms: float, tpot_ms: float) -> bool:
+    """按 P99 判定单格是否满足 SLO；缺任一分位数即判不满足，不做乐观补全。"""
+    if row.get("status") != "ok":
+        return False
+    ttft, tpot = row.get("ttft_p99_s"), row.get("tpot_p99_s")
+    if not isinstance(ttft, (int, float)) or isinstance(ttft, bool):
+        return False
+    if not isinstance(tpot, (int, float)) or isinstance(tpot, bool):
+        return False
+    return ttft * 1000.0 <= ttft_ms and tpot * 1000.0 <= tpot_ms
+
+
+def slo_capacity(
+    rows: Sequence[Mapping[str, Any]], *, ttft_ms: float, tpot_ms: float
+) -> dict[str, Any]:
+    """满足 SLO 的最大并发，以及该结论在阶梯上是否连续。
+
+    这是闭环定并发压测下的**容量读数，不是 goodput**。goodput（DistServe OSDI'24 /
+    MLPerf LoadGen server 场景）要求按到达率开环加压，测的是「SLO 达成率≥目标时能
+    承受的最大请求速率」；本入口一次性提交固定并发，没有请求速率这一维，测不出
+    goodput。命名保持区分，避免把容量读数当 goodput 报。
+
+    `contiguous=False` 表示存在比上限更小却不满足 SLO 的并发格（多为抢占或 autotune
+    抖动）；此时上限不能当稳定容量引用。
+    """
+    passing = [
+        int(row["concurrency"]) for row in rows
+        if meets_slo(row, ttft_ms=ttft_ms, tpot_ms=tpot_ms)
+    ]
+    if not passing:
+        return {"concurrency": 0, "contiguous": True, "num_passing": 0}
+    ceiling = max(passing)
+    considered = [row for row in rows if int(row.get("concurrency", 0)) <= ceiling]
+    return {
+        "concurrency": ceiling,
+        "contiguous": len(passing) == len(considered),
+        "num_passing": len(passing),
+    }
+
+
+def summarize_stage(
+    label: str,
+    spec: Mapping[str, Any] | None,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    slo_ttft_ms: float,
+    slo_tpot_ms: float,
+    iso_target: float,
+) -> dict[str, Any]:
+    """把一级的并发阶梯压成消融表的一行。
+
+    KV 容量取该级第一个成功格：容量由引擎构建期的显存环境决定，同级各并发格相同；
+    延迟与抢占取容量上限那一格，因为「上限处的 P99」才是这级真正的工作点。
+    """
+    capacity = slo_capacity(rows, ttft_ms=slo_ttft_ms, tpot_ms=slo_tpot_ms)
+    iso = iso_interactivity_throughput(rows, iso_target)
+    at_ceiling: Mapping[str, Any] = next(
+        (row for row in rows if int(row.get("concurrency", -1)) == capacity["concurrency"]),
+        {},
+    )
+    first_ok: Mapping[str, Any] = next((row for row in rows if row.get("status") == "ok"), {})
+    return {
+        "label": label,
+        "spec": dict(spec) if spec is not None else None,
+        "kv_bytes_per_token": first_ok.get("kv_bytes_per_token"),
+        "kv_tokens_capacity": first_ok.get("kv_tokens_capacity"),
+        "workload_sequence_capacity": first_ok.get("workload_sequence_capacity"),
+        "slo_max_concurrency": capacity["concurrency"],
+        "slo_contiguous": capacity["contiguous"],
+        "iso_interactivity_tok_s": iso_target,
+        "iso_output_tok_s": iso["throughput"],
+        "iso_reason": iso["reason"],
+        "iso_bracket": iso["bracket"],
+        "ttft_p99_at_slo_s": at_ceiling.get("ttft_p99_s"),
+        "tpot_p99_at_slo_s": at_ceiling.get("tpot_p99_s"),
+        "preemptions_at_slo": at_ceiling.get("preemptions"),
+        "evicted_blocks_at_slo": at_ceiling.get("evicted_blocks"),
+        # 驱逐是实际观测而非静态配置，必须与上面的数量取同一并发格；没有
+        # SLO ceiling 时两者都保持缺失，不能拿 first_ok 拼出伪 at-SLO 状态。
+        "eviction_status": at_ceiling.get("eviction_status", "unknown"),
+        "peak_mem_gb_at_slo": at_ceiling.get("peak_mem_gb"),
+        "max_ok_concurrency": max_ok_concurrency(rows),
+    }
+
+
+_MIXED_SHAPE_FIELDS = (
+    "max_mixed_prefill_seqs",
+    "max_mixed_decode_seqs",
+    "max_mixed_total_query_tokens",
+    "max_mixed_query_tokens_per_seq",
+    "max_mixed_query_lengths",
+)
+
+
 def _median_numeric(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """同一并发格多次重复逐标量取中位数；非数值字段不合成。"""
+    """同一并发格重复取中位数；mixed shape 作为原子观测保留。"""
     if not samples:
         return {}
     merged: dict[str, Any] = {}
     keys = set().union(*(sample.keys() for sample in samples))
-    for key in sorted(keys):
+    for key in sorted(keys - set(_MIXED_SHAPE_FIELDS)):
         values = [sample.get(key) for sample in samples]
         if all(
             isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -66,6 +402,24 @@ def _median_numeric(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             merged[key] = statistics.median(values)
         elif key in samples[0]:
             merged[key] = samples[0][key]
+
+    shape_samples = [
+        sample for sample in samples if "max_mixed_query_lengths" in sample
+    ]
+    if shape_samples:
+        # 各字段分别取中位数会拼出不存在的批次；按 total_q 排序选中间那次
+        # 真实 repeat，再把整组 shape 原子复制。偶数次取上中位，仍是实测样本。
+        representative = sorted(
+            shape_samples,
+            key=lambda sample: (
+                sample.get("max_mixed_total_query_tokens", 0),
+                sample.get("max_mixed_prefill_seqs", 0),
+                sample.get("max_mixed_decode_seqs", 0),
+            ),
+        )[len(shape_samples) // 2]
+        for key in _MIXED_SHAPE_FIELDS:
+            if key in representative:
+                merged[key] = representative[key]
     return merged
 
 
@@ -145,6 +499,73 @@ def format_report(rows: Sequence[Mapping[str, Any]]) -> str:
     return format_kv_dashboard(rows) + "\n" + format_serving_table(rows)
 
 
+def format_ablation_table(
+    summaries: Sequence[Mapping[str, Any]], *, slo_ttft_ms: float, slo_tpot_ms: float
+) -> str:
+    """渲染消融表：每级一行，逐级只多开一个变量。"""
+    iso_target = summaries[0]["iso_interactivity_tok_s"] if summaries else 0.0
+    lines = [
+        "\n## 消融阶梯",
+        f"| 阶段 | KV bytes/token | KV 容量 token | 同负载容量 seq | "
+        f"满足 SLO 最大并发 | {iso_target:g} tok/s/user 处吞吐 | "
+        f"该点 TTFT p99 ms | 该点 TPOT p99 ms | 该点 preemptions | "
+        f"驱逐状态 | 该点 evicted blocks | 该点峰值显存 GB |",
+        "|---|--:|--:|--:|--:|--:|--:|--:|--:|---|--:|--:|",
+    ]
+    for summary in summaries:
+        ceiling = summary.get("slo_max_concurrency")
+        # 上限不连续时打星号：中间有格掉出 SLO，这个上限不能当稳定容量引用。
+        ceiling_cell = f"{ceiling}" + ("" if summary.get("slo_contiguous", True) else " *")
+        lines.append(
+            f"| {summary.get('label')} "
+            f"| {_cell(summary.get('kv_bytes_per_token'), '{:.0f}')} "
+            f"| {_cell(summary.get('kv_tokens_capacity'), '{:.0f}')} "
+            f"| {_cell(summary.get('workload_sequence_capacity'), '{:.0f}')} "
+            f"| {ceiling_cell} "
+            f"| {_cell(summary.get('iso_output_tok_s'), '{:.1f}')} "
+            f"| {_cell(summary.get('ttft_p99_at_slo_s'), '{:.1f}', 1000)} "
+            f"| {_cell(summary.get('tpot_p99_at_slo_s'), '{:.1f}', 1000)} "
+            f"| {_cell(summary.get('preemptions_at_slo'), '{:.0f}')} "
+            f"| {summary.get('eviction_status', 'unknown')} "
+            f"| {_cell(summary.get('evicted_blocks_at_slo'), '{:.0f}')} "
+            f"| {_cell(summary.get('peak_mem_gb_at_slo'), '{:.3f}')} |"
+        )
+
+    lines.append(
+        f"\nSLO：TTFT p99 ≤ {slo_ttft_ms:g} ms 且 TPOT p99 ≤ {slo_tpot_ms:g} ms"
+        "（借用 MLPerf Inference v5.1 Llama3.1-8B Interactive 档的阈值口径；"
+        "本入口不满足 MLPerf 提交要求，不是合规声明）。"
+    )
+    lines.append(
+        "「满足 SLO 最大并发」是闭环定并发下的容量读数，不是 goodput——"
+        "goodput 需要按到达率开环加压，本入口没有请求速率这一维。"
+    )
+    lines.append(
+        f"「{iso_target:g} tok/s/user 处吞吐」按相邻并发格线性插值，不外推；"
+        "单用户速率取 1/tpot_mean（含预填充串扰，与 vLLM ITL 同口径）。"
+    )
+    for summary in summaries:
+        if summary.get("iso_reason"):
+            lines.append(
+                f"- `{summary.get('label')}` 读不出 iso 吞吐：{summary['iso_reason']}"
+            )
+        elif summary.get("iso_bracket"):
+            lines.append(
+                f"- `{summary.get('label')}` iso 吞吐插值自并发 {summary['iso_bracket']}"
+            )
+        if summary.get("eviction_status") == "no-op:workload_within_budget":
+            lines.append(
+                f"- `{summary.get('label')}` 的 workload 长度未超过驱逐预算；"
+                "该级只测到启用元数据的开销，没有发生页级驱逐"
+            )
+        if not summary.get("slo_contiguous", True):
+            lines.append(
+                f"- `{summary.get('label')}` 的 SLO 上限不连续（* 标记）："
+                "存在更小并发却不满足 SLO 的格，需回查抢占或 autotune 抖动"
+            )
+    return "\n".join(lines)
+
+
 # --- 子进程 op ----------------------------------------------------------------
 
 
@@ -182,17 +603,42 @@ class _ServingProbe:
 
     def __init__(self, engine):
         self.scheduler = engine.scheduler
+        self.eviction = engine.eviction
         self.max_forward_seqs = 0
         self.max_waiting_before = 0
         self.max_running_before = 0
         self.max_used_blocks = 0
         self.preemptions = 0
+        self.mixed_prefill_steps = 0
+        # 以下 mixed shape 字段始终来自同一个 total_q 最大的 mixed step，不能
+        # 分别跨 step 取最大后拼成一个从未真实出现过的批次。
+        self.max_mixed_prefill_seqs = 0
+        self.max_mixed_decode_seqs = 0
+        self.max_mixed_total_query_tokens = 0
+        self.max_mixed_query_tokens_per_seq = 0
+        self.max_mixed_query_lengths: list[int] = []
+        self.evicted_blocks = 0
+        self.freed_blocks = 0
+        self.prefill_evictions = 0
+        self.decode_evictions = 0
+        self._eviction_before = None
         self._schedule = None
         self._preempt = None
 
     def __enter__(self):
         self._schedule = self.scheduler.schedule
         self._preempt = self.scheduler.preempt
+        if self.eviction is not None:
+            stats = self.eviction.stats
+            self._eviction_before = {
+                name: getattr(stats, name)
+                for name in (
+                    "evicted_blocks",
+                    "freed_blocks",
+                    "prefill_evictions",
+                    "decode_evictions",
+                )
+            }
 
         def schedule(_original=self._schedule):
             self.max_waiting_before = max(self.max_waiting_before, len(self.scheduler.waiting))
@@ -202,6 +648,18 @@ class _ServingProbe:
             self.max_used_blocks = max(
                 self.max_used_blocks, len(self.scheduler.block_manager.used_block_ids)
             )
+            prefill_seqs = sum(seq.is_prefill for seq in seqs)
+            decode_seqs = len(seqs) - prefill_seqs
+            query_lengths = [seq.num_scheduled_tokens for seq in seqs]
+            total_query_tokens = sum(query_lengths)
+            if prefill_seqs and decode_seqs:
+                self.mixed_prefill_steps += 1
+                if total_query_tokens > self.max_mixed_total_query_tokens:
+                    self.max_mixed_prefill_seqs = prefill_seqs
+                    self.max_mixed_decode_seqs = decode_seqs
+                    self.max_mixed_total_query_tokens = total_query_tokens
+                    self.max_mixed_query_tokens_per_seq = max(query_lengths)
+                    self.max_mixed_query_lengths = query_lengths
             return seqs, is_prefill
 
         def preempt(seq, _original=self._preempt):
@@ -215,14 +673,28 @@ class _ServingProbe:
     def __exit__(self, *exc) -> None:
         self.scheduler.schedule = self._schedule
         self.scheduler.preempt = self._preempt
+        if self.eviction is not None and self._eviction_before is not None:
+            stats = self.eviction.stats
+            for name, before in self._eviction_before.items():
+                setattr(self, name, getattr(stats, name) - before)
 
-    def to_json(self) -> dict[str, int]:
+    def to_json(self) -> dict[str, Any]:
         return {
             "max_forward_seqs": self.max_forward_seqs,
             "max_waiting_before": self.max_waiting_before,
             "max_running_before": self.max_running_before,
             "max_used_blocks": self.max_used_blocks,
             "preemptions": self.preemptions,
+            "mixed_prefill_steps": self.mixed_prefill_steps,
+            "max_mixed_prefill_seqs": self.max_mixed_prefill_seqs,
+            "max_mixed_decode_seqs": self.max_mixed_decode_seqs,
+            "max_mixed_total_query_tokens": self.max_mixed_total_query_tokens,
+            "max_mixed_query_tokens_per_seq": self.max_mixed_query_tokens_per_seq,
+            "max_mixed_query_lengths": self.max_mixed_query_lengths,
+            "evicted_blocks": self.evicted_blocks,
+            "freed_blocks": self.freed_blocks,
+            "prefill_evictions": self.prefill_evictions,
+            "decode_evictions": self.decode_evictions,
         }
 
 
@@ -244,16 +716,19 @@ def op_serving_cell(req) -> dict:
     max_model_len = int(cfg["max_model_len"])
     errors = (torch.cuda.OutOfMemoryError,) + _CELL_ERRORS
 
+    engine_kwargs = dict(cfg.get("engine_kwargs", {}))
+    requested_attention_backend = engine_kwargs["attention_backend"]
+    requested_operator_backend = engine_kwargs["operator_backend"]
     base = {
         "concurrency": concurrency,
         "prompt_tokens": prompt_tokens,
         "output_tokens": output_tokens,
         "quantization": req.quantization,
         "kvcache_dtype": req.kvcache_dtype,
-        "attention_backend": cfg.get("engine_kwargs", {}).get("attention_backend", "triton"),
+        "requested_attention_backend": requested_attention_backend,
+        "requested_operator_backend": requested_operator_backend,
     }
 
-    engine_kwargs = dict(cfg.get("engine_kwargs", {}))
     budget_probe = probe_kv_budget()
     try:
         llm = LLM(
@@ -270,6 +745,17 @@ def op_serving_cell(req) -> dict:
             **engine_kwargs,
         )
     except errors as e:
+        return {"cell": {**base, "status": f"engine_failed:{e!r}"[:300]}}
+
+    try:
+        base.update(
+            _resolved_backend_fields(
+                llm.config,
+                requested_attention_backend=requested_attention_backend,
+                requested_operator_backend=requested_operator_backend,
+            )
+        )
+    except RuntimeError as e:
         return {"cell": {**base, "status": f"engine_failed:{e!r}"[:300]}}
 
     block_size = llm.config.kvcache_block_size
@@ -291,6 +777,16 @@ def op_serving_cell(req) -> dict:
         KVQuantMode.INT8_PER_TOKEN_HEAD: memory["int8_bytes_per_token"],
         KVQuantMode.FP8_PER_TOKEN_HEAD: memory["fp8_bytes_per_token"],
     }
+    eviction_budget = llm.config.kv_eviction_budget_tokens
+    workload_tokens = prompt_tokens + output_tokens
+    # 最后一个采样 token 触发 finish 后不会再作为下一步 query 写入 KV。
+    max_cached_tokens = prompt_tokens + output_tokens - 1
+    if eviction_budget is None:
+        eviction_status = "off"
+    elif max_cached_tokens <= eviction_budget:
+        eviction_status = "no-op:workload_within_budget"
+    else:
+        eviction_status = "eligible:no_evictions_observed"
     capacity = {
         "block_size": block_size,
         "kv_blocks": kv_blocks,
@@ -300,8 +796,15 @@ def op_serving_cell(req) -> dict:
         "int8_kv_bytes_per_token": memory["int8_bytes_per_token"],
         "fp8_kv_bytes_per_token": memory["fp8_bytes_per_token"],
         "workload_sequence_capacity": _workload_sequence_capacity(
-            kv_tokens_capacity, block_size, prompt_tokens + output_tokens
+            kv_tokens_capacity, block_size, workload_tokens
         ),
+        "eviction_enabled": eviction_budget is not None,
+        "eviction_triggerable": (
+            eviction_budget is not None and max_cached_tokens > eviction_budget
+        ),
+        "eviction_budget_tokens": eviction_budget,
+        "max_cached_tokens_per_sequence": max_cached_tokens,
+        "eviction_status": eviction_status,
         "allocated_after_build_gb": round(torch.cuda.memory_allocated() / 1e9, 3),
         **budget_cell(llm, budget_probe),
     }
@@ -351,6 +854,8 @@ def op_serving_cell(req) -> dict:
         }
 
     merged = _median_numeric(samples)
+    if capacity["eviction_triggerable"] and merged.get("evicted_blocks", 0) > 0:
+        capacity["eviction_status"] = "triggered"
     return {
         "cell": {
             **merged,
@@ -373,28 +878,35 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quantization",
         default="none",
-        choices=("none", "int8", "w8a8", "w8a8_fp8", "w4a16"),
+        choices=_QUANT_CHOICES,
         help="引擎 quantization；none 表示原精度权重。w8a8（=w8a8_int8）与 w8a8_fp8 "
              "是两条不同血缘的 compressed-tensors 产物，--model 必须换成对应那一份",
     )
-    parser.add_argument(
-        "--kvcache-dtype",
-        default="fp16",
-        choices=("fp16", "int8", "int8_per_token_head", "fp8_per_token_head"),
-    )
+    parser.add_argument("--kvcache-dtype", default="fp16", choices=_KV_DTYPE_CHOICES)
     parser.add_argument(
         "--attention-backend",
         default="triton",
-        choices=("triton", "flash_attn", "cuda"),
+        choices=_ATTENTION_CHOICES,
         help="cuda 只支持 8-bit KV（QuantizedKVBackend，迁移 spec §3.7）；"
              "cuda + fp16 KV 会在 Config 构造期显式报错，不静默回落",
     )
     parser.add_argument(
         "--operator-backend",
         default="cutlass",
-        choices=("cutlass", "cuda", "triton"),
+        choices=_OPERATOR_CHOICES,
         help="算子后端主开关，透传到 LLM(operator_backend=...)；"
              "cuda 预设的 GEMM 字段指向对拍基线而非性能路径，见 myvllm/config.py",
+    )
+    parser.add_argument(
+        "--stage",
+        action="append",
+        default=None,
+        metavar="标签:key=value,...",
+        help="消融阶梯的一级，可重复；未写的键继承上面的同名参数。可用键："
+             "model/quant/kv/attn/op/evict/evict_strategy/evict_window。例："
+             "--stage 'FP16 基线:model=/ckpt/qwen3-4b,quant=none,kv=fp16' "
+             "--stage '+W8A8:model=/ckpt/qwen3-4b-w8a8,quant=w8a8' "
+             "--stage '+INT8 KV:model=/ckpt/qwen3-4b-w8a8,quant=w8a8,kv=int8_per_token_head'",
     )
     parser.add_argument("--concurrency", default="1,4,8,16,32")
     parser.add_argument("--prompt-tokens", type=int, default=512)
@@ -409,26 +921,88 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     parser.add_argument("--enforce-eager", default="1", help="1=eager；0=允许 CUDA graph decode")
     parser.add_argument("--kv-eviction-budget-tokens", type=int, default=None)
-    parser.add_argument("--kv-eviction-strategy", default="score", choices=("score", "oldest"))
+    parser.add_argument("--kv-eviction-strategy", default="score", choices=_EVICTION_CHOICES)
     parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
+    parser.add_argument(
+        "--slo-ttft-ms",
+        type=float,
+        default=_DEFAULT_SLO_TTFT_MS,
+        help="判定「满足 SLO 最大并发」的 TTFT p99 上限，默认取 MLPerf v5.1 "
+             "Llama3.1-8B Interactive 档的 500 ms",
+    )
+    parser.add_argument(
+        "--slo-tpot-ms",
+        type=float,
+        default=_DEFAULT_SLO_TPOT_MS,
+        help="同上的 TPOT p99 上限，默认 30 ms",
+    )
+    parser.add_argument(
+        "--iso-interactivity",
+        type=float,
+        default=30.0,
+        help="消融表读取吞吐的单用户出词速率（tok/s/user）；跨并发格插值，不外推",
+    )
     parser.add_argument("--json", default=None, help="结果 JSON 路径（同时写 manifest）")
     parser.add_argument("--from-json", default=None, help="只渲染已有 JSON，不跑实验")
     return parser
 
 
-def _load_rows_from_json(path: str) -> list[dict[str, Any]]:
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
-        return payload["rows"]
-    raise SystemExit(f"无法从 {path} 读取 rows/list payload")
+def _stage_from_args(args: argparse.Namespace) -> StageSpec:
+    """把顶层 CLI 参数收成一级 StageSpec，同时充当 --stage 的继承基底。"""
+    return StageSpec(
+        label=_DEFAULT_STAGE_LABEL,
+        model=args.model,
+        quantization=args.quantization,
+        kvcache_dtype=args.kvcache_dtype,
+        attention_backend=args.attention_backend,
+        operator_backend=args.operator_backend,
+        kv_eviction_budget_tokens=args.kv_eviction_budget_tokens,
+        kv_eviction_strategy=args.kv_eviction_strategy,
+        kv_eviction_recent_window=args.kv_eviction_recent_window,
+    )
 
 
-def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int]) -> list[dict[str, Any]]:
+def render_payload(
+    payload: Any, *, slo_ttft_ms: float, slo_tpot_ms: float, iso_target: float
+) -> str:
+    """渲染单配置或消融两种 payload。
+
+    消融汇总在渲染期由原始 rows 重算而非读回落盘的 `ablation`：SLO 阈值与 iso 目标
+    都是判读参数而非观测量，换个阈值重读不该重跑 GPU。
+    """
+    if isinstance(payload, dict) and isinstance(payload.get("stages"), list):
+        parts, summaries = [], []
+        for entry in payload["stages"]:
+            label, rows = entry.get("label", "?"), entry.get("rows", [])
+            parts.append(f"\n# === stage {label} ===")
+            parts.append(format_report(rows))
+            summaries.append(
+                summarize_stage(
+                    label,
+                    entry.get("spec"),
+                    rows,
+                    slo_ttft_ms=slo_ttft_ms,
+                    slo_tpot_ms=slo_tpot_ms,
+                    iso_target=iso_target,
+                )
+            )
+        parts.append(
+            format_ablation_table(summaries, slo_ttft_ms=slo_ttft_ms, slo_tpot_ms=slo_tpot_ms)
+        )
+        return "\n".join(parts)
+
+    rows = payload if isinstance(payload, list) else payload.get("rows")
+    if not isinstance(rows, list):
+        raise SystemExit("payload 既不是 stages 也不是 rows/list")
+    return format_report(rows)
+
+
+def _run_rows(
+    args: argparse.Namespace, concurrencies: Sequence[int], stage: StageSpec
+) -> list[dict[str, Any]]:
     from tests.benchmarks.subprocess_quant import WorkerRequest, run_worker
 
-    quantization = None if args.quantization == "none" else args.quantization
+    quantization = None if stage.quantization == "none" else stage.quantization
     max_num_seqs = args.max_num_seqs or max(concurrencies)
     if max_num_seqs < max(concurrencies):
         raise SystemExit(
@@ -441,18 +1015,7 @@ def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int]) -> list[di
     )
     max_model_len = args.max_model_len or (max_tokens_per_seq + args.kvcache_block_size)
 
-    engine_kwargs: dict[str, Any] = {}
-    if args.attention_backend != "triton":
-        engine_kwargs["attention_backend"] = args.attention_backend
-    # 与 --attention-backend 同款约定：只在非默认值时注入，不改变未传该参数的既有调用。
-    if args.operator_backend != "cutlass":
-        engine_kwargs["operator_backend"] = args.operator_backend
-    if args.kv_eviction_budget_tokens is not None:
-        engine_kwargs.update(
-            kv_eviction_budget_tokens=args.kv_eviction_budget_tokens,
-            kv_eviction_strategy=args.kv_eviction_strategy,
-            kv_eviction_recent_window=args.kv_eviction_recent_window,
-        )
+    engine_kwargs = _engine_kwargs_for_stage(stage)
 
     rows: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory() as droot:
@@ -474,10 +1037,10 @@ def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int]) -> list[di
             }
             req = WorkerRequest(
                 "serving_cell",
-                args.model,
+                stage.model,
                 quantization,
                 cfg,
-                kvcache_dtype=args.kvcache_dtype,
+                kvcache_dtype=stage.kvcache_dtype,
             )
             cell_id = f"c{concurrency}"
             try:
@@ -488,23 +1051,39 @@ def _run_rows(args: argparse.Namespace, concurrencies: Sequence[int]) -> list[di
                     "prompt_tokens": args.prompt_tokens,
                     "output_tokens": args.output_tokens,
                     "quantization": quantization,
-                    "kvcache_dtype": args.kvcache_dtype,
+                    "kvcache_dtype": stage.kvcache_dtype,
                     "status": f"worker_failed:{e}"[:300],
                 }
             rows.append(cell)
+            # 单配置运行的进度行保持原样，避免既有调用方的日志解析被消融模式波及。
+            prefix = "" if stage.label == _DEFAULT_STAGE_LABEL else f"[{stage.label}] "
             print(
-                f"# concurrency={concurrency}: {cell.get('status')} "
-                f"tok/s={cell.get('output_tok_s')} ttft_p50={cell.get('ttft_p50_s')}",
+                f"# {prefix}concurrency={concurrency}: {cell.get('status')} "
+                f"tok/s={cell.get('output_tok_s')} ttft_p50={cell.get('ttft_p50_s')} "
+                f"ttft_p99={cell.get('ttft_p99_s')}",
                 flush=True,
             )
     return rows
 
 
-def _config_for_manifest(args: argparse.Namespace, concurrencies: Sequence[int]) -> dict[str, Any]:
+def _config_for_manifest(
+    args: argparse.Namespace,
+    concurrencies: Sequence[int],
+    stages: Sequence[StageSpec],
+) -> dict[str, Any]:
     from tests.benchmarks.protocol import artifact_lineage
 
     return {
         "benchmark": "bench_serving",
+        # 消融各级的产物血缘逐级记录：各级 --model 不同（原精度 vs compressed-tensors），
+        # 只记顶层 --model 的 lineage 会让整张表的权重来源无从追溯。
+        "stages": [
+            {**stage.to_json(), "lineage": artifact_lineage(stage.model)} for stage in stages
+        ],
+        # 判读参数随表落盘：脱离阈值的「满足 SLO 最大并发」无法解读。
+        "slo_ttft_ms": args.slo_ttft_ms,
+        "slo_tpot_ms": args.slo_tpot_ms,
+        "iso_interactivity": args.iso_interactivity,
         "model": args.model,
         # FP8 产物没有 artifact_manifest.json，仍须把 config.json 的 format/version
         # 写进本次 manifest，避免只靠路径或 --quantization 名称猜测权重血缘。
@@ -537,9 +1116,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     from tests.benchmarks.protocol import fingerprint_dataset, write_result_document
 
     args = _parser().parse_args(argv)
+    render_kwargs = {
+        "slo_ttft_ms": args.slo_ttft_ms,
+        "slo_tpot_ms": args.slo_tpot_ms,
+        "iso_target": args.iso_interactivity,
+    }
     if args.from_json:
-        rows = _load_rows_from_json(args.from_json)
-        print(format_report(rows))
+        payload = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+        print(render_payload(payload, **render_kwargs))
         return 0
     if not args.model:
         raise SystemExit("真实运行必须提供 --model；--from-json 渲染模式不需要")
@@ -548,33 +1132,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--prompt-tokens 与 --output-tokens 必须为正整数")
     if args.warmup_runs < 0 or args.repeats <= 0:
         raise SystemExit("--warmup-runs 必须 >=0，--repeats 必须 >=1")
+    if args.iso_interactivity <= 0 or args.slo_ttft_ms <= 0 or args.slo_tpot_ms <= 0:
+        raise SystemExit("--iso-interactivity 与 --slo-* 必须为正数")
 
     concurrencies = parse_int_list(args.concurrency, name="concurrency")
-    rows = _run_rows(args, concurrencies)
-    print("SERVING_BENCH " + json.dumps(rows, ensure_ascii=False))
-    print(format_report(rows))
+    default_stage = _stage_from_args(args)
+    stages = (
+        [parse_stage_spec(text, default_stage) for text in args.stage]
+        if args.stage else [default_stage]
+    )
+    labels = [stage.label for stage in stages]
+    if len(set(labels)) != len(labels):
+        raise SystemExit(f"--stage 标签必须互不相同：{labels}")
+    for stage in stages:
+        if not stage.model:
+            raise SystemExit(f"--stage {stage.label!r} 没有 model，且顶层 --model 也为空")
+
+    staged = [(stage, _run_rows(args, concurrencies, stage)) for stage in stages]
+
+    if args.stage:
+        payload: Any = {
+            "stages": [
+                {"label": stage.label, "spec": stage.to_json(), "rows": rows}
+                for stage, rows in staged
+            ]
+        }
+    else:
+        payload = staged[0][1]
+        print("SERVING_BENCH " + json.dumps(payload, ensure_ascii=False))
+    print(render_payload(payload, **render_kwargs))
 
     if args.json:
-        config = _config_for_manifest(args, concurrencies)
+        config = _config_for_manifest(args, concurrencies, stages)
         dataset_fingerprint = fingerprint_dataset(
             [
                 {
                     "kind": "synthetic_serving",
+                    "stage": stage.label,
                     "seed": args.seed,
                     "concurrency": concurrency,
                     "prompt_tokens": args.prompt_tokens,
                     "output_tokens": args.output_tokens,
                 }
+                for stage in stages
                 for concurrency in concurrencies
             ]
         )
         # 现有 INT8 产物目录带 artifact_manifest.json（版本三元组），
         # `export_fp8_probe.py` 导出的 FP8 产物没有；传了会直接报错，
         # 故 FP8 的产物身份改由 config 里的路径承担。
-        artifact_path = args.model if args.quantization == "w8a8" else None
+        # 消融模式各级产物不同，manifest 的单个 artifact_path 无法代表整张表，
+        # 改由 config["stages"][*]["lineage"] 逐级承担。
+        artifact_path = (
+            args.model
+            if not args.stage and args.quantization == "w8a8"
+            else None
+        )
         result, manifest = write_result_document(
             args.json,
-            rows,
+            payload,
             config=config,
             artifact_path=artifact_path,
             dataset_fingerprint=dataset_fingerprint,

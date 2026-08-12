@@ -6,21 +6,61 @@ from typing import Protocol
 import torch
 
 from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
-from myvllm.utils.context import Context
-from operators.mini_flash_attention.pytorch import varlen_attention_ref
-from operators.mini_flash_attention.triton.decode import paged_decode_triton
-from operators.mini_flash_attention.triton.paged_decode_quantized import paged_decode_quantized
-from operators.mini_flash_attention.triton.prefill import (
-    paged_prefill_quantized_triton,
-    paged_prefill_triton,
-    varlen_prefill_triton,
-)
+from myvllm.utils.context import Context, PrefillGroup
 from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,
     paged_prefill_attention_int8_reference,
     scatter_int8_reference,
 )
-from operators.kv_cache.triton import quantize_and_scatter_per_token_head, store_kvcache
+from operators.mini_flash_attention.pytorch import varlen_attention_ref
+
+
+# Triton 是显式 backend，不应在导入 CUDA/CUTLASS 主线时加载。保留模块级 wrapper，既让
+# dispatch 可测试，也把全部 lazy-import 边界集中在这里。
+def store_kvcache(*args, **kwargs):
+    from operators.kv_cache.triton import store_kvcache as impl
+
+    return impl(*args, **kwargs)
+
+
+def quantize_and_scatter_per_token_head(*args, **kwargs):
+    from operators.kv_cache.triton import quantize_and_scatter_per_token_head as impl
+
+    return impl(*args, **kwargs)
+
+
+def paged_prefill_triton(*args, **kwargs):
+    from operators.mini_flash_attention.triton.prefill import paged_prefill_triton as impl
+
+    return impl(*args, **kwargs)
+
+
+def varlen_prefill_triton(*args, **kwargs):
+    from operators.mini_flash_attention.triton.prefill import varlen_prefill_triton as impl
+
+    return impl(*args, **kwargs)
+
+
+def paged_decode_triton(*args, **kwargs):
+    from operators.mini_flash_attention.triton.decode import paged_decode_triton as impl
+
+    return impl(*args, **kwargs)
+
+
+def paged_prefill_quantized_triton(*args, **kwargs):
+    from operators.mini_flash_attention.triton.prefill import (
+        paged_prefill_quantized_triton as impl,
+    )
+
+    return impl(*args, **kwargs)
+
+
+def paged_decode_quantized(*args, **kwargs):
+    from operators.mini_flash_attention.triton.paged_decode_quantized import (
+        paged_decode_quantized as impl,
+    )
+
+    return impl(*args, **kwargs)
 
 
 @dataclass(slots=True)
@@ -256,6 +296,29 @@ def _require_decode_metadata(metadata: Context) -> None:
         raise RuntimeError("decode_cached 只允许 decode metadata")
 
 
+def _validated_prefill_groups(
+    metadata: Context, num_query_rows: int
+) -> tuple[PrefillGroup, ...] | None:
+    """校验 mixed-prefill 分段完整覆盖 query，避免部分行静默漏算。"""
+    groups = getattr(metadata, "prefill_groups", None)
+    if not groups:
+        return None
+    expected_start = 0
+    for group in groups:
+        if group.query_start != expected_start or group.query_end <= group.query_start:
+            raise ValueError(
+                "prefill_groups 必须按顺序无空洞覆盖 query："
+                f"期望 start={expected_start}，实际 "
+                f"[{group.query_start}, {group.query_end})"
+            )
+        expected_start = group.query_end
+    if expected_start != num_query_rows:
+        raise ValueError(
+            f"prefill_groups 只覆盖 {expected_start}/{num_query_rows} 个 query 行"
+        )
+    return groups
+
+
 def _require_int8_storage(
     storage: KVCacheStorage, payload_dtype: torch.dtype = torch.int8
 ) -> None:
@@ -311,7 +374,34 @@ class TorchReferenceKVBackend:
         metadata: Context,
         softmax_scale: float,
     ) -> torch.Tensor:
+        groups = _validated_prefill_groups(metadata, q.size(0))
         self._store(k, v, storage, metadata)
+        if groups is None:
+            return self._prefill_attention(q, k, v, storage, metadata, softmax_scale)
+        return torch.cat(
+            [
+                self._prefill_attention(
+                    q[group.query_start : group.query_end],
+                    k[group.query_start : group.query_end],
+                    v[group.query_start : group.query_end],
+                    storage,
+                    group,
+                    softmax_scale,
+                )
+                for group in groups
+            ],
+            dim=0,
+        )
+
+    @staticmethod
+    def _prefill_attention(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context | PrefillGroup,
+        softmax_scale: float,
+    ) -> torch.Tensor:
         if metadata.block_tables is None:
             return varlen_attention_ref(
                 q,
@@ -373,12 +463,14 @@ class QuantizedKVBackend:
     两者的唯一调度骨架，`build_kv_backend` 按 `(mode, attention_backend)` 组合
     实例化，不可实现的组合在那里显式报错。``attention_backend`` 接受
     ``"triton"`` 或 ``"cuda"``。CUDA 的 INT8 写入与单核/split-K decode 已接线；
-    FP8 写入与单核/split-K decode 也已接入，但 FP8 decode 仍是 correctness-first study，
-    未有性能结论。新鲜 prefill 有意读本轮**原精度** K/V——该不变式约束的是数值
+    FP8 写入与单核/split-K decode 也已接入；FP8 与 INT8 decode 共享原生 CUDA warp
+    协作映射，只在 payload widening 阶段分化。新鲜 prefill 有意读本轮**原精度** K/V——该不变式约束的是数值
     精度而非执行后端，因此与分页分支一样按 attention_backend 派发到 varlen
-    CUDA/Triton kernel；分页（prefix/chunked 命中）prefill 走 consumer-fused
-    CUDA/Triton kernel。两处都不静默切换。跨 backend 的等价性判据是数值容差与
-    端到端 token 一致，不是逐位相同（见 prefill 内注释）。
+    CUDA/Triton kernel；分页（decode、prefix/chunked 命中）prefill 走 consumer-fused
+    CUDA/Triton kernel。mixed batch 由 ``Context.prefill_groups`` 在同一次 model forward
+    内切成连续 run：全批只写一次 cache，fresh run 仍读取原精度 K/V，避免被批内 decode
+    的 block table 粗粒度升级为量化分页回读。两处都不静默切换。跨 backend 的等价性
+    判据是数值容差与端到端 token 一致，不是逐位相同（见 prefill 内注释）。
     """
 
     _PAYLOAD_DTYPE = {
@@ -446,7 +538,34 @@ class QuantizedKVBackend:
         metadata: Context,
         softmax_scale: float,
     ) -> torch.Tensor:
+        groups = _validated_prefill_groups(metadata, q.size(0))
         self._store(k, v, storage, metadata)
+        if groups is None:
+            return self._prefill_attention(q, k, v, storage, metadata, softmax_scale)
+        return torch.cat(
+            [
+                self._prefill_attention(
+                    q[group.query_start : group.query_end],
+                    k[group.query_start : group.query_end],
+                    v[group.query_start : group.query_end],
+                    storage,
+                    group,
+                    softmax_scale,
+                )
+                for group in groups
+            ],
+            dim=0,
+        )
+
+    def _prefill_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context | PrefillGroup,
+        softmax_scale: float,
+    ) -> torch.Tensor:
         if metadata.block_tables is None:
             # fresh prefill：K/V 全新且未量化，按不变式用**原精度**计算。该不变式
             # 约束的是数值精度，不是由哪个后端执行，因此这里与分页分支一样按
@@ -461,7 +580,9 @@ class QuantizedKVBackend:
             # 新鲜 prefill 下 seqlen_k == seqlen_q（num_cached_tokens 为 0），故
             # K/V 就是本轮的 [total_k, kv_heads, head_dim]，不经 block table 寻址。
             if self.attention_backend == "cuda":
-                from operators.mini_flash_attention.cuda import flash_attn_varlen_func_cuda
+                from operators.mini_flash_attention.cuda import (
+                    flash_attn_varlen_func_cuda,
+                )
 
                 return flash_attn_varlen_func_cuda(
                     q,
@@ -483,7 +604,7 @@ class QuantizedKVBackend:
                 metadata.max_seqlen_q,
                 scale=softmax_scale,
             )
-        # prefix/chunked 命中：全量 KV 已在分页量化 cache，走 consumer-fused read。
+        # decode/prefix/chunked：可见 KV 位于分页量化 cache，走 consumer-fused read。
         if self.attention_backend == "cuda":
             from operators.mini_flash_attention.cuda import paged_prefill_quantized_cuda
 
@@ -535,7 +656,9 @@ class QuantizedKVBackend:
         if self.attention_backend == "cuda":
             if self.mode is KVQuantMode.FP8_PER_TOKEN_HEAD:
                 # FP32 scale pages, and selects its explicit split-K path from host
-                from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_fp8_cuda_auto
+                from operators.mini_flash_attention.cuda.kernel import (
+                    paged_decode_quantized_fp8_cuda_auto,
+                )
 
                 return paged_decode_quantized_fp8_cuda_auto(
                     q,
@@ -553,7 +676,9 @@ class QuantizedKVBackend:
             # 形状不满足 v1 冻结工作点（head_dim=128/num_q_heads=32/
             # num_kv_heads=8/block_size=16）时，原生 CUDA 层的 TORCH_CHECK 会
             # 显式报错，这里不重复校验、不静默降级。
-            from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_cuda_auto
+            from operators.mini_flash_attention.cuda.kernel import (
+                paged_decode_quantized_cuda_auto,
+            )
 
             return paged_decode_quantized_cuda_auto(
                 q,

@@ -1,4 +1,4 @@
-// 原生 CUDA 融合量化（INT8）paged decode 的 split-K 第一阶段。
+// 原生 CUDA 融合量化（INT8/FP8）paged decode 的 split-K 第一阶段。
 //
 // 与 paged_decode_quantized.cu 的单核路径共用同一线程映射（4 warp、交错 token
 // 子集、warp 内 __shfl_xor_sync 归约、CTA 内四路 LSE 合并，见该文件文件头），
@@ -22,11 +22,11 @@ namespace mfa_quant {
 
 namespace {
 
-template <typename scalar_t>
+template <typename scalar_t, typename payload_t>
 __global__ void paged_decode_quantized_splitk_kernel(
     const scalar_t* __restrict__ q,
-    const int8_t* __restrict__ k_cache,
-    const int8_t* __restrict__ v_cache,
+    const payload_t* __restrict__ k_cache,
+    const payload_t* __restrict__ v_cache,
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     scalar_t* __restrict__ partial_out,
@@ -76,18 +76,13 @@ __global__ void paged_decode_quantized_splitk_kernel(
         const int pos_in_block = token % 16;
         const int64_t physical_block = static_cast<int64_t>(table_row[logical_block]);
 
-        const int8_t* k_ptr = k_cache + physical_block * k_block_stride +
-                              static_cast<int64_t>(pos_in_block) * k_token_stride +
-                              static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
-        int32_t k_packed = *reinterpret_cast<const int32_t*>(k_ptr);
-        int8_t k_i8[kElemsPerThread];
-        *reinterpret_cast<int32_t*>(k_i8) = k_packed;
+        const payload_t* k_ptr = k_cache + physical_block * k_block_stride +
+                                 static_cast<int64_t>(pos_in_block) * k_token_stride +
+                                 static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
+        const float4 k_values = load_payload4(k_ptr);
 
-        float partial = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            partial += q_reg[i] * static_cast<float>(k_i8[i]);
-        }
+        float partial = q_reg[0] * k_values.x + q_reg[1] * k_values.y +
+                        q_reg[2] * k_values.z + q_reg[3] * k_values.w;
 #pragma unroll
         for (int offset = kThreadsPerWarp / 2; offset > 0; offset >>= 1) {
             partial += __shfl_xor_sync(0xffffffffu, partial, offset);
@@ -111,12 +106,10 @@ __global__ void paged_decode_quantized_splitk_kernel(
 #pragma unroll
         for (int i = 0; i < kElemsPerThread; ++i) acc[i] *= correction;
 
-        const int8_t* v_ptr = v_cache + physical_block * v_block_stride +
-                              static_cast<int64_t>(pos_in_block) * v_token_stride +
-                              static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
-        int32_t v_packed = *reinterpret_cast<const int32_t*>(v_ptr);
-        int8_t v_i8[kElemsPerThread];
-        *reinterpret_cast<int32_t*>(v_i8) = v_packed;
+        const payload_t* v_ptr = v_cache + physical_block * v_block_stride +
+                                 static_cast<int64_t>(pos_in_block) * v_token_stride +
+                                 static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
+        const float4 v_values = load_payload4(v_ptr);
 
         float v_scale = 0.0f;
         if (lane_id == 0) {
@@ -128,10 +121,10 @@ __global__ void paged_decode_quantized_splitk_kernel(
         v_scale = __shfl_sync(0xffffffffu, v_scale, 0);
 
         const float weight = p * v_scale;
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            acc[i] += weight * static_cast<float>(v_i8[i]);
-        }
+        acc[0] += weight * v_values.x;
+        acc[1] += weight * v_values.y;
+        acc[2] += weight * v_values.z;
+        acc[3] += weight * v_values.w;
 
         m = new_m;
     }
@@ -192,12 +185,13 @@ __global__ void paged_decode_quantized_splitk_kernel(
     }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename payload_t>
 void launch_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams& params, cudaStream_t stream) {
     const dim3 grid(params.batch, params.num_q_heads, params.num_splits);
     const dim3 block(kThreadsPerBlock);
-    paged_decode_quantized_splitk_kernel<scalar_t><<<grid, block, 0, stream>>>(
-        static_cast<const scalar_t*>(params.q_ptr), params.k_cache_ptr, params.v_cache_ptr, params.k_scales_ptr,
+    paged_decode_quantized_splitk_kernel<scalar_t, payload_t><<<grid, block, 0, stream>>>(
+        static_cast<const scalar_t*>(params.q_ptr), static_cast<const payload_t*>(params.k_cache_ptr),
+        static_cast<const payload_t*>(params.v_cache_ptr), params.k_scales_ptr,
         params.v_scales_ptr, static_cast<scalar_t*>(params.partial_out_ptr), params.partial_lse_ptr,
         params.block_table_ptr, params.context_lens_ptr, params.q_batch_stride, params.q_head_stride,
         params.k_block_stride, params.k_token_stride, params.k_head_stride, params.v_block_stride,
@@ -213,9 +207,15 @@ void launch_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams& para
 
 void run_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams& params, cudaStream_t stream) {
     if (params.is_bf16) {
-        launch_paged_decode_quantized_splitk<at::BFloat16>(params, stream);
+        if (params.is_fp8) {
+            launch_paged_decode_quantized_splitk<at::BFloat16, __nv_fp8_e4m3>(params, stream);
+        } else {
+            launch_paged_decode_quantized_splitk<at::BFloat16, int8_t>(params, stream);
+        }
+    } else if (params.is_fp8) {
+        launch_paged_decode_quantized_splitk<at::Half, __nv_fp8_e4m3>(params, stream);
     } else {
-        launch_paged_decode_quantized_splitk<at::Half>(params, stream);
+        launch_paged_decode_quantized_splitk<at::Half, int8_t>(params, stream);
     }
 }
 

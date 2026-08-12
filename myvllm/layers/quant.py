@@ -15,8 +15,6 @@ import torch
 # 对称 INT8 的正半幅同样只在那边定义一次，避免两处各写一个 127。
 from operators.fused_quant import SYM_MAX as _SYM_MAX
 from operators.fused_quant.pytorch import quant_per_token_reference as _quant_per_token_reference
-from operators.fused_quant.triton import fp8_quant_per_token as _fp8_quant_per_token_triton
-from operators.fused_quant.triton import quant_per_token as _quant_per_token_triton
 
 # INT8 激活量化后端。状态放在本模块而不是复用 linear.py 的 producer backend：
 # linear.py 已经 import 本模块，反向 import 会成环。由 ModelRunner 在模型构造与
@@ -62,7 +60,9 @@ def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         from operators.fused_quant.cuda import quant_per_token as _cuda_impl
 
         return _cuda_impl(x)
-    return _quant_per_token_triton(x)
+    from operators.fused_quant.triton import quant_per_token as _triton_impl
+
+    return _triton_impl(x)
 
 
 def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -75,7 +75,9 @@ def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         from operators.fused_quant.cuda import fp8_quant_per_token as _cuda_impl
 
         return _cuda_impl(x)
-    return _fp8_quant_per_token_triton(x)
+    from operators.fused_quant.triton import fp8_quant_per_token as _triton_impl
+
+    return _triton_impl(x)
 
 
 def quant_per_token_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

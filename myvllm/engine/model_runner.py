@@ -19,28 +19,21 @@ from myvllm.engine.kv_layout import (
 )
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
-from myvllm.layers.quant import set_fp8_quant_backend, set_int8_quant_backend
 from myvllm.layers.linear import (
     set_quant_mode,
     set_w8a8_fp8_gemm_backend,
     set_w8a8_fp8_producer_backend,
     set_w8a8_int8_gemm_backend,
     set_w8a8_int8_producer_backend,
-    set_w8a8_path_metrics,
     set_w8a8_producer_fusion,
 )
+from myvllm.layers.quant import set_fp8_quant_backend, set_int8_quant_backend
 from myvllm.layers.sampler import Sampler
 from myvllm.models.eagle3 import load_eagle3_checkpoint
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.models.qwen3 import Qwen3ForCausalLM, set_decode_qkv_preprocess_backend
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
-from myvllm.quant.dispatch import (
-    bind_runtime,
-    current_runtime_signature,
-    new_w8a8_path_metrics,
-    read_w8a8_path_metrics,
-)
-from myvllm.utils.context import get_context, reset_context, set_context
+from myvllm.utils.context import PrefillGroup, get_context, reset_context, set_context
 from myvllm.utils.loader import load_model
 
 # 按 hf_config.architectures 选择模型实现。新增模型只需在此注册。
@@ -133,24 +126,7 @@ class ModelRunner:
         _preload_native_gemm_extension(
             config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend
         )
-        self.w8a8_path_metrics = (
-            new_w8a8_path_metrics(torch.device("cuda", rank))
-            if config.quantization in ("w8a8_int8", "w8a8_fp8")
-            else None
-        )
-        set_w8a8_path_metrics(self.w8a8_path_metrics)
-        self.w8a8_execution_profile = config.w8a8_execution_profile
-        if self.w8a8_execution_profile is not None:
-            self.w8a8_execution_profile = bind_runtime(
-                self.w8a8_execution_profile,
-                current_runtime_signature(rank),
-                input_dtype=str(hf_config.dtype).removeprefix("torch."),
-                strict=config.w8a8_dispatch_strict,
-            )
-        self.w8a8_producer_fusion = config.w8a8_producer_fusion and (
-            self.w8a8_execution_profile is None
-            or self.w8a8_execution_profile.compatible
-        )
+        self.w8a8_producer_fusion = config.w8a8_producer_fusion
         set_w8a8_producer_fusion(self.w8a8_producer_fusion)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
@@ -178,7 +154,6 @@ class ModelRunner:
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
-        self.reset_w8a8_path_metrics()
         if config.quantization in ("w8a8_int8", "w8a8_fp8") and rank == 0:
             self._log_w8a8_runtime()
         torch.set_default_device("cpu")
@@ -209,22 +184,7 @@ class ModelRunner:
         if not self.enforce_eager:
             self.destroy_cudagraph()
         torch.cuda.synchronize()
-        set_w8a8_path_metrics(None)
         dist.destroy_process_group()
-
-    def reset_w8a8_path_metrics(self) -> None:
-        """device 上清零，不读取计数器；graph capture 后调用以排除 warmup。"""
-        if self.w8a8_path_metrics is not None:
-            self.w8a8_path_metrics.zero_()
-
-    def get_w8a8_path_metrics(self) -> dict[str, dict[str, int]]:
-        """benchmark 结束时唯一允许的 host 同步读取入口。"""
-        if self.w8a8_path_metrics is None:
-            return {
-                "unfused": {"calls": 0, "token_rows": 0},
-                "fused": {"calls": 0, "token_rows": 0},
-            }
-        return read_w8a8_path_metrics(self.w8a8_path_metrics)
 
     def _log_w8a8_runtime(self) -> None:
         metadata = self.config.quant_artifact_metadata
@@ -232,20 +192,12 @@ class ModelRunner:
         artifact_triple = None
         if manifest_path.is_file():
             artifact_triple = list(load_artifact_manifest(manifest_path).version_triple)
-        profile = self.w8a8_execution_profile
-        fallback_reasons = (
-            list(profile.compatibility_reasons)
-            if profile is not None
-            else ["profile_not_configured"]
-        )
         print(
             "W8A8_RUNTIME "
             + json.dumps(
                 {
                     "artifact_path": metadata.path if metadata else self.config.model,
                     "artifact_triple": artifact_triple,
-                    "profile_id": profile.profile_id if profile else None,
-                    "profile_compatible": profile.compatible if profile else None,
                     "producer_fusion_enabled": self.w8a8_producer_fusion,
                     "producer_fusion_capability": {
                         "rmsnorm_qkv": self.w8a8_producer_fusion,
@@ -253,7 +205,6 @@ class ModelRunner:
                         "silu_mul_down": self.w8a8_producer_fusion,
                         "o_proj": False,
                     },
-                    "fallback_reasons": fallback_reasons,
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -386,6 +337,9 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
+        query_lengths = []
+        key_lengths = []
+        fresh_flags = []
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
@@ -400,6 +354,9 @@ class ModelRunner:
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
+            query_lengths.append(seqlen_q)
+            key_lengths.append(seqlen_k)
+            fresh_flags.append(seq.num_cached_tokens == 0)
             if not seq.block_table:  # warmup
                 continue
             write_start = start - seq.num_evicted_tokens
@@ -419,8 +376,10 @@ class ModelRunner:
                         - i * self.block_size
                     )
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
+        if any(not fresh for fresh in fresh_flags):
             block_tables = self.prepare_block_tables(seqs)
+        cu_seqlens_q_host = cu_seqlens_q
+        cu_seqlens_k_host = cu_seqlens_k
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
@@ -436,6 +395,51 @@ class ModelRunner:
         slot_mapping = torch.tensor(
             slot_mapping, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
+
+        prefill_groups = None
+        if block_tables is not None and any(fresh_flags):
+            # mixed batch 仍保持一次 model forward；这里只把 attention metadata 按
+            # fresh/cache-backed 的连续 run 切开。量化 backend 会先全批写 cache，
+            # 再让 fresh run 读原精度 K/V、其余 run 读分页 payload/scale。
+            groups = []
+            run_start = 0
+            while run_start < len(seqs):
+                run_fresh = fresh_flags[run_start]
+                run_end = run_start + 1
+                while run_end < len(seqs) and fresh_flags[run_end] == run_fresh:
+                    run_end += 1
+                q_start = cu_seqlens_q_host[run_start]
+                q_end = cu_seqlens_q_host[run_end]
+                local_cu_q = [
+                    value - cu_seqlens_q_host[run_start]
+                    for value in cu_seqlens_q_host[run_start : run_end + 1]
+                ]
+                local_cu_k = [
+                    value - cu_seqlens_k_host[run_start]
+                    for value in cu_seqlens_k_host[run_start : run_end + 1]
+                ]
+                groups.append(
+                    PrefillGroup(
+                        query_start=q_start,
+                        query_end=q_end,
+                        cu_seqlens_q=torch.tensor(
+                            local_cu_q, dtype=torch.int32, pin_memory=True
+                        ).cuda(non_blocking=True),
+                        cu_seqlens_k=torch.tensor(
+                            local_cu_k, dtype=torch.int32, pin_memory=True
+                        ).cuda(non_blocking=True),
+                        max_seqlen_q=max(query_lengths[run_start:run_end]),
+                        max_seqlen_k=max(key_lengths[run_start:run_end]),
+                        block_tables=(
+                            None
+                            if run_fresh
+                            else block_tables[run_start:run_end].contiguous()
+                        ),
+                    )
+                )
+                run_start = run_end
+            prefill_groups = tuple(groups)
+
         set_context(
             True,
             cu_seqlens_q,
@@ -445,6 +449,7 @@ class ModelRunner:
             slot_mapping,
             None,
             block_tables,
+            prefill_groups=prefill_groups,
         )
         return input_ids, positions
 
@@ -736,16 +741,14 @@ class ModelRunner:
 
     def _current_cudagraph_signature(
         self,
-    ) -> tuple[str, str | None, str, str, str, str, str, str]:
-        """graph 绑定 artifact、profile、KV/preprocess/GEMM/量化 backend 与 kernel 版本。
+    ) -> tuple[str, str, str, str, str, str, str]:
+        """graph 绑定 artifact、KV/preprocess/GEMM/量化 backend 与 kernel 版本。
 
         全部 backend 选择都必须入签名：它们在图里捕获的是不同 kernel，切后端后复用
         旧图会静默执行上一个后端的 kernel——正是不变式禁止的那类静默路径切换。
         """
-        profile = self.w8a8_execution_profile
         return (
             str(Path(self.config.model).resolve()),
-            profile.profile_id if profile is not None else None,
             getattr(self.config, "kvcache_dtype", "fp16"),
             getattr(self.config, "decode_qkv_preprocess_backend", "unfused"),
             getattr(self.config, "w8a8_int8_gemm_backend", "triton"),
@@ -755,7 +758,7 @@ class ModelRunner:
         )
 
     def destroy_cudagraph(self) -> None:
-        """切换 artifact/profile 前清除 runner 持有的全部旧 graph 引用。"""
+        """切换 artifact 或 backend 前清除 runner 持有的全部旧 graph 引用。"""
         graphs = getattr(self, "graphs", None)
         if graphs is not None:
             graphs.clear()

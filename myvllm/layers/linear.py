@@ -4,10 +4,16 @@ import torch.nn.functional as F
 import torch.distributed as dist
 
 from myvllm.layers.quant import fp8_quant_per_token, quant_per_token, quant_per_channel
-from myvllm.layers.w4a16_triton import w4a16_gemm
 from myvllm.quant.backend import resolve_linear_backend
-from myvllm.quant.dispatch import record_w8a8_path
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
+
+
+def w4a16_gemm(*args, **kwargs):
+    """W4A16 是显式 Triton 模式；其他执行方案不加载其实现模块。"""
+    from myvllm.layers.w4a16_triton import w4a16_gemm as _impl
+
+    return _impl(*args, **kwargs)
+
 
 # 未融合路径（producer 没有直接吐出预量化 A8）时，按执行方案选激活量化 kernel——
 # W8A8_INT8 与 W8A8_FP8 的权重/GEMM 已经分叉，激活量化如果仍硬调 INT8 版
@@ -21,7 +27,6 @@ _ACTIVATION_QUANT_BY_PLAN = {
 
 # 量化开关（照搬 attention.py 的模块级后端开关惯例），由 ModelRunner 设置
 _QUANT_MODE: str | None = None
-_W8A8_PATH_METRICS: torch.Tensor | None = None
 _W8A8_PRODUCER_FUSION = True
 _W8A8_INT8_PRODUCER_BACKEND = "triton"
 _W8A8_FP8_PRODUCER_BACKEND = "triton"
@@ -111,19 +116,6 @@ def set_w8a8_fp8_gemm_backend(mode: str) -> None:
     global _W8A8_FP8_GEMM_BACKEND
     assert mode in ("auto_probe", "scaled_mm", "triton_epilogue", "cutlass", "cuda")
     _W8A8_FP8_GEMM_BACKEND = mode
-
-
-def set_w8a8_path_metrics(metrics: torch.Tensor | None) -> None:
-    """绑定进程内共享 device 计数器；ModelRunner 生命周期结束时必须清空。"""
-    global _W8A8_PATH_METRICS
-    if metrics is not None and (
-        not metrics.is_cuda
-        or metrics.dtype != torch.int64
-        or tuple(metrics.shape) != (2, 2)
-        or not metrics.is_contiguous()
-    ):
-        raise ValueError("W8A8 path metrics 必须是 CUDA int64 contiguous [2,2]")
-    _W8A8_PATH_METRICS = metrics
 
 
 def divide(numerator, denominator):
@@ -240,7 +232,6 @@ class LinearBase(nn.Module):
         x_scale: torch.Tensor,
         *,
         out_dtype: torch.dtype,
-        fused_path: bool,
     ) -> torch.Tensor:
         """四类量化 Linear 共用的 GEMM、bias 与 Row-TP 收敛路径。
 
@@ -249,11 +240,6 @@ class LinearBase(nn.Module):
         ``(a_q, b_q, a_scale, b_scale, out_dtype) -> Tensor``（backend.py）。
         """
         self._validate_quantized_input(x_q, x_scale)
-        record_w8a8_path(
-            _W8A8_PATH_METRICS,
-            fused=fused_path,
-            rows=x_q.shape[0],
-        )
         if x_q.shape[0] == 0:
             y = torch.empty(
                 (0, self.weight.shape[0]), dtype=out_dtype, device=x_q.device
@@ -276,9 +262,7 @@ class LinearBase(nn.Module):
         self, x_q: torch.Tensor, x_scale: torch.Tensor
     ) -> torch.Tensor:
         """消费已量化激活；不得再次调用动态 per-token 量化。"""
-        return self._forward_w8a8(
-            x_q, x_scale, out_dtype=self.output_dtype, fused_path=True
-        )
+        return self._forward_w8a8(x_q, x_scale, out_dtype=self.output_dtype)
 
 
 class ReplicatedLinear(LinearBase):
@@ -343,9 +327,7 @@ class ColumnParallelLinear(LinearBase):
             return y
         if self.quantized:
             x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
-            return self._forward_w8a8(
-                x_q, x_scale, out_dtype=x.dtype, fused_path=False
-            )
+            return self._forward_w8a8(x_q, x_scale, out_dtype=x.dtype)
         return F.linear(x, self.weight, self.bias)
 
 
@@ -482,9 +464,7 @@ class RowParallelLinear(LinearBase):
                 y = y + self.bias
         elif self.quantized:
             x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
-            return self._forward_w8a8(
-                x_q, x_scale, out_dtype=x.dtype, fused_path=False
-            )
+            return self._forward_w8a8(x_q, x_scale, out_dtype=x.dtype)
         else:
             y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
         if self.tp_size > 1:

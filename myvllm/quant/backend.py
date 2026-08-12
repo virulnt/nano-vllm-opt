@@ -2,7 +2,7 @@
 
 ``scheme.py`` 只判断"这份产物对应哪个执行方案"，纯语义、不碰 kernel；本模块负责
 "这个执行方案该调哪个 ``operators`` 实现"，两层解耦后换算子实现不用碰 scheme.py，
-scheme.py 新增匹配规则也不用碰这里的 dispatch 细节以外的东西。
+scheme.py 新增匹配规则也不用碰这里的后端选择细节。
 
 返回的 callable 统一是 ``(a_q, b_q, a_scale, b_scale, out_dtype) -> Tensor`` 签名，
 与 ``operators.gemm.triton.int8_gemm`` 对齐，供 ``linear.py`` 的 ``_forward_w8a8``
@@ -21,7 +21,6 @@ from typing import Callable, Protocol
 import torch
 
 from myvllm.quant.artifact import dump_canonical_json
-from myvllm.quant.dispatch import current_runtime_signature
 from myvllm.quant.scheme import ExecutionPlan
 
 logger = logging.getLogger("myvllm.quant.backend")
@@ -167,18 +166,20 @@ def _probe_cache_path() -> Path:
 def _probe_signature() -> dict:
     """决定一条缓存记录能否被当前进程复用的完整签名。
 
-    复用 `dispatch.py` 已有的运行时 ABI 签名（GPU capability/torch/triton），
-    额外把 `FP8_AUTO_PROBE_VERSION`（覆盖 M 点集与测量方法）与
+    GPU capability、PyTorch/Triton 版本与 `FP8_AUTO_PROBE_VERSION`（覆盖 M 点集与测量方法）
+    一起编码，
     `_AUTO_PROBE_M_POINTS` 本身一起编码，双重保证——签名和点集任一变化都会让
     旧记录在比对时不匹配，自然退化成 cache miss 重新测量，而不是用不匹配的
     M 分区去消费陈旧 decisions。
     """
-    runtime = current_runtime_signature()
+    import triton
+
+    capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
     return {
-        "gpu_capability": list(runtime.gpu_capability),
+        "gpu_capability": list(capability),
         "gpu_name": torch.cuda.get_device_name() if torch.cuda.is_available() else "",
-        "torch_version": runtime.torch_version,
-        "triton_version": runtime.triton_version,
+        "torch_version": torch.__version__,
+        "triton_version": triton.__version__,
         "probe_version": FP8_AUTO_PROBE_VERSION,
         "m_points": list(_AUTO_PROBE_M_POINTS),
     }

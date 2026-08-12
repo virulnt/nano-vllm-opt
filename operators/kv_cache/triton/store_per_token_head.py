@@ -14,12 +14,9 @@ import torch
 import triton
 import triton.language as tl
 
-# 驱逐分数 ‖V‖₂/(‖K‖₂+ε) 的分母下限，核与 oracle 必须共用同一常量。
-SCORE_EPS = 1e-6
-# 缩放因子下限。amax 量级远小于此值的向量本就只承载噪声，钳位后 payload 恒为 0，
-# 代价是有界的绝对误差，换来的是除法不会在极小 amax 上放大舍入。
-KV_SCALE_MIN = 1e-6
-# Triton 核内只能访问 constexpr 形式的全局量。
+from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS
+
+# Triton 核内只能访问 constexpr 形式的 backend-neutral 全局量。
 _SCORE_EPS = tl.constexpr(SCORE_EPS)
 _KV_SCALE_MIN = tl.constexpr(KV_SCALE_MIN)
 _FP32_MAX = tl.constexpr(torch.finfo(torch.float32).max)

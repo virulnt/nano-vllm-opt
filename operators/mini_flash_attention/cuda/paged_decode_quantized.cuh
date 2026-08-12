@@ -1,14 +1,14 @@
 #pragma once
 
-// 原生 CUDA 融合量化（INT8）paged decode attention 的参数与入口声明。
+// 原生 CUDA 融合量化（INT8/FP8）paged decode attention 的参数与入口声明。
 //
-// 与 decode.cuh（CuTe FlashAttention）完全独立：本文件不依赖 CuTe，也不被
-// decode.cuh 引用。选择另开一条 SIMT 路径而不是在 CuTe decode 里加 INT8 特化：
-// decode 的 M=1 下 MMA tile 利用率上限约 6%，且
-// CuTe 的 cp.async 通道按 Element（half）类型走，INT8 payload 需要先反量化才能
-// 进管线，会打断它赖以工作的流水线设计。
+// 与 decode.cuh（CuTe FlashAttention）完全独立：decode 的 M=1 不适合把分页寻址、
+// per-token scale 与 online softmax 强行改写成 GEMM。INT8 与 FP8 payload 都是 1 byte，
+// 因而共享同一套 warp 协作访存和归约；仅 4-byte payload 向量的 widening 不同。
 
 #include <cstdint>
+#include <cstring>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 namespace mfa_quant {
@@ -19,14 +19,35 @@ inline constexpr int kThreadsPerWarp = 32;
 inline constexpr int kNumWarps = 4;
 inline constexpr int kThreadsPerBlock = kThreadsPerWarp * kNumWarps;  // 128
 inline constexpr int kHeadDim = 128;                                   // v1 冻结值
-inline constexpr int kElemsPerThread = kHeadDim / kThreadsPerWarp;     // 4，一次 int32 读入
+inline constexpr int kElemsPerThread = kHeadDim / kThreadsPerWarp;     // 4，一次 32-bit 读入
+
+// 每 lane 读取连续 4-byte payload。FP8 用 CUDA 的 x4 widening，一次转换成 float4；
+// INT8 保持同一访存粒度，确保两种格式只有转换指令不同，线程映射与 scale 数学相同。
+template <typename payload_t>
+__device__ __forceinline__ float4 load_payload4(const payload_t* ptr);
+
+template <>
+__device__ __forceinline__ float4 load_payload4<int8_t>(const int8_t* ptr) {
+    char4 packed;
+    memcpy(&packed, ptr, sizeof(packed));
+    return make_float4(
+        static_cast<float>(packed.x), static_cast<float>(packed.y),
+        static_cast<float>(packed.z), static_cast<float>(packed.w));
+}
+
+template <>
+__device__ __forceinline__ float4 load_payload4<__nv_fp8_e4m3>(const __nv_fp8_e4m3* ptr) {
+    __nv_fp8x4_e4m3 packed;
+    memcpy(&packed.__x, ptr, sizeof(packed.__x));
+    return static_cast<float4>(packed);
+}
 
 struct PagedDecodeQuantizedParams {
     using index_t = int64_t;
 
     const void* __restrict__ q_ptr;            // (batch, num_q_heads, head_dim) fp16/bf16
-    const int8_t* __restrict__ k_cache_ptr;     // (num_blocks, block_size, num_kv_heads, head_dim) int8
-    const int8_t* __restrict__ v_cache_ptr;     // 同 k_cache_ptr
+    const void* __restrict__ k_cache_ptr;       // (num_blocks, block_size, num_kv_heads, head_dim) int8/E4M3FN
+    const void* __restrict__ v_cache_ptr;       // 同 k_cache_ptr
     const float* __restrict__ k_scales_ptr;     // (num_blocks, block_size, num_kv_heads) fp32
     const float* __restrict__ v_scales_ptr;     // 同 k_scales_ptr
     void* __restrict__ out_ptr;                 // (batch, num_q_heads, head_dim)，与 q 同 dtype
@@ -56,6 +77,7 @@ struct PagedDecodeQuantizedParams {
     int num_kv_heads;
     float softmax_scale;
     bool is_bf16;
+    bool is_fp8;
 };
 
 // launch 用调用方当前 CUDA stream，内部不做任何主机同步，可被 CUDA graph 捕获。
@@ -71,8 +93,8 @@ struct PagedDecodeQuantizedSplitKParams {
     using index_t = int64_t;
 
     const void* __restrict__ q_ptr;
-    const int8_t* __restrict__ k_cache_ptr;
-    const int8_t* __restrict__ v_cache_ptr;
+    const void* __restrict__ k_cache_ptr;
+    const void* __restrict__ v_cache_ptr;
     const float* __restrict__ k_scales_ptr;
     const float* __restrict__ v_scales_ptr;
     void* __restrict__ partial_out_ptr;         // (batch, splits, num_q_heads, head_dim)，与 q 同 dtype
@@ -108,6 +130,7 @@ struct PagedDecodeQuantizedSplitKParams {
     int kv_per_split;
     float softmax_scale;
     bool is_bf16;
+    bool is_fp8;
 };
 
 void run_paged_decode_quantized_splitk(PagedDecodeQuantizedSplitKParams& params, cudaStream_t stream);

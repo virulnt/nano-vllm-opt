@@ -9,7 +9,7 @@ import torch
 
 from operators.kv_cache.pytorch import scatter_int8_reference
 from operators.kv_cache.triton import quantize_and_scatter_int8
-from operators.kv_cache.triton.store_int8 import SCORE_EPS
+from operators.kv_cache.contracts import SCORE_EPS
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 16

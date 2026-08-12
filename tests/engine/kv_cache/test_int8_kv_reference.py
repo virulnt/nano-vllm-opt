@@ -13,7 +13,7 @@ from operators.kv_cache.pytorch import (
     quantize_symmetric_int8,
     scatter_int8_reference,
 )
-from operators.kv_cache.triton.store_int8 import KV_SCALE_MIN
+from operators.kv_cache.contracts import KV_SCALE_MIN
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
