@@ -11,9 +11,10 @@ FP8 的 3 位）。累加量级上限 ``448²·9728 ≈ 1.95e9``（Qwen3-4B 最�
 
 ``torch._scaled_mm`` 的 cuBLASLt 约束（实测钉死）：A 必须行主序、B 必须
 列主序；``b: [N, K]`` 的 ``b.t()`` 是零拷贝的 ``[K, N]`` 列主序。逐行 ``scale_a``
-和逐列 ``scale_b`` 必须为 ``[M, 1]`` / ``[1, N]``。本机 torch 2.10.0+cu128、sm_89
-下，逐行/列缩放配合 fp16 输出会静默产生错误结果，故该入口只接受 bf16；K、N 也必须
-整除 16。所有这些条件都显式报错，绝不回退到另一 backend。
+和逐列 ``scale_b`` 必须为 ``[M, 1]`` / ``[1, N]``。调用固定启用
+``use_fast_accum=True``；这是 FP8 原生主循环的执行策略，不改变输入、scale 或输出 ABI。
+本机 torch 2.10.0+cu128、sm_89 下，逐行/列缩放配合 fp16 输出会静默产生错误结果，故
+该入口只接受 bf16；K、N 也必须整除 16。所有这些条件都显式报错，绝不回退到另一 backend。
 """
 
 from __future__ import annotations
@@ -92,4 +93,11 @@ def fp8_gemm_scaled_mm(
     b_col = b.t()  # [K, N] 列主序，零拷贝。
     scale_a = a_scale.reshape(m, 1).float()
     scale_b = b_scale.reshape(1, n).float()
-    return torch._scaled_mm(a, b_col, scale_a=scale_a, scale_b=scale_b, out_dtype=out_dtype)
+    return torch._scaled_mm(
+        a,
+        b_col,
+        scale_a=scale_a,
+        scale_b=scale_b,
+        out_dtype=out_dtype,
+        use_fast_accum=True,
+    )

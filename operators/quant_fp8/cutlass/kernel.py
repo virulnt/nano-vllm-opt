@@ -82,9 +82,9 @@ def fp8_gemm(
         a_scale: ``[M]`` CUDA FP32 per-token scale。
         b_scale: ``[N]`` CUDA FP32 per-output-channel scale。
         out_dtype: ``torch.float16`` 或 ``torch.bfloat16``。
-        tile: 显式 threadblock tile id（``"m16"``/``"m32"``/``"wide"``）。``None``
-            表示按 M 自动分档，是生产路径。三档共用同一 FP32 累加与 EVT epilogue，
-            只有分块不同；FP32 累加不满足结合律，换 tile 会改变最低位。
+        tile: 显式 threadblock tile id；``None`` 表示按 ``(M,N,K)`` 自动分档，是生产
+            路径。各档共用同一 FP32 accumulator 与 EVT scale epilogue，只改变分块/
+            Stream-K 调度；FP32 不满足结合律，换档会改变最低位。
 
     Returns:
         ``[M, N]`` 的 CUDA 输出。
@@ -96,6 +96,6 @@ def fp8_gemm(
     return load_extension().fp8_gemm(a, b, a_scale, b_scale, out_dtype, tile or "")
 
 
-def select_tile(m: int) -> str:
-    """返回 M 在自动分档下选中的 tile id；与 kernel 内部分派同源。"""
-    return load_extension().select_tile(int(m))
+def select_tile(m: int, n: int, k: int) -> str:
+    """返回 ``(M,N,K)`` 在自动分档下选中的 tile id；与生产分派同源。"""
+    return load_extension().select_tile(int(m), int(n), int(k))
