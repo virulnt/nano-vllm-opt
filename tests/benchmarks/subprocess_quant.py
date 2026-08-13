@@ -4,6 +4,7 @@
 避免'任意 callback'在 spawn 下的 pickle/closure/stdout 问题；每种 operation 由
 worker_main 分派到对应 op_* 实现（分散在各评测脚本中）。
 """
+
 import dataclasses
 import json
 import os
@@ -13,7 +14,7 @@ import sys
 
 @dataclasses.dataclass
 class WorkerRequest:
-    operation: str            # "kv_tier_scan" | "eviction_matrix" | "serving_cell"
+    operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell" | "quality_eval"
     model_path: str
     quantization: str | None
     config: dict
@@ -28,8 +29,12 @@ class WorkerRequest:
         return WorkerRequest(**json.loads(s))
 
 
-def run_worker(request: "WorkerRequest", workdir: str) -> dict:
-    """父进程：写 request.json → spawn 子进程 → 读 result.json。"""
+def run_worker(request: "WorkerRequest", workdir: str, *, stream_output: bool = False) -> dict:
+    """父进程：写 request.json → spawn 子进程 → 读 result.json。
+
+    长时间质量评测可令子进程直接继承终端，实时显示 tqdm；其他 benchmark 默认仍捕获
+    完整输出，以便失败时附在异常中。
+    """
     os.makedirs(workdir, exist_ok=True)
     req_path = os.path.join(workdir, "request.json")
     res_path = os.path.join(workdir, "result.json")
@@ -37,28 +42,39 @@ def run_worker(request: "WorkerRequest", workdir: str) -> dict:
         f.write(request.to_json())
     proc = subprocess.run(
         [sys.executable, "-m", "tests.benchmarks.subprocess_quant", req_path, res_path],
-        capture_output=True, text=True,
+        capture_output=not stream_output,
+        text=True,
+        check=False,
     )
     if proc.returncode != 0 or not os.path.exists(res_path):
+        if stream_output:
+            raise RuntimeError(f"worker 失败 rc={proc.returncode}；完整输出已实时打印到终端")
         raise RuntimeError(
-            f"worker 失败 rc={proc.returncode}\n--- STDOUT ---\n{proc.stdout}\n"
-            f"--- STDERR ---\n{proc.stderr}"
+            f"worker 失败 rc={proc.returncode}\n--- STDOUT ---\n{proc.stdout}\n--- STDERR ---\n{proc.stderr}"
         )
     with open(res_path, encoding="utf-8") as f:
         return json.load(f)
 
 
 def worker_main(req_path: str, res_path: str) -> None:
-    req = WorkerRequest.from_json(open(req_path, encoding="utf-8").read())
+    with open(req_path, encoding="utf-8") as f:
+        req = WorkerRequest.from_json(f.read())
     if req.operation == "kv_tier_scan":
         from tests.benchmarks.kv_engine_scan import op_kv_tier_scan
+
         result = op_kv_tier_scan(req)
     elif req.operation == "eviction_matrix":
         from tests.benchmarks.eviction_matrix import op_eviction_matrix
+
         result = op_eviction_matrix(req)
     elif req.operation == "serving_cell":
         from tests.benchmarks.bench_serving import op_serving_cell
+
         result = op_serving_cell(req)
+    elif req.operation == "quality_eval":
+        from tests.benchmarks.quality_eval import op_quality_eval
+
+        result = op_quality_eval(req)
     else:
         raise ValueError(f"未知 operation：{req.operation}")
     with open(res_path, "w", encoding="utf-8") as f:

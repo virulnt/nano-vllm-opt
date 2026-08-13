@@ -13,8 +13,7 @@ def test_decode_emits_first_token_then_generates():
     from myvllm.engine.pd_engine import DecodeWorker, KVMeta, extract_kv
     from transformers import AutoTokenizer
 
-    config = Config(MODEL, enforce_eager=True, tensor_parallel_size=1,
-                    gpu_memory_utilization=0.35)
+    config = Config(MODEL, enforce_eager=True, tensor_parallel_size=1, gpu_memory_utilization=0.35)
     tok = AutoTokenizer.from_pretrained(MODEL)
     config.eos = tok.eos_token_id
 
@@ -30,7 +29,6 @@ def test_decode_emits_first_token_then_generates():
     dw.allocator.free_blocks(seq.block_table)
 
     out = []
-    dw.decode(payload, KVMeta(0, len(ids), first, 0.0, 8, False, config.eos),
-              emit=out.append)
+    dw.decode(payload, KVMeta(0, len(ids), first, 0.0, 8, False, config.eos), emit=out.append)
     assert out[0] == first
     assert 1 <= len(out) <= 8

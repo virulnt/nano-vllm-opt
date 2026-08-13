@@ -37,16 +37,12 @@ def _config(tmp_path, monkeypatch, hf=None, backend="cuda", **kwargs):
     )
 
 
-def test_decode_qkv_preprocess_default_auto_keeps_unsupported_config_unfused(
-    tmp_path, monkeypatch
-):
+def test_decode_qkv_preprocess_default_auto_keeps_unsupported_config_unfused(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module.AutoConfig, "from_pretrained", lambda _: _hf())
     assert Config(str(tmp_path)).decode_qkv_preprocess_backend == "unfused"
 
 
-def test_decode_qkv_preprocess_default_auto_selects_frozen_qwen3_matrix(
-    tmp_path, monkeypatch
-):
+def test_decode_qkv_preprocess_default_auto_selects_frozen_qwen3_matrix(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module.AutoConfig, "from_pretrained", lambda _: _hf())
     config = Config(str(tmp_path), kvcache_dtype="int8_per_token_head")
     assert config.decode_qkv_preprocess_backend == "cuda"
@@ -71,9 +67,7 @@ def test_decode_qkv_preprocess_accepts_frozen_qwen3_matrix(tmp_path, monkeypatch
         (_hf(), {"attention_backend": "flash_attn"}, "triton/cuda"),
     ],
 )
-def test_decode_qkv_preprocess_rejects_unsupported_matrix(
-    tmp_path, monkeypatch, hf, kwargs, message
-):
+def test_decode_qkv_preprocess_rejects_unsupported_matrix(tmp_path, monkeypatch, hf, kwargs, message):
     base = {"kvcache_dtype": "int8_per_token_head"}
     base.update(kwargs)
     monkeypatch.setattr(config_module.AutoConfig, "from_pretrained", lambda _: hf)
@@ -93,9 +87,7 @@ def test_decode_qkv_preprocess_rejects_unsupported_matrix(
         (_hf(), {"tensor_parallel_size": 2, "kvcache_dtype": "int8"}),
     ],
 )
-def test_decode_qkv_preprocess_auto_resolves_unsupported_matrix_to_unfused(
-    tmp_path, monkeypatch, hf, kwargs
-):
+def test_decode_qkv_preprocess_auto_resolves_unsupported_matrix_to_unfused(tmp_path, monkeypatch, hf, kwargs):
     monkeypatch.setattr(config_module.AutoConfig, "from_pretrained", lambda _: hf)
     config = Config(str(tmp_path), decode_qkv_preprocess_backend="auto", **kwargs)
     assert config.decode_qkv_preprocess_backend == "unfused"

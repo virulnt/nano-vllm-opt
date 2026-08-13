@@ -19,9 +19,7 @@ def test_config_accepts_explicit_cuda_int8_producer_backend(tmp_path, monkeypatc
     )
     from myvllm.config import Config
 
-    config = Config(
-        str(model), quantization="w8a8_int8", w8a8_int8_producer_backend="cuda"
-    )
+    config = Config(str(model), quantization="w8a8_int8", w8a8_int8_producer_backend="cuda")
     assert config.w8a8_int8_producer_backend == "cuda"
 
 
@@ -136,9 +134,7 @@ def _config_for_backend(tmp_path, monkeypatch, **kwargs):
     (model / "config.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(
         "myvllm.config.inspect_quant_artifact",
-        lambda *a, **k: SimpleNamespace(
-            path=str(model), execution_plan=kwargs.get("quantization")
-        ),
+        lambda *a, **k: SimpleNamespace(path=str(model), execution_plan=kwargs.get("quantization")),
     )
     monkeypatch.setattr(
         "myvllm.config.AutoConfig.from_pretrained",
@@ -169,9 +165,7 @@ def test_operator_backend_default_is_cutlass(tmp_path, monkeypatch):
     assert config.attention_backend == "cuda"
 
 
-def test_explicit_operator_backend_triton_restores_historical_defaults(
-    tmp_path, monkeypatch
-):
+def test_explicit_operator_backend_triton_restores_historical_defaults(tmp_path, monkeypatch):
     """显式传 "triton" 必须逐字段还原历史默认值——这是保留旧复现路径的唯一方式。"""
     config = _config_for_backend(tmp_path, monkeypatch, operator_backend="triton")
     assert {f: getattr(config, f) for f in _BACKEND_FIELDS} == {
@@ -183,13 +177,9 @@ def test_explicit_operator_backend_triton_restores_historical_defaults(
     }
 
 
-def test_operator_backend_cutlass_routes_gemm_to_cutlass_and_rest_to_cuda(
-    tmp_path, monkeypatch
-):
+def test_operator_backend_cutlass_routes_gemm_to_cutlass_and_rest_to_cuda(tmp_path, monkeypatch):
     """cutlass 只对有 CUTLASS 实现的 GEMM 生效，其余算子族解析为 cuda。"""
-    config = _config_for_backend(
-        tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cutlass"
-    )
+    config = _config_for_backend(tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cutlass")
     assert config.attention_backend == "cuda"
     assert config.w8a8_int8_producer_backend == "cuda"
     assert config.w8a8_int8_gemm_backend == "cutlass"
@@ -202,9 +192,7 @@ def test_operator_backend_cuda_routes_gemm_to_cutlass(tmp_path, monkeypatch):
     元素的 V1），只能由显式子字段选中，见
     `test_explicit_subfield_selects_handwritten_cuda_gemm`。
     """
-    config = _config_for_backend(
-        tmp_path, monkeypatch, quantization="w8a8_fp8", operator_backend="cuda"
-    )
+    config = _config_for_backend(tmp_path, monkeypatch, quantization="w8a8_fp8", operator_backend="cuda")
     assert config.attention_backend == "cuda"
     assert config.w8a8_fp8_producer_backend == "cuda"
     assert config.w8a8_fp8_gemm_backend == "cutlass"
@@ -212,15 +200,9 @@ def test_operator_backend_cuda_routes_gemm_to_cutlass(tmp_path, monkeypatch):
 
 def test_operator_backend_cuda_and_cutlass_resolve_identically(tmp_path, monkeypatch):
     """两个性能取向值当前逐字段相同；不相同时说明有算子族的实测排序变了。"""
-    as_cuda = _config_for_backend(
-        tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cuda"
-    )
-    as_cutlass = _config_for_backend(
-        tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cutlass"
-    )
-    assert {f: getattr(as_cuda, f) for f in _BACKEND_FIELDS} == {
-        f: getattr(as_cutlass, f) for f in _BACKEND_FIELDS
-    }
+    as_cuda = _config_for_backend(tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cuda")
+    as_cutlass = _config_for_backend(tmp_path, monkeypatch, quantization="w8a8_int8", operator_backend="cutlass")
+    assert {f: getattr(as_cuda, f) for f in _BACKEND_FIELDS} == {f: getattr(as_cutlass, f) for f in _BACKEND_FIELDS}
 
 
 def test_explicit_subfield_selects_handwritten_cuda_gemm(tmp_path, monkeypatch):
@@ -255,9 +237,7 @@ def test_explicit_subfield_wins_over_operator_backend(tmp_path, monkeypatch):
     assert config.attention_backend == "cuda"
 
 
-def test_operator_backend_leaves_quant_scoped_fields_at_default_when_mode_mismatches(
-    tmp_path, monkeypatch
-):
+def test_operator_backend_leaves_quant_scoped_fields_at_default_when_mode_mismatches(tmp_path, monkeypatch):
     """未量化模型上 operator_backend='cutlass' 不得把 GEMM 字段填成 cutlass。
 
     那些字段的既有断言要求非默认值必须搭配对应的 quantization；填了就会让主开关在

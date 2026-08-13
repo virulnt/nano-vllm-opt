@@ -7,6 +7,7 @@
 
 运行: pytest tests/test_quant.py -v (需 CUDA)
 """
+
 import sys
 from pathlib import Path
 
@@ -43,7 +44,7 @@ def _make_input(kind: str, m: int, k: int, dtype: torch.dtype) -> torch.Tensor:
         # 归零的坑——scale 一旦变成 0，整行会静默变成 NaN/Inf
         return (torch.rand(m, k, device="cuda", dtype=torch.float32) * 1e-7).to(dtype)
     if kind == "single-outlier":
-        x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * 0.1)
+        x = torch.randn(m, k, device="cuda", dtype=torch.float32) * 0.1
         x[:, k // 3] = 40.0  # 单通道离群：per-token scale 会被它整体拉大
         return x.to(dtype)
     raise ValueError(kind)

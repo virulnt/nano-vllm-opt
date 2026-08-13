@@ -10,6 +10,7 @@
 （本文件不写死块数，全部在测试内用 `engine.config.kvcache_block_size` 换算，
 避免像早期版本那样把块数硬编码成 block_size=256 时代的具体数字）。
 """
+
 import os
 import sys
 from pathlib import Path
@@ -18,15 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 import pytest
 
-MODEL = os.environ.get(
-    "MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B")
-)
+MODEL = os.environ.get("MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B"))
 # CUDA 由 gpu marker 的 conftest 钩子裁决；模型是否在本机只能就地判断。
 pytestmark = [pytest.mark.gpu, pytest.mark.optional]
 
-needs_gpu_and_model = pytest.mark.skipif(
-    not os.path.isdir(MODEL), reason="需要 Qwen3-4B 模型"
-)
+needs_gpu_and_model = pytest.mark.skipif(not os.path.isdir(MODEL), reason="需要 Qwen3-4B 模型")
 
 BUDGET_TOKENS = 1024
 PROMPT_A = 1000  # 收口时不超预算（< BUDGET_TOKENS，语义与 block_size 无关）
@@ -36,9 +33,7 @@ MAX_TOKENS_B = 64
 
 
 def _sample_tokens(engine, n: int) -> list[int]:
-    sample = (
-        Path(__file__).resolve().parents[3] / "benchmarks" / "wikitext_sample.txt"
-    )
+    sample = Path(__file__).resolve().parents[3] / "benchmarks" / "wikitext_sample.txt"
     tokens = engine.tokenizer.encode(sample.read_text(encoding="utf-8"))
     assert tokens, "wikitext 样本为空"
     while len(tokens) < n:
@@ -92,8 +87,7 @@ def test_fixed_budget_caps_retained_blocks_end_to_end(engine_factory):
         for seq in engine.scheduler.running:
             if seq.num_completion_tokens >= 1:
                 assert len(seq.block_table) <= budget_blocks + 1, (
-                    f"seq {seq.seq_id} 块表 {len(seq.block_table)} 超过封顶 "
-                    f"{budget_blocks + 1}"
+                    f"seq {seq.seq_id} 块表 {len(seq.block_table)} 超过封顶 {budget_blocks + 1}"
                 )
 
     stats = engine.eviction.stats

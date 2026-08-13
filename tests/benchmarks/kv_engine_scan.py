@@ -21,6 +21,7 @@
 测试入口：
     uv run pytest tests/benchmarks -q
 """
+
 import argparse
 import json
 import math
@@ -76,20 +77,29 @@ def op_kv_tier_scan(req) -> dict:
     budget_probe = probe_kv_budget()
     try:
         llm = LLM(
-            req.model_path, enforce_eager=True, tensor_parallel_size=1,
-            quantization=req.quantization, kvcache_dtype=req.kvcache_dtype,
-            gpu_memory_utilization=0.9, max_model_len=max_len,
+            req.model_path,
+            enforce_eager=True,
+            tensor_parallel_size=1,
+            quantization=req.quantization,
+            kvcache_dtype=req.kvcache_dtype,
+            gpu_memory_utilization=0.9,
+            max_model_len=max_len,
             max_num_batched_tokens=max_len,
         )
     except oom_errors as e:
-        return {"tier": tier, "length": length,
-                "cells": [{"tier": tier, "length": length, "batch": b,
-                           "status": f"oom:{e!r}"[:300]}
-                          for b in cfg.get("batches", [1])]}
+        return {
+            "tier": tier,
+            "length": length,
+            "cells": [
+                {"tier": tier, "length": length, "batch": b, "status": f"oom:{e!r}"[:300]}
+                for b in cfg.get("batches", [1])
+            ],
+        }
 
     if TIERS[tier][1]:
         # 注入只发生在 benchmark 子进程内；正式配置面没有对应开关。
         from tests.benchmarks.dequant_backend import DequantInt8KVBackend
+
         set_kv_backend(DequantInt8KVBackend())
 
     block_size = llm.config.kvcache_block_size
@@ -114,7 +124,8 @@ def op_kv_tier_scan(req) -> dict:
     warmup_shapes(
         llm,
         lambda n: SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=n),
-        prompt_len, max(batches) if batches else 1,
+        prompt_len,
+        max(batches) if batches else 1,
     )
 
     cells = []
@@ -127,13 +138,8 @@ def op_kv_tier_scan(req) -> dict:
         # 每格用互不相同的 prompt：同一进程里连测多个 batch 时，若各格复用同一批
         # token，后测的格会命中前一格留在块池里的前缀，预填充被白送，测量不可比。
         seed(length * 1000 + batch)
-        prompts = [
-            [randint(0, 10000) for _ in range(prompt_len)] for _ in range(batch)
-        ]
-        params = [
-            SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=decode_tokens)
-            for _ in range(batch)
-        ]
+        prompts = [[randint(0, 10000) for _ in range(prompt_len)] for _ in range(batch)]
+        params = [SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=decode_tokens) for _ in range(batch)]
         try:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
@@ -143,12 +149,16 @@ def op_kv_tier_scan(req) -> dict:
             cells.append({**base, "status": f"oom:{e!r}"[:300]})
             torch.cuda.empty_cache()
             continue
-        cells.append({
-            **base, "status": "ok",
-            "prompt_len": prompt_len, "decode_tokens": decode_tokens,
-            "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
-            **run.summary(),
-        })
+        cells.append(
+            {
+                **base,
+                "status": "ok",
+                "prompt_len": prompt_len,
+                "decode_tokens": decode_tokens,
+                "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
+                **run.summary(),
+            }
+        )
     return {"tier": tier, "length": length, "cells": cells}
 
 
@@ -228,25 +238,32 @@ def main() -> int:
             kvcache_dtype, _ = TIERS[tier]
             for length in contexts:
                 cfg = {
-                    "tier": tier, "length": length, "batches": batches,
-                    "mode": args.mode, "decode_tokens": args.decode_tokens,
+                    "tier": tier,
+                    "length": length,
+                    "batches": batches,
+                    "mode": args.mode,
+                    "decode_tokens": args.decode_tokens,
                 }
                 req = WorkerRequest(
-                    "kv_tier_scan", args.w8a8, "w8a8", cfg,
+                    "kv_tier_scan",
+                    args.w8a8,
+                    "w8a8",
+                    cfg,
                     kvcache_dtype=kvcache_dtype,
                 )
                 result = run_worker(req, os.path.join(droot, f"{tier}-{length}"))
                 rows.extend(result["cells"])
                 for cell in result["cells"]:
-                    print(f"# {tier} batch={cell['batch']} ctx={length}: "
-                          f"{cell.get('status')}", flush=True)
+                    print(f"# {tier} batch={cell['batch']} ctx={length}: {cell.get('status')}", flush=True)
     print("KV_TIER_SCAN " + json.dumps(rows, ensure_ascii=False))
     if args.mode == "slope":
         print(format_slope(rows, batches, contexts))
     else:
         print(format_concurrency(rows, contexts))
-    print("\n注：全档 eager（乙档每次读都要新分配临时 FP16 KV，与 CUDA graph 的"
-          "静态显存假设不合）；绝对延迟高于 graph 下的部署值，档间比值才是结论。")
+    print(
+        "\n注：全档 eager（乙档每次读都要新分配临时 FP16 KV，与 CUDA graph 的"
+        "静态显存假设不合）；绝对延迟高于 graph 下的部署值，档间比值才是结论。"
+    )
     if args.json:
         # 传 artifact 路径而不只是记在 config 里：manifest 会连同产物的 version triple
         # 一起落盘，换一份 W8A8 权重就换一份身份，两轮结果不会被误当成可比。

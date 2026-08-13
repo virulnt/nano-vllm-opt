@@ -53,16 +53,12 @@ def _fp8_activations() -> dict:
 
 def test_operand_scheme_from_raw_parses_int8():
     operand = operand_scheme_from_raw(_int8_weights())
-    assert operand == OperandScheme(
-        num_bits=8, dtype="int8", strategy="channel", symmetric=True, dynamic=False
-    )
+    assert operand == OperandScheme(num_bits=8, dtype="int8", strategy="channel", symmetric=True, dynamic=False)
 
 
 def test_operand_scheme_from_raw_parses_fp8():
     operand = operand_scheme_from_raw(_fp8_activations())
-    assert operand == OperandScheme(
-        num_bits=8, dtype="fp8_e4m3", strategy="token", symmetric=True, dynamic=True
-    )
+    assert operand == OperandScheme(num_bits=8, dtype="fp8_e4m3", strategy="token", symmetric=True, dynamic=True)
 
 
 @pytest.mark.parametrize(
@@ -97,11 +93,20 @@ def test_match_execution_plan_fp8():
 
 def test_match_execution_plan_rejects_fp8_block_explicitly():
     weights = OperandScheme(
-        num_bits=8, dtype="fp8_e4m3", strategy="block", symmetric=True, dynamic=False,
+        num_bits=8,
+        dtype="fp8_e4m3",
+        strategy="block",
+        symmetric=True,
+        dynamic=False,
         block_structure="128x128",
     )
     activations = OperandScheme(
-        num_bits=8, dtype="fp8_e4m3", strategy="group", symmetric=True, dynamic=True, group_size=128,
+        num_bits=8,
+        dtype="fp8_e4m3",
+        strategy="group",
+        symmetric=True,
+        dynamic=True,
+        group_size=128,
     )
     with pytest.raises(UnsupportedQuantScheme, match="FP8_BLOCK"):
         match_execution_plan(QuantScheme(weights=weights, activations=activations))
@@ -119,7 +124,11 @@ def test_match_execution_plan_rejects_mixed_dtype_combo():
 
 def test_match_execution_plan_rejects_wrong_strategy():
     weights = OperandScheme(
-        num_bits=8, dtype="int8", strategy="tensor", symmetric=True, dynamic=False,
+        num_bits=8,
+        dtype="int8",
+        strategy="tensor",
+        symmetric=True,
+        dynamic=False,
     )
     scheme = QuantScheme(weights=weights, activations=operand_scheme_from_raw(_int8_activations()))
     with pytest.raises(UnsupportedQuantScheme):

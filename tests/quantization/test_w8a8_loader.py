@@ -79,9 +79,7 @@ def _artifact_tensors() -> dict[str, torch.Tensor]:
     }
     for index, (prefix, shape) in enumerate(shapes.items(), start=1):
         tensors[f"{prefix}.weight"] = torch.full(shape, index, dtype=torch.int8)
-        tensors[f"{prefix}.weight_scale"] = torch.full(
-            (shape[0], 1), index / 10, dtype=torch.bfloat16
-        )
+        tensors[f"{prefix}.weight_scale"] = torch.full((shape[0], 1), index / 10, dtype=torch.bfloat16)
     return tensors
 
 
@@ -92,9 +90,7 @@ def _write_artifact(
     tensors: dict[str, torch.Tensor] | None = None,
 ) -> Path:
     root.mkdir()
-    (root / "config.json").write_text(
-        json.dumps(config or _model_config()), encoding="utf-8"
-    )
+    (root / "config.json").write_text(json.dumps(config or _model_config()), encoding="utf-8")
     save_file(tensors or _artifact_tensors(), root / "model.safetensors")
     return root
 
@@ -146,9 +142,7 @@ def test_inspect_rejects_unsupported_config_semantics(tmp_path: Path, path, bad)
     for part in path[:-1]:
         cursor = cursor[part]
     cursor[path[-1]] = bad
-    artifact = _write_artifact(
-        tmp_path / "artifact", config=_model_config(scheme)
-    )
+    artifact = _write_artifact(tmp_path / "artifact", config=_model_config(scheme))
 
     with pytest.raises(QuantArtifactError) as exc:
         inspect_quant_artifact(artifact)
@@ -315,7 +309,9 @@ def test_strict_loader_failure_does_not_return_partially_loaded_model(tmp_path: 
     artifact = _write_artifact(tmp_path / "artifact")
     metadata = inspect_quant_artifact(artifact)
     model = _StrictModel()
-    model.model.layers[0].self_attn.qkv_proj.weight.weight_loader = lambda *args: (_ for _ in ()).throw(RuntimeError("boom"))
+    model.model.layers[0].self_attn.qkv_proj.weight.weight_loader = lambda *args: (_ for _ in ()).throw(
+        RuntimeError("boom")
+    )
 
     with pytest.raises(RuntimeError, match="boom"):
         load_model(model, artifact, metadata=metadata)

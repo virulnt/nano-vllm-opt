@@ -18,7 +18,7 @@ def test_kv_roundtrip_tail_block():
     L, bs, H, D, N = 2, 4, 2, 3, 8
     src = torch.randn(2, L, N, bs, H, D)
     dst = torch.zeros(2, L, N, bs, H, D)
-    seq_len = 6                      # 6 % 4 != 0 -> 尾块部分有效
+    seq_len = 6  # 6 % 4 != 0 -> 尾块部分有效
     nb = blocks_needed(seq_len, bs)  # 2
     src_blocks = [1, 3]
     dst_blocks = [5, 2]

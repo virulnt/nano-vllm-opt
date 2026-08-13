@@ -40,26 +40,21 @@ static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(Element),
               "PyTorch and CuTe E4M3 payloads must share the one-byte ABI");
 
 template <typename Output>
-__global__ __launch_bounds__(kThreads) void fp8_gemm_cute_kernel(
-    const Element* a,             // [M, K], row-major
-    const Element* b,             // [N, K], row-major
-    const float* a_scale,         // [M]
-    const float* b_scale,         // [N]
-    Output* c,                    // [M, N], row-major
-    int m,
-    int n,
-    int k,
-    int64_t stride_am,
-    int64_t stride_bn,
-    int64_t stride_cm) {
+__global__ __launch_bounds__(kThreads) void fp8_gemm_cute_kernel(const Element *a,      // [M, K], row-major
+                                                                 const Element *b,      // [N, K], row-major
+                                                                 const float *a_scale,  // [M]
+                                                                 const float *b_scale,  // [N]
+                                                                 Output *c,             // [M, N], row-major
+                                                                 int m, int n, int k, int64_t stride_am,
+                                                                 int64_t stride_bn, int64_t stride_cm) {
     using namespace cute;
 
     // The wrapper enforces exact 64x64x64 tiling, so all local_tile/copy accesses are in-bounds.
-    const auto shape_mnk = make_shape(m, n, k);                         // (M,N,K)
+    const auto shape_mnk = make_shape(m, n, k);  // (M,N,K)
     const auto cta_tiler = make_shape(Int<kTileM>{}, Int<kTileN>{}, Int<kTileK>{});
-    const auto stride_a = make_stride(stride_am, Int<1>{});             // (M,K), row-major
-    const auto stride_b = make_stride(stride_bn, Int<1>{});             // (N,K), row-major
-    const auto stride_c = make_stride(stride_cm, Int<1>{});             // (M,N), row-major
+    const auto stride_a = make_stride(stride_am, Int<1>{});  // (M,K), row-major
+    const auto stride_b = make_stride(stride_bn, Int<1>{});  // (N,K), row-major
+    const auto stride_c = make_stride(stride_cm, Int<1>{});  // (M,N), row-major
 
     Tensor mA = make_tensor(make_gmem_ptr(a), select<0, 2>(shape_mnk), stride_a);
     Tensor mB = make_tensor(make_gmem_ptr(b), select<1, 2>(shape_mnk), stride_b);
@@ -83,31 +78,25 @@ __global__ __launch_bounds__(kThreads) void fp8_gemm_cute_kernel(
 
     // Scalar CopyAtom is intentional in this correctness/study backend: it accepts any valid
     // row stride without introducing an additional vector-alignment ABI beyond the CuTe tile.
-    const auto copy_a = make_tiled_copy(
-        Copy_Atom<UniversalCopy<Element>, Element>{},
-        Layout<Shape<_32, _4>>{},
-        Layout<Shape<_1, _1>>{});
-    const auto copy_b = make_tiled_copy(
-        Copy_Atom<UniversalCopy<Element>, Element>{},
-        Layout<Shape<_32, _4>>{},
-        Layout<Shape<_1, _1>>{});
+    const auto copy_a = make_tiled_copy(Copy_Atom<UniversalCopy<Element>, Element>{}, Layout<Shape<_32, _4>>{},
+                                        Layout<Shape<_1, _1>>{});
+    const auto copy_b = make_tiled_copy(Copy_Atom<UniversalCopy<Element>, Element>{}, Layout<Shape<_32, _4>>{},
+                                        Layout<Shape<_1, _1>>{});
     auto thr_copy_a = copy_a.get_slice(threadIdx.x);
-    auto tAgA = thr_copy_a.partition_S(gA);                            // (CPY,CPY_M,CPY_K,k_tile)
-    auto tAsA = thr_copy_a.partition_D(sA);                            // (CPY,CPY_M,CPY_K)
-    auto tArA = make_fragment_like(tAsA);                              // register staging
+    auto tAgA = thr_copy_a.partition_S(gA);  // (CPY,CPY_M,CPY_K,k_tile)
+    auto tAsA = thr_copy_a.partition_D(sA);  // (CPY,CPY_M,CPY_K)
+    auto tArA = make_fragment_like(tAsA);    // register staging
     auto thr_copy_b = copy_b.get_slice(threadIdx.x);
-    auto tBgB = thr_copy_b.partition_S(gB);                            // (CPY,CPY_N,CPY_K,k_tile)
-    auto tBsB = thr_copy_b.partition_D(sB);                            // (CPY,CPY_N,CPY_K)
-    auto tBrB = make_fragment_like(tBsB);                              // register staging
+    auto tBgB = thr_copy_b.partition_S(gB);  // (CPY,CPY_N,CPY_K,k_tile)
+    auto tBsB = thr_copy_b.partition_D(sB);  // (CPY,CPY_N,CPY_K)
+    auto tBrB = make_fragment_like(tBsB);    // register staging
 
-    const auto mma = TiledMMA<
-        MMA_Atom<SM89_16x8x32_F32E4M3E4M3F32_TN>,
-        Layout<Shape<_2, _2, _1>>>{};
+    const auto mma = TiledMMA<MMA_Atom<SM89_16x8x32_F32E4M3E4M3F32_TN>, Layout<Shape<_2, _2, _1>>>{};
     auto thr_mma = mma.get_slice(threadIdx.x);
-    auto tCsA = thr_mma.partition_A(sA);                               // (MMA,MMA_M,MMA_K)
-    auto tCsB = thr_mma.partition_B(sB);                               // (MMA,MMA_N,MMA_K)
-    auto tCgC = thr_mma.partition_C(gC);                               // (MMA,MMA_M,MMA_N)
-    auto tCrC = thr_mma.make_fragment_C(tCgC);                         // FP32 accumulator fragment
+    auto tCsA = thr_mma.partition_A(sA);        // (MMA,MMA_M,MMA_K)
+    auto tCsB = thr_mma.partition_B(sB);        // (MMA,MMA_N,MMA_K)
+    auto tCgC = thr_mma.partition_C(gC);        // (MMA,MMA_M,MMA_N)
+    auto tCrC = thr_mma.make_fragment_C(tCgC);  // FP32 accumulator fragment
     clear(tCrC);
 
     copy(copy_a, tAgA(_, _, _, 0), tArA);
@@ -137,23 +126,18 @@ __global__ __launch_bounds__(kThreads) void fp8_gemm_cute_kernel(
     }
 }
 
-void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                  const at::Tensor& b_scale) {
+void check_inputs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && a_scale.is_cuda() && b_scale.is_cuda(),
                 "operators.quant_fp8.cute requires CUDA inputs");
-    TORCH_CHECK(a.device() == b.device() && a.device() == a_scale.device() &&
-                    a.device() == b_scale.device(),
+    TORCH_CHECK(a.device() == b.device() && a.device() == a_scale.device() && a.device() == b_scale.device(),
                 "operators.quant_fp8.cute requires all inputs on one CUDA device");
-    TORCH_CHECK(a.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
-                    b.scalar_type() == c10::ScalarType::Float8_e4m3fn,
+    TORCH_CHECK(a.scalar_type() == c10::ScalarType::Float8_e4m3fn && b.scalar_type() == c10::ScalarType::Float8_e4m3fn,
                 "operators.quant_fp8.cute expects float8_e4m3fn a/b");
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && a.size(1) == b.size(1),
                 "operators.quant_fp8.cute expects a[M,K], b[N,K] with matching K");
-    TORCH_CHECK(a.stride(1) == 1 && b.stride(1) == 1,
-                "operators.quant_fp8.cute requires a/b contiguous along K");
-    TORCH_CHECK(a_scale.scalar_type() == at::kFloat && b_scale.scalar_type() == at::kFloat &&
-                    a_scale.is_contiguous() && b_scale.is_contiguous() &&
-                    a_scale.dim() == 1 && b_scale.dim() == 1 &&
+    TORCH_CHECK(a.stride(1) == 1 && b.stride(1) == 1, "operators.quant_fp8.cute requires a/b contiguous along K");
+    TORCH_CHECK(a_scale.scalar_type() == at::kFloat && b_scale.scalar_type() == at::kFloat && a_scale.is_contiguous() &&
+                    b_scale.is_contiguous() && a_scale.dim() == 1 && b_scale.dim() == 1 &&
                     a_scale.numel() == a.size(0) && b_scale.numel() == b.size(0),
                 "operators.quant_fp8.cute expects contiguous float32 scales [M] and [N]");
 }
@@ -168,8 +152,8 @@ void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_
 /// \param out_dtype fp16 or bf16.
 /// \return [M,N] CUDA output on the caller's current stream.
 /// \throws TORCH_CHECK on invalid device, dtype, layout, or the fixed v1 64x64x64 tile contract.
-at::Tensor fp8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                         const at::Tensor& b_scale, at::ScalarType out_dtype) {
+at::Tensor fp8_gemm_cute(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale,
+                         at::ScalarType out_dtype) {
     const at::cuda::CUDAGuard guard(a.device());
     check_inputs(a, b, a_scale, b_scale);
     TORCH_CHECK(out_dtype == at::kHalf || out_dtype == at::kBFloat16,
@@ -182,25 +166,23 @@ at::Tensor fp8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Ten
         return at::empty({a.size(0), b.size(0)}, a.options().dtype(out_dtype));
     }
     TORCH_CHECK(m % kTileM == 0 && n % kTileN == 0 && k % kTileK == 0,
-                "operators.quant_fp8.cute v1 requires M/N/K divisible by 64, got M=", m,
-                " N=", n, " K=", k);
+                "operators.quant_fp8.cute v1 requires M/N/K divisible by 64, got M=", m, " N=", n, " K=", k);
 
     auto c = at::empty({a.size(0), b.size(0)}, a.options().dtype(out_dtype));
     const auto grid = dim3(m / kTileM, n / kTileN);
     const auto stream = at::cuda::getCurrentCUDAStream();
-    const auto* a_ptr = reinterpret_cast<const Element*>(a.data_ptr<c10::Float8_e4m3fn>());
-    const auto* b_ptr = reinterpret_cast<const Element*>(b.data_ptr<c10::Float8_e4m3fn>());
+    const auto *a_ptr = reinterpret_cast<const Element *>(a.data_ptr<c10::Float8_e4m3fn>());
+    const auto *b_ptr = reinterpret_cast<const Element *>(b.data_ptr<c10::Float8_e4m3fn>());
     AT_DISPATCH_SWITCH(out_dtype, "fp8_gemm_cute", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-        fp8_gemm_cute_kernel<scalar_t><<<grid, kThreads, 0, stream>>>(
-            a_ptr, b_ptr, a_scale.data_ptr<float>(), b_scale.data_ptr<float>(), c.data_ptr<scalar_t>(),
-            m, n, k, a.stride(0), b.stride(0), c.stride(0));
-    }));
+                           fp8_gemm_cute_kernel<scalar_t><<<grid, kThreads, 0, stream>>>(
+                               a_ptr, b_ptr, a_scale.data_ptr<float>(), b_scale.data_ptr<float>(),
+                               c.data_ptr<scalar_t>(), m, n, k, a.stride(0), b.stride(0), c.stride(0));
+                       }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return c;
 }
 
 }  // namespace nano_quant_fp8_cute
-
 
 // operators.quant_fp8.cute 的 PyTorch extension 绑定。
 
@@ -208,14 +190,13 @@ at::Tensor fp8_gemm_cute(const at::Tensor& a, const at::Tensor& b, const at::Ten
 
 namespace nano_quant_fp8_cute {
 
-at::Tensor fp8_gemm_cute(const at::Tensor& a, const at::Tensor& b,
-                         const at::Tensor& a_scale, const at::Tensor& b_scale,
+at::Tensor fp8_gemm_cute(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale,
                          at::ScalarType out_dtype);
 
 }  // namespace nano_quant_fp8_cute
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.quant_fp8 C++ CuTe SM89 backend";
-    m.def("fp8_gemm", &nano_quant_fp8_cute::fp8_gemm_cute, py::arg("a"), py::arg("b"),
-          py::arg("a_scale"), py::arg("b_scale"), py::arg("out_dtype"));
+    m.def("fp8_gemm", &nano_quant_fp8_cute::fp8_gemm_cute, py::arg("a"), py::arg("b"), py::arg("a_scale"),
+          py::arg("b_scale"), py::arg("out_dtype"));
 }

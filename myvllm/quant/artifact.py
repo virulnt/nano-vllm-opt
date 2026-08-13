@@ -143,9 +143,7 @@ def _reporting_path(path: Path, error: type[Exception]):
         raise error(f"{path}: {message}") from exc
 
 
-def load_json_object(
-    path: Path | str, error: type[Exception] = QuantConfigError
-) -> dict:
+def load_json_object(path: Path | str, error: type[Exception] = QuantConfigError) -> dict:
     """读取一个顶层为 object 的 JSON 文件；读不了/不是 object 都抛指定错误类型。"""
     path = Path(path)
     try:
@@ -173,8 +171,7 @@ def _parse_format_version(raw: Any, error: type[Exception]) -> tuple[int, int, i
     major, minor, patch = (int(p) for p in parts)
     if (major, minor) > SUPPORTED_FORMAT or major != SUPPORTED_FORMAT[0]:
         raise error(
-            f"不支持的 format_version {raw!r}：本实现只支持 "
-            f"{SUPPORTED_FORMAT[0]}.{SUPPORTED_FORMAT[1]}.x 及更低 minor"
+            f"不支持的 format_version {raw!r}：本实现只支持 {SUPPORTED_FORMAT[0]}.{SUPPORTED_FORMAT[1]}.x 及更低 minor"
         )
     return major, minor, patch
 
@@ -210,14 +207,10 @@ def check_sha256_hex(name: str, value: Any, error: type[Exception]) -> None:
         or value != value.lower()
         or any(c not in "0123456789abcdef" for c in value)
     ):
-        raise error(
-            f"{name} 必须是 {_SHA256_HEX_LEN} 位小写 sha256 hex，实际是 {value!r}"
-        )
+        raise error(f"{name} 必须是 {_SHA256_HEX_LEN} 位小写 sha256 hex，实际是 {value!r}")
 
 
-def check_integer(
-    name: str, value: Any, error: type[Exception], *, minimum: int | None = None
-) -> None:
+def check_integer(name: str, value: Any, error: type[Exception], *, minimum: int | None = None) -> None:
     """校验协议整数并显式排除 bool；Python 中 bool 是 int 的子类，不能只用 isinstance。"""
     if not isinstance(value, int) or isinstance(value, bool):
         raise error(f"{name} 必须是整数，实际是 {value!r}")
@@ -269,9 +262,7 @@ class CalibrationManifest:
         # alpha 是 SmoothQuant 的迁移强度：0 全给权重、1 全给激活，出界即公式无意义
         if not 0.0 <= float(self.alpha) <= 1.0:
             raise QuantConfigError(f"alpha 必须落在 [0, 1]，实际是 {self.alpha!r}")
-        check_sha256_hex(
-            "dataset_fingerprint", self.dataset_fingerprint, QuantConfigError
-        )
+        check_sha256_hex("dataset_fingerprint", self.dataset_fingerprint, QuantConfigError)
         for name in ("num_samples", "seq_len"):
             check_integer(name, getattr(self, name), QuantConfigError, minimum=1)
         check_integer("seed", self.seed, QuantConfigError)
@@ -286,9 +277,7 @@ class CalibrationManifest:
         if "format_version" not in payload:
             raise QuantConfigError(f"{source} 缺少必填字段: format_version")
         _parse_format_version(payload["format_version"], QuantConfigError)
-        check_exact_keys(
-            payload, {f.name for f in fields(cls)}, QuantConfigError, source
-        )
+        check_exact_keys(payload, {f.name for f in fields(cls)}, QuantConfigError, source)
         return cls(**payload)
 
 
@@ -296,9 +285,7 @@ def load_calibration_manifest(path: Path | str) -> CalibrationManifest:
     """从 JSON 加载并完整校验 calibration manifest。"""
     path = Path(path)
     with _reporting_path(path, QuantConfigError):
-        return CalibrationManifest.from_json(
-            load_json_object(path, QuantConfigError), source=str(path)
-        )
+        return CalibrationManifest.from_json(load_json_object(path, QuantConfigError), source=str(path))
 
 
 # --- ArtifactManifest ----------------------------------------------------------
@@ -316,17 +303,9 @@ class ArtifactFile:
         check_nonempty_string("文件名", self.name, QuantArtifactError)
         pure = Path(self.name)
         if pure.is_absolute() or ".." in pure.parts or "\\" in self.name:
-            raise QuantArtifactError(
-                f"文件名必须是不逃逸 artifact 根目录的相对 POSIX 路径: {self.name!r}"
-            )
-        if (
-            not isinstance(self.size_bytes, int)
-            or isinstance(self.size_bytes, bool)
-            or self.size_bytes < 0
-        ):
-            raise QuantArtifactError(
-                f"{self.name} 的 size_bytes 必须是非负整数，实际是 {self.size_bytes!r}"
-            )
+            raise QuantArtifactError(f"文件名必须是不逃逸 artifact 根目录的相对 POSIX 路径: {self.name!r}")
+        if not isinstance(self.size_bytes, int) or isinstance(self.size_bytes, bool) or self.size_bytes < 0:
+            raise QuantArtifactError(f"{self.name} 的 size_bytes 必须是非负整数，实际是 {self.size_bytes!r}")
         check_sha256_hex(f"{self.name} 的 sha256", self.sha256, QuantArtifactError)
 
     def to_json(self) -> dict:
@@ -335,9 +314,7 @@ class ArtifactFile:
     @classmethod
     def from_json(cls, payload: Mapping[str, Any], source: str) -> "ArtifactFile":
         if not isinstance(payload, Mapping):
-            raise QuantArtifactError(
-                f"{source} 的 files 元素必须是 object，实际是 {payload!r}"
-            )
+            raise QuantArtifactError(f"{source} 的 files 元素必须是 object，实际是 {payload!r}")
         check_exact_keys(
             payload,
             {f.name for f in fields(cls)},
@@ -378,18 +355,14 @@ class ArtifactManifest:
         check_iso8601_timestamp("created_at", self.created_at, QuantArtifactError)
         files = tuple(self.files)
         if not files:
-            raise QuantArtifactError(
-                "files 不能为空：没有受保护文件的 manifest 没有意义"
-            )
+            raise QuantArtifactError("files 不能为空：没有受保护文件的 manifest 没有意义")
         object.__setattr__(self, "files", files)
         names = [f.name for f in files]
         duplicated = sorted({n for n in names if names.count(n) > 1})
         if duplicated:
             raise QuantArtifactError(f"files 出现重复条目: {', '.join(duplicated)}")
         if ARTIFACT_MANIFEST_FILENAME in names:
-            raise QuantArtifactError(
-                f"{ARTIFACT_MANIFEST_FILENAME} 不能出现在自己的 files 里：自引用哈希无法收敛"
-            )
+            raise QuantArtifactError(f"{ARTIFACT_MANIFEST_FILENAME} 不能出现在自己的 files 里：自引用哈希无法收敛")
 
     @property
     def version_triple(self) -> tuple[str, str, str]:
@@ -401,24 +374,16 @@ class ArtifactManifest:
         return payload
 
     @classmethod
-    def from_json(
-        cls, payload: Mapping[str, Any], source: str = ARTIFACT_MANIFEST_FILENAME
-    ) -> "ArtifactManifest":
+    def from_json(cls, payload: Mapping[str, Any], source: str = ARTIFACT_MANIFEST_FILENAME) -> "ArtifactManifest":
         if "format_version" not in payload:
             raise QuantArtifactError(f"{source} 缺少必填字段: format_version")
         _parse_format_version(payload["format_version"], QuantArtifactError)
-        check_exact_keys(
-            payload, {f.name for f in fields(cls)}, QuantArtifactError, source
-        )
+        check_exact_keys(payload, {f.name for f in fields(cls)}, QuantArtifactError, source)
         raw_files = payload["files"]
         if not isinstance(raw_files, (list, tuple)):
-            raise QuantArtifactError(
-                f"{source} 的 files 必须是数组，实际是 {raw_files!r}"
-            )
+            raise QuantArtifactError(f"{source} 的 files 必须是数组，实际是 {raw_files!r}")
         kwargs = dict(payload)
-        kwargs["files"] = tuple(
-            ArtifactFile.from_json(item, source) for item in raw_files
-        )
+        kwargs["files"] = tuple(ArtifactFile.from_json(item, source) for item in raw_files)
         return cls(**kwargs)
 
 
@@ -426,9 +391,7 @@ def load_artifact_manifest(path: Path | str) -> ArtifactManifest:
     """从 JSON 加载版本三元组与受哈希保护的 artifact 文件清单。"""
     path = Path(path)
     with _reporting_path(path, QuantArtifactError):
-        return ArtifactManifest.from_json(
-            load_json_object(path, QuantArtifactError), source=str(path)
-        )
+        return ArtifactManifest.from_json(load_json_object(path, QuantArtifactError), source=str(path))
 
 
 def validate_artifact_files(root: Path | str, manifest: ArtifactManifest) -> None:
@@ -444,19 +407,13 @@ def validate_artifact_files(root: Path | str, manifest: ArtifactManifest) -> Non
             raise QuantArtifactError(f"artifact 缺少文件: {path}")
         actual_size = path.stat().st_size
         if actual_size != entry.size_bytes:
-            raise QuantArtifactError(
-                f"{path} 的 size 不符：期望 {entry.size_bytes}，实际 {actual_size}"
-            )
+            raise QuantArtifactError(f"{path} 的 size 不符：期望 {entry.size_bytes}，实际 {actual_size}")
         actual_sha = sha256_file(path)
         if actual_sha != entry.sha256:
-            raise QuantArtifactError(
-                f"{path} 的 sha256 不符：期望 {entry.sha256}，实际 {actual_sha}"
-            )
+            raise QuantArtifactError(f"{path} 的 sha256 不符：期望 {entry.sha256}，实际 {actual_sha}")
 
 
-def build_artifact_files(
-    root: Path | str, names: Iterable[str]
-) -> tuple[ArtifactFile, ...]:
+def build_artifact_files(root: Path | str, names: Iterable[str]) -> tuple[ArtifactFile, ...]:
     """按给定顺序对 root 下的文件求 size/sha256，产出 manifest 的 files 段。"""
     root = Path(root)
     entries = []
@@ -464,9 +421,5 @@ def build_artifact_files(
         path = root / name
         if not path.is_file():
             raise QuantArtifactError(f"待登记的文件不存在: {path}")
-        entries.append(
-            ArtifactFile(
-                name=name, size_bytes=path.stat().st_size, sha256=sha256_file(path)
-            )
-        )
+        entries.append(ArtifactFile(name=name, size_bytes=path.stat().st_size, sha256=sha256_file(path)))
     return tuple(entries)

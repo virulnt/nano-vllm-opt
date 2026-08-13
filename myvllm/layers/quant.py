@@ -9,6 +9,7 @@
 FP16，而 1e-8 低于 FP16 的最小非规格数，守卫等于没写——真遇到极小激活时整行会静默变成
 NaN/Inf。`int8_gemm()` 的 epilogue 本来就把 a_scale 提升到 FP32 再用，改契约不增加分支。
 """
+
 import torch
 
 # 算子实现的唯一事实源在 operators/；这里只做生产入口的选择与转发。

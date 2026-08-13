@@ -25,13 +25,9 @@ FP8_DEQUANT_RTOL = 0.13
 
 
 def _make_cache(num_blocks=4, block_size=16, heads=2, head_dim=64):
-    k_cache = torch.full(
-        (num_blocks, block_size, heads, head_dim), 13.0, dtype=FP8, device="cuda"
-    )
+    k_cache = torch.full((num_blocks, block_size, heads, head_dim), 13.0, dtype=FP8, device="cuda")
     v_cache = torch.full_like(k_cache, -17.0)
-    k_scales = torch.full(
-        (num_blocks, block_size, heads), -2.0, dtype=torch.float32, device="cuda"
-    )
+    k_scales = torch.full((num_blocks, block_size, heads), -2.0, dtype=torch.float32, device="cuda")
     v_scales = torch.full_like(k_scales, 3.0)
     return k_cache, v_cache, k_scales, v_scales
 
@@ -50,8 +46,7 @@ def _assert_fp8_payload_contract(actual: torch.Tensor, expected: torch.Tensor) -
     mismatch_ratio = (actual_bits != expected_bits).float().mean().item()
     assert ulp.max().item() <= 1, f"FP8 payload 最大 ULP 距离为 {ulp.max().item()}"
     assert mismatch_ratio <= FP8_MISMATCH_RATIO_LIMIT, (
-        f"FP8 payload 不一致比例 {mismatch_ratio:.4%} 超过 "
-        f"{FP8_MISMATCH_RATIO_LIMIT:.2%}"
+        f"FP8 payload 不一致比例 {mismatch_ratio:.4%} 超过 {FP8_MISMATCH_RATIO_LIMIT:.2%}"
     )
 
 
@@ -80,9 +75,7 @@ def test_quantize_and_scatter_fp8_has_bounded_payload_and_dequant_error(dtype, h
         torch.testing.assert_close(actual_scale, expected_scale, rtol=1e-5, atol=0.0)
         actual_dequant = dequantize_symmetric_fp8(actual_payload, actual_scale, dtype)
         expected_dequant = dequantize_symmetric_fp8(expected_payload, expected_scale, dtype)
-        torch.testing.assert_close(
-            actual_dequant, expected_dequant, rtol=FP8_DEQUANT_RTOL, atol=1e-3
-        )
+        torch.testing.assert_close(actual_dequant, expected_dequant, rtol=FP8_DEQUANT_RTOL, atol=1e-3)
         _assert_fp8_payload_contract(actual_payload, expected_payload)
 
 
@@ -216,14 +209,11 @@ def test_fp8_different_layers_accumulate_against_float64_oracle(backend):
         "cuda": store_fp8,
     }
     for layer_id, (key, value) in enumerate(layers):
-        stores[backend](
-            key, value, slots, *cache, score_sum=actual, layer_id=layer_id
-        )
+        stores[backend](key, value, slots, *cache, score_sum=actual, layer_id=layer_id)
 
     expected = torch.full_like(actual, -5.0)
     contribution = sum(
-        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
-        for key, value in layers
+        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6) for key, value in layers
     ).float()
     expected.view(-1, 2)[slots.long()] = contribution
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
@@ -276,9 +266,7 @@ def test_fp8_small_key_absmax_produces_finite_stable_score(backend, key_val, val
 
     stores[backend](key, value, slots, *cache, score_sum=score, layer_id=0)
 
-    expected = (
-        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
-    ).item()
+    expected = (value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)).item()
     assert torch.isfinite(score).all()
     assert score.view(-1, 1)[3, 0].item() == pytest.approx(expected, rel=1e-4)
 
@@ -294,9 +282,7 @@ def test_quantize_and_scatter_fp8_supports_eviction_score_sidecar():
     expected_score = torch.zeros_like(actual_score)
 
     scatter_fp8_reference(key, value, slots, *expected, score_sum=expected_score)
-    quantize_and_scatter_per_token_head(
-        key, value, slots, *actual, score_sum=actual_score
-    )
+    quantize_and_scatter_per_token_head(key, value, slots, *actual, score_sum=actual_score)
 
     torch.testing.assert_close(actual_score, expected_score, rtol=1e-5, atol=1e-6)
 
@@ -309,14 +295,10 @@ def test_quantize_and_scatter_fp8_clamps_extrema_before_conversion(dtype):
     slots = torch.tensor([0, 16], dtype=torch.int32, device="cuda")
     k_cache, v_cache, k_scales, v_scales = _make_cache(heads=1)
 
-    quantize_and_scatter_per_token_head(
-        key, value, slots, k_cache, v_cache, k_scales, v_scales
-    )
+    quantize_and_scatter_per_token_head(key, value, slots, k_cache, v_cache, k_scales, v_scales)
 
     assert torch.isfinite(k_cache.float()).all()
     assert torch.isfinite(v_cache.float()).all()
     assert torch.isfinite(k_scales).all()
     assert torch.isfinite(v_scales).all()
-    assert k_cache.view(-1, 1, 64)[slots.long()].float().abs().max().item() == (
-        torch.finfo(FP8).max
-    )
+    assert k_cache.view(-1, 1, 64)[slots.long()].float().abs().max().item() == (torch.finfo(FP8).max)

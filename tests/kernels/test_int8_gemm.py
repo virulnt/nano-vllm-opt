@@ -5,6 +5,7 @@
 - fp16 F.linear:       量化前 fp16 结果，设相对误差界
 运行: pytest tests/test_int8_gemm.py  (需 CUDA)
 """
+
 import sys
 from pathlib import Path
 
@@ -23,10 +24,10 @@ from operators.gemm.triton.kernel import _int8_gemm_kernel
 # head_dim 128。三个生产候选 backend 必须在这些形状上与 oracle 对齐——尤其 cutlass 的
 # EVT 要求 K 为 16 元素倍数，这四个形状全部满足，因此生产路径无需任何 fallback 分支。
 QWEN3_4B_LINEAR_SHAPES = (
-    (6144, 2560),    # qkv_proj
-    (2560, 4096),    # o_proj
-    (19456, 2560),   # gate_up_proj
-    (2560, 9728),    # down_proj
+    (6144, 2560),  # qkv_proj
+    (2560, 4096),  # o_proj
+    (19456, 2560),  # gate_up_proj
+    (2560, 9728),  # down_proj
 )
 
 
@@ -66,10 +67,21 @@ def test_matches_fp16_linear(M, N, K):
     assert rel < 0.03, f"relative error {rel:.4f} too high"
 
 
-@pytest.mark.parametrize("m, expected", [
-    (1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (16, 16), (17, 32),
-    (128, 128), (129, 128), (8192, 128),
-])
+@pytest.mark.parametrize(
+    "m, expected",
+    [
+        (1, 1),
+        (2, 2),
+        (3, 4),
+        (4, 4),
+        (5, 8),
+        (16, 16),
+        (17, 32),
+        (128, 128),
+        (129, 128),
+        (8192, 128),
+    ],
+)
 def test_m_bucket_is_power_of_two_capped(m, expected):
     """M 归到 2 的幂桶，超过最大 BLOCK_M 后并成一桶。"""
     assert m_bucket(m) == expected
@@ -98,9 +110,7 @@ def test_autotune_cache_bounded_across_many_m():
         a_scale = torch.rand(m, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
         int8_gemm(a, b, a_scale, b_scale)
     # 缓存键为 (M_BUCKET, N, K)；N/K 固定，故条目数就是命中的桶数。
-    assert len(_int8_gemm_kernel.cache) <= 8, (
-        f"autotune 缓存有 {len(_int8_gemm_kernel.cache)} 条，M 分桶没生效"
-    )
+    assert len(_int8_gemm_kernel.cache) <= 8, f"autotune 缓存有 {len(_int8_gemm_kernel.cache)} 条，M 分桶没生效"
 
 
 @pytest.mark.gpu
@@ -114,9 +124,7 @@ def test_bucketed_dispatch_keeps_numerics(M):
     a_scale = torch.rand(M, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
     b_scale = torch.rand(N, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
     out = int8_gemm(a, b, a_scale, b_scale)
-    torch.testing.assert_close(
-        out, reference_int8_gemm(a, b, a_scale, b_scale), rtol=2e-3, atol=2e-3
-    )
+    torch.testing.assert_close(out, reference_int8_gemm(a, b, a_scale, b_scale), rtol=2e-3, atol=2e-3)
 
 
 @pytest.mark.gpu
@@ -238,9 +246,7 @@ def test_production_backends_are_cudagraph_capturable(backend):
         captured = fn(a, b, a_scale, b_scale)
     graph.replay()
     torch.cuda.synchronize()
-    torch.testing.assert_close(
-        captured, reference_int8_gemm(a, b, a_scale, b_scale), rtol=2e-3, atol=2e-3
-    )
+    torch.testing.assert_close(captured, reference_int8_gemm(a, b, a_scale, b_scale), rtol=2e-3, atol=2e-3)
 
 
 @pytest.mark.gpu
@@ -287,8 +293,7 @@ def test_cutlass_tiles_are_bit_identical(tile, N, K, M):
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     ("m", "expected"),
-    [(1, "m64"), (16, "m64"), (17, "m64"), (33, "m64"), (64, "m64"),
-     (128, "m64"), (129, "wide"), (512, "wide")],
+    [(1, "m64"), (16, "m64"), (17, "m64"), (33, "m64"), (64, "m64"), (128, "m64"), (129, "wide"), (512, "wide")],
 )
 def test_cutlass_m_ladder_boundaries(m, expected):
     """自动分档只有 m64/wide 两档，边界 128 由实测定（见 kTileTable 上方的表）。
@@ -310,7 +315,6 @@ def test_cutlass_rejects_unknown_tile():
     b_scale = torch.rand(128, device="cuda", dtype=torch.float32) + 1e-3
     with pytest.raises(RuntimeError, match="未知的 tile"):
         cutlass_gemm(a, b, a_scale, b_scale, torch.float16, tile="nope")
-
 
 
 # --- 冷 L2 计时契约 -----------------------------------------------------------

@@ -166,9 +166,7 @@ def test_runner_rejects_budget_smaller_than_protected_suffix():
 def test_config_rejects_invalid_eviction_combinations():
     from myvllm.config import Config
 
-    model = os.environ.get(
-        "MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B")
-    )
+    model = os.environ.get("MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B"))
     if not os.path.isdir(model):
         pytest.skip("需要本地模型目录")
 

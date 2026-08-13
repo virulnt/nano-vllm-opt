@@ -40,9 +40,9 @@ def test_fp16_block_bytes_include_score_sidecar_only_when_enabled():
 def test_int8_block_bytes_is_payload_plus_scale_page_plus_score():
     hf = make_hf()
     bs = 256
-    payload = 2 * 28 * bs * 8 * 128        # int8，1 B/元素
-    scales = 2 * 28 * bs * 8 * 4           # 每 (token, kv_head) 一个 FP32
-    score = bs * 8 * 4                     # 每物理槽、每 KV head 一个 FP32 分数
+    payload = 2 * 28 * bs * 8 * 128  # int8，1 B/元素
+    scales = 2 * 28 * bs * 8 * 4  # 每 (token, kv_head) 一个 FP32
+    score = bs * 8 * 4  # 每物理槽、每 KV head 一个 FP32 分数
     assert kv_block_bytes(hf, bs, "int8") == payload + scales + score
 
 
@@ -65,9 +65,7 @@ def test_int8_payload_is_half_of_fp16_payload():
     fp16_payload = kv_block_bytes(hf, bs, "fp16", enable_eviction_score=False)
     int8_payload = fp16_payload // 2
     # INT8 总量 = 半个 FP16 payload + K/V 各自的 FP32 缩放页 + token-head 分数页。
-    assert kv_block_bytes(hf, bs, "int8") == (
-        int8_payload + 2 * 28 * bs * 8 * 4 + bs * 8 * 4
-    )
+    assert kv_block_bytes(hf, bs, "int8") == (int8_payload + 2 * 28 * bs * 8 * 4 + bs * 8 * 4)
 
 
 def test_block_bytes_rejects_unknown_dtype():
@@ -111,9 +109,7 @@ def test_build_int8_payload_and_scale_cache_share_block_dim():
 
 def test_build_rejects_unknown_dtype():
     with pytest.raises(ValueError):
-        build_kv_cache(
-            make_hf(), num_blocks=4, block_size=256, kvcache_dtype="fp8", device="cpu"
-        )
+        build_kv_cache(make_hf(), num_blocks=4, block_size=256, kvcache_dtype="fp8", device="cpu")
 
 
 def test_bind_places_scale_cache_on_modules_under_same_index():
@@ -255,10 +251,7 @@ def test_bind_leaves_score_attribute_empty_when_table_absent():
         def modules(self):
             return iter(self._layers)
 
-    layers = [
-        Attention(num_heads=32, head_dim=128, scale=0.1, num_kv_heads=8)
-        for _ in range(hf.num_hidden_layers)
-    ]
+    layers = [Attention(num_heads=32, head_dim=128, scale=0.1, num_kv_heads=8) for _ in range(hf.num_hidden_layers)]
     bound = bind_kv_cache_to_modules(FakeModel(layers), payload, scale_cache, score_sum)
     assert bound == hf.num_hidden_layers
     assert all(layer.kv_score_sum.numel() == 0 for layer in layers)

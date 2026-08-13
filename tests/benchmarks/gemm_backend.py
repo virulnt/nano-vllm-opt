@@ -52,9 +52,7 @@ def _fp8_callables(tiles: tuple[str, ...]):
         "cutlass": lambda *a: cutlass_gemm(*a, out_dtype=torch.bfloat16),
     }
     for tile in tiles:
-        entries[f"cutlass:{tile}"] = (
-            lambda *a, _t=tile: cutlass_gemm(*a, out_dtype=torch.bfloat16, tile=_t)
-        )
+        entries[f"cutlass:{tile}"] = lambda *a, _t=tile: cutlass_gemm(*a, out_dtype=torch.bfloat16, tile=_t)
     return entries
 
 
@@ -67,9 +65,7 @@ def _int8_callables(tiles: tuple[str, ...]):
         "cutlass": lambda *a: cutlass_gemm(*a, torch.float16),
     }
     for tile in tiles:
-        entries[f"cutlass:{tile}"] = (
-            lambda *a, _t=tile: cutlass_gemm(*a, torch.float16, tile=_t)
-        )
+        entries[f"cutlass:{tile}"] = lambda *a, _t=tile: cutlass_gemm(*a, torch.float16, tile=_t)
     return entries
 
 
@@ -78,8 +74,9 @@ def main() -> int:
     parser.add_argument("--json", required=True, help="结果 JSON 输出路径")
     parser.add_argument("--hot-l2", action="store_true", help="改用热 L2 口径（仅对照历史数字）")
     parser.add_argument("--tiles", default="", help="逗号分隔的显式 tile id，空表示只测按 M 分档的默认路径")
-    parser.add_argument("--dtype", default="int8", choices=("int8", "fp8"),
-                        help="被测 W8A8 血缘；两条各有独立的 backend 与 tile 集合")
+    parser.add_argument(
+        "--dtype", default="int8", choices=("int8", "fp8"), help="被测 W8A8 血缘；两条各有独立的 backend 与 tile 集合"
+    )
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=50)
     args = parser.parse_args()
@@ -108,8 +105,13 @@ def main() -> int:
                     flush_l2_bytes=flush,
                 )
                 row = {
-                    "layer": layer, "n": n, "k": k, "m": m, "backend": name,
-                    "median_us": stats.median_us, "p90_us": stats.p90_us,
+                    "layer": layer,
+                    "n": n,
+                    "k": k,
+                    "m": m,
+                    "backend": name,
+                    "median_us": stats.median_us,
+                    "p90_us": stats.p90_us,
                     "weight_gbps": n * k / (stats.median_us * 1e-6) / 1e9,
                 }
                 results.append(row)

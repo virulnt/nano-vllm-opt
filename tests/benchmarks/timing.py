@@ -19,7 +19,6 @@ class TimingStats:
     p90_us: float
 
 
-
 def summarize_samples_us(samples_us: Sequence[float]) -> TimingStats:
     """校验微秒样本并按最近秩口径计算 P90。"""
     try:
@@ -69,18 +68,10 @@ def measure_cuda_us(
         raise ValueError("warmup must be a non-negative integer")
     if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats <= 0:
         raise ValueError("repeats must be a positive integer")
-    if (
-        isinstance(flush_l2_bytes, bool)
-        or not isinstance(flush_l2_bytes, int)
-        or flush_l2_bytes < 0
-    ):
+    if isinstance(flush_l2_bytes, bool) or not isinstance(flush_l2_bytes, int) or flush_l2_bytes < 0:
         raise ValueError("flush_l2_bytes must be a non-negative integer")
 
-    flush_buffer = (
-        torch.empty(flush_l2_bytes, dtype=torch.int8, device="cuda")
-        if flush_l2_bytes > 0
-        else None
-    )
+    flush_buffer = torch.empty(flush_l2_bytes, dtype=torch.int8, device="cuda") if flush_l2_bytes > 0 else None
 
     for _ in range(warmup):
         operation()

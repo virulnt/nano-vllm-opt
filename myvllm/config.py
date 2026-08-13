@@ -43,10 +43,7 @@ def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
         getattr(config.hf_config, "head_dim", None),
     )
     if geometry != (32, 8, 128):
-        return (
-            "CUDA decode QK preprocess v1 要求 Q/KV heads/head_dim=32/8/128，"
-            f"当前 {geometry}"
-        )
+        return f"CUDA decode QK preprocess v1 要求 Q/KV heads/head_dim=32/8/128，当前 {geometry}"
     if getattr(config.hf_config, "attention_bias", True):
         return "CUDA decode QK preprocess 不支持 QKV bias"
     if getattr(config.hf_config, "dtype", None) not in (
@@ -59,8 +56,7 @@ def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
         return "CUDA decode QK preprocess 只支持 FP16/BF16 model dtype"
     rope_scaling = getattr(config.hf_config, "rope_scaling", None)
     if rope_scaling and (
-        rope_scaling.get("rope_type", "default") != "default"
-        or set(rope_scaling) - {"rope_type", "rope_theta"}
+        rope_scaling.get("rope_type", "default") != "default" or set(rope_scaling) - {"rope_type", "rope_theta"}
     ):
         return "CUDA decode QK preprocess v1 不支持 rope_scaling/YaRN"
     if config.attention_backend not in ("triton", "cuda"):
@@ -84,9 +80,7 @@ class Config:
     tensor_parallel_size: int = 1
     enforce_eager: bool = False
     hf_config: AutoConfig | None = None
-    eos: int = (
-        -1
-    )  # "未设置" 哨兵；LLMEngine 用 tokenizer.eos_token_id 覆盖。0 是真实 token id，不能作默认
+    eos: int = -1  # "未设置" 哨兵；LLMEngine 用 tokenizer.eos_token_id 覆盖。0 是真实 token id，不能作默认
     kvcache_block_size: int = 16
     # KV Cache payload 精度，规范名见 `myvllm/engine/kv_quant.py`：
     #   "fp16"                （模型 dtype，默认）
@@ -131,9 +125,7 @@ class Config:
     # kvcache_dtype 的 "int8" → "int8_per_token_head"（见 myvllm/engine/kv_quant.py）。
     quantization: str | None = None
     # 仅正式 W8A8 路径有值；inspect 在模型/CUDA 参数分配前完成。
-    quant_artifact_metadata: "QuantArtifactMetadata | None" = field(
-        init=False, default=None, repr=False
-    )
+    quant_artifact_metadata: "QuantArtifactMetadata | None" = field(init=False, default=None, repr=False)
     w8a8_producer_fusion: bool = True
     w8a8_int8_producer_backend: str | None = None
     # FP8 producer 融合核（RMSNorm/SiLU + per-token FP8 量化）与未融合路径的激活量化
@@ -230,9 +222,7 @@ class Config:
         """
         if self.operator_backend not in self._OPERATOR_BACKEND_DEFAULTS:
             raise ValueError(
-                "operator_backend 必须是 "
-                f"{tuple(self._OPERATOR_BACKEND_DEFAULTS)} 之一，"
-                f"实际 {self.operator_backend!r}"
+                f"operator_backend 必须是 {tuple(self._OPERATOR_BACKEND_DEFAULTS)} 之一，实际 {self.operator_backend!r}"
             )
         defaults = self._OPERATOR_BACKEND_DEFAULTS[self.operator_backend]
         triton_defaults = self._OPERATOR_BACKEND_DEFAULTS["triton"]
@@ -252,8 +242,7 @@ class Config:
 
         if self.operator_backend != "triton":
             logger.info(
-                "operator_backend=%r 解析为 %s（未列出的字段为显式传入或不适用于 "
-                "quantization=%r）",
+                "operator_backend=%r 解析为 %s（未列出的字段为显式传入或不适用于 quantization=%r）",
                 self.operator_backend,
                 resolved,
                 self.quantization,
@@ -268,9 +257,7 @@ class Config:
         # 不再有第二处知道 "int8" 这个历史名字。
         canonical = normalize_kvcache_dtype(self.kvcache_dtype)
         if canonical != self.kvcache_dtype:
-            logger.info(
-                "kvcache_dtype %r 规范化为 %r", self.kvcache_dtype, canonical
-            )
+            logger.info("kvcache_dtype %r 规范化为 %r", self.kvcache_dtype, canonical)
             self.kvcache_dtype = canonical
         assert self.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
         # "cuda" 的 FP16/BF16、INT8 与 FP8 KV 写入/decode 都经原生实现接进引擎；
@@ -278,9 +265,7 @@ class Config:
         # 量化 paged-prefill 仍为 correctness-first；INT8/FP8 decode 已接入原生 CUDA
         # warp 协作实现。backend 只按显式解析结果派发，不做运行时 fallback。
         if self.decode_qkv_preprocess_backend not in ("auto", "unfused", "cuda"):
-            raise ValueError(
-                "decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'"
-            )
+            raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
         if self.quantization == "w8a8":
             logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
             self.quantization = "w8a8_int8"
@@ -313,13 +298,15 @@ class Config:
         if self.w8a8_int8_producer_backend not in ("triton", "cuda"):
             raise ValueError("w8a8_int8_producer_backend 必须是 'triton' 或 'cuda'")
         if self.w8a8_int8_gemm_backend not in ("triton", "cuda", "cutlass"):
-            raise ValueError(
-                "w8a8_int8_gemm_backend 必须是 'triton'、'cuda' 或 'cutlass'"
-            )
+            raise ValueError("w8a8_int8_gemm_backend 必须是 'triton'、'cuda' 或 'cutlass'")
         if self.w8a8_fp8_producer_backend not in ("triton", "cuda"):
             raise ValueError("w8a8_fp8_producer_backend 必须是 'triton' 或 'cuda'")
         assert self.w8a8_fp8_gemm_backend in (
-            "auto_probe", "scaled_mm", "triton_epilogue", "cutlass", "cuda",
+            "auto_probe",
+            "scaled_mm",
+            "triton_epilogue",
+            "cutlass",
+            "cuda",
         )
         # 正式 compressed-tensors 产物只能走严格 W8A8 loader；避免调用方漏传开关后
         # 按 FP 参数构造模型，直到 copy 时才因 dtype/显存峰值失败。
@@ -347,21 +334,13 @@ class Config:
                     f"quantization={expected_quantization!r}，当前传入 {self.quantization!r}"
                 )
         if self.w8a8_fp8_gemm_backend != "auto_probe" and self.quantization != "w8a8_fp8":
-            raise ValueError(
-                "w8a8_fp8_gemm_backend 显式指定后端只能与 quantization='w8a8_fp8' 同时使用"
-            )
+            raise ValueError("w8a8_fp8_gemm_backend 显式指定后端只能与 quantization='w8a8_fp8' 同时使用")
         if self.w8a8_int8_producer_backend != "triton" and self.quantization != "w8a8_int8":
-            raise ValueError(
-                "w8a8_int8_producer_backend='cuda' 只能与 quantization='w8a8_int8' 同时使用"
-            )
+            raise ValueError("w8a8_int8_producer_backend='cuda' 只能与 quantization='w8a8_int8' 同时使用")
         if self.w8a8_int8_gemm_backend != "triton" and self.quantization != "w8a8_int8":
-            raise ValueError(
-                "w8a8_int8_gemm_backend 显式指定后端只能与 quantization='w8a8_int8' 同时使用"
-            )
+            raise ValueError("w8a8_int8_gemm_backend 显式指定后端只能与 quantization='w8a8_int8' 同时使用")
         if self.w8a8_fp8_producer_backend != "triton" and self.quantization != "w8a8_fp8":
-            raise ValueError(
-                "w8a8_fp8_producer_backend='cuda' 只能与 quantization='w8a8_fp8' 同时使用"
-            )
+            raise ValueError("w8a8_fp8_producer_backend='cuda' 只能与 quantization='w8a8_fp8' 同时使用")
         if self.quantization in ("w8a8_int8", "w8a8_fp8"):
             self.quant_artifact_metadata = inspect_quant_artifact(
                 self.model, tensor_parallel_size=self.tensor_parallel_size
@@ -370,17 +349,13 @@ class Config:
             # 的廉价预判和 inspect 内部的权威校验对同一产物给出了不同答案，理论不可达。
             assert self.quant_artifact_metadata.execution_plan == self.quantization
         elif not self.w8a8_producer_fusion:
-            raise ValueError(
-                "w8a8_producer_fusion 只能与 quantization='w8a8_int8'/'w8a8_fp8' 同时使用"
-            )
+            raise ValueError("w8a8_producer_fusion 只能与 quantization='w8a8_int8'/'w8a8_fp8' 同时使用")
         self.hf_config = AutoConfig.from_pretrained(self.model)
         cuda_preprocess_error = _cuda_decode_qkv_preprocess_error(self)
         if self.decode_qkv_preprocess_backend == "auto":
             # auto 是配置期、可审计的默认策略：只按静态能力矩阵选择，不在 ModelRunner
             # 或 kernel 错误后回退。GPU 架构仍由 ModelRunner 显式拒绝。
-            self.decode_qkv_preprocess_backend = (
-                "unfused" if cuda_preprocess_error else "cuda"
-            )
+            self.decode_qkv_preprocess_backend = "unfused" if cuda_preprocess_error else "cuda"
             logger.info(
                 "decode_qkv_preprocess_backend='auto' 解析为 %r%s",
                 self.decode_qkv_preprocess_backend,

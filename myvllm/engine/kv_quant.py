@@ -69,8 +69,7 @@ def normalize_kvcache_dtype(kvcache_dtype: str) -> str:
     name = _ALIASES.get(kvcache_dtype, kvcache_dtype)
     if name not in _MODE_BY_NAME:
         raise ValueError(
-            f"未知 kvcache_dtype: {kvcache_dtype!r}（应为 "
-            f"{sorted(_MODE_BY_NAME)} 之一，或别名 {sorted(_ALIASES)}）"
+            f"未知 kvcache_dtype: {kvcache_dtype!r}（应为 {sorted(_MODE_BY_NAME)} 之一，或别名 {sorted(_ALIASES)}）"
         )
     return name
 

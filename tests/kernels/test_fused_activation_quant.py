@@ -29,9 +29,7 @@ def _compiled_rmsnorm_reference(norm, x, residual):
     """复现 Inductor 实际融合后的 opmath 精度，而非禁用 compile 的 eager 舍入。"""
     source = x.float() if residual is None else x.float() + residual.float()
     variance = source.square().mean(dim=-1, keepdim=True)
-    output = (
-        source * torch.rsqrt(variance + norm.eps) * norm.weight.float()
-    ).to(x.dtype)
+    output = (source * torch.rsqrt(variance + norm.eps) * norm.weight.float()).to(x.dtype)
     residual_out = source.to(x.dtype) if residual is not None else None
     return output, residual_out
 
@@ -39,31 +37,23 @@ def _compiled_rmsnorm_reference(norm, x, residual):
 def _compiled_silu_and_mul_reference(x):
     """复现 Inductor 在单 kernel 内以 FP32 opmath 执行 SiLU 与乘法的语义。"""
     gate, up = x.chunk(2, dim=-1)
-    return (gate.float() / (1.0 + torch.exp(-gate.float())) * up.float()).to(
-        x.dtype
-    )
+    return (gate.float() / (1.0 + torch.exp(-gate.float())) * up.float()).to(x.dtype)
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("m,k", [(1, 2560), (33, 3584)])
 @pytest.mark.parametrize("with_residual", [False, True])
-def test_rmsnorm_forward_quantized_matches_compiled_chain(
-    dtype, m, k, with_residual, int8_execution_plan
-):
+def test_rmsnorm_forward_quantized_matches_compiled_chain(dtype, m, k, with_residual, int8_execution_plan):
     torch.manual_seed(m + k)
     norm = RMSNorm(k, eps=1e-6).cuda().to(dtype)
     norm.weight.data.uniform_(0.5, 1.5)
     x = (torch.randn(m, k, device="cuda", dtype=dtype) * 0.5).contiguous()
-    residual = (
-        (torch.randn_like(x) * 0.25).contiguous() if with_residual else None
-    )
+    residual = (torch.randn_like(x) * 0.25).contiguous() if with_residual else None
 
     # conftest 为测试稳定性禁用了 torch.compile，因此显式构造生产编译路径的
     # reference，避免 eager 在 norm 与 weight 之间插入额外的低精度舍入。
-    reference_fp, reference_residual = _compiled_rmsnorm_reference(
-        norm, x, residual
-    )
+    reference_fp, reference_residual = _compiled_rmsnorm_reference(norm, x, residual)
     expected_q, expected_scale = quant_per_token(reference_fp)
 
     actual = norm.forward_quantized(x, residual)
@@ -88,17 +78,13 @@ def test_rmsnorm_forward_quantized_zero_rows(dtype, int8_execution_plan):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_rmsnorm_forward_quantized_supports_strided_residual_rows(
-    dtype, int8_execution_plan
-):
+def test_rmsnorm_forward_quantized_supports_strided_residual_rows(dtype, int8_execution_plan):
     torch.manual_seed(7)
     norm = RMSNorm(256, eps=1e-6).cuda().to(dtype)
     x = torch.randn(5, 256, device="cuda", dtype=dtype)
     residual = torch.randn(10, 256, device="cuda", dtype=dtype)[::2]
     assert residual.stride(0) != x.stride(0)
-    reference_fp, reference_residual = _compiled_rmsnorm_reference(
-        norm, x, residual
-    )
+    reference_fp, reference_residual = _compiled_rmsnorm_reference(norm, x, residual)
     expected_q, expected_scale = quant_per_token(reference_fp)
 
     actual_q, actual_scale, actual_residual = norm.forward_quantized(x, residual)
@@ -111,15 +97,11 @@ def test_rmsnorm_forward_quantized_supports_strided_residual_rows(
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("m,k", [(1, 2560), (33, 9728)])
-def test_silu_and_mul_forward_quantized_matches_compiled_chain(
-    dtype, m, k, int8_execution_plan
-):
+def test_silu_and_mul_forward_quantized_matches_compiled_chain(dtype, m, k, int8_execution_plan):
     torch.manual_seed(m + k)
     activation = SiluAndMul().cuda()
     x = (torch.randn(m, 2 * k, device="cuda", dtype=dtype) * 0.5).contiguous()
-    expected_q, expected_scale = quant_per_token(
-        _compiled_silu_and_mul_reference(x)
-    )
+    expected_q, expected_scale = quant_per_token(_compiled_silu_and_mul_reference(x))
 
     actual_q, actual_scale = activation.forward_quantized(x)
 
@@ -331,12 +313,8 @@ def test_qwen3_decoder_w8a8_connects_norm_producers_to_consumers():
     residual_out = torch.randn(2, 4)
     attention_out = torch.randn(2, 4)
     mlp_out = torch.randn(2, 4)
-    layer.input_layernorm = _NormStub(
-        (first_q, first_scale), (first_q, first_scale, residual_out)
-    )
-    layer.post_attention_layernorm = _NormStub(
-        (second_q, second_scale), (second_q, second_scale, residual_out)
-    )
+    layer.input_layernorm = _NormStub((first_q, first_scale), (first_q, first_scale, residual_out))
+    layer.post_attention_layernorm = _NormStub((second_q, second_scale), (second_q, second_scale, residual_out))
     layer.self_attn = _LinearStub(attention_out)
     layer.mlp = _LinearStub(mlp_out)
     hidden = torch.randn(2, 4)

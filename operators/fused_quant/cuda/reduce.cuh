@@ -19,7 +19,7 @@ constexpr int kVec = 8;
 
 // 向量化路径要求行首地址而非仅张量基址对齐；行首是 base + row * stride，所以 stride
 // 也必须是 kVec 的整数倍，调用方需要同时检查两者。
-__host__ __device__ __forceinline__ bool is_aligned(const void* ptr, size_t bytes) {
+__host__ __device__ __forceinline__ bool is_aligned(const void *ptr, size_t bytes) {
     return (reinterpret_cast<uintptr_t>(ptr) % bytes) == 0;
 }
 
@@ -38,7 +38,7 @@ __device__ __forceinline__ float warp_reduce(float value, Op op) {
 // `scratch` 由调用方提供，长度至少 kMaxWarps。两次 __syncthreads 之间复用同一块
 // scratch 是安全的，但调用方若连续做两次归约必须保证中间没有其他人写 scratch。
 template <typename Op>
-__device__ __forceinline__ float block_reduce(float value, float identity, float* scratch, Op op) {
+__device__ __forceinline__ float block_reduce(float value, float identity, float *scratch, Op op) {
     const int lane = threadIdx.x % kWarpSize;
     const int warp = threadIdx.x / kWarpSize;
     const int num_warps = (blockDim.x + kWarpSize - 1) / kWarpSize;
@@ -58,7 +58,7 @@ __device__ __forceinline__ float block_reduce(float value, float identity, float
     }
     __syncthreads();
     result = scratch[0];
-    __syncthreads(); // 保证所有人读完再允许下一轮覆盖 scratch
+    __syncthreads();  // 保证所有人读完再允许下一轮覆盖 scratch
     return result;
 }
 
@@ -102,7 +102,7 @@ __device__ __forceinline__ float fp8_scale(float absmax) {
 
 __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float y, float inv_scale) {
     if (y != y) {
-        return __nv_fp8_e4m3(y); // NaN 透传：fminf/fmaxf 遇 NaN 会返回另一个操作数
+        return __nv_fp8_e4m3(y);  // NaN 透传：fminf/fmaxf 遇 NaN 会返回另一个操作数
     }
     if (y == INFINITY) {
         return __nv_fp8_e4m3(kFp8Max);
@@ -113,4 +113,4 @@ __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float y, float inv_scale) 
     return __nv_fp8_e4m3(fminf(fmaxf(y * inv_scale, -kFp8Max), kFp8Max));
 }
 
-} // namespace nano_fused_quant
+}  // namespace nano_fused_quant

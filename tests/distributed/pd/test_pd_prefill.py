@@ -11,8 +11,7 @@ def test_prefill_returns_first_token_and_kv():
     from myvllm.engine.pd_engine import PrefillWorker, blocks_needed
     from transformers import AutoTokenizer
 
-    config = Config(MODEL, enforce_eager=True, tensor_parallel_size=1,
-                    gpu_memory_utilization=0.35)
+    config = Config(MODEL, enforce_eager=True, tensor_parallel_size=1, gpu_memory_utilization=0.35)
     tok = AutoTokenizer.from_pretrained(MODEL)
     config.eos = tok.eos_token_id
     w = PrefillWorker(config, "tcp://localhost:2333")

@@ -122,11 +122,11 @@ def test_stage_parses_eviction_ints_and_explicit_none():
 @pytest.mark.parametrize(
     "text",
     [
-        "缺冒号 quant=w8a8",          # 没有标签分隔符
-        ":quant=w8a8",                 # 空标签
-        "级:kvcache=int8",             # 未知键
-        "级:quant=w9a9",               # 非法枚举值
-        "级:evict=abc",                # 整数字段给了非整数
+        "缺冒号 quant=w8a8",  # 没有标签分隔符
+        ":quant=w8a8",  # 空标签
+        "级:kvcache=int8",  # 未知键
+        "级:quant=w9a9",  # 非法枚举值
+        "级:evict=abc",  # 整数字段给了非整数
     ],
 )
 def test_stage_rejects_malformed_spec(text):
@@ -167,9 +167,9 @@ def test_iso_refuses_to_extrapolate_outside_measured_range():
 def test_iso_takes_pareto_reading_when_curve_is_not_monotonic():
     # 抢占会让吞吐随并发回落，同一 target 因此可能落进两段区间；应取吞吐更高的那段。
     rows = [
-        _row(1, tpot_mean=0.02, tput=100.0),    # 50 tok/s/user
-        _row(8, tpot_mean=0.04, tput=400.0),    # 25 tok/s/user
-        _row(16, tpot_mean=0.02, tput=120.0),   # 50 tok/s/user，吞吐回落
+        _row(1, tpot_mean=0.02, tput=100.0),  # 50 tok/s/user
+        _row(8, tpot_mean=0.04, tput=400.0),  # 25 tok/s/user
+        _row(16, tpot_mean=0.02, tput=120.0),  # 50 tok/s/user，吞吐回落
     ]
     # 两段都含 30：前段插得 340（100→400 走 80%），后段插得 344（400→120 走 20%）。
     result = iso_interactivity_throughput(rows, 30.0)
@@ -198,10 +198,7 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
             self.calls += 1
             if self.calls == 1:
                 # 更大的纯 prefill 不能污染后续记录的 mixed shape。
-                return [
-                    SimpleNamespace(is_prefill=True, num_scheduled_tokens=512)
-                    for _ in range(8)
-                ], True
+                return [SimpleNamespace(is_prefill=True, num_scheduled_tokens=512) for _ in range(8)], True
             return [
                 SimpleNamespace(is_prefill=False, num_scheduled_tokens=1),
                 SimpleNamespace(is_prefill=True, num_scheduled_tokens=7),
@@ -216,9 +213,7 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
         prefill_evictions=1,
         decode_evictions=1,
     )
-    engine = SimpleNamespace(
-        scheduler=Scheduler(), eviction=SimpleNamespace(stats=stats)
-    )
+    engine = SimpleNamespace(scheduler=Scheduler(), eviction=SimpleNamespace(stats=stats))
     with _ServingProbe(engine) as probe:
         engine.scheduler.schedule()
         seqs, _ = engine.scheduler.schedule()
@@ -315,9 +310,7 @@ def test_slo_capacity_is_zero_when_nothing_passes():
     ]
     capacity = slo_capacity(rows, ttft_ms=500, tpot_ms=30)
     assert capacity == {"concurrency": 0, "contiguous": True, "num_passing": 0}
-    summary = summarize_stage(
-        "+驱逐", None, rows, slo_ttft_ms=500, slo_tpot_ms=30, iso_target=40.0
-    )
+    summary = summarize_stage("+驱逐", None, rows, slo_ttft_ms=500, slo_tpot_ms=30, iso_target=40.0)
     assert summary["evicted_blocks_at_slo"] is None
     assert summary["eviction_status"] == "unknown"
 
@@ -345,9 +338,7 @@ def test_summarize_takes_latency_at_the_capacity_ceiling():
         ),
         _row(16, ttft_p99=2.0, preemptions=40),
     ]
-    summary = summarize_stage(
-        "+W8A8", None, rows, slo_ttft_ms=500, slo_tpot_ms=30, iso_target=40.0
-    )
+    summary = summarize_stage("+W8A8", None, rows, slo_ttft_ms=500, slo_tpot_ms=30, iso_target=40.0)
     assert summary["slo_max_concurrency"] == 8
     # 工作点是容量上限那一格，不是最快的那一格。
     assert summary["ttft_p99_at_slo_s"] == 0.4

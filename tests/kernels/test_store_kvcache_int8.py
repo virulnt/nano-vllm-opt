@@ -129,9 +129,7 @@ def test_cuda_store_int8_nonfinite_input_matches_reference(target, invalid):
     # 只有被污染的一侧（key 或 value）的向量应退化；另一侧是普通随机输入，
     # 按正常路径量化，不应被这条 NaN/Inf 波及。
     payload_idx, scale_idx = (0, 2) if target == "key" else (1, 3)
-    assert torch.equal(
-        actual[payload_idx][0, 0, 0], torch.zeros(64, dtype=torch.int8, device="cuda")
-    )
+    assert torch.equal(actual[payload_idx][0, 0, 0], torch.zeros(64, dtype=torch.int8, device="cuda"))
     assert actual[scale_idx][0, 0, 0].item() == 1.0
 
 
@@ -205,14 +203,11 @@ def test_int8_different_layers_accumulate_against_float64_oracle(backend):
         "cuda": store_int8_cuda,
     }
     for layer_id, (key, value) in enumerate(layers):
-        stores[backend](
-            key, value, slots, *cache, score_sum=actual, layer_id=layer_id
-        )
+        stores[backend](key, value, slots, *cache, score_sum=actual, layer_id=layer_id)
 
     expected = torch.full_like(actual, -5.0)
     contribution = sum(
-        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
-        for key, value in layers
+        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6) for key, value in layers
     ).float()
     expected.view(-1, 2)[slots.long()] = contribution
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
@@ -272,9 +267,7 @@ def test_int8_small_key_absmax_produces_finite_stable_score(backend, key_val, va
 
     stores[backend](key, value, slots, *cache, score_sum=score, layer_id=0)
 
-    expected = (
-        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
-    ).item()
+    expected = (value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)).item()
     assert torch.isfinite(score).all()
     assert score.view(-1, 1)[3, 0].item() == pytest.approx(expected, rel=1e-4)
 
@@ -341,12 +334,8 @@ def test_quantize_and_scatter_int8_supports_fused_qkv_strided_views(dtype):
         dtype=dtype,
         device="cuda",
     )
-    key = fused[:, heads * head_dim : 2 * heads * head_dim].view(
-        num_tokens, heads, head_dim
-    )
-    value = fused[:, 3 * heads * head_dim : 4 * heads * head_dim].view(
-        num_tokens, heads, head_dim
-    )
+    key = fused[:, heads * head_dim : 2 * heads * head_dim].view(num_tokens, heads, head_dim)
+    value = fused[:, 3 * heads * head_dim : 4 * heads * head_dim].view(num_tokens, heads, head_dim)
     assert key.stride(0) != key.shape[1] * key.shape[2]
     slots = torch.tensor([0, 256, 512, 513, 769], dtype=torch.int32, device="cuda")
     actual = _make_cache()

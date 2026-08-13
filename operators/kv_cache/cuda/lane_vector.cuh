@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdint>
 
-
 // warp-per-(token, kv_head) 写核的 lane 局部搬运，store_int8.cu 与 store_fp8.cu 共用：
 // 两边的 lane 认领规则一致，只有 payload 元素类型不同（int8_t / __nv_fp8_e4m3）。
 //
@@ -49,32 +48,28 @@ inline int lane_vector_required_bytes(int count, int elem_bytes) {
 /// 各宽度分支搬运的字节完全相同，只是访问粒度不同，因此结果逐位相等；宽度级联不是
 /// "kernel 不可用时的 fallback"，不改变任何数值语义。
 template <typename T>
-__device__ __forceinline__ void copy_lane_vector(T* dst, const T* src, int count) {
+__device__ __forceinline__ void copy_lane_vector(T *dst, const T *src, int count) {
     constexpr int kPerU4 = 16 / static_cast<int>(sizeof(T));
     constexpr int kPerU2 = 8 / static_cast<int>(sizeof(T));
     constexpr int kPerU32 = 4 / static_cast<int>(sizeof(T));
     constexpr int kPerU16 = 2 / static_cast<int>(sizeof(T));
-    char* out = reinterpret_cast<char*>(dst);
-    const char* in = reinterpret_cast<const char*>(src);
+    char *out = reinterpret_cast<char *>(dst);
+    const char *in = reinterpret_cast<const char *>(src);
 
     int i = 0;
     for (; i + kPerU4 <= count; i += kPerU4) {
-        *reinterpret_cast<uint4*>(out + i * sizeof(T)) =
-            *reinterpret_cast<const uint4*>(in + i * sizeof(T));
+        *reinterpret_cast<uint4 *>(out + i * sizeof(T)) = *reinterpret_cast<const uint4 *>(in + i * sizeof(T));
     }
     if (i + kPerU2 <= count) {
-        *reinterpret_cast<uint2*>(out + i * sizeof(T)) =
-            *reinterpret_cast<const uint2*>(in + i * sizeof(T));
+        *reinterpret_cast<uint2 *>(out + i * sizeof(T)) = *reinterpret_cast<const uint2 *>(in + i * sizeof(T));
         i += kPerU2;
     }
     if (i + kPerU32 <= count) {
-        *reinterpret_cast<uint32_t*>(out + i * sizeof(T)) =
-            *reinterpret_cast<const uint32_t*>(in + i * sizeof(T));
+        *reinterpret_cast<uint32_t *>(out + i * sizeof(T)) = *reinterpret_cast<const uint32_t *>(in + i * sizeof(T));
         i += kPerU32;
     }
     if (kPerU16 >= 1 && i + kPerU16 <= count) {
-        *reinterpret_cast<uint16_t*>(out + i * sizeof(T)) =
-            *reinterpret_cast<const uint16_t*>(in + i * sizeof(T));
+        *reinterpret_cast<uint16_t *>(out + i * sizeof(T)) = *reinterpret_cast<const uint16_t *>(in + i * sizeof(T));
     }
 }
 

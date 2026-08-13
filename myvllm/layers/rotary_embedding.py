@@ -53,7 +53,7 @@ class RotaryEmbedding(nn.Module):
         self.head_size = head_size
         assert rotary_dim == head_size
         # 两两分组, 不同组角频率不一样，相当于h, min, s
-        inv_freq = 1.0 / (base**(torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
+        inv_freq = 1.0 / (base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
         if rope_scaling and rope_scaling.get("rope_type") in ("llama3", "llama3.1"):
             inv_freq = _apply_llama3_scaling(inv_freq, rope_scaling)
         t = torch.arange(max_position_embeddings, dtype=torch.float)

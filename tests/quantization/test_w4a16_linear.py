@@ -5,6 +5,7 @@ GPTQ 原生 layout：沿输入维 K 每 8 个 int4 打包进一个 int32，输�
 
 运行: pytest tests/test_w4a16_linear.py -v
 """
+
 import sys
 from pathlib import Path
 
@@ -25,9 +26,9 @@ def test_w4a16_weight_shapes():
     _ensure_pg()
     set_quant_mode("w4a16")
     try:
-        lin = ColumnParallelLinear(512, 256)               # K=512, N=256
-        assert lin.weight.dtype == torch.int32             # packed
-        assert lin.weight.shape == (512 // 8, 256)         # (K//8, N)：沿 K 打包
+        lin = ColumnParallelLinear(512, 256)  # K=512, N=256
+        assert lin.weight.dtype == torch.int32  # packed
+        assert lin.weight.shape == (512 // 8, 256)  # (K//8, N)：沿 K 打包
         assert lin.weight_scale.shape == (512 // 128, 256)  # (K//g, N), g128
         assert lin.g_size == 128
     finally:
@@ -38,8 +39,8 @@ def test_w4a16_rowparallel_shapes():
     _ensure_pg()
     set_quant_mode("w4a16")
     try:
-        lin = RowParallelLinear(1024, 128)                 # K=1024, N=128
-        assert lin.weight.shape == (1024 // 8, 128)         # (K//8, N)
+        lin = RowParallelLinear(1024, 128)  # K=1024, N=128
+        assert lin.weight.shape == (1024 // 8, 128)  # (K//8, N)
         assert lin.weight_scale.shape == (1024 // 128, 128)  # (K//g, N)
     finally:
         set_quant_mode(None)

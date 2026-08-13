@@ -51,9 +51,7 @@ def test_score_ratio_no_overflow_for_tiny_key(key_val, value_val):
 
     scatter_int8_reference(key, value, slots, *cache, score_sum=score, layer_id=0)
 
-    expected = (
-        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
-    ).item()
+    expected = (value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)).item()
     assert torch.isfinite(score).all()
     assert score.view(-1, 1)[3, 0].item() == pytest.approx(expected, rel=1e-4)
 
@@ -72,14 +70,11 @@ def test_layer_zero_overwrites_and_layer_one_accumulates():
     score = torch.full(cache[0].shape[:-1], -5.0, dtype=torch.float32)
 
     for layer_id, (key, value) in enumerate(layers):
-        scatter_int8_reference(
-            key, value, slots, *cache, score_sum=score, layer_id=layer_id
-        )
+        scatter_int8_reference(key, value, slots, *cache, score_sum=score, layer_id=layer_id)
 
     expected = torch.full_like(score, -5.0)
     contribution = sum(
-        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6)
-        for key, value in layers
+        value.double().norm(dim=-1) / (key.double().norm(dim=-1) + 1e-6) for key, value in layers
     ).float()
     expected.view(-1, 1)[slots.long()] = contribution
     torch.testing.assert_close(score, expected, rtol=1e-4, atol=1e-4)

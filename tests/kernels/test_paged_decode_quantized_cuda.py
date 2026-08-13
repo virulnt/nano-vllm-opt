@@ -50,9 +50,16 @@ def _cuda_fp8_kernel_auto():
     return paged_decode_quantized_fp8_cuda_auto
 
 
-def _make_case(lengths, dtype, block_size=BLOCK_SIZE, num_q_heads=NUM_Q_HEADS,
-               num_kv_heads=NUM_KV_HEADS, head_dim=HEAD_DIM, seed=None,
-               quantizer=quantize_symmetric_int8):
+def _make_case(
+    lengths,
+    dtype,
+    block_size=BLOCK_SIZE,
+    num_q_heads=NUM_Q_HEADS,
+    num_kv_heads=NUM_KV_HEADS,
+    head_dim=HEAD_DIM,
+    seed=None,
+    quantizer=quantize_symmetric_int8,
+):
     """乱序物理块表：随机 permutation 保证块表非恒等映射（"乱序块表"验收要求）。"""
     max_blocks = max((length + block_size - 1) // block_size for length in lengths)
     total_blocks = len(lengths) * max_blocks + 5
@@ -62,9 +69,7 @@ def _make_case(lengths, dtype, block_size=BLOCK_SIZE, num_q_heads=NUM_Q_HEADS,
     k_cache, k_scales = quantizer(fp_k)
     v_cache, v_scales = quantizer(fp_v)
     permutation = torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
-    block_tables = (
-        permutation[: len(lengths) * max_blocks].reshape(len(lengths), max_blocks).contiguous()
-    )
+    block_tables = permutation[: len(lengths) * max_blocks].reshape(len(lengths), max_blocks).contiguous()
     q = torch.randn(len(lengths), num_q_heads, head_dim, dtype=dtype, device="cuda")
     context_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     return q, k_cache, v_cache, k_scales, v_scales, block_tables, context_lens
@@ -88,10 +93,12 @@ def test_cuda_fp8_decode_matches_fp32_oracle_on_scrambled_blocks(dtype):
     expected_rows = []
     for row, length in enumerate(context_lens.cpu().tolist()):
         physical = block_tables[row, : (length + BLOCK_SIZE - 1) // BLOCK_SIZE].long()
-        key = (kc[physical].reshape(-1, heads, dim)[:length].float()
-               * ks[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
-        value = (vc[physical].reshape(-1, heads, dim)[:length].float()
-                 * vs[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
+        key = (
+            kc[physical].reshape(-1, heads, dim)[:length].float() * ks[physical].reshape(-1, heads)[:length, :, None]
+        ).to(dtype)
+        value = (
+            vc[physical].reshape(-1, heads, dim)[:length].float() * vs[physical].reshape(-1, heads)[:length, :, None]
+        ).to(dtype)
         expected_rows.append(
             decode_attention_ref(q[row : row + 1].unsqueeze(1), key.unsqueeze(0), value.unsqueeze(0)).squeeze(1)
         )
@@ -118,18 +125,18 @@ def test_cuda_fp8_decode_splitk_matches_single_kernel_and_oracle(dtype):
     expected_rows = []
     for row, length in enumerate((17, 33)):
         physical = block_tables[row, : (length + BLOCK_SIZE - 1) // BLOCK_SIZE].long()
-        key = (kc[physical].reshape(-1, heads, dim)[:length].float()
-               * ks[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
-        value = (vc[physical].reshape(-1, heads, dim)[:length].float()
-                 * vs[physical].reshape(-1, heads)[:length, :, None]).to(dtype)
+        key = (
+            kc[physical].reshape(-1, heads, dim)[:length].float() * ks[physical].reshape(-1, heads)[:length, :, None]
+        ).to(dtype)
+        value = (
+            vc[physical].reshape(-1, heads, dim)[:length].float() * vs[physical].reshape(-1, heads)[:length, :, None]
+        ).to(dtype)
         expected_rows.append(
             decode_attention_ref(q[row : row + 1].unsqueeze(1), key.unsqueeze(0), value.unsqueeze(0)).squeeze(1)
         )
     expected = torch.cat(expected_rows)
     single = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
-    splitk = _cuda_fp8_kernel_auto()(
-        q, kc, vc, ks, vs, block_tables, context_lens, max_context_len=33, num_splits=2
-    )
+    splitk = _cuda_fp8_kernel_auto()(q, kc, vc, ks, vs, block_tables, context_lens, max_context_len=33, num_splits=2)
     tolerance = 1.2e-2 if dtype == torch.float16 else 5e-2
     assert (splitk.float() - expected.float()).abs().max().item() < tolerance
     assert (splitk.float() - single.float()).abs().max().item() < tolerance
@@ -139,24 +146,23 @@ def test_cuda_fp8_decode_splitk_matches_single_kernel_and_oracle(dtype):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cuda_fp8_decode_long_context_matches_triton_single_and_splitk(dtype):
     """长上下文覆盖 native FP8 的单核循环、split 边界与有限 LSE 归并。"""
-    case = _make_case(
-        [1, 512, 4097], dtype, seed=451, quantizer=quantize_symmetric_fp8
-    )
+    case = _make_case([1, 512, 4097], dtype, seed=451, quantizer=quantize_symmetric_fp8)
     q, kc, vc, ks, vs, block_tables, context_lens = case
     kwargs = {"max_context_len": 4097, "num_splits": 2}
     expected_single = paged_decode_quantized_triton(
-        q, kc, vc, ks, vs, block_tables, context_lens,
-        max_context_len=4097, num_splits=1,
+        q,
+        kc,
+        vc,
+        ks,
+        vs,
+        block_tables,
+        context_lens,
+        max_context_len=4097,
+        num_splits=1,
     )
-    expected_split = paged_decode_quantized_triton(
-        q, kc, vc, ks, vs, block_tables, context_lens, **kwargs
-    )
-    actual_single = _cuda_fp8_kernel()(
-        q, kc, vc, ks, vs, block_tables, context_lens
-    )
-    actual_split = _cuda_fp8_kernel_auto()(
-        q, kc, vc, ks, vs, block_tables, context_lens, **kwargs
-    )
+    expected_split = paged_decode_quantized_triton(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)
+    actual_single = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
+    actual_split = _cuda_fp8_kernel_auto()(q, kc, vc, ks, vs, block_tables, context_lens, **kwargs)
 
     tolerance = 1.2e-2 if dtype == torch.float16 else 5e-2
     assert (actual_single.float() - expected_single.float()).abs().max().item() < tolerance
@@ -167,9 +173,7 @@ def test_cuda_fp8_decode_long_context_matches_triton_single_and_splitk(dtype):
 
 def test_cuda_fp8_decode_accepts_contiguous_unaligned_storage_view():
     """定长 memcpy widening 不得把 contiguity 错当成 4-byte 指针对齐。"""
-    case = _make_case(
-        [65], torch.float16, seed=461, quantizer=quantize_symmetric_fp8
-    )
+    case = _make_case([65], torch.float16, seed=461, quantizer=quantize_symmetric_fp8)
     q, kc, vc, ks, vs, block_tables, context_lens = case
     raw_k = torch.empty(kc.numel() + 1, dtype=kc.dtype, device=kc.device)
     raw_v = torch.empty(vc.numel() + 1, dtype=vc.dtype, device=vc.device)
@@ -180,12 +184,8 @@ def test_cuda_fp8_decode_accepts_contiguous_unaligned_storage_view():
     assert unaligned_k.is_contiguous() and unaligned_k.data_ptr() % 4 == 1
     assert unaligned_v.is_contiguous() and unaligned_v.data_ptr() % 4 == 1
 
-    expected = _cuda_fp8_kernel()(
-        q, kc, vc, ks, vs, block_tables, context_lens
-    )
-    actual = _cuda_fp8_kernel()(
-        q, unaligned_k, unaligned_v, ks, vs, block_tables, context_lens
-    )
+    expected = _cuda_fp8_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
+    actual = _cuda_fp8_kernel()(q, unaligned_k, unaligned_v, ks, vs, block_tables, context_lens)
 
     assert torch.equal(actual, expected)
 
@@ -307,8 +307,15 @@ def test_cuda_decode_splitk_matches_oracle_and_single_kernel(dtype, num_splits, 
     expected = paged_attention_int8_reference(q, kc, vc, ks, vs, block_tables, context_lens)
     single = _cuda_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
     splitk = _cuda_kernel_auto()(
-        q, kc, vc, ks, vs, block_tables, context_lens,
-        max_context_len=context_len, num_splits=num_splits,
+        q,
+        kc,
+        vc,
+        ks,
+        vs,
+        block_tables,
+        context_lens,
+        max_context_len=context_len,
+        num_splits=num_splits,
     )
 
     tolerance = 8e-3 if dtype == torch.float16 else 4e-2
@@ -335,9 +342,7 @@ def test_cuda_decode_auto_route_long_context_crossover():
         case = _make_case([ctx], torch.float16, seed=ctx)
         q, kc, vc, ks, vs, block_tables, context_lens = case
         expected = paged_attention_int8_reference(q, kc, vc, ks, vs, block_tables, context_lens)
-        actual = _cuda_kernel_auto()(
-            q, kc, vc, ks, vs, block_tables, context_lens, max_context_len=ctx
-        )
+        actual = _cuda_kernel_auto()(q, kc, vc, ks, vs, block_tables, context_lens, max_context_len=ctx)
         error = (actual.float() - expected.float()).abs().max().item()
         assert error < 8e-3
 
@@ -350,8 +355,15 @@ def test_cuda_decode_splitk_multi_batch_mixed_lengths():
 
     expected = paged_attention_int8_reference(q, kc, vc, ks, vs, block_tables, context_lens)
     actual = _cuda_kernel_auto()(
-        q, kc, vc, ks, vs, block_tables, context_lens,
-        max_context_len=max(lengths), num_splits=4,
+        q,
+        kc,
+        vc,
+        ks,
+        vs,
+        block_tables,
+        context_lens,
+        max_context_len=max(lengths),
+        num_splits=4,
     )
 
     error = (actual.float() - expected.float()).abs().max().item()
@@ -421,9 +433,7 @@ def test_cuda_decode_rejects_unsupported_num_q_heads():
 
 def test_cuda_decode_generic_entry_accepts_fp8_payload():
     """通用 native 入口与显式 FP8 入口必须派发到同一 warp 协作实现。"""
-    case = _make_case(
-        [32], torch.float16, seed=99, quantizer=quantize_symmetric_fp8
-    )
+    case = _make_case([32], torch.float16, seed=99, quantizer=quantize_symmetric_fp8)
     q, kc, vc, ks, vs, block_tables, context_lens = case
 
     generic = _cuda_kernel()(q, kc, vc, ks, vs, block_tables, context_lens)
@@ -436,17 +446,17 @@ def test_cuda_decode_rejects_non_row_contiguous_block_table():
     case = _make_case([32], torch.float16)
     q, kc, vc, ks, vs, block_tables, context_lens = case
     padded = torch.empty(
-        block_tables.shape[0], block_tables.shape[1] * 2,
-        dtype=block_tables.dtype, device=block_tables.device,
+        block_tables.shape[0],
+        block_tables.shape[1] * 2,
+        dtype=block_tables.dtype,
+        device=block_tables.device,
     )
     padded[:, ::2] = block_tables
     strided_table = padded[:, ::2]
     assert strided_table.stride(1) == 2
 
     with pytest.raises(RuntimeError, match="row-contiguous"):
-        _cuda_kernel()(
-            q, kc, vc, ks, vs, strided_table, context_lens
-        )
+        _cuda_kernel()(q, kc, vc, ks, vs, strided_table, context_lens)
 
 
 def test_cuda_decode_rejects_noncontiguous_payload():
@@ -458,9 +468,7 @@ def test_cuda_decode_rejects_noncontiguous_payload():
     """
     case = _make_case([32], torch.float16)
     q, kc, vc, ks, vs, block_tables, context_lens = case
-    padded = torch.zeros(
-        kc.shape[0], kc.shape[1], kc.shape[2], HEAD_DIM + 8, dtype=torch.int8, device="cuda"
-    )
+    padded = torch.zeros(kc.shape[0], kc.shape[1], kc.shape[2], HEAD_DIM + 8, dtype=torch.int8, device="cuda")
     padded[..., :HEAD_DIM] = kc
     non_contig = padded[..., :HEAD_DIM]
     assert not non_contig.is_contiguous()

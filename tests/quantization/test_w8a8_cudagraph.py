@@ -13,9 +13,7 @@ from myvllm.layers.linear import ColumnParallelLinear, set_quant_mode
 @pytest.fixture(scope="module", autouse=True)
 def _dist():
     if not dist.is_initialized():
-        dist.init_process_group(
-            "gloo", init_method="tcp://localhost:29607", world_size=1, rank=0
-        )
+        dist.init_process_group("gloo", init_method="tcp://localhost:29607", world_size=1, rank=0)
     yield
 
 

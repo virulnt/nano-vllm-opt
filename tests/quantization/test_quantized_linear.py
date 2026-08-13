@@ -1,5 +1,6 @@
 """QuantizedLinear：量化开关下权重存储、weight_loader 量化、forward 数值正确性。
 单进程 world_size=1。运行: pytest tests/test_quantized_linear.py (需 CUDA)"""
+
 import sys
 from pathlib import Path
 
@@ -32,6 +33,7 @@ def _dist():
 
 def test_row_parallel_int8_matches_fp16():
     from myvllm.layers.linear import RowParallelLinear, set_quant_mode
+
     torch.manual_seed(0)
     N, K = 512, 1024
     w = torch.randn(N, K, dtype=torch.float16) * 0.1
@@ -56,6 +58,7 @@ def test_row_parallel_int8_matches_fp16():
 
 def test_qkv_int8_fused_shards():
     from myvllm.layers.linear import QKVParallelLinear, set_quant_mode
+
     torch.manual_seed(1)
     hidden, head_dim, nh, nkv = 1024, 128, 8, 8
     set_quant_mode("int8")
@@ -74,6 +77,7 @@ def test_qkv_int8_fused_shards():
 
 def test_default_off_is_fp16():
     from myvllm.layers.linear import RowParallelLinear, set_quant_mode
+
     set_quant_mode(None)
     lin = RowParallelLinear(256, 128)
     assert lin.weight.dtype == torch.get_default_dtype()
@@ -101,9 +105,7 @@ def _make_quantized_linear(kind):
 
 @pytest.mark.parametrize("kind", ["column", "merged", "qkv", "row"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_forward_quantized_matches_dynamic_forward_without_requantizing(
-    kind, dtype, monkeypatch
-):
+def test_forward_quantized_matches_dynamic_forward_without_requantizing(kind, dtype, monkeypatch):
     from myvllm.layers import linear as linear_module
     from myvllm.layers.linear import set_quant_mode
     from myvllm.layers.quant import quant_per_token

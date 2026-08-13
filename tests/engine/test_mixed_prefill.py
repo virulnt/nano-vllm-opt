@@ -47,8 +47,7 @@ def test_mixed_qlen_paged_prefill():
     cu_seqlens_k = torch.tensor(cu_k, dtype=torch.int32, device=device)
     max_seqlen_q = max(ql for ql, _ in specs)
 
-    out = paged_prefill_triton(q, k_cache, v_cache, block_tables,
-                               cu_seqlens_q, cu_seqlens_k, max_seqlen_q)
+    out = paged_prefill_triton(q, k_cache, v_cache, block_tables, cu_seqlens_q, cu_seqlens_k, max_seqlen_q)
     ref = varlen_attention_ref(q, k, v, cu_seqlens_q, cu_seqlens_k)
 
     diff = (out.float() - ref.float()).abs().max().item()

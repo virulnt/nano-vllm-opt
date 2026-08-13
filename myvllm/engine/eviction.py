@@ -99,9 +99,7 @@ class PagedEvictionRunner:
         else:
             self.stats.decode_evictions += 1
 
-    def _lowest_score(
-        self, seq: Sequence, candidate_indices: list[int], count: int
-    ) -> list[int]:
+    def _lowest_score(self, seq: Sequence, candidate_indices: list[int], count: int) -> list[int]:
         if not candidate_indices:
             return []
         count = min(count, len(candidate_indices))

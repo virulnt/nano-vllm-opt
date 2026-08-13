@@ -32,9 +32,7 @@ from myvllm.engine.kv_quant import (
 def _kv_dims(hf_config, world_size: int) -> tuple[int, int, int]:
     """从 hf_config 解出 (num_layers, num_kv_heads_本卡, head_dim)。"""
     num_kv_heads = hf_config.num_key_value_heads // world_size
-    head_dim = getattr(
-        hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads
-    )
+    head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
     return hf_config.num_hidden_layers, num_kv_heads, head_dim
 
 

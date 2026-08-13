@@ -35,8 +35,8 @@ def _make_operands(m, n, k, device="cuda"):
     torch.manual_seed(0)
     a = (torch.randn(m, k, device=device, dtype=torch.bfloat16) * 2.0).to(torch.float8_e4m3fn)
     b = (torch.randn(n, k, device=device, dtype=torch.bfloat16) * 2.0).to(torch.float8_e4m3fn)
-    a_scale = (torch.rand(m, device=device, dtype=torch.float32) * 0.02 + 1e-3)
-    b_scale = (torch.rand(n, device=device, dtype=torch.float32) * 0.02 + 1e-3)
+    a_scale = torch.rand(m, device=device, dtype=torch.float32) * 0.02 + 1e-3
+    b_scale = torch.rand(n, device=device, dtype=torch.float32) * 0.02 + 1e-3
     return a, b, a_scale, b_scale
 
 
@@ -66,9 +66,7 @@ def _assert_matches_oracle(gemm_fn, m, n, k, out_dtype=torch.bfloat16):
 # 四个都是 `Config.w8a8_fp8_gemm_backend` 的合法取值，因此都必须在 Qwen3-4B 的真实
 # 层形状上独立对齐 oracle；cutlass/cuda 只是不参与 auto_probe 的实测选路，不代表
 # 它们的正确性要求更低。
-@pytest.mark.parametrize(
-    "backend_name", ["scaled_mm", "triton_epilogue", "cutlass", "cuda"]
-)
+@pytest.mark.parametrize("backend_name", ["scaled_mm", "triton_epilogue", "cutlass", "cuda"])
 @pytest.mark.parametrize("m", [1, 8, 33, 512])
 def test_matches_oracle_across_real_shapes(backend_name, m):
     gemm_fn = {
@@ -165,8 +163,7 @@ def test_scaled_mm_enables_fast_accum(monkeypatch):
 
     def fake_scaled_mm(a_arg, b_arg, **kwargs):
         called.update(kwargs)
-        return torch.empty((a_arg.shape[0], b_arg.shape[1]), device=a_arg.device,
-                           dtype=kwargs["out_dtype"])
+        return torch.empty((a_arg.shape[0], b_arg.shape[1]), device=a_arg.device, dtype=kwargs["out_dtype"])
 
     monkeypatch.setattr(torch, "_scaled_mm", fake_scaled_mm)
     fp8_gemm_scaled_mm(a, b, a_scale, b_scale, out_dtype=torch.bfloat16)
@@ -235,9 +232,7 @@ def test_scaled_mm_rejects_k_mismatch():
         fp8_gemm_scaled_mm(a, b, a_scale, b_scale)
 
 
-@pytest.mark.parametrize(
-    ("n", "k"), [(192, 300), (190, 256)], ids=["k_not_div16", "n_not_div16"]
-)
+@pytest.mark.parametrize(("n", "k"), [(192, 300), (190, 256)], ids=["k_not_div16", "n_not_div16"])
 def test_scaled_mm_rejects_k_or_n_not_divisible_by_16(n, k):
     """Commit 6 实测发现：cuBLASLt 要求 K、N 都整除 16，否则本来会在
     `torch._scaled_mm` 内部抛一句难定位的 shape 错误——本函数必须提前给出可定位的
@@ -247,9 +242,7 @@ def test_scaled_mm_rejects_k_or_n_not_divisible_by_16(n, k):
         fp8_gemm_scaled_mm(a, b, a_scale, b_scale, out_dtype=torch.bfloat16)
 
 
-@pytest.mark.parametrize(
-    "m, expected", [(1, 1), (2, 2), (3, 4), (16, 16), (17, 32), (128, 128), (129, 128)]
-)
+@pytest.mark.parametrize("m, expected", [(1, 1), (2, 2), (3, 4), (16, 16), (17, 32), (128, 128), (129, 128)])
 def test_m_bucket_matches_int8_policy(m, expected):
     """FP8 版复用与 INT8 版逐位相同的分桶策略——两处独立实现，值必须一致。"""
     assert m_bucket(m) == expected
@@ -267,9 +260,7 @@ def test_autotune_cache_bounded_across_many_m():
         a = torch.randn(m, k, dtype=torch.bfloat16, device="cuda").to(torch.float8_e4m3fn)
         a_scale = torch.rand(m, device="cuda", dtype=torch.float32) * 0.02 + 1e-3
         fp8_gemm_triton_epilogue(a, b, a_scale, b_scale)
-    assert len(_fp8_gemm_kernel.cache) <= 8, (
-        f"autotune 缓存有 {len(_fp8_gemm_kernel.cache)} 条，M 分桶没生效"
-    )
+    assert len(_fp8_gemm_kernel.cache) <= 8, f"autotune 缓存有 {len(_fp8_gemm_kernel.cache)} 条，M 分桶没生效"
 
 
 def test_both_backends_agree_within_sqnr():
@@ -302,23 +293,21 @@ def test_fp8_cutlass_tiles_match_oracle(tile, m):
     """每个 tile 都独立对齐 oracle；tile 只影响性能，不构成新的数值口径。"""
     for _, n, k in QWEN3_4B_SHAPES:
         _assert_matches_oracle(
-            lambda *args, out_dtype, _t=tile: fp8_gemm_cutlass(
-                *args, out_dtype=out_dtype, tile=_t
-            ),
-            m, n, k,
+            lambda *args, out_dtype, _t=tile: fp8_gemm_cutlass(*args, out_dtype=out_dtype, tile=_t),
+            m,
+            n,
+            k,
         )
 
 
-@pytest.mark.parametrize(
-    ("tile", "m", "n", "k"), FP8_CUTLASS_LARGE_M_TILE_CASES
-)
+@pytest.mark.parametrize(("tile", "m", "n", "k"), FP8_CUTLASS_LARGE_M_TILE_CASES)
 def test_fp8_cutlass_large_m_tiles_match_oracle(tile, m, n, k):
     """大 M 身份/Stream-K 变体分别对齐独立 oracle，dispatch 不能掩盖数值缺陷。"""
     _assert_matches_oracle(
-        lambda *args, out_dtype: fp8_gemm_cutlass(
-            *args, out_dtype=out_dtype, tile=tile
-        ),
-        m, n, k,
+        lambda *args, out_dtype: fp8_gemm_cutlass(*args, out_dtype=out_dtype, tile=tile),
+        m,
+        n,
+        k,
     )
 
 

@@ -100,9 +100,7 @@ def set_w8a8_int8_gemm_backend(backend: str) -> None:
     """设置后续构造 W8A8_INT8 层使用的 GEMM 后端（见 myvllm/quant/backend.py）。"""
     global _W8A8_INT8_GEMM_BACKEND
     if backend not in ("triton", "cuda", "cutlass"):
-        raise ValueError(
-            "W8A8 INT8 GEMM backend 必须是 'triton'、'cuda' 或 'cutlass'"
-        )
+        raise ValueError("W8A8 INT8 GEMM backend 必须是 'triton'、'cuda' 或 'cutlass'")
     _W8A8_INT8_GEMM_BACKEND = backend
 
 
@@ -180,9 +178,13 @@ class LinearBase(nn.Module):
             # 也让 forward 传给 w4a16_gemm 的张量稳定（重排缓存可命中）。
             self.g_size = 128
             assert input_size % 8 == 0 and input_size % self.g_size == 0
-            self.weight = nn.Parameter(torch.empty(input_size // 8, output_size, dtype=torch.int32), requires_grad=False)
+            self.weight = nn.Parameter(
+                torch.empty(input_size // 8, output_size, dtype=torch.int32), requires_grad=False
+            )
             # weight_scale 设为 Parameter（非 buffer），使 loader 的 get_parameter 能寻址到它
-            self.weight_scale = nn.Parameter(torch.empty(input_size // self.g_size, output_size, dtype=torch.float16), requires_grad=False)
+            self.weight_scale = nn.Parameter(
+                torch.empty(input_size // self.g_size, output_size, dtype=torch.float16), requires_grad=False
+            )
             self.weight_scale.weight_loader = self.weight_loader
         else:
             self.weight = nn.Parameter(torch.empty(output_size, input_size))
@@ -197,9 +199,7 @@ class LinearBase(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
 
-    def _validate_quantized_input(
-        self, x_q: torch.Tensor, x_scale: torch.Tensor
-    ) -> None:
+    def _validate_quantized_input(self, x_q: torch.Tensor, x_scale: torch.Tensor) -> None:
         if not self.quantized:
             raise RuntimeError("forward_quantized 仅支持 W8A8 Linear")
         expected_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
@@ -212,13 +212,9 @@ class LinearBase(nn.Module):
         if x_q.ndim != 2:
             raise ValueError(f"x_q 必须是二维 [M,K]，实际 shape={tuple(x_q.shape)}")
         if tuple(x_scale.shape) != (x_q.shape[0],):
-            raise ValueError(
-                f"x_scale 必须是逐行 [{x_q.shape[0]}]，实际 shape={tuple(x_scale.shape)}"
-            )
+            raise ValueError(f"x_scale 必须是逐行 [{x_q.shape[0]}]，实际 shape={tuple(x_scale.shape)}")
         if x_q.shape[1] != self.weight.shape[1]:
-            raise ValueError(
-                f"x_q 的 K={x_q.shape[1]} 与权重 K={self.weight.shape[1]} 不一致"
-            )
+            raise ValueError(f"x_q 的 K={x_q.shape[1]} 与权重 K={self.weight.shape[1]} 不一致")
         if not x_q.is_cuda or x_q.device != self.weight.device:
             raise ValueError("x_q 必须与权重位于同一 CUDA device")
         if x_scale.device != x_q.device:
@@ -241,9 +237,7 @@ class LinearBase(nn.Module):
         """
         self._validate_quantized_input(x_q, x_scale)
         if x_q.shape[0] == 0:
-            y = torch.empty(
-                (0, self.weight.shape[0]), dtype=out_dtype, device=x_q.device
-            )
+            y = torch.empty((0, self.weight.shape[0]), dtype=out_dtype, device=x_q.device)
         else:
             y = self._gemm(
                 x_q,
@@ -258,9 +252,7 @@ class LinearBase(nn.Module):
             dist.all_reduce(y)
         return y
 
-    def forward_quantized(
-        self, x_q: torch.Tensor, x_scale: torch.Tensor
-    ) -> torch.Tensor:
+    def forward_quantized(self, x_q: torch.Tensor, x_scale: torch.Tensor) -> torch.Tensor:
         """消费已量化激活；不得再次调用动态 per-token 量化。"""
         return self._forward_w8a8(x_q, x_scale, out_dtype=self.output_dtype)
 

@@ -4,7 +4,6 @@
 
 #include <cfloat>
 
-
 // 归约实现按 family 各自持有一份（同 operators/fused_quant 的
 // reduce.cuh 头部说明）：跨 family 共享会让任何一边改 tile 策略时都要考虑另一边。
 // 本文件是 INT8/FP8 store 共用的 KV cache family 层：两档量化只需 absmax 与
@@ -45,7 +44,7 @@ __device__ __forceinline__ float warp_reduce(float value, Op op) {
 /// 每次调用内部的两次 __syncthreads 保证下一次归约开始前，上一次的读者已经读完，
 /// 覆盖 scratch 是安全的。
 template <typename Op>
-__device__ __forceinline__ float block_reduce(float value, float identity, float* scratch, Op op) {
+__device__ __forceinline__ float block_reduce(float value, float identity, float *scratch, Op op) {
     const int lane = threadIdx.x % kWarpSize;
     const int warp = threadIdx.x / kWarpSize;
     const int num_warps = (blockDim.x + kWarpSize - 1) / kWarpSize;
@@ -87,8 +86,8 @@ __device__ __forceinline__ float block_reduce(float value, float identity, float
 /// 反向放大。key_absmax<=0（key 恒零）时 m=value_absmax、key_absmax/m=0，
 /// 与旧的零 key 分支代数等价，不再需要单独分支。真值超出 FP32 值域时
 /// 饱和到 FLT_MAX：score 页是持久排序元数据，有限模型输入不得留下 inf。
-__device__ __forceinline__ float score_ratio(
-    float key_absmax, float value_absmax, float key_rms, float value_rms, float score_eps) {
+__device__ __forceinline__ float score_ratio(float key_absmax, float value_absmax, float key_rms, float value_rms,
+                                             float score_eps) {
     const float m = fmaxf(key_absmax, value_absmax);
     if (m <= 0.0f) {
         return 0.0f;
@@ -100,8 +99,8 @@ __device__ __forceinline__ float score_ratio(
 }
 
 /// \brief FP32 score 饱和原子加；有限贡献和现值不会因跨层累加溢出成 inf。
-__device__ __forceinline__ void atomic_add_score(float* address, float contribution) {
-    auto* bits = reinterpret_cast<unsigned int*>(address);
+__device__ __forceinline__ void atomic_add_score(float *address, float contribution) {
+    auto *bits = reinterpret_cast<unsigned int *>(address);
     unsigned int observed = *bits;
     unsigned int expected;
     do {
@@ -115,7 +114,6 @@ __device__ __forceinline__ void atomic_add_score(float* address, float contribut
 struct SumOp {
     __device__ __forceinline__ float operator()(float a, float b) const { return a + b; }
 };
-
 
 struct MaxOp {
     __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); }

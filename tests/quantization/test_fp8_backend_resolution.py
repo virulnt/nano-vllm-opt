@@ -19,9 +19,7 @@ def isolated_probe_cache(tmp_path, monkeypatch):
     """auto_probe 的磁盘缓存默认落在 `~/.cache/nano-vllm-opt/`；测试必须重定向到
     `tmp_path`，否则会污染用户真实缓存，也会被上一次测试跑残留的缓存污染
     （见 Commit 6："跨进程持久化"实现后的必然测试隔离要求）。"""
-    monkeypatch.setenv(
-        "NANO_VLLM_FP8_AUTO_PROBE_CACHE", str(tmp_path / "fp8_gemm_auto_probe.json")
-    )
+    monkeypatch.setenv("NANO_VLLM_FP8_AUTO_PROBE_CACHE", str(tmp_path / "fp8_gemm_auto_probe.json"))
     import myvllm.quant.backend as backend_module
 
     backend_module._auto_probe_cache.clear()
@@ -108,9 +106,7 @@ def test_auto_probe_caches_measurement_per_shape(monkeypatch, isolated_probe_cac
 
 
 @pytest.mark.gpu
-def test_auto_probe_skips_scaled_mm_measurement_for_fp16_output(
-    monkeypatch, isolated_probe_cache
-):
+def test_auto_probe_skips_scaled_mm_measurement_for_fp16_output(monkeypatch, isolated_probe_cache):
     """scaled_mm 只验证过 bf16 输出；fp16 输出时 auto_probe 不该去测它。"""
     import myvllm.quant.backend as backend_module
 
@@ -131,9 +127,7 @@ def test_auto_probe_skips_scaled_mm_measurement_for_fp16_output(
 
 
 @pytest.mark.gpu
-def test_auto_probe_skips_scaled_mm_measurement_for_shape_not_divisible_by_16(
-    monkeypatch, isolated_probe_cache
-):
+def test_auto_probe_skips_scaled_mm_measurement_for_shape_not_divisible_by_16(monkeypatch, isolated_probe_cache):
     """cuBLASLt 要求 K、N 都整除 16（见 operators/quant_fp8/pytorch/baseline.py 的
     Commit 6 记录）；K/N 不整除 16 时 auto_probe 必须直接跳过 scaled_mm 测量，不能
     让测量本身因为 cuBLASLt 报错而崩溃。"""
@@ -156,9 +150,7 @@ def test_auto_probe_skips_scaled_mm_measurement_for_shape_not_divisible_by_16(
 
 
 @pytest.mark.gpu
-def test_auto_probe_persists_measurement_across_process_cache_reset(
-    isolated_probe_cache, monkeypatch
-):
+def test_auto_probe_persists_measurement_across_process_cache_reset(isolated_probe_cache, monkeypatch):
     """Commit 6 核心行为：清空进程内缓存（模拟新进程）后，只要磁盘缓存文件还在，
     第二次解析必须直接命中磁盘、不重新实测。"""
     import myvllm.quant.backend as backend_module
@@ -220,9 +212,7 @@ def test_auto_probe_corrupt_cache_file_degrades_to_miss_not_error(
     assert backend_module._load_cached_decisions(1, 2, torch.bfloat16) is None
 
 
-def test_auto_probe_partial_or_unknown_decisions_degrade_to_cache_miss(
-    isolated_probe_cache, monkeypatch
-):
+def test_auto_probe_partial_or_unknown_decisions_degrade_to_cache_miss(isolated_probe_cache, monkeypatch):
     """语法合法但缺 M 点或带未知 backend 的缓存也不能被当作命中。
 
     否则 dispatch 会在真实 M 点访问缺失 key，或把缓存中的任意字符串当成 backend，
@@ -268,21 +258,32 @@ def _minimal_fp8_artifact(root: Path) -> Path:
                 "format": "float-quantized",
                 "targets": ["Linear"],
                 "weights": {
-                    "num_bits": 8, "type": "float", "symmetric": True,
-                    "strategy": "channel", "dynamic": False,
+                    "num_bits": 8,
+                    "type": "float",
+                    "symmetric": True,
+                    "strategy": "channel",
+                    "dynamic": False,
                 },
                 "input_activations": {
-                    "num_bits": 8, "type": "float", "symmetric": True,
-                    "strategy": "token", "dynamic": True,
+                    "num_bits": 8,
+                    "type": "float",
+                    "symmetric": True,
+                    "strategy": "token",
+                    "dynamic": True,
                 },
             }
         },
     }
     model_config = {
         "architectures": ["Qwen3ForCausalLM"],
-        "hidden_size": 4, "intermediate_size": 8,
-        "num_attention_heads": 3, "num_key_value_heads": 1, "head_dim": 2,
-        "num_hidden_layers": 1, "vocab_size": 16, "tie_word_embeddings": True,
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "num_attention_heads": 3,
+        "num_key_value_heads": 1,
+        "head_dim": 2,
+        "num_hidden_layers": 1,
+        "vocab_size": 16,
+        "tie_word_embeddings": True,
         "quantization_config": quant_config,
     }
     (root / "config.json").write_text(json.dumps(model_config), encoding="utf-8")
@@ -304,9 +305,7 @@ def _minimal_fp8_artifact(root: Path) -> Path:
         "model.norm.weight": torch.randn(4, dtype=torch.bfloat16),
     }
     for index, (prefix, shape) in enumerate(shapes.items(), start=1):
-        tensors[f"{prefix}.weight"] = torch.full(shape, float(index), dtype=torch.bfloat16).to(
-            torch.float8_e4m3fn
-        )
+        tensors[f"{prefix}.weight"] = torch.full(shape, float(index), dtype=torch.bfloat16).to(torch.float8_e4m3fn)
         tensors[f"{prefix}.weight_scale"] = torch.full((shape[0], 1), index / 10, dtype=torch.bfloat16)
     save_file(tensors, root / "model.safetensors")
     return root
@@ -436,9 +435,7 @@ def test_fp8_plan_explicit_cuda():
 def test_native_fp8_backends_need_no_shape_hints():
     """显式后端不做实测选路，因此不像 auto_probe 那样要求 n/k/output_dtype。"""
     for name in ("cutlass", "cuda"):
-        assert resolve_linear_backend(
-            ExecutionPlan.W8A8_FP8, fp8_gemm_backend=name
-        ) is not None
+        assert resolve_linear_backend(ExecutionPlan.W8A8_FP8, fp8_gemm_backend=name) is not None
 
 
 def test_auto_probe_candidates_exclude_native_backends():
@@ -450,14 +447,10 @@ def test_auto_probe_candidates_exclude_native_backends():
     import myvllm.quant.backend as backend_module
 
     assert backend_module._FP8_AUTO_PROBE_CANDIDATES == ("scaled_mm", "triton_epilogue")
-    assert set(backend_module._FP8_AUTO_PROBE_CANDIDATES) < set(
-        backend_module._FP8_GEMM_BACKENDS
-    )
+    assert set(backend_module._FP8_AUTO_PROBE_CANDIDATES) < set(backend_module._FP8_GEMM_BACKENDS)
 
 
-def test_probe_cache_rejects_decisions_naming_non_probe_backend(
-    tmp_path, isolated_probe_cache
-):
+def test_probe_cache_rejects_decisions_naming_non_probe_backend(tmp_path, isolated_probe_cache):
     """手改或损坏的缓存把 cutlass 写进 decisions 时必须判为 miss，不能直接采信。"""
     import myvllm.quant.backend as backend_module
 
@@ -469,9 +462,7 @@ def test_probe_cache_rejects_decisions_naming_non_probe_backend(
         "out_dtype": str(torch.bfloat16),
         "decisions": {str(m): "cutlass" for m in backend_module._AUTO_PROBE_M_POINTS},
     }
-    path.write_text(
-        json.dumps({"schema_version": 1, "entries": [entry]}), encoding="utf-8"
+    path.write_text(json.dumps({"schema_version": 1, "entries": [entry]}), encoding="utf-8")
+    assert backend_module._load_cached_decisions(64, 128, torch.bfloat16) is None, (
+        "含非探测后端的 decisions 必须被判为 cache miss"
     )
-    assert (
-        backend_module._load_cached_decisions(64, 128, torch.bfloat16) is None
-    ), "含非探测后端的 decisions 必须被判为 cache miss"

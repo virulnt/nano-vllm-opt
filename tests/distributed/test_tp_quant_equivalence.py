@@ -7,6 +7,7 @@
 （int8_gemm 出 fp16 -> dist.all_reduce 求和）。
 运行: pytest tests/test_tp_quant_equivalence.py (需 CUDA)
 """
+
 import sys
 from pathlib import Path
 
@@ -54,8 +55,8 @@ def test_row_parallel_tp_split_equivalence(tp):
     Ksplit = K // tp
     acc = torch.zeros(M, N, device="cuda", dtype=torch.float16)
     for r in range(tp):
-        xr = x[:, r * Ksplit:(r + 1) * Ksplit].contiguous()
-        wr = w[:, r * Ksplit:(r + 1) * Ksplit].contiguous()
+        xr = x[:, r * Ksplit : (r + 1) * Ksplit].contiguous()
+        wr = w[:, r * Ksplit : (r + 1) * Ksplit].contiguous()
         acc = acc + _quant_matmul(xr, wr)
     rel_tp = (acc.float() - ref.float()).norm() / ref.float().norm()
 

@@ -19,11 +19,11 @@ def _w4a16_reference(
 ) -> torch.Tensor:
     """用显式 nibble 解包与 FP32 GEMM 构造独立数值 oracle。"""
     k, n = qweight.shape[0] * 8, qweight.shape[1]
-    packed = qweight.to(torch.int64)                         # (K/8, N)
+    packed = qweight.to(torch.int64)  # (K/8, N)
     nibbles = torch.stack([(packed >> (4 * i)) & 0xF for i in range(8)], dim=1)
-    values = nibbles.reshape(k, n).float() - 8.0              # (K, N)
+    values = nibbles.reshape(k, n).float() - 8.0  # (K, N)
     weight = values * scales.float().repeat_interleave(group_size, dim=0)
-    output = x.reshape(-1, k).float() @ weight                # (M, N)
+    output = x.reshape(-1, k).float() @ weight  # (M, N)
     return output.to(x.dtype).reshape(*x.shape[:-1], n)
 
 
@@ -73,9 +73,7 @@ def test_w4a16_m_bucket_bounds_autotune_cache_and_preserves_oracle():
         (256, 33, 128, -1, 1e-4),
     ],
 )
-def test_w4a16_preserves_packing_and_non_aligned_boundaries(
-    k, n, group_size, packed_value, scale_value
-):
+def test_w4a16_preserves_packing_and_non_aligned_boundaries(k, n, group_size, packed_value, scale_value):
     qweight = torch.full((k // 8, n), packed_value, dtype=torch.int32, device="cuda")
     scales = torch.full((k // group_size, n), scale_value, dtype=torch.float16, device="cuda")
     x = torch.randn(3, k, dtype=torch.float16, device="cuda")

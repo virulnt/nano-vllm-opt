@@ -25,16 +25,18 @@
 namespace nano_gemm {
 
 template <typename scalar_t, int BM, int BN, int BK, int TM, int TN, int NUM_THREADS>
-__global__ __launch_bounds__(NUM_THREADS) void int8_gemm_dp4a(
-    const int8_t* __restrict__ A, const int8_t* __restrict__ B, const float* __restrict__ a_scale,
-    const float* __restrict__ b_scale, scalar_t* __restrict__ C, int M, int N, int K, int64_t lda,
-    int64_t ldb, int64_t ldc) {
+__global__ __launch_bounds__(NUM_THREADS) void int8_gemm_dp4a(const int8_t *__restrict__ A,
+                                                              const int8_t *__restrict__ B,
+                                                              const float *__restrict__ a_scale,
+                                                              const float *__restrict__ b_scale,
+                                                              scalar_t *__restrict__ C, int M, int N, int K,
+                                                              int64_t lda, int64_t ldb, int64_t ldc) {
     static_assert(NUM_THREADS == (BM * BN) / (TM * TN), "线程数必须等于 block tile 的子块数");
     static_assert(BK % 4 == 0, "BK 必须是 4 的倍数才能整数个 int32 打包");
     constexpr int kBK4 = BK / 4;
 
-    __shared__ int32_t As[kBK4][BM]; // (BK/4, BM)：转置后的 [k4][m]
-    __shared__ int32_t Bs[kBK4][BN]; // (BK/4, BN)：转置后的 [k4][n]
+    __shared__ int32_t As[kBK4][BM];  // (BK/4, BM)：转置后的 [k4][m]
+    __shared__ int32_t Bs[kBK4][BN];  // (BK/4, BN)：转置后的 [k4][n]
 
     const int tid = threadIdx.x;
     constexpr int kColThreads = BN / TN;
@@ -57,14 +59,12 @@ __global__ __launch_bounds__(NUM_THREADS) void int8_gemm_dp4a(
 #pragma unroll
         for (int off = 0; off + kRowStride <= BM; off += kRowStride) {
             const int r = m0 + inner_row + off;
-            As[inner_k4][inner_row + off] =
-                (r < M) ? pack_int8x4(A + static_cast<int64_t>(r) * lda, k, K) : 0;
+            As[inner_k4][inner_row + off] = (r < M) ? pack_int8x4(A + static_cast<int64_t>(r) * lda, k, K) : 0;
         }
 #pragma unroll
         for (int off = 0; off + kRowStride <= BN; off += kRowStride) {
             const int r = n0 + inner_row + off;
-            Bs[inner_k4][inner_row + off] =
-                (r < N) ? pack_int8x4(B + static_cast<int64_t>(r) * ldb, k, K) : 0;
+            Bs[inner_k4][inner_row + off] = (r < N) ? pack_int8x4(B + static_cast<int64_t>(r) * ldb, k, K) : 0;
         }
         __syncthreads();
 
@@ -100,11 +100,10 @@ __global__ __launch_bounds__(NUM_THREADS) void int8_gemm_dp4a(
         for (int j = 0; j < TN; ++j) {
             const int n = n0 + thread_col * TN + j;
             if (n < N) {
-                C[static_cast<int64_t>(m) * ldc + n] =
-                    dequantize<scalar_t>(acc[i][j], as, b_scale[n]);
+                C[static_cast<int64_t>(m) * ldc + n] = dequantize<scalar_t>(acc[i][j], as, b_scale[n]);
             }
         }
     }
 }
 
-} // namespace nano_gemm
+}  // namespace nano_gemm

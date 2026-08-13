@@ -9,9 +9,9 @@ namespace mfa {
 // CuTe kernel，串行编译是构建时间的主要来源。这里按 dtype 与 prefill/decode 拆成四个
 // TU，让 ninja 并行编译；public 入口仍只有 flash.h 里那两个函数。
 template <typename Element>
-void run_prefill_dtype(const ForwardParams& params, cudaStream_t stream);
+void run_prefill_dtype(const ForwardParams &params, cudaStream_t stream);
 
 template <typename Element>
-void run_decode_dtype(const ForwardParams& params, cudaStream_t stream);
+void run_decode_dtype(const ForwardParams &params, cudaStream_t stream);
 
-} // namespace mfa
+}  // namespace mfa

@@ -1,17 +1,18 @@
 import atexit
 from dataclasses import fields
 from time import perf_counter
-from tqdm.auto import tqdm
-from transformers import AutoTokenizer
+
 import torch
 import torch.multiprocessing as mp
+from tqdm.auto import tqdm
+from transformers import AutoTokenizer
 
 from myvllm.config import Config
-from myvllm.sampling_params import SamplingParams
 from myvllm.engine.eviction import PagedEvictionRunner
-from myvllm.engine.sequence import Sequence
-from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.model_runner import ModelRunner
+from myvllm.engine.scheduler import Scheduler
+from myvllm.engine.sequence import Sequence
+from myvllm.sampling_params import SamplingParams
 
 
 def _finish_reason(seq: Sequence, eos: int) -> str:
@@ -87,6 +88,10 @@ class LLMEngine:
             prompt: 原始文本或已编码 token id。
             sampling_params: 该请求的生成参数。
         """
+        if self.config.speculative and (
+            sampling_params.uses_distribution_filters or sampling_params.presence_penalty != 0
+        ):
+            raise ValueError("speculative decoding 暂不支持 top-p/top-k/min-p/presence penalty")
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
@@ -110,18 +115,14 @@ class LLMEngine:
         seq = Sequence(list(token_ids))
         seq.num_scheduled_tokens = seq.num_tokens
         if len(bm.free_block_ids) < seq.num_blocks:
-            raise RuntimeError(
-                f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}"
-            )
+            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
         bm.allocate(seq, 0)
         try:
             return self.model_runner.call("_prefill_logits", seq)
         finally:
             bm.deallocate(seq)
 
-    def forward_logits_chunked(
-        self, token_ids: list[int], chunk_size: int
-    ) -> torch.Tensor:
+    def forward_logits_chunked(self, token_ids: list[int], chunk_size: int) -> torch.Tensor:
         """以分块 KV 回读计算 cache-aware teacher-forced logits。
 
         Args:
@@ -139,9 +140,7 @@ class LLMEngine:
         bm = self.scheduler.block_manager
         seq = Sequence(list(token_ids))
         if len(bm.free_block_ids) < seq.num_blocks:
-            raise RuntimeError(
-                f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}"
-            )
+            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
         bm.allocate(seq, 0)
         try:
             return self.model_runner.call("_prefill_logits_chunked", seq, chunk_size)
@@ -162,9 +161,7 @@ class LLMEngine:
         decode_tokens = sum(1 for seq in seqs if not seq.is_prefill)
         # prefill_tokens 扣除 draft 数，只计真实 prefill token
         prefill_tokens = (
-            sum(seq.num_scheduled_tokens for seq in seqs)
-            - sum(len(seq.draft_tokens) for seq in seqs)
-            - decode_tokens
+            sum(seq.num_scheduled_tokens for seq in seqs) - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
         )
         # 无论是否投机都要排空：finish/abort/preempt 在 Scheduler 里无条件登记
         # dead_seq_ids（eagle3 的 draft 状态回收要用），不排空会让该表无限增长。
@@ -232,11 +229,14 @@ class LLMEngine:
                 prefill_throughput = prefill_tokens / elapsed
             if decode_tokens:
                 decode_throughput = decode_tokens / elapsed
+            # 只在 tqdm 自身因 completion 更新时刷新终端；逐 decode step 重绘既会
+            # 生成巨量日志，也会在短 CUDA Graph step 上引入可观的 host I/O 开销。
             pbar.set_postfix(
                 {
                     "Prefill": f"{int(prefill_throughput)}tok/s",
                     "Decode": f"{int(decode_throughput)}tok/s",
-                }
+                },
+                refresh=False,
             )
             for seq_id, delta, finish in output:
                 outputs.setdefault(seq_id, []).extend(delta)
@@ -244,8 +244,5 @@ class LLMEngine:
                     pbar.update(1)
         pbar.close()
         outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
-        outputs = [
-            {"text": self.tokenizer.decode(token_ids), "token_ids": token_ids}
-            for token_ids in outputs
-        ]
+        outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
         return outputs

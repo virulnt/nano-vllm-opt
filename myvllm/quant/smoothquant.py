@@ -64,9 +64,7 @@ SMOOTH_GROUPS = {
 
 def _check_1d_finite(name: str, tensor: torch.Tensor) -> torch.Tensor:
     if tensor.ndim != 1:
-        raise QuantConfigError(
-            f"{name} 必须是一维张量，实际 shape={tuple(tensor.shape)}"
-        )
+        raise QuantConfigError(f"{name} 必须是一维张量，实际 shape={tuple(tensor.shape)}")
     value = tensor.detach().to(torch.float32)
     if not bool(torch.isfinite(value).all()):
         raise QuantConfigError(f"{name} 含非有限值，上游统计已经损坏，拒绝继续")
@@ -95,17 +93,13 @@ def compute_smooth_scale(
     act = _check_1d_finite("act_absmax", act_absmax)
     weight = _check_1d_finite("weight_absmax", weight_absmax)
     if act.shape != weight.shape:
-        raise QuantConfigError(
-            f"act_absmax 与 weight_absmax 长度不一致：{tuple(act.shape)} vs {tuple(weight.shape)}"
-        )
+        raise QuantConfigError(f"act_absmax 与 weight_absmax 长度不一致：{tuple(act.shape)} vs {tuple(weight.shape)}")
     act = act.clamp(min=eps)
     weight = weight.clamp(min=eps)
     return (act.pow(alpha) / weight.pow(1.0 - alpha)).clamp(min=eps)
 
 
-def recover_reference_scale(
-    source_norm: torch.Tensor, reference_norm: torch.Tensor
-) -> torch.Tensor:
+def recover_reference_scale(source_norm: torch.Tensor, reference_norm: torch.Tensor) -> torch.Tensor:
     """从一对折叠前后的 RMSNorm 权重恢复逐通道 scale。"""
     if source_norm.ndim != 1 or reference_norm.shape != source_norm.shape:
         raise ValueError(
@@ -127,16 +121,12 @@ def compute_group_weight_absmax(weights: Iterable[torch.Tensor]) -> torch.Tensor
     absmax = None
     for index, weight in enumerate(weights):
         if weight.ndim != 2:
-            raise QuantConfigError(
-                f"weights[{index}] 必须是二维 [N, K]，实际 shape={tuple(weight.shape)}"
-            )
+            raise QuantConfigError(f"weights[{index}] 必须是二维 [N, K]，实际 shape={tuple(weight.shape)}")
         current = weight.detach().to(torch.float32).abs().amax(dim=0)
         if absmax is None:
             absmax = current
         elif absmax.shape != current.shape:
-            raise QuantConfigError(
-                f"同组 Linear 的输入维不一致：{absmax.shape[0]} vs {current.shape[0]}"
-            )
+            raise QuantConfigError(f"同组 Linear 的输入维不一致：{absmax.shape[0]} vs {current.shape[0]}")
         else:
             absmax = torch.maximum(absmax, current)
     if absmax is None:
@@ -155,14 +145,10 @@ def fold_rmsnorm_linears(
     副本。计算走 FP32、写回原 dtype，避免 BF16 上"先乘后除"把有效位磨掉。
     """
     if norm_weight.ndim != 1:
-        raise QuantConfigError(
-            f"norm_weight 必须是一维，实际 shape={tuple(norm_weight.shape)}"
-        )
+        raise QuantConfigError(f"norm_weight 必须是一维，实际 shape={tuple(norm_weight.shape)}")
     scale32 = _check_1d_finite("scale", scale)
     if scale32.shape != norm_weight.shape:
-        raise QuantConfigError(
-            f"scale 与 norm_weight 长度不一致：{scale32.shape[0]} vs {norm_weight.shape[0]}"
-        )
+        raise QuantConfigError(f"scale 与 norm_weight 长度不一致：{scale32.shape[0]} vs {norm_weight.shape[0]}")
     if not bool((scale32 > 0).all()):
         # 负值会翻转符号、0 会让 gamma 变成 inf，两者都会静默毁掉整列
         raise QuantConfigError("scale 必须逐元素为正")
@@ -173,13 +159,9 @@ def fold_rmsnorm_linears(
                 f"shape={tuple(weight.shape)}，期望 [*, {norm_weight.shape[0]}]"
             )
 
-    norm_weight.copy_(
-        (norm_weight.detach().to(torch.float32) / scale32).to(norm_weight.dtype)
-    )
+    norm_weight.copy_((norm_weight.detach().to(torch.float32) / scale32).to(norm_weight.dtype))
     for weight in linear_weights:
-        weight.copy_(
-            (weight.detach().to(torch.float32) * scale32[None, :]).to(weight.dtype)
-        )
+        weight.copy_((weight.detach().to(torch.float32) * scale32[None, :]).to(weight.dtype))
 
 
 def quantize_weight_per_channel(
@@ -191,9 +173,7 @@ def quantize_weight_per_channel(
     的既有契约。导出侧另写一份公式，就意味着产物与推理路径从第一天起就不是同一个东西。
     """
     if weight.ndim != 2:
-        raise QuantConfigError(
-            f"weight 必须是二维 [N, K]，实际 shape={tuple(weight.shape)}"
-        )
+        raise QuantConfigError(f"weight 必须是二维 [N, K]，实际 shape={tuple(weight.shape)}")
     return quant_per_channel(weight)
 
 
@@ -221,6 +201,5 @@ def build_calibration_manifest(
         seed=seed,
         source_model=source_model,
         source_revision=source_revision,
-        created_at=created_at
-        or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        created_at=created_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )

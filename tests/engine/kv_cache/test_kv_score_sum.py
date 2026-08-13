@@ -17,27 +17,19 @@ HEADS = 2
 
 
 def _make_cache(head_dim=64):
-    k_cache = torch.zeros(
-        (NUM_BLOCKS, BLOCK_SIZE, HEADS, head_dim), dtype=torch.int8, device="cuda"
-    )
+    k_cache = torch.zeros((NUM_BLOCKS, BLOCK_SIZE, HEADS, head_dim), dtype=torch.int8, device="cuda")
     v_cache = torch.zeros_like(k_cache)
-    k_scales = torch.zeros(
-        (NUM_BLOCKS, BLOCK_SIZE, HEADS), dtype=torch.float32, device="cuda"
-    )
+    k_scales = torch.zeros((NUM_BLOCKS, BLOCK_SIZE, HEADS), dtype=torch.float32, device="cuda")
     v_scales = torch.zeros_like(k_scales)
     return k_cache, v_cache, k_scales, v_scales
 
 
 def _score_table():
-    return torch.zeros(
-        NUM_BLOCKS, BLOCK_SIZE, HEADS, dtype=torch.float32, device="cuda"
-    )
+    return torch.zeros(NUM_BLOCKS, BLOCK_SIZE, HEADS, dtype=torch.float32, device="cuda")
 
 
 def _oracle_layer(key, value, slots):
-    score = torch.zeros(
-        NUM_BLOCKS, BLOCK_SIZE, HEADS, dtype=torch.float64, device=key.device
-    )
+    score = torch.zeros(NUM_BLOCKS, BLOCK_SIZE, HEADS, dtype=torch.float64, device=key.device)
     key_norm = key.double().norm(dim=-1)
     value_norm = value.double().norm(dim=-1)
     ratio = value_norm / (key_norm + SCORE_EPS)
@@ -56,19 +48,13 @@ def test_fused_token_head_score_matches_float64_oracle(dtype, head_dim):
     num_tokens = 40
     key = torch.randn(num_tokens, HEADS, head_dim, dtype=dtype, device="cuda")
     value = torch.randn_like(key)
-    slots = torch.randperm(NUM_BLOCKS * BLOCK_SIZE, device="cuda")[:num_tokens].to(
-        torch.int32
-    )
+    slots = torch.randperm(NUM_BLOCKS * BLOCK_SIZE, device="cuda")[:num_tokens].to(torch.int32)
     slots[7] = -1
     score_sum = _score_table()
 
-    quantize_and_scatter_int8(
-        key, value, slots, *_make_cache(head_dim), score_sum=score_sum, layer_id=0
-    )
+    quantize_and_scatter_int8(key, value, slots, *_make_cache(head_dim), score_sum=score_sum, layer_id=0)
 
-    torch.testing.assert_close(
-        score_sum, _oracle_layer(key, value, slots), rtol=1e-4, atol=1e-4
-    )
+    torch.testing.assert_close(score_sum, _oracle_layer(key, value, slots), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.gpu
@@ -108,12 +94,8 @@ def test_reference_scatter_score_matches_fused(dtype):
     fused_score = _score_table()
     reference_score = _score_table()
 
-    quantize_and_scatter_int8(
-        key, value, slots, *_make_cache(), score_sum=fused_score, layer_id=0
-    )
-    scatter_int8_reference(
-        key, value, slots, *_make_cache(), score_sum=reference_score, layer_id=0
-    )
+    quantize_and_scatter_int8(key, value, slots, *_make_cache(), score_sum=fused_score, layer_id=0)
+    scatter_int8_reference(key, value, slots, *_make_cache(), score_sum=reference_score, layer_id=0)
 
     torch.testing.assert_close(fused_score, reference_score, rtol=1e-4, atol=1e-4)
 
@@ -174,9 +156,7 @@ def test_score_sum_validation():
             value,
             slots,
             *cache,
-            score_sum=torch.zeros(
-                NUM_BLOCKS, BLOCK_SIZE, HEADS, dtype=torch.float16, device="cuda"
-            ),
+            score_sum=torch.zeros(NUM_BLOCKS, BLOCK_SIZE, HEADS, dtype=torch.float16, device="cuda"),
         )
     with pytest.raises(ValueError, match="num_blocks"):
         quantize_and_scatter_int8(
@@ -184,14 +164,10 @@ def test_score_sum_validation():
             value,
             slots,
             *cache,
-            score_sum=torch.zeros(
-                NUM_BLOCKS, BLOCK_SIZE, HEADS + 1, dtype=torch.float32, device="cuda"
-            ),
+            score_sum=torch.zeros(NUM_BLOCKS, BLOCK_SIZE, HEADS + 1, dtype=torch.float32, device="cuda"),
         )
     with pytest.raises(ValueError, match="layer_id"):
-        quantize_and_scatter_int8(
-            key, value, slots, *cache, score_sum=_score_table(), layer_id=-1
-        )
+        quantize_and_scatter_int8(key, value, slots, *cache, score_sum=_score_table(), layer_id=-1)
 
 
 @pytest.mark.gpu
@@ -203,12 +179,8 @@ def test_fused_score_is_cuda_graph_capturable_and_idempotent():
     score_sum = _score_table()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        quantize_and_scatter_int8(
-            key, value, slots, *cache, score_sum=score_sum, layer_id=0
-        )
-        quantize_and_scatter_int8(
-            key, value, slots, *cache, score_sum=score_sum, layer_id=1
-        )
+        quantize_and_scatter_int8(key, value, slots, *cache, score_sum=score_sum, layer_id=0)
+        quantize_and_scatter_int8(key, value, slots, *cache, score_sum=score_sum, layer_id=1)
 
     score_sum.fill_(123.0)
     graph.replay()

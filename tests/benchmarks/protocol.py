@@ -141,9 +141,7 @@ def fingerprint_dataset(records: Iterable[Mapping[str, Any]]) -> str:
 
 def config_fingerprint(config: Mapping[str, Any]) -> str:
     """配置本身的指纹：改了矩阵或 seed 就换指纹，结果表因此不会被悄悄混算。"""
-    return sha256(
-        canonical_json_text(dict(config), indent=None).encode("utf-8")
-    ).hexdigest()
+    return sha256(canonical_json_text(dict(config), indent=None).encode("utf-8")).hexdigest()
 
 
 # --- 环境采集 -----------------------------------------------------------------
@@ -152,9 +150,7 @@ def config_fingerprint(config: Mapping[str, Any]) -> str:
 def _run_capture(args: list[str]) -> str:
     """跑一条只读命令并返回首行输出；失败一律返回空串（缺项由 is_official 处理）。"""
     try:
-        proc = subprocess.run(
-            args, capture_output=True, text=True, timeout=20, cwd=_REPO_ROOT
-        )
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=20, cwd=_REPO_ROOT)
     except (OSError, subprocess.SubprocessError):
         return ""
     if proc.returncode != 0:
@@ -172,9 +168,7 @@ def _git_state() -> tuple[str, tuple[str, ...]]:
             timeout=20,
             cwd=_REPO_ROOT,
         )
-        dirty = tuple(
-            sorted(line[3:] for line in proc.stdout.splitlines() if line.strip())
-        )
+        dirty = tuple(sorted(line[3:] for line in proc.stdout.splitlines() if line.strip()))
     except (OSError, subprocess.SubprocessError):
         dirty = ()
     return revision, dirty
@@ -199,13 +193,7 @@ def _torch_environment() -> dict[str, str]:
     except ImportError:
         triton_version = ""
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
-    driver = (
-        _run_capture(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
-        )
-        if gpu_name
-        else ""
-    )
+    driver = _run_capture(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]) if gpu_name else ""
     return {
         "gpu_name": gpu_name,
         "driver_version": driver,
@@ -269,16 +257,10 @@ class RunManifest:
                 or self.git_revision != self.git_revision.lower()
                 or any(c not in "0123456789abcdef" for c in self.git_revision)
             ):
-                raise QuantConfigError(
-                    f"git_revision 必须是 7~64 位小写 git object id，实际是 {self.git_revision!r}"
-                )
+                raise QuantConfigError(f"git_revision 必须是 7~64 位小写 git object id，实际是 {self.git_revision!r}")
         if self.dataset_fingerprint:
-            check_sha256_hex(
-                "dataset_fingerprint", self.dataset_fingerprint, QuantConfigError
-            )
-        check_sha256_hex(
-            "config_fingerprint", self.config_fingerprint, QuantConfigError
-        )
+            check_sha256_hex("dataset_fingerprint", self.dataset_fingerprint, QuantConfigError)
+        check_sha256_hex("config_fingerprint", self.config_fingerprint, QuantConfigError)
 
         if self.seed is not None:
             check_integer("seed", self.seed, QuantConfigError)
@@ -287,9 +269,7 @@ class RunManifest:
         check_iso8601_timestamp("created_at", self.created_at, QuantConfigError)
 
         if not isinstance(self.git_dirty_files, (list, tuple)):
-            raise QuantConfigError(
-                f"git_dirty_files 必须是字符串数组，实际是 {self.git_dirty_files!r}"
-            )
+            raise QuantConfigError(f"git_dirty_files 必须是字符串数组，实际是 {self.git_dirty_files!r}")
         dirty_files = tuple(self.git_dirty_files)
         for index, name in enumerate(dirty_files):
             check_nonempty_string(f"git_dirty_files[{index}]", name, QuantConfigError)
@@ -305,29 +285,19 @@ class RunManifest:
         if self.artifact_path is not None:
             check_nonempty_string("artifact_path", self.artifact_path, QuantConfigError)
         if (self.artifact_path is None) != (self.artifact_triple is None):
-            raise QuantConfigError(
-                "artifact_path 与 artifact_triple 必须同时存在或同时为空"
-            )
+            raise QuantConfigError("artifact_path 与 artifact_triple 必须同时存在或同时为空")
         if self.artifact_triple is not None:
             if not isinstance(self.artifact_triple, (list, tuple)):
-                raise QuantConfigError(
-                    f"artifact_triple 必须是三元素数组，实际是 {self.artifact_triple!r}"
-                )
+                raise QuantConfigError(f"artifact_triple 必须是三元素数组，实际是 {self.artifact_triple!r}")
             triple = tuple(self.artifact_triple)
             if len(triple) != 3:
-                raise QuantConfigError(
-                    f"artifact_triple 必须正好包含三项，实际是 {triple!r}"
-                )
+                raise QuantConfigError(f"artifact_triple 必须正好包含三项，实际是 {triple!r}")
             for index, value in enumerate(triple):
-                check_nonempty_string(
-                    f"artifact_triple[{index}]", value, QuantConfigError
-                )
+                check_nonempty_string(f"artifact_triple[{index}]", value, QuantConfigError)
             object.__setattr__(self, "artifact_triple", triple)
 
         if not isinstance(self.benchmark_config, Mapping):
-            raise QuantConfigError(
-                f"benchmark_config 必须是 object，实际是 {type(self.benchmark_config).__name__}"
-            )
+            raise QuantConfigError(f"benchmark_config 必须是 object，实际是 {type(self.benchmark_config).__name__}")
         normalized_config = dict(self.benchmark_config)
         actual_fingerprint = config_fingerprint(normalized_config)
         if self.config_fingerprint != actual_fingerprint:
@@ -357,9 +327,7 @@ class RunManifest:
         payload = {f.name: getattr(self, f.name) for f in fields(self)}
         payload["git_dirty_files"] = list(self.git_dirty_files)
         payload["command"] = list(self.command)
-        payload["artifact_triple"] = (
-            list(self.artifact_triple) if self.artifact_triple else None
-        )
+        payload["artifact_triple"] = list(self.artifact_triple) if self.artifact_triple else None
         # official 是派生值，写进 JSON 是为了让读结果的人不必重算判定规则
         payload["official"] = self.is_official
         payload["missing_for_official"] = list(self.missing_for_official())
@@ -375,19 +343,13 @@ class RunManifest:
         triple = kwargs["artifact_triple"]
         kwargs["artifact_triple"] = tuple(triple) if triple else None
         manifest = cls(**kwargs)
-        if (
-            type(payload["official"]) is not bool
-            or payload["official"] != manifest.is_official
-        ):
+        if type(payload["official"]) is not bool or payload["official"] != manifest.is_official:
             raise QuantConfigError(
                 f"run manifest 的 official 与字段推导结果不符："
                 f"期望 {manifest.is_official}，实际 {payload['official']!r}"
             )
         reported_missing = payload["missing_for_official"]
-        if (
-            not isinstance(reported_missing, list)
-            or tuple(reported_missing) != manifest.missing_for_official()
-        ):
+        if not isinstance(reported_missing, list) or tuple(reported_missing) != manifest.missing_for_official():
             raise QuantConfigError(
                 "run manifest 的 missing_for_official 与字段推导结果不符："
                 f"期望 {list(manifest.missing_for_official())!r}，实际 {reported_missing!r}"
@@ -417,9 +379,7 @@ def build_run_manifest(
         resolved_artifact = str(Path(artifact_path).expanduser())
         manifest_path = Path(resolved_artifact) / ARTIFACT_MANIFEST_FILENAME
         if not manifest_path.is_file():
-            raise QuantArtifactError(
-                f"artifact 缺少 {ARTIFACT_MANIFEST_FILENAME}: {manifest_path}"
-            )
+            raise QuantArtifactError(f"artifact 缺少 {ARTIFACT_MANIFEST_FILENAME}: {manifest_path}")
         triple = load_artifact_manifest(manifest_path).version_triple
     return RunManifest(
         git_revision=revision,
@@ -466,4 +426,3 @@ def artifact_lineage(model_path: Path | str) -> dict[str, str | None]:
         "format": quant.get("format"),
         "version": quant.get("version"),
     }
-

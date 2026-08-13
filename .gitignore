@@ -206,6 +206,7 @@ ci-requirements.txt
 
 # Pi 跨 session 草稿是本地运行态；只保留目录用途说明。
 .clangd
+.clang-format
 .openwikiignore
 .pi/
 AGENTS.md

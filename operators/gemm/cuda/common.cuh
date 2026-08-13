@@ -52,7 +52,7 @@ __device__ __forceinline__ scalar_t dequantize(int32_t acc, float a_scale, float
 /// 而行 stride（lda/ldb）可以是任意值，测试形状里有 K=33 这类非对齐情形。
 /// 先转 uint8_t 再移位是必要的，直接移位有符号数会把符号位扩展进高位字节，
 /// 污染相邻的三个 k。
-__device__ __forceinline__ int32_t pack_int8x4(const int8_t* row, int k, int K) {
+__device__ __forceinline__ int32_t pack_int8x4(const int8_t *row, int k, int K) {
     int32_t packed = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -63,4 +63,4 @@ __device__ __forceinline__ int32_t pack_int8x4(const int8_t* row, int k, int K) 
     return packed;
 }
 
-} // namespace nano_gemm
+}  // namespace nano_gemm

@@ -37,16 +37,20 @@ class Scheduler:
         # 调度器只预留槽位，因此这里不构造任何 CPU 提案器，也没有共享语料。
         ngram = self.speculative and self.speculative_method == "ngram"
         self.proposer = (
-            NgramProposer(config.num_speculative_tokens, config.ngram_max, config.ngram_min)
-            if ngram else None
+            NgramProposer(config.num_speculative_tokens, config.ngram_max, config.ngram_min) if ngram else None
         )
         # 跨序列共享的 draft 语料：自身历史没有重复时的兜底来源（如公共 system
         # prompt、代码套路在别的并发请求里已经出现过）。同进程内共享，随 decode
         # 提交增量更新。
         self.corpus = (
-            SharedNgramCorpus(config.num_speculative_tokens, config.ngram_max, config.ngram_min,
-                               max_entries=getattr(config, "ngram_corpus_max_entries", 65536))
-            if ngram else None
+            SharedNgramCorpus(
+                config.num_speculative_tokens,
+                config.ngram_max,
+                config.ngram_min,
+                max_entries=getattr(config, "ngram_corpus_max_entries", 65536),
+            )
+            if ngram
+            else None
         )
         # 本步进入 FINISHED / 被 abort / 被 preempt 的 seq_id。worker 侧的 eagle3
         # draft 状态只能由这里显式驱动回收，见 Eagle3Proposer.release 的 docstring。
@@ -85,8 +89,11 @@ class Scheduler:
 
         # ---- decode 优先：保证 running 序列本步一定前进 ----
         decoded = []
-        while (self.running and len(scheduled_seqs) < self.max_num_seqs
-               and num_batched_tokens < self.max_num_batched_tokens):
+        while (
+            self.running
+            and len(scheduled_seqs) < self.max_num_seqs
+            and num_batched_tokens < self.max_num_batched_tokens
+        ):
             seq = self.running.popleft()
             while not self.block_manager.can_append(seq):
                 if self.running:
@@ -118,7 +125,7 @@ class Scheduler:
                 draft = draft[:draft_limit]
                 if draft:
                     seq.stage_drafts(draft)
-                    if not self.block_manager.can_append(seq):   # draft 需要的块不够
+                    if not self.block_manager.can_append(seq):  # draft 需要的块不够
                         seq.drop_drafts()
             seq.num_scheduled_tokens = 1 + len(seq.draft_tokens)
             self.block_manager.may_append(seq)
@@ -146,18 +153,15 @@ class Scheduler:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
-                if (
-                    self.speculative
-                    and self.speculative_method == "eagle3"
-                    and num_cached_blocks > 0
-                ):
+                if self.speculative and self.speculative_method == "eagle3" and num_cached_blocks > 0:
                     # 被前缀缓存命中的位置不会进入本次前向，它们的融合特征因此
                     # 不存在，draft KV 会缺一段历史。按 Stage B 设计 §4.5 取
                     # "显式禁用该序列的投机"，不拿残缺历史继续投机。
                     seq.speculation_disabled = True
                     logger.info(
                         "seq %d 命中 %d 个前缀 block，本序列禁用 EAGLE-3 投机",
-                        seq.seq_id, num_cached_blocks,
+                        seq.seq_id,
+                        num_cached_blocks,
                     )
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
@@ -193,9 +197,7 @@ class Scheduler:
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 self._finish(seq)
 
-    def postprocess_speculative(
-        self, seqs: list[Sequence], accepted_lists: list[list[int]]
-    ) -> None:
+    def postprocess_speculative(self, seqs: list[Sequence], accepted_lists: list[list[int]]) -> None:
         """提交投机验证结果并维护 block-boundary 与开放尾块边界。"""
         for seq, accepted in zip(seqs, accepted_lists):
             query_rows = seq.num_scheduled_tokens
@@ -211,8 +213,8 @@ class Scheduler:
                 # decode 段：EOS/max_tokens 二次截断后才是逻辑接受前缀。
                 accepted = self._truncate_on_stop(seq, accepted)
                 seq.commit_verified(accepted)
-                if self.corpus is not None:                # eagle3 模式没有共享语料
-                    self.corpus.record(seq.token_ids)      # 喂给共享语料，供其它序列复用
+                if self.corpus is not None:  # eagle3 模式没有共享语料
+                    self.corpus.record(seq.token_ids)  # 喂给共享语料，供其它序列复用
                 if seq.is_finished:
                     seq.num_scheduled_tokens = 0
                 else:
@@ -233,13 +235,12 @@ class Scheduler:
                 # 分配。两种都合法，但表不能漏掉已缓存行，也不能保留逻辑尾之外的
                 # speculative-only phantom block。
                 retained_cached = seq.num_cached_tokens - seq.num_evicted_tokens
-                cached_blocks = (
-                    retained_cached + self.block_size - 1
-                ) // self.block_size
+                cached_blocks = (retained_cached + self.block_size - 1) // self.block_size
                 assert cached_blocks <= len(seq.block_table) <= seq.num_blocks, (
                     f"seq {seq.seq_id} block_table={len(seq.block_table)} 不在 "
                     f"cached_blocks={cached_blocks}..num_blocks={seq.num_blocks}"
                 )
+
     def _truncate_on_stop(self, seq: Sequence, accepted: list[int]) -> list[int]:
         # 在接受区间内逐 token 判 EOS / max_tokens，命中即截断并 FINISH。
         base = (seq.num_tokens - len(seq.draft_tokens)) - seq.num_prompt_tokens  # 本步前已有的完成数

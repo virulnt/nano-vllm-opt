@@ -30,23 +30,31 @@ def test_eagle3_method_with_missing_dir_rejected(tmp_path):
 
 def test_eagle3_checkpoint_shape_mismatch_rejected(tmp_path):
     # hidden_size 故意与目标模型（1024）不一致
-    (tmp_path / "config.json").write_text(json.dumps({
-        "hidden_size": 999,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 8,
-        "head_dim": 128,
-    }))
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "hidden_size": 999,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+        )
+    )
     with pytest.raises(AssertionError, match="hidden_size"):
         Config(MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path))
 
 
 def test_eagle3_checkpoint_matching_shape_accepted(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({
-        "hidden_size": 1024,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 8,
-        "head_dim": 128,
-    }))
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "hidden_size": 1024,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+        )
+    )
     config = Config(MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path))
     assert config.eagle3_model == str(tmp_path)
     for kvcache_dtype in ("int8", "fp8_per_token_head"):
@@ -73,41 +81,60 @@ def test_default_ngram_method_unaffected():
 
 
 def test_eagle3_draft_kv_max_tokens_defaults_to_max_model_len(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({
-        "hidden_size": 1024,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 8,
-        "head_dim": 128,
-    }))
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "hidden_size": 1024,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+        )
+    )
     config = Config(
-        MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path), max_model_len=2048,
+        MODEL,
+        speculative_method="eagle3",
+        eagle3_model=str(tmp_path),
+        max_model_len=2048,
     )
     assert config.eagle3_draft_kv_max_tokens == config.max_model_len
 
 
 def test_eagle3_draft_kv_max_tokens_explicit_value_kept(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({
-        "hidden_size": 1024,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 8,
-        "head_dim": 128,
-    }))
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "hidden_size": 1024,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+        )
+    )
     config = Config(
-        MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path),
+        MODEL,
+        speculative_method="eagle3",
+        eagle3_model=str(tmp_path),
         eagle3_draft_kv_max_tokens=512,
     )
     assert config.eagle3_draft_kv_max_tokens == 512
 
 
 def test_eagle3_draft_kv_max_tokens_zero_rejected(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({
-        "hidden_size": 1024,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 8,
-        "head_dim": 128,
-    }))
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "hidden_size": 1024,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+        )
+    )
     with pytest.raises(AssertionError):
         Config(
-            MODEL, speculative_method="eagle3", eagle3_model=str(tmp_path),
+            MODEL,
+            speculative_method="eagle3",
+            eagle3_model=str(tmp_path),
             eagle3_draft_kv_max_tokens=0,
         )

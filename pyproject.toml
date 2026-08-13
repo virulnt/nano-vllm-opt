@@ -25,8 +25,7 @@ serve = [
     "uvicorn>=0.32",
 ]
 dev = [
-    "black>=23.12",
-    "isort>=5.13",
+    "ruff>=0.11",
     "pytest>=8.0",
     # 服务层测试依赖（TestClient 的传输层是 httpx）
     "fastapi>=0.115",
@@ -53,6 +52,14 @@ build-backend = "setuptools.build_meta"
 where = ["."]
 include = ["myvllm*", "operators*"]
 namespaces = true
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
 
 [tool.pytest.ini_options]
 # --strict-markers：marker 打错字（如 gpuu）直接报错。没有它，拼错的 gpu marker

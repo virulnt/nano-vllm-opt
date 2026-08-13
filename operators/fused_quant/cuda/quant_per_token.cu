@@ -41,23 +41,22 @@ constexpr int kMaxThreads = 256;
 constexpr int kVec = 8;
 
 template <typename scalar_t, bool kVectorized>
-__global__ void per_token_quant_kernel(const scalar_t* __restrict__ x, int8_t* __restrict__ q,
-                                       float* __restrict__ scale, int k, int64_t stride_x,
-                                       int64_t stride_q) {
+__global__ void per_token_quant_kernel(const scalar_t *__restrict__ x, int8_t *__restrict__ q,
+                                       float *__restrict__ scale, int k, int64_t stride_x, int64_t stride_q) {
     __shared__ float scratch[kMaxWarps];
 
     const int64_t row = blockIdx.x;
-    const scalar_t* x_row = x + row * stride_x;
-    int8_t* q_row = q + row * stride_q;
+    const scalar_t *x_row = x + row * stride_x;
+    int8_t *q_row = q + row * stride_q;
 
     // Pass 1：求整行 absmax。累加器是 FP32，BF16 输入下不会丢精度。
     float absmax = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* x_vec = reinterpret_cast<const uint4*>(x_row);
+        const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 packed = x_vec[i];
-            const scalar_t* vals = reinterpret_cast<const scalar_t*>(&packed);
+            const scalar_t *vals = reinterpret_cast<const scalar_t *>(&packed);
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
                 absmax = fmaxf(absmax, fabsf(static_cast<float>(vals[j])));
@@ -79,17 +78,17 @@ __global__ void per_token_quant_kernel(const scalar_t* __restrict__ x, int8_t* _
     const float inv_scale = 1.0f / row_scale;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* x_vec = reinterpret_cast<const uint4*>(x_row);
-        uint2* q_vec = reinterpret_cast<uint2*>(q_row);
+        const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
+        uint2 *q_vec = reinterpret_cast<uint2 *>(q_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 packed = x_vec[i];
-            const scalar_t* vals = reinterpret_cast<const scalar_t*>(&packed);
+            const scalar_t *vals = reinterpret_cast<const scalar_t *>(&packed);
             __align__(8) int8_t out[kVec];
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
                 out[j] = quantize_symmetric(static_cast<float>(vals[j]), inv_scale);
             }
-            q_vec[i] = *reinterpret_cast<const uint2*>(out);
+            q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
@@ -107,18 +106,18 @@ int pick_threads(int64_t work_per_row) {
     return threads;
 }
 
-bool is_aligned(const void* ptr, size_t bytes) {
+bool is_aligned(const void *ptr, size_t bytes) {
     return (reinterpret_cast<uintptr_t>(ptr) % bytes) == 0;
 }
 
-} // namespace
+}  // namespace
 
 /// \brief per-token 动态对称 INT8 量化。
 /// \param x [..., K] FP16/BF16 CUDA tensor，最后一维必须连续。
 /// \return {q, scale}：q 为 int8 且与 x 同形，scale 为 float32、形状 x.shape[:-1]。
 ///
 /// 全零行返回 scale=1.0 与全零 payload。不做任何 host 同步，可被 CUDA graph 捕获。
-std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor& x) {
+std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor &x) {
     const at::cuda::CUDAGuard guard(x.device());
     TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
     TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
@@ -135,25 +134,24 @@ std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor& x) {
 
     if (m > 0) {
         auto stream = at::cuda::getCurrentCUDAStream();
-        AT_DISPATCH_SWITCH(
-            x.scalar_type(), "quant_per_token_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                const scalar_t* x_ptr = x_2d.data_ptr<scalar_t>();
-                int8_t* q_ptr = q.data_ptr<int8_t>();
-                const int64_t stride_x = x_2d.stride(0);
-                const int64_t stride_q = q.stride(0);
-                // 行首地址由 base + row*stride 决定，所以 stride 也要满足对齐。
-                const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) &&
-                                        (stride_q % kVec == 0) && is_aligned(x_ptr, 16) &&
-                                        is_aligned(q_ptr, 8);
-                const int threads = pick_threads(vectorized ? k / kVec : k);
-                if (vectorized) {
-                    per_token_quant_kernel<scalar_t, true><<<static_cast<int>(m), threads, 0, stream>>>(
-                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
-                } else {
-                    per_token_quant_kernel<scalar_t, false><<<static_cast<int>(m), threads, 0, stream>>>(
-                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
-                }
-            }));
+        AT_DISPATCH_SWITCH(x.scalar_type(), "quant_per_token_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                               const scalar_t *x_ptr = x_2d.data_ptr<scalar_t>();
+                               int8_t *q_ptr = q.data_ptr<int8_t>();
+                               const int64_t stride_x = x_2d.stride(0);
+                               const int64_t stride_q = q.stride(0);
+                               // 行首地址由 base + row*stride 决定，所以 stride 也要满足对齐。
+                               const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) &&
+                                                       (stride_q % kVec == 0) && is_aligned(x_ptr, 16) &&
+                                                       is_aligned(q_ptr, 8);
+                               const int threads = pick_threads(vectorized ? k / kVec : k);
+                               if (vectorized) {
+                                   per_token_quant_kernel<scalar_t, true><<<static_cast<int>(m), threads, 0, stream>>>(
+                                       x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
+                               } else {
+                                   per_token_quant_kernel<scalar_t, false><<<static_cast<int>(m), threads, 0, stream>>>(
+                                       x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
+                               }
+                           }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
@@ -161,8 +159,7 @@ std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor& x) {
     return {q.reshape(x.sizes()), scale.reshape(scale_shape)};
 }
 
-} // namespace nano_quant
-
+}  // namespace nano_quant
 
 // operators.fused_quant.cuda 的 PyTorch extension 绑定。
 //
@@ -174,24 +171,24 @@ std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor& x) {
 
 namespace nano_fused_quant {
 
-std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor& x, const at::Tensor& weight, double eps,
-                                               const std::optional<at::Tensor>& residual);
+std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
+                                               const std::optional<at::Tensor> &residual);
 
-std::vector<at::Tensor> silu_and_mul_quantized_cuda(const at::Tensor& x);
+std::vector<at::Tensor> silu_and_mul_quantized_cuda(const at::Tensor &x);
 
-std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor& x, const at::Tensor& weight, double eps,
-                                                   const std::optional<at::Tensor>& residual);
+std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
+                                                   const std::optional<at::Tensor> &residual);
 
-std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor& x);
+std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor &x);
 
-} // namespace nano_fused_quant
+}  // namespace nano_fused_quant
 
 namespace nano_quant {
 
-std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor& x);
-std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor& x);
+std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor &x);
+std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor &x);
 
-} // namespace nano_quant
+}  // namespace nano_quant
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.fused_quant CUDA backend";
@@ -200,8 +197,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rmsnorm_quantized", &nano_fused_quant::rmsnorm_quantized_cuda, py::arg("x"), py::arg("weight"),
           py::arg("eps"), py::arg("residual") = std::nullopt);
     m.def("silu_and_mul_quantized", &nano_fused_quant::silu_and_mul_quantized_cuda, py::arg("x"));
-    m.def("rmsnorm_quantized_fp8", &nano_fused_quant::rmsnorm_quantized_fp8_cuda, py::arg("x"),
-          py::arg("weight"), py::arg("eps"), py::arg("residual") = std::nullopt);
-    m.def("silu_and_mul_quantized_fp8", &nano_fused_quant::silu_and_mul_quantized_fp8_cuda,
-          py::arg("x"));
+    m.def("rmsnorm_quantized_fp8", &nano_fused_quant::rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("weight"),
+          py::arg("eps"), py::arg("residual") = std::nullopt);
+    m.def("silu_and_mul_quantized_fp8", &nano_fused_quant::silu_and_mul_quantized_fp8_cuda, py::arg("x"));
 }

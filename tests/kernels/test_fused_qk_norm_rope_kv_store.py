@@ -43,9 +43,7 @@ def _case(
     k_scales = torch.full(shape[:-1], -2.0, dtype=torch.float32, device="cuda")
     v_scales = torch.full_like(k_scales, 3.0)
     max_position = 4096
-    inv_freq = 1.0 / (
-        1_000_000 ** (torch.arange(0, D, 2, dtype=torch.float32, device="cuda") / D)
-    )
+    inv_freq = 1.0 / (1_000_000 ** (torch.arange(0, D, 2, dtype=torch.float32, device="cuda") / D))
     freqs = torch.outer(torch.arange(max_position, device="cuda").float(), inv_freq)
     cos_sin = torch.cat((freqs.cos(), freqs.sin()), dim=-1).unsqueeze(1)
     return {
@@ -106,9 +104,7 @@ def test_fused_int8_matches_independent_oracle(dtype, tokens):
     torch.testing.assert_close(query, q_expected, rtol=0.0, atol=QK_ATOL[dtype])
     assert torch.equal(case["qkv"][:, Q_SIZE:], original_qkv[:, Q_SIZE:])
 
-    payload_diff = (
-        case["cache"][0].to(torch.int16) - expected_cache[0].to(torch.int16)
-    ).abs()
+    payload_diff = (case["cache"][0].to(torch.int16) - expected_cache[0].to(torch.int16)).abs()
     assert int(payload_diff.max().item()) <= INT8_MAX_LSB
     assert torch.equal(case["cache"][1], expected_cache[1])
     torch.testing.assert_close(case["cache"][2], expected_cache[2], rtol=1e-6, atol=1e-7)
@@ -137,9 +133,7 @@ def test_fused_int8_boundary_inputs_cross_blocks_and_repeat_positions(dtype):
         case["cos_sin"],
         case["positions"],
     )
-    scatter_int8_reference(
-        k_expected, v_raw.view(8, H_KV, D), case["slots"], *expected_cache
-    )
+    scatter_int8_reference(k_expected, v_raw.view(8, H_KV, D), case["slots"], *expected_cache)
 
     query = _run(case)
     torch.cuda.synchronize()
@@ -179,11 +173,7 @@ def test_fused_int8_is_one_launch_and_keeps_padding_sentinels():
     ) as profile:
         _run(case)
     torch.cuda.synchronize()
-    kernels = [
-        event.name
-        for event in profile.events()
-        if event.device_type == torch.autograd.DeviceType.CUDA
-    ]
+    kernels = [event.name for event in profile.events() if event.device_type == torch.autograd.DeviceType.CUDA]
     assert len(kernels) == 1, kernels
 
     padding_slots = torch.arange(8, device="cuda")[case["slots"] == -1]

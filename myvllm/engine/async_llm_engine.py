@@ -136,9 +136,7 @@ class AsyncLLMEngine:
                 safe = full if finish is not None else full.rstrip("�")
                 text_delta = safe[emitted:]
                 emitted = max(emitted, len(safe))
-                yield StreamDelta(
-                    token_ids=delta, text_delta=text_delta, finish_reason=finish
-                )
+                yield StreamDelta(token_ids=delta, text_delta=text_delta, finish_reason=finish)
                 if finish is not None:
                     finished = True
                     return

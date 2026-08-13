@@ -38,47 +38,47 @@ namespace {
 constexpr int kThreads = 256;
 
 template <typename scalar_t, bool kVectorized>
-__global__ void rmsnorm_quant_kernel(const scalar_t* __restrict__ x, const scalar_t* __restrict__ weight,
-                                     const scalar_t* __restrict__ residual, scalar_t* __restrict__ residual_out,
-                                     int8_t* __restrict__ q, float* __restrict__ scale, int k, float eps,
+__global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ weight,
+                                     const scalar_t *__restrict__ residual, scalar_t *__restrict__ residual_out,
+                                     int8_t *__restrict__ q, float *__restrict__ scale, int k, float eps,
                                      int64_t stride_x, int64_t stride_res, int64_t stride_res_out, int64_t stride_q,
                                      bool has_residual) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     // 前 k 个 float 存这一行 residual-add 之后的 FP32 值；归约的 scratch 紧随其后。
-    float* row = reinterpret_cast<float*>(smem_raw);
-    float* scratch = row + k;
+    float *row = reinterpret_cast<float *>(smem_raw);
+    float *scratch = row + k;
     // 向量化路径按 float4 成对读写这块 smem：每组 kVec=8 个元素占 32 字节，即两个 float4，
     // 组起点的字节偏移是 32 的倍数，故 16 字节对齐由 smem_raw 的 __align__(16) 保证。
-    float4* row_vec = reinterpret_cast<float4*>(row);
+    float4 *row_vec = reinterpret_cast<float4 *>(row);
 
     const int m = blockIdx.x;
-    const scalar_t* x_row = x + static_cast<int64_t>(m) * stride_x;
+    const scalar_t *x_row = x + static_cast<int64_t>(m) * stride_x;
 
     // Pass 1：读入 x(+residual)，同时算 sum(x^2) 并把 residual_out 写回全局。
     float sumsq = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* x_vec = reinterpret_cast<const uint4*>(x_row);
+        const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
         // 关掉 residual 时这两个指针是 nullptr，不能参与指针算术；显式取 nullptr 而不是
         // 依赖 host 恰好传了 stride=0。
-        const uint4* res_vec =
-            has_residual ? reinterpret_cast<const uint4*>(residual + static_cast<int64_t>(m) * stride_res) : nullptr;
-        uint4* res_out_vec =
-            has_residual ? reinterpret_cast<uint4*>(residual_out + static_cast<int64_t>(m) * stride_res_out) : nullptr;
+        const uint4 *res_vec =
+            has_residual ? reinterpret_cast<const uint4 *>(residual + static_cast<int64_t>(m) * stride_res) : nullptr;
+        uint4 *res_out_vec =
+            has_residual ? reinterpret_cast<uint4 *>(residual_out + static_cast<int64_t>(m) * stride_res_out) : nullptr;
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 x_packed = x_vec[i];
-            const scalar_t* x_vals = reinterpret_cast<const scalar_t*>(&x_packed);
+            const scalar_t *x_vals = reinterpret_cast<const scalar_t *>(&x_packed);
             float vals[kVec];
             if (has_residual) {
                 const uint4 res_packed = res_vec[i];
-                const scalar_t* res_vals = reinterpret_cast<const scalar_t*>(&res_packed);
+                const scalar_t *res_vals = reinterpret_cast<const scalar_t *>(&res_packed);
                 __align__(16) scalar_t out_vals[kVec];
 #pragma unroll
                 for (int j = 0; j < kVec; ++j) {
                     vals[j] = static_cast<float>(x_vals[j]) + static_cast<float>(res_vals[j]);
                     out_vals[j] = static_cast<scalar_t>(vals[j]);
                 }
-                res_out_vec[i] = *reinterpret_cast<const uint4*>(out_vals);
+                res_out_vec[i] = *reinterpret_cast<const uint4 *>(out_vals);
             } else {
 #pragma unroll
                 for (int j = 0; j < kVec; ++j) {
@@ -113,10 +113,10 @@ __global__ void rmsnorm_quant_kernel(const scalar_t* __restrict__ x, const scala
     float absmax = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        const uint4* w_vec = reinterpret_cast<const uint4*>(weight);
+        const uint4 *w_vec = reinterpret_cast<const uint4 *>(weight);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const uint4 w_packed = w_vec[i];
-            const scalar_t* w_vals = reinterpret_cast<const scalar_t*>(&w_packed);
+            const scalar_t *w_vals = reinterpret_cast<const scalar_t *>(&w_packed);
             const float4 lo = row_vec[2 * i];
             const float4 hi = row_vec[2 * i + 1];
             float vals[kVec] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
@@ -147,10 +147,10 @@ __global__ void rmsnorm_quant_kernel(const scalar_t* __restrict__ x, const scala
 
     // Pass 3：量化。除法只做一次，其余是乘倒数——与 Triton 的 `* (1.0 / scale)` 同口径。
     const float inv_scale = 1.0f / row_scale;
-    int8_t* q_row = q + static_cast<int64_t>(m) * stride_q;
+    int8_t *q_row = q + static_cast<int64_t>(m) * stride_q;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
-        uint2* q_vec = reinterpret_cast<uint2*>(q_row);
+        uint2 *q_vec = reinterpret_cast<uint2 *>(q_row);
         for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
             const float4 lo = row_vec[2 * i];
             const float4 hi = row_vec[2 * i + 1];
@@ -160,7 +160,7 @@ __global__ void rmsnorm_quant_kernel(const scalar_t* __restrict__ x, const scala
             for (int j = 0; j < kVec; ++j) {
                 out[j] = quantize_symmetric(vals[j], inv_scale);
             }
-            q_vec[i] = *reinterpret_cast<const uint2*>(out);
+            q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
@@ -169,10 +169,10 @@ __global__ void rmsnorm_quant_kernel(const scalar_t* __restrict__ x, const scala
     }
 }
 
-} // namespace
+}  // namespace
 
-std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor& x, const at::Tensor& weight, double eps,
-                                               const std::optional<at::Tensor>& residual) {
+std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
+                                               const std::optional<at::Tensor> &residual) {
     const at::cuda::CUDAGuard guard(x.device());
     TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
     TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
@@ -191,7 +191,7 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor& x, const at::Te
     at::Tensor residual_2d;
     const bool has_residual = residual.has_value();
     if (has_residual) {
-        const auto& res = residual.value();
+        const auto &res = residual.value();
         TORCH_CHECK(res.sizes() == x.sizes(), "residual must have the same shape as x");
         TORCH_CHECK(res.scalar_type() == x.scalar_type(), "residual dtype must match x");
         TORCH_CHECK(res.stride(-1) == 1, "residual must have a contiguous last dimension");
@@ -218,11 +218,11 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor& x, const at::Te
         auto stream = at::cuda::getCurrentCUDAStream();
         AT_DISPATCH_SWITCH(
             x.scalar_type(), "rmsnorm_quantized_cuda", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                const scalar_t* x_ptr = x_2d.data_ptr<scalar_t>();
-                const scalar_t* w_ptr = weight.data_ptr<scalar_t>();
-                const scalar_t* res_ptr = has_residual ? residual_2d.data_ptr<scalar_t>() : nullptr;
-                scalar_t* res_out_ptr = has_residual ? residual_out_2d.data_ptr<scalar_t>() : nullptr;
-                int8_t* q_ptr = q.data_ptr<int8_t>();
+                const scalar_t *x_ptr = x_2d.data_ptr<scalar_t>();
+                const scalar_t *w_ptr = weight.data_ptr<scalar_t>();
+                const scalar_t *res_ptr = has_residual ? residual_2d.data_ptr<scalar_t>() : nullptr;
+                scalar_t *res_out_ptr = has_residual ? residual_out_2d.data_ptr<scalar_t>() : nullptr;
+                int8_t *q_ptr = q.data_ptr<int8_t>();
                 const int64_t stride_x = x_2d.stride(0);
                 const int64_t stride_res = has_residual ? residual_2d.stride(0) : 0;
                 const int64_t stride_res_out = has_residual ? residual_out_2d.stride(0) : 0;
@@ -230,25 +230,24 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor& x, const at::Te
                 // 行首地址由 base + row*stride 决定，所以 stride 也要满足对齐。weight 整行
                 // 共用，只需基址对齐。residual 那组仅在启用时参与判断——关掉时这两个指针
                 // 是 nullptr，kernel 里也不会解引用。
-                const bool vectorized =
-                    (k % kVec == 0) && (stride_x % kVec == 0) && (stride_q % kVec == 0) &&
-                    is_aligned(x_ptr, 16) && is_aligned(w_ptr, 16) && is_aligned(q_ptr, 8) &&
-                    (!has_residual || ((stride_res % kVec == 0) && (stride_res_out % kVec == 0) &&
-                                       is_aligned(res_ptr, 16) && is_aligned(res_out_ptr, 16)));
+                const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) && (stride_q % kVec == 0) &&
+                                        is_aligned(x_ptr, 16) && is_aligned(w_ptr, 16) && is_aligned(q_ptr, 8) &&
+                                        (!has_residual || ((stride_res % kVec == 0) && (stride_res_out % kVec == 0) &&
+                                                           is_aligned(res_ptr, 16) && is_aligned(res_out_ptr, 16)));
                 if (vectorized) {
                     auto kernel = rmsnorm_quant_kernel<scalar_t, true>;
                     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         static_cast<int>(smem)));
                     kernel<<<static_cast<int>(m), kThreads, smem, stream>>>(
-                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k,
-                        static_cast<float>(eps), stride_x, stride_res, stride_res_out, stride_q, has_residual);
+                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k, static_cast<float>(eps),
+                        stride_x, stride_res, stride_res_out, stride_q, has_residual);
                 } else {
                     auto kernel = rmsnorm_quant_kernel<scalar_t, false>;
                     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         static_cast<int>(smem)));
                     kernel<<<static_cast<int>(m), kThreads, smem, stream>>>(
-                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k,
-                        static_cast<float>(eps), stride_x, stride_res, stride_res_out, stride_q, has_residual);
+                        x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k, static_cast<float>(eps),
+                        stride_x, stride_res, stride_res_out, stride_q, has_residual);
                 }
             }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -266,4 +265,4 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor& x, const at::Te
     return out;
 }
 
-} // namespace nano_fused_quant
+}  // namespace nano_fused_quant

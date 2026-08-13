@@ -31,6 +31,8 @@
 #include "cutlass/gemm/gemm.h"
 #include "cutlass/gemm/kernel/default_gemm_universal_with_visitor.h"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
+// CUTLASS 3.x 的 2.x EVT 聚合头不是 self-contained：它依赖上述 GEMM 头先声明
+// GemmCoord、NumericConverter 与 FloatRoundStyle，不能按字典序提前。
 #include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -83,96 +85,86 @@ struct Int8GemmEvt {
     static constexpr int kAlignmentC = 128 / cutlass::sizeof_bits<ElementOutput>::value;
     static constexpr int kEpilogueStages = 1;
 
-    using OutputTileThreadMap = cutlass::epilogue::threadblock::OutputTileThreadLayout<
-        ThreadblockShape, WarpShape, ElementOutput, kAlignmentC, kEpilogueStages>;
+    using OutputTileThreadMap =
+        cutlass::epilogue::threadblock::OutputTileThreadLayout<ThreadblockShape, WarpShape, ElementOutput, kAlignmentC,
+                                                               kEpilogueStages>;
 
     using Accum = cutlass::epilogue::threadblock::VisitorAccFetch;
 
     // per-row(M) 激活 scale：ColBroadcast 沿 M 变化、跨 N 广播。
-    using ScaleA = cutlass::epilogue::threadblock::VisitorColBroadcast<
-        OutputTileThreadMap, ElementCompute, cute::Stride<_1, _0, int64_t>>;
+    using ScaleA = cutlass::epilogue::threadblock::VisitorColBroadcast<OutputTileThreadMap, ElementCompute,
+                                                                       cute::Stride<_1, _0, int64_t>>;
     // per-row(N) 权重 scale：RowBroadcast 沿 N 变化、跨 M 广播。
-    using ScaleB = cutlass::epilogue::threadblock::VisitorRowBroadcast<
-        OutputTileThreadMap, ElementCompute, cute::Stride<_0, _1, int64_t>>;
+    using ScaleB = cutlass::epilogue::threadblock::VisitorRowBroadcast<OutputTileThreadMap, ElementCompute,
+                                                                       cute::Stride<_0, _1, int64_t>>;
 
-    using MulA = cutlass::epilogue::threadblock::VisitorCompute<
-        cutlass::multiplies, ElementCompute, ElementCompute,
-        cutlass::FloatRoundStyle::round_to_nearest>;
+    using MulA = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, ElementCompute, ElementCompute,
+                                                                cutlass::FloatRoundStyle::round_to_nearest>;
     using EVTMulA = cutlass::epilogue::threadblock::Sm80EVT<MulA, Accum, ScaleA>;
 
-    using MulB = cutlass::epilogue::threadblock::VisitorCompute<
-        cutlass::multiplies, ElementOutput, ElementCompute,
-        cutlass::FloatRoundStyle::round_to_nearest>;
+    using MulB = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, ElementOutput, ElementCompute,
+                                                                cutlass::FloatRoundStyle::round_to_nearest>;
     using EVTMulB = cutlass::epilogue::threadblock::Sm80EVT<MulB, EVTMulA, ScaleB>;
 
-    using Store = cutlass::epilogue::threadblock::VisitorAuxStore<
-        OutputTileThreadMap, ElementOutput, cutlass::FloatRoundStyle::round_to_nearest,
-        cute::Stride<int64_t, _1, int64_t>>;
+    using Store = cutlass::epilogue::threadblock::VisitorAuxStore<OutputTileThreadMap, ElementOutput,
+                                                                  cutlass::FloatRoundStyle::round_to_nearest,
+                                                                  cute::Stride<int64_t, _1, int64_t>>;
     using EVTD = cutlass::epilogue::threadblock::Sm80EVT<Store, EVTMulB>;
 
     using Kernel = typename cutlass::gemm::kernel::DefaultGemmWithVisitor<
-        ElementA, LayoutA, cutlass::ComplexTransform::kNone, kAlignmentA,
-        ElementB, LayoutB, cutlass::ComplexTransform::kNone, kAlignmentB,
-        ElementOutput, LayoutC, kAlignmentC,
-        ElementAccumulator, ElementCompute,
-        OperatorClass, ArchTag,
-        ThreadblockShape, WarpShape, InstructionShape,
-        EVTD,
-        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
-        kStages,
-        cutlass::arch::OpMultiplyAddSaturate,
+        ElementA, LayoutA, cutlass::ComplexTransform::kNone, kAlignmentA, ElementB, LayoutB,
+        cutlass::ComplexTransform::kNone, kAlignmentB, ElementOutput, LayoutC, kAlignmentC, ElementAccumulator,
+        ElementCompute, OperatorClass, ArchTag, ThreadblockShape, WarpShape, InstructionShape, EVTD,
+        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, kStages, cutlass::arch::OpMultiplyAddSaturate,
         kEpilogueStages>::GemmKernel;
 
     using Op = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 };
 
 template <typename ElementOutput, typename TileShape, typename WarpShape, int kStages>
-void run_int8_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                   const at::Tensor& b_scale, at::Tensor& c, int M, int N, int K,
-                   cudaStream_t stream) {
+void run_int8_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale,
+                   at::Tensor &c, int M, int N, int K, cudaStream_t stream) {
     using G = Int8GemmEvt<ElementOutput, TileShape, WarpShape, kStages>;
     using Op = typename G::Op;
 
     cutlass::gemm::GemmCoord problem_size(M, N, K);
 
-    const float* a_scale_ptr = a_scale.data_ptr<float>();
-    const float* b_scale_ptr = b_scale.data_ptr<float>();
-    auto* c_ptr = reinterpret_cast<ElementOutput*>(c.data_ptr());
+    const float *a_scale_ptr = a_scale.data_ptr<float>();
+    const float *b_scale_ptr = b_scale.data_ptr<float>();
+    auto *c_ptr = reinterpret_cast<ElementOutput *>(c.data_ptr());
 
     typename G::EVTD::Arguments callback_args{
         {
             {
-                {},                                                          // Accum
-                {a_scale_ptr, 0.f, {_1{}, _0{}, int64_t(M)}},                 // ScaleA
-                {},                                                          // MulA
-            },                                                               // EVTMulA
-            {b_scale_ptr, 0.f, {_0{}, _1{}, int64_t(N)}},                    // ScaleB
-            {},                                                              // MulB
-        },                                                                   // EVTMulB
-        {c_ptr, {int64_t(N), _1{}, int64_t(M) * int64_t(N)}},                // Store(D)
+                {},                                            // Accum
+                {a_scale_ptr, 0.f, {_1{}, _0{}, int64_t(M)}},  // ScaleA
+                {},                                            // MulA
+            },                                                 // EVTMulA
+            {b_scale_ptr, 0.f, {_0{}, _1{}, int64_t(N)}},      // ScaleB
+            {},                                                // MulB
+        },                                                     // EVTMulB
+        {c_ptr, {int64_t(N), _1{}, int64_t(M) * int64_t(N)}},  // Store(D)
     };
 
-    typename Op::Arguments arguments(
-        cutlass::gemm::GemmUniversalMode::kGemm, problem_size,
-        /*batch_count=*/1, callback_args,
-        a.data_ptr<int8_t>(), b.data_ptr<int8_t>(),
-        /*ptr_C=*/nullptr, /*ptr_D=*/nullptr,
-        /*batch_stride_A=*/int64_t(M) * K, /*batch_stride_B=*/int64_t(N) * K,
-        /*batch_stride_C=*/0, /*batch_stride_D=*/0,
-        /*stride_a=*/a.stride(0), /*stride_b=*/b.stride(0),
-        /*stride_c=*/0, /*stride_d=*/0);
+    typename Op::Arguments arguments(cutlass::gemm::GemmUniversalMode::kGemm, problem_size,
+                                     /*batch_count=*/1, callback_args, a.data_ptr<int8_t>(), b.data_ptr<int8_t>(),
+                                     /*ptr_C=*/nullptr, /*ptr_D=*/nullptr,
+                                     /*batch_stride_A=*/int64_t(M) * K, /*batch_stride_B=*/int64_t(N) * K,
+                                     /*batch_stride_C=*/0, /*batch_stride_D=*/0,
+                                     /*stride_a=*/a.stride(0), /*stride_b=*/b.stride(0),
+                                     /*stride_c=*/0, /*stride_d=*/0);
 
     Op op;
     TORCH_CHECK(Op::can_implement(arguments) == cutlass::Status::kSuccess,
                 "operators.gemm.cutlass: 该形状不满足 CUTLASS EVT kernel 的对齐/tile 约束"
-                " (M=", M, " N=", N, " K=", K, ")");
+                " (M=",
+                M, " N=", N, " K=", K, ")");
 
     const size_t workspace_bytes = Op::get_workspace_size(arguments);
     at::Tensor workspace;
-    void* workspace_ptr = nullptr;
+    void *workspace_ptr = nullptr;
     if (workspace_bytes > 0) {
-        workspace = at::empty({static_cast<int64_t>(workspace_bytes)},
-                              a.options().dtype(at::kByte));
+        workspace = at::empty({static_cast<int64_t>(workspace_bytes)}, a.options().dtype(at::kByte));
         workspace_ptr = workspace.data_ptr();
     }
 
@@ -217,7 +209,7 @@ void run_int8_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a
 // split-K 不在候选内：Sm80 EVT 同时拒绝 SplitKParallel 与 SplitKSerial
 // （见 cutlass/gemm/kernel/gemm_universal_with_visitor.h 的两条 assert）。
 struct TileEntry {
-    const char* id;
+    const char *id;
     int max_m;  // 含；wide 用 INT_MAX 兜底
 };
 
@@ -227,8 +219,8 @@ constexpr TileEntry kTileTable[] = {
 };
 
 /// \brief 返回 M 在自动分档下选中的 tile id；Python 侧 select_tile 与 kernel 分派同源。
-const char* select_tile_for_m(int m) {
-    for (const auto& entry : kTileTable) {
+const char *select_tile_for_m(int m) {
+    for (const auto &entry : kTileTable) {
         if (m <= entry.max_m) {
             return entry.id;
         }
@@ -238,48 +230,43 @@ const char* select_tile_for_m(int m) {
 
 /// \brief 按 tile id 展开到对应的 run_int8_gemm 模板实例，非法 id 显式报错。
 template <typename ElementOutput>
-void dispatch_tile(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                   const at::Tensor& b_scale, at::Tensor& c, int M, int N, int K,
-                   const std::string& tile, cudaStream_t stream) {
+void dispatch_tile(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale,
+                   at::Tensor &c, int M, int N, int K, const std::string &tile, cudaStream_t stream) {
     using cutlass::gemm::GemmShape;
     if (tile == "m16") {
-        run_int8_gemm<ElementOutput, GemmShape<16, 64, 128>, GemmShape<16, 64, 64>, 5>(
-            a, b, a_scale, b_scale, c, M, N, K, stream);
+        run_int8_gemm<ElementOutput, GemmShape<16, 64, 128>, GemmShape<16, 64, 64>, 5>(a, b, a_scale, b_scale, c, M, N,
+                                                                                       K, stream);
     } else if (tile == "m32") {
-        run_int8_gemm<ElementOutput, GemmShape<32, 64, 128>, GemmShape<32, 64, 64>, 5>(
-            a, b, a_scale, b_scale, c, M, N, K, stream);
+        run_int8_gemm<ElementOutput, GemmShape<32, 64, 128>, GemmShape<32, 64, 64>, 5>(a, b, a_scale, b_scale, c, M, N,
+                                                                                       K, stream);
     } else if (tile == "m64") {
-        run_int8_gemm<ElementOutput, GemmShape<64, 64, 128>, GemmShape<32, 64, 64>, 5>(
-            a, b, a_scale, b_scale, c, M, N, K, stream);
+        run_int8_gemm<ElementOutput, GemmShape<64, 64, 128>, GemmShape<32, 64, 64>, 5>(a, b, a_scale, b_scale, c, M, N,
+                                                                                       K, stream);
     } else if (tile == "wide") {
-        run_int8_gemm<ElementOutput, GemmShape<128, 128, 64>, GemmShape<64, 64, 64>, 3>(
-            a, b, a_scale, b_scale, c, M, N, K, stream);
+        run_int8_gemm<ElementOutput, GemmShape<128, 128, 64>, GemmShape<64, 64, 64>, 3>(a, b, a_scale, b_scale, c, M, N,
+                                                                                        K, stream);
     } else {
         TORCH_CHECK(false, "operators.gemm.cutlass: 未知的 tile id ", tile,
                     "，合法值为 m16/m32/m64/wide 或空串（按 M 自动分档）");
     }
 }
 
-void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,
-                  const at::Tensor& b_scale) {
+void check_inputs(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale, const at::Tensor &b_scale) {
     TORCH_CHECK(a.is_cuda() && b.is_cuda(), "a/b must be on CUDA");
     TORCH_CHECK(a.scalar_type() == at::kChar && b.scalar_type() == at::kChar,
-                "operators.gemm.cutlass expects int8 a/b, got ", a.scalar_type(), "/",
-                b.scalar_type());
+                "operators.gemm.cutlass expects int8 a/b, got ", a.scalar_type(), "/", b.scalar_type());
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "a/b must be 2-D");
     TORCH_CHECK(a.size(1) == b.size(1), "K mismatch: a=", a.sizes(), " b=", b.sizes());
     TORCH_CHECK(a.stride(1) == 1 && b.stride(1) == 1,
                 "a/b must have a contiguous K dimension; call .contiguous() first");
     TORCH_CHECK(a_scale.scalar_type() == at::kFloat && b_scale.scalar_type() == at::kFloat,
                 "a_scale/b_scale must be float32");
-    TORCH_CHECK(a_scale.is_contiguous() && b_scale.is_contiguous(),
-                "a_scale/b_scale must be contiguous");
-    TORCH_CHECK(a_scale.numel() == a.size(0), "a_scale must have M entries, got ",
-                a_scale.numel(), " vs M=", a.size(0));
-    TORCH_CHECK(b_scale.numel() == b.size(0), "b_scale must have N entries, got ",
-                b_scale.numel(), " vs N=", b.size(0));
-    TORCH_CHECK(a_scale.device() == a.device() && b_scale.device() == a.device() &&
-                    b.device() == a.device(),
+    TORCH_CHECK(a_scale.is_contiguous() && b_scale.is_contiguous(), "a_scale/b_scale must be contiguous");
+    TORCH_CHECK(a_scale.numel() == a.size(0), "a_scale must have M entries, got ", a_scale.numel(),
+                " vs M=", a.size(0));
+    TORCH_CHECK(b_scale.numel() == b.size(0), "b_scale must have N entries, got ", b_scale.numel(),
+                " vs N=", b.size(0));
+    TORCH_CHECK(a_scale.device() == a.device() && b_scale.device() == a.device() && b.device() == a.device(),
                 "all inputs must live on the same CUDA device");
     // EVT 用 128-bit 向量化访存，K 非 16 元素对齐时 can_implement 会在 run_int8_gemm
     // 里显式拒绝，这里不重复判断。
@@ -299,9 +286,8 @@ void check_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_
 /// host 侧 M 的确定性函数，capture 期间 M 固定）。K 非 16 字节对齐（int8 下即非 16
 /// 元素对齐）或 M/N/K 过小以至排不满一个 threadblock tile 时，`can_implement` 会失败
 /// 并转成 `TORCH_CHECK` 报错，不做静默 fallback。
-at::Tensor int8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
-                             const at::Tensor& a_scale, const at::Tensor& b_scale,
-                             at::ScalarType out_dtype, const std::string& tile) {
+at::Tensor int8_gemm_cutlass(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale,
+                             const at::Tensor &b_scale, at::ScalarType out_dtype, const std::string &tile) {
     const at::cuda::CUDAGuard guard(a.device());
     check_inputs(a, b, a_scale, b_scale);
     TORCH_CHECK(out_dtype == at::kHalf || out_dtype == at::kBFloat16,
@@ -328,26 +314,22 @@ at::Tensor int8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
 
 }  // namespace nano_gemm_cutlass
 
-
 // operators.gemm.cutlass 的 PyTorch extension 绑定。
 
 #include <torch/extension.h>
 
 namespace nano_gemm_cutlass {
 
-at::Tensor int8_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
-                             const at::Tensor& a_scale, const at::Tensor& b_scale,
-                             at::ScalarType out_dtype, const std::string& tile);
+at::Tensor int8_gemm_cutlass(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scale,
+                             const at::Tensor &b_scale, at::ScalarType out_dtype, const std::string &tile);
 
-const char* select_tile_for_m(int m);
+const char *select_tile_for_m(int m);
 
 }  // namespace nano_gemm_cutlass
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.gemm CUTLASS backend (INT8 W8A8, EVT epilogue)";
-    m.def("int8_gemm", &nano_gemm_cutlass::int8_gemm_cutlass, py::arg("a"), py::arg("b"),
-          py::arg("a_scale"), py::arg("b_scale"), py::arg("out_dtype"),
-          py::arg("tile") = std::string());
-    m.def("select_tile", [](int m) { return std::string(nano_gemm_cutlass::select_tile_for_m(m)); },
-          py::arg("m"));
+    m.def("int8_gemm", &nano_gemm_cutlass::int8_gemm_cutlass, py::arg("a"), py::arg("b"), py::arg("a_scale"),
+          py::arg("b_scale"), py::arg("out_dtype"), py::arg("tile") = std::string());
+    m.def("select_tile", [](int m) { return std::string(nano_gemm_cutlass::select_tile_for_m(m)); }, py::arg("m"));
 }

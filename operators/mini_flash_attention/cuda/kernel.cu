@@ -19,23 +19,22 @@
 #include <tuple>
 
 namespace mfa_prefill_quant {
-at::Tensor paged_prefill_quantized_cuda(
-    const at::Tensor& q, const at::Tensor& kc, const at::Tensor& vc, const at::Tensor& ks,
-    const at::Tensor& vs, const at::Tensor& table, const at::Tensor& cuq, const at::Tensor& cuk,
-    double scale);
+at::Tensor paged_prefill_quantized_cuda(const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc,
+                                        const at::Tensor &ks, const at::Tensor &vs, const at::Tensor &table,
+                                        const at::Tensor &cuq, const at::Tensor &cuk, double scale);
 }  // namespace mfa_prefill_quant
 
 namespace mfa {
 namespace {
 
 #define CHECK_DEVICE(x) TORCH_CHECK((x).is_cuda(), #x " must be on CUDA")
-#define CHECK_SHAPE(x, ...)                                                                                            \
+#define CHECK_SHAPE(x, ...) \
     TORCH_CHECK((x).sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 #define CHECK_LAST_DIM_CONTIG(x) TORCH_CHECK((x).stride(-1) == 1, #x " must have a contiguous last dimension")
 
 // 此入口只支持 FP16/BF16；量化 paged KV 有独立 CUDA 入口。dtype 不匹配必须显式报错，
 // 不能转换后偷走另一条执行路径。
-void check_fp_dtype(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v) {
+void check_fp_dtype(const torch::Tensor &q, const torch::Tensor &k, const torch::Tensor &v) {
     const auto dtype = q.scalar_type();
     TORCH_CHECK(dtype == torch::kFloat16 || dtype == torch::kBFloat16,
                 "operators.mini_flash_attention.cuda only supports fp16/bf16; got ", dtype,
@@ -63,9 +62,9 @@ float resolve_softmax_scale(std::optional<double> softmax_scale, int head_dim) {
     return 1.0f / std::sqrt(static_cast<float>(head_dim));
 }
 
-void init_common(ForwardParams& params, const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
-                 const torch::Tensor& o, int batch, int seqlen_q, int seqlen_k, int heads, int head_dim, int kv_heads,
-                 const int* cu_seqlens_q, const int* cu_seqlens_k, bool is_causal, float softmax_scale) {
+void init_common(ForwardParams &params, const torch::Tensor &q, const torch::Tensor &k, const torch::Tensor &v,
+                 const torch::Tensor &o, int batch, int seqlen_q, int seqlen_k, int heads, int head_dim, int kv_heads,
+                 const int *cu_seqlens_q, const int *cu_seqlens_k, bool is_causal, float softmax_scale) {
     params.is_bf16 = q.scalar_type() == torch::kBFloat16;
 
     params.q_ptr = q.data_ptr();
@@ -93,8 +92,8 @@ void init_common(ForwardParams& params, const torch::Tensor& q, const torch::Ten
         params.v_batch_stride = v.stride(0);
     }
 
-    params.cu_seqlens_q = const_cast<int*>(cu_seqlens_q);
-    params.cu_seqlens_k = const_cast<int*>(cu_seqlens_k);
+    params.cu_seqlens_q = const_cast<int *>(cu_seqlens_q);
+    params.cu_seqlens_k = const_cast<int *>(cu_seqlens_k);
 
     params.batch = batch;
     params.head_dim = head_dim;
@@ -147,14 +146,14 @@ int num_splits_heuristic(int batch_nheads, int num_n_blocks, int max_splits) {
     return max_efficiency_splits;
 }
 
-} // namespace
+}  // namespace
 
 /// \brief 在调用方当前 CUDA stream 上执行 dense FP16/BF16 attention。
 /// \param q [B,Sq,H,D]，k/v [B,Sk,Hkv,D]；均为末维连续的 CUDA tensor。
 /// \param is_causal 是否应用因果 mask；未提供 softmax_scale 时取 1/sqrt(D)。
 /// \return 新分配的 [B,Sq,H,D] tensor；不原地修改输入，可被 CUDA graph 捕获。
 /// \throws dtype、device、rank、shape 或 GQA head 比例不合法时由 TORCH_CHECK 报错。
-at::Tensor flash_attn_func_cuda(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, bool is_causal,
+at::Tensor flash_attn_func_cuda(const torch::Tensor &q, const torch::Tensor &k, const torch::Tensor &v, bool is_causal,
                                 std::optional<double> softmax_scale) {
     const at::cuda::CUDAGuard guard(q.device());
     check_fp_dtype(q, k, v);
@@ -193,11 +192,11 @@ at::Tensor flash_attn_func_cuda(const torch::Tensor& q, const torch::Tensor& k, 
 /// \param cu_seqlens_q/k 是 CUDA int32 [B+1] prefix sum；可选 block_table 是 CUDA int32 [B,max_blocks]。
 /// \return 新分配的 q 同 shape tensor，不修改输入；extension 构建后可被 CUDA graph 捕获。
 /// \throws device、dtype、rank、shape、GQA 比例或 page size 契约不合法时由 TORCH_CHECK 报错。
-at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
-                                       const torch::Tensor& cu_seqlens_q, const torch::Tensor& cu_seqlens_k,
+at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor &q, const torch::Tensor &k, const torch::Tensor &v,
+                                       const torch::Tensor &cu_seqlens_q, const torch::Tensor &cu_seqlens_k,
                                        int64_t max_seqlen_q, int64_t max_seqlen_k, bool is_causal,
                                        std::optional<double> softmax_scale,
-                                       const std::optional<torch::Tensor>& block_table_) {
+                                       const std::optional<torch::Tensor> &block_table_) {
     const at::cuda::CUDAGuard guard(q.device());
     check_fp_dtype(q, k, v);
     CHECK_DEVICE(q);
@@ -230,7 +229,7 @@ at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor& q, const torch::Tens
                 resolve_softmax_scale(softmax_scale, head_dim));
 
     if (block_table_.has_value()) {
-        const auto& block_table = block_table_.value();
+        const auto &block_table = block_table_.value();
         CHECK_DEVICE(block_table);
         TORCH_CHECK(block_table.scalar_type() == torch::kInt32, "block_table must be int32");
         TORCH_CHECK(block_table.dim() == 2, "block_table must be [batch, max_blocks_per_seq]");
@@ -266,9 +265,9 @@ at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor& q, const torch::Tens
 /// \param seqlens_k 与 block_table 选择 cache 寻址模式；不修改 cache 或 metadata。
 /// \return 新分配的 [B,1,H,D] tensor；extension 构建后可被 CUDA graph 捕获。
 /// \throws device、dtype、rank、shape、page size 或 GQA 契约不合法时由 TORCH_CHECK 报错。
-at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Tensor& k_cache,
-                                        const torch::Tensor& v_cache, const std::optional<torch::Tensor>& seqlens_k_,
-                                        const std::optional<torch::Tensor>& block_table_, bool is_causal,
+at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor &q, const torch::Tensor &k_cache,
+                                        const torch::Tensor &v_cache, const std::optional<torch::Tensor> &seqlens_k_,
+                                        const std::optional<torch::Tensor> &block_table_, bool is_causal,
                                         std::optional<double> softmax_scale, int64_t num_splits) {
     const at::cuda::CUDAGuard guard(q.device());
     check_fp_dtype(q, k_cache, v_cache);
@@ -294,7 +293,7 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Ten
     int seqlen_k;
     int page_block_size = 0;
     if (paged_kv) {
-        const auto& block_table = block_table_.value();
+        const auto &block_table = block_table_.value();
         CHECK_DEVICE(block_table);
         TORCH_CHECK(block_table.scalar_type() == torch::kInt32, "block_table must be int32");
         TORCH_CHECK(block_table.dim() == 2, "block_table must be [batch, max_blocks_per_seq]");
@@ -315,11 +314,11 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Ten
     auto out = torch::empty_like(q);
 
     ForwardParams params{};
-    init_common(params, q, k_cache, v_cache, out, batch, seqlen_q, seqlen_k, heads, head_dim, kv_heads, nullptr, nullptr,
-                is_causal, resolve_softmax_scale(softmax_scale, head_dim));
+    init_common(params, q, k_cache, v_cache, out, batch, seqlen_q, seqlen_k, heads, head_dim, kv_heads, nullptr,
+                nullptr, is_causal, resolve_softmax_scale(softmax_scale, head_dim));
 
     if (paged_kv) {
-        const auto& block_table = block_table_.value();
+        const auto &block_table = block_table_.value();
         params.block_table = block_table.data_ptr<int>();
         params.block_table_batch_stride = block_table.stride(0);
         params.page_block_size = page_block_size;
@@ -328,7 +327,7 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor& q, const torch::Ten
     }
 
     if (seqlens_k_.has_value()) {
-        const auto& seqlens_k = seqlens_k_.value();
+        const auto &seqlens_k = seqlens_k_.value();
         CHECK_DEVICE(seqlens_k);
         TORCH_CHECK(seqlens_k.scalar_type() == torch::kInt32, "seqlens_k must be int32");
         TORCH_CHECK(seqlens_k.numel() == batch, "seqlens_k must have batch elements");
@@ -379,11 +378,11 @@ struct DecodeQuantizedShape {
     bool is_fp8;
 };
 
-DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, const torch::Tensor& q,
-                                                          const torch::Tensor& k_cache, const torch::Tensor& v_cache,
-                                                          const torch::Tensor& k_scales, const torch::Tensor& v_scales,
-                                                          const torch::Tensor& block_table,
-                                                          const torch::Tensor& context_lens) {
+DecodeQuantizedShape check_paged_decode_quantized_inputs(const char *op_name, const torch::Tensor &q,
+                                                         const torch::Tensor &k_cache, const torch::Tensor &v_cache,
+                                                         const torch::Tensor &k_scales, const torch::Tensor &v_scales,
+                                                         const torch::Tensor &block_table,
+                                                         const torch::Tensor &context_lens) {
     CHECK_DEVICE(q);
     CHECK_DEVICE(k_cache);
     CHECK_DEVICE(v_cache);
@@ -421,7 +420,7 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, co
     TORCH_CHECK(k_cache.size(3) == head_dim, op_name, ": K/V payload head_dim must match q");
     TORCH_CHECK(num_q_heads % num_kv_heads == 0, op_name, ": num_q_heads must be divisible by num_kv_heads");
 
-    auto expect_scale_shape = [&](const at::Tensor& scales, const char* name) {
+    auto expect_scale_shape = [&](const at::Tensor &scales, const char *name) {
         TORCH_CHECK(scales.scalar_type() == torch::kFloat32, op_name, ": ", name, " must be float32");
         TORCH_CHECK(scales.sizes() == k_cache.sizes().slice(0, 3), op_name, ": ", name,
                     " shape must equal payload.shape[:-1]");
@@ -437,9 +436,8 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, co
     TORCH_CHECK(context_lens.dim() == 1 && context_lens.numel() == batch && context_lens.is_contiguous(), op_name,
                 ": context_lens must be contiguous [batch]");
 
-    return DecodeQuantizedShape{
-        batch, num_q_heads, head_dim, num_kv_heads,
-        payload_dtype == c10::ScalarType::Float8_e4m3fn};
+    return DecodeQuantizedShape{batch, num_q_heads, head_dim, num_kv_heads,
+                                payload_dtype == c10::ScalarType::Float8_e4m3fn};
 }
 
 /// \brief 在调用方当前 CUDA stream 上 decode scale-only INT8/FP8 paged KV。
@@ -447,13 +445,13 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char* op_name, co
 /// \param block_table 是 CUDA int32 [B,max_blocks]，context_lens 是 CUDA int32 [B]，共同选择物理 token。
 /// \return 新分配的 q 同 shape tensor；不修改输入或 cache，可被 CUDA graph 捕获。
 /// \throws device、dtype、layout、冻结 shape 或 block table 契约不合法时由 TORCH_CHECK 报错。
-at::Tensor paged_decode_quantized_cuda(const torch::Tensor& q, const torch::Tensor& k_cache,
-                                       const torch::Tensor& v_cache, const torch::Tensor& k_scales,
-                                       const torch::Tensor& v_scales, const torch::Tensor& block_table,
-                                       const torch::Tensor& context_lens, std::optional<double> softmax_scale) {
+at::Tensor paged_decode_quantized_cuda(const torch::Tensor &q, const torch::Tensor &k_cache,
+                                       const torch::Tensor &v_cache, const torch::Tensor &k_scales,
+                                       const torch::Tensor &v_scales, const torch::Tensor &block_table,
+                                       const torch::Tensor &context_lens, std::optional<double> softmax_scale) {
     const at::cuda::CUDAGuard guard(q.device());
     const auto shape = check_paged_decode_quantized_inputs("paged_decode_quantized", q, k_cache, v_cache, k_scales,
-                                                            v_scales, block_table, context_lens);
+                                                           v_scales, block_table, context_lens);
     const int batch = shape.batch, num_q_heads = shape.num_q_heads, head_dim = shape.head_dim,
               num_kv_heads = shape.num_kv_heads;
 
@@ -508,22 +506,22 @@ at::Tensor paged_decode_quantized_cuda(const torch::Tensor& q, const torch::Tens
 // paged_decode_quantized_splitk.cu 文件头。返回 (partial_out, partial_lse)，
 // 第二阶段用 paged_decode_quantized_merge_cuda 归并。
 std::tuple<at::Tensor, at::Tensor> paged_decode_quantized_splitk_cuda(
-    const torch::Tensor& q, const torch::Tensor& k_cache, const torch::Tensor& v_cache,
-    const torch::Tensor& k_scales, const torch::Tensor& v_scales, const torch::Tensor& block_table,
-    const torch::Tensor& context_lens, int64_t kv_per_split, int64_t num_splits,
-    std::optional<double> softmax_scale) {
+    const torch::Tensor &q, const torch::Tensor &k_cache, const torch::Tensor &v_cache, const torch::Tensor &k_scales,
+    const torch::Tensor &v_scales, const torch::Tensor &block_table, const torch::Tensor &context_lens,
+    int64_t kv_per_split, int64_t num_splits, std::optional<double> softmax_scale) {
     const at::cuda::CUDAGuard guard(q.device());
     const auto shape = check_paged_decode_quantized_inputs("paged_decode_quantized_splitk", q, k_cache, v_cache,
-                                                            k_scales, v_scales, block_table, context_lens);
+                                                           k_scales, v_scales, block_table, context_lens);
     const int batch = shape.batch, num_q_heads = shape.num_q_heads, head_dim = shape.head_dim,
               num_kv_heads = shape.num_kv_heads;
-    TORCH_CHECK(kv_per_split > 0 && kv_per_split % 16 == 0, "paged_decode_quantized_splitk: kv_per_split must be a "
-                "positive multiple of block_size=16, got ", kv_per_split);
+    TORCH_CHECK(kv_per_split > 0 && kv_per_split % 16 == 0,
+                "paged_decode_quantized_splitk: kv_per_split must be a "
+                "positive multiple of block_size=16, got ",
+                kv_per_split);
     TORCH_CHECK(num_splits >= 1, "paged_decode_quantized_splitk: num_splits must be >= 1, got ", num_splits);
 
     auto partial_out = torch::empty({batch, num_splits, num_q_heads, head_dim}, q.options());
-    auto partial_lse =
-        torch::empty({batch, num_splits, num_q_heads}, q.options().dtype(at::kFloat));
+    auto partial_lse = torch::empty({batch, num_splits, num_q_heads}, q.options().dtype(at::kFloat));
 
     mfa_quant::PagedDecodeQuantizedSplitKParams params{};
     params.q_ptr = q.data_ptr();
@@ -575,16 +573,18 @@ std::tuple<at::Tensor, at::Tensor> paged_decode_quantized_splitk_cuda(
 /// \return 新分配的 [B,H,D] tensor，不修改 partial 输入，可被 CUDA graph 捕获。
 /// \throws device、dtype、rank、shape 或 layout 不合法时由 TORCH_CHECK 报错。
 // LSE 归并第二阶段。
-at::Tensor paged_decode_quantized_merge_cuda(const torch::Tensor& partial_out, const torch::Tensor& partial_lse) {
+at::Tensor paged_decode_quantized_merge_cuda(const torch::Tensor &partial_out, const torch::Tensor &partial_lse) {
     const at::cuda::CUDAGuard guard(partial_out.device());
     CHECK_DEVICE(partial_out);
     CHECK_DEVICE(partial_lse);
     TORCH_CHECK(partial_out.scalar_type() == torch::kFloat16 || partial_out.scalar_type() == torch::kBFloat16,
                 "paged_decode_quantized_merge: partial_out must be fp16/bf16");
-    TORCH_CHECK(partial_out.dim() == 4, "paged_decode_quantized_merge: partial_out must be [batch, splits, "
+    TORCH_CHECK(partial_out.dim() == 4,
+                "paged_decode_quantized_merge: partial_out must be [batch, splits, "
                 "num_q_heads, head_dim]");
     TORCH_CHECK(partial_out.is_contiguous(), "paged_decode_quantized_merge: partial_out must be contiguous");
-    TORCH_CHECK(partial_lse.scalar_type() == torch::kFloat32, "paged_decode_quantized_merge: partial_lse must be "
+    TORCH_CHECK(partial_lse.scalar_type() == torch::kFloat32,
+                "paged_decode_quantized_merge: partial_lse must be "
                 "float32");
     const int batch = partial_out.size(0);
     const int num_splits = partial_out.size(1);
@@ -619,7 +619,7 @@ at::Tensor paged_decode_quantized_merge_cuda(const torch::Tensor& partial_out, c
     return out;
 }
 
-} // namespace mfa
+}  // namespace mfa
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.mini_flash_attention CUDA/CuTe backend";
@@ -627,22 +627,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt);
     m.def("flash_attn_varlen_func", &mfa::flash_attn_varlen_func_cuda, py::arg("q"), py::arg("k"), py::arg("v"),
           py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("max_seqlen_q"), py::arg("max_seqlen_k"),
-          py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt,
-          py::arg("block_table") = std::nullopt);
+          py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt, py::arg("block_table") = std::nullopt);
     m.def("flash_attn_with_kvcache", &mfa::flash_attn_with_kvcache_cuda, py::arg("q"), py::arg("k_cache"),
           py::arg("v_cache"), py::arg("seqlens_k") = std::nullopt, py::arg("block_table") = std::nullopt,
           py::arg("is_causal") = false, py::arg("softmax_scale") = std::nullopt, py::arg("num_splits") = 0);
-    m.def("paged_prefill_quantized", &mfa_prefill_quant::paged_prefill_quantized_cuda, py::arg("q"),
-          py::arg("k_cache"), py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"),
-          py::arg("block_table"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"),
-          py::arg("softmax_scale"));
+    m.def("paged_prefill_quantized", &mfa_prefill_quant::paged_prefill_quantized_cuda, py::arg("q"), py::arg("k_cache"),
+          py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"), py::arg("cu_seqlens_q"),
+          py::arg("cu_seqlens_k"), py::arg("softmax_scale"));
     m.def("paged_decode_quantized", &mfa::paged_decode_quantized_cuda, py::arg("q"), py::arg("k_cache"),
-          py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"),
-          py::arg("context_lens"), py::arg("softmax_scale") = std::nullopt);
-    m.def("paged_decode_quantized_splitk", &mfa::paged_decode_quantized_splitk_cuda, py::arg("q"), py::arg("k_cache"),
-          py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"),
-          py::arg("context_lens"), py::arg("kv_per_split"), py::arg("num_splits"),
+          py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"), py::arg("context_lens"),
           py::arg("softmax_scale") = std::nullopt);
+    m.def("paged_decode_quantized_splitk", &mfa::paged_decode_quantized_splitk_cuda, py::arg("q"), py::arg("k_cache"),
+          py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"), py::arg("block_table"), py::arg("context_lens"),
+          py::arg("kv_per_split"), py::arg("num_splits"), py::arg("softmax_scale") = std::nullopt);
     m.def("paged_decode_quantized_merge", &mfa::paged_decode_quantized_merge_cuda, py::arg("partial_out"),
           py::arg("partial_lse"));
 }

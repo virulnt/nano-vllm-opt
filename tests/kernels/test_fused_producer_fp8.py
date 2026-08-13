@@ -64,9 +64,7 @@ def _assert_matches_oracle(
     if not finite_mask.any():
         return
     steps = grid_steps(q_f32[finite_mask], ref_f32[finite_mask])
-    assert int(steps.max()) <= MAX_GRID_STEPS, (
-        f"FP8 网格步数差 {int(steps.max())} 超过容差 {MAX_GRID_STEPS}"
-    )
+    assert int(steps.max()) <= MAX_GRID_STEPS, f"FP8 网格步数差 {int(steps.max())} 超过容差 {MAX_GRID_STEPS}"
 
     scale_bc = scale.unsqueeze(-1).expand_as(q_f32)
     scale_ref_bc = scale_ref.unsqueeze(-1).expand_as(ref_f32)
@@ -92,11 +90,7 @@ def test_rmsnorm_matches_oracle_across_shapes_and_dtypes(dtype, m, k, has_residu
     torch.manual_seed(0)
     x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
     w = (torch.randn(k, device="cuda", dtype=torch.float32) * 0.5 + 1.0).to(dtype)
-    residual = (
-        (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
-        if has_residual
-        else None
-    )
+    residual = (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype) if has_residual else None
 
     got = rmsnorm_quantized_fp8(x, w, 1e-6, residual)
     ref = rmsnorm_quantized_fp8_ref(x, w, 1e-6, residual)
@@ -348,11 +342,7 @@ def test_cuda_rmsnorm_matches_oracle_across_shapes_and_dtypes(dtype, m, k, has_r
     torch.manual_seed(0)
     x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
     w = (torch.randn(k, device="cuda", dtype=torch.float32) * 0.5 + 1.0).to(dtype)
-    residual = (
-        (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype)
-        if has_residual
-        else None
-    )
+    residual = (torch.randn(m, k, device="cuda", dtype=torch.float32) * 2.0).to(dtype) if has_residual else None
 
     out = rms_fn(x, w, 1e-6, residual)
     ref = rmsnorm_quantized_fp8_ref(x, w, 1e-6, residual)
@@ -364,9 +354,7 @@ def test_cuda_rmsnorm_matches_oracle_across_shapes_and_dtypes(dtype, m, k, has_r
     # signal 用 oracle 的反量化值，与 Triton 用例同口径：SQNR 衡量的是量化损失，
     # 参照必须是量化前的 y，而不是 kernel 的原始输入 x——给了 residual 时 y 来自
     # (x + residual)，拿 x 当参照会得到无意义的低 SQNR。
-    _assert_matches_oracle(
-        out[0], out[1], ref[0], ref[1], ref[0].float() * ref[1].unsqueeze(-1)
-    )
+    _assert_matches_oracle(out[0], out[1], ref[0], ref[1], ref[0].float() * ref[1].unsqueeze(-1))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -379,9 +367,7 @@ def test_cuda_silu_matches_oracle_across_shapes_and_dtypes(dtype, m, k):
     q, scale = silu_fn(x)
     q_ref, scale_ref = silu_and_mul_quantized_fp8_ref(x)
     # 同上：signal 取 oracle 的反量化值，而不是 x 的 gate 段。
-    _assert_matches_oracle(
-        q, scale, q_ref, scale_ref, q_ref.float() * scale_ref.unsqueeze(-1)
-    )
+    _assert_matches_oracle(q, scale, q_ref, scale_ref, q_ref.float() * scale_ref.unsqueeze(-1))
 
 
 def test_cuda_rmsnorm_zero_output_row_scale_is_one():
@@ -460,14 +446,20 @@ def test_layer_fp8_producer_backend_is_captured_at_construction(dtype):
         q_norm, s_norm = norm.forward_quantized(x)
         ref_norm = rmsnorm_quantized_fp8_ref(x, norm.weight, 1e-6)
         _assert_matches_oracle(
-            q_norm, s_norm, ref_norm[0], ref_norm[1],
+            q_norm,
+            s_norm,
+            ref_norm[0],
+            ref_norm[1],
             ref_norm[0].float() * ref_norm[1].unsqueeze(-1),
         )
 
         q_silu, s_silu = activation.forward_quantized(gate_up)
         ref_silu = silu_and_mul_quantized_fp8_ref(gate_up)
         _assert_matches_oracle(
-            q_silu, s_silu, ref_silu[0], ref_silu[1],
+            q_silu,
+            s_silu,
+            ref_silu[0],
+            ref_silu[1],
             ref_silu[0].float() * ref_silu[1].unsqueeze(-1),
         )
     finally:
@@ -486,9 +478,7 @@ def test_fp8_quant_per_token_entry_dispatches_on_backend():
         assert quant_module.get_fp8_quant_backend() == "cuda"
         q, scale = quant_module.fp8_quant_per_token(x)
         q_ref, scale_ref = quantize_per_token_fp8_ref(x)
-        _assert_matches_oracle(
-            q, scale, q_ref, scale_ref, q_ref.float() * scale_ref.unsqueeze(-1)
-        )
+        _assert_matches_oracle(q, scale, q_ref, scale_ref, q_ref.float() * scale_ref.unsqueeze(-1))
         with pytest.raises(ValueError, match="必须是"):
             quant_module.set_fp8_quant_backend("cutlass")
     finally:
