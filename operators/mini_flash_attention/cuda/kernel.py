@@ -1,18 +1,5 @@
-"""native CUDA/CuTe FlashAttention backend 的加载与 Python 包装。
-
-数学核心迁自 mini-flash-attention（见 ``kernel.cu`` 顶部的来源说明），本模块只
-负责三件事：定位 CUTLASS、按需编译 extension、把 Python 侧的参数契约固定下来。
-
-设计约束：
-
-* **import 不编译。** ``operators.mini_flash_attention.cuda`` 的 ``__init__`` 只做符号导出，
-  extension 在第一次真正调用 kernel 时才构建。CPU-only 环境和 CI 收集测试都不会因此触发
-  nvcc。要提前构建请显式跑 ``build.sh``。
-* **不静默 fallback。** 缺 CUTLASS、缺 CUDA、dtype/page size 不支持时一律抛异常，
-  绝不改走 Triton 或 PyTorch 路径——那会让 backend 对照实验失去意义。
-* **不硬编码绝对路径。** CUTLASS 按 ``CUTLASS_DIR`` 环境变量、仓库自带的
-  ``third_party/cutlass`` submodule 顺序查找。
-"""
+"""原生 CUDA/CuTe FlashAttention backend 的惰性 extension 加载和 Python 参数包装。
+CUTLASS、CUDA、dtype 或 page size 不可用时显式报错，不回退到 Triton 或 PyTorch。"""
 
 from __future__ import annotations
 

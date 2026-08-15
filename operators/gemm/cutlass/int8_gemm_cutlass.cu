@@ -1,31 +1,7 @@
-// W8A8 INT8 GEMM 的 CUTLASS backend：tensor core (IMMA) mma + epilogue visitor tree (EVT)
-// 融合两侧反量化。与 operators/gemm/cuda（手写 dp4a blocktiling）是同一数学契约的平级
-// 对照，不是彼此的优化版本。
-//
-// 数据契约与 operators/gemm/pytorch/baseline.py 的 oracle 同口径：
-//
-//   C[m][n] = (sum_k A[m][k] * B[n][k]) * a_scale[m] * b_scale[n]
-//
-//   A: [M, K] int8，行主序，K 维连续
-//   B: [N, K] int8，行主序，K 维连续（nn.Linear 权重布局）
-//   C: [M, N] fp16/bf16，行主序
-//
-// B 的 [N, K] 行主序存储与「K x N 列主序」逐字节等价（offset(n,k) = n*K + k =
-// offset(k,n)），所以喂给 CUTLASS 的 LayoutB 直接是 ColumnMajor，不需要任何转置或
-// 预重排——这与 cuda/ backend "隐式转置"的动机一致，只是这里由 CUTLASS 的 GEMM 类型系统
-// 表达，不是手写指针算术。
-//
-// Epilogue 用 CUTLASS 2.x 的 EVT（Sm80EVT，epilogue/threadblock/fusion/visitors.hpp）
-// 搭出 (Accum * a_scale) * b_scale -> 输出 dtype 的两级 VisitorCompute 链，int32 累加
-// 结果与两个中间乘积都留在寄存器里，只有最终结果落一次 HBM。VisitorColBroadcast 按
-// row_idx 索引（值沿 M 变化、跨 N 广播），对应 per-token 的 a_scale；
-// VisitorRowBroadcast 按 column_idx 索引（值沿 N 变化、跨 M 广播），对应 per-channel
-// 的 b_scale——命名与直觉相反，来自 CUTLASS 自身的 Row/Col 语义（读 visitor_load.hpp
-// 的 visit() 实现可交叉验证）。
-//
-// Operator 固定 arch::OpMultiplyAddSaturate：这是 CUTLASS 2.x 对 s8xs8->s32 tensor op
-// 的规范选择（见 default_gemm_configuration.h 里 Sm75/Sm80 的 int8 特化），与"数值
-// 是否饱和"无关，只是 CUTLASS 用来挑选对应 s8 mma 指令变体的 tag。
+// W8A8 INT8 GEMM 的 CUTLASS IMMA backend，EVT 融合逐行/逐列反量化。
+// 复用 CUTLASS 2.x GEMM 与 visitor tree；手写 dp4a 和 CuTe backend 是独立实现。
+// A[M,K] 与 B[N,K] 的 K 连续存储分别映射 RowMajor/ColumnMajor，int32 累加后由 EVT 写出。
+// 非 CUDA int8、非法 layout/scale/输出 dtype 或 CUTLASS 初始化失败均显式报错。
 
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/gemm.h"

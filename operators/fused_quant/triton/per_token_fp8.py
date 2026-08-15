@@ -1,31 +1,6 @@
-"""动态 per-token FP8 E4M3 激活量化（单 Triton kernel）。
+"""单 Triton kernel 对最后一维执行动态 per-token FP8 E4M3 量化，每个 program 产出一行 payload 与 FP32 scale。
 
-两遍分块归约（K 最大到 9728，一次展开会造成寄存器 spill）：第一遍求整行
-absmax，第二遍乘 scale 倒数而不是除法，全零行 scale 取 1.0。量化网格是
-FP8 E4M3 的浮点网格 [-448,448]，舍入由 `.to(tl.float8e4nv)` 原生完成，
-不需要 `rint`。
-
-FP8 E4M3（``torch.float8_e4m3fn``）契约（实测钉死，不是假设）：
-``torch.finfo(torch.float8_e4m3fn).max == 448.0``，往上没有 inf 编码——
-标量探针实测：将 464.0 转 FP8 仍落在 448（正确饱和），但 468.0 起变成 NaN
-（cast 本身不做饱和，只在网格内舍入，超出网格上界的值会变成 NaN）。这就是为什么
-第二遍必须在 cast 前显式 `tl.clamp` 到 [-448, 448]，不能依赖 cast 自己饱和。
-
-NaN/Inf 入参策略（同样是实测钉死，不是随意选择）：
-
-* ``tl.max`` 归约会**跳过** NaN（等价 nanmax），而 ``tl.clamp(nan, lo, hi)`` 会把
-  NaN 错误折成下界 ``lo``——这两条合起来意味着"什么都不做"会让一行里的单个 NaN
-  静默污染成一个具体的负数，且不影响该行 scale。本 kernel 选择的策略是：
-  单个 NaN 元素只污染它自己（输出仍是 NaN，FP8 原生支持 NaN 编码），不污染同行其它
-  元素的 scale——这靠 `tl.max` 天然忽略 NaN 免费获得，但第二遍必须显式用
-  `vals != vals` 探测并绕过那个会把 NaN 错误折成 -448 的 `tl.clamp`。
-* Inf 元素：`tl.max` 会正确把 Inf 传播为该行 absmax，于是 scale 变成 Inf，
-  `inv_scale = 1/scale = 0`；但 Inf 元素自己乘 0 是 IEEE `inf*0=NaN`，产生一个
-  与"NaN 输入"无法区分的假 NaN。本 kernel 显式识别 ±Inf 输入并直接饱和到
-  ±448（这是这类输入在 FP8 网格里唯一合理的值——FP8 E4M3 本身不能表示 Inf），
-  而不是任由乘法产生的伪 NaN 泄漏出去。
-
-两条策略都用一次额外的按位比较换取，K 已经在寄存器里，代价可忽略。
+两遍分块先归约 absmax 再量化，cast 前显式限制到 [-448, 448]；scale 忽略 NaN，NaN 保留、±Inf 饱和且零行 scale 为 1.0。
 """
 
 import torch

@@ -1,11 +1,4 @@
-"""`KVQuantMode` 与 `kvcache_dtype` 命名兼容层（纯 CPU）。
-
-对应 `.superpowers/specs/2026-08-18-kv-quant-contract-refactor-design.md` §3.1/§3.2
-的 Commit 1 验收：正式名改成 `int8_per_token_head`，`"int8"` 作为输入别名保留，且
-**两种拼写的行为逐位相同**——旧调用方仍可能传入这个别名。
-
-本文件不覆盖量化数学：Commit 1 明确不改任何数学。
-"""
+"""`KVQuantMode` 与 `kvcache_dtype` 的命名兼容层测试。`"int8"` 保留为 `int8_per_token_head` 的输入别名，二者行为必须一致。"""
 
 import sys
 from pathlib import Path

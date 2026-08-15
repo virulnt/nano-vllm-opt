@@ -1,17 +1,4 @@
-"""Benchmark 公共协议：run manifest、结构化结果落盘与数据指纹。
-
-一条规则：任何一份正式 benchmark 数字都必须能回答"在哪个 revision、哪块卡、哪个 seed、
-哪份数据、用什么命令跑出来的"。答不上来的运行不允许被标记为正式结果（`is_official`
-为 False），只能当探索性数字看。
-
-分工：规范化 JSON / 原子写 / 哈希这些原语只在 `myvllm.quant.artifact` 里实现一份，
-本模块只做 benchmark 侧的组装。JSONL/CSV 是结果事实源，Markdown 一律由脚本从中生成。
-
-多进程写文件的约定由本模块定义：子进程只往 stdout 打一行带固定前缀的 JSON，父进程
-收齐后一次性原子写完整 JSONL。不实现跨进程"原子 append"——多写者同时 append 无法
-保证行不交错，而 benchmark 每格都要单起子进程（引擎用全局进程组与固定 shm 名，
-一个进程只能建一个 LLM）。
-"""
+"""Benchmark 的 manifest、结构化结果与数据指纹协议，正式结果必须可追溯 revision、硬件、seed、数据和命令。子进程只向 stdout 输出带前缀的 JSON，由父进程汇总后原子写入，避免多写者交错且隔离引擎全局状态。"""
 
 import json
 import os

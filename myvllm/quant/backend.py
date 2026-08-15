@@ -1,12 +1,6 @@
-"""``ExecutionPlan`` -> 可调用 GEMM 后端的解析层。
+"""将 ``ExecutionPlan`` 解析为统一 GEMM 调用约定的可调用后端。
 
-``scheme.py`` 只判断"这份产物对应哪个执行方案"，纯语义、不碰 kernel；本模块负责
-"这个执行方案该调哪个 ``operators`` 实现"，两层解耦后换算子实现不用碰 scheme.py，
-scheme.py 新增匹配规则也不用碰这里的后端选择细节。
-
-返回的 callable 统一是 ``(a_q, b_q, a_scale, b_scale, out_dtype) -> Tensor`` 签名，
-与 ``operators.gemm.triton.int8_gemm`` 对齐，供 ``linear.py`` 的 ``_forward_w8a8``
-不区分方案地调用。
+方案语义只由 ``scheme.py`` 判断；显式选中的后端不可用或形状不受支持时必须报错，不得回退。
 """
 
 from __future__ import annotations
@@ -174,11 +168,9 @@ def _probe_cache_path() -> Path:
 def _probe_signature() -> dict:
     """决定一条缓存记录能否被当前进程复用的完整签名。
 
-    GPU capability、PyTorch/Triton 版本与 `FP8_AUTO_PROBE_VERSION`（覆盖 M 点集与测量方法）
-    一起编码，
-    `_AUTO_PROBE_M_POINTS` 本身一起编码，双重保证——签名和点集任一变化都会让
-    旧记录在比对时不匹配，自然退化成 cache miss 重新测量，而不是用不匹配的
-    M 分区去消费陈旧 decisions。
+    GPU capability、PyTorch/Triton 版本、`FP8_AUTO_PROBE_VERSION` 与
+    `_AUTO_PROBE_M_POINTS` 一并编码：任一变化都会让旧记录在比对时不匹配，自然退化成
+    cache miss 重新测量，而不是用不匹配的 M 分区去消费陈旧 decisions。
     """
     import triton
 
@@ -354,8 +346,6 @@ def _auto_probe_backend(n: int, k: int, output_dtype: torch.dtype) -> Callable[.
     with _auto_probe_lock:
         decisions = _auto_probe_cache.get(key)
         if decisions is None:
-            # 进程内缓存未命中：先查跨进程磁盘缓存，只有磁盘也未命中
-            # 才真正重新测量并把结果落盘，避免每次进程启动都重新支付测量成本。
             decisions = _load_cached_decisions(n, k, output_dtype)
             if decisions is not None:
                 logger.info(

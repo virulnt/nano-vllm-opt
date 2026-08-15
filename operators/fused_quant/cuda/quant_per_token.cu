@@ -1,27 +1,7 @@
-// per-token 动态对称 INT8 激活量化（native CUDA）。
-//
-// 线程映射：一个 block 处理一行（一个 token），block 内线程 grid-stride 扫整行 K。
-//   grid = M（展平后的 token 数），blockDim 由 host 侧按 K 选，恒为 32 的倍数。
-//
-// 布局假设：x 是 [M, K] FP16/BF16，K 维连续（stride(-1)==1），行间 stride 由 stride_x
-//   给出；q 是 [M, K] int8，同样 K 维连续；scale 是 [M] float32。三者都在 CUDA 上。
-//
-// 访存策略：两遍读 x，不缓存 y。
-//   第一遍求整行 absmax，第二遍量化写回。K 最大到 9728（Qwen3-4B 的 down_proj 输入），
-//   把整行缓存进 shared memory 要 19KB 且没有收益——这里不像 fused_quant 那样有
-//   producer 计算要复用，x 本来就在 HBM 里，第二遍读基本命中 L2。
-//   对齐允许时走 16 字节向量化路径（一次 8 个 16-bit 元素），否则退回标量循环；
-//   这不是 fallback 而是同语义的两条访存路径，数值结果逐位相同。
-//
-// 同步不变式：block_reduce_max 内的 __syncthreads 要求整个 block 无分支到达；
-//   本 kernel 的两个循环都用 grid-stride 且不提前 return，尾部元素靠中性初值 0 处理，
-//   所以这个前提成立。
-//
-// 非整除边界：K 不是 blockDim 整数倍由 grid-stride 循环自然处理；K 不是 8 的倍数或
-//   指针未对齐时整行走标量路径，不做「向量主体 + 标量尾巴」的混合切分——那样会让
-//   两条路径的求和顺序不同，absmax 是 max 归约虽不受影响，但混合切分的收益也接近零。
-//
-// 数值口径：见 per_token_reduce.cuh 顶部；oracle 是 operators/fused_quant/pytorch/per_token.py。
+// 原生 CUDA 的 per-token 对称 INT8 激活量化。
+// 复用 per_token_reduce.cuh 的量化口径，不复用 producer-fused 的 shared-memory 数据流。
+// 一个 block 的 grid-stride 线程处理一行 [M, K]，对齐时整体使用向量化布局。
+// 非 CUDA FP16/BF16、非连续末维或低秩输入由入口显式拒绝。
 
 #include "per_token_reduce.cuh"
 

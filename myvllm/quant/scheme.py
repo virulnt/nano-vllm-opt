@@ -1,11 +1,6 @@
-"""W8A8 量化方案的纯语义层：``QuantScheme`` 数据类与执行方案匹配器。
+"""提供 ``QuantScheme`` 数据类及由 ``config_groups`` 匹配 W8A8 执行方案的纯语义层。
 
-只回答"这份 ``config_groups`` 语义对应哪个已支持的执行方案"，不涉及张量、kernel 或任何
-具体后端实现——那些是 ``backend.py`` 与 ``operators/`` 的职责。**不得 import 任何
-``operators`` 下的符号**，这是保证"方案匹配"与"后端执行"两层正交、可独立单测的边界。
-
-设计前提：``format``（``int-quantized`` / ``float-quantized``）只描述产物**怎么编码**，
-量化语义完全由 ``config_groups`` 决定；两者正交，不允许按 ``format`` 反推方案。
+不得导入 ``operators``；``format`` 只描述存储编码，不能用于推断量化语义或执行方案。
 """
 
 from __future__ import annotations

@@ -1,9 +1,4 @@
-"""块管理器驱逐执行器单测（阶段四 T2，纯 CPU）。
-
-覆盖 spec `2026-07-25-stage4-paged-eviction-int8-design.md` 3.3/3.5 与
-第五节 T2 判据：共享块解引用不回收、独占块回收、eviction_dirty 后
-hash_blocks 整体跳过、回收数与驱逐数分列。
-"""
+"""块管理器驱逐执行器的 CPU 测试，覆盖共享块解引用、独占块回收和 dirty 哈希跳过。回收数与驱逐数分列以守住共享块生命周期。"""
 
 import sys
 from pathlib import Path

@@ -1,11 +1,5 @@
-"""融合对称 INT8 paged decode attention，含显式 split-K 路由与 scale folding。
-
-payload 是 signed int8，缩放页是每个 (token, kv_head) 一个 float32，没有零点。
-per-token 缩放对 head_dim 是标量，所以这里把它**折叠到点积之后**而不是逐元素乘进
-K/V tile：BM=1、BN=16、D=128 下，K 侧从 BN×D 次乘降到 BN 次乘。
-折叠省掉的是乘法，**省不掉** int8→fp32 的逐元素类型转换。
-prefill 侧 BM=128，折叠与逐元素反量化打平，因此不折叠。
-"""
+"""带显式 split-K 路由的 scale-only INT8 paged decode attention。
+每个 ``(token, kv_head)`` 的无零点 FP32 scale 在 QK 点积后折叠，INT8 payload 仍逐元素转换为 FP32。"""
 
 import torch
 import triton
@@ -19,6 +13,8 @@ DECODE_NUM_WARPS = 4
 
 from operators.mini_flash_attention.quantized_decode import (
     MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
+)
+from operators.mini_flash_attention.quantized_decode import (
     auto_quantized_decode_num_splits,
 )
 

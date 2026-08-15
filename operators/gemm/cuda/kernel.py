@@ -1,10 +1,6 @@
-"""native CUDA INT8 GEMM backend 的加载与包装。
+"""原生 CUDA INT8 GEMM backend 的加载与包装，kernel 使用 2D block tiling 和 dp4a 内积。
 
-与 `operators.fused_quant.cuda` 同一套约束：import 不编译、
-缺 CUDA 显式报错、不静默 fallback 到 Triton、走当前 CUDA stream。
-
-kernel 是 2D blocktiling + dp4a 向量化内积（`kernels/dp4a_blocktiling.cuh`），
-block tile 形状由 C++ 侧按 M 选定，对调用方不可见。
+导入不构建 extension；CUDA 不可用时显式报错、不回退到 Triton，并使用当前 CUDA stream。
 """
 
 from __future__ import annotations

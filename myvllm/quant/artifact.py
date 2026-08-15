@@ -1,18 +1,6 @@
-"""W8A8 量化产物的 schema、校验与规范化 JSON 写入。
+"""定义 W8A8 量化产物 schema、校验和规范化 JSON 写入，且只依赖标准库。
 
-只依赖标准库：不 import torch、不 import safetensors、不碰 CUDA。量化产物的协议层
-必须能在没有显卡的机器上被完整验证，也必须能在 loader/导出脚本之外被独立复用。
-
-设计取舍：
-
-* v0.1 的每个枚举字段只有唯一合法取值。宁可拒绝也不猜测：未知取值、未知字段、
-  未知 format_version 一律 fail-fast，异常里带上期望值与实际值。
-* 权重 scale 是 fp16、激活 scale 是 fp32，两者用两个字段分别声明。合成一个含糊的
-  `scale_dtype` 会让"改了 A scale 精度"这类变更在产物里无迹可寻。
-* `artifact_manifest.json` 不把自己写进 `files`：那会构成自引用哈希，永远算不出稳定值。
-
-版本号语义：`MAJOR.MINOR.PATCH`。MAJOR 不同 = 不兼容；MINOR 更高 = 存在本 loader
-不认识的新能力（例如后续可能加入的 rotation），同样必须拒绝而不是忽略。
+未知字段、取值或不兼容版本必须 fail-fast；权重 FP16 scale 与激活 FP32 scale 分别声明，manifest 不得包含自身以避免自引用哈希。
 """
 
 import hashlib

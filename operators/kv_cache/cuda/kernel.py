@@ -1,11 +1,5 @@
-"""native CUDA FP16/BF16 scatter、INT8/FP8 KV store backend 的加载与包装。
-
-import 不编译 extension；缺 CUDA 或编译失败直接报错，不回落到 Triton。``store_fp16``
-写入原精度分页 payload，并在显式提供 sidecar 时统计驱逐分数；``store_int8`` 与 ``store_fp8`` 分别写入 scale-only 对称
-INT8 和 E4M3FN KV；``fused_qk_norm_rope_quant_store`` 只接受冻结的 Qwen3 decode
-工作点。量化 kernel 都将非有限 K/V 向量收敛为
-``scale=1, payload=0``，wrapper 不做 launch 前主机同步，因此可 CUDA graph capture。
-"""
+"""原生 CUDA FP16/BF16 scatter 与 scale-only INT8/FP8 分页 KV store 的惰性加载和 Python 包装。
+缺 CUDA 或构建失败显式报错而不回退；量化写入将非有限向量编码为 ``scale=1, payload=0``，且不在 launch 前同步。"""
 
 from __future__ import annotations
 

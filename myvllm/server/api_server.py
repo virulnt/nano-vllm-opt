@@ -123,7 +123,7 @@ def create_app(engine, served_model: str) -> FastAPI:
             "total_tokens": num_prompt_tokens + num_completion_tokens,
         }
 
-    # ---------------- completions ----------------
+    # ---------------- 补全接口 ----------------
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest):
@@ -184,7 +184,7 @@ def create_app(engine, served_model: str) -> FastAPI:
             "usage": usage_dict(len(prompt_ids), completion_tokens),
         }
 
-    # ---------------- chat completions ----------------
+    # ---------------- 聊天补全接口 ----------------
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest):

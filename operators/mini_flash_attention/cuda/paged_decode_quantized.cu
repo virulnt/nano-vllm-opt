@@ -1,9 +1,7 @@
-// INT8/FP8 scale-only paged decode 的 warp 协作实现。
-//
-// 固定 FP16/BF16 Q、D=128、GQA 32:8、page=16；其它组合显式拒绝。grid=(batch,q_head)，
-// 四个 warp 交错扫描 token：每 lane 读取 4-byte payload，warp 内只做一次 QK 归约，
-// 最后由 warp 0 合并四路 LSE。INT8/FP8 只在 widening 时分化，分页寻址、scale folding、
-// online softmax 与 PV 累加完全共用，避免逐输出元素版本重复 128 次 QK。
+// INT8/FP8 scale-only paged decode 的原生 CUDA 融合实现，独立于上游 CuTe decode 模板。
+// grid=(batch,q_head)，4 个 warp 交错处理 token；每 lane 读取连续 4-byte payload 并在 warp 内归约 QK。
+// INT8/FP8 仅在 payload widening 分化，分页寻址、scale folding 与 online softmax 共用。
+// 只支持 FP16/BF16 Q、D=128、GQA 32:8 与 page=16；其他组合必须由入口显式拒绝。
 
 #include "paged_decode_quantized.cuh"
 

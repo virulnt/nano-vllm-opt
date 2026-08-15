@@ -1,20 +1,4 @@
-"""逐序列首字/逐 token 延迟埋点：直接驱动 LLMEngine 的请求加入 + step 循环。
-
-`generate()` 只给整批墙钟，读不到逐序列时间戳与前缀命中数，故本助手自行驱动
-step 循环。零引擎改动：只消费 `add_request` / `step` / `is_finished` 与
-`scheduler.waiting|running` 里的 `Sequence` 字段。
-
-时间戳归属口径（本模块唯一的非显然之处）：
-    引擎按 step 批量推进，一步内可能为同一序列产出多个 token（投机解码）。
-    本助手把一步产出的 n 个 token 视为在 [上一次记账时刻, 本步结束时刻] 上
-    均匀落点：第 k 个 token 的时刻取 mark + k*(now-mark)/n。n=1 时退化为
-    「token 时刻 = 本步结束时刻」，与朴素记法完全一致。
-    首字延迟 = 首个 token 时刻 − 该序列的 add_request 时刻；
-    逐 token 延迟 = 相邻 token 时刻之差（不含首字那一段）。
-
-`bench_serving.py`、`eviction_matrix.py`、`kv_engine_scan.py` 共用本助手，
-各表口径天然一致。
-"""
+"""逐序列 TTFT 与逐 token 延迟埋点，直接驱动 `LLMEngine` 的请求与 step 循环。单步产出多个 token 时，时间戳均匀分配到上次记账时刻与本步结束时刻之间，以处理投机解码。"""
 
 import math
 from dataclasses import dataclass, field

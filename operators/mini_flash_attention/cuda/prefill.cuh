@@ -70,7 +70,7 @@ class Context {
                          kv_head_idx * params.k_head_stride;
             }
         } else {
-            // Standard fixed-length mode
+            // 标准定长模式。
             offset = batch_idx * params.k_batch_stride + kv_head_idx * params.k_head_stride +
                      block_n_idx * KernelTraits::kBlockN * params.k_row_stride;
         }
@@ -96,7 +96,7 @@ class Context {
                          kv_head_idx * params.v_head_stride;
             }
         } else {
-            // Standard fixed-length mode
+            // 标准定长模式。
             offset = batch_idx * params.v_batch_stride + kv_head_idx * params.v_head_stride +
                      block_n_idx * KernelTraits::kBlockN * params.v_row_stride;
         }
@@ -135,7 +135,7 @@ class Query {
     using SmemTensor = decltype(make_tensor(make_smem_ptr<Element>(nullptr), SmemLayout{}));
 
     using GmemShape = SmemShape;
-    using GmemStride = Stride<index_t, _1>;  // the row stride is dynamic
+    using GmemStride = Stride<index_t, _1>;  // 行 stride 在运行时确定。
     using GmemLayout = Layout<GmemShape, GmemStride>;
     using GmemTensor = decltype(make_tensor(make_gmem_ptr<Element>(nullptr), GmemLayout{}));
 
@@ -156,7 +156,7 @@ class Query {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
 
-            // Check boundary: only copy if within valid range
+            // 仅复制有效范围内的元素。
             bool valid = (row_offset + row) < max_row;
 
             auto dst_ptr = reinterpret_cast<int4 *>(&smem(row, col));
@@ -191,7 +191,7 @@ class Key {
     using SmemTensor = decltype(make_tensor(make_smem_ptr<Element>(nullptr), SmemLayout{}));
 
     using GmemShape = Shape<Int<KernelTraits::kBlockN>, Int<KernelTraits::kHeadDim>>;
-    using GmemStride = Stride<index_t, _1>;  // the row stride is dynamic
+    using GmemStride = Stride<index_t, _1>;  // 行 stride 在运行时确定。
     using GmemTensor = decltype(make_tensor(make_gmem_ptr<Element>(nullptr), make_layout(GmemShape{}, GmemStride{})));
 
     explicit __device__ Key(const Context<KernelTraits> &ctx, const ForwardParams &params, Element *smem) {
@@ -213,7 +213,7 @@ class Key {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
 
-            // Check boundary: only copy if within valid range
+            // 仅复制有效范围内的元素。
             bool valid = (row_offset + row) < max_row;
 
             auto dst_ptr = reinterpret_cast<int4 *>(&smem(row, col));
@@ -273,7 +273,7 @@ struct Value {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
 
-            // Check boundary: only copy if within valid range
+            // 仅复制有效范围内的元素。
             bool valid = (row_offset + row) < max_row;
 
             auto dst_ptr = reinterpret_cast<int4 *>(&smem(row, col));
@@ -345,13 +345,13 @@ class Score {
                 uint32_t a0, a1, a2, a3;
                 uint32_t b0, b1;
 
-                // the address within 16x16 tile of A matrix
+                // A 矩阵 16x16 tile 内的地址。
                 const int a_row = m_smem_idx + (lane % 16);
                 const int a_col = k_smem_idx + (lane / 16) * 8;
                 const auto a_addr = reinterpret_cast<const uint128_t *>(&query.smem(a_row, a_col));
                 cute::SM75_U32x4_LDSM_N::copy(*a_addr, a0, a1, a2, a3);
 
-                // the address within 16x8 tile of B matrix
+                // B 矩阵 16x8 tile 内的地址。
                 const int b_row = n_smem_idx + (lane % 8);
                 const int b_col = k_smem_idx + (lane / 8) * 8;
                 const auto b_addr = reinterpret_cast<const uint128_t *>(&key.smem(b_row, b_col));
@@ -393,8 +393,8 @@ class Score {
 
     __device__ __forceinline__ ElementAccum &operator()(int n, int idx) { return score_(n, idx); }
 
-    // If is_causal=true: masks where col > row OR col >= seqlen_k
-    // If is_causal=false: masks only where col >= seqlen_k
+    // is_causal=true 时，掩盖 col > row 或 col >= seqlen_k 的位置。
+    // is_causal=false 时，仅掩盖 col >= seqlen_k 的位置。
     // causal_offset = actual_seqlen_k - actual_seqlen_q，即这条序列已缓存的 KV 长度。
     //
     // 上游把因果掩码写成 `col > row`（左上对齐），只有 seqlen_q == seqlen_k 时才对。
@@ -406,25 +406,24 @@ class Score {
         const int warp_idx = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
 
-        // Each thread handles 2 rows (row and row+8) in a 16x8 tile
+        // 每个线程处理 16x8 tile 中的两行（row 和 row+8）。
         const int m_base = row_offset + warp_idx * MMA_m;
 
         for (int n = 0; n < n_tiles; n++) {
             const int n_base = col_offset + n * MMA_n;
 
-            // For each of the 4 elements this thread owns in the tile
-            // Elements (0,1) are for row m_base + (lane/4)
-            // Elements (2,3) are for row m_base + (lane/4) + 8
+            // 本线程拥有 tile 内的四个元素。
+            // 元素 (0,1) 对应行 m_base + (lane/4)。
+            // 元素 (2,3) 对应行 m_base + (lane/4) + 8。
 
             int row_0 = m_base + (lane / 4) + causal_offset;
             int row_1 = m_base + (lane / 4) + 8 + causal_offset;
 
-            // Each element covers 2 columns
+            // 每个元素覆盖两列。
             int col_0 = n_base + (lane % 4) * 2;
             int col_1 = col_0 + 1;
 
-            // Apply unified mask
-            // Unified mask: check causal condition OR seqlen condition
+            // 应用统一 mask：检查 causal 条件或 seqlen 条件。
             if ((is_causal && col_0 > row_0) || col_0 >= seqlen_k) score_(n, 0) = -INFINITY;
             if ((is_causal && col_1 > row_0) || col_1 >= seqlen_k) score_(n, 1) = -INFINITY;
             if ((is_causal && col_0 > row_1) || col_0 >= seqlen_k) score_(n, 2) = -INFINITY;
@@ -624,7 +623,7 @@ struct Output {
             auto row = idx / size<1>(smem_);
             auto col = idx % size<1>(smem_);
 
-            // Check boundary: only write if within valid sequence length
+            // 仅写入有效序列长度内的元素。
             if ((block_row_offset + row) < max_row) {
                 // 以 uint4 向量化写回.
                 *reinterpret_cast<uint4 *>(&gmem_(row, col)) = *reinterpret_cast<uint4 *>(&smem(row, col));
@@ -657,7 +656,6 @@ struct Output {
                 f2 = reinterpret_cast<float2 *>(&rmem_(n, 2));
                 *reinterpret_cast<nv_bfloat162 *>(&a1) = __float22bfloat162_rn(*f2);
             }
-            // SM90_U32x2_STSM_N::copy(a0, a1, *addr);
 
             uint32_t smem_int_ptr = cast_smem_ptr_to_uint(addr);
             asm volatile("stmatrix.sync.aligned.x2.m8n8.shared.b16 [%0], {%1, %2};\n" ::"r"(smem_int_ptr), "r"(a0),
@@ -727,7 +725,7 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         return;
     }
 
-    // init shared memory block tensors
+    // 初始化 shared memory block tensor。
     extern __shared__ char smem_data[];
     Element *smem_ptr = reinterpret_cast<Element *>(smem_data);
 
@@ -740,14 +738,14 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
 
     Output<KernelTraits> O(ctx, params, smem_ptr + 0);  // reuse Q's smem
 
-    // softmax keep track of row max and exp sum
+    // softmax 维护每行最大值和指数和。
     Softmax<KernelTraits> softmax{};
 
-    // blocks in N dimension
+    // N 维的 block 数。
     const int n_blocks = cute::ceil_div(ctx.actual_seqlen_k, kBlockN);
 
-    // Determine which K/V blocks to process
-    // For causal: only process blocks where some elements are not masked
+    // 确定需要处理的 K/V block。
+    // causal 时，只处理至少含有一个未被掩盖元素的 block。
     // 已缓存的前缀长度；fresh prefill 时为 0，prefix-hit / chunked prefill 时 > 0。
     const int causal_offset = ctx.actual_seqlen_k - ctx.actual_seqlen_q;
 
@@ -764,18 +762,18 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
 
     for (int nbidx = n_block_min; nbidx < n_block_max; nbidx++) {
         cute::cp_async_wait<0>();
-        __syncthreads();  // Ensure K is fully loaded before computing scores
+        __syncthreads();  // 保证 K 已完整加载并对整个 block 可见后再计算 score。
 
         V.copy_gmem_to_smem(ctx, params, nbidx);
         cute::cp_async_fence();
 
         Score<KernelTraits> score(Q, K);
 
-        // Apply unified mask (handles both seqlen and causal masks)
+        // 应用统一 mask，同时处理 seqlen 与 causal mask。
         const int col_offset = nbidx * kBlockN;
 
-        // Skip masking if entire block is within valid range
-        // This is common when seqlen_k is a multiple of kBlockN
+        // 整个 block 均在有效范围内时跳过 mask。
+        // seqlen_k 为 kBlockN 的倍数时常见这种情况。
         const bool need_mask = params.is_causal || (col_offset + kBlockN > ctx.actual_seqlen_k);
 
         if (need_mask) {
@@ -785,7 +783,7 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
         softmax.update(score, params.softmax_scale_log2);
 
         cute::cp_async_wait<0>();
-        __syncthreads();  // Ensure V is fully loaded before accumulation
+        __syncthreads();  // 保证 V 已完整加载并对整个 block 可见后再累加。
 
         if (nbidx + 1 < n_block_max) {
             K.copy_gmem_to_smem(ctx, params, nbidx + 1);
@@ -801,7 +799,7 @@ __global__ __launch_bounds__(128) void flash_attention_fwd_kernel(__grid_constan
 
     O.copy_rmem_to_smem();
 
-    // Ensure all threads have written to shared memory before reading
+    // 确保所有线程完成 shared memory 写入后再读取。
     __syncthreads();
 
     O.copy_smem_to_gmem(ctx);

@@ -5,8 +5,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-from torch import nn
 from safetensors import safe_open
+from torch import nn
 
 from myvllm.quant.compressed_tensors import (
     scale_to_internal,

@@ -1,9 +1,4 @@
-"""split-K 部分结果单核归并的数值测试（T6，spec §3.5）。
-
-oracle 是本文件独立写的 PyTorch log-sum-exp 归并公式，不复用
-`paged_decode_quantized_merge.py` 的 Triton kernel，也不复用改前那份已被替换掉的
-PyTorch 实现字面代码（`.claude/rules/kernels.md` 的 oracle 独立性）。
-"""
+"""split-K 部分结果单核归并的数值测试，使用本文件独立的 PyTorch log-sum-exp oracle。oracle 不复用待测 Triton kernel 或已替换实现的字面代码。"""
 
 import pytest
 import torch

@@ -1,12 +1,4 @@
-"""W8A8 量化产物 schema 与校验（Task 0）。
-
-分层：schema round-trip（纯 CPU 无依赖）；拒绝路径（缺字段/未知枚举/未知大版本/
-重复模块/ignored 与 fallback 冲突/三元组缺失）；文件级 hash 校验与规范化 JSON 稳定性。
-
-这些用例全部不碰 GPU，也不碰 torch：协议层必须能在没有显卡的机器上被完整验证。
-
-运行: pytest tests/test_quant_artifact.py -v
-"""
+"""W8A8 量化产物 schema、拒绝路径、文件 hash 与规范化 JSON 稳定性测试。协议层不依赖 GPU 或 torch，必须可在无显卡环境完整验证。"""
 
 import math
 import sys

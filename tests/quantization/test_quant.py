@@ -1,12 +1,4 @@
-"""激活/权重量化：Triton per-token A8 与 PyTorch 参考的数值等价、边界与 graph 兼容。
-
-两条 scale 契约在这里被分别钉死，防止被混为一谈：
-
-    激活 scale = FP32（Stage 3 的有意升级：旧实现落 FP16，1e-8 下界直接下溢成 0）
-    权重 scale = FP16（不随激活一起改，artifact 的 weight_scale 就是 FP16）
-
-运行: pytest tests/test_quant.py -v (需 CUDA)
-"""
+"""激活/权重量化的 Triton per-token A8 与 PyTorch reference 数值、边界和 graph 兼容性测试。激活 scale 必须为 FP32 以避免 1e-8 下界下溢，artifact 的权重 scale 则保持 FP16。"""
 
 import sys
 from pathlib import Path
@@ -16,12 +8,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 
-from operators.fused_quant.triton import quant_per_token as quant_per_token_triton
 from myvllm.layers.quant import (
     quant_per_channel,
     quant_per_token,
     quant_per_token_reference,
 )
+from operators.fused_quant.triton import quant_per_token as quant_per_token_triton
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
 # 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。

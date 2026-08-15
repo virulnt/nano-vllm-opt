@@ -1,53 +1,82 @@
 ---
 type: 快速开始
-title: nano-vllm-opt Wiki 导航与安全变更入口
-description: 面向 Qwen3-4B compressed-tensors W8A8 INT8/FP8、scale-only 分页 KV 与显式 Triton/CUDA 推理链路的源码导航、关键约束和最小验证索引。
+title: nano-vllm-opt 技术文档入口
+description: 面向 Qwen3-4B 单卡推理的 W8A8、量化分页 KV、融合注意力与 PagedEviction 技术文档入口，包含执行链路、历史实测边界和变更路由。
 tags: [overview, navigation, qwen3]
+openwiki:
+  roles: [repository, architecture]
+  change_kinds: [inference, quantization, kv-contract, performance]
+  source_paths: [myvllm/config.py, myvllm/engine/llm_engine.py, myvllm/engine/kv_layout.py, myvllm/engine/eviction.py, docs/optimization-report.md]
+  symbols: [Config, LLMEngine, KVQuantMode, PagedEvictionRunner]
+  validation_commands: [uv run pytest tests -q -m "not gpu"]
 ---
 
-# nano-vllm-opt Wiki 导航与安全变更入口
+# nano-vllm-opt：单卡量化推理技术文档
 
-本仓库在 RTX 4070 SUPER 12GB 目标上实现 Qwen3 推理优化链路：compressed-tensors W8A8 INT8/FP8、scale-only INT8/FP8 分页 KV、Triton 与显式 CUDA 注意力、缓存管理及评测。入口是 `myvllm.LLM`（同步离线生成）、`AsyncLLMEngine`（异步流）和 `python -m myvllm.server`（HTTP）。从[架构总览](architecture/overview.md)开始可获得能力归属和跨系统不变式。
+本项目以 Qwen3-4B 在单张 RTX 4070 SUPER 12 GB 上的推理为目标，围绕 **W8A8 权重**、**scale-only 量化分页 KV Cache**、**融合 attention** 与 **PagedEviction** 建立显存受限场景的完整执行链路。本文档解释实现、契约、验证和历史实测的适用边界；外部工程项目的性能与质量事实统一以 `docs/optimization-report.md` 为准。
 
-本 wiki 只说明代码结构、执行路径与约束。W8A8 INT8/FP8 与量化 KV 的实测数字（PPL、Recovery、容量、吞吐和 serving）在仓库根 `README.md` 和 `results/`，不在本 wiki 内重复；两者对数值结论不一致时以 `results/` 为准。
+## 问题
+
+BF16 权重压缩 KV 预算；长上下文让历史 KV 页持续占用固定池；若量化 KV 在 attention 前整体反量化，会引入临时张量与额外带宽。项目分别从权重、分页 KV 存储、consumer 融合读取和页级生命周期处理这些约束。容量扩大、单 kernel 延迟和端到端吞吐是不同层级，不能互相替代。
+
+## 方案
+
+- **W8A8：** 正式引擎只加载 compressed-tensors 的 INT8/FP8 工件；`config_groups` 决定执行语义。在线 `int8`、`rtn.py`、`smoothquant.py` 仅为对照或数学 oracle，不能替代生产血缘。详见[正式 W8A8](quantization/w8a8.md)。
+- **量化分页 KV：** INT8 为 signed `torch.int8` payload，FP8 为 `torch.float8_e4m3fn` payload；每个 token、每个 KV head 绑定一个 FP32 scale，没有零点。payload、scale 和物理 block 同生共死。详见[分页 KV Cache](architecture/kv-cache.md)。
+- **融合算子：** [算子子系统](operators/overview.md)将 PyTorch、Triton、CUDA/CUTLASS 实现分开；生产路径由 Config 显式选定，目标实现不可用必须报错，不允许 silent fallback。
+- **PagedEviction：** `PagedEvictionRunner` 在预填充收口和 decode 页封闭时，仅以 sidecar 分数选择完整物理页；引用归零才真正回收池容量。它建立在 nano-vLLM 已有的前缀哈希、引用计数和空闲队列之上，并非对这些基础机制的原创。
+
+## 执行链路
+
+```mermaid
+flowchart LR
+    Request["请求"] --> Scheduler["Scheduler 与 BlockManager"]
+    Scheduler --> Runner["ModelRunner"]
+    Runner --> Layers["Qwen3 模型层与 W8A8 Linear"]
+    Layers --> Store["KV 写入：payload 与 FP32 scale"]
+    Store --> Attention["分页 attention consumer"]
+    Attention --> Commit["postprocess 提交 token"]
+    Commit --> Evict["PagedEviction：可选整页驱逐"]
+```
+
+`LLMEngine.step()` 先让 `Scheduler.schedule()` 分配 prefill/decode 与物理块，再由 `ModelRunner` 构造 device metadata 并执行模型；`postprocess` 提交真实 token、缓存进度与资源释放，之后才可驱逐。量化分页 prefill/decode 直接读取 payload、FP32 scale 页与 block table，不物化 dense KV；fresh prefill 读取本轮原精度 K/V。这条职责链由[引擎执行](architecture/engine.md)、[KV 生命周期](architecture/kv-cache.md)和[算子接线](operators/overview.md)共同定义。
+
+## 结果
+
+`docs/optimization-report.md` 记录了 Qwen3-4B、RTX 4070 SUPER 12 GB 上的历史 serving、融合 decode、驱逐与质量测量。其可支持的总体结论是：W8A8 与 8-bit KV 分别降低权重和 KV 的预算；融合 decode 消除了“完整反量化后再 attention”的局部代价；PagedEviction 在固定池实验中通过缩短单序列的稳态块表提高可容纳并发。
+
+这些结论**只在报告注明的模型、硬件、后端、shape、并发、预热和采样条件下成立**。报告同时显示量化 KV 不在所有负载下更快，驱逐带来的吞吐提升来自 batch 容量而非单 token 必然更便宜；不得将微基准或容量公式改写成通用端到端收益。性能归因方法见[三层性能分析](profiling/benchmarks.md)。
+
+## 正确性与硬约束
+
+1. `kvcache_block_size` 默认 16，且必须为不小于 16 的 2 的幂；这是 Triton tile、slot 寻址和布局的硬约束，不是自由调度参数。
+2. 当前 INT8 scale-only 布局与退役的 `uint8 + [scale,zero]` 契约逐字节等大；FP32 scale 是硬要求，不能将这次契约替换表述为 metadata 显存收益。
+3. `attention_backend="cuda"` 的 INT8/FP8 写入、prefix/chunked paged prefill 与 decode 已接线并具备正确性、CUDA graph capture/replay 证据；它们是 correctness-first 路径，不构成端到端性能结论。
+4. W4A16 的唯一生产实现是 `myvllm/layers/w4a16_triton.py`，`LinearBase` 惰性导入且 packed 权重断言 TP=1；没有 Marlin、`w4a16_backend` 或 `marlin` extra。
+5. `speculative_method` 支持 `"ngram"` 与 `"eagle3"`。EAGLE-3 已由 `Eagle3Proposer` 和 `ModelRunner.run_speculative()` 接入；它要求 TP=1，finish/abort/preempt 必须经 `dead_seq_ids` 显式释放 draft 状态，前缀命中序列禁用投机，且 `temperature==0` 必须逐 token 等价。其生命周期与正确性见[投机解码](engine/speculative.md)，端到端性能未覆盖。
 
 ## 章节地图
 
-- [引擎执行](architecture/engine.md)：`LLMEngine`、调度、混合批、TP、CUDA graph、block size。
-- [分页 KV Cache](architecture/kv-cache.md)：INT8 layout、生命周期、前缀共享、驱逐和后端。
-- [正式 W8A8](quantization/w8a8.md)：compressed-tensors INT8/FP8 工件、方案匹配、Linear、融合与 GEMM 后端。
-- [其他量化路径](quantization/other-paths.md)：在线 INT8、W4A16 与 RTN/SmoothQuant oracle 边界。
-- [模型与层](model/layers.md)：Qwen3/Llama registry、TP Linear、attention、模型扩展。
-- [算子](operators/overview.md)：后端注册、Triton/CUDA attention、融合量化、INT8/FP8 GEMM、KV 与固定 W4A16 边界。
-- [异步引擎](engine/async.md)、[投机解码](engine/speculative.md)、[PD 原型](engine/pd.md)：三种独立状态所有权和支持面；投机页覆盖 N-gram 与已接入 worker 的 EAGLE-3。
-- [HTTP 服务](interfaces/server.md)：OpenAI 风格 endpoint、SSE、错误契约。
-- [质量门禁](profiling/evaluation.md) 与 [三层性能分析](profiling/benchmarks.md)：PPL/logits/Recovery 门禁，以及算子→引擎→端到端的归因方法。
+- [架构总览](architecture/overview.md)：能力边界、主线关系与系统归属。
+- [引擎执行](architecture/engine.md)与[分页 KV Cache](architecture/kv-cache.md)：调度、块表、布局、前缀复用和驱逐。
+- [正式 W8A8](quantization/w8a8.md)与[其他量化路径](quantization/other-paths.md)：生产工件、后端与 oracle 边界。
+- [模型与层](model/layers.md)：模型注册、Linear、attention 和 sampler。
+- [算子](operators/overview.md)：契约、后端和具体 kernel 的分层。
+- [异步引擎](engine/async.md)、[投机解码](engine/speculative.md)、[PD 原型](engine/pd.md)：额外运行模型的状态所有权。
+- [性能分析](profiling/benchmarks.md)与[质量门禁](profiling/evaluation.md)：测量层级与性能结论的质量边界。
+- [HTTP 服务](interfaces/server.md)：OpenAI 风格接口、流式传输与错误契约。
 
 ## 任务路由
 
-| 想改什么 | 首读页面 | owning 文件/符号 | 聚焦测试 | 最小验证 |
-|---|---|---|---|---|
-| 调度或 mixed batch | [引擎执行](architecture/engine.md) | `Scheduler.schedule`、`postprocess` | `tests/engine/test_scheduler.py`、`test_mixed_prefill.py` | `uv run pytest tests/engine/test_scheduler.py tests/engine/test_mixed_prefill.py -q` |
-| KV layout、INT8/FP8 写读、CUDA/Triton 消费端或驱逐 | [分页 KV Cache](architecture/kv-cache.md) | `KVQuantMode`、`build_kv_cache`、`QuantizedKVBackend`、`BlockManager.evict` | `test_backend_capability_matrix.py`、`test_paged_prefill_quantized_cuda.py`、`test_paged_decode_quantized_cuda.py` | `uv run pytest tests/engine/kv_cache/test_backend_capability_matrix.py -q` |
-| compressed-tensors W8A8 INT8/FP8 工件、方案或 Linear | [正式 W8A8](quantization/w8a8.md) | `inspect_quant_artifact`、`match_execution_plan`、`resolve_linear_backend`、`LinearBase` | `test_w8a8_loader.py`、`test_compressed_tensors_fp8.py`、`test_fp8_backend_resolution.py` | `uv run pytest tests/quantization/test_w8a8_loader.py tests/quantization/test_compressed_tensors_fp8.py tests/quantization/test_quant_scheme.py -q` |
-| attention、融合量化或 GEMM backend | [算子](operators/overview.md) | `Config._resolve_operator_backend`、`resolve_linear_backend`、各算子族 `__init__.py`、`paged_prefill_quantized_cuda` | `operators/*/test.py`、`test_paged_prefill_quantized_cuda.py`、`test_fp8_gemm.py` | `uv run python operators/mini_flash_attention/test.py --backends pytorch,triton` |
-| 模型结构或新增 architecture | [模型与层](model/layers.md) | `MODEL_REGISTRY`、模型类、`packed_modules_mapping` | `test_model_runner_spec.py` | `uv run pytest tests/engine/test_model_runner_spec.py -q` |
-| HTTP/流式取消 | [HTTP 服务](interfaces/server.md)、[异步引擎](engine/async.md) | `create_app`、`AsyncLLMEngine.generate` | `test_server_protocol.py`、`test_async_engine.py` | `uv run pytest tests/entrypoints/test_server_protocol.py -q` |
-| N-gram/EAGLE-3 投机或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `NgramProposer`、`Eagle3Proposer`、`ModelRunner.run_speculative`、`rejection_verify`、`PDEngine` | `test_rejection_verify.py`、`test_eagle3_proposer.py`、`test_scheduler_spec.py`、`tests/distributed/pd/` | `uv run pytest tests/speculative/test_rejection_verify.py tests/speculative/test_eagle3_proposer.py tests/engine/test_scheduler_spec.py -q` |
-| W4A16 权重布局或 GEMM | [其他量化路径](quantization/other-paths.md)、[算子](operators/overview.md) | `LinearBase`、`myvllm.layers.w4a16_triton.w4a16_gemm` | `test_w4a16_linear.py`、`test_w4a16.py` | `uv run pytest tests/quantization/test_w4a16_linear.py tests/kernels/test_w4a16.py -q` |
-| 性能测量、TTFT/TPOT、容量或归因 | [三层性能分析](profiling/benchmarks.md) | `run_with_latency`、`op_serving_cell`、`op_kv_tier_scan`、`op_eviction_matrix`、`write_result_document` | benchmark 已精简为运行入口，无独立 `test_*.py` | `uv run pytest tests -q`；性能结论再条件性运行相应旗舰入口 |
-| PPL、logits fidelity、Recovery 或 adapter | [质量门禁](profiling/evaluation.md) | `LLMEngine.forward_logits`、`LLMEngine.forward_logits_chunked` | 旧质量执行器与独立测试已移除 | `uv run pytest tests -q`；当前工作树未覆盖可复现质量门禁执行器 |
-
-## 先检查的硬约束
-
-1. 正式 W8A8 只加载 compressed-tensors 产物：`int-quantized` 匹配 `w8a8_int8`，`float-quantized` 匹配 `w8a8_fp8`；`config_groups` 才是量化语义事实源。`rtn.py`、`smoothquant.py` 和在线 `int8` 都不是生产血缘。
-2. 当前 8-bit KV 是在线、逐 token、逐 KV head 的 scale-only 对称量化：INT8 payload 为 signed `torch.int8`，FP8 payload 为 `torch.float8_e4m3fn`，两者都以同槽 FP32 scale 与物理 block 同生共死；旧 asymmetric `uint8 + [scale,zero]` 只保留作冻结对照。
-3. `kvcache_block_size` 默认 16，必须为不小于 16 的 2 的幂；这是 Triton tile/寻址硬约束。
-4. 不可用的格式、内核或方法必须错误或由 Config 显式选择；不能加 silent fallback。`operator_backend` 的默认取向在配置期解析成具体 attention、producer 和 GEMM 子后端并写日志，不是运行期回退；显式子字段优先。
-5. 前缀哈希、引用计数、空闲队列是 nano-vLLM 基础机制的继承/适配，不应归功为本项目原创。
-6. W4A16 只调用项目内 `myvllm/layers/w4a16_triton.py`，packed 权重当前断言 TP=1；Marlin、`w4a16_backend` 和 `marlin` extra 均不存在。
-7. `attention_backend="cuda"` 是显式完整接线：FP16/BF16 以及 scale-only INT8/FP8 的写入、分页 prefill 和 decode 均走 CUDA；量化路径只有正确性与独立 kernel CUDA graph 证据，不能写成端到端性能收益。
-8. 投机请求允许 `temperature=0`；N-gram/EAGLE-3 的贪心验证必须与非投机逐 token 一致。EAGLE-3 的 finish、abort、preempt 仍必须通过 `dead_seq_ids` 显式释放 worker 侧 draft 状态。
+| 变更领域或意图 | 相关页面 | 精确入口 | 重要符号或类型 | 聚焦测试 | 最小验证 |
+|---|---|---|---|---|---|
+| 调度、混合批或抢占 | [引擎执行](architecture/engine.md) | `myvllm/engine/scheduler.py` | `Scheduler.schedule`、`postprocess` | `tests/engine/test_scheduler.py`、`test_mixed_prefill.py` | `uv run pytest tests/engine/test_scheduler.py tests/engine/test_mixed_prefill.py -q` |
+| KV layout、写读或驱逐 | [分页 KV Cache](architecture/kv-cache.md) | `myvllm/engine/kv_layout.py`、`eviction.py` | `KVQuantMode`、`build_kv_cache`、`PagedEvictionRunner` | `test_kv_layout.py`、`test_kv_backend.py`、`test_eviction_policy.py` | `uv run pytest tests/engine/kv_cache/test_kv_layout.py tests/engine/kv_cache/test_kv_backend.py tests/engine/kv_cache/test_eviction_policy.py -q` |
+| compressed-tensors W8A8 或 Linear | [正式 W8A8](quantization/w8a8.md) | `myvllm/quant/compressed_tensors.py`、`layers/linear.py` | `inspect_quant_artifact`、`resolve_linear_backend`、`LinearBase` | `test_w8a8_loader.py`、`test_compressed_tensors_fp8.py` | `uv run pytest tests/quantization/test_w8a8_loader.py tests/quantization/test_compressed_tensors_fp8.py tests/quantization/test_quant_scheme.py -q` |
+| attention、融合量化或 GEMM | [算子](operators/overview.md) | `operators/`、`myvllm/config.py` | `Config._resolve_operator_backend`、`paged_prefill_quantized_cuda` | 各族 `operators/*/test.py` | `uv run python operators/mini_flash_attention/test.py --backends pytorch,triton` |
+| 模型层或新 architecture | [模型与层](model/layers.md) | `myvllm/models/`、`myvllm/layers/` | `MODEL_REGISTRY`、`packed_modules_mapping` | `tests/engine/test_model_runner_spec.py` | `uv run pytest tests/engine/test_model_runner_spec.py -q` |
+| N-gram、EAGLE-3 或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `myvllm/engine/speculative.py` | `Eagle3Proposer`、`rejection_verify`、`ModelRunner.run_speculative` | `test_rejection_verify.py`、`test_eagle3_proposer.py`、`test_scheduler_spec.py` | `uv run pytest tests/speculative/test_rejection_verify.py tests/speculative/test_eagle3_proposer.py tests/engine/test_scheduler_spec.py -q` |
+| 性能或质量结论 | [性能分析](profiling/benchmarks.md)、[质量门禁](profiling/evaluation.md) | `docs/optimization-report.md`、`tests/benchmarks/` | `run_with_latency`、`write_result_document` | 无独立 benchmark 测试资产 | `uv run pytest tests -q`；性能结论再按页面条件运行旗舰入口 |
 
 ## 常用验证
 
@@ -56,9 +85,10 @@ uv run pytest tests -q -m "not gpu"
 uv run pytest tests -q
 ```
 
-前者是 CPU 快回归；后者的 GPU marker 在无 CUDA 时会跳过相应用例，因此 CI 绿不等于真实 kernel、CUDA graph、模型端到端已验证。针对变更先按上表跑聚焦测试，再按需要运行 GPU/真实模型评测。
+前者是 CPU 快回归；后者在无 CUDA 时会跳过 GPU marker。先按任务路由运行聚焦测试；只有修改 GPU kernel、模型消费面、质量或性能结论时，才扩大到对应的条件性检查。
 
 ## Backlog
 
-- `tests/benchmarks/` 中旧 PPL、logits fidelity、Recovery 与 lm-eval adapter 执行器已移除；当前只有[质量门禁](profiling/evaluation.md)的方法论与历史结果判读口径，缺少可复现的现行质量测量入口，因此这类结论在当前工作树中未覆盖。
-- EAGLE-3 已接入 scheduler 槽位预留与 worker 侧提案，但接受长度、W8A8/INT8 KV 组合和端到端性能仍无当前 `results/` 证据；这是明确的验证边界而非未记录系统，详见[投机解码](engine/speculative.md)。
+- PPL、逐 logits fidelity 与 lm-eval adapter 没有独立执行器；`tests/benchmarks/quality_eval.py` 只覆盖 GSM8K/C-Eval 生成式任务质量，不能替代这些门禁。`docs/optimization-report.md` 保留历史质量结论及其边界；详见[质量门禁](profiling/evaluation.md)。
+- EAGLE-3 已完成接线和生命周期验证，但接受长度、TTFT/TPOT、吞吐及其与 W8A8/INT8 KV 组合的端到端测量未覆盖；详见[投机解码](engine/speculative.md)。
+[投机解码](engine/speculative.md)。

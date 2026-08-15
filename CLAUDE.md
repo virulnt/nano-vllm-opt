@@ -5,11 +5,11 @@
 本项目在 RTX 4070 SUPER 12 GB 上实现 Qwen3-4B 的 compressed-tensors W8A8、
 scale-only INT8/FP8 分页 KV Cache、融合 attention 与缓存管理。
 
-冲突时按此顺序裁决：用户当前任务 → 已确认 feature spec（`.superpowers/specs/`）→
-`results/` 的既有实测记录 → 当前代码、测试与配置 → README、`openwiki/` 与外部文档。
-历史 spec 是设计记录，不替代当前实现；`openwiki/` 为保留的只读生成资料，不手改页面。
-`openwiki/` 是按需查阅的补充索引，不是启动必读；其中的 unknowns 与 review 项是待验证缺口，
-不自动构成需求。
+冲突时按此顺序裁决：用户当前任务 → 已确认 feature spec（`.superpowers/specs/`）→ 当前代码、
+测试与配置 → [`docs/optimization-report.md`](docs/optimization-report.md) 的实测摘要 → README、
+`openwiki/` 与外部文档。历史 spec 是设计记录，不替代当前实现；报告中的数字只代表其声明的
+硬件、版本与 workload，不外推为当前性能。`openwiki/` 为保留的只读生成资料，不手改页面；它是
+按需查阅的补充索引，不是启动必读，其中的 unknowns 与 review 项不自动构成需求。
 
 ## 2. 核心不变式
 
@@ -35,7 +35,8 @@ scale-only INT8/FP8 分页 KV Cache、融合 attention 与缓存管理。
 | `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN/SmoothQuant oracle |
 | `myvllm/layers/` | linear、attention、量化层、sampler 等模型组件 |
 | `tests/` | 单元、边界、回归与集成验证 |
-| `results/` | 保留的历史实测报告，不新增或手改 |
+| `docs/optimization-report.md` | 项目实测摘要、结论边界与证据说明 |
+| `docs/*.excalidraw` | 架构与关键优化链路图 |
 | `openwiki/` | 保留的生成文档，只读 |
 | `.superpowers/specs/` | 已确认 feature spec 与历史设计记录 |
 | `data/`、`logs/` | 本地生成物，不入库 |

@@ -1,8 +1,7 @@
-// FP8 E4M3 GEMM 的 CUDA correctness-first V1.
-//
-// C[m,n] = sum_k A[m,k]*B[n,k] * a_scale[m] * b_scale[n]. 每线程处理一个 C 元素,
-// FP32 累加后才应用 scale. 它刻意不用 tile/tensor core, 以最短地址公式覆盖 stride 与尾块;
-// E4M3FN 的一字节 PyTorch/CUDA ABI 由 static_assert 固定, launch 使用当前 stream.
+// FP8 E4M3 GEMM 的直接 CUDA correctness-first backend。
+// 不复用 CuTe/CUTLASS 的 tile 或 tensor-core 实现，仅固定 PyTorch/CUDA 的一字节 E4M3 ABI。
+// 每线程映射一个 C[M,N] 元素，沿 K 用 FP32 累加后应用逐行/逐列 scale。
+// 非 CUDA E4M3、非法 layout/scale 或非 fp16/bf16 输出由入口显式拒绝。
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>

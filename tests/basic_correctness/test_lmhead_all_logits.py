@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from myvllm.utils.context import set_context, reset_context
+from myvllm.utils.context import reset_context, set_context
 
 
 @pytest.mark.gpu

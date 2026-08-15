@@ -1,31 +1,9 @@
-"""RMSNorm/SiLU 融合 FP8 量化核（`operators/fused_quant/triton/producer_fp8.py`）正确性。
-
-对应 `.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §8 Commit 5。oracle 是
-`operators/fused_quant/pytorch/producer_fp8.py`——独立公式实现，不 import 本文件测的
-kernel（`.claude/rules/kernels.md` 的 oracle 独立性）。三层判据与容差来源同
-`test_fused_quant_fp8.py`（Commit 3），量化网格判据的具体函数复用
-`tests/helpers/fp8_grid.py`。
-
-**RMSNorm 与 SiLU 在 NaN/Inf 边界上的测试策略不同**，原因是两者传播方式不对称
-（真实探针实测，记在 `producer_fp8.py` 模块 docstring）：
-
-* SiLU 是逐元素运算，单个 NaN/Inf 只污染它自己那个位置，行为与
-  `per_token_fp8_ref` 假设的"隔离"策略一致，可以直接按 oracle 判据断言。**唯一
-  例外**：``gate=-inf`` 时 ``silu(-inf) = -inf/(1+exp(inf)) = -inf/inf`` 本身就是
-  IEEE 不定式 NaN，不是字面 Inf——这不是量化实现的饱和分支该管的问题（该分支只
-  处理字面 ±Inf），故单独用一条不对 oracle 断言、只锁定实测行为的用例记录，
-  ``gate=+inf`` 则是字面 Inf，仍走饱和分支、按 oracle 判据断言。
-* RMSNorm 的 ``variance`` 是求和归约：raw 输入里单个 NaN 会经 variance 扩散成
-  **整行**输出 NaN，这不是 oracle 的"隔离 NaN"策略能覆盖的场景，因此这里改用
-  「NaN 出现在 ``weight``」这条路径验证隔离策略（weight 是逐元素相乘，不参与
-  variance 求和，行为与 SiLU 一致，可以对 oracle 断言）；「NaN 出现在 raw x」
-  单独写一条不对 oracle 断言、只锁定实测行为的用例。
-"""
+"""RMSNorm/SiLU 融合 FP8 量化核测试，使用不导入待测 kernel 的独立 PyTorch oracle。SiLU 的逐元素 NaN/Inf 与 RMSNorm 归约导致的整行 NaN 扩散分别测试，避免错误套用隔离判据。"""
 
 import pytest
 import torch
-
 from helpers import grid_steps, sqnr_db
+
 from operators.fused_quant.pytorch import (
     quantize_per_token_fp8_ref,
     rmsnorm_quantized_fp8_ref,
@@ -75,10 +53,6 @@ def _assert_matches_oracle(
     if sqnr_min > float("-inf"):
         sqnr = sqnr_db(dequant, signal.float()[finite_mask])
         assert sqnr >= sqnr_min, f"SQNR {sqnr:.1f} dB 低于门限 {sqnr_min} dB"
-
-
-# --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -211,10 +185,6 @@ def test_rmsnorm_cuda_graph_capture_and_replay_matches_eager():
         assert torch.equal(graph_s, eager_s)
 
 
-# --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("m", [1, 8, 33])
 @pytest.mark.parametrize("k", [128, 9728, 998])
@@ -326,6 +296,8 @@ def test_silu_cuda_graph_capture_and_replay_matches_eager():
 def _cuda_producers():
     from operators.fused_quant.cuda import (
         rmsnorm_quantized_fp8 as rms_fn,
+    )
+    from operators.fused_quant.cuda import (
         silu_and_mul_quantized_fp8 as silu_fn,
     )
 

@@ -1,10 +1,6 @@
-"""W4A16 的固定 Triton 生产 kernel。
+"""提供 W4A16 的固定 Triton 生产 kernel，读取时解包 ``qweight[K/8, N]`` 的低位优先 int4 和 ``scales[K/group_size, N]``。
 
-权重布局为 ``qweight[K/8, N] int32``：每个 int32 按低位优先保存八个带固定零点 8
-的 int4；``scales[K/group_size, N]``。kernel 在读取权重时完成解包和反量化，不产生
-完整的稠密权重副本。
-
-这是 ``quantization=\"w4a16\"`` 的唯一执行路径；不提供后端选择或 fallback。
+这是 ``quantization=\"w4a16\"`` 的唯一执行路径，不提供后端选择或 fallback。
 """
 
 import torch

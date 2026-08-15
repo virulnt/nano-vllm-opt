@@ -1,11 +1,5 @@
-"""Split-K implementation for fused quantized (INT8/FP8) paged decode.
-
-The first phase keeps each split's online-softmax state entirely on chip.  Only
-``[partial_out, partial_lse]`` are materialized, so this path never creates a
-dense FP16 KV cache.  The caller owns input validation and chooses a fixed
-split count before launch; in particular, it must not synchronize on
-``context_lens`` while CUDA graph capture is active.
-"""
+"""融合 INT8/FP8 paged decode 的 split-K 第一阶段，仅物化每个 split 的 ``partial_out`` 和 ``partial_lse``。
+调用方在 launch 前固定 split 数并负责输入校验，CUDA graph capture 时不得同步读取 ``context_lens``。"""
 
 from __future__ import annotations
 
@@ -17,6 +11,8 @@ import triton.language as tl
 
 from operators.mini_flash_attention.quantized_decode import (
     MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
+)
+from operators.mini_flash_attention.quantized_decode import (
     SPLIT_K_MIN_CONTEXT,
     auto_quantized_decode_num_splits,
 )
@@ -86,7 +82,7 @@ def _paged_decode_quantized_split_kernel(
     accumulator = tl.zeros([HEAD_DIM], dtype=tl.float32)
     table_base = block_table_ptr + batch_idx * stride_btb
 
-    # ``kv_per_split`` is aligned to BLOCK_SIZE, therefore all BLOCK_N tiles
+    # ``kv_per_split`` 按 BLOCK_SIZE 对齐，因此所有 BLOCK_N tile
     for block_start in range(split_start, split_end, BLOCK_N):
         physical_block = tl.load(table_base + block_start // BLOCK_SIZE).to(tl.int64)
         offsets_n = block_start + tl.arange(0, BLOCK_N)
@@ -216,5 +212,5 @@ def paged_decode_quantized_splitk(
         num_warps=DECODE_NUM_WARPS,
     )
 
-    # a finite -1e38 sentinel LSE (see _paged_decode_quantized_split_kernel
+    # 有限的 -1e38 哨兵 LSE（见 _paged_decode_quantized_split_kernel
     return merge_paged_decode_quantized_splits(partial_out, partial_lse)

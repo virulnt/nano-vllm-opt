@@ -1,15 +1,11 @@
-"""幂等 token-head 驱逐分数旁挂测试。
-
-生产布局为 ``[num_blocks, block_size, kv_heads]``：layer 0 覆盖最近写入，
-后续层只累加本轮贡献。oracle 用 float64 独立计算量化前范数比，不复用生产索引 helper。
-"""
+"""幂等 token-head 驱逐分数旁挂测试。生产布局为 ``[num_blocks, block_size, kv_heads]``，layer 0 覆盖最近写入、后续层只累加本轮贡献，并由 float64 独立 oracle 计算量化前范数比。"""
 
 import pytest
 import torch
 
+from operators.kv_cache.contracts import SCORE_EPS
 from operators.kv_cache.pytorch import scatter_int8_reference
 from operators.kv_cache.triton import quantize_and_scatter_int8
-from operators.kv_cache.contracts import SCORE_EPS
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 16

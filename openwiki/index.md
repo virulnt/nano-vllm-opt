@@ -4,7 +4,7 @@ okf_version: "0.1"
 
 # 文件
 
-- [nano-vllm-opt Wiki 导航与安全变更入口](quickstart.md) - 面向 Qwen3-4B compressed-tensors W8A8 INT8/FP8、scale-only 分页 KV 与显式 Triton/CUDA 推理链路的源码导航、关键约束和最小验证索引。
+- [nano-vllm-opt 技术文档入口](quickstart.md) - 面向 Qwen3-4B 单卡推理的 W8A8、量化分页 KV、融合注意力与 PagedEviction 技术文档入口，包含执行链路、历史实测边界和变更路由。
 
 # 目录
 

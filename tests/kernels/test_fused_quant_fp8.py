@@ -1,27 +1,10 @@
-"""FP8 per-token 激活量化核（`operators/fused_quant/triton/per_token_fp8.py`）正确性。
-
-对应 `.superpowers/specs/2026-08-18-w8a8-fp8-runtime-design.md` §8 Commit 3。oracle 是
-`operators/fused_quant/pytorch/per_token_fp8.py`——独立公式实现，不 import 本文件测的
-kernel，也不共享舍入/NaN/Inf 处理代码（`.claude/rules/kernels.md` 的 oracle 独立性）。
-
-三层判据（不用单一相对误差做主判据，spec §8 Commit 3 原话）：
-
-    scale     -> 与 oracle 的相对误差在 FP32 量级（两边算 scale 的公式完全一致，
-                 唯一可能的差异来自求和/归约顺序，容差给到 1 ULP 量级）
-    FP8 编码  -> kernel 用「乘 scale 倒数」、oracle 用「除以 scale」，FP8 E4M3
-                 网格远比 FP32 尾数粗糙，这个算子顺序差异只会在恰好落在网格判定
-                 边界的元素上把结果甩到相邻网格点——即 `.claude/rules/kernels.md`
-                 要求的"用 oracle 独立实现，再用可解释的容差对拍"，而不是要求
-                 逐位相等。容差是 FP8 网格步数 <=1（`_fp8_grid_steps`），不是
-                 FP32 意义上的相对误差。
-    反量化值  -> atol/rtol + SQNR，衡量整体量化损失是否在合理量级。
-"""
+"""FP8 per-token 激活量化核测试，使用不共享舍入或 NaN/Inf 逻辑的独立 PyTorch oracle。scale 按 FP32 误差、FP8 payload 按至多一个网格步数、反量化值按 atol/rtol 与 SQNR 分层判定。"""
 
 import pytest
 import torch
-
 from helpers import grid_steps as _grid_steps
 from helpers import sqnr_db as _sqnr_db
+
 from operators.fused_quant.pytorch import fp8_quant_per_token_reference
 from operators.fused_quant.triton import fp8_quant_per_token
 
@@ -293,7 +276,7 @@ def test_cuda_and_triton_agree_within_one_grid_step():
     assert int(steps.max()) <= MAX_GRID_STEPS
 
 
-def test_cuda_graph_capture_and_replay_matches_eager():
+def test_cuda_backend_graph_capture_and_replay_matches_eager():
     x = torch.randn(8, 2560, device="cuda", dtype=torch.bfloat16)
     eager_q, eager_s = _cuda_fp8_quant_per_token(x)  # 构建 extension 不进 capture
     torch.cuda.synchronize()

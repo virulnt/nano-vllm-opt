@@ -4,6 +4,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch
+
 from myvllm.engine.speculative import rejection_verify
 from myvllm.layers.sampler import Sampler
 
@@ -79,7 +80,6 @@ def test_empty_draft_samples_from_first_row():
 def test_acceptance_rate_matches_target_prob():
     # draft token x 的目标概率 0.3；接受率应≈0.3（q(x)=1 ⇒ min(1,p)=p）
     torch.manual_seed(0)
-    v = 2
     p_row = torch.tensor([0.7, 0.3])
     bonus = torch.tensor([1.0, 0.0])
     accepts = 0

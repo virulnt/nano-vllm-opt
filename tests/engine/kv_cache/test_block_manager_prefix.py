@@ -1,13 +1,4 @@
-"""块管理器前缀共享生命周期单测（阶段三 T1，纯 CPU）。
-
-覆盖 spec `2026-07-25-stage3-prefix-reuse-convergence.md` 第三节 T1 的三组场景：
-共享（引用计数 > 1）、复活（空闲队列命中取回）、失效（reset 清哈希后安全退化）。
-
-配置隔离不变式（spec 第二节，文档化裁决、不写防御代码）：
-`compute_hash` 只吃 token 序列与前缀哈希，不含 `kvcache_dtype`；但
-`hash_to_block_id` 是 `BlockManager` 实例私有、每进程单引擎单配置，
-跨配置污染在现架构下无发生路径——本文件所有断言均建立在该前提上。
-"""
+"""块管理器前缀共享、复活与 reset 失效的生命周期测试。哈希不含 `kvcache_dtype`，但哈希表为单引擎私有，测试依赖该隔离边界。"""
 
 import sys
 from pathlib import Path

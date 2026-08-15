@@ -1,22 +1,8 @@
-"""Varlen prefill attention（Triton，单 kernel 双特化）。
-
-- varlen_prefill_triton:      连续 varlen K/V（普通 prefill、warmup）
-- paged_prefill_triton:       K/V 从分页 KV cache 经 block_table 读取（prefix cache 命中）
-- paged_prefill_quantized_triton:  分页 int8 KV 的 consumer-fused 读取
-
-三个入口共用 _varlen_prefill_kernel，PAGED / QUANT_KV: tl.constexpr 编译期特化，
-online softmax / GQA / causal mask 主体只写一份。
-causal 语义与 flash_attn_varlen_func 一致：query 局部位置 i 的绝对位置是
-cached_len + i（cached_len = seqlen_k - seqlen_q），只可见 key 位置 j <= cached_len + i。
-
-数值判据在 `operators.mini_flash_attention.pytorch.baseline`（`varlen_attention_ref` /
-`paged_attention_ref`），不放在本模块——oracle 与被测 kernel 同文件时容易共用同一套
-地址假设，分页寻址 bug 会同时出现在两边而对拍不出来。
-"""
+"""连续、分页和量化分页 KV 的 varlen Triton prefill，共用以 ``PAGED``/``QUANT_KV`` 特化的 online-softmax kernel。
+Causal mask 右下对齐：query 局部位置 ``i`` 只可见 ``j <= seqlen_k - seqlen_q + i``。"""
 import torch
 import triton
 import triton.language as tl
-
 
 # 此配置仅当 block_size >= 64 时使用：BN 必须整除物理页，保证 paged tile
 # 不跨页；较小页走下方独立的 _SMALL 配置。
@@ -67,23 +53,21 @@ def _varlen_prefill_kernel(
     BlockTable_ptr,
     # QUANT_KV=True 时 K/V payload 的 per-token-per-head float32 缩放页；否则占位
     KScale_ptr, VScale_ptr,
-    # Q strides: (total_q, num_q_heads, head_dim)
+    # Q stride：(total_q, num_q_heads, head_dim)
     stride_qt, stride_qh, stride_qd,
-    # K strides: PAGED=False → (total_k, num_kv_heads, head_dim)，stride_kb 传 0 不用
+    # K stride：PAGED=False → (total_k, num_kv_heads, head_dim)，stride_kb 传 0 且不使用
     stride_kb, stride_kn, stride_kh, stride_kd,
     stride_vb, stride_vn, stride_vh, stride_vd,
-    # Out strides: 同 Q
+    # Out stride：与 Q 相同
     stride_ot, stride_oh, stride_od,
     # block table 行 stride: (num_seqs, max_blocks)，PAGED=False 传 0
     stride_btb,
     # 缩放页 strides: (num_blocks, block_size, num_kv_heads)，QUANT_KV=False 传 0
     stride_ksb, stride_ksn, stride_ksh,
     stride_vsb, stride_vsn, stride_vsh,
-    # 运行时标量
     num_kv_heads,
     num_q_heads,
     scale,
-    # 编译期常量
     BLOCK_SIZE: tl.constexpr,   # KV cache 物理块大小（PAGED=False 时不参与寻址）
     BM: tl.constexpr,
     BN: tl.constexpr,

@@ -15,7 +15,8 @@ uv run pytest tests/benchmarks -q
 ```
 
 benchmark 辅助模块与其测试统一放在 `tests/benchmarks/`，仅经 pytest 运行；不提供仓库根
-的独立 benchmark 或评测命令。`results/*.md` 是不可重跑的历史归档，不得恢复其中的旧命令。
+的独立 benchmark 或评测命令。历史结果已收敛为 `docs/optimization-report.md` 的实测摘要；
+不得把其中的数字当作当前工作树可重跑结果，也不得恢复已移除的旧命令。
 
 ## 测量纪律
 
@@ -27,7 +28,7 @@ benchmark 辅助模块与其测试统一放在 `tests/benchmarks/`，仅经 pyte
 - 区分首次运行、autotune、冷启动与稳态。Triton 新 key 的调优时间不得计入稳态延迟。
   **warmup 里做完的重活仍可能污染紧随其后的第一次计时**：FP8 的 `auto_probe`（15 个 M 点
   × 2 后端 × 4 shape 的真实 GEMM）发生在 warmup 阶段，却让第一次预填充多花约 20 ms
-  （实测，见 `results/system/w8a8-fp8/report.md` 2.7）。跑 FP8 性能前先确认
+  （历史实测约 20 ms，原始批次已归档清理）。跑 FP8 性能前先确认
   `~/.cache/nano-vllm-opt/fp8_gemm_auto_probe.json` 已有该形状条目，或用
   `NANO_VLLM_FP8_AUTO_PROBE_CACHE` 显式控制冷暖并在结论里标明是哪一档。
 - CUDA 测时用正确同步；kernel 微基准优先 CUDA Event 或成熟 benchmark helper。

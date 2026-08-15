@@ -1,17 +1,6 @@
-// 原生 CUDA split-K 部分结果的 LSE 归并。
-//
-// 数学与 paged_decode_quantized_merge.py（Triton 版）逐式一致：
-//   m = max_s L_s
-//   w_s = exp(L_s - m)
-//   O = sum_s w_s O_s / sum_s w_s
-//
-// 空 split 的哨兵沿用 paged_decode_quantized_splitk.cu 写出的有限值 -1e38
-// （不是 -inf）：全空 batch 行时 m=-1e38，各权重 exp(0)=1，输出收敛到 0，不产生
-// NaN——与 Triton 版的修正结论一致（回归保护，不是新增语义）。
-//
-// 线程映射：grid=(batch, num_q_heads)，block=head_dim 线程，一线程一个输出元素；
-// splits 数量很小（<= MAX_SPLITS，通常 <=8），每线程独立、冗余地读取全部 split
-// 的 lse 与它自己那个 head_dim 位置的 partial_out，不需要共享内存或跨线程归约。
+// 原生 CUDA split-K 部分结果的 LSE 归并，数学口径与 Triton paged_decode_quantized_merge.py 一致。
+// grid=(batch,num_q_heads)，每个 block 以 head_dim 线程分别归并一个输出元素的各 split 状态。
+// 输入仅限 split-K 第一阶段生成的 partial_out/partial_lse；非 split decode 不得路由到此处。
 
 #include "paged_decode_quantized.cuh"
 

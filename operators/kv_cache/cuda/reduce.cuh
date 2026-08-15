@@ -4,10 +4,9 @@
 
 #include <cfloat>
 
-// 归约实现按 family 各自持有一份（同 operators/fused_quant 的
-// reduce.cuh 头部说明）：跨 family 共享会让任何一边改 tile 策略时都要考虑另一边。
-// 本文件是 INT8/FP8 store 共用的 KV cache family 层：两档量化只需 absmax 与
-// sumsq 归约（MaxOp / SumOp），以及由二者派生的驱逐分数比值（score_ratio）。
+// 为 INT8/FP8 KV store 提供 warp/block 的 FP32 absmax、sumsq 归约及驱逐分数计算。
+// block 归约使用调用方的 shared scratch[kMaxWarps]，先按 warp shuffle，再由 warp 0 汇总并广播。
+// score_ratio 以共同 absmax 归一并饱和有限结果；仅可由全 block 无分支参与同步的调用方使用，不支持部分 warp。
 
 namespace nano_kv_cache {
 
@@ -39,9 +38,9 @@ __device__ __forceinline__ float warp_reduce(float value, Op op) {
 /// \param op 归约算子实例。
 /// \return 全 block 的归约结果，每个线程拿到同一个值。
 ///
-/// 内部含两次 __syncthreads，必须由整个 block 无分支地进入。store_int8_kernel
-/// 对 key/value 各做 min/max/sumsq 三次归约（共六次），六次共用同一块 scratch——
-/// 每次调用内部的两次 __syncthreads 保证下一次归约开始前，上一次的读者已经读完，
+/// 内部含三次 __syncthreads，必须由整个 block 无分支地进入。scalar store kernel
+/// 对 key/value 各做 absmax 与 sumsq 归约（共四次），四次共用同一块 scratch——
+/// 每次调用末尾的 __syncthreads 保证下一次归约开始前，上一次的读者已经读完，
 /// 覆盖 scratch 是安全的。
 template <typename Op>
 __device__ __forceinline__ float block_reduce(float value, float identity, float *scratch, Op op) {

@@ -1,21 +1,6 @@
-"""per-token 对称 FP8 E4M3 量化的独立 PyTorch oracle。
+"""Per-token FP8 E4M3 量化的独立 PyTorch 公式 oracle，不复用 Triton helper 或常量。
 
-期望值由公式**直接**算出，不调用 triton backend 的任何 helper 或常量
-（`.claude/rules/kernels.md` 的 oracle 独立性）。先 `.float()` 再算 absmax/scale：
-直接在 FP16 上算，极小激活的 `absmax / 448` 会下溢成 0。
-
-数值契约（实测依据见 `operators/fused_quant/triton/per_token_fp8.py` 模块 docstring）：
-
-* 全零行：``scale = 1.0``（不是 epsilon）；
-* NaN 元素：只污染它自己，同行其它元素的 scale 按"忽略 NaN 的 absmax"计算
-  （对应 kernel 里 ``tl.max`` 天然忽略 NaN 的归约行为）；
-* ±Inf 元素：饱和到 ±448（FP8 E4M3 没有 inf 编码），不依赖除法/乘法自然产生的值——
-  这两条都需要在这里独立用 ``torch.where`` 显式实现，不能偷懒依赖 PyTorch 默认的
-  NaN/Inf 传播语义，否则 oracle 会跟 kernel 的既定策略对不上。
-
-与 backend 的一处有意差异，构成量化边界上的对拍容差：oracle 用 ``x / scale``，
-backend 用 ``x * (1/scale)``；FP8 E4M3 网格远比 FP32 尾数粗糙，这个差异只在极少数
-恰好落在网格决策边界上的元素才可能改变结果，由测试用容差覆盖，不要求逐位相等。
+在 FP32 中按 absmax/448 计算 scale（零行取 1.0），忽略 NaN 计算 scale、保留 NaN 元素并将 ±Inf 饱和到 ±448。
 """
 
 from __future__ import annotations

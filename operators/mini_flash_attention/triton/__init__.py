@@ -1,8 +1,5 @@
-"""Triton attention backend。
-
-顶层只做显式命名导出。这里**不**根据 dtype、shape 或异常自动选后端：调用方必须自己
-决定走 dense / paged / INT8 哪条路径，选错时应当报错而不是被悄悄换成另一个 kernel。
-"""
+"""Triton attention backend 的显式命名导出。
+调用方选择 dense、paged 或 INT8 路径；错误的 dtype、shape 或路由必须报错而不自动切换 kernel。"""
 
 from .decode import paged_decode_triton, triton_decode_attention
 from .paged_decode_quantized import auto_quantized_decode_num_splits, paged_decode_quantized

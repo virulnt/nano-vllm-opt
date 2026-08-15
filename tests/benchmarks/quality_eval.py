@@ -1,41 +1,4 @@
-"""量化质量门禁：GSM8K 与 C-Eval 均为生成式 exact-match / accuracy。
-
-回答"量化/KV 压缩之后模型能力有没有掉"，与 `bench_serving.py` 的性能消融互补，
-不替代它。两个任务都直接调用 `LLM.generate()` 走真实自回归解码——decode 阶段本来
-就会读取当前 `kvcache_dtype` 对应的（量化）KV，不需要额外的 fresh/chunked 隔离
-机制去人工触发量化 KV 的读路径。
-
-- **GSM8K**：`apply_chat_template` + 显式 `enable_thinking=False` + few-shot-as-
-  multiturn + flexible-extract 正则 + exact_match，对齐 lm-evaluation-harness 的
-  `gsm8k_cot`（`output_type: generate_until`）。本地 `Qwen3-4B` 是混合思考的
-  Instruct checkpoint（`generation_config.json` 的 EOS 是 ChatML 的 `<|im_end|>`
-  151645），不是 Qwen3 技术报告里报 87.79% GSM8K 的 Base checkpoint——那个数字
-  从一开始就不是本入口的可比对象。裸文本续写会让模型倾向进入思考模式，
-  `max_tokens` 不够大时推理过程被截断，flexible-extract 会从半截推理里抓错数字
-  （实测：不加 chat template 时 EM 只有 55%，明显异常，加上之后回到 90% 量级）。
-  lm-evaluation-harness 的社区复现（EleutherAI/lm-evaluation-harness#3129）确认：
-  `apply_chat_template` + 显式 `enable_thinking` + 足够大的生成长度，是 Qwen3
-  系列复现官方数字的必要条件，不是可选项。
-- **C-Eval**：使用公开 val 的 52 个学科、按学科等权 macro accuracy；chat template
-  显式关闭 thinking，并采用 Qwen3 Technical Report 的 non-thinking sampling 参数
-  （temperature=0.7、top-p=0.8、top-k=20、min-p=0、presence penalty=1.5）。prompt
-  采用 Qwen3 model card 推荐的 multiple-choice JSON answer 约束，解析时优先读取
-  `answer` 字段，再用旧 Qwen Chat C-Eval 的正则级联兜底。原始 generation 与解析结果
-  一起落盘，避免只剩字母后无法审计 parser。
-
-GSM8K 覆盖官方 `main/test` 全量 1319 题；C-Eval 覆盖公开 val 全量 1346 题。Qwen3
-报告的 72.2 未公开逐题输出、内部 prompt 与评测代码，因此本入口只能做到公开资料可复现范围内
-的 protocol alignment，不能把数值逐位一致当作验收条件。
-
-执行方式遵循 Qwen 官方推荐的 vLLM/EvalScope 离线并发思路：每个 task 一次提交全部
-prompt，由引擎 continuous batching，而非逐题同步 `generate()`。本机 RTX 4070 SUPER
-12GB 的共同对照默认固定 `max_num_seqs=8`、CUDA Graph decode；这比官方示例的 API
-并发 128 保守，因为 FP16 GSM8K 每条约 900-token prompt 的 KV 容量才是本机约束。
-执行参数全部写入 manifest，不属于模型质量协议本身。
-
-测试入口：
-    uv run pytest tests/benchmarks -q
-"""
+"""量化质量门禁通过真实 `LLM.generate()` 评估 GSM8K 与 C-Eval，覆盖量化 KV 的 decode 读路径。结果保留原始生成与解析结果，并以公开数据和 protocol alignment 为可复现边界，不要求复现未公开评测的逐位数值。"""
 
 from __future__ import annotations
 
@@ -51,7 +14,6 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DATA_DIR = Path(__file__).resolve().parent
-_CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
 
 
 # --- 纯函数：数据加载 -----------------------------------------------------------

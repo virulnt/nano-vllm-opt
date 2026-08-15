@@ -1,23 +1,6 @@
-"""动态 per-token INT8 激活量化（单 Triton kernel）。
+"""单 Triton kernel 对最后一维执行动态 per-token 对称 INT8 量化，每个 program 产出一行 int8 payload 与 FP32 scale。
 
-替代原来的 PyTorch 算子链 `abs -> amax -> div -> clamp -> div -> round -> clamp -> cast`：
-那条链每一步都要往 HBM 落一份全尺寸中间张量，而这里每行由一个 program 负责，absmax
-归约、scale 计算、舍入与 INT8 写回全在寄存器里完成，只向 HBM 写 `q` 和一个 FP32 scale。
-
-两遍分块而不是一次读进寄存器：K 最大到 9728（Qwen3-4B 的 down_proj 输入），一次展开
-会造成严重的寄存器压力甚至 spill。分块后第一遍求全局 absmax、第二遍量化，第二遍读到的
-基本都还在 L2 里。结构参考本机 `w4a8_inference/awq_triton_int8.py` 的同名 kernel。
-
-两处与该参考实现有意不同：
-
-* 舍入用 `rint`（round-half-to-even）而不是 `floor(x + 0.5)`。后者对负数和 .5 的处理
-  与 `torch.round` 不一致，会在参考对照里造成系统性偏差；
-* 全零行的 scale 取 1.0 而不是 1e-8。1e-8 在 FP16 下直接下溢成 0，任何除以 scale 的
-  下游都会炸；1.0 让整行退化成无害的恒等映射。
-
-契约：激活 scale 是 FP32。这是对旧 FP16 activation scale 的有意升级——FP16 存不下
-小 scale，而 `operators.gemm` 的 epilogue 本来就把 a_scale 提升到 FP32 再用，
-不增加分支。
+两遍分块先归约 absmax 再量化；使用 round-half-to-even，零行 scale 固定为 1.0。
 """
 
 import torch

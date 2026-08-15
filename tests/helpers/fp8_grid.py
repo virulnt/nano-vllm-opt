@@ -1,9 +1,4 @@
-"""FP8 E4M3 量化正确性测试共享的纯函数工具。
-
-供 `tests/kernels/test_fused_quant_fp8.py`（Commit 3，独立 per-token 量化核）与
-`tests/kernels/test_fused_producer_fp8.py`（Commit 5，RMSNorm/SiLU 融合量化核）
-共用同一套「FP8 网格步数」与 SQNR 判据，避免两处各写一份。
-"""
+"""FP8 E4M3 量化正确性测试共享的网格步数与 SQNR 判据。"""
 
 from __future__ import annotations
 

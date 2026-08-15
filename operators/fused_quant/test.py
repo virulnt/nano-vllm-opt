@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
-"""fused_quant operator 的三 backend correctness 入口（可直接运行）。
+"""RMSNorm/SiLU producer-fused INT8 quantization 三 backend correctness 入口。
 
-    uv run python operators/fused_quant/test.py
-    uv run python operators/fused_quant/test.py --backends pytorch,triton
-
-判据是 `operators.fused_quant.pytorch` 里由公式直接算出的期望值，不调用生产量化 helper
-（否则被测核与判据会共享同一套舍入实现，round 模式或 scale 公式写错时两边一起错）。
-
-误差怎么看：这是**量化**输出，比较的不是浮点距离而是
-* ``q`` 的 INT8 LSB 差异——只允许因 rsqrt/exp 最后一位不同而落在 .5 舍入边界上的少量元素差 1；
-* ``scale`` 的相对误差；
-* ``residual_out`` 的最大绝对误差。
-因此这里不用统一的相对误差门限，而是分别给三项定界。
+生产 backend 只与独立公式 oracle 对拍，并分别约束 payload、scale 与 residual 输出误差。
 """
 
 from __future__ import annotations
@@ -39,6 +29,8 @@ from operators.fused_quant.pytorch import (  # noqa: E402
 )
 from operators.fused_quant.triton import (  # noqa: E402
     rmsnorm_quantized as rmsnorm_triton,
+)
+from operators.fused_quant.triton import (
     silu_and_mul_quantized as silu_triton,
 )
 
@@ -287,7 +279,11 @@ def main() -> int:
     if "cuda" in backends:
         from operators.fused_quant.cuda import (
             load_extension,
+        )
+        from operators.fused_quant.cuda import (
             rmsnorm_quantized as rmsnorm_cuda,
+        )
+        from operators.fused_quant.cuda import (
             silu_and_mul_quantized as silu_cuda,
         )
 

@@ -114,6 +114,7 @@ def test_speculative_step_deltas(engine_factory):
     # 守卫回归：贪心（temperature=0）投机曾在入口被 ValueError 拒绝；EAGLE-3 接入时
     # rejection_verify 加了确定性分支使其无损（2026-08-19 spec §3.2），入口拒绝
     # 同时解除，对 ngram 同样生效。逐 token 正确性判据见
+    # test_async_engine.py::test_speculative_accepts_greedy_matches_non_speculative；
     # 这里只需确认 add_request 不再拒绝且能推进到完成，不重复加载第二个引擎。
     llm.add_request([1, 2, 3], SamplingParams(temperature=0.0, max_tokens=4))
     while not llm.is_finished():

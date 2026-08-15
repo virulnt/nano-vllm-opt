@@ -7,11 +7,11 @@ tags: [architecture, inference, w8a8, kv-cache]
 
 # 架构与能力边界
 
-本仓库在 nano-vLLM 的小型推理引擎基础上，面向单张 RTX 4070 SUPER 12GB 的 Qwen3-4B 推理实验，连接三条核心优化：**compressed-tensors W8A8 INT8/FP8 权重与动态 A8 激活**、**在线 scale-only INT8/FP8 分页 KV Cache**、以及从 `operators/` 接线的 Triton 与显式 CUDA 注意力、producer 融合量化和 GEMM 算子。请求的调度、分页块表和模型计算由 `myvllm/` 管理；历史评测资料保留在 `results/`，不提供当前重跑入口。
+本仓库在 nano-vLLM 的小型推理引擎基础上，面向单张 RTX 4070 SUPER 12GB 的 Qwen3-4B 推理实验，连接三条核心优化：**compressed-tensors W8A8 INT8/FP8 权重与动态 A8 激活**、**在线 scale-only INT8/FP8 分页 KV Cache**、以及从 `operators/` 接线的 Triton 与显式 CUDA 注意力、producer 融合量化和 GEMM 算子。请求的调度、分页块表和模型计算由 `myvllm/` 管理；历史性能与质量数字及其适用边界由 `docs/optimization-report.md` 集中说明，不应被当前代码的可运行性替代。
 
 ## 事实裁决与能力归属
 
-发生冲突时，本文档采用如下顺序：当前任务要求 > `.superpowers/specs/` 中已确认的 feature spec（本地保留、未随仓库公开）> `results/` 实测 > 当前代码、测试和配置 > README 与本 wiki。`data/`、`logs/`、`.codegraph/` 是生成物或索引，不作为事实源；`.superpowers/plans/` 是历史计划。项目范围与架构导航原先由 `docs/project-design-report.md` 和 `docs/architecture.md` 承担，两者已从仓库移除，改由本页和 [导航与任务路由](../quickstart.md) 承担。未实测的数字不构成已验证结论。
+发生冲突时，本文档采用如下顺序：当前任务要求 > `.superpowers/specs/` 中已确认的 feature spec（本地保留、未随仓库公开）> `docs/optimization-report.md` 的历史实测与边界 > 当前代码、测试和配置 > README 与本 wiki。`data/`、`logs/`、`.codegraph/` 是生成物或索引，不作为事实源；`.superpowers/plans/` 是历史计划。项目范围与架构导航原先由 `docs/project-design-report.md` 和 `docs/architecture.md` 承担，两者已从仓库移除，改由本页和 [导航与任务路由](../quickstart.md) 承担。未实测的数字不构成已验证结论。
 
 | 类别 | 本仓库实际接线/实现 | 不能据此声称的能力 |
 |---|---|---|
@@ -65,4 +65,4 @@ uv run pytest tests -q -m "not gpu"
 uv run pytest tests -q
 ```
 
-第一条是 CPU 快回归；第二条在无 CUDA 时会按 `tests/conftest.py` 的 marker 跳过 GPU 用例，不能等同于 GPU kernel、CUDA graph 或真实模型验证。
+第一条是 CPU 快回归；第二条在无 CUDA 时会按 `tests/conftest.py` 的 marker 跳过 GPU 用例，不能等同于 GPU kernel、CUDA graph 或真实模型验证。 graph 或真实模型验证。

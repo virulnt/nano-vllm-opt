@@ -339,6 +339,7 @@ def test_qwen3_decoder_w8a8_connects_norm_producers_to_consumers():
 )
 def test_qwen3_decoder_enables_fusion_only_for_formal_w8a8(mode, expected, monkeypatch):
     from transformers import Qwen3Config
+
     from myvllm.layers.linear import set_quant_mode, set_w8a8_producer_fusion
     from myvllm.models.qwen3 import Qwen3DecoderLayer
 
@@ -364,6 +365,7 @@ def test_qwen3_decoder_enables_fusion_only_for_formal_w8a8(mode, expected, monke
 
 def test_qwen3_decoder_can_disable_formal_w8a8_producer_fusion(monkeypatch):
     from transformers import Qwen3Config
+
     from myvllm.layers.linear import set_quant_mode, set_w8a8_producer_fusion
     from myvllm.models.qwen3 import Qwen3DecoderLayer
 

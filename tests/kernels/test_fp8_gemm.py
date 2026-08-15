@@ -1,27 +1,18 @@
-"""FP8 GEMM 五个后端（`operators/quant_fp8/`：scaled_mm、triton_epilogue、cuda、
-cutlass、cute）数值正确性测试。oracle 是 `operators/quant_fp8/pytorch/baseline.py`
-（float64 精确累加），不 import 任一后端。
+"""FP8 GEMM 各后端的数值正确性测试，使用不导入任一后端的 float64 独立 oracle。FP8 的 FP32 累加和 bf16/fp16 输出舍入以 SQNR 判定，而非逐元素小容差。"""
 
-与 INT8 版 `test_int8_gemm.py` 的关键差异：INT32 累加逐位精确，可以用 `rtol=2e-3` 之类
-的小容差直接对拍；FP8 路径是 FP32 累加 + bf16/fp16 输出舍入，量级判据用 SQNR
-（衡量整体信噪比）而不是逐元素小容差——见 kernel 模块 docstring 的溢出核算："这已经
-超出 FP32 精确整数范围，正确性判据只能是数值接近，不是逐位相等"。
-"""
-
-import torch
 import pytest
+import torch
 
 from operators.quant_fp8.cuda import fp8_gemm as fp8_gemm_cuda
 from operators.quant_fp8.cute import fp8_gemm as fp8_gemm_cute
 from operators.quant_fp8.cutlass import fp8_gemm as fp8_gemm_cutlass
-from operators.quant_fp8.pytorch import reference_fp8_gemm, fp8_gemm_scaled_mm
+from operators.quant_fp8.pytorch import fp8_gemm_scaled_mm, reference_fp8_gemm
 from operators.quant_fp8.triton import fp8_gemm_triton_epilogue, m_bucket
-from operators.quant_fp8.triton.kernel import _fp8_gemm_kernel, M_BUCKET_CAP
+from operators.quant_fp8.triton.kernel import M_BUCKET_CAP, _fp8_gemm_kernel
 
 pytestmark = pytest.mark.gpu
 
-# Qwen3-4B 四类线性层：(projection, N 输出通道, K 输入通道)，与
-# 测试使用的 Qwen3-4B 代表性线性层形状。
+# Qwen3-4B 四类线性层：(projection, N 输出通道, K 输入通道)。
 QWEN3_4B_SHAPES = (
     ("qkv_proj", 6144, 2560),
     ("o_proj", 2560, 4096),

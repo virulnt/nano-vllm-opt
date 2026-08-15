@@ -1,14 +1,4 @@
-"""`build_kv_backend` 的完整能力矩阵（T12，spec §3.7）逐格验证。
-
-判据是迁移 spec §3.7 表格「本轮结束时的目标状态」：8 个 `(mode, attention_backend)`
-组合 × 3 条路径（新鲜 prefill / 分页 prefill / decode），每个 ❌ 格必须抛显式异常
-且异常信息指明缺哪一档，不允许静默回落到别的 backend。
-
-形状统一用原生 CUDA v1 冻结工作点（head_dim=128, num_kv_heads=8, num_q_heads=32），
-block_size 按 attention_backend 取值：cuda/triton 用 nano-vLLM 默认 16，flash_attn
-用它自己的外部约束 256（`RuntimeError: Paged KV cache block size must be divisible
-by 256`，与本项目的 kvcache_block_size 契约无关，是被测第三方库的独立要求）。
-"""
+"""`build_kv_backend` 的 mode、attention backend 与新鲜 prefill、分页 prefill、decode 路径能力矩阵。拒绝组合必须给出缺失能力的显式异常，不能静默回退；flash-attn 的 256 block-size 限制是第三方约束。"""
 
 from types import SimpleNamespace
 

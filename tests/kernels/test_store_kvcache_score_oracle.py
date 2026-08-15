@@ -1,10 +1,4 @@
-"""INT8/FP8 驱逐分数核心数值不变式的 CPU 回归测试。
-
-这些测试不依赖 CUDA，只验证 PyTorch oracle 里的安全 ratio 实现与 layer
-覆盖/累加语义。生产 Triton/CUDA 写核通过 ``test_store_kvcache_int8.py`` 与
-本 oracle 对拍来覆盖；本文件保证 ``pytest -m "not gpu"`` 也能直接验证
-溢出修复和跨层累加不变式。
-"""
+"""INT8/FP8 驱逐分数核心数值不变式的 CPU 回归测试。它独立验证安全 ratio 与跨层覆盖/累加语义，使非 GPU 测试仍覆盖溢出修复与生命周期判据。"""
 
 import pytest
 import torch

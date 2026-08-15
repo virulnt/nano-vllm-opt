@@ -1,9 +1,4 @@
-"""FP16/W8A8/HF 三方对比的子进程隔离：显式 operation 协议，经文件传 request/result。
-
-引擎用全局 process group / 固定 shm，一个进程只能建一个 LLM；三方对比须各起子进程。
-避免'任意 callback'在 spawn 下的 pickle/closure/stdout 问题；每种 operation 由
-worker_main 分派到对应 op_* 实现（分散在各评测脚本中）。
-"""
+"""FP16、W8A8 与 HF 对比的子进程隔离和文件 request/result 协议。引擎的全局 process group 与固定 shm 限制每个进程只能构建一个 LLM。"""
 
 import dataclasses
 import json

@@ -1,25 +1,4 @@
-"""KV 池预算取证：把 `allocate_kv_cache` 的预算分子逐项记录下来。
-
-**为什么必须记这个。** `num_kvcache_blocks` 不是一个环境无关量：
-
-    预算 = total × gpu_memory_utilization − used − peak + current
-    块数 = 预算 // kv_block_bytes(dtype)
-
-`used` 含桌面与其他进程占用的显存。在一张 12 GB 的卡上，桌面占掉约 1.9 GB 时
-原精度权重跑完只剩三百多 MB 给 KV——此时块数的**个位数变化完全由桌面漂移决定**，
-拿来做「INT8 KV 把池翻了几倍」这种跨配置对比会得到不可复现的结论。
-
-本模块给两件东西：
-
-1. `probe_kv_budget()` —— 建 LLM 期间挂钩 `allocate_kv_cache`，记录分子四项；
-2. `drift_note()` —— 跨配置一致性判据。预算分子与 `kvcache_dtype` 无关，故同一
-   权重下 FP16 与 INT8 两格的分子必须相等，块数比必须落在 block 字节比附近。
-   偏离即判为环境漂移，该组数据不得用于跨配置结论。
-
-另给 `blocks_at_zero_env`：把环境占用全部退还后的块数**上界**（连本进程的
-CUDA context 也算作可释放，实际达不到）。它回答的是「这个 OOM 是权重造成的，
-还是这台机器的桌面造成的」——上界仍不够才是前者。
-"""
+"""记录 `allocate_kv_cache` 的预算分子并推导 KV 池块数。FP16 与 INT8 的预算分子应一致而块数比应接近块字节比，否则视为环境显存漂移，不能用于跨配置结论。"""
 
 import torch
 

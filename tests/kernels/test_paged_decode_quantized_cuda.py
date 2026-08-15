@@ -1,20 +1,12 @@
-"""原生 CUDA 融合量化（INT8/FP8）paged decode 的数值测试（单核、split-K、归并）。
-
-判据是 `operators.kv_cache.pytorch.paged_attention_int8_reference`（PyTorch/FP32
-oracle）与既有 Triton 实现，三方对拍；oracle 与待测 CUDA kernel 完全独立实现，
-不共享数据布局假设（`.claude/rules/kernels.md`）。
-
-冻结工作点：payload=int8/E4M3FN、Q dtype=fp16/bf16、head_dim=128、num_q_heads=32、
-num_kv_heads=8（GQA 4:1）、block_size=16。其余组合覆盖在“拒绝路径”用例里。
-"""
+"""原生 CUDA INT8/FP8 scale-only paged decode 的单核、split-K 与归并数值测试。待测 kernel 与 PyTorch/FP32 oracle、既有 Triton 实现三方独立对拍，固定工作点之外的组合走显式拒绝路径。"""
 
 import pytest
 import torch
 
 from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,
-    quantize_symmetric_int8,
     quantize_symmetric_fp8,
+    quantize_symmetric_int8,
 )
 from operators.mini_flash_attention.pytorch import decode_attention_ref
 from operators.mini_flash_attention.triton.paged_decode_quantized import (

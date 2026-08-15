@@ -97,8 +97,8 @@ class Config:
     #   "cuda" / "cutlass"  性能优先：逐算子族在手写 CUDA 与 CUTLASS 间取实测更快的
     #                       一个（当前默认）；两键当前解析结果相同，理由见
     #                       _OPERATOR_BACKEND_DEFAULTS
-    # 默认脱离 Triton 是 CUTLASS/CUDA 迁移完成后的明确决定，分档取舍与实测数据见
-    # results/operators/int8-paged-attention/tile-search.md。要强制某个算子族走
+    # 默认脱离 Triton 是 CUTLASS/CUDA 迁移完成后的明确决定，分档取舍的冻结结论边界见
+    # docs/optimization-report.md。要强制某个算子族走
     # 特定实现（数值对拍、复现旧路径）请显式传对应子字段，子字段一律压过主开关。
     operator_backend: str = "cutlass"
     attention_backend: str | None = None
@@ -183,8 +183,8 @@ class Config:
         # "cuda"/"cutlass" 当前逐字段解析结果相同（两键分开写因为相同来自实测而非
         # 设计不变式，某算子族反超时只改一行）。GEMM 均指向 cutlass 而非手写 CUDA
         # GEMM（operators/gemm/cuda、operators/quant_fp8/cuda）：后者结构性慢于
-        # tensor core 路线，是数值对拍用的 correctness-first 基线，实测数据见
-        # results/operators/int8-paged-attention/tile-search.md。要用手写 CUDA GEMM
+        # tensor core 路线，是数值对拍用的 correctness-first 基线；历史逐 shape
+        # 原始表已在冻结阶段清理。要用手写 CUDA GEMM
         # 请显式传 w8a8_int8_gemm_backend="cuda" / w8a8_fp8_gemm_backend="cuda"。
         "cuda": {
             "attention_backend": "cuda",

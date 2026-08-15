@@ -1,9 +1,4 @@
-"""Qwen3 decode Q/K 前处理 production baseline 与 fused 路径基准。
-
-baseline 必须在 ``TORCH_COMPILE_DISABLE=0`` 的独立进程中运行，计时范围是两次
-compiled RMSNorm、一次 compiled RoPE 与一次当前 KV store。结果写入 ``data/`` 时
-统一附带 protocol manifest；import 本模块不会编译 native extension。
-"""
+"""Qwen3 decode Q/K 前处理的 production baseline 与 fused 路径基准。baseline 在独立的 compiled 进程运行，计时包含两次 RMSNorm、RoPE 与当前 KV store。"""
 
 from __future__ import annotations
 
@@ -17,7 +12,7 @@ from typing import Callable
 import torch
 
 from tests.benchmarks.protocol import fingerprint_dataset, write_result_document
-from tests.benchmarks.timing import measure_cuda_us, summarize_samples_us
+from tests.benchmarks.timing import summarize_samples_us
 
 NUM_Q_HEADS = 32
 NUM_KV_HEADS = 8
@@ -284,56 +279,6 @@ def _captured_replay(operation: Callable[[], torch.Tensor]) -> Callable[[], None
     return replay
 
 
-def benchmark_path_cell(
-    path: str,
-    execution: str,
-    tokens: int,
-    model_dtype: torch.dtype,
-    kv_mode: str,
-    with_score: bool,
-    store_backend: str = "cuda",
-    *,
-    warmup: int,
-    repeats: int,
-) -> dict:
-    """测量 baseline/fused 在 eager launch 或 CUDA graph replay 下的一格。"""
-    case = make_baseline_case(tokens, model_dtype, kv_mode, with_score)
-    if path == "baseline":
-        operation = baseline_operation(case, kv_mode, store_backend)
-    elif path == "fused":
-        operation = fused_operation(case)
-    else:
-        raise ValueError(f"未知 benchmark path: {path!r}")
-    if execution == "cudagraph":
-        measured = _captured_replay(operation)
-    elif execution == "eager":
-        measured = operation
-    else:
-        raise ValueError(f"未知 execution: {execution!r}")
-
-    measured()
-    torch.cuda.synchronize()
-    kernels = cuda_kernel_names(measured) if tokens else []
-    timing = measure_cuda_us(measured, warmup=warmup, repeats=repeats)
-    ordered = sorted(timing.samples_us)
-    p99 = ordered[max(0, math.ceil(0.99 * len(ordered)) - 1)]
-    return {
-        "path": path,
-        "tokens": tokens,
-        "model_dtype": str(model_dtype),
-        "kv_mode": kv_mode,
-        "score": with_score,
-        "store_backend": store_backend,
-        "execution": execution,
-        "median_us": timing.median_us,
-        "p90_us": timing.p90_us,
-        "p99_us": p99,
-        "samples_us": list(timing.samples_us),
-        "kernel_count": len(kernels),
-        "kernel_names": kernels,
-    }
-
-
 def benchmark_pair_cell(
     execution: str,
     tokens: int,
@@ -391,30 +336,6 @@ def benchmark_pair_cell(
             }
         )
     return rows[0], rows[1]
-
-
-def benchmark_cell(
-    tokens: int,
-    model_dtype: torch.dtype,
-    kv_mode: str,
-    with_score: bool,
-    *,
-    warmup: int,
-    repeats: int,
-) -> dict:
-    """兼容 Change 0 调用点：测一格 eager production baseline。"""
-    row = benchmark_path_cell(
-        "baseline",
-        "eager",
-        tokens,
-        model_dtype,
-        kv_mode,
-        with_score,
-        warmup=warmup,
-        repeats=repeats,
-    )
-    row.pop("path")
-    return row
 
 
 def evaluate_performance_gates(rows: list[dict]) -> dict:

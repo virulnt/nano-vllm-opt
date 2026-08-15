@@ -3,15 +3,15 @@
 import pytest
 import torch
 
-from operators.mini_flash_attention.triton.paged_decode_quantized import (
-    auto_quantized_decode_num_splits,
-    paged_decode_quantized,
-)
 from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,
     quantize_symmetric_int8,
 )
 from operators.mini_flash_attention.pytorch import decode_attention_ref
+from operators.mini_flash_attention.triton.paged_decode_quantized import (
+    auto_quantized_decode_num_splits,
+    paged_decode_quantized,
+)
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
 # 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。

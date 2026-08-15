@@ -1,26 +1,6 @@
-"""SmoothQuant 的等价变换与 W8 量化纯函数。
+"""提供 SmoothQuant 等价变换与 W8 量化的纯函数，仅用于数值 oracle 和对拍。
 
-要解决的问题来自 Task 1 的归因：激活误差是权重误差的约 3 倍，且 144 个可量化模块里
-94 个呈现"固定通道离群"——少数几列跨 token 持续很大。per-token 的激活 scale 挂在外维 M，
-与离群所在的内维 K 正交，压不住这种纹理。
-
-SmoothQuant 的做法是把难度搬家而不是压制：在 RMSNorm 与它下游 Linear 之间插入一对
-互逆的对角缩放，离线折进权重，运行期一条乘法都不多。
-
-    gamma' = gamma / s
-    W'[:, j] = W[:, j] * s[j]
-    s_j = act_absmax_j^alpha / weight_absmax_j^(1-alpha)
-
-只有"输出被唯一一组 Linear 消费"的 norm 才能这样折叠。Qwen3 每层正好两处：
-
-    input_layernorm          -> {q,k,v}_proj
-    post_attention_layernorm -> {gate,up}_proj
-
-`o_proj` 与 `down_proj` 前面没有可直接吸收缩放的 RMSNorm，因此仍做 W8 量化，但不参与
-离线 SmoothQuant fold。这样折叠范围与标准 QKV/fc1 映射一致，也避免同时扰动两个待量化矩阵。
-
-这些纯函数用于独立数值 oracle 与对拍；运行时正式 W8A8 路径只加载
-compressed-tensors 标准产物。
+只有输出由唯一 Linear 组消费的 RMSNorm 可以折叠缩放；正式 W8A8 路径只加载 compressed-tensors 产物，不使用本模块。
 """
 
 from datetime import datetime, timezone

@@ -1,25 +1,4 @@
-"""Serving narrative benchmark：并发阶梯下的 TTFT/ITL/吞吐与 KV 容量取证。
-
-本入口服务于 Baseline → Diagnosis → Optimization → Attribution 叙事里的端到端
-serving 表，而不是替代 kernel 微基准。它固定一组 synthetic 多用户请求，逐个并发格
-起独立子进程构建 LLM，记录：
-
-- KV bytes/token、KV 池容量、同负载理论容量；
-- TTFT、ITL/TPOT、output tok/s、峰值显存；
-- OOM/调度失败边界的原始错误证据。
-
-每格单起进程是刻意的：引擎持有全局 process group / 固定 shm，且 KV 池大小受当时
-显存环境影响。失败格保留在 JSON 里，不因为后续格成功而删除。
-
-`--stage` 打开消融模式：按「每级只多开一个变量」的阶梯逐级重跑整条并发阶梯，汇总成
-一张消融表（每级的 KV 容量、满足 SLO 的最大并发、固定单用户出词速率处的吞吐、该点
-的 P99）。裸吞吐跨配置不可比——把 batch 调大总能把它做高，代价是每个用户变慢；固定
-单用户速率处取值才是可比口径。
-
-
-测试入口：
-    uv run pytest tests/benchmarks -q
-"""
+"""端到端 serving 基准，记录并发阶梯下的延迟、吞吐、KV 容量与失败边界。每个并发格单起进程，因引擎的全局 process group、固定 shm 和随环境变化的 KV 池不能在同一进程可靠复用。"""
 
 from __future__ import annotations
 

@@ -1,9 +1,7 @@
-// mini-flash-attention CUDA extension：dense / varlen / paged FP16/BF16 的入口与分派。
-//
-// 数学核心来自 mini-flash-attention；本文件重写接口校验、softmax scale、paged page-size
-// 契约和 split 启发式。dense 为 [B,S,H,D]，varlen 为 [total,H,D]，paged KV 为
-// [blocks,page,Hkv,D] + int32 block_table；量化 paged 路径在专属翻译单元，不经此处回退。
-// 全部 launch 使用 PyTorch 当前 stream，无 host 同步，可 CUDA graph capture。
+// mini-flash-attention CUDA extension 的 dense、varlen 与原精度 paged FP16/BF16 入口及分派。
+// 注意力数学复用上游 mini-flash-attention；本文件只负责本地校验、布局契约与 launch 配置。
+// dense 为 [B,S,H,D]，varlen 为 [total,H,D]，paged KV 为 [blocks,page,Hkv,D] + int32 block_table。
+// INT8/FP8 paged KV 必须走专属入口，不得经此路径回退。
 
 #include "dispatch.h"
 #include "flash.h"

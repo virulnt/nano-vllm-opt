@@ -1,14 +1,6 @@
-"""native CUTLASS INT8 GEMM backend 的加载与包装。
+"""原生 CUTLASS INT8 GEMM backend 的加载与包装，以 tensor-core IMMA 和 EVT epilogue 应用 FP32 scale。
 
-与 `operators.gemm.cuda` 同一套约束：import 不编译、缺 CUDA 显式报错、不静默 fallback
-到其他 backend、走当前 CUDA stream。数学契约与 `operators.gemm.pytorch`/`.triton`/`.cuda`
-完全一致（见各自模块 docstring），这里只是换一条 CUTLASS EVT（epilogue visitor tree）
-+ tensor core (IMMA) 路线，与 `operators.gemm.cuda` 的手写 dp4a blocktiling 是平级对照，不是
-它的优化版本。
-
-依赖仓库自带的 `third_party/cutlass` submodule（头文件库，不需要预编译）：
-
-    git submodule update --init third_party/cutlass
+导入不构建 extension；CUDA 或 CUTLASS 不可用时显式报错、不回退到其他 backend，并使用当前 CUDA stream。
 """
 
 from __future__ import annotations

@@ -1,28 +1,7 @@
 #!/usr/bin/env python3
-"""quant operator 的三 backend correctness 入口（可直接运行）。
+"""Per-token INT8 quantization 三 backend correctness 入口。
 
-    uv run python operators/fused_quant/quant_test.py
-    uv run python operators/fused_quant/quant_test.py --backends pytorch,triton
-
-判据是 `operators.fused_quant.pytorch` 里由公式直接算出的期望值。triton 与 cuda 各自独立与
-它对齐，不互相当 oracle（`.claude/rules/kernels.md`）。
-
-误差怎么看：这是**量化**输出，比较的不是浮点距离而是三项。
-
-``scale``：三方都算 ``absmax / 127``，absmax 是 max 归约（无累加顺序差异），但
-**除法本身的实现不同**——PyTorch 与 Triton 把「除以浮点常量」降级成乘以 fp32 倒数，
-CUDA backend 走 IEEE ``div.rn.f32``。实测 bf16 输入下两者相差 1 ULP，且 CUDA 侧才是
-正确舍入的那个（例：absmax=1.6171875 时精确值 ``0x1.a142850a…p-7``，CUDA 给
-``0x1.a14286p-7``、另两方给 ``0x1.a14284p-7``）。故这一项按 1 ULP 相对误差判，
-而不是要求逐位相等；这个差异是已知且有界的，不是待修的缺陷。
-
-``q`` 的 INT8 LSB 差异：同一个「除法 vs 乘倒数」差异会让恰好落在 ``x.5`` 舍入平局点上
-的元素跳一格，因此允许 1 LSB。但**只允许发生在平局点上**——这一条由下面的
-"tie distance" 用例直接验证：所有不一致元素的 ``x/scale`` 必须离半整数足够近。
-成片的、非平局点的差异一定是公式或 opmath 口径错了，那时 tie distance 会立刻失败。
-
-``q`` 的失配比例：作为量级 sanity check 保留。bf16 极小值这类退化输入下取值极粗，
-落在平局点上的元素天然更多，所以这类用例的门限单独放宽，判据交给 tie distance。
+生产 backend 只与独立公式 oracle 对拍；允许的 scale ULP 和 payload LSB 差异必须受 tie-distance 判据约束。
 """
 
 from __future__ import annotations
@@ -245,7 +224,8 @@ def main() -> int:
         _graph_replay(report, "triton", quant_triton)
 
     if "cuda" in backends:
-        from operators.fused_quant.cuda import load_extension, quant_per_token as quant_cuda
+        from operators.fused_quant.cuda import load_extension
+        from operators.fused_quant.cuda import quant_per_token as quant_cuda
 
         if try_load(report, load_extension, "operators.fused_quant.cuda extension"):
             with report.guard("cuda"):

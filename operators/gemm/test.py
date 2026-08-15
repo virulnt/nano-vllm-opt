@@ -1,24 +1,7 @@
 #!/usr/bin/env python3
-"""gemm operator 的四 backend correctness 入口（可直接运行）。第五个 backend
-`cute/` 不接入本 CLI，其正确性对拍在 `tests/kernels/test_int8_gemm.py`。
+"""INT8 GEMM backend correctness 入口，生产实现均与独立 float64 oracle 对拍。
 
-    uv run python operators/gemm/test.py
-    uv run python operators/gemm/test.py --backends pytorch,triton
-
-判据是 `operators.gemm.pytorch.reference_int8_gemm`——float64 精确整数参考（见该模块
-docstring）。triton/cuda/cutlass 三方各自独立与它对齐，不互相当 oracle
-（`.claude/rules/kernels.md`）。
-
-误差用 `relative_error`（按 ``max|expected|`` 归一的最大绝对误差）。int32 累加在三方
-之间是逐位精确的，唯一的差异来源是 fp16/bf16 输出转换的舍入，量级远小于
-``5e-3``——门限留了充分余量给不同 tile 配置下累加顺序造成的浮点误差抖动，不是在放宽
-正确性标准。
-
-``K`` 非 16 元素整除的边界：`cuda`（dp4a blocktiling）在 `pack_int8x4` 里逐字节 mask 尾部，
-支持任意 K，走数值对拍；`cutlass`（EVT + 128-bit 向量化访存）要求 K 是 16 元素的整数倍
-（tensor core int8 mma 的对齐约束，与 vLLM 等生产 CUTLASS kernel 一致），非对齐 K 必须
-显式报错——这不是没做完，是这条路线的真实约束，用例验证的是"报错"而不是"凑合出数"。
-Qwen3-4B 的全部实际 K（2560/4096/9728）都是 16 的整数倍，不受影响。
+CUDA 支持任意 K；CUTLASS 要求 K 为 16 的倍数并必须显式拒绝其他输入。
 """
 
 from __future__ import annotations
@@ -224,7 +207,8 @@ def main() -> int:
         _graph_replay(report, "triton", int8_gemm_triton)
 
     if "cuda" in backends:
-        from operators.gemm.cuda import int8_gemm as int8_gemm_cuda, load_extension
+        from operators.gemm.cuda import int8_gemm as int8_gemm_cuda
+        from operators.gemm.cuda import load_extension
 
         if try_load(report, load_extension, "operators.gemm.cuda extension"):
             fn = lambda a, b, as_, bs, dt: int8_gemm_cuda(a, b, as_, bs, dt)  # noqa: E731

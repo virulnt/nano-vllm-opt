@@ -1,15 +1,14 @@
-"""QuantizedLinear：量化开关下权重存储、weight_loader 量化、forward 数值正确性。
-单进程 world_size=1。运行: pytest tests/test_quantized_linear.py (需 CUDA)"""
+"""QuantizedLinear 的权重存储、weight loader 量化与 forward 数值正确性测试。"""
 
-import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import os
+
+import pytest
 import torch
 import torch.distributed as dist
-import pytest
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），
 # 由根 conftest 的 gpu marker 钩子统一在无卡环境跳过。

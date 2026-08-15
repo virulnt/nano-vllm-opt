@@ -1,10 +1,8 @@
 #pragma once
 
-// 原生 CUDA 融合量化（INT8/FP8）paged decode attention 的参数与入口声明。
-//
-// 与 decode.cuh（CuTe FlashAttention）完全独立：decode 的 M=1 不适合把分页寻址、
-// per-token scale 与 online softmax 强行改写成 GEMM。INT8 与 FP8 payload 都是 1 byte，
-// 因而共享同一套 warp 协作访存和归约；仅 4-byte payload 向量的 widening 不同。
+// 原生 CUDA 融合 INT8/FP8 scale-only paged decode 的参数、warp 映射常量与入口声明。
+// 它独立于上游 CuTe M=1 decode；INT8/FP8 共用 4-byte payload 访存和归约，仅 widening 不同。
+// 参数描述 Q、分页 payload/FP32 scale、block table 与输出布局；不为其他量化格式提供替代路径。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>

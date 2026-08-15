@@ -1,4 +1,5 @@
 import math
+
 import torch
 from torch import nn
 
@@ -12,7 +13,6 @@ def apply_rotary_emb(
     x1, x2 = torch.chunk(x.float(), 2, dim=-1)
     y1 = x1 * cos - x2 * sin
     y2 = x2 * cos + x1 * sin
-    # [x1 cos - x2 sin , x1sin + x2cos]
     return torch.cat((y1, y2), dim=-1).to(x.dtype)
 
 
@@ -52,7 +52,6 @@ class RotaryEmbedding(nn.Module):
         super().__init__()
         self.head_size = head_size
         assert rotary_dim == head_size
-        # 两两分组, 不同组角频率不一样，相当于h, min, s
         inv_freq = 1.0 / (base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
         if rope_scaling and rope_scaling.get("rope_type") in ("llama3", "llama3.1"):
             inv_freq = _apply_llama3_scaling(inv_freq, rope_scaling)
@@ -79,7 +78,6 @@ class RotaryEmbedding(nn.Module):
 
 # rope_scaling 是 dict（不可 hash），无法直接用 functools.lru_cache，改用手写缓存。
 # 缓存的意义：多层若参数相同则复用同一份 cos_sin_cache buffer，省显存。
-# 为啥可以缓存的原因是，RoPE的值(角度值)完全由位置和频率决定，与输入内容无关
 _rope_cache: dict = {}
 
 

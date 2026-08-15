@@ -1,10 +1,4 @@
-"""w4a16 量化模式插桩：权重存储形状（GPTQ 原生 packed int4 + group scale）。
-
-GPTQ 原生 layout：沿输入维 K 每 8 个 int4 打包进一个 int32，输出维 N 在 dim 1，
-故 weight 形状 (K//8, N)、weight_scale 形状 (K//g, N)。
-
-运行: pytest tests/test_w4a16_linear.py -v
-"""
+"""W4A16 量化模式插桩的 GPTQ packed int4 权重与 group scale 布局测试。权重沿输入维每 8 个 int4 打包为一个 int32，布局为 `(K//8, N)`，scale 为 `(K//g, N)`。"""
 
 import sys
 from pathlib import Path
@@ -14,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import torch
 import torch.distributed as dist
 
-from myvllm.layers.linear import set_quant_mode, ColumnParallelLinear, RowParallelLinear
+from myvllm.layers.linear import ColumnParallelLinear, RowParallelLinear, set_quant_mode
 
 
 def _ensure_pg():

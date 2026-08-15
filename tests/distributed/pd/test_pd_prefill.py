@@ -1,4 +1,5 @@
 import os
+
 import pytest
 
 pytestmark = pytest.mark.gpu
@@ -7,9 +8,10 @@ MODEL = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
 
 
 def test_prefill_returns_first_token_and_kv():
+    from transformers import AutoTokenizer
+
     from myvllm.config import Config
     from myvllm.engine.pd_engine import PrefillWorker, blocks_needed
-    from transformers import AutoTokenizer
 
     config = Config(MODEL, enforce_eager=True, tensor_parallel_size=1, gpu_memory_utilization=0.35)
     tok = AutoTokenizer.from_pretrained(MODEL)

@@ -1,22 +1,16 @@
-"""RTN 量化与内部 W4 打包格式验证。
-
-这些纯函数作为 compressed-tensors loader 与 W4 kernel 的数值 oracle；生产量化统一
-由 llm-compressor 完成。
-
-运行: pytest tests/test_rtn_quant.py -v
-"""
+"""RTN 量化与内部 W4 打包格式验证。纯函数仅作为 compressed-tensors loader 与 W4 kernel 的数值 oracle，生产量化由 llm-compressor 完成。"""
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import torch
 import pytest
+import torch
 
 from myvllm.quant.rtn import (
-    GPTQ_ZERO_POINT,
     GPTQ_V1_STORED_ZERO,
+    GPTQ_ZERO_POINT,
     PACK_FACTOR,
     dequant_gptq_sym,
     make_g_idx,

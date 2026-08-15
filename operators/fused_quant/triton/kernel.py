@@ -6,7 +6,6 @@ import torch
 import triton
 import triton.language as tl
 
-
 _SYM_MAX = 127.0
 _SYM_MAX_TL = tl.constexpr(_SYM_MAX)
 

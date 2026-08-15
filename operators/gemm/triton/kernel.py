@@ -1,11 +1,6 @@
-"""INT8×INT8→INT32 GEMM（Triton），反量化融进 epilogue。
+"""Triton INT8×INT8→INT32 GEMM，在 epilogue 以 FP32 per-row scale 反量化。
 
-权重 ``b`` 布局为 ``[N, K]``（与 ``nn.Linear`` 权重一致），计算 ``a @ b.T``。
-kernel 内把 b 当作 ``[K, N]`` 来索引（行 ``offs_k``、列 ``offs_n``），
-这个"隐式转置"省掉一次物理拷贝——`b` 沿 K 连续，正是 `tl.dot` 想要的布局。
-
-``a_scale`` per-row(M)、``b_scale`` per-row(N)，epilogue 做 ``acc.f32 * a_scale * b_scale``，
-int32 累加结果不落 HBM。
+``b`` 保持 ``[N, K]`` 的 ``nn.Linear`` 布局并按 ``[K, N]`` 索引，以计算 ``a @ b.T`` 而不物理转置。
 """
 
 import torch
@@ -59,8 +54,7 @@ def _int8_gemm_kernel(
     offs_k = tl.arange(0, BLOCK_K)
 
     a_ptrs = A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
-    # b 视作 [K, N]: 行 offs_k、列 offs_n
-    # "隐式转置"省去物理拷贝
+    # b 视作 [K, N]：行 offs_k、列 offs_n（"隐式转置"）
     b_ptrs = B_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
@@ -72,13 +66,12 @@ def _int8_gemm_kernel(
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
-    # epilogue:反量化融合,int32 不落 HBM
+    # epilogue：反量化融合，int32 累加结果不落 HBM。
     a_scale = tl.load(As_ptr + offs_m, mask=offs_m < M, other=0.0).to(tl.float32)
     b_scale = tl.load(Bs_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
     c = acc.to(tl.float32) * a_scale[:, None] * b_scale[None, :]
-    c = c.to(C_ptr.dtype.element_ty)  # 跟随输出 tensor dtype（fp16 / bf16）
+    c = c.to(C_ptr.dtype.element_ty)
     c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
-    # 全程只写了一次HBM
     tl.store(c_ptrs, c, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
 

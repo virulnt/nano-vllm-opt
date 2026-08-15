@@ -1,10 +1,4 @@
-"""融合 FP8 E4M3FN KV 写入核测试。
-
-FP8 的 Triton/PyTorch 中点舍入方向并不完全相同，不能照搬 INT8 的逐位判据。这里的
-两级门禁是 spec §2.4 的契约：反量化值在 FP8 一 ULP 对应的相对容差内，payload 的
-不同元素不超过 1%，且任何不同至多一 ULP。量化前的显式 ±finfo.max 钳位必须让 BF16
-极值也不会写出 NaN。
-"""
+"""融合 FP8 E4M3FN KV 写入核测试。Triton 与 PyTorch 的中点舍入方向可能不同，故反量化值按一 ULP 相对容差、payload 差异按比例及至多一 ULP 判定，并要求 BF16 极值不会写出 NaN。"""
 
 import pytest
 import torch

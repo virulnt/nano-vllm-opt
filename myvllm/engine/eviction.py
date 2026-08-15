@@ -1,9 +1,6 @@
-"""块级 PagedEviction 的触发、候选选择与执行（stage4 设计 3.1–3.6）。
+"""执行块级 PagedEviction 的触发、候选选择与回收。
 
-决策在调度器侧执行：CPU 收集候选块表下标，对 GPU 旁挂分数张量做一次
-小规模 gather + 排序拷回，每序列每 block_size 步至多一次，不进前向热路径。
-分数张量由融合写入核在量化前按物理 slot/head 幂等写入并跨层累加。
-候选恒为整块；块分数是跨层累加后的 token/head 算术均值。
+候选始终是整块，最近窗口和未封闭尾块受保护；共享块统一由 ``BlockManager.evict`` 按解引用语义处理。
 """
 
 from dataclasses import dataclass

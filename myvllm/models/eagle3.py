@@ -1,21 +1,6 @@
-"""EAGLE-3 draft head（Stage A，非 engine 集成）。
+"""提供非 tensor-parallel、chain 模式的 EAGLE-3 draft head 与 checkpoint 加载。
 
-只覆盖 chain 模式（``top_k=1`` 贪心单链，官方树形算法的合法退化）。
-draft 自身的 K/V（``prime``/``forward_chain`` 的 ``kv_cache`` 参数）由调用方
-以普通 Python 局部变量持有、跨多次调用增量扩展，不接入 ``Sequence``/
-``BlockManager`` 的分页生命周期，也不读写 ``myvllm.utils.context`` 的全局
-``Context``——这是与本仓库 target 模型 attention 路径的刻意差异，因为 Stage A
-只服务单序列，不需要分页 KV；但这份 KV **必须**跨 decode step 持久化并覆盖
-真实历史，见 ``prime`` 的 docstring 与
-``docs/findings/eagle3-chain-mode-stage-a-probe.md``——早期版本每次调用都从空
-KV 起步是 accept length 恒为 1.0 的根因，不是"可选的简化"。
-
-与 spec 3.2 节计划的一处偏离：MLP 没有复用 ``myvllm.models.llama.LlamaMLP``。
-原因是 checkpoint 把 ``gate_proj``/``up_proj`` 存成两个独立张量，而
-``LlamaMLP`` 内部用 ``MergedColumnParallelLinear`` 要求合并存储，直接复用
-需要先做一次「拆分权重再合并加载」的映射，且会引入不必要的 TP-parallel
-语义（本模型明确不做 TP）。这里改为三个独立 ``nn.Linear``，与 checkpoint
-张量名 1:1 对应，加载更简单也更不容易出错。
+调用方持有的普通 KV 必须跨 decode step 覆盖完整历史，且不接入 ``Sequence``、``BlockManager`` 或全局 ``Context``；draft RoPE 固定为与 AngelSlim checkpoint 一致的 10000。
 """
 
 import json
@@ -50,7 +35,6 @@ _CHECKPOINT_FIELDS = (
 # 根本不保存 `rope_theta`，`hasattr` 判定为 False）。checkpoint 里那个
 # `rope_theta: 1000000` 是从 target Qwen3-4B 的配置抄下来的惰性字段，AngelSlim
 # 自身从未读取；照它建 RoPE 会让 draft 的注意力与训练分布不一致。
-# 该常量与 `config.rope_theta` 的分歧是有意的：draft 训练时用的就是这个默认值。
 _ANGELSLIM_DRAFT_ROPE_THETA = 10000.0
 # 与目标模型必须一致的字段：不一致说明 draft head 与 target 不是配对训练的
 # checkpoint，继续跑只会产出无意义的 draft。
@@ -217,7 +201,7 @@ class Eagle3DraftModel(nn.Module):
         真实历史（无论是 prefill 的整段 prompt 还是此前 decode 步已接受的
         token）总是先经过与本方法等价的处理，让 ``stable_kv`` 覆盖从序列开头
         到当前位置的完整上下文，``forward_chain`` 的 seed 步骤只是这条链上的
-        最后一步。详见 ``docs/findings/eagle3-chain-mode-stage-a-probe.md``。
+        最后一步。
 
         ``fused_features_seq[p]``/``token_ids_seq[p]`` 是"预测关系"配对，不是
         同位置配对：``fused_features_seq[p]`` 是 target 处理完某个真实位置

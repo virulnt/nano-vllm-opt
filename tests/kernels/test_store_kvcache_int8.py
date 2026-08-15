@@ -1,9 +1,4 @@
-"""融合 quantize-and-scatter INT8 写核测试（scale-only 对称契约）。
-
-判据是**与 PyTorch oracle 逐位相等**，不是容差比对：写侧只有 absmax 归约、一次
-`div.rn.f32`、`floor(x+0.5)` 与钳位，两侧的每一步都能对上，容差会把舍入模式的
-分歧（截断 vs round-half-up）盖掉——那正是这条路径最容易写错的地方。
-"""
+"""融合 quantize-and-scatter INT8 KV 写入核测试，使用 scale-only 对称契约。写侧算术可逐步对齐 PyTorch oracle，故必须逐位相等以暴露截断与 round-half-up 等舍入分歧。"""
 
 import pytest
 import torch

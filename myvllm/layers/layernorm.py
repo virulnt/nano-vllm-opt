@@ -1,14 +1,14 @@
 import torch
 from torch import nn
 
-from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_quantized_cuda
-from operators.fused_quant.cuda import rmsnorm_quantized_fp8 as rmsnorm_quantized_fp8_cuda
 from myvllm.layers.linear import (
     get_execution_plan,
     get_w8a8_fp8_producer_backend,
     get_w8a8_int8_producer_backend,
 )
 from myvllm.quant.scheme import ExecutionPlan
+from operators.fused_quant.cuda import rmsnorm_quantized as rmsnorm_quantized_cuda
+from operators.fused_quant.cuda import rmsnorm_quantized_fp8 as rmsnorm_quantized_fp8_cuda
 
 
 def _rmsnorm_quantized_impl(plan: ExecutionPlan, backend: str):

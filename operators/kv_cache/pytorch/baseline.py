@@ -1,9 +1,5 @@
-"""INT8 KV Cache 的纯 PyTorch correctness oracle。
-
-契约是 scale-only 对称 INT8：payload 为 `torch.int8`，缩放页是每个 (token, kv_head)
-一个 `float32`，没有零点。融合 kernel 的判据以本模块为准，因此这里只写最直白的
-张量表达式，不做任何 tile 化或 kernel 侧的地址假设。
-"""
+"""scale-only INT8 KV cache 的独立 PyTorch oracle。
+Payload 为 ``torch.int8``，每个 ``(token, kv_head)`` 配一个无零点 FP32 scale；实现不复用 kernel 的 tile 或寻址逻辑。"""
 
 import functools
 

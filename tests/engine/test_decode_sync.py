@@ -1,10 +1,4 @@
-"""T0 回归：decode 路径不得产生隐式设备到主机同步。
-
-`.superpowers/specs/2026-08-19-quantized-kv-runtime-cuda-design.md` §2.1 —— 修前
-`ModelRunner.prepare_decode` 用内建 `max()` 作用于已转 CUDA 的 `context_lens`，
-逐元素比较触发设备到主机同步；`Context.max_seqlen_k` 因此变成 0 维张量，沿路径
-一路把张量比较、`math.ceil` 等主机运算污染成隐式同步点。
-"""
+"""回归测试：decode 路径不得因 CUDA `context_lens` 上的 Python `max()` 或后续主机运算产生隐式设备到主机同步。"""
 
 import os
 import sys

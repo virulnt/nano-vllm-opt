@@ -1,9 +1,9 @@
 import torch
-from torch import nn
-import torch.nn.functional as F
 import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
 
-from myvllm.layers.quant import fp8_quant_per_token, quant_per_token, quant_per_channel
+from myvllm.layers.quant import fp8_quant_per_token, quant_per_channel, quant_per_token
 from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
 
@@ -25,7 +25,8 @@ _ACTIVATION_QUANT_BY_PLAN = {
     ExecutionPlan.W8A8_FP8: fp8_quant_per_token,
 }
 
-# 量化开关（照搬 attention.py 的模块级后端开关惯例），由 ModelRunner 设置
+# 进程级量化开关，由 ModelRunner 在构造各层之前设置（与 myvllm/engine/kv_backend.py
+# 的模块级 backend 开关同一惯例）。
 _QUANT_MODE: str | None = None
 _W8A8_PRODUCER_FUSION = True
 _W8A8_INT8_PRODUCER_BACKEND = "triton"
@@ -34,8 +35,9 @@ _W8A8_INT8_GEMM_BACKEND = "triton"
 _W8A8_FP8_GEMM_BACKEND = "auto_probe"
 
 # quant_mode 字符串 -> 执行方案。"int8" 是在线对照路径，"w8a8_int8"/"w8a8_fp8" 是
-# 离线 compressed-tensors 产物路径；三者在 GEMM 语义上分别对应 §3 匹配表的
-# W8A8_INT8/W8A8_FP8 两行（在线 int8 与离线 int8 复用同一执行方案，权重/激活语义
+# 离线 compressed-tensors 产物路径；三者在 GEMM 语义上分别对应
+# `myvllm/quant/scheme.py:match_execution_plan` 匹配表的 W8A8_INT8/W8A8_FP8 两行
+# （在线 int8 与离线 int8 复用同一执行方案，权重/激活语义
 # 逐位相同，区别只在权重来自在线量化还是产物直载）。"w4a16" 不在这张表里，
 # 走 LinearBase 里独立的 packed-int4 分支，不经 QuantScheme。
 _EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
