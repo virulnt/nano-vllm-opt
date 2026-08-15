@@ -233,6 +233,10 @@ at::Tensor causal_conv_update_packed_multi_cuda(const at::Tensor &projected_qkv,
                                                 const at::Tensor &weight, const at::Tensor &state_slots,
                                                 const at::Tensor &out_slots, const at::Tensor &verify_cu,
                                                 bool programmatic);
+// 定义在 causal_conv_prefill.cu。
+at::Tensor causal_conv1d_prefill_varlen_cuda(const at::Tensor &x, const at::Tensor &weight, const at::Tensor &cu,
+                                            const c10::optional<at::Tensor> &state,
+                                            const c10::optional<at::Tensor> &slots);
 // 定义在 gdn_decode_core.cu。
 at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &A_log,
                                        const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
@@ -286,10 +290,17 @@ std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_fp8_kernel_attri
 void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, const at::Tensor &scale, double qmax,
                                     double scale_min);
 void checkpoint_dequantize_state_cuda(const at::Tensor &q, const at::Tensor &scale, const at::Tensor &dst);
+void checkpoint_gather_flashinfer_cuda(const at::Tensor &pool, const c10::optional<at::Tensor> &scales,
+                                       const at::Tensor &rows, const at::Tensor &dst);
+void checkpoint_scatter_flashinfer_cuda(const at::Tensor &src, const at::Tensor &pool,
+                                        const c10::optional<at::Tensor> &scales, const at::Tensor &rows,
+                                        double qmax, double scale_min);
 }  // namespace nano_gdn
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.recurrent.gdn CUDA backend";
+    m.def("causal_conv1d_prefill_varlen", &nano_gdn::causal_conv1d_prefill_varlen_cuda, py::arg("x"), py::arg("weight"),
+          py::arg("cu_seqlens"), py::arg("conv_state"), py::arg("state_slots"));
     m.def("gated_rmsnorm_quantized_fp8", &nano_gdn::gated_rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("gate"),
           py::arg("weight"), py::arg("eps"));
     m.def("gated_rmsnorm_quantized", &nano_gdn::gated_rmsnorm_quantized_cuda, py::arg("x"), py::arg("gate"),
@@ -355,4 +366,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("scale"), py::arg("qmax"), py::arg("scale_min"));
     m.def("checkpoint_dequantize_state", &nano_gdn::checkpoint_dequantize_state_cuda, py::arg("q"),
           py::arg("scale"), py::arg("dst"));
+    m.def("checkpoint_gather_flashinfer", &nano_gdn::checkpoint_gather_flashinfer_cuda, py::arg("pool"),
+          py::arg("scales"), py::arg("rows"), py::arg("dst"));
+    m.def("checkpoint_scatter_flashinfer", &nano_gdn::checkpoint_scatter_flashinfer_cuda, py::arg("src"),
+          py::arg("pool"), py::arg("scales"), py::arg("rows"), py::arg("qmax"), py::arg("scale_min"));
 }

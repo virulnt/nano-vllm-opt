@@ -31,7 +31,7 @@ _SEMANTIC_PLACEMENTS = frozenset({PLACEMENT_FORK, PLACEMENT_PROMPT_TAIL, PLACEME
 # 预留顺序：已证明共享的分叉点最先，其次重放 / 续写点，固定间隔点最后。
 _PLACEMENT_PRIORITY = {PLACEMENT_FORK: 0, PLACEMENT_PROMPT_TAIL: 1, PLACEMENT_DECODE: 2, PLACEMENT_INTERVAL: 3}
 
-# FLA gated delta rule 的分块大小（fla/ops/gated_delta_rule/chunk.py 的 chunk_size=64）：
+# GDN 预填充 kernel 的分块大小（FlashInfer chunk_gated_delta_rule 与检查点间隔 checkpoint_every_n_tokens 都是 64）：
 # ``in_kernel`` 只能在本次调用的块起点取到状态。
 GDN_CHUNK_SIZE = 64
 

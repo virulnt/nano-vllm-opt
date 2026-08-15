@@ -1,1 +1,1 @@
-"""Qwen3.5 GDN 分块预填充的 Triton 路径：块起点 FP32 状态的旁路导出与其参考实现。"""
+"""Qwen3.5 GDN 的 Triton 参照实现：检查点列量化 helper（生产路径用 CUDA）。"""

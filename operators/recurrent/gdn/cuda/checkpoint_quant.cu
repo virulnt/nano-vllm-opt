@@ -8,6 +8,9 @@
 // 层维允许任意步长（检查点池 [:, slot] 视图），层内 (HV, K, V) 连续。
 
 #include "../../../kv/cuda/kv_quant_policy.cuh"
+#include "fp8_state_codec.cuh"
+
+#include <cassert>
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -201,3 +204,164 @@ void checkpoint_dequantize_state_cuda(const at::Tensor &q, const at::Tensor &sca
 }
 
 }  // namespace nano_gdn
+
+namespace nano_gdn {
+namespace {
+// FlashInfer 的一列 K 在内存连续。warp 沿 K 归约，shared memory 把量化结果转成池的 [K,V]。
+// 每 CTA 处理 32 列；各 warp 分时处理四列，所有线程再合并写出连续的 V 字节。
+// Codec 复用 decode 的修正除法与字节打包；scale 仍由公共 KV policy 决定。
+template<bool FP8>
+__global__ void fi_quantize_scatter(const float* src, uint8_t* dst, float* scales,
+                                    const int64_t* rows, int64_t pool_rows, int heads, int kd, int vd,
+                                    int64_t src_stride, int64_t dst_stride, int64_t scale_stride,
+                                    float qmax, float scale_min) {
+    // lane 写 k=4*lane 的四个字节；行宽 33 让相邻 lane 落在不同 bank，避免 32 路冲突。
+    __shared__ uint8_t tile[128][33];
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const int n = blockIdx.z, h = blockIdx.y, v0 = blockIdx.x * 32;
+    const int64_t row = rows[n];
+    assert(row >= 0 && row < pool_rows);
+    for (int j = warp; j < 32; j += 8) {
+        const int v = v0 + j;
+        const int k0 = lane * 4;
+        float4 x = make_float4(0, 0, 0, 0);
+        if (v < vd) {
+            const float* p = src + n * src_stride + (int64_t(h) * vd + v) * kd;
+            if (k0 + 3 < kd) x = *reinterpret_cast<const float4*>(p + k0);
+            else {
+                if (k0 < kd) x.x = p[k0];
+                if (k0 + 1 < kd) x.y = p[k0 + 1];
+                if (k0 + 2 < kd) x.z = p[k0 + 2];
+            }
+        }
+        float a = int8_state::max_nan(fabsf(x.x), fabsf(x.y));
+        a = int8_state::max_nan(a, fabsf(x.z));
+        a = int8_state::max_nan(a, fabsf(x.w));
+        for (int delta = 16; delta; delta /= 2) a = int8_state::max_nan(a, __shfl_xor_sync(0xffffffff, a, delta));
+        const bool invalid = !isfinite(a);
+        const float s = nano_kv_cache::KVInt8Policy::scale(a, qmax, scale_min, invalid);
+        const float r = int8_state::refined_reciprocal(s);
+        const float4 ss = make_float4(s, s, s, s), rr = make_float4(r, r, r, r);
+        const uint32_t keep = invalid ? 0u : 0xffffffffu;
+        uint32_t word;
+        if constexpr (FP8) word = fp8_state::quantize_x4(x, ss, rr, keep);
+        else word = int8_state::quantize_x4(x, ss, rr, qmax, keep);
+        #pragma unroll
+        for (int z = 0; z < 4; ++z) tile[k0 + z][j] = (word >> (8 * z)) & 255;
+        if (lane == 0 && v < vd) scales[row * scale_stride + h * vd + v] = s;
+    }
+    // 归约阶段各 warp 独占列；转置写出需要看见全部 warp 的 shared 写入。
+    __syncthreads();
+    for (int i = threadIdx.x; i < kd * 32; i += blockDim.x) {
+        const int k = i / 32, v = v0 + i % 32;
+        if (v < vd) dst[row * dst_stride + (int64_t(h) * kd + k) * vd + v] = tile[k][i % 32];
+    }
+}
+
+// 32x32 shared tile 隔开两种布局：池侧 warp 沿 V 访问，FlashInfer 侧 warp 沿 K 访问。
+// Gather 同时反量化；FP32 双向拷贝复用同一映射，不制造额外的 index_select/index_copy。
+template<typename Payload, bool Gather, bool FP8>
+__global__ void fi_transpose_pool(const Payload* pool_in, Payload* pool_out, const float* scales,
+                                 const float* fi_in, float* fi_out, const int64_t* rows, int64_t pool_rows,
+                                 int heads, int kd, int vd, int64_t pool_stride, int64_t scale_stride,
+                                 int64_t fi_stride) {
+    __shared__ float tile[32][33];
+    const int vtile = blockIdx.x % ((vd + 31) / 32), ktile = blockIdx.x / ((vd + 31) / 32);
+    const int n = blockIdx.z, h = blockIdx.y;
+    const int64_t row = rows[n];
+    assert(row >= 0 && row < pool_rows);
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+        const int k = ktile * 32 + i / 32, v = vtile * 32 + i % 32;
+        if (k < kd && v < vd) {
+            if constexpr (Gather) {
+                float value;
+                if constexpr (FP8) value = fp8_state::dequant_x4(uint32_t(pool_in[row * pool_stride + (int64_t(h) * kd + k) * vd + v])).x;
+                else value = float(pool_in[row * pool_stride + (int64_t(h) * kd + k) * vd + v]);
+                if (scales) value *= scales[row * scale_stride + h * vd + v];
+                tile[i / 32][i % 32] = value;
+            }
+        }
+        if constexpr (!Gather) {
+            const int vk_v = vtile * 32 + i / 32, vk_k = ktile * 32 + i % 32;
+            if (vk_v < vd && vk_k < kd)
+                tile[i / 32][i % 32] = fi_in[n * fi_stride + (int64_t(h) * vd + vk_v) * kd + vk_k];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+        if constexpr (Gather) {
+            const int v = vtile * 32 + i / 32, k = ktile * 32 + i % 32;
+            if (v < vd && k < kd) fi_out[n * fi_stride + (int64_t(h) * vd + v) * kd + k] = tile[i % 32][i / 32];
+        } else {
+            const int k = ktile * 32 + i / 32, v = vtile * 32 + i % 32;
+            if (k < kd && v < vd) pool_out[row * pool_stride + (int64_t(h) * kd + k) * vd + v] = tile[i % 32][i / 32];
+        }
+    }
+}
+
+void check_fi_io(const at::Tensor& fi, const at::Tensor& pool, const c10::optional<at::Tensor>& scales,
+                 const at::Tensor& rows) {
+    TORCH_CHECK(fi.is_cuda() && pool.is_cuda() && fi.device() == pool.device(), "state tensors must share CUDA device");
+    TORCH_CHECK(fi.scalar_type() == at::kFloat && fi.dim() == 4 && fi.is_contiguous(), "FlashInfer state must be contiguous FP32 (N,H,V,K)");
+    TORCH_CHECK(pool.dim() == 4 && pool.size(1) == fi.size(1) && pool.size(2) == fi.size(3) && pool.size(3) == fi.size(2), "pool must be (capacity,H,K,V)");
+    TORCH_CHECK(pool.stride(3) == 1 && pool.stride(2) == pool.size(3) && pool.stride(1) == pool.size(2) * pool.size(3), "pool rows must be contiguous");
+    TORCH_CHECK(rows.is_cuda() && rows.device() == fi.device() && rows.scalar_type() == at::kLong && rows.is_contiguous() && rows.dim() == 1 && rows.numel() == fi.size(0), "rows must be CUDA int64 (N,)");
+    TORCH_CHECK(pool.scalar_type() == at::kFloat || pool.scalar_type() == at::kChar || pool.scalar_type() == at::kFloat8_e4m3fn, "pool must be FP32/INT8/FP8");
+    if (pool.scalar_type() != at::kFloat) {
+        TORCH_CHECK(scales.has_value(), "8-bit state requires scales");
+        const auto& s = *scales;
+        TORCH_CHECK(s.is_cuda() && s.device() == fi.device() && s.scalar_type() == at::kFloat && s.dim() == 3 && s.size(0) == pool.size(0) && s.size(1) == pool.size(1) && s.size(2) == pool.size(3) && s.stride(2) == 1 && s.stride(1) == s.size(2), "scales must be row-contiguous FP32 (capacity,H,V)");
+    } else TORCH_CHECK(!scales.has_value(), "FP32 pool must not carry scales");
+}
+} // namespace
+
+/// \brief 池行直接 gather 并反量化/转置到 FlashInfer FP32 (N,H,V,K)。
+/// \param pool CUDA (capacity,H,K,V)，FP32/INT8/FP8，行内连续；scales 为可选 FP32 (capacity,H,V)。
+/// \param rows 同设备 int64 (N,)，索引越界由 device assert 拒绝。
+/// \param dst 连续 FP32 (N,H,V,K)，原地写入；当前 stream，无同步、分配，可捕获 graph。
+void checkpoint_gather_flashinfer_cuda(const at::Tensor& pool, const c10::optional<at::Tensor>& scales,
+                                       const at::Tensor& rows, const at::Tensor& dst) {
+    check_fi_io(dst, pool, scales, rows);
+    if (!dst.numel()) return;
+    const c10::cuda::CUDAGuard guard(dst.device());
+    const int h = pool.size(1), k = pool.size(2), v = pool.size(3);
+    const dim3 grid(((k + 31) / 32) * ((v + 31) / 32), h, dst.size(0));
+    const float* s = scales ? scales->data_ptr<float>() : nullptr;
+    const int64_t ss = scales ? scales->stride(0) : 0;
+    auto launch = [&](auto payload, auto kernel) {
+        kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(payload, nullptr, s, nullptr, dst.data_ptr<float>(), rows.data_ptr<int64_t>(), pool.size(0), h, k, v, pool.stride(0), ss, dst.stride(0));
+    };
+    if (pool.scalar_type() == at::kFloat) launch(pool.data_ptr<float>(), fi_transpose_pool<float, true, false>);
+    else if (pool.scalar_type() == at::kChar) launch(pool.data_ptr<int8_t>(), fi_transpose_pool<int8_t, true, false>);
+    else launch(static_cast<const uint8_t*>(pool.data_ptr()), fi_transpose_pool<uint8_t, true, true>);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+/// \brief FlashInfer FP32 (N,H,V,K) 直接量化/转置 scatter 到池行，复用状态 codec。
+/// \param src 连续 FP32 CUDA (N,H,V,K)；8-bit 路径要求 K=128，其余形状显式拒绝。
+/// \param pool CUDA (capacity,H,K,V)，FP32/INT8/FP8；rows 必须唯一，未选择池行保持不变。
+/// \param scales 可选 FP32 (capacity,H,V)，8-bit 必填；其余契约同 gather，当前 stream、可捕获 graph。
+void checkpoint_scatter_flashinfer_cuda(const at::Tensor& src, const at::Tensor& pool,
+                                        const c10::optional<at::Tensor>& scales, const at::Tensor& rows,
+                                        double qmax, double scale_min) {
+    check_fi_io(src, pool, scales, rows);
+    TORCH_CHECK(pool.scalar_type() == at::kFloat || src.size(3) == 128, "quantized FlashInfer scatter requires K=128");
+    if (!src.numel()) return;
+    const c10::cuda::CUDAGuard guard(src.device());
+    const int h = pool.size(1), k = pool.size(2), v = pool.size(3);
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    if (pool.scalar_type() == at::kFloat) {
+        const dim3 grid(((k + 31) / 32) * ((v + 31) / 32), h, src.size(0));
+        fi_transpose_pool<float, false, false><<<grid, 256, 0, stream>>>(nullptr, pool.data_ptr<float>(), nullptr, src.data_ptr<float>(), nullptr, rows.data_ptr<int64_t>(), pool.size(0), h, k, v, pool.stride(0), 0, src.stride(0));
+    } else {
+        const dim3 grid((v + 31) / 32, h, src.size(0));
+        auto launch = [&](auto kernel) {
+            kernel<<<grid, 256, 0, stream>>>(src.data_ptr<float>(), static_cast<uint8_t*>(pool.data_ptr()), scales->data_ptr<float>(), rows.data_ptr<int64_t>(), pool.size(0), h, k, v, src.stride(0), pool.stride(0), scales->stride(0), float(qmax), float(scale_min));
+        };
+        if (pool.scalar_type() == at::kFloat8_e4m3fn) launch(fi_quantize_scatter<true>);
+        else launch(fi_quantize_scatter<false>);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+} // namespace nano_gdn

@@ -44,32 +44,25 @@ PATHS: dict[str, dict] = {
 
 # Table 1 与 Table A 都不研究 prefix reuse，必须显式关闭；依赖 Config 默认值会让两表
 # 静默跑在 `enable_prefix_cache=True`，与冻结协议不符。Table 2 在自己的臂定义里重新开启。
-_FUSION_OFF = {"gdn_decode_frontend_backend": "unfused", "w8a8_producer_fusion": False,
+_FUSION_OFF = {"gdn_decode_frontend_backend": "auto", "w8a8_producer_fusion": False,
                "enable_prefix_cache": False}
 # 最终 FP8 stack 融合全开，含 decode core。
 _FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "gdn_decode_core_backend": "cuda",
               "w8a8_producer_fusion": True, "w8a8_fp8_producer_backend": "cuda",
               "enable_prefix_cache": False}
 
-# Table 1 的融合 2×2：decode core × producer，frontend 固定 cuda（阶段 1 已是逐位等价替换，
-# 不再作为消融轴），全部固定在 w8a8_fp8kv 路径上。
+# 历史 Table 1 四臂身份保留在 TableSpec 供解析；运行时只剩 CUDA core 的两条 producer 臂。
 FUSION_ARMS: dict[str, dict] = {
-    "baseline": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
-                 "gdn_decode_core_backend": "fla", "w8a8_producer_fusion": False,
-                 "enable_prefix_cache": False},
     "core_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
                   "gdn_decode_core_backend": "cuda", "w8a8_producer_fusion": False,
                   "enable_prefix_cache": False},
-    "producer_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
-                      "gdn_decode_core_backend": "fla", "w8a8_producer_fusion": True,
-                      "w8a8_fp8_producer_backend": "cuda", "enable_prefix_cache": False},
     "core_producer": {"path": "w8a8_fp8kv", **_FUSION_ON},
 }
 
-# 容量与 PPL 保留历史的无融合协议；它们的既有结果不因 TPOT 重测而改写。
+# 历史容量/PPL结果不改写；新运行只关闭 producer 融合，GDN 仍使用唯一的 CUDA core。
 # BF16 档不写 `w8a8_producer_fusion`——没有 W8A8 时显式传 False 会被 Config 拒绝。
 QUANT_ARMS: dict[str, dict] = {
-    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "unfused",
+    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "auto",
                      "enable_prefix_cache": False},
     "w8a8_fp16kv": {"path": "w8a8_fp16kv", **_FUSION_OFF},
     "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_OFF},

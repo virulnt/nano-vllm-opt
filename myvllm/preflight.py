@@ -62,6 +62,43 @@ def _cuda_gdn_decode_core_error(config: "Config") -> str | None:
     return None
 
 
+def _check_qwen35_gdn_backends(config: "Config") -> None:
+    """校验 Qwen3.5 GDN 的预填充 / 解码后端；两者都没有回退实现，不支持的组合直接报错。"""
+    capability = torch.cuda.get_device_capability()
+    if capability not in {(8, 9), (12, 0)}:
+        raise ValueError(f"Qwen3.5 GDN（FlashInfer 预填充 + CUDA 解码）只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
+    try:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule as flashinfer_chunk
+    except ImportError as exc:
+        raise ValueError("Qwen3.5 GDN 预填充需要可导入的 FlashInfer（flashinfer-python）") from exc
+    if not callable(flashinfer_chunk):
+        raise TypeError("FlashInfer 缺少可调用的 chunk_gated_delta_rule 接口")
+
+    if config.gdn_prefill_conv_backend == "cuda":
+        # native kernel 只实现 BF16 激活 / 权重与 W=4；其余组合在这里拒绝，避免进到 kernel 才报契约错误；
+        # 必须放在 hf_config 加载之后。
+        conv_kernel = getattr(config.hf_config, "linear_conv_kernel_dim", None)
+        if getattr(config.hf_config, "dtype", None) is not torch.bfloat16 or conv_kernel != 4:
+            raise ValueError(
+                "gdn_prefill_conv_backend='cuda' 要求 BF16 且 linear_conv_kernel_dim=4，"
+                f"当前 {getattr(config.hf_config, 'dtype', None)} / {conv_kernel}"
+            )
+
+    frontend_error = _cuda_gdn_decode_frontend_error(config)
+    if config.gdn_decode_frontend_backend == "auto":
+        if frontend_error:
+            raise ValueError(f"gdn_decode_frontend_backend='auto' 无可用后端：{frontend_error}")
+        config.gdn_decode_frontend_backend = "cuda"
+    elif config.gdn_decode_frontend_backend == "cuda" and frontend_error:
+        raise ValueError(frontend_error)
+
+    # decode core 只剩 CUDA 实现；它要求 frontend=cuda，所以显式 unfused frontend 也在这里被拒绝。
+    core_error = _cuda_gdn_decode_core_error(config)
+    if core_error:
+        raise ValueError(core_error)
+    config.gdn_decode_core_backend = "cuda"
+
+
 def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
     """返回 CUDA decode QKV preprocess 不支持当前配置的原因。"""
     architectures = getattr(config.hf_config, "architectures", None) or []
@@ -251,7 +288,7 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
         raise ValueError(
             f"speculative_method='mtp' 要求 kvcache_dtype='fp8_per_token_head'，当前 {config.kvcache_dtype!r}"
         )
-    # 验证步把 decode 行当作 1+k 个 query 的变长批执行，GDN 走逐位置 CUDA kernel，没有 FLA 等价实现。
+    # 验证步把 decode 行当作 1+k 个 query 的变长批执行，GDN 走逐位置 CUDA kernel。
     # enforce_eager=False 时只捕获纯验证批的 graph（见 engine/spec_graph.py）。
     if config.gdn_decode_core_backend != "cuda":
         raise ValueError(
@@ -293,10 +330,12 @@ def run_preflight(
         raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
     if config.gdn_decode_frontend_backend not in ("auto", "unfused", "cuda"):
         raise ValueError("gdn_decode_frontend_backend 必须是 'auto'、'unfused' 或 'cuda'")
-    if config.gdn_decode_core_backend not in ("auto", "fla", "cuda"):
-        raise ValueError("gdn_decode_core_backend 必须是 'auto'、'fla' 或 'cuda'")
-    if config.gdn_prefill_conv_backend not in ("torch", "fla"):
-        raise ValueError("gdn_prefill_conv_backend 必须是 'torch' 或 'fla'")
+    if config.gdn_decode_core_backend not in ("auto", "cuda"):
+        raise ValueError("gdn_decode_core_backend 必须是 'auto' 或 'cuda'")
+    if config.gdn_prefill_conv_backend not in ("torch", "cuda"):
+        raise ValueError("gdn_prefill_conv_backend 必须是 'torch' 或 'cuda'")
+    if config.gdn_prefill_core_backend != "flashinfer":
+        raise ValueError("gdn_prefill_core_backend 必须是 'flashinfer'")
 
     if config.quantization == "w8a8":
         logger.info("quantization 'w8a8' 规范化为 'w8a8_int8'")
@@ -557,7 +596,7 @@ def run_preflight(
         if config.hybrid_state_materialization == "in_kernel":
             if not config.enable_prefix_cache:
                 unsupported.append("hybrid_state_materialization='in_kernel' 要求 enable_prefix_cache=True")
-            # 导出点落在 FLA 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
+            # 导出点落在 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
             if config.max_num_batched_tokens < 64:
                 unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
         if config.hybrid_state_checkpoint_dtype != "fp32":
@@ -591,27 +630,13 @@ def run_preflight(
     elif config.hybrid_state_active_dtype != "fp32":
         raise ValueError(f"hybrid_state_active_dtype={config.hybrid_state_active_dtype!r} 仅支持 Qwen3.5 text-only")
 
-    frontend_error = _cuda_gdn_decode_frontend_error(config)
-    if config.gdn_decode_frontend_backend == "auto":
-        config.gdn_decode_frontend_backend = "unfused" if frontend_error else "cuda"
-        logger.info(
-            "gdn_decode_frontend_backend='auto' 解析为 %r%s",
-            config.gdn_decode_frontend_backend,
-            f"（{frontend_error}）" if frontend_error else "",
-        )
-    elif config.gdn_decode_frontend_backend == "cuda" and frontend_error:
-        raise ValueError(frontend_error)
-
-    core_error = _cuda_gdn_decode_core_error(config)
-    if config.gdn_decode_core_backend == "auto":
-        config.gdn_decode_core_backend = "fla" if core_error else "cuda"
-        logger.info(
-            "gdn_decode_core_backend='auto' 解析为 %r%s",
-            config.gdn_decode_core_backend,
-            f"（{core_error}）" if core_error else "",
-        )
-    elif config.gdn_decode_core_backend == "cuda" and core_error:
-        raise ValueError(core_error)
+    if is_qwen35:
+        _check_qwen35_gdn_backends(config)
+    elif config.gdn_decode_frontend_backend == "cuda" or config.gdn_decode_core_backend == "cuda":
+        raise ValueError(_cuda_gdn_decode_core_error(config) or "CUDA GDN decode 只支持 Qwen3.5 text-only")
+    else:
+        # 非 GDN 模型不读这两个字段；frontend 沿用原解析值，core 保持 auto 只作 graph key 的一部分。
+        config.gdn_decode_frontend_backend = "unfused"
 
     preprocess_error = _cuda_decode_qkv_preprocess_error(config)
     if config.decode_qkv_preprocess_backend == "auto":

@@ -21,16 +21,21 @@ from operators.common.jit import LazyCudaExtension
 from operators.recurrent.gdn.checkpoint_contracts import GDN_CKPT_FP8_QMAX, GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN
 
 __all__ = [
+    "causal_conv1d_prefill_varlen",
     "causal_conv_update_packed",
     "causal_conv_update_packed_multi",
-    "checkpoint_dequantize_state",
-    "checkpoint_quantize_state",
     "causal_conv_update_qkv",
+    "checkpoint_dequantize_state",
+    "checkpoint_gather_flashinfer",
+    "checkpoint_quantize_state",
+    "checkpoint_scatter_flashinfer",
     "gated_rmsnorm_quantized",
     "gated_rmsnorm_quantized_fp8",
     "gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes",
     "gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes",
     "gdn_decode_core_gated_norm_fp8_kernel_attributes",
+    "gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
+    "gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes",
     "gdn_decode_core_gated_norm_int8_kernel_attributes",
     "gdn_decode_core_gated_norm_kernel_attributes",
     "gdn_decode_core_gated_norm_multi_fp8_kernel_attributes",
@@ -38,8 +43,6 @@ __all__ = [
     "gdn_decode_core_gated_norm_multi_kernel_attributes",
     "gdn_decode_core_gated_norm_multi_packed",
     "gdn_decode_core_gated_norm_packed",
-    "gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
-    "gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes",
     "gdn_decode_core_gated_norm_quant_multi_packed",
     "gdn_decode_core_gated_norm_quant_packed",
     "gdn_decode_core_kernel_attributes",
@@ -57,6 +60,7 @@ _EXTENSION = LazyCudaExtension(
     sources=[
         _NATIVE_DIR / "gated_rmsnorm_quant.cu",
         _NATIVE_DIR / "causal_conv_update_qkv.cu",
+        _NATIVE_DIR / "causal_conv_prefill.cu",
         _NATIVE_DIR / "gdn_decode_core.cu",
         _NATIVE_DIR / "checkpoint_quant.cu",
     ],
@@ -130,6 +134,37 @@ def gated_rmsnorm_quantized(
         RuntimeError: CUDA 不可用，或输入不满足 native kernel 的 dtype/layout 契约时。
     """
     return tuple(load_extension().gated_rmsnorm_quantized(x, gate, weight, float(eps)))
+
+
+def causal_conv1d_prefill_varlen(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    conv_state: torch.Tensor | None,
+    state_slots: torch.Tensor | None,
+) -> torch.Tensor:
+    """按 packed 边界执行 W=4 卷积 + SiLU，并原地写回指定状态槽。
+
+    Args:
+        x: ``(T,C)`` BF16 CUDA，最后维连续，允许投影视图的行步长。
+        weight: ``(C,4)`` BF16 contiguous，与状态池首地址均须 8 字节对齐。
+        cu_seqlens: ``(N+1,)`` int32/int64 contiguous CUDA，单调且覆盖 ``[0,T]``。
+        conv_state: ``(S,C,4)`` BF16 contiguous 状态池，或 None（零历史）。
+        state_slots: ``(N,)`` int64 contiguous CUDA，互异且在池范围内；无状态池时必须为 None。
+
+    Returns:
+        ``(T,C)`` BF16 连续输出，先把 FP32 卷积舍回 BF16 再计算 SiLU。
+        非空序列的最后 4 列原始历史直接写回 pool；空序列与未选槽保持逐位不变。
+        x 不被修改；在当前 stream 上异步执行并支持 CUDA graph。C 为 8 的倍数且行步长、
+        起始地址满足 16 字节对齐时，每线程用 8 字节处理 4 个 channel；其余布局走标量滑窗。
+        先生成全部输出，
+        再由第二个 kernel 写回 pool；这个同 stream 顺序保证首部仍在读取旧 history 时不会被
+        尾部写回覆盖。不能直接合并两个 kernel 或放到不同 stream，除非另加跨 CTA/stream 排序。
+
+    Raises:
+        RuntimeError: dtype、shape、device 或布局不满足 native 契约。
+    """
+    return load_extension().causal_conv1d_prefill_varlen(x, weight, cu_seqlens, conv_state, state_slots)
 
 
 def causal_conv_update_qkv(
@@ -404,6 +439,24 @@ def gdn_decode_core_gated_norm_multi_int8_kernel_attributes() -> dict[str, int]:
 def gdn_decode_core_gated_norm_multi_fp8_kernel_attributes() -> dict[str, int]:
     """逐位置 GatedNorm 变体（FP8 state）的资源属性，口径同上。"""
     return dict(load_extension().gdn_decode_core_gated_norm_multi_fp8_kernel_attributes())
+
+
+def checkpoint_gather_flashinfer(pool, scales, rows, dst) -> None:
+    """按 CUDA int64 rows 从池 (capacity,H,K,V) 反量化并转置到连续 FP32 dst (N,H,V,K)。
+
+    FP32 池要求 scales=None；8-bit 池要求 FP32 scales (capacity,H,V)。池行内连续，
+    当前 stream 原地写 dst，无同步或分配，可捕获 graph；越界行由 device assert 拒绝。
+    """
+    load_extension().checkpoint_gather_flashinfer(pool, scales, rows, dst)
+
+
+def checkpoint_scatter_flashinfer(src, pool, scales, rows) -> None:
+    """将连续 FP32 src (N,H,V,K) 转置/量化后直接写到池的唯一 rows 行。
+
+    池布局和 stream 契约同 gather，未选择行不变。8-bit 量化要求 K=128，舍入复用
+    状态 codec 和 KV policy，与转置后 checkpoint_quantize_state 逐位相同。
+    """
+    load_extension().checkpoint_scatter_flashinfer(src, pool, scales, rows, _state_qmax(pool), GDN_CKPT_SCALE_MIN)
 
 
 def checkpoint_quantize_state(src: torch.Tensor, q: torch.Tensor, scale: torch.Tensor) -> None:

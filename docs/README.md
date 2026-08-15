@@ -119,13 +119,15 @@ A 栏是一步推理，B 栏是一层 decoder 的 GDN、注意力和 MLP。橙�
 
 #### 04 GDN 层
 
-CUDA 单 token core 用于已有状态的纯 decode 批。prefill、分块 prefill 和混批使用 FLA chunk 递归，卷积由 `gdn_prefill_conv_backend` 选择，默认为 `fla`。
+CUDA 单 token core 用于已有状态的纯 decode 批，没有其他 decode 实现，不支持的配置在 preflight 直接报错。prefill、分块 prefill 和混批的分块递归只走 FlashInfer `chunk_gated_delta_rule`（`gdn_prefill_core_backend="flashinfer"`），状态按行直接读写活动池与检查点池，8-bit 编解码与 `[V,K]` 转置由 `checkpoint_quant.cu` 的 gather / scatter kernel 完成；卷积默认自研 CUDA 变长 kernel（`gdn_prefill_conv_backend="cuda"`，`torch` 为逐位一致的参考路径）。
+
+FLA 已于 2026-11 移除。移除前在 RTX 4070 SUPER（sm_89）、量化 Qwen3.5-4B 上的对照：引擎 TTFT 在 L=512 / 2048 / 8192、前缀缓存开关两档共 6 组全部更快（4.3–5.0%）；分块递归全链路微基准 36 格中 32 格不慢，未过的 4 格都在 B=1 / L=512（慢 2–10%，瓶颈在 FlashInfer core 本体）；逐位置 KL 与 1-ulp 扰动噪声同量级（1.0–1.1 倍）。门槛按冒烟结果调整，详见 `data/gdn-prefill-kl-gate/frozen-compact-final/` 与 `data/gdn-prefill-ttft/p2-final/`。
 
 sm_90 及以上的单 token core 融合卷积；更早架构先运行独立 `causal_conv_update_packed`。MTP 逐位置验证也使用独立卷积。
 
 #### 05 GDN 解码 kernel
 
-FLA 路径先从状态池收集本批状态，算完再写回；CUDA core 直接按 slot 读写状态池。两条路径共用输入投影，不能把投影优化计入 core 的收益。
+CUDA core 直接按 slot 读写状态池（历史 FLA 基线需先收集本批状态、算完再写回）。投影与 core 是两段，不能把投影优化计入 core 的收益。
 
 - `in_proj_qkvz` 和 `in_proj_ba` 共用一份量化激活，分别输出 `[q|k|v|z]` 和 `[b|a]`。W8A8 下是两个 GEMM；浮点投影按 `segmented` 执行。
 - 递归状态默认 FP8，可选 INT8 或 FP32。8-bit 路径每步反量化、更新，再沿 K 维按列量化，保存 FP32 scale。
@@ -161,7 +163,7 @@ Qwen3.5 的原精度 KV 要配 `flash_attn`，页长为 256 的倍数；FP8 KV �
 
 “生产者融合”指上游算子直接生成量化激活，省去独立的量化 kernel 和中间 BF16 激活读写。五个配置键是 `rmsnorm_qkv`、`gdn_norm_out_proj`、`o_proj`、`rmsnorm_gate_up`、`silu_mul_down`。
 
-默认 CUDA core 已包含 decode 的门控归一化，因此 `gdn_norm_out_proj` 的独立算子只用于 prefill；选择 FLA core 时也可用于 decode。core 内量化不另算一个融合点。
+CUDA core 已包含 decode 的门控归一化，因此 `gdn_norm_out_proj` 的独立算子只用于 prefill。core 内量化不另算一个融合点。
 
 INT8 和 FP8 共用调用流程，但量化算法不同，qmax 分别为 127 和 448。带门控的量化融合只有 CUDA 实现；Triton 配置使用分开的算子。GDN 投影是否量化由 compressed-tensors 产物的 `ignore` 列表决定，`lm_head` 不量化。
 

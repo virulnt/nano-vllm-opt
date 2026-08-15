@@ -17,8 +17,8 @@ _FP8_QMAX = tl.constexpr(GDN_CKPT_FP8_QMAX)
 _SCALE_MIN = tl.constexpr(GDN_CKPT_SCALE_MIN)
 
 
-# 以下三个 jit helper 是 Triton 侧唯一的量化语义实现，供分块导出旁路（chunk_export.py 的
-# EXPORT_QUANT 收尾）使用。输入块形状为 (行, BV)，行对应 K；FP8 为 constexpr，选负载格式。
+# 以下三个 jit helper 是 Triton 侧唯一的量化语义实现（原供已删除的 FLA 分块导出旁路使用，现仅保留
+# 作 Triton 参照；生产路径用 CUDA checkpoint_quant.cu）。输入块形状为 (行, BV)，行对应 K；FP8 为 constexpr，选负载格式。
 @triton.jit
 def column_absmax(x, mask):
     """沿 axis 0 的列 absmax；``tl.max`` 会忽略 NaN，所以非有限元素先换成 +inf 再参与归约。"""

@@ -793,8 +793,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--gdn-decode-frontend-backend",
-        default="unfused",
-        choices=("unfused", "cuda"),
+        default="auto",
+        choices=("auto", "cuda"),
         help="Qwen3.5 GDN decode frontend 融合；融合对照两级请用 --stage",
     )
     parser.add_argument(

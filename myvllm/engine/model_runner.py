@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import torch
@@ -23,6 +23,13 @@ from myvllm.utils.context import (
     set_context,
     use_context,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class GDNFlashInferExportMetadata(GDNExportMetadata):
+    """沿用公共导出元数据，仅附加所有 GDN 层共享的 FlashInfer 紧凑行映射。"""
+
+    flashinfer_plan: dict
 
 
 def _to_device(values, dtype: torch.dtype) -> torch.Tensor:
@@ -267,7 +274,7 @@ class ModelRunner:
     ) -> GDNExportMetadata | None:
         """把调度器预留好的前向中途导出点编成设备元数据；本步没有导出点时返回 None。
 
-        FLA 对每条序列从本次切片起点重新按 64 分块，全局块号 = 前面各序列块数之和 + 本地块号。
+        预填充 kernel 对每条序列从本次切片起点重新按 64 分块，全局块号 = 前面各序列块数之和 + 本地块号。
         导出点落在块起点，状态是「进入该块之前」的前缀状态，所以本地块号 = (落点 - 本步起点) / 64。
         """
         if not any(seq.gdn.exports for seq in seqs):
@@ -275,7 +282,7 @@ class ModelRunner:
         if self.hybrid_state_checkpoints is None:
             raise RuntimeError("本步有 GDN 导出点，但本 worker 没有检查点池")
         from myvllm.engine.hybrid.prefix import GDN_CHUNK_SIZE
-        from operators.recurrent.gdn.triton.chunk_export import build_export_slot
+        from operators.recurrent.gdn.export_slot import build_export_slot
 
         kernel = self.config.hf_config.linear_conv_kernel_dim
         pairs, slots, conv_rows = [], [], []
@@ -297,11 +304,15 @@ class ModelRunner:
         if not pairs:
             return None
         device = torch.device("cuda", torch.cuda.current_device())
-        return GDNExportMetadata(
-            export_slot=build_export_slot(chunk_offset, pairs, self.hybrid_state_checkpoints.capacity, device),
-            slots=_to_device(slots, torch.int64),
-            conv_rows=_to_device(conv_rows, torch.int64),
-        )
+        fields = {
+            "export_slot": build_export_slot(chunk_offset, pairs, self.hybrid_state_checkpoints.capacity, device),
+            "slots": _to_device(slots, torch.int64),
+            "conv_rows": _to_device(conv_rows, torch.int64),
+        }
+        from operators.recurrent.gdn.flashinfer_chunk import build_flashinfer_export_plan
+
+        plan = build_flashinfer_export_plan(query_lengths, pairs, device)
+        return GDNFlashInferExportMetadata(**fields, flashinfer_plan=plan)
 
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []

@@ -12,8 +12,9 @@ dependencies = [
     # 后一种路径的 KV 写入与 decode 仍用 CUDA；本依赖也用于 benchmark/测试对照。
     # 官方暂未提供 Torch 2.10 + CUDA 12 的 x86_64 wheel；该社区 wheel 的构建环境与项目一致。
     "flash-attn @ https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
-    # Qwen3.5 的 Gated DeltaNet recurrence；模型路径缺包时显式报错，不走 Torch fallback。
-    "flash-linear-attention[cuda]==0.5.2",
+    # Qwen3.5 Gated DeltaNet 预填充分块递归（含检查点导出）；解码走自研 CUDA。缺包时 preflight 显式报错，
+    # 不走 Torch fallback。0.7.3 的 SM8x / SM120 非 CP 路径与已验证的 commit 7a13d7ba 逐字节相同。
+    "flashinfer-python==0.7.3",
     "xxhash==3.7.0",
     # 固定数值栈，避免量化校准结果随 NumPy 次版本漂移。
     "numpy==2.2.6",
@@ -28,6 +29,19 @@ dependencies = [
 dev = [
     "ruff>=0.11",
     "pytest>=8.0",
+]
+
+[tool.uv]
+# flashinfer-python 0.7.3 声明 nvidia-cutlass-dsl>=4.8.0，但本仓库 GDN 预填充的全部验证在 4.6.1 上完成；
+# 同时段交替 A/B 中 4.8.1 让 sm_89 B1/L512 的 FlashInfer kernel 慢约 6%。故整族固定 4.6.1，
+# 与其配套的 protobuf / nvdisasm 也固定到合入前主 venv 的版本。
+override-dependencies = [
+    "nvidia-cutlass-dsl==4.6.1",
+    "nvidia-cutlass-dsl-libs-base==4.6.1",
+    "nvidia-cutlass-dsl-libs-core==4.6.1",
+    "nvidia-cutlass-dsl-libs-cu12==4.6.1",
+    "protobuf==6.33.6",
+    "nvidia-cuda-nvdisasm==13.4.92",
 ]
 
 [tool.uv.sources]
