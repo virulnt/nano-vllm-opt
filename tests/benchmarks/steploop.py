@@ -36,8 +36,34 @@ class RunLatency:
     wall_s: float = 0.0
     num_steps: int = 0
 
+    def request_records(self) -> list[dict]:
+        """逐请求原始观测，供跨 wave 汇合后统一算分位数。
+
+        `summary()` 在**单次 wave 内**算分位数，样本量等于该 wave 的请求数；
+        个位数样本的 p99 就是最大值，再跨 repeat 取中位数得到的是「几个最大值的
+        中位数」，不是任何标准意义上的分位数。要得到可解释的分位数，必须把各
+        wave 的逐请求样本先汇合再统一计算——这个方法就是汇合所需的原料。
+        """
+        return [
+            {
+                "seq_id": s.seq_id,
+                "ttft_s": s.ttft_s,
+                "tpot_mean_s": s.tpot_mean_s,
+                "tpot_steady_mean_s": s.tpot_steady_mean_s,
+                "num_output_tokens": s.num_output_tokens,
+                "num_cached_tokens": s.num_cached_tokens,
+                "finish_reason": s.finish_reason,
+            }
+            for s in self.seqs
+        ]
+
     def summary(self) -> dict:
-        """跨序列聚合；空值序列不参与对应指标的平均。"""
+        """跨序列聚合；空值序列不参与对应指标的平均。
+
+        这里的分位数只覆盖**单次 wave**，样本量等于本次请求数。跨 wave 的分位数
+        必须走 `request_records()` 汇合后统一计算，不能对本方法的输出再取分位数或
+        中位数。
+        """
         ttfts = [s.ttft_s for s in self.seqs if s.ttft_s is not None]
         tpots = [s.tpot_mean_s for s in self.seqs if s.tpot_mean_s is not None]
         steady = [s.tpot_steady_mean_s for s in self.seqs if s.tpot_steady_mean_s is not None]
@@ -149,18 +175,19 @@ class SeqRecorder:
         )
 
 
-def _submit(engine, prompts, sampling_params, clock) -> list[SeqRecorder]:
-    """逐条 add_request 并从 scheduler.waiting 队尾取回其 seq_id。
+def _submit_one(engine, prompt, params, clock) -> SeqRecorder:
+    """add_request 一条并从 scheduler.waiting 队尾取回其 seq_id。
 
     引擎的 add_request 不返回 seq_id；waiting 是 FIFO deque，刚加入的必在队尾。
     """
-    recorders = []
-    for prompt, params in zip(prompts, sampling_params):
-        engine.add_request(prompt, params)
-        submit_t = clock()
-        seq = engine.scheduler.waiting[-1]
-        recorders.append(SeqRecorder(seq.seq_id, submit_t))
-    return recorders
+    engine.add_request(prompt, params)
+    submit_t = clock()
+    return SeqRecorder(engine.scheduler.waiting[-1].seq_id, submit_t)
+
+
+def _submit(engine, prompts, sampling_params, clock) -> list[SeqRecorder]:
+    """一次性提交全部请求（闭环定并发）。"""
+    return [_submit_one(engine, prompt, params, clock) for prompt, params in zip(prompts, sampling_params)]
 
 
 class _PrefixHitProbe:
@@ -273,4 +300,138 @@ def run_with_latency(engine, prompts, sampling_params, clock=perf_counter) -> Ru
         seqs=[r.finalize(steady_from) for r in recorders],
         wall_s=clock() - start,
         num_steps=num_steps,
+    )
+
+
+@dataclass(slots=True)
+class OpenLoopRun:
+    """一轮开环（按到达时刻加压）step 循环的观测。
+
+    与 `RunLatency` 分开而不是复用：闭环把「并发」当自变量，开环把「请求速率」当
+    自变量，两者的容量读数不能互相替代，共用一个返回类型迟早会被混着解读。
+    """
+
+    seqs: list[SeqLatency] = field(default_factory=list)
+    arrival_offsets_s: list[float] = field(default_factory=list)
+    admission_delays_s: list[float] = field(default_factory=list)
+    wall_s: float = 0.0
+    num_steps: int = 0
+    # 单步最长墙钟。入场延迟的合理上界就是它：迭代级调度下，落在某一步执行期间的到达
+    # 只能等该步结束才被接纳。用它把「系统 step 本来就长」和「驱动自己拖后腿」分开。
+    max_step_s: float = 0.0
+
+    def request_records(self) -> list[dict]:
+        """逐请求原始观测；`arrival_offset_s` 供上层裁掉爬坡窗口。"""
+        return [
+            {
+                "seq_id": s.seq_id,
+                "arrival_offset_s": arrival,
+                "admission_delay_s": delay,
+                "ttft_s": s.ttft_s,
+                "tpot_mean_s": s.tpot_mean_s,
+                "tpot_steady_mean_s": s.tpot_steady_mean_s,
+                "num_output_tokens": s.num_output_tokens,
+                "finish_reason": s.finish_reason,
+            }
+            for s, arrival, delay in zip(self.seqs, self.arrival_offsets_s, self.admission_delays_s)
+        ]
+
+
+def run_open_loop(
+    engine,
+    prompts,
+    sampling_params,
+    arrival_offsets_s,
+    *,
+    clock=perf_counter,
+    sleep=None,
+) -> OpenLoopRun:
+    """按给定到达时刻表提交请求并驱动 step 循环，返回逐请求观测。
+
+    TTFT 的起点是**计划到达时刻**而不是实际 `add_request` 时刻。驱动线程与
+    `engine.step()` 在同一个线程里，落在某一步执行期间的到达只能等到该步结束才
+    被接纳；把起点记成实际提交时刻会把这段排队从 TTFT 里抹掉，正好抹掉开环压测
+    要测的东西。这段等待是迭代级调度的固有性质（vLLM 的 async engine 同样只在
+    scheduler 迭代边界收请求），属于被测系统而不是测量误差，必须留在 TTFT 里。
+
+    它同时单独记进 `admission_delays_s`，与 `max_step_s` 对照即可区分两件事：延迟与
+    单步时长同量级说明只是在等 step 边界（正常）；显著超过单步时长才说明驱动线程自己
+    拖了后腿，此时施加的负载已不是设定的到达率，该格结论必须作废而不是照报。
+
+    Args:
+        engine: LLMEngine（或提供同名接口的桩）。
+        prompts: prompt 序列，与 `arrival_offsets_s` 等长。
+        sampling_params: 单个 SamplingParams 或与 prompts 等长的列表。
+        arrival_offsets_s: 各请求相对起点的到达时刻（秒），无需预先排序。
+        clock: 计时函数，测试注入假时钟用。
+        sleep: 空闲等待函数；默认 `time.sleep`，假时钟测试传入推进时钟的桩。
+
+    Returns:
+        OpenLoopRun，seqs 顺序与到达时刻升序一致（不是 prompts 的原始顺序）。
+    """
+    if not isinstance(sampling_params, list):
+        sampling_params = [sampling_params] * len(prompts)
+    if len(sampling_params) != len(prompts) or len(arrival_offsets_s) != len(prompts):
+        raise ValueError("prompts、sampling_params 与 arrival_offsets_s 长度必须一致")
+    if sleep is None:
+        from time import sleep as _sleep
+
+        sleep = _sleep
+
+    schedule = sorted(zip(arrival_offsets_s, range(len(prompts))))
+    start = clock()
+    recorders: list[SeqRecorder] = []
+    by_id: dict[int, SeqRecorder] = {}
+    arrivals: list[float] = []
+    delays: list[float] = []
+    pending = 0
+    num_steps = 0
+    max_step_s = 0.0
+
+    with _PrefixHitProbe(engine) as probe:
+        while pending < len(schedule) or not engine.is_finished():
+            now = clock() - start
+            while pending < len(schedule) and schedule[pending][0] <= now:
+                offset, index = schedule[pending]
+                recorder = _submit_one(engine, prompts[index], sampling_params[index], clock)
+                # 时间原点回拨到计划到达时刻，让 TTFT 含入场排队。
+                recorder.submit_t = start + offset
+                recorder.mark_t = recorder.submit_t
+                recorders.append(recorder)
+                by_id[recorder.seq_id] = recorder
+                arrivals.append(offset)
+                delays.append(now - offset)
+                pending += 1
+            if engine.is_finished():
+                # 池子空了但还有未到达的请求：等到下一个到达时刻，不空转烧 CPU。
+                sleep(max(0.0, schedule[pending][0] - (clock() - start)))
+                continue
+            step_started = clock()
+            outputs, prefill_tokens, _ = engine.step()
+            now = clock()
+            num_steps += 1
+            max_step_s = max(max_step_s, now - step_started)
+            step_had_prefill = prefill_tokens > 0
+            for seq_id, delta, finish in outputs:
+                recorder = by_id.get(seq_id)
+                if recorder is None:
+                    continue
+                recorder.observe(now, len(delta), contaminated=step_had_prefill)
+                if finish is not None:
+                    recorder.finish_reason = finish
+
+    for seq_id, hit in probe.hits.items():
+        recorder = by_id.get(seq_id)
+        if recorder is not None:
+            recorder.num_cached_tokens = hit
+
+    # 开环下请求持续入场，任何时刻都可能混有别人的预填充；没有全局稳态起点这个
+    # 概念，稳态 TPOT 只由逐 token 的污染标记过滤（steady_from 取起点即全程）。
+    return OpenLoopRun(
+        seqs=[r.finalize(start) for r in recorders],
+        arrival_offsets_s=arrivals,
+        admission_delays_s=delays,
+        wall_s=clock() - start,
+        num_steps=num_steps,
+        max_step_s=max_step_s,
     )

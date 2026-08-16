@@ -169,11 +169,29 @@ def test_paged_decode_fp8_reuses_quantized_read_path(dtype, num_splits):
     assert torch.isfinite(actual).all()
 
 
-def test_auto_quantized_decode_num_splits_is_bounded_and_context_aware():
-    assert auto_quantized_decode_num_splits(1024, 32, 1, sm_count=56) == 1
-    assert auto_quantized_decode_num_splits(8192, 32, 1, sm_count=56) == 2
-    assert auto_quantized_decode_num_splits(8192, 32, 2, sm_count=56) == 1
-    assert auto_quantized_decode_num_splits(1 << 20, 1, 1, sm_count=10_000) == 8
+def test_auto_quantized_decode_num_splits_takes_max_of_two_lower_bounds():
+    """两个下界各自生效，且都受 MAX_QUANTIZED_DECODE_SPLITS 约束。
+
+    旧实现只看占用率下界并额外用「每 split 至少 256 token」压制，于是
+    ``batch * num_q_heads`` 一超过 SM 数就恒等于 1，长上下文完全不切分。
+    """
+    # 低并发：CTA 太少，占用率下界主导（batch*heads=32，远小于目标驻留 CTA 数），
+    # 可以一直切到 MAX_QUANTIZED_DECODE_SPLITS。
+    assert auto_quantized_decode_num_splits(128, 32, 1, sm_count=56) == 16
+    assert auto_quantized_decode_num_splits(8192, 32, 1, sm_count=56) == 16
+
+    # 高并发短上下文：两个下界都是 1，保持单核，不引入无谓的 merge 开销。
+    assert auto_quantized_decode_num_splits(128, 32, 32, sm_count=56) == 1
+
+    # 高并发长上下文：占用率下界是 1，由串行下界主导（旧实现在这里给 1）；
+    # 串行下界单独封顶在 MAX_SERIAL_SPLITS，不随 context 无限增长。
+    assert auto_quantized_decode_num_splits(512, 32, 32, sm_count=56) == 4
+    assert auto_quantized_decode_num_splits(16384, 32, 32, sm_count=56) == 4
+    assert auto_quantized_decode_num_splits(1 << 20, 32, 64, sm_count=56) == 4
+
+    # 上限与退化输入。
+    assert auto_quantized_decode_num_splits(1 << 20, 1, 1, sm_count=10_000) == 16
+    assert auto_quantized_decode_num_splits(0, 32, 1, sm_count=56) == 1
 
 
 def test_paged_decode_quantized_rejects_mismatched_scale_layout():

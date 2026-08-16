@@ -1,4 +1,5 @@
-// 原生 CUDA INT8/FP8 paged decode 的 split-K 第一阶段，复用单核路径的 4-warp 交错 token 映射。
+// 原生 CUDA INT8/FP8 paged decode 的 split-K 第一阶段，复用单核路径的 token 组映射
+// （kLanesPerToken 个 lane 一组、一个 CTA 一步一页，见 paged_decode_quantized.cu 文件头）。
 // 每个 CTA 处理一个 (batch,q_head,split) 区间并写出 partial_out/partial_lse，跨 split 归并由专属 TU 完成。
 // kv_per_split 必须按 block_size 对齐，避免单个 split 的 tile 跨物理页。
 // 该路径不直接生成最终输出，也不为未对齐分页布局提供替代执行。
@@ -31,20 +32,22 @@ __global__ void paged_decode_quantized_splitk_kernel(
     const int split_idx = blockIdx.z;
     const int kv_head_idx = q_head_idx * num_kv_heads / num_q_heads;
 
-    const int warp_id = static_cast<int>(threadIdx.x) / kThreadsPerWarp;
-    const int lane_id = static_cast<int>(threadIdx.x) % kThreadsPerWarp;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int token_slot = tid / kLanesPerToken;  // 页内 token 下标，[0, kBlockSize)
+    const int dim_slot = tid % kLanesPerToken;    // 负责 head_dim 的第几段
+    const int warp_id = tid / kThreadsPerWarp;
+    const int lane_id = tid % kThreadsPerWarp;
 
     const int context_len = context_lens[batch_idx];
     const int split_start = split_idx * kv_per_split;
     const int split_end = min(split_start + kv_per_split, context_len);
 
-    const scalar_t *q_row =
-        q + static_cast<int64_t>(batch_idx) * q_batch_stride + static_cast<int64_t>(q_head_idx) * q_head_stride;
+    const scalar_t *q_row = q + static_cast<int64_t>(batch_idx) * q_batch_stride +
+                            static_cast<int64_t>(q_head_idx) * q_head_stride + dim_slot * kElemsPerThread;
     float q_reg[kElemsPerThread];
 #pragma unroll
-    for (int i = 0; i < kElemsPerThread; ++i) {
-        q_reg[i] = static_cast<float>(q_row[lane_id * kElemsPerThread + i]);
-    }
+    for (int i = 0; i < kElemsPerThread; ++i)
+        q_reg[i] = static_cast<float>(q_row[i]);
 
     float m = -1e38f;
     float l = 0.0f;
@@ -55,62 +58,54 @@ __global__ void paged_decode_quantized_splitk_kernel(
 
     const int32_t *table_row = block_table + static_cast<int64_t>(batch_idx) * block_table_batch_stride;
 
-    for (int token = split_start + warp_id; token < split_end; token += kNumWarps) {
-        const int logical_block = token / 16;  // v1 冻结 block_size=16
-        const int pos_in_block = token % 16;
-        const int64_t physical_block = static_cast<int64_t>(table_row[logical_block]);
+    // 页内寻址常量：与单核路径同一处理。
+    const int64_t dim_offset = static_cast<int64_t>(dim_slot) * kElemsPerThread;
+    const PagedDecodeQuantizedPageOffsets offsets{
+        k_block_stride,
+        static_cast<int64_t>(kv_head_idx) * k_head_stride + static_cast<int64_t>(token_slot) * k_token_stride +
+            dim_offset,
+        v_block_stride,
+        static_cast<int64_t>(kv_head_idx) * v_head_stride + static_cast<int64_t>(token_slot) * v_token_stride +
+            dim_offset,
+        ks_block_stride,
+        static_cast<int64_t>(kv_head_idx) * ks_head_stride + static_cast<int64_t>(token_slot) * ks_token_stride,
+        vs_block_stride,
+        static_cast<int64_t>(kv_head_idx) * vs_head_stride + static_cast<int64_t>(token_slot) * vs_token_stride,
+    };
 
-        const payload_t *k_ptr = k_cache + physical_block * k_block_stride +
-                                 static_cast<int64_t>(pos_in_block) * k_token_stride +
-                                 static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
-        const float4 k_values = load_payload4(k_ptr);
+    // kv_per_split 由主机侧按 kBlockSize 对齐，故 split_start 落在页边界上，本 split 见到的
+    // token 序列与单核路径的同一子集逐个相同。整页有效的部分走无谓词主循环，尾页单独剥出来
+    // （理由见 accumulate_quantized_page）。split_start >= split_end 的空 split 下 first_page
+    // 会越过 full_end_page，两段都不执行。
+    const int first_page = split_start / kBlockSize;
+    const int full_end_page = split_end / kBlockSize;
+    const bool has_tail = full_end_page >= first_page && split_end > full_end_page * kBlockSize;
+    for (int page = first_page; page < full_end_page; ++page) {
+        accumulate_quantized_page<payload_t, /*kPredicated=*/false>(
+            offsets, k_cache, v_cache, k_scales, v_scales, static_cast<int64_t>(table_row[page]), /*active=*/true,
+            q_reg, softmax_scale, m, l, acc);
+    }
+    if (has_tail) {
+        accumulate_quantized_page<payload_t, /*kPredicated=*/true>(
+            offsets, k_cache, v_cache, k_scales, v_scales, static_cast<int64_t>(table_row[full_end_page]),
+            token_slot < split_end - full_end_page * kBlockSize, q_reg, softmax_scale, m, l, acc);
+    }
 
-        float partial = q_reg[0] * k_values.x + q_reg[1] * k_values.y + q_reg[2] * k_values.z + q_reg[3] * k_values.w;
+    // warp 内先把 4 个 token 组 butterfly 成一路，理由与写法同单核路径。
 #pragma unroll
-        for (int offset = kThreadsPerWarp / 2; offset > 0; offset >>= 1) {
-            partial += __shfl_xor_sync(0xffffffffu, partial, offset);
-        }
-
-        float k_scale = 0.0f;
-        if (lane_id == 0) {
-            const float *ks_ptr = k_scales + physical_block * ks_block_stride +
-                                  static_cast<int64_t>(pos_in_block) * ks_token_stride +
-                                  static_cast<int64_t>(kv_head_idx) * ks_head_stride;
-            k_scale = *ks_ptr;
-        }
-        k_scale = __shfl_sync(0xffffffffu, k_scale, 0);
-
-        const float score = partial * k_scale * softmax_scale;
-
-        const float new_m = fmaxf(m, score);
-        const float correction = __expf(m - new_m);
-        const float p = __expf(score - new_m);
-        l = l * correction + p;
+    for (int offset = kLanesPerToken; offset < kThreadsPerWarp; offset <<= 1) {
+        const float other_m = __shfl_xor_sync(0xffffffffu, m, offset);
+        const float other_l = __shfl_xor_sync(0xffffffffu, l, offset);
+        const float merged_m = fmaxf(m, other_m);
+        const float r_self = __expf(m - merged_m);
+        const float r_other = __expf(other_m - merged_m);
+        l = l * r_self + other_l * r_other;
 #pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i)
-            acc[i] *= correction;
-
-        const payload_t *v_ptr = v_cache + physical_block * v_block_stride +
-                                 static_cast<int64_t>(pos_in_block) * v_token_stride +
-                                 static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
-        const float4 v_values = load_payload4(v_ptr);
-
-        float v_scale = 0.0f;
-        if (lane_id == 0) {
-            const float *vs_ptr = v_scales + physical_block * vs_block_stride +
-                                  static_cast<int64_t>(pos_in_block) * vs_token_stride +
-                                  static_cast<int64_t>(kv_head_idx) * vs_head_stride;
-            v_scale = *vs_ptr;
+        for (int i = 0; i < kElemsPerThread; ++i) {
+            const float other_acc = __shfl_xor_sync(0xffffffffu, acc[i], offset);
+            acc[i] = acc[i] * r_self + other_acc * r_other;
         }
-        v_scale = __shfl_sync(0xffffffffu, v_scale, 0);
-
-        const float weight = p * v_scale;
-        acc[0] += weight * v_values.x;
-        acc[1] += weight * v_values.y;
-        acc[2] += weight * v_values.z;
-        acc[3] += weight * v_values.w;
-
-        m = new_m;
+        m = merged_m;
     }
 
     // CTA 内四路合并成本 split 自己的 (m, l, acc)；数学同单核路径，只是不是最终输出。
@@ -122,13 +117,16 @@ __global__ void paged_decode_quantized_splitk_kernel(
         smem_m[warp_id] = m;
         smem_l[warp_id] = l;
     }
+    // butterfly 之后 warp 内 4 个 token 组持有同一份状态，只让第一组写出。
+    if (lane_id < kLanesPerToken) {
 #pragma unroll
-    for (int i = 0; i < kElemsPerThread; ++i) {
-        smem_acc[warp_id][lane_id * kElemsPerThread + i] = acc[i];
+        for (int i = 0; i < kElemsPerThread; ++i) {
+            smem_acc[warp_id][dim_slot * kElemsPerThread + i] = acc[i];
+        }
     }
     __syncthreads();
 
-    if (warp_id == 0) {
+    if (warp_id == 0 && lane_id < kLanesPerToken) {
         float final_m = -1e38f;
 #pragma unroll
         for (int w = 0; w < kNumWarps; ++w)
@@ -146,7 +144,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
             final_l += smem_l[w] * r;
 #pragma unroll
             for (int i = 0; i < kElemsPerThread; ++i) {
-                final_acc[i] += smem_acc[w][lane_id * kElemsPerThread + i] * r;
+                final_acc[i] += smem_acc[w][dim_slot * kElemsPerThread + i] * r;
             }
         }
 
@@ -160,7 +158,7 @@ __global__ void paged_decode_quantized_splitk_kernel(
                            static_cast<int64_t>(q_head_idx) * po_head_stride;
 #pragma unroll
         for (int i = 0; i < kElemsPerThread; ++i) {
-            po_row[lane_id * kElemsPerThread + i] = static_cast<scalar_t>(final_acc[i] / safe_l);
+            po_row[dim_slot * kElemsPerThread + i] = static_cast<scalar_t>(final_acc[i] / safe_l);
         }
         if (lane_id == 0) {
             const int64_t pl_offset = static_cast<int64_t>(batch_idx) * pl_batch_stride +

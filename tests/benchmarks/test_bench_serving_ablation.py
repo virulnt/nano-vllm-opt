@@ -12,7 +12,7 @@ import pytest
 from tests.benchmarks.bench_serving import (
     StageSpec,
     _engine_kwargs_for_stage,
-    _median_numeric,
+    _merge_repeat_samples,
     _resolved_backend_fields,
     _ServingProbe,
     interactivity_tok_s,
@@ -21,6 +21,7 @@ from tests.benchmarks.bench_serving import (
     parse_stage_spec,
     render_payload,
     slo_capacity,
+    slo_constrained_throughput,
     summarize_stage,
 )
 
@@ -200,7 +201,7 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
                 # 更大的纯 prefill 不能污染后续记录的 mixed shape。
                 return [SimpleNamespace(is_prefill=True, num_scheduled_tokens=512) for _ in range(8)], True
             return [
-                SimpleNamespace(is_prefill=False, num_scheduled_tokens=1),
+                SimpleNamespace(is_prefill=False, num_scheduled_tokens=1, num_cached_tokens=768),
                 SimpleNamespace(is_prefill=True, num_scheduled_tokens=7),
             ], True
 
@@ -230,6 +231,11 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
     assert result["max_mixed_query_tokens_per_seq"] == 7
     assert result["max_mixed_query_lengths"] == [1, 7]
     assert result["preemptions"] == 1
+    # 单步 query token 峰值必须覆盖纯 prefill 步（8×512），只统计 mixed step 会漏掉它——
+    # 而纯 prefill 波恰恰是 TTFT 的成因。
+    assert result["max_total_scheduled_tokens"] == 4096
+    # 抢占时该序列已缓存 768 token，这就是重预填充代价；deallocate 之后再读会是 0。
+    assert result["recomputed_prefill_tokens"] == 768
     assert result["evicted_blocks"] == 2
     assert result["freed_blocks"] == 1
     assert result["decode_evictions"] == 1
@@ -263,7 +269,7 @@ def test_repeat_merge_keeps_mixed_shape_from_one_real_sample():
         },
     ]
 
-    merged = _median_numeric(samples)
+    merged = _merge_repeat_samples(samples)
 
     # total_q 的中间实测样本是第一项（18）；整组字段必须随它原子复制。
     assert merged["wall_s"] == 2.0
@@ -299,6 +305,37 @@ def test_slo_capacity_reports_ceiling_and_contiguity():
     assert holed_capacity["contiguous"] is False
 
 
+def test_slo_constrained_throughput_uses_best_passing_real_point():
+    rows = [
+        _row(1, tput=100.0, ttft_p99=0.1),
+        _row(8, tput=350.0, ttft_p99=0.4, preemptions=2),
+        _row(16, tput=300.0, ttft_p99=0.45, preemptions=8),
+        _row(32, tput=500.0, ttft_p99=0.8),
+    ]
+
+    result = slo_constrained_throughput(rows, ttft_ms=500, tpot_ms=30)
+
+    # C_SLO 是 16，但满足约束的最高实测吞吐落在 C=8；两者不能强行绑定。
+    assert result == {"throughput": 350.0, "concurrency": 8}
+
+
+def test_slo_constrained_throughput_rejects_missing_or_invalid_throughput():
+    rows = [
+        _row(1, tput=80.0),
+        {"concurrency": 4, "status": "ok", "ttft_p99_s": 0.1, "tpot_p99_s": 0.02},
+        _row(8, tput=True),
+        _row(16, tput=999.0, tpot_p99=0.5),
+    ]
+    assert slo_constrained_throughput(rows, ttft_ms=500, tpot_ms=30) == {
+        "throughput": 80.0,
+        "concurrency": 1,
+    }
+    assert slo_constrained_throughput([], ttft_ms=500, tpot_ms=30) == {
+        "throughput": None,
+        "concurrency": None,
+    }
+
+
 def test_slo_capacity_is_zero_when_nothing_passes():
     rows = [
         _row(
@@ -318,10 +355,11 @@ def test_slo_capacity_is_zero_when_nothing_passes():
 # --- 阶段汇总与渲染 -------------------------------------------------------------
 
 
-def test_summarize_takes_latency_at_the_capacity_ceiling():
+def test_summarize_keeps_slo_throughput_point_separate_from_capacity_ceiling():
     rows = [
         _row(
             1,
+            tput=100.0,
             kv_bytes_per_token=1024,
             kv_tokens_capacity=8192,
             preemptions=0,
@@ -330,24 +368,30 @@ def test_summarize_takes_latency_at_the_capacity_ceiling():
         ),
         _row(
             8,
+            tput=350.0,
             ttft_p99=0.4,
             preemptions=3,
             peak_mem_gb=9.5,
             eviction_status="triggered",
             evicted_blocks=8,
         ),
-        _row(16, ttft_p99=2.0, preemptions=40),
+        _row(16, tput=300.0, ttft_p99=0.45, preemptions=40),
     ]
     summary = summarize_stage("+W8A8", None, rows, slo_ttft_ms=500, slo_tpot_ms=30, iso_target=40.0)
-    assert summary["slo_max_concurrency"] == 8
-    # 工作点是容量上限那一格，不是最快的那一格。
+    assert summary["slo_max_concurrency"] == 16
+    assert summary["slo_output_tok_s"] == 350.0
+    assert summary["slo_throughput_concurrency"] == 8
+    # 延迟、抢占与显存都必须来自吞吐最优的同一个实测格。
     assert summary["ttft_p99_at_slo_s"] == 0.4
     assert summary["preemptions_at_slo"] == 3
     assert summary["eviction_status"] == "triggered"
     assert summary["evicted_blocks_at_slo"] == 8
     assert summary["peak_mem_gb_at_slo"] == 9.5
-    # KV 容量取第一个成功格：同级各并发格的引擎配置相同。
+    # KV 容量取第一个成功格；一致性由 capacity_consistency 单独证明，不靠假设。
     assert summary["kv_tokens_capacity"] == 8192
+    assert summary["kv_capacity_consistent"] is True
+    # 上限 16 之上没有实测的失败格，边界区间的右端必须保持缺失而不是补一个数。
+    assert summary["slo_first_failing_concurrency"] is None
 
 
 def test_render_marks_eviction_stage_that_cannot_trigger():
@@ -375,6 +419,16 @@ def test_render_marks_eviction_stage_that_cannot_trigger():
     assert "没有发生页级驱逐" in rendered
 
 
+def test_slo_tier_label_follows_the_thresholds_not_the_default():
+    from tests.benchmarks.bench_serving import slo_tier_label
+
+    assert "Interactive 档" in slo_tier_label(500.0, 30.0)
+    # 同一份结果换档重渲染时脚注必须跟着变；写死 Interactive 会把结论的适用范围说错。
+    assert "Server 档" in slo_tier_label(2000.0, 100.0)
+    custom = slo_tier_label(800.0, 40.0)
+    assert "自定义阈值" in custom and "MLPerf" in custom and "Interactive" not in custom
+
+
 def test_render_payload_handles_both_shapes():
     rows = [_row(1), _row(8, tpot_mean=0.04, tput=300.0)]
     flat = render_payload(rows, slo_ttft_ms=500, slo_tpot_ms=30, iso_target=40.0)
@@ -391,4 +445,7 @@ def test_render_payload_handles_both_shapes():
     assert "FP16 基线" in staged
     # 阈值口径必须随表落到输出里，脱离阈值的「满足 SLO 最大并发」无法解读。
     assert "TTFT p99 ≤ 500 ms" in staged
+    assert "Interactive 档" in staged
+    assert "SLO 约束输出吞吐" in staged
+    assert "辅助等交互性截面" in staged
     assert "不是 goodput" in staged

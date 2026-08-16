@@ -161,3 +161,60 @@ def test_cuda_paged_prefill_quantized_rejects_invalid_physical_block():
     )
     assert completed.returncode != 0
     assert "CUDA error" in completed.stderr
+
+
+def _median_us(fn, *, iters: int = 20, warmup: int = 5) -> float:
+    """同进程内测中位数耗时；只用于同一次运行内两个 kernel 的比值判定。"""
+    import statistics
+    import time
+
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    samples = []
+    for _ in range(iters):
+        start = time.perf_counter()
+        fn()
+        torch.cuda.synchronize()
+        samples.append((time.perf_counter() - start) * 1e6)
+    return statistics.median(samples)
+
+
+def test_cuda_paged_prefill_quantized_decode_rows_track_decode_kernel():
+    """q_len=1 的行（mixed batch 里的 decode 序列）必须和 decode kernel 同量级。
+
+    这两个 kernel 在这组输入上做的是同一件事：读同一批分页 payload/scale，对每行做一次
+    完整的 online softmax。曾经的「每线程一个输出维度」映射让 CTA 内 128 个线程各自重算
+    整条 QK 点积，同一工作量比 decode kernel 慢 40 倍以上，混批步的 attention 因此涨到
+    每层毫秒级。比值判据取同一次运行内的两个中位数，不依赖绝对耗时，阈值留足余量。
+    """
+    from operators.mini_flash_attention.cuda import paged_prefill_quantized_cuda
+    from operators.mini_flash_attention.cuda.kernel import paged_decode_quantized_cuda
+
+    rows, context, block_size = 16, 512, 16
+    q_heads, kv_heads, head_dim = 32, 8, 128
+    max_blocks = context // block_size
+    num_blocks = rows * max_blocks + 8
+    torch.manual_seed(4021)
+    fp_k = torch.randn(num_blocks, block_size, kv_heads, head_dim, device="cuda", dtype=torch.float16)
+    fp_v = torch.randn_like(fp_k)
+    k_cache, k_scales = quantize_symmetric_int8(fp_k)
+    v_cache, v_scales = quantize_symmetric_int8(fp_v)
+    block_table = (
+        torch.randperm(num_blocks, device="cuda", dtype=torch.int32)[: rows * max_blocks]
+        .reshape(rows, max_blocks)
+        .contiguous()
+    )
+    q = torch.randn(rows, q_heads, head_dim, device="cuda", dtype=torch.float16)
+    cu_q = _cu([1] * rows)
+    cu_k = _cu([context] * rows)
+    context_lens = torch.full((rows,), context, dtype=torch.int32, device="cuda")
+    scale = head_dim**-0.5
+
+    prefill_us = _median_us(
+        lambda: paged_prefill_quantized_cuda(q, k_cache, v_cache, k_scales, v_scales, block_table, cu_q, cu_k, scale)
+    )
+    decode_us = _median_us(
+        lambda: paged_decode_quantized_cuda(q, k_cache, v_cache, k_scales, v_scales, block_table, context_lens, scale)
+    )
+    assert prefill_us < 4.0 * decode_us, f"paged prefill {prefill_us:.1f}us vs decode {decode_us:.1f}us"

@@ -9,7 +9,7 @@ import sys
 
 @dataclasses.dataclass
 class WorkerRequest:
-    operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell" | "quality_eval"
+    operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell" | "goodput_cell" | "quality_eval"
     model_path: str
     quantization: str | None
     config: dict
@@ -66,6 +66,10 @@ def worker_main(req_path: str, res_path: str) -> None:
         from tests.benchmarks.bench_serving import op_serving_cell
 
         result = op_serving_cell(req)
+    elif req.operation == "goodput_cell":
+        from tests.benchmarks.bench_goodput import op_goodput_cell
+
+        result = op_goodput_cell(req)
     elif req.operation == "quality_eval":
         from tests.benchmarks.quality_eval import op_quality_eval
 

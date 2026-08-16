@@ -1,5 +1,6 @@
 // INT8/FP8 scale-only paged decode 的原生 CUDA 融合实现，独立于上游 CuTe decode 模板。
-// grid=(batch,q_head)，4 个 warp 交错处理 token；每 lane 读取连续 4-byte payload 并在 warp 内归约 QK。
+// grid=(batch,q_head)；kLanesPerToken=8 个 lane 一组算一个 token，一个 CTA 一步吃掉一整页，
+// 每 lane 一条 LDG.E.128 取 16 字节 payload，QK 归约只在组内做 3 步 XOR-shuffle。
 // INT8/FP8 仅在 payload widening 分化，分页寻址、scale folding 与 online softmax 共用。
 // 只支持 FP16/BF16 Q、D=128、GQA 32:8 与 page=16；其他组合必须由入口显式拒绝。
 
@@ -15,7 +16,10 @@ namespace mfa_quant {
 
 namespace {
 
-// 一个 block 处理一个 (batch, q_head)；每 warp 处理交错的 token 子集，见文件头。
+// 一个 block 处理一个 (batch, q_head)。token 组 g（= threadIdx.x / kLanesPerToken）负责
+// 每一物理页的第 g 个 token，组内 8 个 lane 各持 head_dim 的一段；页内没有 token 循环。
+// 之前是「一个 warp 一个 token」：32 lane 各读 4 字节、做 5 步全 warp 归约，访存指令和
+// 归约步数都按 token 线性增长。现在一条 LDG.E.128 喂满 4 个 token，归约降到 3 步。
 template <typename scalar_t, typename payload_t>
 __global__ void paged_decode_quantized_kernel(
     const scalar_t *__restrict__ q, const payload_t *__restrict__ k_cache, const payload_t *__restrict__ v_cache,
@@ -30,18 +34,21 @@ __global__ void paged_decode_quantized_kernel(
     const int q_head_idx = blockIdx.y;
     const int kv_head_idx = q_head_idx * num_kv_heads / num_q_heads;
 
-    const int warp_id = static_cast<int>(threadIdx.x) / kThreadsPerWarp;
-    const int lane_id = static_cast<int>(threadIdx.x) % kThreadsPerWarp;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int token_slot = tid / kLanesPerToken;  // 页内 token 下标，[0, kBlockSize)
+    const int dim_slot = tid % kLanesPerToken;    // 负责 head_dim 的第几段，[0, kLanesPerToken)
+    const int warp_id = tid / kThreadsPerWarp;
+    const int lane_id = tid % kThreadsPerWarp;
 
     const int context_len = context_lens[batch_idx];
 
-    const scalar_t *q_row =
-        q + static_cast<int64_t>(batch_idx) * q_batch_stride + static_cast<int64_t>(q_head_idx) * q_head_stride;
+    // 阶段 1: 载入本线程负责的那一段 Q，全程驻留寄存器。
+    const scalar_t *q_row = q + static_cast<int64_t>(batch_idx) * q_batch_stride +
+                            static_cast<int64_t>(q_head_idx) * q_head_stride + dim_slot * kElemsPerThread;
     float q_reg[kElemsPerThread];
 #pragma unroll
-    for (int i = 0; i < kElemsPerThread; ++i) {
-        q_reg[i] = static_cast<float>(q_row[lane_id * kElemsPerThread + i]);
-    }
+    for (int i = 0; i < kElemsPerThread; ++i)
+        q_reg[i] = static_cast<float>(q_row[i]);
 
     float m = -1e38f;
     float l = 0.0f;
@@ -52,73 +59,58 @@ __global__ void paged_decode_quantized_kernel(
 
     const int32_t *table_row = block_table + static_cast<int64_t>(batch_idx) * block_table_batch_stride;
 
-    for (int token = warp_id; token < context_len; token += kNumWarps) {
-        const int logical_block = token / 16;  // v1 冻结 block_size=16
-        const int pos_in_block = token % 16;
-        const int64_t physical_block = static_cast<int64_t>(table_row[logical_block]);
+    // 页内寻址常量：token 下标与段偏移由 threadIdx 固定，页循环里只剩 physical_block 在变。
+    const int64_t dim_offset = static_cast<int64_t>(dim_slot) * kElemsPerThread;
+    const PagedDecodeQuantizedPageOffsets offsets{
+        k_block_stride,
+        static_cast<int64_t>(kv_head_idx) * k_head_stride + static_cast<int64_t>(token_slot) * k_token_stride +
+            dim_offset,
+        v_block_stride,
+        static_cast<int64_t>(kv_head_idx) * v_head_stride + static_cast<int64_t>(token_slot) * v_token_stride +
+            dim_offset,
+        ks_block_stride,
+        static_cast<int64_t>(kv_head_idx) * ks_head_stride + static_cast<int64_t>(token_slot) * ks_token_stride,
+        vs_block_stride,
+        static_cast<int64_t>(kv_head_idx) * vs_head_stride + static_cast<int64_t>(token_slot) * vs_token_stride,
+    };
 
-        // 连续 4-byte payload 由定长 memcpy 读入；生产 cache 天然对齐，测试构造的
-        // 非零 storage_offset view 也保持定义良好，不依赖类型重解释或未对齐解引用。
-        const payload_t *k_ptr = k_cache + physical_block * k_block_stride +
-                                 static_cast<int64_t>(pos_in_block) * k_token_stride +
-                                 static_cast<int64_t>(kv_head_idx) * k_head_stride + lane_id * kElemsPerThread;
-        const float4 k_values = load_payload4(k_ptr);
-
-        float partial = q_reg[0] * k_values.x + q_reg[1] * k_values.y + q_reg[2] * k_values.z + q_reg[3] * k_values.w;
-        // warp 内 XOR-shuffle 归约：5 步覆盖 32 个 lane，归约后全部 lane 持有同一个和。
-#pragma unroll
-        for (int offset = kThreadsPerWarp / 2; offset > 0; offset >>= 1) {
-            partial += __shfl_xor_sync(0xffffffffu, partial, offset);
-        }
-
-        float k_scale = 0.0f;
-        if (lane_id == 0) {
-            const float *ks_ptr = k_scales + physical_block * ks_block_stride +
-                                  static_cast<int64_t>(pos_in_block) * ks_token_stride +
-                                  static_cast<int64_t>(kv_head_idx) * ks_head_stride;
-            k_scale = *ks_ptr;
-        }
-        k_scale = __shfl_sync(0xffffffffu, k_scale, 0);
-
-        // K 侧 scale folding：Q·(s_k K) = s_k (Q·K)，折叠到点积之后。
-        const float score = partial * k_scale * softmax_scale;
-
-        const float new_m = fmaxf(m, score);
-        const float correction = __expf(m - new_m);
-        const float p = __expf(score - new_m);
-        l = l * correction + p;
-#pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i)
-            acc[i] *= correction;
-
-        const payload_t *v_ptr = v_cache + physical_block * v_block_stride +
-                                 static_cast<int64_t>(pos_in_block) * v_token_stride +
-                                 static_cast<int64_t>(kv_head_idx) * v_head_stride + lane_id * kElemsPerThread;
-        const float4 v_values = load_payload4(v_ptr);
-
-        float v_scale = 0.0f;
-        if (lane_id == 0) {
-            const float *vs_ptr = v_scales + physical_block * vs_block_stride +
-                                  static_cast<int64_t>(pos_in_block) * vs_token_stride +
-                                  static_cast<int64_t>(kv_head_idx) * vs_head_stride;
-            v_scale = *vs_ptr;
-        }
-        v_scale = __shfl_sync(0xffffffffu, v_scale, 0);
-
-        // V 侧 scale folding：P·(s_v V) = (P·s_v)·V，折叠进概率权重。
-        const float weight = p * v_scale;
-        acc[0] += weight * v_values.x;
-        acc[1] += weight * v_values.y;
-        acc[2] += weight * v_values.z;
-        acc[3] += weight * v_values.w;
-
-        m = new_m;
+    // 阶段 2: 逐物理页扫描，每页一步。整页有效的部分走无谓词主循环，尾页单独剥出来——
+    // 两段的数学、页序与 scale folding 完全相同，差别只在 active 谓词（理由见
+    // accumulate_quantized_page）。
+    const int full_pages = context_len / kBlockSize;
+    const int tail_tokens = context_len - full_pages * kBlockSize;
+    for (int page = 0; page < full_pages; ++page) {
+        accumulate_quantized_page<payload_t, /*kPredicated=*/false>(
+            offsets, k_cache, v_cache, k_scales, v_scales, static_cast<int64_t>(table_row[page]), /*active=*/true,
+            q_reg, softmax_scale, m, l, acc);
+    }
+    if (tail_tokens > 0) {
+        accumulate_quantized_page<payload_t, /*kPredicated=*/true>(
+            offsets, k_cache, v_cache, k_scales, v_scales, static_cast<int64_t>(table_row[full_pages]),
+            token_slot < tail_tokens, q_reg, softmax_scale, m, l, acc);
     }
 
-    // CTA 内四路 LSE 归并：与 paged_decode_quantized_merge.py 同一数学
-    // （m_final=max_w m_w；r_w=exp(m_w-m_final)；l_final=sum_w l_w*r_w；
-    //  acc_final=sum_w acc_w*r_w；out=acc_final/l_final）。只有 warp 0 写出，
-    // 避免 4 个 warp 对同一输出地址做冗余写。
+    // 阶段 3: kTokensPerBlock 路 LSE 归并，分两级。先在 warp 内把 4 个 token 组 butterfly
+    // 成一路——XOR offset 只翻 lane 的高位，dim_slot 不变，所以每个 lane 始终在合并自己
+    // 那一段 head_dim，不需要 shared memory。数学与 paged_decode_quantized_merge.py 一致：
+    // m=max m_i；r_i=exp(m_i-m)；l=Σ l_i r_i；acc=Σ acc_i r_i。
+#pragma unroll
+    for (int offset = kLanesPerToken; offset < kThreadsPerWarp; offset <<= 1) {
+        const float other_m = __shfl_xor_sync(0xffffffffu, m, offset);
+        const float other_l = __shfl_xor_sync(0xffffffffu, l, offset);
+        const float merged_m = fmaxf(m, other_m);
+        const float r_self = __expf(m - merged_m);
+        const float r_other = __expf(other_m - merged_m);
+        l = l * r_self + other_l * r_other;
+#pragma unroll
+        for (int i = 0; i < kElemsPerThread; ++i) {
+            const float other_acc = __shfl_xor_sync(0xffffffffu, acc[i], offset);
+            acc[i] = acc[i] * r_self + other_acc * r_other;
+        }
+        m = merged_m;
+    }
+
+    // 再把 kNumWarps 路过 shared memory 合成最终结果。
     __shared__ float smem_m[kNumWarps];
     __shared__ float smem_l[kNumWarps];
     __shared__ float smem_acc[kNumWarps][kHeadDim];
@@ -127,13 +119,15 @@ __global__ void paged_decode_quantized_kernel(
         smem_m[warp_id] = m;
         smem_l[warp_id] = l;
     }
+    // butterfly 之后 warp 内 4 个 token 组持有同一份状态，只让第一组写出，避免四重冗余写。
+    if (lane_id < kLanesPerToken) {
 #pragma unroll
-    for (int i = 0; i < kElemsPerThread; ++i) {
-        smem_acc[warp_id][lane_id * kElemsPerThread + i] = acc[i];
+        for (int i = 0; i < kElemsPerThread; ++i)
+            smem_acc[warp_id][dim_slot * kElemsPerThread + i] = acc[i];
     }
     __syncthreads();
 
-    if (warp_id == 0) {
+    if (warp_id == 0 && lane_id < kLanesPerToken) {
         float final_m = -1e38f;
 #pragma unroll
         for (int w = 0; w < kNumWarps; ++w)
@@ -150,20 +144,18 @@ __global__ void paged_decode_quantized_kernel(
             const float r = __expf(smem_m[w] - final_m);
             final_l += smem_l[w] * r;
 #pragma unroll
-            for (int i = 0; i < kElemsPerThread; ++i) {
-                final_acc[i] += smem_acc[w][lane_id * kElemsPerThread + i] * r;
-            }
+            for (int i = 0; i < kElemsPerThread; ++i)
+                final_acc[i] += smem_acc[w][dim_slot * kElemsPerThread + i] * r;
         }
 
-        // context_len==0（全部 4 个 warp 皆空）：final_l==0，用 1.0 钳位分母，
+        // context_len==0（所有 token 组皆空）：final_l==0，用 1.0 钳位分母，
         // 与 Triton 版本 "context_len=0 输出全零" 的既有行为一致，不产生 NaN。
         const float safe_l = final_l > 0.0f ? final_l : 1.0f;
-        scalar_t *out_row =
-            out + static_cast<int64_t>(batch_idx) * o_batch_stride + static_cast<int64_t>(q_head_idx) * o_head_stride;
+        scalar_t *out_row = out + static_cast<int64_t>(batch_idx) * o_batch_stride +
+                            static_cast<int64_t>(q_head_idx) * o_head_stride + dim_slot * kElemsPerThread;
 #pragma unroll
-        for (int i = 0; i < kElemsPerThread; ++i) {
-            out_row[lane_id * kElemsPerThread + i] = static_cast<scalar_t>(final_acc[i] / safe_l);
-        }
+        for (int i = 0; i < kElemsPerThread; ++i)
+            out_row[i] = static_cast<scalar_t>(final_acc[i] / safe_l);
     }
 }
 
