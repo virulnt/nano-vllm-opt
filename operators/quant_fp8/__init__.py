@@ -10,11 +10,11 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查器解析子模块
-    from . import cuda, cute, cutlass, pytorch, triton
+    from . import cuda, cutlass, pytorch, triton
 
-_SUBMODULES = frozenset(('pytorch', 'triton', 'cuda', 'cutlass', 'cute',))
+_SUBMODULES = frozenset(('pytorch', 'triton', 'cuda', 'cutlass'))
 
-__all__ = ['pytorch', 'triton', 'cuda', 'cutlass', 'cute']
+__all__ = ['cuda', 'cutlass', 'pytorch', 'triton']
 
 
 def __getattr__(name: str) -> ModuleType:

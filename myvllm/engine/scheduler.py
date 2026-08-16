@@ -108,7 +108,6 @@ class Scheduler:
             draft_limit = self.num_speculative_tokens
             if self.speculative and self.eviction_enabled:
                 self._eviction_step_starts[seq.seq_id] = seq.retained_tokens
-            if self.speculative and self.eviction_enabled:
                 draft_limit = max_speculative_drafts_before_eviction_boundary(
                     seq.retained_tokens, self.block_size, self.num_speculative_tokens
                 )

@@ -21,6 +21,17 @@ def _import_targets(path: Path) -> list[str]:
     return targets
 
 
+def _module_import_targets(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    targets: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            targets.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            targets.append(node.module)
+    return targets
+
+
 def test_cuda_operator_modules_do_not_import_triton():
     offenders: list[str] = []
     for path in (ROOT / "operators").rglob("*.py"):
@@ -29,6 +40,12 @@ def test_cuda_operator_modules_do_not_import_triton():
         if any("triton" in target.lower() for target in _import_targets(path)):
             offenders.append(str(path.relative_to(ROOT)))
     assert offenders == []
+
+
+def test_layernorm_does_not_import_a_producer_backend_at_module_load():
+    imports = _module_import_targets(ROOT / "myvllm/layers/layernorm.py")
+    assert "operators.fused_quant.cuda" not in imports
+    assert "operators.fused_quant.triton" not in imports
 
 
 def test_importing_cuda_mainline_does_not_load_triton_implementations():
