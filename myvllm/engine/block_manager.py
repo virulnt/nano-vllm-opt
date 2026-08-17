@@ -68,8 +68,24 @@ class BlockManager:
         h.update(np.array(token_ids).tobytes())
         return h.intdigest()
 
-    def _allocate_block(self, seq: Sequence) -> int:
-        block_id = self.free_block_ids.pop_victim()
+    def _predicted_hash(self, seq: Sequence, index: int, prefix: int) -> int:
+        """预测第 ``index`` 个块**将要**注册的链式哈希；无法预测时返回 -1。
+
+        这里只算内容身份、不写 ``hash_to_block_id``——KV 还没算出来，提前发布会让
+        别的序列命中一份不存在的缓存。身份提前一步是为了把「这次要写的是什么」交给
+        替换策略：作者的 allocator 正是先算内容哈希再要块
+        （``prefix_caching_block.py:158-243``），策略据此判定 ghost 命中。
+
+        两种情况没有身份：未封闭尾块（内容还没定），以及 ``eviction_dirty`` 的序列
+        （``hash_blocks`` 会整体跳过注册，预测出来的身份不会兑现）。
+        """
+        is_open_tail = index == seq.num_blocks - 1 and seq.last_block_num_tokens < self.block_size
+        if seq.eviction_dirty or is_open_tail:
+            return -1
+        return self.compute_hash(seq.block(index), prefix)
+
+    def _allocate_block(self, seq: Sequence, content_hash: int = -1) -> int:
+        block_id = self.free_block_ids.pop_victim(content_hash)
         block = self.blocks[block_id]
         assert block.ref_count == 0
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
@@ -108,6 +124,12 @@ class BlockManager:
         """返回可复用的完整前缀块数；物理空间不足时返回 -1。
 
         尾块可能继续追加 token，因此即使已填满也不参与跨序列前缀共享。
+
+        **本方法对替换策略没有副作用**，可以安全重试。策略的学习点只有 ``allocate`` /
+        ``may_append`` 里真实取块的那一次（``pop_victim`` 带上待写内容的身份），与作者
+        的 allocator 接线一致。历史上这里会就地上报 ``on_lookup_miss``，但容量不足时
+        调用方会重试，同一次 miss 因此被重复计账；同哈希多副本还会让重试做出方向相反
+        的两次学习（缺陷 D1）。
         """
         h = -1
         num_cached_blocks = 0
@@ -148,8 +170,12 @@ class BlockManager:
                 self.free_block_ids.remove(block_id)
                 self.used_block_ids.add(block_id)
             seq.block_table.append(block_id)
+        # h 此刻正是第 num_cached_blocks-1 块的哈希，链继续往下算即可
         for i in range(num_cached_blocks, seq.num_blocks):
-            seq.block_table.append(self._allocate_block(seq))
+            content_hash = self._predicted_hash(seq, i, h)
+            if content_hash != -1:
+                h = content_hash
+            seq.block_table.append(self._allocate_block(seq, content_hash))
         seq.num_cached_tokens = num_cached_blocks * self.block_size
 
     def deallocate(self, seq: Sequence):
@@ -196,6 +222,9 @@ class BlockManager:
         return len(self.free_block_ids) >= max(0, need)
 
     def may_append(self, seq: Sequence):
+        # decode 期新增的都是未封闭尾块，内容还没定，走 hashless 路径（content_hash = -1）。
+        # 与作者的 allocate_mutable_block(content_hash=None) 一致：不能为了让策略"有信号"
+        # 而伪造身份，那会把一份尚未存在的内容记进 ghost。
         target = self._blocks_for(seq.retained_tokens)
         while len(seq.block_table) < target:
             seq.block_table.append(self._allocate_block(seq))

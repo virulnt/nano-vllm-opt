@@ -10,7 +10,8 @@ import sys
 @dataclasses.dataclass
 class WorkerRequest:
     operation: str  # "kv_tier_scan" | "eviction_matrix" | "serving_cell" | "goodput_cell"
-    #                | "prefix_cache_capacity" | "prefix_cache_cell" | "quality_eval"
+    #                | "prefix_cache_capacity" | "prefix_cache_group" | "paper_cell_group"
+    #                | "quality_eval"
     model_path: str
     quantization: str | None
     config: dict
@@ -75,10 +76,14 @@ def worker_main(req_path: str, res_path: str) -> None:
         from tests.benchmarks.bench_prefix_cache import op_prefix_cache_capacity
 
         result = op_prefix_cache_capacity(req)
-    elif req.operation == "prefix_cache_cell":
-        from tests.benchmarks.bench_prefix_cache import op_prefix_cache_cell
+    elif req.operation == "prefix_cache_group":
+        from tests.benchmarks.bench_prefix_cache import op_prefix_cache_group
 
-        result = op_prefix_cache_cell(req)
+        result = op_prefix_cache_group(req)
+    elif req.operation == "paper_cell_group":
+        from tests.benchmarks.paper_bench import op_paper_cell_group
+
+        result = op_paper_cell_group(req)
     elif req.operation == "quality_eval":
         from tests.benchmarks.quality_eval import op_quality_eval
 

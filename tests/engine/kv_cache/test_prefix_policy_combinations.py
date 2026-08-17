@@ -21,7 +21,7 @@ from myvllm.sampling_params import SamplingParams
 
 BS = 16
 NUM_BLOCKS = 32
-POLICIES = ("legacy", "lru")
+POLICIES = ("legacy", "lru", "arc")
 
 
 def _seq(tokens, access_time=100.0):

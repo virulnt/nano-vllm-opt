@@ -316,6 +316,12 @@ class OpenLoopRun:
     admission_delays_s: list[float] = field(default_factory=list)
     wall_s: float = 0.0
     num_steps: int = 0
+    # 本轮实际执行的预填充 / 解码 token 数，逐 step 累计 `engine.step()` 的返回值。
+    # prefix cache 评测需要的是「实际重算了多少」这个实测量，而不是从 oracle 与命中
+    # 量推导出来的估计；两者对不上就说明命中口径、抢占或 chunked prefill 里有一处
+    # 没被算进去（见 bench_prefix_cache 的 prefill 恒等式）。
+    prefill_tokens: int = 0
+    decode_tokens: int = 0
     # 单步最长墙钟。入场延迟的合理上界就是它：迭代级调度下，落在某一步执行期间的到达
     # 只能等该步结束才被接纳。用它把「系统 step 本来就长」和「驱动自己拖后腿」分开。
     max_step_s: float = 0.0
@@ -390,6 +396,8 @@ def run_open_loop(
     pending = 0
     num_steps = 0
     max_step_s = 0.0
+    total_prefill_tokens = 0
+    total_decode_tokens = 0
 
     with _PrefixHitProbe(engine) as probe:
         if probe_out is not None:
@@ -412,10 +420,12 @@ def run_open_loop(
                 sleep(max(0.0, schedule[pending][0] - (clock() - start)))
                 continue
             step_started = clock()
-            outputs, prefill_tokens, _ = engine.step()
+            outputs, prefill_tokens, step_decode_tokens = engine.step()
             now = clock()
             num_steps += 1
             max_step_s = max(max_step_s, now - step_started)
+            total_prefill_tokens += prefill_tokens
+            total_decode_tokens += step_decode_tokens
             step_had_prefill = prefill_tokens > 0
             for seq_id, delta, finish in outputs:
                 recorder = by_id.get(seq_id)
@@ -438,5 +448,158 @@ def run_open_loop(
         admission_delays_s=delays,
         wall_s=clock() - start,
         num_steps=num_steps,
+        prefill_tokens=total_prefill_tokens,
+        decode_tokens=total_decode_tokens,
+        max_step_s=max_step_s,
+    )
+
+
+@dataclass(slots=True)
+class OfflineBatchRun:
+    """一轮**离线批**驱动的观测：当前批全部结束后才提交下一批。
+
+    与 `RunLatency`（一次提交全部、并发定死）和 `OpenLoopRun`（按到达时刻表加压）
+    都不同，因此单列一个返回类型，不复用——三者的 TTFT 起点定义不一样，混用必被
+    误读：
+
+    - `RunLatency`：起点是一次性提交的时刻，全部请求同时排队；
+    - `OpenLoopRun`：起点是**计划**到达时刻，含排队；
+    - `OfflineBatchRun`：起点是**本批提交**的时刻，批与批之间不重叠，因此完全没有
+      跨批排队。论文主实验（batch=1、每请求输出 1 token）用的就是这一条，它把排队
+      与 decode 干扰一起排除掉，剩下的 TTFT 差异只能来自 prefill 量。
+
+    Attributes:
+        seqs: 逐序列观测，顺序与输入 prompts 一致。
+        batch_index: 每条请求所属的批次下标，与 `seqs` 等长。
+        wall_s: 整轮墙钟。
+        num_steps: 累计 step 次数。
+        prefill_tokens / decode_tokens: 逐 step 累计 `engine.step()` 的返回值，
+            是**实测量**而非从命中率推导的估计。
+        max_step_s: 单步最长墙钟。
+    """
+
+    seqs: list[SeqLatency] = field(default_factory=list)
+    batch_index: list[int] = field(default_factory=list)
+    wall_s: float = 0.0
+    num_steps: int = 0
+    prefill_tokens: int = 0
+    decode_tokens: int = 0
+    max_step_s: float = 0.0
+
+    def request_records(self) -> list[dict]:
+        """逐请求原始观测；`batch_index` 供上层按批裁窗口。"""
+        return [
+            {
+                "seq_id": s.seq_id,
+                "batch_index": batch,
+                "ttft_s": s.ttft_s,
+                "tpot_mean_s": s.tpot_mean_s,
+                "num_output_tokens": s.num_output_tokens,
+                "finish_reason": s.finish_reason,
+            }
+            for s, batch in zip(self.seqs, self.batch_index)
+        ]
+
+    def mean_ttft_s(self, *, skip_requests: int = 0) -> float | None:
+        """论文的主延迟口径：请求级 TTFT 的**均值**，p50/p95 只作补充。
+
+        `skip_requests` 按**请求下标**裁掉 warmup 段，不按批次下标——原脚本的机制
+        日志用循环下标、延迟切片用请求计数，`batch_size > 1` 时两者不一致（缺陷 A3）。
+        这里统一到请求下标，差异记在计划里。被裁掉的请求**照常写入 cache**，
+        warmup 的作用是把 cache 捂热，不是丢弃它的效果。
+        """
+        values = [s.ttft_s for s in self.seqs[skip_requests:] if isinstance(s.ttft_s, (int, float))]
+        return sum(values) / len(values) if values else None
+
+
+def run_offline_batches(
+    engine,
+    prompts,
+    sampling_params,
+    *,
+    batch_size: int = 1,
+    clock=perf_counter,
+    probe_out=None,
+) -> OfflineBatchRun:
+    """离线批驱动：提交一批 → 跑到全部结束 → 再提交下一批。
+
+    复刻作者 `test_script_batch.py` 的主循环（`for i in range(0, len(prompts),
+    batch_size): llm.generate(prompts[i:i+batch_size], ...)`）。默认 `batch_size=1`
+    且调用方应给 `max_tokens=1`，与论文主实验一致：没有跨批排队、每请求只有一个
+    输出 token，于是 TTFT 里剩下的变量只有本请求实际要算多少 prefill。
+
+    Args:
+        engine: LLMEngine（或提供同名接口的桩）。
+        prompts: str 或 token id 列表的序列。
+        sampling_params: 单个 SamplingParams 或与 prompts 等长的列表。
+        batch_size: 每批提交多少条。必须为正。
+        clock: 计时函数，测试注入假时钟用。
+        probe_out: 传入一个 list 时，把内部的 `_PrefixHitProbe` 追加进去，供调用方
+            读逐请求命中量。整轮共用一个 probe，因此跨批的 seq_id 不会互相覆盖。
+
+    Returns:
+        OfflineBatchRun，`seqs` 顺序与 prompts 一致。
+
+    Raises:
+        ValueError: `batch_size` 非正，或 sampling_params 长度与 prompts 不符。
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size 必须为正，实际 {batch_size}")
+    if not isinstance(sampling_params, list):
+        sampling_params = [sampling_params] * len(prompts)
+    if len(sampling_params) != len(prompts):
+        raise ValueError("sampling_params 长度必须与 prompts 一致")
+
+    start = clock()
+    recorders: list[SeqRecorder] = []
+    batch_index: list[int] = []
+    num_steps = 0
+    total_prefill_tokens = 0
+    total_decode_tokens = 0
+    max_step_s = 0.0
+
+    # 整轮一个 probe：命中量按 seq_id 记，跨批不会串。
+    with _PrefixHitProbe(engine) as probe:
+        for batch_no, offset in enumerate(range(0, len(prompts), batch_size)):
+            chunk = list(prompts[offset : offset + batch_size])
+            chunk_params = sampling_params[offset : offset + batch_size]
+            submitted = _submit(engine, chunk, chunk_params, clock)
+            by_id = {r.seq_id: r for r in submitted}
+            while not engine.is_finished():
+                step_start = clock()
+                outputs, prefill_tokens, decode_tokens = engine.step()
+                now = clock()
+                num_steps += 1
+                max_step_s = max(max_step_s, now - step_start)
+                total_prefill_tokens += prefill_tokens
+                total_decode_tokens += decode_tokens
+                step_had_prefill = prefill_tokens > 0
+                for seq_id, delta, finish in outputs:
+                    recorder = by_id.get(seq_id)
+                    if recorder is None:
+                        continue
+                    recorder.observe(now, len(delta), contaminated=step_had_prefill)
+                    if finish is not None:
+                        recorder.finish_reason = finish
+            recorders.extend(submitted)
+            batch_index.extend([batch_no] * len(submitted))
+    if probe_out is not None:
+        probe_out.append(probe)
+
+    for seq_id, hit in probe.hits.items():
+        for recorder in recorders:
+            if recorder.seq_id == seq_id:
+                recorder.num_cached_tokens = hit
+                break
+
+    # 每条请求的计时起点就是它自己那批的提交时刻，批与批之间不重叠，因此
+    # steady_from 取各自的提交时刻即可，没有「等别人预填充完」这段。
+    return OfflineBatchRun(
+        seqs=[r.finalize(r.submit_t) for r in recorders],
+        batch_index=batch_index,
+        wall_s=clock() - start,
+        num_steps=num_steps,
+        prefill_tokens=total_prefill_tokens,
+        decode_tokens=total_decode_tokens,
         max_step_s=max_step_s,
     )

@@ -10,7 +10,22 @@ block hash 与命中/未命中，不读任何上游 workload 标注。
 - **scan**（热点 + 扫描污染）：40% session + 30% structural + 30% 一次性请求。
   一次性流量把只用一次的块冲进空闲池，是 scan resistance 的主战场；
 - **shift**（热度迁移）：前半段 session 主导（7:2:1），后半段 structural 主导
-  （2:7:1），一次性流量占比不变。用于观察策略能否随热点迁移自适应。
+  （2:7:1），一次性流量占比不变。用于观察策略能否随热点迁移自适应；
+- **explicit_scan**（确定性扫描冲刷）：热集合连访两轮 → 一段一次性流量整体冲过 →
+  再访问热集合。前四种靠混合流量*碰巧*形成合适的复用距离，实测里 `scan` 常常出现
+  LRU 零损失、测不出 scan resistance 的情况；这一种把「热点是否被保住」做成可直接
+  读出的量：最后一轮的命中量就是答案。
+
+## 两条正交的种子
+
+`seed` 只决定 token 取值。它**不改变复用结构**——token 从 1 万词表随机抽、永不撞
+哈希，因此复用关系完全由组的排列决定。换言之只换 `seed` 重跑，确定性重放会给出
+逐字节相同的丢失量，它不是一个方差来源。
+
+`topology_seed` 才是：它在每个配比周期内打乱组的顺序，改变一次性流量落在哪几个
+位置、以及同一会话两轮之间夹了多少别的流量（复用距离）。跨 topology 取区间量的是
+「结论对 workload 形状有多敏感」，不是运行噪声——确定性重放没有运行噪声。
+`None` 保留固定周期序列，用于回归对拍。
 
 ## 两条构造约束
 
@@ -39,6 +54,7 @@ pressure 而不是 prefix replacement，因此 benchmark 侧对 ``preemptions`` 
 访问模式的固有时间尺度，**不随 pressure 变**，否则四档 pressure 之间不可比。
 """
 
+import hashlib
 import math
 import sys
 from collections.abc import Sequence
@@ -54,7 +70,7 @@ from myvllm.engine.block_manager import BlockManager
 _VOCAB = 10_000
 
 # trace 家族名；引擎侧不可见，只用于生成与结果分析
-TRACE_KINDS = ("session", "structural", "scan", "shift")
+TRACE_KINDS = ("session", "structural", "scan", "shift", "explicit_scan")
 
 
 @dataclass(frozen=True)
@@ -96,6 +112,19 @@ def _tokens(rng: Random, n: int) -> list[int]:
     return [rng.randrange(_VOCAB) for _ in range(n)]
 
 
+def _jitter(rng: "Random | None", value: float, spread: float) -> float:
+    """在 ``value`` 附近取一个相对幅度为 ``spread`` 的值；rng 为 None 时原样返回。
+
+    抖动是**对称**的：期望值不变，因此整条 trace 的工作集与到达密度不随
+    topology_seed 系统性漂移，四档 pressure 之间仍然可比。
+    """
+    return value if rng is None else value * (1.0 + rng.uniform(-spread, spread))
+
+
+def _jitter_int(rng: "Random | None", value: int, spread: float, *, minimum: int = 1) -> int:
+    return value if rng is None else max(minimum, round(_jitter(rng, value, spread)))
+
+
 def oracle_reuse_tokens(requests: Sequence[PrefixRequest], block_size: int) -> list[int]:
     """若 prefix cache 无限大，每条请求最多能复用的整块 prefix token 数。
 
@@ -131,6 +160,28 @@ def working_set_blocks(requests: Sequence[PrefixRequest], block_size: int) -> in
     for request in requests:
         distinct.update(closed_block_hashes(request.prompt, block_size))
     return len(distinct)
+
+
+def trace_fingerprint(requests: Sequence[PrefixRequest]) -> str:
+    """trace 内容的 SHA-256 前 16 位十六进制。
+
+    存在的理由：策略对比只有在两侧重放**同一条 trace** 时才成立，而 trace 由
+    ``(spec, target_working_set_blocks, seed)`` 三者决定，其中 target 来自各 worker
+    自己读到的 ``num_kvcache_blocks``——它随显存实测漂移。指纹把「两格是否可比」
+    从推断变成校验：不一致就判废，而不是照着 (workload, pressure) 硬配对。
+
+    只覆盖真正决定重放结果的字段：到达时刻与 prompt。``family`` / ``session_id`` /
+    ``phase`` 是结果分析用的构造标签，引擎看不到，改动它们不影响可比性。
+
+    到达时刻按 9 位小数格式化后入摘要：float 的 repr 在跨版本上不保证稳定，而
+    trace 的时间尺度是秒级，9 位小数远超需要的分辨率。
+    """
+    digest = hashlib.sha256()
+    for request in requests:
+        digest.update(f"{request.arrival_s:.9f}|".encode())
+        digest.update(",".join(map(str, request.prompt)).encode())
+        digest.update(b";")
+    return digest.hexdigest()[:16]
 
 
 def _session_group(
@@ -223,6 +274,16 @@ class TraceSpec:
     # 占比不变。只有配比变、各家族的固有时间尺度不变，因此观察到的行为变化只能
     # 来自策略自适应，而不是 trace 的时间尺度变了。
     shift_weights: tuple[tuple[int, int, int], tuple[int, int, int]] = ((7, 2, 1), (2, 7, 1))
+    # explicit_scan：每个热点文档的块数、扫描前访问热集合的轮数、扫描段唯一块数与
+    # 热集合块数之比。scan_multiple=1 且 pressure=2 时，扫描段单独就能填满整个块池，
+    # 这是「热点会不会被一次性流量整体冲掉」这个问题最干净的提法。
+    # topology_seed 生效时，逐组参数的相对抖动幅度（轮数、组内请求数、组内间隔）。
+    # 混合家族（scan / shift）本来就能靠打乱组顺序制造形状差异；单家族 trace 只有
+    # 一种组，不抖动的话 N 个 topology_seed 会生成同一条 trace，区间宽度恒为 0。
+    topology_jitter: float = 0.5
+    explicit_hot_doc_blocks: int = 8
+    explicit_hot_rounds: int = 2
+    explicit_scan_multiple: float = 1.0
 
 
 def _kind_from_weights(weights: "tuple[int, int, int]", slot: int) -> str:
@@ -232,16 +293,39 @@ def _kind_from_weights(weights: "tuple[int, int, int]", slot: int) -> str:
     return "structural" if slot < session_w + structural_w else "singleton"
 
 
-def _group_kind(spec: TraceSpec, group_index: int, num_groups: int) -> tuple[str, int]:
-    """返回该组的访问模式与所属阶段。"""
+def _group_kind(
+    spec: TraceSpec,
+    group_index: int,
+    num_groups: int,
+    rng: "Random | None" = None,
+    cache: dict | None = None,
+) -> tuple[str, int]:
+    """返回该组的访问模式与所属阶段。
+
+    ``rng`` 为 None 时是固定周期序列（scan 恒为「会话×4、共享×3、一次性×3」轮转）。
+    给了 rng 就**在周期内**打乱顺序：配比逐周期守恒，变的只是排列。守恒是必须的
+    ——全局打乱会让 shift 的两段热点配比被抹平，那条 trace 的整个立意就没了。
+    """
     if spec.kind == "scan":
-        weights = spec.scan_weights
-        return _kind_from_weights(weights, group_index % sum(weights)), 0
-    if spec.kind == "shift":
+        phase, weights = 0, spec.scan_weights
+    elif spec.kind == "shift":
         phase = 0 if group_index < num_groups / 2 else 1
         weights = spec.shift_weights[phase]
-        return _kind_from_weights(weights, group_index % sum(weights)), phase
-    return spec.kind, 0
+    else:
+        return spec.kind, 0
+    period = sum(weights)
+    slot = group_index % period
+    if rng is None:
+        return _kind_from_weights(weights, slot), phase
+    # 阶段进 key：shift 的相位边界不一定落在周期边界上，跨界的那个周期两侧配比不同
+    key = (phase, group_index // period)
+    kinds = cache.get(key) if cache is not None else None
+    if kinds is None:
+        kinds = [_kind_from_weights(weights, i) for i in range(period)]
+        rng.shuffle(kinds)
+        if cache is not None:
+            cache[key] = kinds
+    return kinds[slot], phase
 
 
 def _blocks_per_group(spec: TraceSpec, kind: str) -> int:
@@ -251,6 +335,78 @@ def _blocks_per_group(spec: TraceSpec, kind: str) -> int:
     if kind == "structural":
         return spec.structural_shared_blocks + spec.structural_group_requests * spec.structural_query_blocks
     return spec.singleton_blocks
+
+
+def _explicit_scan_trace(
+    rng: Random,
+    spec: TraceSpec,
+    target_working_set_blocks: int,
+    topo_rng: "Random | None" = None,
+) -> list[PrefixRequest]:
+    """确定性的 scan-resistance microtrace：热集合连访两轮 → 一次性冲刷 → 再访问热集合。
+
+    和 ``scan`` 的区别不是配比而是**因果可读性**。``scan`` 把三类流量按周期混在一起，
+    热点的复用距离是副产品，实测里 LRU 常常做到零损失，那一格根本没在考 scan
+    resistance。这条 trace 把三件事拆成三段：
+
+    1. 热集合第一轮——冷启动，全部 miss，内容进池；
+    2. 热集合第二轮——全部命中，于是这些块在策略眼里变成「已证明会被复用」
+       （ARC 的 T2、LRU 的近期访问）；
+    3. 一段一次性流量整体冲过，其唯一内容量按 ``explicit_scan_multiple`` 相对热集合
+       定尺；随后热集合再访问一轮。
+
+    最后一轮的命中量就是「策略保住了多少热点」，不需要再从混合流量里反推。该轮标记
+    ``phase=1``，故 ``hit_tokens_by_family_by_phase["phase2"]`` 直接就是这个量。
+
+    尺寸按目标工作集切分：热集合与扫描段之和等于 ``target_working_set_blocks``，
+    因此 ``pressure = 工作集 / 块池`` 的口径与其他 kind 一致，四档之间可比。
+    """
+    block_size = spec.block_size
+    hot_blocks = max(spec.explicit_hot_doc_blocks, round(target_working_set_blocks / (1 + spec.explicit_scan_multiple)))
+    num_docs = max(1, hot_blocks // spec.explicit_hot_doc_blocks)
+    hot_blocks = num_docs * spec.explicit_hot_doc_blocks
+    scan_blocks = max(0, target_working_set_blocks - hot_blocks)
+    num_scan = math.ceil(scan_blocks / spec.singleton_blocks) if scan_blocks else 0
+
+    # 热点文档的 prompt 预先生成一次，三轮共用同一份内容——复用必须来自同一份
+    # 内容而不是同构的另一份，否则命中的是别的块
+    docs = [tuple(_tokens(rng, spec.explicit_hot_doc_blocks * block_size)) for _ in range(num_docs)]
+    scans = [tuple(_tokens(rng, spec.singleton_blocks * block_size)) for _ in range(num_scan)]
+
+    # 四段等分整条时长：前 explicit_hot_rounds 段是热集合轮次，随后是扫描段，
+    # 最后一段是冲刷后的热集合。段内按请求数均分到达时刻。
+    num_segments = spec.explicit_hot_rounds + 2
+    segment_s = spec.trace_duration_s / num_segments
+
+    def spread(items, segment_index, phase):
+        """把一段内容均匀铺在一个时间段里。
+
+        ``topo_rng`` 非空时打乱访问顺序：热集合的内容不变（复用必须来自同一份内容），
+        变的是每份内容在本轮里被访问的位置，也就是它与自己上一次访问之间隔了多少
+        别的流量——复用距离。这是这条单家族 trace 唯一的形状自由度。
+        """
+        order = list(enumerate(items))
+        if topo_rng is not None:
+            topo_rng.shuffle(order)
+        start = segment_index * segment_s
+        gap = segment_s / max(1, len(order))
+        return [
+            PrefixRequest(
+                arrival_s=start + slot * gap,
+                family="unique" if phase == -1 else "hot",
+                prompt=prompt,
+                session_id=f"scan{index}" if phase == -1 else f"doc{index}",
+                phase=max(0, phase),
+            )
+            for slot, (index, prompt) in enumerate(order)
+        ]
+
+    requests: list[PrefixRequest] = []
+    for round_index in range(spec.explicit_hot_rounds):
+        requests.extend(spread(docs, round_index, 0))
+    requests.extend(spread(scans, spec.explicit_hot_rounds, -1))
+    requests.extend(spread(docs, spec.explicit_hot_rounds + 1, 1))
+    return requests
 
 
 def estimate_group_count(spec: TraceSpec, target_working_set_blocks: int) -> int:
@@ -278,6 +434,7 @@ def build_trace(
     *,
     target_working_set_blocks: int,
     seed: int,
+    topology_seed: int | None = None,
     max_groups: int = 100_000,
 ) -> list[PrefixRequest]:
     """按目标工作集块数生成 trace，返回按到达时刻升序的请求列表。
@@ -289,7 +446,12 @@ def build_trace(
         spec: trace 形状。
         target_working_set_blocks: 目标「前缀工作集块数」，调用方按
             ``pressure * num_kvcache_blocks`` 算出。
-        seed: 随机种子；profile 与 evaluation trace 必须用不同 seed。
+        seed: 随机种子，**只决定 token 取值**；它不改变复用结构，因此不是方差来源
+            （见模块 docstring「两条正交的种子」）。profile 与 evaluation trace 必须
+            用不同 seed。
+        topology_seed: 组排列的种子。``None`` 保留固定周期序列（旧行为，回归对拍
+            用）；给整数则在每个配比周期内打乱顺序，改变一次性流量的落点与复用
+            距离。跨多个 topology_seed 取区间才能说明结论对 workload 形状的敏感度。
         max_groups: 保护上限，防止参数配错时无限生成。
 
     Returns:
@@ -305,22 +467,31 @@ def build_trace(
     if spec.trace_duration_s <= 0:
         raise ValueError(f"trace_duration_s 必须为正，实际 {spec.trace_duration_s}")
     rng = Random(seed)
+    # 两个 Random 分开：改 topology_seed 不得动 token 取值，反之亦然，否则两条轴
+    # 又缠在一起，跨拓扑的区间会混进内容变化
+    topo_rng = Random(topology_seed) if topology_seed is not None else None
+    kind_cache: dict = {}
+    if spec.kind == "explicit_scan":
+        return sorted(
+            _explicit_scan_trace(rng, spec, target_working_set_blocks, topo_rng), key=lambda r: r.arrival_s
+        )
     planned_groups = estimate_group_count(spec, target_working_set_blocks)
     group_gap_s = spec.trace_duration_s / planned_groups
     requests: list[PrefixRequest] = []
     now = 0.0
     for group_index in range(max_groups):
-        kind, phase = _group_kind(spec, group_index, planned_groups)
+        kind, phase = _group_kind(spec, group_index, planned_groups, topo_rng, kind_cache)
         if kind == "session":
             group = _session_group(
                 rng,
                 session_id=f"s{group_index}",
                 family="session",
                 start_s=now,
-                turns=spec.session_turns,
+                # 逐组抖动轮数与轮间隔：单家族 trace 的形状差异只能来自这里
+                turns=_jitter_int(topo_rng, spec.session_turns, spec.topology_jitter, minimum=2),
                 base_blocks=spec.session_base_blocks,
                 turn_blocks=spec.session_turn_blocks,
-                gap_s=spec.session_gap_s,
+                gap_s=_jitter(topo_rng, spec.session_gap_s, spec.topology_jitter),
                 block_size=spec.block_size,
                 phase=phase,
             )
@@ -330,10 +501,10 @@ def build_trace(
                 session_id=f"d{group_index}",
                 family="shared",
                 start_s=now,
-                num_requests=spec.structural_group_requests,
+                num_requests=_jitter_int(topo_rng, spec.structural_group_requests, spec.topology_jitter, minimum=2),
                 shared_blocks=spec.structural_shared_blocks,
                 query_blocks=spec.structural_query_blocks,
-                gap_s=spec.structural_gap_s,
+                gap_s=_jitter(topo_rng, spec.structural_gap_s, spec.topology_jitter),
                 block_size=spec.block_size,
                 phase=phase,
             )
