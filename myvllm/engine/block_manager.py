@@ -1,8 +1,7 @@
-from collections import deque
-
 import numpy as np
 import xxhash
 
+from myvllm.engine.prefix_cache import FreeBlockQueue, make_free_block_queue
 from myvllm.engine.sequence import Sequence
 
 
@@ -11,6 +10,10 @@ class Block:
 
     ``ref_count`` 为 0 仅表示 block 可重新分配；哈希和 token 元数据会保留，
     使空闲但内容尚未被覆盖的完整 block 仍可命中前缀缓存。
+
+    ``last_accessed`` / ``num_hashed_tokens`` 供 Prefix Cache 替换策略打分，
+    都是主机侧元数据：不进 GPU 张量，也不进 ``Sequence.__getstate__`` 的
+    worker 传输元组。
     """
 
     def __init__(self, block_id):
@@ -18,15 +21,25 @@ class Block:
         self.ref_count = 0
         self.hash = -1
         self.token_ids = []
+        # 本份缓存内容最后一次被外部请求使用的时刻（monotonic 秒）。对同一份内容
+        # 单调不减：前缀命中只允许往前推，不允许回拨（见 allocate 的命中分支）。
+        self.last_accessed: float = 0.0
+        # 本块覆盖到 prefix 的第几个 token，即 (块表下标 + 1) * block_size；
+        # 只由 hash_blocks 写，用作同分数时的 tie-break。
+        self.num_hashed_tokens: int = 0
 
     def update(self, hash: int, token_ids: list[int]):
         self.hash = hash
         self.token_ids = token_ids
 
     def reset(self):
+        # 内容生命周期的起点：这里无条件重置时间戳不违反单调性约束，后者约束的是
+        # 「同一份内容的最后访问时刻」，不是物理块编号的历史。
         self.ref_count = 1
         self.hash = -1
         self.token_ids = []
+        self.last_accessed = 0.0
+        self.num_hashed_tokens = 0
 
 
 class BlockManager:
@@ -37,11 +50,13 @@ class BlockManager:
     block 时才移除其旧哈希注册，避免前缀缓存指向已被覆盖的内容。
     """
 
-    def __init__(self, num_blocks: int, block_size: int):
+    def __init__(self, num_blocks: int, block_size: int, policy: str = "lru"):
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
-        self.free_block_ids: deque[int] = deque(range(num_blocks))
+        # 空闲块池即 Prefix Cache 替换策略对象；对外仍以 free_block_ids 暴露，
+        # len() / in / remove() 三种既有用法不变（见 myvllm/engine/prefix_cache.py）。
+        self.free_block_ids: FreeBlockQueue = make_free_block_queue(policy, self.blocks)
         self.used_block_ids: set[int] = set()
 
     @classmethod
@@ -53,13 +68,14 @@ class BlockManager:
         h.update(np.array(token_ids).tobytes())
         return h.intdigest()
 
-    def _allocate_block(self) -> int:
-        block_id = self.free_block_ids.popleft()
+    def _allocate_block(self, seq: Sequence) -> int:
+        block_id = self.free_block_ids.pop_victim()
         block = self.blocks[block_id]
         assert block.ref_count == 0
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
             del self.hash_to_block_id[block.hash]
         block.reset()
+        block.last_accessed = seq.cache_access_time
         self.used_block_ids.add(block_id)
         return block_id
 
@@ -67,6 +83,26 @@ class BlockManager:
         assert self.blocks[block_id].ref_count == 0
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
+
+    def reset_prefix_cache(self) -> None:
+        """清空前缀缓存内容与替换策略状态；只允许在无在跑序列时调用。
+
+        必须连队列一起重建，而不是只清 ``block.hash``：替换策略内部可能持有堆和
+        索引表，只清 block 字段会留下按旧元数据排序的 stale entry。
+
+        不触碰 GPU 上的 KV payload——被清掉的只是「这份内容还能不能被前缀命中」
+        这一主机侧事实，下次分配到该块时照常覆盖。
+        """
+        assert not self.used_block_ids, (
+            f"reset_prefix_cache 只能在所有序列结束后调用，当前仍有 {len(self.used_block_ids)} 个在用块"
+        )
+        self.hash_to_block_id.clear()
+        for block in self.blocks:
+            block.hash = -1
+            block.token_ids = []
+            block.num_hashed_tokens = 0
+            block.last_accessed = 0.0
+        self.free_block_ids.reset(block.block_id for block in self.blocks)
 
     def can_allocate(self, seq: Sequence) -> int:
         """返回可复用的完整前缀块数；物理空间不足时返回 -1。
@@ -98,7 +134,14 @@ class BlockManager:
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id[h]
             block = self.blocks[block_id]
+            # 单调不减：只往前推时间戳。少了这个判断，一个早到但晚恢复的请求
+            # （抢占重跑、慢启动流）会把已被新请求刷新过的块的时间戳往回拨，直接
+            # 破坏 LRU 的排序前提。
+            block.last_accessed = max(block.last_accessed, seq.cache_access_time)
             if block_id in self.used_block_ids:
+                # 命中一个仍在用的共享块：不经过空闲队列，但「又有请求复用了它」
+                # 同样是复用信号，必须显式告知策略，否则全部共享命中都不可见。
+                self.free_block_ids.touch(block_id)
                 block.ref_count += 1
             else:
                 block.ref_count = 1
@@ -106,7 +149,7 @@ class BlockManager:
                 self.used_block_ids.add(block_id)
             seq.block_table.append(block_id)
         for i in range(num_cached_blocks, seq.num_blocks):
-            seq.block_table.append(self._allocate_block())
+            seq.block_table.append(self._allocate_block(seq))
         seq.num_cached_tokens = num_cached_blocks * self.block_size
 
     def deallocate(self, seq: Sequence):
@@ -155,7 +198,7 @@ class BlockManager:
     def may_append(self, seq: Sequence):
         target = self._blocks_for(seq.retained_tokens)
         while len(seq.block_table) < target:
-            seq.block_table.append(self._allocate_block())
+            seq.block_table.append(self._allocate_block(seq))
 
     def hash_blocks(self, seq: Sequence):
         """注册本轮刚写满的 blocks；未封闭尾块留到后续轮次再注册。"""
@@ -172,4 +215,5 @@ class BlockManager:
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
             block.update(h, token_ids)
+            block.num_hashed_tokens = (i + 1) * self.block_size
             self.hash_to_block_id[h] = block.block_id

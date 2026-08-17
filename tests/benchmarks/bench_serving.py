@@ -965,13 +965,12 @@ def _clear_prefix_cache_metadata(engine) -> None:
     本入口的 baseline / KV scaling 要隔离容量与调度效应，不能被前缀命中干扰。
     清理只发生在两次请求之间，此时所有序列已结束，不触碰 payload，也不改变
     生产执行路径。
+
+    真正的实现是 ``BlockManager.reset_prefix_cache``（替换策略内部状态也要一起
+    重建，benchmark 侧手动清 block 字段会留下 stale entry）。这里保留薄封装是
+    因为 ``bench_goodput`` 按这个名字 import。
     """
-    manager = engine.scheduler.block_manager
-    manager.hash_to_block_id.clear()
-    for block in manager.blocks:
-        if block.ref_count == 0:
-            block.hash = -1
-            block.token_ids = []
+    engine.scheduler.block_manager.reset_prefix_cache()
 
 
 class _ServingProbe:

@@ -87,6 +87,9 @@ class LLMEngine:
         Args:
             prompt: 原始文本或已编码 token id。
             sampling_params: 该请求的生成参数。
+
+        Raises:
+            ValueError: 采样参数与投机解码不兼容。
         """
         if self.config.speculative and (
             sampling_params.uses_distribution_filters or sampling_params.presence_penalty != 0

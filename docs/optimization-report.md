@@ -9,6 +9,11 @@
 > 1,163.7、长 293.5 对 232.6 tok/s）。**同一份代码在不同压测方式、不同指标上给出不同结论，
 > 这本身就是结果的一部分。** 不能把容量倍数直接当作 serving 收益，也不能只报一个指标。
 > 这些数字都建立在 §4.1–§4.5 的 kernel 修复之上：§4.1 修复前 8-bit KV 在三套压测里都是净损。
+> Prefix Cache 侧（§6，Qwen3-0.6B 上的独立实验）是同一个模式的又一例：把隐式 FIFO 换成
+> 「纯空块优先 + 严格 LRU」在 4× cache pressure 下把重复 prefill 从 50,624 token 清零，
+> 再换成 ARC 又在 LRU 真正失效的中压档收回 35%–41%——但**这些收益一个都没有传导到 TTFT**，
+> 因为隔离前缀淘汰所需的低负载恰恰消掉了排队。因果链的前半段成立、后半段在本配置下
+> 不可观测，两件事必须一起报。
 
 ## 1. 问题与目标
 
@@ -704,7 +709,119 @@ recent window 8，保留约 20%，与 §5.2 的 129/528 = 24% 同量级。
 真实精度代价没有测，不能用这张表外推。三档为单次运行，未做重复；关驱逐档的 88.9% 与 §6 历史
 表中同配置的 89.2%（Triton backend、CUDA graph）相差 0.3 个百分点，作为跨轮一致性的旁证。
 
-## 6. 质量与正确性
+## 6. Prefix Cache 替换策略
+
+`BlockManager` 原本的空闲块复用是隐式 FIFO（`legacy`）。本节把它抽成可插拔策略并加了两档：
+`lru`（严格 last-access，**现为默认**）与 `arc`（Adaptive Replacement Cache，Megiddo & Modha,
+FAST'03）。三档都是 **label-free** 的——只看 block 元数据与访问历史，不需要上游按请求打
+workload 标签。实现与两类淘汰的边界见 `myvllm/engine/prefix_cache.py`：它只管
+`ref_count == 0` 的空闲块（无损，丢的是重算机会），与 §5 的 PagedEviction（active KV，有损）
+不共享 victim 分数。
+
+### 6.1 测量口径
+
+模型 Qwen3-0.6B、FP16 KV、`gpu_memory_utilization=0.5`（实测 KV 池约 2,119 块 × 16
+token）、`enforce_eager`、关 PagedEviction、关投机。**不是 Qwen3-4B**：被测对象是主机侧的块
+生命周期与替换顺序，与模型无关，小模型让同一压力档下的 trace 能在可接受时间内跑完；绝对
+延迟数字因此不能与 §3 横向拼读。
+
+自变量是 **cache pressure = 前缀工作集块数 / 可用 KV 块数**，通过**提高同一 60 s 窗口内不同
+前缀的到达密度**实现，不靠拉高并发——每条请求 `ignore_eos` + 16 个输出 token，写完即结束。
+27 格全部 `preemptions = 0`、`recomputed_prefill_tokens = 0`，最大入场延迟未超单步最长墙钟的
+2 倍，即测到的是 prefix replacement 而不是 active memory pressure。
+
+trace 只构造**访问模式**，不带任何算法可见的标签：`scan`（热点 + 大量一次性前缀污染）、
+`session`（多轮会话，复用间隔 8 s）、`shift`（前半段会话主导、后半段结构复用主导）。
+
+只报命中率无法区分「天生第一次出现、永不可能命中」和「本可命中却被淘汰」，因此每格都带离线
+oracle 对照（`tests/benchmarks/prefix_trace.py`，块对齐 + 链式哈希 + 尾块不共享 + 首次失配
+断链，并由 CPU 用例钉住它与 `BlockManager` 的命中判定逐条一致）：
+
+```
+LostReuseTokens = Σ (OracleReuse - ActualHit)     # 因淘汰导致的重复 prefill
+EvictionPolicy → LostReuseTokens → 额外 prefill token → TTFT
+```
+
+### 6.2 legacy → lru：纯空块优先
+
+`lru` 相对 `legacy` 的第一条行为差异不是排序键，而是「`hash == -1` 的纯空块永远优先被分配」
+——覆盖一个从没进过缓存的空块没有任何 miss 代价。丢失 token（越低越好）：
+
+| trace | pressure | legacy | lru | 降幅 |
+|---|---:|---:|---:|---:|
+| scan | 4 | 50,624 | **0** | +100% |
+| shift | 4 | 61,072 | 53,488 | +12.4% |
+| session | 4 | 206,176 | 198,688 | +3.6% |
+| scan / session / shift | 8 | 169,216 / 477,568 / 170,688 | 165,904 / 475,520 / 166,976 | +0.4%–+2.2% |
+
+pressure ≤ 2 三档都是 100% 捕获，无差别。**默认策略因此从 `legacy` 改为 `lru`**：它在有差异
+的格上从不劣化，且 scan/4x 一格就把重复 prefill 清零。
+
+### 6.3 lru → arc
+
+| trace | pressure | LRU 捕获率 | ARC 捕获率 | LRU 丢失tok | ARC 丢失tok | 丢失量降幅 |
+|---|---:|---:|---:|---:|---:|---:|
+| session | 4 | 18.6% | **52.3%** | 198,688 | 116,432 | **+41.4%** |
+| shift | 4 | 82.8% | **88.8%** | 53,488 | 34,720 | **+35.1%** |
+| session | 8 | 2.6% | 7.5% | 475,520 | 451,648 | +5.0% |
+| scan | 8 | 68.2% | 66.1% | 165,904 | 177,232 | −6.8% |
+| shift | 8 | 73.1% | 67.9% | 166,976 | 199,424 | −19.4% |
+| scan | 2 / 4 | 100% | 96.1% / 94.7% | 0 | 4,992 / 13,808 | 让步 |
+| session / shift | 2 | 100% | 92.8% / 97.0% | 0 | 8,816 / 4,608 | 让步 |
+
+形态是一个**有方向的取舍**，不是普遍改进：
+
+- LRU 真正失效的中压档（4x），ARC 收回 35%–41% 的重复 prefill。session/4x 的捕获率从 18.6%
+  抬到 52.3%，是本节最大的单点收益；
+- LRU 已经满分的低压档，ARC 让出 4,608–13,808 token（捕获率 92.8%–97.0%）。这是分区替换的
+  固有代价：T2 保护了已经不会再被复用的内容，而 `p` 的负反馈只有在被淘汰的 T2 内容重新出现
+  时才触发，这些 trace 里它很少发生；
+- 8x 高压档 scan 与 shift 反而劣化 6.8%/19.4%：池小到谁都留不住时，分区本身成了额外约束。
+
+机制指标佐证收益来源而不只是结果（`FreeBlockQueue.stats()`）：
+
+| trace | pressure | target_t1 | T1 / T2 | B1命中 / B2命中 |
+|---|---:|---:|---:|---:|
+| session | 4 | 468 | 463 / 1,654 | 5,345 / 1,932 |
+| shift | 4 | 683 | 658 / 1,459 | 1,606 / 564 |
+| session | 8 | 0 | 177 / 1,939 | 1,768 / 2,315 |
+| scan / session / shift | 2 | 288–599 | — | 288–551 / **0** |
+
+2x 档 B2 命中恒为 0，自适应只有「推高 recency 份额」一个方向；4x/8x 双向都在动。这与「低压
+让步、中压获益」的结果一致。
+
+### 6.4 收益没有传导到 TTFT
+
+同一批格次的 TTFT p50 全部落在 15–18 ms，策略间差异 ±10% 且**不跟随丢失量变化**：
+session/4x 的重复 prefill 降了 41.4%，TTFT p50 是 16.7 ms 对 16.5 ms；三档策略的输出吞吐在
+每一格上都相同到 0.1 tok/s（如 session/4x 均为 322.9）。
+
+原因是实验设计本身：为了把 prefix replacement 与 active memory pressure 分开，负载被刻意压
+到不触发抢占的水平，于是**没有排队可以被缩短**；而 Qwen3-0.6B 上一条 200–320 token 的
+prefill 只有毫秒量级，每请求省下的约 50 个 prefill token 撼不动 16 ms 的 TTFT。
+
+因果链的**前半段（策略 → LostReuseTokens → 实际 prefill token）是实测成立的**，后半段在本
+配置下不可观测。要看到 TTFT 收益需要系统接近饱和，但那会引入抢占并污染前缀实验——这两个目标
+在同一次运行里冲突，本轮选择了前者。
+
+### 6.5 结论边界
+
+- **全部格次为单次运行**，未做重复。同一 trace 的复用结构与 seed 无关（seed 只换 token 取值），
+  但引擎侧的时序不是确定性的；个位数百分比差异应按噪声读；
+- 模型是 Qwen3-0.6B 而非 §1–§5 的 Qwen3-4B，绝对延迟与吞吐不可与前文横向拼读；
+- workload 是合成 trace（多轮回复由离线预生成的 token 拼成，不用模型真实输出），不代表真实
+  在线到达分布；复用的时间尺度（0.5 s / 8 s）是人为设定的；
+- 性能表固定关 PagedEviction 与投机解码，组合路径只有正确性用例，没有组合性能数据；
+- ARC 把论文的 capacity `c` 取作物理块总数，其前提是淘汰时刻绝大多数块都在缓存里。本轮实测
+  淘汰时刻的在用块数均值 38–200、峰值 224–338，相对 2,119 块的池只占 2%–9%，**前提成立**；
+  active KV 更深的部署下该前提要重新验证，不能外推；
+- ARC 的 ghost 命中在 insert 时检测（块带着 hash 回到空闲池时），反馈滞后一整个
+  「miss → 重算 → 请求结束」周期；lookup-time 检测未实现，其影响未测；
+- 纯 CPU 重放（`tests/benchmarks/prefix_sim.py`）方向与 GPU 一致但幅度偏保守：它预测
+  session/4x +26.2%、shift/4x +16.6%，实测为 +41.4%/+35.1%；对高压劣化的预测也偏轻
+  （scan/8x 预测 +0.3%，实测 −6.8%）。它可用于筛选，不能替代端到端测量。
+
+## 7. 质量与正确性
 
 完整 C-Eval（1,346 题）与 GSM8K（1,319 题）历史评测使用 CUDA Graph、seed 0：
 
@@ -725,7 +842,7 @@ recent window 8，保留约 20%，与 §5.2 的 129/528 = 24% 同量级。
 - CUDA graph capture/replay、block table 边界与 payload/scale 生命周期由测试覆盖；
 - benchmark correctness 与性能计时分离，失败格保留错误状态。
 
-## 7. 结论边界
+## 8. 结论边界
 
 - 仅覆盖 Qwen3-4B 与一张 RTX 4070 SUPER 12 GB，不能外推到其它 GPU 或模型；
 - 开环 goodput 的驱动线程与 `engine.step()` 同线程，请求只能在 scheduler 迭代边界入场；
@@ -748,12 +865,14 @@ recent window 8，保留约 20%，与 §5.2 的 129/528 = 24% 同量级。
 - §5.2 与 §5.3 是两套驱逐参数（2,048/窗口 32 对 256/窗口 8），只有保留比例可比，绝对预算不可
   横向拼读；§5.3 用 GSM8K 作长上下文代价的代用测试，长文档场景未测；
 - 驱逐与 CUDA graph decode 的组合没有测试覆盖，本报告全部驱逐数据在 eager 下取得；
+- §6 的 Prefix Cache 数据来自单次 27 格扫描，原始 JSON 与 manifest 在本地
+  `data/prefix_cache/gate2_arc_qwen3_0.6b.json`（按 `.gitignore` 不入库）；
 - 历史原始 JSON、manifest、日志和旧入口已经清理，本报告保留数字与方法边界，但不构成当前
   工作树的可复现 benchmark 声明。本轮（§4.5 之后）的原始 JSON、manifest 与日志在本地
   `logs/bench-2026-09-03/`，§5.3 的三档质量结果在本地 `data/quality-eval-local/`；两个目录
   按 `.gitignore` 均不入库。
 
-## 8. 验证
+## 9. 验证
 
 当前实现可通过以下命令验证：
 

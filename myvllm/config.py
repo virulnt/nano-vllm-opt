@@ -116,6 +116,16 @@ class Config:
     # 受害者选择："score" 按 V/K 范数比的 page mean 选最低者；"oldest" 只作为
     # 滑动窗口对照基线。生产策略不再叠加 sink、top-q 或混合系数。
     kv_eviction_strategy: str = "score"
+    # Prefix Cache 替换策略：决定 ref_count 归零的空闲块被覆盖的顺序。与
+    # kv_eviction_*（active KV 的有损驱逐）是两套独立机制，不共享 victim 分数，
+    # 命名空间也刻意分开。取值见 myvllm/engine/prefix_cache.py：
+    #   "legacy" 空闲块 FIFO 复用（抽象化之前的历史行为，回归基线）
+    #   "lru"    严格 last-access LRU（默认）
+    #   "arc"    Adaptive Replacement Cache，用 ghost history 在线平衡 recency 与
+    #            frequency；label-free，不需要上游打 workload 标签
+    # 默认取 lru 而不是 legacy：legacy 不区分纯空块与缓存块，实测在高 cache
+    # pressure 下会先覆盖仍可命中的内容。
+    prefix_cache_eviction_policy: str = "lru"
     # 量化模式（默认 None=fp16）：
     #   "int8"      在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
     #   "w8a8_int8" 离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
@@ -289,6 +299,11 @@ class Config:
                 "KV 驱逐预算必须至少容纳 recent window 与一个开放尾块"
             )
             assert self.kv_eviction_strategy in ("score", "oldest")
+        if self.prefix_cache_eviction_policy not in ("legacy", "lru", "arc"):
+            raise ValueError(
+                "prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'，"
+                f"实际 {self.prefix_cache_eviction_policy!r}"
+            )
         assert self.speculative_method in ("ngram", "eagle3")
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1

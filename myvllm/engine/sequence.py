@@ -1,3 +1,4 @@
+import time
 from copy import copy
 from enum import Enum, auto
 from itertools import count
@@ -39,6 +40,11 @@ class Sequence:
             sampling_params = SamplingParams()
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
+        # 这条外部请求的逻辑访问时刻，构造后不可变。它不表示 engine 内部的重试、
+        # 抢占或恢复时刻：若在 preempt 里刷新，系统越忙 → 抢占越多 → 块看起来越
+        # 「新」→ 越不易被淘汰，等于把 scheduler pressure 混进 cache reuse 模型。
+        # 取构造时刻（≈ 请求到达）而非入场时刻，也让入场排队不污染 reuse interval。
+        self.cache_access_time = time.monotonic()
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
