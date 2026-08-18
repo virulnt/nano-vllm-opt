@@ -11,10 +11,8 @@ from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import batched_rejection_verify, greedy_verify_tokens
 from myvllm.layers.sampler import Sampler
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
-from myvllm.engine.kv.backend import FLASH_ATTN_PAGE_SIZE, flash_prefill_workspace_tokens
 from myvllm.utils.context import (
     Context,
-    FlashPrefillChunk,
     GDNExportMetadata,
     GDNVerifyMetadata,
     PrefillGroup,
@@ -39,82 +37,6 @@ def _to_device(values, dtype: torch.dtype) -> torch.Tensor:
 def _prepare_block_tables(block_tables: list[list[int]]) -> torch.Tensor:
     max_len = max(map(len, block_tables))
     return _to_device([table + [-1] * (max_len - len(table)) for table in block_tables], torch.int32)
-
-
-def plan_flash_prefill_chunks(
-    block_tables: list[list[int]],
-    query_lengths: list[int],
-    key_lengths: list[int],
-    block_size: int,
-    workspace_tokens: int,
-) -> list[dict]:
-    """把一段分页 prefill 行按紧凑页布局切成若干次 flash-attn 调用（纯 host 计算）。
-
-    每行只取覆盖 ``key_lengths[r]`` 的 block，补齐到整个 256-token 页；按行顺序贪心装段，
-    段内页的 token 总数不超过 ``workspace_tokens``。单行最多 ``max_model_len`` 个 key，而上限
-    恰好容下一条满长序列，所以任何一行都能独占一段。
-
-    Returns:
-        每段一个 dict：``rows``（行区间）、``cu_q`` / ``cu_k``（段内前缀和）、``max_q`` / ``max_k``、
-        ``block_table``（各行物理 block 依次排开，补位 -1）与 ``page_table``（各行页号，补位 0）。
-
-    Raises:
-        ValueError: 某行的 key 数超过上限，或 block 表不够覆盖 key 数。
-    """
-    blocks_per_page = FLASH_ATTN_PAGE_SIZE // block_size
-    chunks: list[dict] = []
-    current: dict | None = None
-    for row, (table, seqlen_q, seqlen_k) in enumerate(zip(block_tables, query_lengths, key_lengths, strict=True)):
-        needed = -(-seqlen_k // block_size)
-        if needed > len(table):
-            raise ValueError(f"第 {row} 行 key 数 {seqlen_k} 需要 {needed} 个 block，block 表只有 {len(table)} 个")
-        pages = -(-needed // blocks_per_page)
-        if pages * FLASH_ATTN_PAGE_SIZE > workspace_tokens:
-            raise ValueError(f"第 {row} 行需要 {pages * FLASH_ATTN_PAGE_SIZE} token 的临时页，超过上限 {workspace_tokens}")
-        if current is None or current["tokens"] + pages * FLASH_ATTN_PAGE_SIZE > workspace_tokens:
-            current = {"rows": [row, row], "cu_q": [0], "cu_k": [0], "max_q": 0, "max_k": 0,
-                       "block_table": [], "row_pages": [], "tokens": 0}
-            chunks.append(current)
-        current["rows"][1] = row + 1
-        current["cu_q"].append(current["cu_q"][-1] + seqlen_q)
-        current["cu_k"].append(current["cu_k"][-1] + seqlen_k)
-        current["max_q"] = max(current["max_q"], seqlen_q)
-        current["max_k"] = max(current["max_k"], seqlen_k)
-        first_page = len(current["block_table"]) // blocks_per_page
-        current["block_table"].extend(table[:needed] + [-1] * (pages * blocks_per_page - needed))
-        current["row_pages"].append(list(range(first_page, first_page + pages)))
-        current["tokens"] += pages * FLASH_ATTN_PAGE_SIZE
-    for chunk in chunks:
-        row_pages = chunk.pop("row_pages")
-        width = max(map(len, row_pages))
-        chunk["page_table"] = [pages + [0] * (width - len(pages)) for pages in row_pages]
-        del chunk["tokens"]
-    return chunks
-
-
-def _flash_prefill_chunks(
-    block_tables: list[list[int]],
-    query_lengths: list[int],
-    key_lengths: list[int],
-    query_offsets: list[int],
-    block_size: int,
-    workspace_tokens: int,
-) -> tuple[FlashPrefillChunk, ...]:
-    """`plan_flash_prefill_chunks` 的结果搬上 device；``query_offsets`` 是各行在所属 q 里的起始行。"""
-    result = []
-    for chunk in plan_flash_prefill_chunks(block_tables, query_lengths, key_lengths, block_size, workspace_tokens):
-        first, last = chunk["rows"]
-        result.append(FlashPrefillChunk(
-            query_start=query_offsets[first],
-            query_end=query_offsets[first] + chunk["cu_q"][-1],
-            cu_seqlens_q=_to_device(chunk["cu_q"], torch.int32),
-            cu_seqlens_k=_to_device(chunk["cu_k"], torch.int32),
-            max_seqlen_q=chunk["max_q"],
-            max_seqlen_k=chunk["max_k"],
-            block_table=_to_device([chunk["block_table"]], torch.int32),
-            page_table=_to_device(chunk["page_table"], torch.int32),
-        ))
-    return tuple(result)
 
 
 class ModelRunner:
@@ -144,16 +66,26 @@ class ModelRunner:
         self.spec_graphs = None
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        # 量化 KV 走 flash-attn 分页 prefill 时，分页行按这个 token 上限切段（见 FlashPrefillChunk）。
-        self.flash_prefill_workspace_tokens = (
-            flash_prefill_workspace_tokens(config.max_model_len)
-            if config.quantized_prefill_backend == "flash_attn"
-            else None
-        )
         self.sampler = Sampler()
         self.last_decode_execution: str | None = None
         self.decode_execution_counts: dict[str, int] = {"eager": 0, "graph": 0}
         self.cudagraphs = CUDAGraphManager(config, model, self.block_size)
+        # 所有 attention（prefill 与 decode）都经 FlashInfer 规划；只有没有 attention 层的模型不需要 runtime。
+        self.attention_runtime = None
+        from myvllm.layers.attention import Attention
+
+        attention = next((module for module in model.modules() if isinstance(module, Attention)), None)
+        if attention is not None:
+            from myvllm.engine.kv.flashinfer import FlashInferRuntime
+            from myvllm.engine.kv.quant import KVQuantMode, get_kv_quant_mode
+
+            kv_dtype = (torch.float8_e4m3fn if get_kv_quant_mode(config.kvcache_dtype)
+                        is KVQuantMode.FP8_PER_TOKEN_HEAD else config.hf_config.dtype)
+            self.attention_runtime = FlashInferRuntime(
+                attention.num_heads, attention.num_kv_heads, attention.head_dim, config.hf_config.dtype,
+                kv_dtype, self.block_size, config.max_model_len,
+            )
+            self.cudagraphs.attention_runtime = self.attention_runtime
         # Worker 在 warmup 后绑定 GDN state；warmup 必须能经过空 block table 分支。
         self.hybrid_state_pool = None
         self.hybrid_state_checkpoints = None
@@ -202,7 +134,7 @@ class ModelRunner:
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
-        if self.config.quantization in ("w8a8_int8", "w8a8_fp8"):
+        if self.config.quantization == "w8a8_fp8":
             self._startup_health_check(seqs)
         else:
             self.run(seqs, True)
@@ -401,20 +333,16 @@ class ModelRunner:
                         max_seqlen_k=max(key_lengths[run_start:run_end]),
                         block_tables=(None if run_fresh else block_tables[run_start:run_end].contiguous()),
                         context_lens=(_to_device(key_lengths[run_start:run_end], torch.int32) if run_decode else None),
-                        flash_chunks=(
-                            None if run_fresh or run_decode else self._flash_chunks(
-                                block_table_rows[run_start:run_end], query_lengths[run_start:run_end],
-                                key_lengths[run_start:run_end], local_cu_q[:-1])
+                        attention_plan=self._prepare_attention(
+                            query_lengths[run_start:run_end], key_lengths[run_start:run_end],
+                            None if run_fresh else block_table_rows[run_start:run_end],
+                            # 同一步各分组的规划要同时有效，各用一个 wrapper；第 0 组复用不分组时的 wrapper。
+                            decode=run_decode, plan_key=len(groups) or None,
                         ),
                     )
                 )
                 run_start = run_end
             prefill_groups = tuple(groups)
-        flash_chunks = (
-            self._flash_chunks(block_table_rows, query_lengths, key_lengths, cu_seqlens_q_host[:-1])
-            if block_tables is not None and prefill_groups is None
-            else None
-        )
 
         state_slots = self._hybrid_state_slots(seqs)
         gdn_exports = self._gdn_export_metadata(seqs, cu_seqlens_q_host, query_lengths)
@@ -430,20 +358,21 @@ class ModelRunner:
             None,
             block_tables,
             prefill_groups=prefill_groups,
-            flash_chunks=flash_chunks,
             query_lengths=tuple(query_lengths),
             state_slots=state_slots,
             gdn_exports=gdn_exports,
+            attention_plan=(self._prepare_attention(
+                query_lengths, key_lengths, block_table_rows if has_cached else None,
+            ) if prefill_groups is None else None),
         )
         return input_ids, positions
 
-    def _flash_chunks(self, block_tables, query_lengths, key_lengths, query_offsets):
-        """仅在量化 KV 走 flash-attn 分页 prefill 时切段；其他 backend 不读这个字段，返回 None。"""
-        if self.flash_prefill_workspace_tokens is None:
+    def _prepare_attention(self, query_lengths, key_lengths, block_tables=None, **kwargs):
+        """FlashInfer 只在 prepare 阶段规划；不在 attention 层内读取 host 元数据。"""
+        runtime = getattr(self, "attention_runtime", None)
+        if runtime is None:
             return None
-        return _flash_prefill_chunks(
-            block_tables, query_lengths, key_lengths, query_offsets, self.block_size,
-            self.flash_prefill_workspace_tokens)
+        return runtime.prepare(query_lengths, key_lengths, block_tables, **kwargs)
 
     def _decode_replays_graph(self, batch: int) -> bool:
         return not self.enforce_eager and self.cudagraphs.can_replay(batch)
@@ -473,6 +402,15 @@ class ModelRunner:
             block_tables=view.block_tables,
             query_lengths=(1,) * padded_batch,
             state_slots=view.state_slots,
+            attention_plan=self._prepare_attention(
+                [1] * padded_batch,
+                [seq.retained_tokens for seq in seqs] + [0] * (padded_batch - batch),
+                # 直接读刚写入的 persistent device 页表（同一 stream 的 H2D 之后），GPU 上展开页索引，
+                # 不在 host 逐行拼接（大 batch 长上下文时是 ms 级的 Python 开销）。
+                view.block_tables,
+                decode=True,
+                graph_batch=padded_batch if self._decode_replays_graph(batch) else None,
+            ),
         )
         return view.input_ids, view.positions
 
@@ -573,7 +511,7 @@ class ModelRunner:
         供 eval harness 的 PPL 用。
 
         注意：整段一次性 prefill 是 fresh 路径（block_tables=None），attention 读
-        raw FP16 K/V，**不经过 INT8 KV cache 读取**。要度量 KV 量化质量须用
+        raw FP16 K/V，**不经过量化 KV cache 读取**。要度量 KV 量化质量须用
         `prefill_logits_chunked`。"""
         input_ids, positions = self.prepare_prefill([seq])
         get_context().logits_indices = torch.arange(len(seq), device=input_ids.device)
@@ -585,7 +523,7 @@ class ModelRunner:
         """cache-aware 分块 teacher forcing：逐块 prefill，返回全位置 logits (len, vocab)。
 
         第 N 块（N>0）的 num_cached_tokens>0 触发 prepare_prefill 走 prefix 分支，
-        经 block table 读取前 N-1 块已量化写入的 KV，从而让 INT8 KV 真正参与
+        经 block table 读取前 N-1 块已量化写入的 KV，从而让量化 KV 真正参与
         attention——这是与整段 fresh prefill 的关键区别，也是 KV 量化质量评测的前提。
         第 0 块为 fresh（raw FP16）并写入 cache，两配置共用同一基线，KL/PPL delta 中
         自然抵消。chunk_size=1 最接近逐 token decode，128/256/512 测 chunked prefill。"""
@@ -902,7 +840,12 @@ class ModelRunner:
             context_lens=_to_device([position + 1 for position in positions], torch.int32),
             block_tables=_prepare_block_tables([seq.block_table for seq in seqs]),
             query_lengths=(1,) * len(seqs),
+            attention_plan=self._prepare_attention(
+                [1] * len(seqs), [position + 1 for position in positions], [seq.block_table for seq in seqs],
+                decode=True, plan_key="mtp_draft",
+            ),
         )
+
     def release_sequence_states(self, seq_ids: list[int]) -> None:
         """释放 finish/abort/preempt 序列拥有的 GDN persistent state。"""
         if self.hybrid_state_pool is not None:

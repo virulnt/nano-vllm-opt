@@ -16,10 +16,9 @@ from myvllm.layers.linear import (
     RowParallelLinear,
     get_execution_plan,
     get_w8a8_fp8_producer_backend,
-    get_w8a8_int8_producer_backend,
     is_module_quantized,
 )
-from myvllm.layers.quant import fp8_quant_per_token, get_fp8_quant_backend, get_int8_quant_backend, quant_per_token
+from myvllm.layers.quant import fp8_quant_per_token, get_fp8_quant_backend
 from myvllm.layers.rotary_embedding import get_rope
 from myvllm.quant.scheme import ExecutionPlan
 from myvllm.utils.context import get_context, use_context
@@ -33,9 +32,6 @@ class Qwen3_5RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.execution_plan = get_execution_plan()
-        self.int8_producer_backend = (
-            get_w8a8_int8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_INT8 else None
-        )
         self.fp8_producer_backend = (
             get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
         )
@@ -50,32 +46,21 @@ class Qwen3_5RMSNorm(nn.Module):
         return output if residual is None else (output, residual)
 
     def forward_quantized(self, x: torch.Tensor, residual: torch.Tensor | None = None):
-        """融合 1-centered RMSNorm + per-token quant；INT8/FP8 共用同一 `weight_offset=1.0`。"""
-        if self.execution_plan is ExecutionPlan.W8A8_INT8:
-            backend = self.int8_producer_backend
-            if backend == "cuda":
-                from operators.quant.cuda import rmsnorm_quantized
-            elif backend == "triton":
-                from operators.quant.triton import rmsnorm_quantized
-            else:
-                raise ValueError(f"未知 RMSNorm producer backend: {backend!r}")
-            return rmsnorm_quantized(x, self.weight, self.eps, residual, weight_offset=1.0)
+        """融合 1-centered RMSNorm + per-token FP8 量化，保持 `weight_offset=1.0`。"""
         if self.execution_plan is ExecutionPlan.W8A8_FP8:
             backend = self.fp8_producer_backend
             if backend == "cuda":
                 from operators.quant.cuda import rmsnorm_quantized_fp8
-            elif backend == "triton":
-                from operators.quant.triton import rmsnorm_quantized_fp8
             else:
                 raise ValueError(f"未知 RMSNorm producer backend: {backend!r}")
             return rmsnorm_quantized_fp8(x, self.weight, self.eps, residual, weight_offset=1.0)
-        raise RuntimeError(f"forward_quantized 只支持 W8A8_INT8/W8A8_FP8，实际 {self.execution_plan!r}")
+        raise RuntimeError(f"forward_quantized 只支持 W8A8_FP8，实际 {self.execution_plan!r}")
 
 
 class Qwen3_5RMSNormGated(nn.Module):
     """GDN per-head RMSNorm + SiLU gate。
 
-    INT8 / FP8 直接产出 A8 的融合仅支持 CUDA；其他后端使用未融合路径。
+    FP8 通过 CUDA 融合直接产出 A8。
     """
 
     def __init__(self, head_dim: int, eps: float = 1e-6) -> None:
@@ -83,14 +68,8 @@ class Qwen3_5RMSNormGated(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(head_dim))
         self.execution_plan = get_execution_plan()
-        self.int8_producer_backend = (
-            get_w8a8_int8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_INT8 else None
-        )
         self.fp8_producer_backend = (
             get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
-        )
-        self.int8_quantized_output = (
-            self.execution_plan is ExecutionPlan.W8A8_INT8 and self.int8_producer_backend == "cuda"
         )
         self.fp8_quantized_output = (
             self.execution_plan is ExecutionPlan.W8A8_FP8 and self.fp8_producer_backend == "cuda"
@@ -102,10 +81,6 @@ class Qwen3_5RMSNormGated(nn.Module):
         return (normalized * F.silu(gate.float())).to(x.dtype)
 
     def forward_quantized(self, x: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.int8_quantized_output:
-            from operators.recurrent.gdn.cuda import gated_rmsnorm_quantized
-
-            return gated_rmsnorm_quantized(x, gate, self.weight, self.eps)
         assert self.fp8_quantized_output
         from operators.recurrent.gdn.cuda import gated_rmsnorm_quantized_fp8
 
@@ -130,11 +105,9 @@ class Qwen3_5Attention(nn.Module):
         self.v_proj = ColumnParallelLinear(config.hidden_size, self.kv_size, bias=config.attention_bias)
         self.o_proj = RowParallelLinear(self.q_size, config.hidden_size, bias=config.attention_bias)
 
-        # attention gate producer fusion 只有 CUDA backend 实现，INT8/FP8 都没有 Triton
-        # 版本；backend 不是 cuda 时不融合，退回未融合路径而非报错。
+        # attention gate producer fusion 只有 CUDA 实现；未启用 producer 融合时保留模型算子路径。
         self.attention_quant_fused = self.o_proj.producer_fused and (
-            (self.o_proj.execution_plan is ExecutionPlan.W8A8_INT8 and get_w8a8_int8_producer_backend() == "cuda")
-            or (self.o_proj.execution_plan is ExecutionPlan.W8A8_FP8 and get_w8a8_fp8_producer_backend() == "cuda")
+            self.o_proj.execution_plan is ExecutionPlan.W8A8_FP8 and get_w8a8_fp8_producer_backend() == "cuda"
         )
 
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -152,7 +125,7 @@ class Qwen3_5Attention(nn.Module):
         qkv_plans = {proj.execution_plan for proj in (self.q_proj, self.k_proj, self.v_proj)}
         self.input_quant_fused = (
             len(qkv_plans) == 1
-            and next(iter(qkv_plans)) in (ExecutionPlan.W8A8_INT8, ExecutionPlan.W8A8_FP8)
+            and next(iter(qkv_plans)) is ExecutionPlan.W8A8_FP8
             and all(proj.producer_fused for proj in (self.q_proj, self.k_proj, self.v_proj))
         )
 
@@ -192,14 +165,9 @@ class Qwen3_5Attention(nn.Module):
 
     def _project_output(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         if self.attention_quant_fused:
-            if self.o_proj.execution_plan is ExecutionPlan.W8A8_INT8:
-                from operators.quant.cuda import attention_gate_quantized
+            from operators.quant.cuda import attention_gate_quantized_fp8
 
-                output_q, output_scale = attention_gate_quantized(output, gate)
-            else:
-                from operators.quant.cuda import attention_gate_quantized_fp8
-
-                output_q, output_scale = attention_gate_quantized_fp8(output, gate)
+            output_q, output_scale = attention_gate_quantized_fp8(output, gate)
             return self.o_proj.forward_quantized(output_q.flatten(1), output_scale)
         return self.o_proj(output.flatten(1) * torch.sigmoid(gate.flatten(1)))
 
@@ -209,7 +177,7 @@ def _resolve_in_proj_merge_mode(quantize: bool) -> str:
     plan = get_execution_plan() if quantize else None
     if plan is None:
         return "segmented"
-    if plan in (ExecutionPlan.W8A8_FP8, ExecutionPlan.W8A8_INT8):
+    if plan is ExecutionPlan.W8A8_FP8:
         return "merged"
     raise NotImplementedError(f"未定义执行方案 {plan} 的 merge_mode")
 
@@ -295,20 +263,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         self.gdn_quant_fused = self.out_proj.producer_fused and (
-            (self.out_proj.execution_plan is ExecutionPlan.W8A8_INT8 and self.norm.int8_quantized_output)
-            or (self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8 and self.norm.fp8_quantized_output)
+            self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8 and self.norm.fp8_quantized_output
         )
 
         # warmup 后由 HybridStatePool 绑定。
         self.conv_state_cache = torch.tensor([])
         self.recurrent_state_cache = torch.tensor([])
-        # INT8 / FP8 活动态时为本层缩放因子视图 (capacity, HV, V)，recurrent_state_cache 为 8-bit 负载；
+        # FP8 活动态时为本层缩放因子视图 (capacity, HV, V)，recurrent_state_cache 为 8-bit 负载；
         # FP32 活动态时为空，recurrent_state_cache 就是 FP32 状态。
         self.recurrent_scale_cache = torch.tensor([])
         # 本层在 GDN 检查点池里的视图，仅供 in_kernel 前向中途导出；由 HybridStateCheckpointPool 绑定。
         self.checkpoint_conv_states = torch.tensor([])
         self.checkpoint_recurrent_states = torch.tensor([])
-        # INT8 / FP8 检查点池时为本层缩放因子视图 (capacity, HV, V)，FP32 池时为空。
+        # FP8 检查点池时为本层缩放因子视图 (capacity, HV, V)，FP32 池时为空。
         self.checkpoint_recurrent_scales = torch.tensor([])
 
         # core 内 per-token 量化的计数器（int32，全 0、自复位）；只在 graph capture 之外分配或扩容，
@@ -316,7 +283,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._token_counters = torch.tensor([], dtype=torch.int32)
         self._retired_token_counters: list[torch.Tensor] = []
 
-        self.decode_frontend_backend = "unfused"
+        # decode frontend 只有 CUDA 实现；None 表示尚未由 set_gdn_decode_frontend_backend 绑定。
+        self.decode_frontend_backend = None
         self.decode_core_backend = "cuda"
         self.prefill_conv_backend = "torch"
         self.prefill_core_backend = "flashinfer"
@@ -340,7 +308,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError(f"GDN 输入投影执行方案不一致: {plans}")
 
         plan = next(iter(plans.values()))
-        if plan not in (ExecutionPlan.W8A8_INT8, ExecutionPlan.W8A8_FP8):
+        if plan is not ExecutionPlan.W8A8_FP8:
             return False
 
         output_dtypes = {name: module.output_dtype for name, module in modules}
@@ -359,8 +327,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if hidden_states.dtype != output_dtype:
             raise RuntimeError(f"GDN 共享量化要求 hidden dtype={output_dtype}，实际 {hidden_states.dtype}")
 
-        plan = self.in_proj_qkvz.execution_plan
-        x_q, x_scale = quant_per_token(hidden_states) if plan is ExecutionPlan.W8A8_INT8 else fp8_quant_per_token(hidden_states)
+        x_q, x_scale = fp8_quant_per_token(hidden_states)
         return (
             self.in_proj_qkvz.forward_quantized(x_q, x_scale),
             self.in_proj_ba.forward_quantized(x_q, x_scale),
@@ -421,29 +388,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.conv_state_cache.index_copy_(0, context.state_slots, torch.stack(next_states))
         return torch.cat(outputs, dim=0)
 
-    def _cuda_decode_frontend(self, projected_qkv: torch.Tensor, context) -> tuple:
-        from operators.recurrent.gdn.cuda import causal_conv_update_qkv
-
-        if self.conv_state_cache.numel() == 0:
-            raise RuntimeError("CUDA GDN frontend 需要已绑定 conv state")
-
-        lengths = context.query_lengths
-        if lengths is None or any(length != 1 for length in lengths):
-            raise RuntimeError(f"CUDA GDN frontend 要求每条序列 1 个 query token，实际 {lengths}")
-        if len(lengths) != projected_qkv.shape[0]:
-            raise RuntimeError("GDN query_lengths 与 token 数不一致")
-        if context.state_slots is None or context.state_slots.numel() != len(lengths):
-            raise RuntimeError("GDN state_slots 与序列数不一致")
-
-        return causal_conv_update_qkv(
-            projected_qkv,
-            self.conv_state_cache,
-            self.conv1d.weight.squeeze(1),
-            context.state_slots,
-            num_key_heads=self.num_key_heads,
-            head_dim=self.key_head_dim,
-        )
-
     def _cuda_decode_core(self, qkvz: torch.Tensor, ba: torch.Tensor, context) -> torch.Tensor:
         from operators.recurrent.gdn.cuda import (
             causal_conv_update_packed,
@@ -493,7 +437,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 context.state_slots,
                 self.norm.weight,
                 self._counters_for(mixed_qkv.shape[0], mixed_qkv.device),
-                fp8=self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8,
                 state_scale=state_scale,
                 num_key_heads=self.num_key_heads,
                 head_dim=self.key_head_dim,
@@ -532,15 +475,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         """CUDA decode core 是否在 epilogue 内完成 out_proj 的 per-token 激活量化。
 
         条件与 `_project_gated_output` 的量化分支相同（out_proj 为 producer 融合的 W8A8），并要求对应的
-        per-token 量化 backend 是 CUDA：core 内量化与 ``operators.quant.cuda`` 逐位一致，与 Triton
-        producer 没有这一保证，所以 Triton backend 继续走「BF16 输出 → standalone producer」。
+        per-token 量化 backend 是 CUDA：core 内量化与 ``operators.quant.cuda`` 逐位一致。
         """
         if not self.gdn_quant_fused:
             return False
         if self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8:
             return get_fp8_quant_backend() == "cuda"
-        if self.out_proj.execution_plan is ExecutionPlan.W8A8_INT8:
-            return get_int8_quant_backend() == "cuda"
         return False
 
     def _counters_for(self, rows: int, device: torch.device) -> torch.Tensor:
@@ -576,28 +516,53 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.checkpoint_conv_states.index_copy_(0, exports.slots, states)
 
     def _unfused_frontend(self, projected_qkv: torch.Tensor) -> tuple:
+        """返回 ``(query, key, value, qk_normalized)``；qk_normalized 为 True 时 Q/K 已做 L2 归一化。"""
         exports = get_context().gdn_exports
         if exports is not None:
             self._export_conv_states(projected_qkv, exports)
+        # FlashInfer 原生支持 GVA，Q/K 保持 num_key_heads，不按 value head 复制。
+        if self.prefill_conv_backend == "cuda":
+            # 卷积直接写出连续 Q/K/V 并完成 Q/K L2 归一化（与 FlashInfer normalize_qk 逐位一致），
+            # 省掉 split 视图进 FlashInfer 前的三次 .contiguous() 与独立 normalize_qk 的一次读写。
+            query, key, value = self._cuda_causal_conv_qkv(projected_qkv)
+            return query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0), True
         mixed_qkv = self._causal_conv(projected_qkv)
         query, key, value = mixed_qkv.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
-        repeats = self.num_value_heads // self.num_key_heads
-        if get_context().is_prefill and self.prefill_core_backend == "flashinfer":
-            return (
-                query.view(1, -1, self.num_key_heads, self.key_head_dim),
-                key.view(1, -1, self.num_key_heads, self.key_head_dim),
-                value.view(1, -1, self.num_value_heads, self.value_head_dim),
-            )
         return (
-            query.view(1, -1, self.num_key_heads, self.key_head_dim).repeat_interleave(repeats, dim=2),
-            key.view(1, -1, self.num_key_heads, self.key_head_dim).repeat_interleave(repeats, dim=2),
+            query.view(1, -1, self.num_key_heads, self.key_head_dim),
+            key.view(1, -1, self.num_key_heads, self.key_head_dim),
             value.view(1, -1, self.num_value_heads, self.value_head_dim),
+            False,
+        )
+
+    def _cuda_causal_conv_qkv(self, projected_qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """CUDA 预填充卷积，直接返回 L2 归一化后的连续 Q/K 与连续 V（各为 ``(T, heads, 128)``）。"""
+        context = get_context()
+        lengths = context.query_lengths or (projected_qkv.shape[0],)
+        if sum(lengths) != projected_qkv.shape[0]:
+            raise ValueError(f"GDN query_lengths 覆盖 {sum(lengths)}/{projected_qkv.shape[0]} 个 token")
+        has_cache = self.conv_state_cache.numel() > 0
+        if has_cache and (context.state_slots is None or context.state_slots.numel() != len(lengths)):
+            raise RuntimeError("GDN state_slots 与序列数不一致")
+        if context.cu_seqlens_q is None:
+            raise RuntimeError("CUDA prefill conv 需要 packed cu_seqlens_q")
+        from operators.recurrent.gdn.cuda import causal_conv1d_prefill_varlen_qkv
+
+        return causal_conv1d_prefill_varlen_qkv(
+            projected_qkv,
+            self.conv1d.weight.squeeze(1),
+            context.cu_seqlens_q,
+            self.conv_state_cache if has_cache else None,
+            context.state_slots if has_cache else None,
+            key_dim=self.key_dim,
+            head_dim=self.key_head_dim,
+            normalize_qk=True,
         )
 
     def _project_gated_output(self, output: torch.Tensor) -> torch.Tensor:
         """消费 CUDA core 已完成 Gated RMSNorm 的 BF16 输出。
 
-        per-token scale 需要跨全部 value heads 归约，继续由现有 INT8/FP8 producer 负责；
+        per-token scale 需要跨全部 value heads 归约，继续由现有 FP8 producer 负责；
         这里不能再调用 ``self.norm.forward_quantized``，否则会重复执行 norm 与 gate。
         ``gdn_quant_fused`` 两个分支调用同一组 per-token 量化与 W8A8 GEMM，只是量化调用位置
         不同；能力上报据此把这一段记为 ``gdn_decode_norm_in_core``，而非 producer 融合。
@@ -605,9 +570,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         """
         flattened = output.flatten(1)
         if self.gdn_quant_fused:
-            if self.out_proj.execution_plan is ExecutionPlan.W8A8_INT8:
-                output_q, output_scale = quant_per_token(flattened)
-            elif self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8:
+            if self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8:
                 output_q, output_scale = fp8_quant_per_token(flattened)
             else:
                 raise RuntimeError(f"GDN quant producer 不支持 {self.out_proj.execution_plan!r}")
@@ -674,7 +637,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 verify.verify_cu,
                 self.norm.weight,
                 self._counters_for(rows, mixed_qkv.device),
-                fp8=self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8,
                 state_scale=state_scale,
                 num_key_heads=self.num_key_heads,
                 head_dim=self.key_head_dim,
@@ -721,7 +683,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # 以下只剩预填充（含混批里的 decode 行，它们按长度 1 的序列走分块 kernel）。
         projected_qkv, z = self._split_qkvz(qkvz)
-        query, key, value = self._unfused_frontend(projected_qkv)
+        query, key, value, qk_normalized = self._unfused_frontend(projected_qkv)
 
         b, a = ba.split(self.num_value_heads, dim=-1)
         beta = b.sigmoid().view(1, -1, self.num_value_heads)
@@ -730,50 +692,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if self.prefill_core_backend != "flashinfer":
             raise RuntimeError(f"GDN 预填充只有 FlashInfer 实现，当前 prefill_core_backend={self.prefill_core_backend!r}")
         has_cache = self.recurrent_state_cache.numel() > 0
-        # FlashInfer 分支按行直接读写活动状态池（含 8-bit 编解码），不经 _read/_write_recurrent_state。
+        # FlashInfer 按 state_slots 行直接读写活动状态池（含 8-bit 编解码）。
         if context.gdn_exports is not None:
-            output, _ = self._chunk_with_exports(query, key, value, gate, beta, context)
+            output, _ = self._chunk_with_exports(query, key, value, gate, beta, context, qk_normalized)
         else:
             from operators.recurrent.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
 
             output, _ = chunk_gated_delta_rule_flashinfer(
                 query, key, value, gate, beta, None, context.cu_seqlens_q,
                 query_lengths=context.query_lengths, workspace=self.flashinfer_workspace,
+                use_qk_l2norm_in_kernel=not qk_normalized,
                 state_pool=self.recurrent_state_cache if has_cache else None,
                 state_pool_scales=self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None,
                 state_pool_rows=context.state_slots if has_cache else None,
             )
         return self._project_output(output, z)
 
-    def _read_recurrent_state(self, slots: torch.Tensor) -> torch.Tensor:
-        """取 ``slots`` 行的 FP32 递归状态 ``(n, HV, K, V)``；8-bit 活动态在这里反量化。"""
-        if self.recurrent_scale_cache.numel() == 0:
-            return self.recurrent_state_cache.index_select(0, slots)
-        from operators.recurrent.gdn.cuda import checkpoint_dequantize_state
-
-        payload = self.recurrent_state_cache.index_select(0, slots)
-        state = torch.empty(payload.shape, dtype=torch.float32, device=payload.device)
-        checkpoint_dequantize_state(payload, self.recurrent_scale_cache.index_select(0, slots), state)
-        return state
-
-    def _write_recurrent_state(self, slots: torch.Tensor, state: torch.Tensor) -> None:
-        """把 FP32 递归状态写回 ``slots`` 行；8-bit 活动态按与 decode core 相同的列 absmax 量化。"""
-        state = state.float()
-        if self.recurrent_scale_cache.numel() == 0:
-            self.recurrent_state_cache.index_copy_(0, slots, state)
-            return
-        from operators.recurrent.gdn.cuda import checkpoint_quantize_state
-
-        state = state.contiguous()
-        payload = torch.empty(state.shape, dtype=self.recurrent_state_cache.dtype, device=state.device)
-        scale = torch.empty(state.shape[:-2] + state.shape[-1:], dtype=torch.float32, device=state.device)
-        checkpoint_quantize_state(state, payload, scale)
-        # float8 没有 index_copy_ 实现，按字节视图拷贝；两种 8-bit 负载都是纯字节搬运。
-        self.recurrent_state_cache.view(torch.uint8).index_copy_(0, slots, payload.view(torch.uint8))
-        self.recurrent_scale_cache.index_copy_(0, slots, scale)
-
-
-    def _chunk_with_exports(self, query, key, value, gate, beta, context):
+    def _chunk_with_exports(self, query, key, value, gate, beta, context, qk_normalized=False):
         """FlashInfer 前向，并把块起点状态写进检查点池本层。"""
         from operators.recurrent.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
 
@@ -793,7 +728,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             context.cu_seqlens_q,
             context.gdn_exports.export_slot,
             self.checkpoint_recurrent_states,
-            use_qk_l2norm_in_kernel=True,
+            use_qk_l2norm_in_kernel=not qk_normalized,
             export_scales=self.checkpoint_recurrent_scales if self.checkpoint_recurrent_scales.numel() else None,
             query_lengths=context.query_lengths,
             export_rows=context.gdn_exports.slots,
@@ -818,7 +753,7 @@ class Qwen3_5MLP(nn.Module):
         mlp_plans = {proj.execution_plan for proj in (self.gate_up_proj, self.down_proj)}
         self.input_quant_fused = (
             len(mlp_plans) == 1
-            and next(iter(mlp_plans)) in (ExecutionPlan.W8A8_INT8, ExecutionPlan.W8A8_FP8)
+            and next(iter(mlp_plans)) is ExecutionPlan.W8A8_FP8
             and all(proj.producer_fused for proj in (self.gate_up_proj, self.down_proj))
         )
 
@@ -853,7 +788,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         self.input_layernorm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-        norm_quantized = self.input_layernorm.execution_plan in (ExecutionPlan.W8A8_INT8, ExecutionPlan.W8A8_FP8)
+        norm_quantized = self.input_layernorm.execution_plan is ExecutionPlan.W8A8_FP8
         self.input_norm_fused = norm_quantized and mixer.input_quant_fused
         self.post_norm_fused = norm_quantized and self.mlp.input_quant_fused
 
@@ -948,7 +883,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         return "model." + name[len(prefix) :] if name.startswith(prefix) else name
 
     def set_gdn_decode_frontend_backend(self, backend: str) -> int:
-        if backend not in ("unfused", "cuda"):
+        if backend != "cuda":
             raise ValueError(f"未知 GDN decode frontend backend {backend!r}")
         return self._set_gdn_backend("decode_frontend_backend", backend)
 

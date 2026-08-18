@@ -51,7 +51,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--fp8-kv",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Qwen3.5 使用 FP8 per-token-head KV（默认启用）",
+        help="Qwen3.5 使用 FP8 per-token-head KV（默认启用；关闭后使用原精度 KV + FlashInfer）",
     )
     parser.add_argument(
         "--mtp",
@@ -99,7 +99,7 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
     return LLM(
         path,
         **speculative,
-        attention_backend="cuda" if args.fp8_kv else "flash_attn",
+        attention_backend="flashinfer",
         kvcache_dtype="fp8_per_token_head" if args.fp8_kv else "fp16",
         kvcache_block_size=16 if args.fp8_kv else 256,
         max_num_batched_tokens=1024,

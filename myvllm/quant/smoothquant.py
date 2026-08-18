@@ -1,4 +1,4 @@
-"""提供 SmoothQuant 等价变换与 W8 量化的纯函数，仅用于数值 oracle 和对拍。
+"""提供 SmoothQuant 等价变换的纯函数，仅用于数值 oracle 和对拍。
 
 只有输出由唯一 Linear 组消费的 RMSNorm 可以折叠缩放；正式 W8A8 路径只加载 compressed-tensors 产物，不使用本模块。
 """
@@ -12,7 +12,6 @@ from myvllm.quant.artifact import (
     CalibrationManifest,
     QuantConfigError,
 )
-from myvllm.quant.rtn import quant_per_channel
 
 # scale 与 absmax 的下界。LLMC 用的也是 1e-5：低于它的通道本来就没有信息量，
 # 再往下取只会让 1/w 把噪声放大成主导项。
@@ -156,18 +155,6 @@ def fold_rmsnorm_linears(
     norm_weight.copy_((norm_weight.detach().to(torch.float32) / scale32).to(norm_weight.dtype))
     for weight in linear_weights:
         weight.copy_((weight.detach().to(torch.float32) * scale32[None, :]).to(weight.dtype))
-
-
-def quantize_weight_per_channel(
-    weight: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """per-output-channel 对称 W8：返回 `(int8 [N,K], fp16 scale [N])`。
-
-    复用离线 RTN helper，取整与返回使用同一个 FP16 scale；不接入引擎加载路径。
-    """
-    if weight.ndim != 2:
-        raise QuantConfigError(f"weight 必须是二维 [N, K]，实际 shape={tuple(weight.shape)}")
-    return quant_per_channel(weight)
 
 
 def build_calibration_manifest(

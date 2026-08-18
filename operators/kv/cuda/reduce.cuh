@@ -6,7 +6,7 @@
 
 #include <cfloat>
 
-// 为 INT8/FP8 KV store、kv_scoring 的原精度分数归约与 attention/cuda 的 fused QK 写入提供
+// 为 FP8 KV store、kv_scoring 的原精度分数归约与 attention/cuda 的 fused QK 写入提供
 // FP32 absmax、sumsq 归约及驱逐分数计算；后两者经 include path 引用本文件。
 // warp/block 归约来自 common/cuda/block_reduce.cuh，本文件只 re-export 并补充驱逐分数 helper。
 // score_ratio 以共同 absmax 归一并饱和有限结果；仅可由全 block 无分支参与同步的调用方使用，不支持部分 warp。

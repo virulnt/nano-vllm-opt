@@ -42,11 +42,11 @@ def worker(spec_path):
     config = {"model": spec["model"], "max_num_batched_tokens": 8192,
                   "max_num_seqs": 1, "max_model_len": 8193, "gpu_memory_utilization": 0.85,
                   "kvcache_block_size": 256, "kvcache_dtype": "fp8_per_token_head",
-                  "attention_backend": "cuda", "operator_backend": "cutlass", "enforce_eager": True,
+                  "attention_backend": "flashinfer", "operator_backend": "cutlass", "enforce_eager": True,
                   "enable_prefix_cache": spec["prefix_cache"], "hybrid_state_host_bytes": 0,
                   "hybrid_state_cache_slots": 6, "hybrid_state_cache_interval": 256,
                   "gdn_prefill_core_backend": core, "gdn_prefill_conv_backend": conv,
-                  "w8a8_fp8_gemm_backend": "cutlass", "w8a8_fp8_producer_backend": "cuda"}
+                  "w8a8_fp8_gemm_backend": "cute", "w8a8_fp8_producer_backend": "cuda"}
     torch.manual_seed(spec["seed"])
     engine = LLM(**config)
     try:
@@ -114,6 +114,7 @@ def main():
     parser.add_argument("--seed", type=int, default=905)
     parser.add_argument("--output", type=Path, default=ROOT / "data/gdn-prefill-ttft")
     parser.add_argument("--worker", type=Path)
+    parser.add_argument("--gpu-lock", default=GPU_LOCK, help="子进程持有的共享 GPU flock 路径（远端机器与本机不同）")
     args = parser.parse_args()
     if args.worker:
         worker(args.worker)
@@ -134,7 +135,7 @@ def main():
                             "result": str(result_path.resolve())}
                 spec_path = cell / "spec.json"
                 spec_path.write_text(json.dumps(spec, indent=2))
-                command = ["flock", GPU_LOCK, sys.executable, "-u", str(Path(__file__).resolve()), "--worker", str(spec_path.resolve())]
+                command = ["flock", args.gpu_lock, sys.executable, "-u", str(Path(__file__).resolve()), "--worker", str(spec_path.resolve())]
                 print(f"RUN L={length} prefix_cache={cache} arm={arm}", flush=True)
                 with (cell / "worker.log").open("w") as log:
                     completed = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=False)

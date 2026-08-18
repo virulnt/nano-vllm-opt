@@ -41,10 +41,10 @@ def hybrid_state_allocation(engine) -> dict[str, int]:
     offload = getattr(resources, "hybrid_prefix_offload", None)
     return {
         "active_slots": 0 if active is None else active.capacity,
-        # 活动池字段随格式变（FP32 / INT8 / FP8 负载 + 缩放因子），与检查点池一样按字段表计字节。
+        # 活动池字段随格式变（FP32 / FP8 负载 + 缩放因子），与检查点池一样按字段表计字节。
         "active_bytes": 0 if active is None else active.capacity * active.layout.bytes_per_slot(),
         "checkpoint_slots": 0 if checkpoints is None else checkpoints.capacity,
-        # 检查点池字段随格式变（FP32 / INT8 / FP8），按池自己的字段表计字节。
+        # 检查点池字段随格式变（FP32 / FP8），按池自己的字段表计字节。
         "checkpoint_bytes": 0 if checkpoints is None else checkpoints.capacity * checkpoints.layout.bytes_per_slot(),
         "host_checkpoint_slots": 0 if offload is None else offload.capacity,
         "host_bytes": 0 if offload is None else offload.host_bytes,

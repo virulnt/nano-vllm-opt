@@ -1,4 +1,4 @@
-// 每 token 的 INT8/FP8 激活量化，一个 CTA 处理一行。
+// 每 token 的 FP8 激活量化，一个 CTA 处理一行。
 //
 //   FP16/BF16 行 -> FP32 absmax -> scale
 //         |                         |
@@ -38,7 +38,7 @@ constexpr int kCachedVec = 4;
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 reinterpret_cast 会错位");
 
-// per-token quant kernel：INT8/FP8 只在 QuantPolicy 的 payload conversion 上不同。一个 block
+// per-token quant kernel：QuantPolicy 固定 FP8 的 scale 与 payload conversion。一个 block
 // 处理一行，vectorized 变体按 uint4 读、uint2 写，并把前 kCachedVec 轮输入留在寄存器里供第二遍复用；
 // scalar 变体处理 tail 或未对齐行。所有线程都到达 block reduction，尾部由 grid-stride
 // 条件屏蔽，数值 policy 不得改变此映射或同步边界。
@@ -180,16 +180,6 @@ std::vector<at::Tensor> per_token_quant_cuda_impl(const at::Tensor &x, at::Scala
 
 }  // namespace
 
-/// \brief per-token 动态对称 INT8 量化。
-/// \param x [..., K] FP16/BF16 CUDA tensor，最后一维必须连续。
-/// \return {q, scale}：q 为 int8 且与 x 同形，scale 为 float32、形状 x.shape[:-1]。
-///
-/// 全零行返回 scale=1.0 与全零 payload。不做任何 host 同步，可被 CUDA graph 捕获。
-std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor &x) {
-    return per_token_quant_cuda_impl<nano_activation_quant::Int8Policy>(
-        x, at::kChar, "operators.quant.cuda only supports fp16/bf16, got ");
-}
-
 /// \brief per-token 动态对称 FP8 E4M3 量化。
 /// \param x [..., K] FP16/BF16 CUDA tensor，最后一维必须连续。
 /// \return {q, scale}：q 为 float8_e4m3fn 且与 x 同形，scale 为 float32、形状 x.shape[:-1]。
@@ -207,27 +197,18 @@ std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor &x) {
 // 其余 TU 的入口在这里前置声明后注册。
 namespace nano_fused_quant {
 
-std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
-                                               const std::optional<at::Tensor> &residual, double weight_offset);
-std::vector<at::Tensor> silu_and_mul_quantized_cuda(const at::Tensor &x);
 std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
                                                    const std::optional<at::Tensor> &residual, double weight_offset);
 std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor &x);
 std::vector<at::Tensor> attention_gate_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate);
-std::vector<at::Tensor> attention_gate_quantized_cuda(const at::Tensor &x, const at::Tensor &gate);
 
 }  // namespace nano_fused_quant
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.quant CUDA backend";
-    m.def("quant_per_token", &nano_quant::quant_per_token_cuda, py::arg("x"));
     m.def("fp8_quant_per_token", &nano_quant::fp8_quant_per_token_cuda, py::arg("x"));
     m.def("attention_gate_quantized_fp8", &nano_fused_quant::attention_gate_quantized_fp8_cuda, py::arg("x"),
           py::arg("gate"));
-    m.def("attention_gate_quantized", &nano_fused_quant::attention_gate_quantized_cuda, py::arg("x"), py::arg("gate"));
-    m.def("rmsnorm_quantized", &nano_fused_quant::rmsnorm_quantized_cuda, py::arg("x"), py::arg("weight"),
-          py::arg("eps"), py::arg("residual") = std::nullopt, py::arg("weight_offset") = 0.0);
-    m.def("silu_and_mul_quantized", &nano_fused_quant::silu_and_mul_quantized_cuda, py::arg("x"));
     m.def("rmsnorm_quantized_fp8", &nano_fused_quant::rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("weight"),
           py::arg("eps"), py::arg("residual") = std::nullopt, py::arg("weight_offset") = 0.0);
     m.def("silu_and_mul_quantized_fp8", &nano_fused_quant::silu_and_mul_quantized_fp8_cuda, py::arg("x"));

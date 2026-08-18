@@ -9,7 +9,6 @@ class KVQuantMode(Enum):
     """KV payload 的存储与量化语义。"""
 
     NONE = 0
-    INT8_PER_TOKEN_HEAD = 1
     FP8_PER_TOKEN_HEAD = 2
 
 
@@ -17,8 +16,6 @@ def payload_dtype(mode: KVQuantMode, model_dtype: torch.dtype) -> torch.dtype:
     """返回该模式下 KV payload 的存储 dtype。"""
     if mode is KVQuantMode.NONE:
         return model_dtype
-    if mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
-        return torch.int8
     return torch.float8_e4m3fn
 
 
@@ -26,9 +23,6 @@ def quant_bounds(mode: KVQuantMode) -> tuple[float, float]:
     """返回写入 scale-only payload 的逻辑钳位区间。"""
     if mode is KVQuantMode.NONE:
         raise ValueError("原精度 KV 没有量化边界")
-    if mode is KVQuantMode.INT8_PER_TOKEN_HEAD:
-        qmax = float(torch.iinfo(torch.int8).max)
-        return -qmax, qmax
     info = torch.finfo(torch.float8_e4m3fn)
     return -float(info.max), float(info.max)
 

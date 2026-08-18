@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 
-// 为 INT8/FP8 warp store 提供 lane 局部定宽拷贝及 host 侧公共地址对齐查询。
+// 为 FP8 warp store 提供 lane 局部定宽拷贝及 host 侧公共地址对齐查询。
 // lane l 搬运 [l*count, (l+1)*count)；所有行基址和 lane 步长须对齐到所选 1--16 B 宽度。
 // 拷贝逐字节等价；调用方必须在 count 非 2 次幂或对齐不足时拒绝 warp dispatch，helper 不作运行期降级。
 

@@ -2,44 +2,21 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 import torch
 
+from myvllm.engine.kv.flashinfer import run_fresh as varlen_prefill_flashinfer
+from myvllm.engine.kv.flashinfer import run_paged as paged_prefill_flashinfer
 from myvllm.engine.kv.quant import KVQuantMode, get_kv_quant_mode
 from myvllm.utils.context import Context, PrefillGroup
 
-# flash-attn 2 的 paged KV 要求页大小是 256 的倍数（第三方约束）。
-FLASH_ATTN_PAGE_SIZE = 256
-
-
-def flash_prefill_workspace_tokens(max_model_len: int) -> int:
-    """flash-attn 分页 prefill 单次调用的临时页上限（token）：恰好容下一条满长序列。
-
-    runner 按这个上限把分页行切段，运行时规划器按它预留显存；两处必须用同一个值。
-    """
-    return -(-max_model_len // FLASH_ATTN_PAGE_SIZE) * FLASH_ATTN_PAGE_SIZE
-
 
 def store_kvcache(k, v, slot_mapping, k_cache, v_cache):
-    """延迟导入 Triton KV store。"""
-    from operators.kv.triton import store_kvcache as impl
+    """延迟导入 CUDA KV store，供未绑定 backend 的调用方使用。"""
+    from operators.kv.cuda import store_fp16 as impl
 
-    # Triton 参数顺序与 engine 接口不同。
-    return impl(k, v, k_cache, v_cache, slot_mapping)
-
-
-def store_kvcache_score_triton(k, v, slot_mapping, k_cache, score_sum, *, layer_id):
-    from operators.kv_scoring.triton import store_fp16_score as impl
-
-    return impl(
-        k,
-        v,
-        slot_mapping,
-        k_cache,
-        score_sum,
-        layer_id=layer_id,
-    )
+    return impl(k, v, slot_mapping, k_cache, v_cache)
 
 
 def store_kvcache_score_cuda(k, v, slot_mapping, k_cache, score_sum, *, layer_id):
@@ -52,300 +29,6 @@ def store_kvcache_score_cuda(k, v, slot_mapping, k_cache, score_sum, *, layer_id
         k_cache,
         score_sum,
         layer_id=layer_id,
-    )
-
-
-def varlen_prefill_triton(q, k, v, metadata, softmax_scale):
-    from operators.attention.triton.prefill import varlen_prefill_triton as impl
-
-    return impl(
-        q,
-        k,
-        v,
-        metadata.cu_seqlens_q,
-        metadata.cu_seqlens_k,
-        metadata.max_seqlen_q,
-        scale=softmax_scale,
-    )
-
-
-def varlen_prefill_cuda(q, k, v, metadata, softmax_scale, block_table=None):
-    from operators.attention.cuda import flash_attn_varlen_func_cuda as impl
-
-    return impl(
-        q,
-        k,
-        v,
-        metadata.cu_seqlens_q,
-        metadata.cu_seqlens_k,
-        metadata.max_seqlen_q,
-        metadata.max_seqlen_k,
-        causal=True,
-        softmax_scale=softmax_scale,
-        block_table=block_table,
-    )
-
-
-def varlen_prefill_flash(q, k, v, metadata, softmax_scale, block_table=None):
-    return _import_flash_attn().flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        max_seqlen_q=metadata.max_seqlen_q,
-        cu_seqlens_q=metadata.cu_seqlens_q,
-        max_seqlen_k=metadata.max_seqlen_k,
-        cu_seqlens_k=metadata.cu_seqlens_k,
-        softmax_scale=softmax_scale,
-        causal=True,
-        block_table=block_table,
-    )
-
-
-def paged_prefill_triton(q, storage, metadata, softmax_scale):
-    from operators.attention.triton.prefill import paged_prefill_triton as impl
-
-    return impl(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        metadata.block_tables,
-        metadata.cu_seqlens_q,
-        metadata.cu_seqlens_k,
-        metadata.max_seqlen_q,
-        scale=softmax_scale,
-    )
-
-
-def paged_prefill_cuda(q, storage, metadata, softmax_scale):
-    return varlen_prefill_cuda(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        metadata,
-        softmax_scale,
-        metadata.block_tables,
-    )
-
-
-def paged_prefill_flash(q, storage, metadata, softmax_scale):
-    return varlen_prefill_flash(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        metadata,
-        softmax_scale,
-        metadata.block_tables,
-    )
-
-
-def paged_decode_triton(q, storage, metadata, softmax_scale):
-    from operators.attention.triton.decode import paged_decode_triton as impl
-
-    return impl(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        metadata.block_tables,
-        metadata.context_lens,
-        scale=softmax_scale,
-    )
-
-
-def paged_decode_cuda(q, storage, metadata, softmax_scale):
-    from operators.attention.cuda import flash_attn_with_kvcache_cuda as impl
-
-    return impl(
-        q.unsqueeze(1),
-        storage.k_cache,
-        storage.v_cache,
-        seqlens_k=metadata.context_lens,
-        block_table=metadata.block_tables,
-        causal=False,
-        softmax_scale=softmax_scale,
-    ).squeeze(1)
-
-
-def paged_decode_flash(q, storage, metadata, softmax_scale):
-    return _import_flash_attn().flash_attn_with_kvcache(
-        q.unsqueeze(1),
-        storage.k_cache,
-        storage.v_cache,
-        cache_seqlens=metadata.context_lens,
-        block_table=metadata.block_tables,
-        softmax_scale=softmax_scale,
-        causal=True,
-    )
-
-
-def paged_prefill_quantized_triton(q, storage, metadata, softmax_scale):
-    from operators.attention.triton.prefill import (
-        paged_prefill_quantized_triton as impl,
-    )
-
-    return impl(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        storage.k_scale_cache,
-        storage.v_scale_cache,
-        metadata.block_tables,
-        metadata.cu_seqlens_q,
-        metadata.cu_seqlens_k,
-        metadata.max_seqlen_q,
-        scale=softmax_scale,
-    )
-
-
-def paged_prefill_quantized_cuda(q, storage, metadata, softmax_scale):
-    from operators.attention.cuda import paged_prefill_quantized_cuda as impl
-
-    return impl(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        storage.k_scale_cache,
-        storage.v_scale_cache,
-        metadata.block_tables,
-        metadata.cu_seqlens_q,
-        metadata.cu_seqlens_k,
-        softmax_scale=softmax_scale,
-    )
-
-
-def _flash_prefill_chunk(q, storage, chunk, softmax_scale):
-    """执行一个 `FlashPrefillChunk`：物化本段紧凑页，再对本段 query 行调用 flash-attn。"""
-    from operators.kv.cuda import materialize_quantized
-
-    k, v, _ = materialize_quantized(
-        storage.k_cache, storage.v_cache, storage.k_scale_cache, storage.v_scale_cache, chunk.block_table, q.dtype
-    )
-    # 每行已补齐到整页，所以 [num_blocks, block, ...] 可以原样重解释为 256-token 页。
-    pages = k.size(0) * k.size(1) // FLASH_ATTN_PAGE_SIZE
-    k = k.view(pages, FLASH_ATTN_PAGE_SIZE, *k.shape[2:])
-    v = v.view(pages, FLASH_ATTN_PAGE_SIZE, *v.shape[2:])
-    return _import_flash_attn().flash_attn_varlen_func(
-        q[chunk.query_start : chunk.query_end],
-        k,
-        v,
-        max_seqlen_q=chunk.max_seqlen_q,
-        cu_seqlens_q=chunk.cu_seqlens_q,
-        max_seqlen_k=chunk.max_seqlen_k,
-        cu_seqlens_k=chunk.cu_seqlens_k,
-        softmax_scale=softmax_scale,
-        causal=True,
-        block_table=chunk.page_table,
-    )
-
-
-def paged_prefill_quantized_flash(q, storage, metadata, softmax_scale):
-    """将引用的 8-bit KV 页反量化到 q.dtype，再调用 flash-attn 分页 prefill。
-
-    逻辑块连续物化，按 256 token 对齐（大块沿用原页大小）；补位 -1 读物理页 0，由长度掩码排除。
-    反量化口径与 CUDA 路径相同，但 attention 累加顺序不同，不保证逐位一致。
-    flash_chunks 使用已预留的限额工作区；未分段路径供静态验证图使用，临时元素数为
-    rows * ceil(max_blocks * block / 256) * 256 * kv_heads * dim * 2，未计入该预留。
-    """
-    from operators.kv.cuda import materialize_quantized
-
-    chunks = getattr(metadata, "flash_chunks", None)
-    if chunks:
-        return torch.cat([_flash_prefill_chunk(q, storage, chunk, softmax_scale) for chunk in chunks], dim=0)
-
-    table = metadata.block_tables
-    block_size = storage.k_cache.size(1)
-    if FLASH_ATTN_PAGE_SIZE % block_size == 0:
-        blocks_per_page = FLASH_ATTN_PAGE_SIZE // block_size
-        pad = (-table.size(1)) % blocks_per_page
-        if pad:
-            table = torch.nn.functional.pad(table, (0, pad), value=-1)
-        page_size = FLASH_ATTN_PAGE_SIZE
-    else:
-        # block 本身是 256 的倍数时，一个 cache block 就是一个合法的 flash-attn 页。
-        page_size = block_size
-    k, v, _ = materialize_quantized(
-        storage.k_cache,
-        storage.v_cache,
-        storage.k_scale_cache,
-        storage.v_scale_cache,
-        table.contiguous(),
-        q.dtype,
-    )
-    rows = table.size(0)
-    pages_per_row = table.size(1) * block_size // page_size
-    k = k.view(rows * pages_per_row, page_size, *k.shape[2:])
-    v = v.view(rows * pages_per_row, page_size, *v.shape[2:])
-    page_table = torch.arange(rows * pages_per_row, dtype=torch.int32, device=q.device).view(rows, pages_per_row)
-    return _import_flash_attn().flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        max_seqlen_q=metadata.max_seqlen_q,
-        cu_seqlens_q=metadata.cu_seqlens_q,
-        max_seqlen_k=metadata.max_seqlen_k,
-        cu_seqlens_k=metadata.cu_seqlens_k,
-        softmax_scale=softmax_scale,
-        causal=True,
-        block_table=page_table,
-    )
-
-
-def paged_decode_quantized(q, storage, metadata, softmax_scale):
-    from operators.attention.triton.paged_decode_quantized import (
-        paged_decode_quantized as impl,
-    )
-
-    return impl(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        storage.k_scale_cache,
-        storage.v_scale_cache,
-        metadata.block_tables,
-        metadata.context_lens,
-        scale=softmax_scale,
-        max_context_len=getattr(metadata, "max_seqlen_k", 0) or None,
-    )
-
-
-def _paged_decode_quantized_cuda(impl, q, storage, metadata, softmax_scale):
-    return impl(
-        q,
-        storage.k_cache,
-        storage.v_cache,
-        storage.k_scale_cache,
-        storage.v_scale_cache,
-        metadata.block_tables,
-        metadata.context_lens,
-        softmax_scale=softmax_scale,
-        max_context_len=getattr(metadata, "max_seqlen_k", 0) or None,
-    )
-
-
-def paged_decode_quantized_cuda(q, storage, metadata, softmax_scale):
-    from operators.attention.cuda.kernel import (
-        paged_decode_quantized_cuda_auto,
-    )
-
-    return _paged_decode_quantized_cuda(
-        paged_decode_quantized_cuda_auto,
-        q,
-        storage,
-        metadata,
-        softmax_scale,
-    )
-
-
-def paged_decode_quantized_fp8_cuda(q, storage, metadata, softmax_scale):
-    from operators.attention.cuda.kernel import (
-        paged_decode_quantized_fp8_cuda_auto,
-    )
-
-    return _paged_decode_quantized_cuda(
-        paged_decode_quantized_fp8_cuda_auto,
-        q,
-        storage,
-        metadata,
-        softmax_scale,
     )
 
 
@@ -394,83 +77,22 @@ class KVCacheBackend(Protocol):
         """只读取已写入的 paged KV cache。"""
         ...
 
-    def preprocess_and_store(
-        self,
-        qkv: torch.Tensor,
-        positions: torch.Tensor,
-        q_norm_weight: torch.Tensor,
-        k_norm_weight: torch.Tensor,
-        eps: float,
-        cos_sin_cache: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-    ) -> torch.Tensor:
-        """执行融合 decode 前处理并写入 KV。"""
-        ...
-
-
-def _import_flash_attn():
-    """延迟导入 flash-attn 对照后端。"""
-    try:
-        import flash_attn
-    except ImportError as error:
-        raise ImportError("attention_backend='flash_attn' 需要安装 flash-attn") from error
-    return flash_attn
 
 
 class Fp16KVBackend:
-    """FP16/BF16 KV backend。"""
+    """FP16/BF16 KV backend：写入走自研 CUDA store，prefill / decode 全部走 FlashInfer。"""
 
-    def __init__(self, attention_backend: str = "triton"):
-        if attention_backend == "cuda":
-            from operators.kv.cuda import store_fp16 as store_impl
+    def __init__(self, attention_backend: str = "flashinfer"):
+        from operators.kv.cuda import store_fp16 as store_impl
 
-            score_impl = store_kvcache_score_cuda
-        else:
-            store_impl = store_kvcache
-            score_impl = store_kvcache_score_triton
-
-        try:
-            (
-                self._fresh_prefill_impl,
-                self._paged_prefill_impl,
-                self._decode_impl,
-            ) = {
-                "triton": (
-                    varlen_prefill_triton,
-                    paged_prefill_triton,
-                    paged_decode_triton,
-                ),
-                "cuda": (
-                    varlen_prefill_cuda,
-                    paged_prefill_cuda,
-                    paged_decode_cuda,
-                ),
-                "flash_attn": (
-                    varlen_prefill_flash,
-                    paged_prefill_flash,
-                    paged_decode_flash,
-                ),
-            }[attention_backend]
-        except KeyError:
-            raise ValueError(f"未知 attention_backend: {attention_backend!r}") from None
-
+        if attention_backend != "flashinfer":
+            raise ValueError(f"原精度 KV 的 attention_backend 只支持 'flashinfer'，实际 {attention_backend!r}")
+        self._fresh_prefill_impl = varlen_prefill_flashinfer
+        self._paged_prefill_impl = paged_prefill_flashinfer
+        self._decode_impl = paged_prefill_flashinfer
         self._store_impl = store_impl
-        self._score_impl = score_impl
+        self._score_impl = store_kvcache_score_cuda
         self.attention_backend = attention_backend
-
-    def preprocess_and_store(
-        self,
-        qkv: torch.Tensor,
-        positions: torch.Tensor,
-        q_norm_weight: torch.Tensor,
-        k_norm_weight: torch.Tensor,
-        eps: float,
-        cos_sin_cache: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-    ) -> torch.Tensor:
-        raise RuntimeError("融合 Qwen3 decode 前处理只支持量化 KV backend")
 
     def _store(
         self,
@@ -508,7 +130,17 @@ class Fp16KVBackend:
         metadata: Context,
         softmax_scale: float,
     ) -> torch.Tensor:
+        groups = _validated_prefill_groups(metadata, q.size(0))
         self._store(k, v, storage, metadata)
+        if groups:
+            return torch.cat([
+                self._prefill_attention(q[g.query_start:g.query_end], k[g.query_start:g.query_end],
+                                        v[g.query_start:g.query_end], storage, g, softmax_scale)
+                for g in groups
+            ], dim=0)
+        return self._prefill_attention(q, k, v, storage, metadata, softmax_scale)
+
+    def _prefill_attention(self, q, k, v, storage, metadata, softmax_scale):
         if metadata.block_tables is None:
             return self._fresh_prefill_impl(q, k, v, metadata, softmax_scale)
         return self._paged_prefill_impl(q, storage, metadata, softmax_scale)
@@ -569,9 +201,9 @@ def _validated_prefill_groups(
     return groups
 
 
-def _require_int8_storage(
+def _require_fp8_storage(
     storage: KVCacheStorage,
-    payload_dtype: torch.dtype = torch.int8,
+    payload_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> None:
     if not _has_storage(storage):
         return
@@ -644,64 +276,32 @@ class _GroupedPrefillBackend:
 
 
 class QuantizedKVBackend(_GroupedPrefillBackend):
-    """INT8/FP8 KV 写入与 attention backend 调度。"""
+    """FP8 KV 写入与 attention backend 调度。"""
 
-    _PAYLOAD_DTYPE = {
-        KVQuantMode.INT8_PER_TOKEN_HEAD: torch.int8,
+    _PAYLOAD_DTYPE: ClassVar[dict[KVQuantMode, torch.dtype]] = {
         KVQuantMode.FP8_PER_TOKEN_HEAD: torch.float8_e4m3fn,
     }
 
     def __init__(
         self,
         mode: KVQuantMode,
-        attention_backend: str = "triton",
-        prefill_backend: str = "native",
+        attention_backend: str = "flashinfer",
+        prefill_backend: str = "flashinfer",
     ):
         if mode not in self._PAYLOAD_DTYPE:
             raise ValueError(f"QuantizedKVBackend 不支持的 KV 量化模式: {mode}")
 
-        if attention_backend == "triton":
-            from operators.kv.triton import (
-                quantize_and_scatter_per_token_head as store_impl,
-            )
-            from operators.kv_scoring.triton import (
-                quantize_and_scatter_per_token_head_with_score as scored_impl,
-            )
+        from operators.kv.cuda import store_fp8
+        from operators.kv_scoring.cuda import store_fp8_with_score
 
-            plan = (
-                store_impl,
-                varlen_prefill_triton,
-                paged_prefill_quantized_triton,
-                paged_decode_quantized,
-            )
-        elif attention_backend == "cuda":
-            from operators.kv.cuda import (
-                store_fp8,
-                store_int8,
-            )
-            from operators.kv_scoring.cuda import (
-                store_fp8_with_score,
-                store_int8_with_score,
-            )
-
-            is_int8 = mode is KVQuantMode.INT8_PER_TOKEN_HEAD
-            scored_impl = store_int8_with_score if is_int8 else store_fp8_with_score
-            plan = (
-                store_int8 if is_int8 else store_fp8,
-                varlen_prefill_cuda,
-                paged_prefill_quantized_cuda,
-                (paged_decode_quantized_cuda if is_int8 else paged_decode_quantized_fp8_cuda),
-            )
-        else:
-            raise ValueError(f"量化 KV 消费端只支持 triton 或 cuda，收到 {attention_backend!r}")
-
-        if prefill_backend == "flash_attn":
-            if attention_backend != "cuda":
-                raise ValueError("quantized_prefill_backend='flash_attn' 只支持 attention_backend='cuda'")
-            # 只替换两条 prefill 消费端；KV 写入与 decode 仍是上面的 CUDA 实现。
-            plan = (plan[0], varlen_prefill_flash, paged_prefill_quantized_flash, plan[3])
-        elif prefill_backend != "native":
-            raise ValueError(f"quantized_prefill_backend 只支持 native 或 flash_attn，收到 {prefill_backend!r}")
+        scored_impl = store_fp8_with_score
+        if attention_backend != "flashinfer":
+            raise ValueError(f"量化 KV 的 attention_backend 只支持 'flashinfer'，实际 {attention_backend!r}")
+        if prefill_backend not in ("auto", "flashinfer"):
+            raise ValueError(f"quantized_prefill_backend 只支持 'auto' / 'flashinfer'，实际 {prefill_backend!r}")
+        # 新鲜 prefill 读本步原精度 K/V；分页 prefill 直读 FP8 payload 与 per-(token, head) scale。
+        # decode 与分页 prefill 同为 FlashInfer 分页调用（decode 用 decode wrapper 的规划）。
+        plan = (store_fp8, varlen_prefill_flashinfer, paged_prefill_flashinfer, paged_prefill_flashinfer)
 
         (
             self._store_impl,
@@ -715,58 +315,6 @@ class QuantizedKVBackend(_GroupedPrefillBackend):
         self.prefill_backend = prefill_backend
         self.payload_dtype = self._PAYLOAD_DTYPE[mode]
 
-    def preprocess_and_store(
-        self,
-        qkv: torch.Tensor,
-        positions: torch.Tensor,
-        q_norm_weight: torch.Tensor,
-        k_norm_weight: torch.Tensor,
-        eps: float,
-        cos_sin_cache: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-    ) -> torch.Tensor:
-        _require_decode_metadata(metadata)
-        _require_int8_storage(storage, self.payload_dtype)
-
-        if storage.score_sum is None:
-            from operators.attention.cuda import (
-                fused_qk_norm_rope_quant_store,
-            )
-
-            return fused_qk_norm_rope_quant_store(
-                qkv,
-                positions,
-                q_norm_weight,
-                k_norm_weight,
-                eps,
-                cos_sin_cache,
-                metadata.slot_mapping,
-                storage.k_cache,
-                storage.v_cache,
-                storage.k_scale_cache,
-                storage.v_scale_cache,
-            )
-
-        from operators.kv_scoring.cuda import (
-            fused_qk_norm_rope_quant_store_with_score,
-        )
-
-        return fused_qk_norm_rope_quant_store_with_score(
-            qkv,
-            positions,
-            q_norm_weight,
-            k_norm_weight,
-            eps,
-            cos_sin_cache,
-            metadata.slot_mapping,
-            storage.k_cache,
-            storage.v_cache,
-            storage.k_scale_cache,
-            storage.v_scale_cache,
-            storage.score_sum,
-            layer_id=storage.layer_id,
-        )
 
     def _store(
         self,
@@ -775,7 +323,7 @@ class QuantizedKVBackend(_GroupedPrefillBackend):
         storage: KVCacheStorage,
         metadata: Context,
     ) -> None:
-        _require_int8_storage(storage, self.payload_dtype)
+        _require_fp8_storage(storage, self.payload_dtype)
         if not _has_storage(storage):
             return
 
@@ -837,14 +385,14 @@ class QuantizedKVBackend(_GroupedPrefillBackend):
         softmax_scale: float,
     ) -> torch.Tensor:
         _require_decode_metadata(metadata)
-        _require_int8_storage(storage, self.payload_dtype)
+        _require_fp8_storage(storage, self.payload_dtype)
         return self._decode_impl(q, storage, metadata, softmax_scale)
 
 
 def build_kv_backend(
     kvcache_dtype: str,
-    attention_backend: str = "triton",
-    quantized_prefill_backend: str = "native",
+    attention_backend: str = "flashinfer",
+    quantized_prefill_backend: str = "flashinfer",
 ) -> KVCacheBackend:
     """按 KV dtype、attention backend 与量化 KV 的 prefill 消费端构造执行方案。"""
     return _build_kv_backend(
@@ -862,13 +410,9 @@ def _build_kv_backend(
 ) -> KVCacheBackend:
     # 实例缓存会固定构造期绑定的 backend callable。
     if mode is KVQuantMode.NONE:
-        if quantized_prefill_backend != "native":
-            raise ValueError("quantized_prefill_backend 只对量化 KV 生效，原精度 KV 必须保持 'native'")
         return Fp16KVBackend(attention_backend)
     if mode not in QuantizedKVBackend._PAYLOAD_DTYPE:
         raise AssertionError(f"未处理的 KV 量化模式: {mode}")
-    if attention_backend == "flash_attn":
-        raise ValueError("8-bit KV Cache 不支持 flash_attn attention backend")
     return QuantizedKVBackend(mode, attention_backend, quantized_prefill_backend)
 
 

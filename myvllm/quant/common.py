@@ -20,9 +20,9 @@ from myvllm.quant.artifact import (
     sha256_file,
 )
 
-# 引擎 `Config.quantization` 名称 -> llm-compressor 预设。两者的权重均为 per-channel 静态对称、
-# 激活均为动态 per-token 对称，与 `compressed_tensors.py` 接受的 int-quantized / float-quantized 一致。
-SCHEMES = {"w8a8_int8": "W8A8", "w8a8_fp8": "FP8_DYNAMIC"}
+# 引擎 `Config.quantization` 名称 -> llm-compressor 预设。权重为 per-channel 静态对称、
+# 激活为动态 per-token 对称，与 `compressed_tensors.py` 接受的 float-quantized 一致。
+SCHEMES = {"w8a8_fp8": "FP8_DYNAMIC"}
 
 DEFAULT_MODEL = Path("~/huggingface/Qwen3.5-4B").expanduser()
 # 引擎能加载的架构及其不量化的模块。Qwen3.5 与现有 FP8 产物的 recipe 一致：视觉塔与 MTP 头

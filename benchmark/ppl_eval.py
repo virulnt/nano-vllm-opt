@@ -367,11 +367,9 @@ def op_ppl_eval(req: Any) -> dict[str, Any]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--quantization", default="none", choices=("none", "w8a8", "w8a8_fp8"))
-    parser.add_argument("--kvcache-dtype", default="fp16", choices=("fp16", "int8", "int8_per_token_head", "fp8_per_token_head"))
-    parser.add_argument("--attention-backend", default="triton", choices=("triton", "cuda", "flash_attn"))
-    # Qwen3.5 的原精度 KV 只有 flash-attn paged decode 一条路径，且要求 block size 是 256 的
-    # 倍数（见 Config.__post_init__）；默认 16 是其余模型的既有工作点，故此处必须可覆盖。
+    parser.add_argument("--quantization", default="none", choices=("none", "w8a8_fp8"))
+    parser.add_argument("--kvcache-dtype", default="fp16", choices=("fp16", "fp8_per_token_head"))
+    parser.add_argument("--attention-backend", default="flashinfer", choices=("flashinfer",))
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     # 含 linear_attention 的模型（Qwen3.5）会按 enable_prefix_cache 从 cache budget 里额外扣
     # hybrid_state_cache_slots 份 GDN 检查点池（4B 上 8 槽 ≈ 396 MiB）。PPL 是单序列 teacher
@@ -485,7 +483,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "seed": args.seed,
             "enforce_eager": True,
         }
-        artifact_path = args.model if quantization in ("w8a8", "w8a8_fp8") else None
+        artifact_path = args.model if quantization == "w8a8_fp8" else None
         result, manifest = write_result_document(
             args.json,
             cell,

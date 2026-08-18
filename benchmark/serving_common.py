@@ -19,10 +19,10 @@ _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
 
 # 枚举值由 CLI 与 --stage 解析共用：两处各写一份迟早会漂移，而消融表最怕的就是
 # 某一级悄悄跑了个和标签不符的配置。
-_QUANT_CHOICES = ("none", "w8a8", "w8a8_fp8")
-_KV_DTYPE_CHOICES = ("fp16", "int8", "int8_per_token_head", "fp8_per_token_head")
-_ATTENTION_CHOICES = ("triton", "flash_attn", "cuda")
-_OPERATOR_CHOICES = ("cutlass", "cuda", "triton")
+_QUANT_CHOICES = ("none", "w8a8_fp8")
+_KV_DTYPE_CHOICES = ("fp16", "fp8_per_token_head")
+_ATTENTION_CHOICES = ("flashinfer",)
+_OPERATOR_CHOICES = ("cutlass", "cuda")
 # Level 2 抢占后的恢复方式；hybrid_swap 只有 Qwen3.5 text-only + eager + TP=1 可选。
 _RECOVERY_CHOICES = ("recompute", "hybrid_swap")
 # 与 `myvllm/config.py` 的 `prefix_cache_eviction_policy` 校验保持同一组取值。
@@ -213,14 +213,8 @@ def _resolved_backend_fields(
         "quantized_prefill_backend": config.quantized_prefill_backend,
         "prefix_cache_eviction_policy": config.prefix_cache_eviction_policy,
     }
-    # Config 必须保存所有模式的默认值，但 benchmark manifest 只记录本次运行真正可达的
-    # backend；否则 W8A8 INT8 结果会看起来像使用了完全无关的 FP8-weight producer。
-    if config.quantization == "w8a8_int8":
-        fields.update(
-            w8a8_int8_gemm_backend=config.w8a8_int8_gemm_backend,
-            w8a8_int8_producer_backend=config.w8a8_int8_producer_backend,
-        )
-    elif config.quantization == "w8a8_fp8":
+    # 原精度权重不使用量化 producer/GEMM，manifest 只记录实际可达的 backend。
+    if config.quantization == "w8a8_fp8":
         fields.update(
             w8a8_fp8_gemm_backend=config.w8a8_fp8_gemm_backend,
             w8a8_fp8_producer_backend=config.w8a8_fp8_producer_backend,
@@ -281,8 +275,8 @@ _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
     "preemption_recovery": _RECOVERY_CHOICES,
     "prefix_cache_eviction_policy": _PREFIX_POLICY_CHOICES,
     "gdn_decode_frontend_backend": ("auto", "cuda"),
-    "w8a8_fp8_producer_backend": ("triton", "cuda"),
-    "w8a8_fp8_gemm_backend": ("scaled_mm", "triton_epilogue", "cutlass", "cuda"),
+    "w8a8_fp8_producer_backend": ("cuda",),
+    "w8a8_fp8_gemm_backend": ("cute", "cuda"),
 }
 
 _STAGE_INT_FIELDS = (

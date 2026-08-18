@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from myvllm.engine.kv.backend import FLASH_ATTN_PAGE_SIZE
 from myvllm.engine.kv.quant import (
     KVQuantMode,
     get_kv_quant_mode,
@@ -17,7 +16,7 @@ from myvllm.engine.kv.quant import (
 )
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
-from operators.recurrent.gdn.checkpoint_contracts import CHECKPOINT_DTYPES, QUANTIZED_CHECKPOINT_DTYPES
+from operators.recurrent.gdn.checkpoint_contracts import CHECKPOINT_DTYPES
 
 if TYPE_CHECKING:
     from myvllm.config import Config
@@ -57,8 +56,6 @@ def _cuda_gdn_decode_core_error(config: "Config") -> str | None:
             "CUDA GDN decode core",
             1,
         )
-    if config.gdn_decode_frontend_backend != "cuda":
-        return "gdn_decode_core_backend='cuda' 要求 gdn_decode_frontend_backend='cuda'"
     return None
 
 
@@ -83,6 +80,13 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
                 "gdn_prefill_conv_backend='cuda' 要求 BF16 且 linear_conv_kernel_dim=4，"
                 f"当前 {getattr(config.hf_config, 'dtype', None)} / {conv_kernel}"
             )
+        # 预填充卷积直接拆出连续 Q/K/V 并融合 Q/K L2 归一化：一个 warp 归约一个 head，只支持 128。
+        head_dims = (
+            getattr(config.hf_config, "linear_key_head_dim", None),
+            getattr(config.hf_config, "linear_value_head_dim", None),
+        )
+        if head_dims != (128, 128):
+            raise ValueError(f"gdn_prefill_conv_backend='cuda' 要求 GDN key/value head_dim=128，当前 {head_dims}")
 
     frontend_error = _cuda_gdn_decode_frontend_error(config)
     if config.gdn_decode_frontend_backend == "auto":
@@ -92,78 +96,24 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
     elif config.gdn_decode_frontend_backend == "cuda" and frontend_error:
         raise ValueError(frontend_error)
 
-    # decode core 只剩 CUDA 实现；它要求 frontend=cuda，所以显式 unfused frontend 也在这里被拒绝。
+    # frontend 与 decode core 都只有 CUDA 实现：走到这里 frontend 已是 cuda，core 只需再核对能力矩阵。
     core_error = _cuda_gdn_decode_core_error(config)
     if core_error:
         raise ValueError(core_error)
     config.gdn_decode_core_backend = "cuda"
 
 
-def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
-    """返回 CUDA decode QKV preprocess 不支持当前配置的原因。"""
-    architectures = getattr(config.hf_config, "architectures", None) or []
-    if "Qwen3ForCausalLM" not in architectures:
-        return "CUDA decode QK preprocess 只支持 Qwen3ForCausalLM"
-
-    mode = get_kv_quant_mode(config.kvcache_dtype)
-    if mode not in (
-        KVQuantMode.INT8_PER_TOKEN_HEAD,
-        KVQuantMode.FP8_PER_TOKEN_HEAD,
-    ):
-        return "CUDA decode QK preprocess 只支持 INT8/FP8 per-token-head KV"
-    if config.kvcache_block_size != 16:
-        return "CUDA decode QK preprocess v1 要求 kvcache_block_size=16"
-
-    geometry = (
-        getattr(config.hf_config, "num_attention_heads", None),
-        getattr(config.hf_config, "num_key_value_heads", None),
-        getattr(config.hf_config, "head_dim", None),
-    )
-    if geometry != (32, 8, 128):
-        return f"CUDA decode QK preprocess v1 要求 Q/KV heads/head_dim=32/8/128，当前 {geometry}"
-    if getattr(config.hf_config, "attention_bias", True):
-        return "CUDA decode QK preprocess 不支持 QKV bias"
-    if getattr(config.hf_config, "dtype", None) not in (
-        None,
-        "float16",
-        "bfloat16",
-        torch.float16,
-        torch.bfloat16,
-    ):
-        return "CUDA decode QK preprocess 只支持 FP16/BF16 model dtype"
-
-    rope_scaling = getattr(config.hf_config, "rope_scaling", None)
-    if rope_scaling and (
-        rope_scaling.get("rope_type", "default") != "default" or set(rope_scaling) - {"rope_type", "rope_theta"}
-    ):
-        return "CUDA decode QK preprocess v1 不支持 rope_scaling/YaRN"
-    if config.attention_backend not in ("triton", "cuda"):
-        return "CUDA decode QK preprocess consumer 只支持 triton/cuda"
-    return None
-
-
 _OPERATOR_BACKEND_ALIASES = {"cuda": "cutlass"}
 
 _OPERATOR_BACKEND_DEFAULTS = {
-    "triton": {
-        "attention_backend": "triton",
-        "w8a8_int8_producer_backend": "triton",
-        "w8a8_fp8_producer_backend": "triton",
-        "w8a8_int8_gemm_backend": "triton",
-        "w8a8_fp8_gemm_backend": "triton_epilogue",
-    },
     "cutlass": {
-        "attention_backend": "cuda",
-        "w8a8_int8_producer_backend": "cuda",
+        "attention_backend": "flashinfer",
         "w8a8_fp8_producer_backend": "cuda",
-        "w8a8_int8_gemm_backend": "cutlass",
-        "w8a8_fp8_gemm_backend": "cutlass",
+        "w8a8_fp8_gemm_backend": "cute",
     },
 }
 
 _QUANT_SCOPED_BACKEND_FIELDS = {
-    "w8a8_int8_producer_backend": "w8a8_int8",
-    "w8a8_int8_gemm_backend": "w8a8_int8",
     "w8a8_fp8_producer_backend": "w8a8_fp8",
     "w8a8_fp8_gemm_backend": "w8a8_fp8",
 }
@@ -186,45 +136,40 @@ def _auto_hybrid_swap_error(config: "Config") -> str | None:
     return None
 
 
-def _flash_prefill_error(config: "Config") -> str | None:
-    """返回量化 KV 的 prefill 不能走 flash-attn 的原因；可用时返回 None。"""
-    if get_kv_quant_mode(config.kvcache_dtype) not in (
-        KVQuantMode.INT8_PER_TOKEN_HEAD,
-        KVQuantMode.FP8_PER_TOKEN_HEAD,
-    ):
-        return "quantized_prefill_backend='flash_attn' 要求量化 KV（int8 / fp8_per_token_head）"
-    if config.attention_backend != "cuda":
-        return "quantized_prefill_backend='flash_attn' 要求 attention_backend='cuda'（KV 写入与 decode 仍走 CUDA）"
-    # 反量化页按 flash-attn 的 256-token 分页重排，要求 cache block 能整拼或整分 256。
-    block = config.kvcache_block_size
-    if FLASH_ATTN_PAGE_SIZE % block and block % FLASH_ATTN_PAGE_SIZE:
-        return (
-            f"quantized_prefill_backend='flash_attn' 要求 kvcache_block_size 整除 {FLASH_ATTN_PAGE_SIZE} "
-            f"或是它的倍数，实际 {block}"
-        )
-    if importlib.util.find_spec("flash_attn") is None:
-        return "quantized_prefill_backend='flash_attn' 需要安装 flash-attn"
+def _is_quantized_kv(config: "Config") -> bool:
+    return get_kv_quant_mode(config.kvcache_dtype) is KVQuantMode.FP8_PER_TOKEN_HEAD
+
+
+def _flashinfer_fp8_kv_error(config: "Config", field: str) -> str | None:
+    """FlashInfer 的 per-(token, head) scale 布局只接受 FP8 KV。"""
+    if config.kvcache_dtype != "fp8_per_token_head":
+        return f"{field}='flashinfer' 量化 KV 只支持 fp8_per_token_head，实际 {config.kvcache_dtype!r}"
+    if importlib.util.find_spec("flashinfer") is None:
+        return f"{field}='flashinfer' 需要安装 flashinfer-python"
     return None
 
 
 def _validate_quantized_prefill_backend(config: "Config") -> None:
-    """解析 / 校验量化 KV 的 prefill 消费端；显式 flash_attn 不满足前提时报错，不回退到 native。"""
+    """解析 / 校验量化 KV 的 prefill 消费端；显式值不满足前提时报错，不做回退。
+
+    原精度 KV 不读这个字段（prefill 跟随 attention_backend），保持原值。
+    """
     backend = config.quantized_prefill_backend
-    if backend not in ("auto", "native", "flash_attn"):
-        raise ValueError(f"quantized_prefill_backend 必须是 'auto'、'native' 或 'flash_attn'，实际 {backend!r}")
-    if backend == "native":
+    if backend == "flash_attn":
+        raise ValueError("quantized_prefill_backend='flash_attn' 已删除（flash-attn 不再是依赖），量化 KV 的 prefill 走 FlashInfer")
+    if backend not in ("auto", "flashinfer"):
+        raise ValueError(f"quantized_prefill_backend 必须是 'auto' 或 'flashinfer'，实际 {backend!r}")
+    if not _is_quantized_kv(config):
+        if backend != "auto":
+            raise ValueError(f"quantized_prefill_backend={backend!r} 只适用于量化 KV（fp8_per_token_head）")
         return
-    error = _flash_prefill_error(config)
     if backend == "auto":
-        config.quantized_prefill_backend = "native" if error else "flash_attn"
-        logger.info(
-            "quantized_prefill_backend='auto' 解析为 %r%s",
-            config.quantized_prefill_backend,
-            f"（{error}）" if error else "",
-        )
-        return
+        backend = "flashinfer"
+        logger.info("quantized_prefill_backend='auto' 解析为 'flashinfer'")
+    error = _flashinfer_fp8_kv_error(config, "quantized_prefill_backend")
     if error:
         raise (ImportError if "需要安装" in error else ValueError)(error)
+    config.quantized_prefill_backend = backend
 
 
 def _resolve_operator_backend(config: "Config") -> None:
@@ -233,32 +178,30 @@ def _resolve_operator_backend(config: "Config") -> None:
     config.operator_backend = _OPERATOR_BACKEND_ALIASES.get(requested, requested)
 
     if config.operator_backend not in _OPERATOR_BACKEND_DEFAULTS:
-        raise ValueError(f"operator_backend 必须是 'triton'、'cutlass' 或输入别名 'cuda'，实际 {requested!r}")
+        raise ValueError(f"operator_backend 必须是 'cutlass' 或输入别名 'cuda'，实际 {requested!r}")
 
     defaults = _OPERATOR_BACKEND_DEFAULTS[config.operator_backend]
-    triton_defaults = _OPERATOR_BACKEND_DEFAULTS["triton"]
     resolved = {}
 
     for name, value in defaults.items():
         if getattr(config, name) is not None:
             continue
 
+        # 与当前 quantization 不匹配的量化后端字段保持 None：该路径不存在，进程级 setter 也不会被调用。
         required = _QUANT_SCOPED_BACKEND_FIELDS.get(name)
         if required is not None and config.quantization != required:
-            setattr(config, name, triton_defaults[name])
             continue
 
         setattr(config, name, value)
         resolved[name] = value
 
-    if config.operator_backend != "triton":
-        logger.info(
-            "operator_backend=%r%s 解析为 %s（未列字段为显式值或不适用于 quantization=%r）",
-            config.operator_backend,
-            f"（由 {requested!r} 规范化）" if requested != config.operator_backend else "",
-            resolved,
-            config.quantization,
-        )
+    logger.info(
+        "operator_backend=%r%s 解析为 %s（未列字段为显式值或不适用于 quantization=%r）",
+        config.operator_backend,
+        f"（由 {requested!r} 规范化）" if requested != config.operator_backend else "",
+        resolved,
+        config.quantization,
+    )
 
 
 def _check_speculative(config: "Config", is_qwen35: bool) -> None:
@@ -317,6 +260,8 @@ def run_preflight(
     if block_size < 16 or block_size & (block_size - 1):
         raise ValueError(f"kvcache_block_size 必须是不小于 16 的 2 的幂，实际 {block_size}")
 
+    if config.kvcache_dtype in ("int8", "int8_per_token_head"):
+        raise ValueError(f"INT8 KV 已删除，kvcache_dtype 只支持 'fp16' 或 'fp8_per_token_head'，实际 {config.kvcache_dtype!r}")
     canonical = normalize_kvcache_dtype(config.kvcache_dtype)
     if canonical != config.kvcache_dtype:
         logger.info(
@@ -326,10 +271,10 @@ def run_preflight(
         )
         config.kvcache_dtype = canonical
 
-    if config.decode_qkv_preprocess_backend not in ("auto", "unfused", "cuda"):
-        raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
-    if config.gdn_decode_frontend_backend not in ("auto", "unfused", "cuda"):
-        raise ValueError("gdn_decode_frontend_backend 必须是 'auto'、'unfused' 或 'cuda'")
+    if config.decode_qkv_preprocess_backend not in ("auto", "unfused"):
+        raise ValueError("decode_qkv_preprocess_backend 必须是 'auto' 或 'unfused'")
+    if config.gdn_decode_frontend_backend not in ("auto", "cuda"):
+        raise ValueError("gdn_decode_frontend_backend 必须是 'auto' 或 'cuda'")
     if config.gdn_decode_core_backend not in ("auto", "cuda"):
         raise ValueError("gdn_decode_core_backend 必须是 'auto' 或 'cuda'")
     if config.gdn_prefill_conv_backend not in ("torch", "cuda"):
@@ -337,17 +282,13 @@ def run_preflight(
     if config.gdn_prefill_core_backend != "flashinfer":
         raise ValueError("gdn_prefill_core_backend 必须是 'flashinfer'")
 
-    if config.quantization == "w8a8":
-        logger.info("quantization 'w8a8' 规范化为 'w8a8_int8'")
-        config.quantization = "w8a8_int8"
-    if config.quantization not in (None, "w8a8_int8", "w8a8_fp8"):
-        raise ValueError(
-            f"quantization 必须是 None、'w8a8_int8' 或 'w8a8_fp8'（compressed-tensors 产物），实际 {config.quantization!r}"
-        )
+    if config.quantization in ("w8a8", "w8a8_int8"):
+        raise ValueError(f"W8A8 INT8 已删除，quantization 只支持 None 或 'w8a8_fp8'，实际 {config.quantization!r}")
+    if config.quantization not in (None, "w8a8_fp8"):
+        raise ValueError(f"quantization 必须是 None 或 'w8a8_fp8'（compressed-tensors 产物），实际 {config.quantization!r}")
 
     # 先从 artifact 顶层格式推导量化执行方案，再解析 operator preset：preset 里 W8A8 相关字段
-    # 只对匹配的 quantization 生效，放在推导之前会让未显式传 quantization 的 FP8/INT8 产物
-    # 全部落到 Triton 默认值。
+    # 只对匹配的 quantization 生效，放在推导之前会让未显式传 quantization 的 FP8 产物拿不到默认后端。
     config_path = os.path.join(config.model, "config.json")
     try:
         with open(config_path, encoding="utf-8") as handle:
@@ -357,6 +298,8 @@ def run_preflight(
 
     detected_plan = None
     if isinstance(raw_quant, dict) and raw_quant.get("quant_method") == "compressed-tensors":
+        if raw_quant.get("format") == "int-quantized":
+            raise ValueError("W8A8 INT8（compressed-tensors int-quantized）产物已不再支持，只接受 float-quantized FP8 产物")
         detected_plan = FORMAT_TO_EXECUTION_PLAN.get(raw_quant.get("format"))
 
     if detected_plan is not None:
@@ -372,8 +315,17 @@ def run_preflight(
 
     _resolve_operator_backend(config)
 
-    if config.attention_backend not in ("flash_attn", "triton", "cuda"):
-        raise ValueError(f"attention_backend 必须是 'flash_attn'、'triton' 或 'cuda'，实际 {config.attention_backend!r}")
+    # 自研 FP16/BF16 FlashAttention、flash-attn 与自研 FP8 分页 decode 均已删除，attention 只剩 FlashInfer。
+    if config.attention_backend in ("flash_attn", "cuda"):
+        raise ValueError(f"attention_backend={config.attention_backend!r} 已删除，attention 只支持 'flashinfer'")
+    if config.attention_backend != "flashinfer":
+        raise ValueError(f"attention_backend 只支持 'flashinfer'，实际 {config.attention_backend!r}")
+    if _is_quantized_kv(config):
+        error = _flashinfer_fp8_kv_error(config, "attention_backend")
+        if error:
+            raise (ImportError if "需要安装" in error else ValueError)(error)
+    elif importlib.util.find_spec("flashinfer") is None:
+        raise ImportError("attention_backend='flashinfer' 需要安装 flashinfer-python")
     _validate_quantized_prefill_backend(config)
     if config.kv_eviction_recent_window < 0:
         raise ValueError("kv_eviction_recent_window 必须 >= 0")
@@ -453,29 +405,24 @@ def run_preflight(
 
     if type(config.w8a8_producer_fusion) is not bool:
         raise TypeError("w8a8_producer_fusion 必须是 bool")
-    if config.w8a8_int8_producer_backend not in ("triton", "cuda"):
-        raise ValueError("w8a8_int8_producer_backend 必须是 'triton' 或 'cuda'")
-    if config.w8a8_int8_gemm_backend not in (
-        "triton",
-        "cuda",
-        "cutlass",
-    ):
-        raise ValueError("w8a8_int8_gemm_backend 必须是 'triton'、'cuda' 或 'cutlass'")
-    if config.w8a8_fp8_producer_backend not in ("triton", "cuda"):
-        raise ValueError("w8a8_fp8_producer_backend 必须是 'triton' 或 'cuda'")
-    if config.w8a8_fp8_gemm_backend not in ("scaled_mm", "triton_epilogue", "cutlass", "cuda"):
-        raise ValueError("w8a8_fp8_gemm_backend 必须是 'scaled_mm'、'triton_epilogue'、'cutlass' 或 'cuda'")
+    # 量化后端字段只在对应 quantization 下有值（preflight 解析或显式给出），其余保持 None。
+    allowed = {
+        "w8a8_fp8_producer_backend": ("cuda",),
+        "w8a8_fp8_gemm_backend": ("cute", "cuda"),
+    }
+    if config.w8a8_fp8_gemm_backend == "cutlass":
+        raise ValueError("w8a8_fp8_gemm_backend='cutlass' 已删除（CUTLASS 2.x extension），FP8 GEMM 默认走 'cute'")
+    for name, choices in allowed.items():
+        value = getattr(config, name)
+        if value is None:
+            continue
+        if value not in choices:
+            raise ValueError(f"{name} 必须是 {' 或 '.join(repr(c) for c in choices)}，实际 {value!r}")
+        required = _QUANT_SCOPED_BACKEND_FIELDS[name]
+        if config.quantization != required:
+            raise ValueError(f"{name} 只能与 quantization={required!r} 一起使用")
 
-    if config.w8a8_fp8_gemm_backend != "triton_epilogue" and config.quantization != "w8a8_fp8":
-        raise ValueError("w8a8_fp8_gemm_backend 显式后端只能与 quantization='w8a8_fp8' 一起使用")
-    if config.w8a8_int8_producer_backend != "triton" and config.quantization != "w8a8_int8":
-        raise ValueError("w8a8_int8_producer_backend='cuda' 只能与 quantization='w8a8_int8' 一起使用")
-    if config.w8a8_int8_gemm_backend != "triton" and config.quantization != "w8a8_int8":
-        raise ValueError("w8a8_int8_gemm_backend 显式后端只能与 quantization='w8a8_int8' 一起使用")
-    if config.w8a8_fp8_producer_backend != "triton" and config.quantization != "w8a8_fp8":
-        raise ValueError("w8a8_fp8_producer_backend='cuda' 只能与 quantization='w8a8_fp8' 一起使用")
-
-    if config.quantization in ("w8a8_int8", "w8a8_fp8"):
+    if config.quantization == "w8a8_fp8":
         config.quant_artifact_metadata = artifact_inspector(config.model)
         if config.quant_artifact_metadata.execution_plan != config.quantization:
             raise RuntimeError(
@@ -522,16 +469,8 @@ def run_preflight(
             f"（{error}）" if error else "",
         )
 
-    # auto 的 8-bit 格式默认 FP8（与 FP8 权重 / 激活 / KV 主线一致）；另一侧已显式选了 8-bit 格式时跟随它，
-    # 活动态与检查点之间没有 INT8 ↔ FP8 的直接转换。
-    state_quant_default = next(
-        (
-            dtype
-            for dtype in (config.hybrid_state_active_dtype, config.hybrid_state_checkpoint_dtype)
-            if dtype in QUANTIZED_CHECKPOINT_DTYPES
-        ),
-        "fp8",
-    )
+    # auto 的 8-bit 格式只有 FP8（与 FP8 权重 / 激活 / KV 主线一致）。
+    state_quant_default = "fp8"
     if config.hybrid_state_checkpoint_dtype is None:
         error = _auto_gdn_checkpoint_error(config, f"GDN checkpoint {state_quant_default.upper()} 格式")
         config.hybrid_state_checkpoint_dtype = "fp32" if error else state_quant_default
@@ -572,23 +511,10 @@ def run_preflight(
     if is_qwen35:
         unsupported = []
 
-        if config.kvcache_dtype == "fp16":
-            if config.attention_backend != "flash_attn":
-                unsupported.append("原精度 KV 要求 attention_backend='flash_attn'")
-            if config.kvcache_block_size % 256 != 0:
-                unsupported.append("flash-attn paged decode 要求 kvcache_block_size 是 256 的倍数")
-        elif config.kvcache_dtype == "fp8_per_token_head":
-            if config.attention_backend not in ("triton", "cuda"):
-                unsupported.append("FP8 KV 要求 attention_backend='triton' 或 'cuda'")
-        else:
+        # attention_backend 取值与页长约束已在上面按 KV dtype 统一校验。
+        if config.kvcache_dtype not in ("fp16", "fp8_per_token_head"):
             unsupported.append("kvcache_dtype 仅支持 'fp16' 或 'fp8_per_token_head'")
 
-        if config.quantization not in (
-            None,
-            "w8a8_int8",
-            "w8a8_fp8",
-        ):
-            unsupported.append("权重量化仅支持 compressed-tensors W8A8 INT8/FP8")
         if config.kv_eviction_min_retained_tokens is not None:
             unsupported.append("暂不支持 KV eviction")
         if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
@@ -604,15 +530,6 @@ def run_preflight(
                 unsupported.append(
                     f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
                 )
-        if (
-            config.hybrid_state_active_dtype in QUANTIZED_CHECKPOINT_DTYPES
-            and config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES
-            and config.hybrid_state_active_dtype != config.hybrid_state_checkpoint_dtype
-        ):
-            unsupported.append(
-                f"hybrid_state_active_dtype={config.hybrid_state_active_dtype!r} 与 "
-                f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 不能混用两种 8-bit 格式"
-            )
 
         if unsupported:
             raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
@@ -634,20 +551,10 @@ def run_preflight(
         _check_qwen35_gdn_backends(config)
     elif config.gdn_decode_frontend_backend == "cuda" or config.gdn_decode_core_backend == "cuda":
         raise ValueError(_cuda_gdn_decode_core_error(config) or "CUDA GDN decode 只支持 Qwen3.5 text-only")
-    else:
-        # 非 GDN 模型不读这两个字段；frontend 沿用原解析值，core 保持 auto 只作 graph key 的一部分。
-        config.gdn_decode_frontend_backend = "unfused"
+    # 否则是非 GDN 模型：两个字段都保持 auto，不参与前向，只作 graph key 的一部分。
 
-    preprocess_error = _cuda_decode_qkv_preprocess_error(config)
-    if config.decode_qkv_preprocess_backend == "auto":
-        config.decode_qkv_preprocess_backend = "unfused" if preprocess_error else "cuda"
-        logger.info(
-            "decode_qkv_preprocess_backend='auto' 解析为 %r%s",
-            config.decode_qkv_preprocess_backend,
-            f"（{preprocess_error}）" if preprocess_error else "",
-        )
-    elif config.decode_qkv_preprocess_backend == "cuda" and preprocess_error:
-        raise ValueError(preprocess_error)
+    # CUDA decode QK 预处理融合已删除，只剩 unfused；auto 保留为输入别名。
+    config.decode_qkv_preprocess_backend = "unfused"
 
     config.max_model_len = min(
         config.max_model_len,

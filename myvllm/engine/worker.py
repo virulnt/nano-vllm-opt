@@ -59,11 +59,13 @@ class GPUWorker:
                     # 投机模式下 decode 行一律走验证步，只需要验证批的 graph。
                     from myvllm.engine.spec_graph import SpecVerifyGraphs
 
-                    self.runner.spec_graphs = SpecVerifyGraphs(config, self.model, config.kvcache_block_size, self.device)
+                    self.runner.spec_graphs = SpecVerifyGraphs(
+                        config, self.model, config.kvcache_block_size, self.device, self.runner.attention_runtime
+                    )
                     self.runner.spec_graphs.capture(self.resources.hybrid_state_pool)
                 else:
                     self.runner.cudagraphs.capture(self.resources.hybrid_state_pool)
-            if config.quantization in ("w8a8_int8", "w8a8_fp8"):
+            if config.quantization == "w8a8_fp8":
                 self._log_w8a8_runtime()
         finally:
             torch.set_default_device("cpu")

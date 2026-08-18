@@ -1,22 +1,21 @@
 """GDN 前缀检查点的存储格式契约：各格式的字段、每槽形状与 8-bit 量化常量；不依赖引擎或 kernel。
 
-只量化递归状态；卷积状态在各格式下都按模型 dtype 原样存。8-bit 负载（INT8 或 FP8 E4M3FN）与缩放因子、
+只量化递归状态；卷积状态在各格式下都按模型 dtype 原样存。FP8 E4M3FN 负载与缩放因子、
 卷积状态属于同一个槽位身份，由引擎侧按同一字段表分配 GPU 池、host 池与 staging。
 """
 
 import torch
 
-CHECKPOINT_DTYPES = ("fp32", "int8", "fp8")
-# 带「负载 + 每（层，头，v）列缩放因子」字段表的格式；两者只差负载 dtype 与 qmax。
-QUANTIZED_CHECKPOINT_DTYPES = ("int8", "fp8")
+CHECKPOINT_DTYPES = ("fp32", "fp8")
+# 带「负载 + 每（层，头，v）列缩放因子」字段表的格式。
+QUANTIZED_CHECKPOINT_DTYPES = ("fp8",)
 
-GDN_CKPT_QMAX = 127.0
 # E4M3FN 最大有限值；FP8 没有 Inf 编码，量化前钳位到 ±448（同 FP8 KV）。
 GDN_CKPT_FP8_QMAX = 448.0
 # 每（层，头，v）列的缩放因子下限：数值与 KV 的 KV_SCALE_MIN 相同，单独立常量以便两者分别调整。
 GDN_CKPT_SCALE_MIN = 1e-6
 
-_PAYLOAD_DTYPES = {"int8": torch.int8, "fp8": torch.float8_e4m3fn}
+_PAYLOAD_DTYPES = {"fp8": torch.float8_e4m3fn}
 
 
 def checkpoint_payload_dtype(dtype: str) -> torch.dtype:
@@ -31,16 +30,14 @@ def checkpoint_payload_dtype(dtype: str) -> torch.dtype:
 
 
 def state_qmax(payload_dtype: torch.dtype) -> float:
-    """按负载 dtype 取量化上界：int8 为 127，float8_e4m3fn 为 448。
+    """量化负载的上界：float8_e4m3fn 为 448。
 
     Raises:
-        TypeError: 负载既不是 int8 也不是 float8_e4m3fn。
+        TypeError: 负载不是 float8_e4m3fn。
     """
-    if payload_dtype == torch.int8:
-        return GDN_CKPT_QMAX
     if payload_dtype == torch.float8_e4m3fn:
         return GDN_CKPT_FP8_QMAX
-    raise TypeError(f"GDN 量化状态负载必须是 int8 或 float8_e4m3fn，实际 {payload_dtype}")
+    raise TypeError(f"GDN 量化状态负载必须是 float8_e4m3fn，实际 {payload_dtype}")
 
 
 def checkpoint_fields(

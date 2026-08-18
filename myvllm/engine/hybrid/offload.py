@@ -90,7 +90,7 @@ class HybridPrefixOffloadPool:
         self.layout = CheckpointLayout.from_config(hf_config, checkpoint_dtype)
 
         # 检查点字段的层内形状必须与 active state pool 一致，编码 / 解码才能直接对位；两边格式可以
-        # 不同（FP32 活动态 + INT8 / FP8 检查点等），但卷积状态与递归状态负载的层内形状必须相同。
+        # 不同（FP32 活动态 + FP8 检查点等），但卷积状态与递归状态负载的层内形状必须相同。
         active = state_pool.layout.fields
         host = self.layout.fields
         if active[0][1:] != host[0][1:] or active[1][1] != host[1][1]:

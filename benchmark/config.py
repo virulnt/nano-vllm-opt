@@ -9,10 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-# 量化路径。KV dtype、attention backend 与 block size 在 `myvllm/config.py` 的 Qwen3.5
-# 能力矩阵里是绑死的一组（原精度 KV 必须配 flash_attn 且 block 是 256 的倍数，FP8 KV
-# 可配 triton 或 cuda；本批次固定 cuda），所以「只换 KV dtype」在本引擎上无法发生，
-# 路径整体才是可比单位。
+# 所有量化路径统一使用 FlashInfer；保留各臂的块大小以避免同时改变非目标变量。
+# README 冻结数字来自旧自研 decode 与 CUTLASS 2.x FP8 GEMM 批次，不代表当前配置的重新测量结果。
 #
 # 五表固定 `enforce_eager=False`，与生产默认值一致。host 检查点层与 hybrid_swap 的异步传输
 # 在 capture 之外排队，因此能与 graph 共存；Qwen3.5 hybrid decode 只回放精确 batch bucket，
@@ -20,25 +18,25 @@ from dataclasses import dataclass, replace
 PATHS: dict[str, dict] = {
     "bf16_fp16kv": {
         "model_key": "bf16_model",
-        "kwargs": {"kvcache_dtype": "fp16", "attention_backend": "flash_attn",
+        "kwargs": {"kvcache_dtype": "fp16", "attention_backend": "flashinfer",
                    "kvcache_block_size": 256, "operator_backend": "cutlass",
                    "enforce_eager": False},
     },
     "w8a8_fp16kv": {
         "model_key": "fp8_model",
         "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp16",
-                   "attention_backend": "flash_attn", "kvcache_block_size": 256,
+                   "attention_backend": "flashinfer", "kvcache_block_size": 256,
                    "operator_backend": "cutlass", "enforce_eager": False,
                    "w8a8_fp8_producer_backend": "cuda",
-                   "w8a8_fp8_gemm_backend": "cutlass"},
+                   "w8a8_fp8_gemm_backend": "cute"},
     },
     "w8a8_fp8kv": {
         "model_key": "fp8_model",
         "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp8_per_token_head",
-                   "attention_backend": "cuda", "kvcache_block_size": 16,
+                   "attention_backend": "flashinfer", "kvcache_block_size": 16,
                    "operator_backend": "cutlass", "enforce_eager": False,
                    "w8a8_fp8_producer_backend": "cuda",
-                   "w8a8_fp8_gemm_backend": "cutlass"},
+                   "w8a8_fp8_gemm_backend": "cute"},
     },
 }
 
@@ -90,7 +88,7 @@ RESOLVED_CONFIG_FIELDS = (
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
     # GDN 检查点的格式与取得方式都有 auto 默认（FP8、in_kernel），不回填就看不出这一格跑的是哪条。
     "hybrid_state_checkpoint_dtype", "hybrid_state_materialization",
-    # GDN 活动态格式（Qwen3.5 auto → FP8）与量化 KV 的 prefill 消费端（auto → flash_attn）同理。
+    # GDN 活动态格式（Qwen3.5 auto → FP8）与量化 KV 的 prefill 消费端（auto → flashinfer）同理。
     "hybrid_state_active_dtype", "quantized_prefill_backend",
 )
 
@@ -98,9 +96,9 @@ _FUSION_FIELDS = frozenset({
     "gdn_decode_frontend_backend", "gdn_decode_core_backend", "w8a8_producer_fusion",
     "w8a8_fp8_producer_backend",
 })
-# 换量化路径必然一起变的字段。它们同时变化是能力矩阵的结果，不是实验设计的选择，
-# 因此 Table A 的结论只能落在整条路径上。quantized_prefill_backend 的 auto 只在量化 KV 上
-# 解析为 flash_attn，原精度 KV 恒为 native，同样随 KV 路径变化。
+# 各量化臂固定成组比较这些字段，因此 Table A 的结论只能落在整条路径上。
+# quantized_prefill_backend 的 auto 只在量化 KV 上
+# 解析为 flashinfer，原精度 KV 恒为 auto，同样随 KV 路径变化。
 _PATH_FIELDS = frozenset({
     "model", "quantization", "kvcache_dtype", "attention_backend", "kvcache_block_size",
     "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "w8a8_producer_fusion",

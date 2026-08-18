@@ -86,7 +86,6 @@ def transcode_state(
     """按 CheckpointLayout 字段顺序搬运状态，各字段以层维开头。
 
     同格式逐字段拷贝；FP32 与 8-bit 间按（层，头，v）列 absmax 编解码，与 decode core 一致。
-    INT8 / FP8 互转会叠加量化误差，已由 preflight 禁止。
     """
     dst[0].copy_(src[0])
     if src_dtype == dst_dtype:
@@ -286,7 +285,7 @@ class HybridStatePool:
 class HybridStateCheckpointPool:
     """设备侧 GDN prefix checkpoint 存储。
 
-    ``"fp32"`` 字段为 ``conv_states`` / ``recurrent_states``；``"int8"`` / ``"fp8"`` 为 ``conv_states`` /
+    ``"fp32"`` 字段为 ``conv_states`` / ``recurrent_states``；``"fp8"`` 为 ``conv_states`` /
     ``recurrent_q`` / ``recurrent_scale``（每（层，头，v）一个缩放因子），不存在 ``recurrent_states``。
     """
 
