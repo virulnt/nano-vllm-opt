@@ -59,3 +59,45 @@ def test_can_append_false_when_blocks_exhausted():
     bm.free_block_ids.remove(0)  # 无 free block
     seq.stage_drafts([1, 2])  # 需第 2 块但没有
     assert bm.can_append(seq) is False
+
+
+def test_kv_pressure_counts_used_physical_blocks():
+    bm = BlockManager(num_blocks=4, block_size=BS)
+    seq = make_seq(BS)
+
+    assert bm.num_blocks == 4
+    assert bm.num_free_blocks == 4
+    assert bm.kv_utilization == 0.0
+
+    bm.allocate(seq, 0)
+
+    assert bm.num_free_blocks == 3
+    assert bm.kv_utilization == 0.25
+
+
+def test_level1_metrics_distinguish_prefix_reuse_overwrite_and_pure_free():
+    bm = BlockManager(num_blocks=2, block_size=BS, policy="lru")
+    original = make_seq(BS + 1)
+    bm.allocate(original, 0)
+    original.num_scheduled_tokens = original.num_tokens
+    bm.hash_blocks(original)
+    original.num_cached_tokens = original.num_tokens
+    bm.deallocate(original)
+
+    reused = make_seq(BS + 7)
+    assert bm.can_allocate(reused) == 1
+    bm.allocate(reused, 1)
+
+    assert bm.stats.prefix_cached_blocks_reused == 1
+    bm.deallocate(reused)
+
+    before_pure = bm.stats.pure_free_blocks_allocated
+    replacement = Sequence(
+        [token + 10_000 for token in range(BS + 1)],
+        SamplingParams(temperature=1.0, ignore_eos=True),
+    )
+    assert bm.can_allocate(replacement) == 0
+    bm.allocate(replacement, 0)
+
+    assert bm.stats.prefix_cached_blocks_overwritten == 1
+    assert bm.stats.pure_free_blocks_allocated == before_pure + 1

@@ -22,7 +22,17 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from myvllm.engine.block_manager import Block
 from tests.benchmarks.bench_prefix_cache import classify_comparison, compare_policies
+from tests.benchmarks.paper_bench import (
+    PAPER_POLICIES,
+    _make_paper_free_block_queue,
+    paper_oracle_reuse_tokens,
+    paper_request_fingerprint,
+    paper_working_set_blocks,
+    run_paper_group,
+    shareable_block_count,
+)
 from tests.benchmarks.paper_workloads import (
     PAPER_COLD_START,
     PAPER_QA_WINDOW_SIZE,
@@ -41,13 +51,6 @@ from tests.benchmarks.paper_workloads import (
     scaled_warmup,
     trace_a_pseudo_text,
     warmup_split,
-)
-from tests.benchmarks.paper_bench import (
-    paper_oracle_reuse_tokens,
-    paper_request_fingerprint,
-    paper_working_set_blocks,
-    run_paper_group,
-    shareable_block_count,
 )
 from tests.benchmarks.steploop import run_offline_batches
 
@@ -228,7 +231,7 @@ def test_pseudo_text_block_boundaries_align_with_real_tokenizer_blocks():
     与 trace 自带的块数对齐，得另立口径。
     """
     tokenizer = _paper_tokenizer()
-    count = lambda s: len(tokenizer(s, add_special_tokens=False)["input_ids"])  # noqa: E731
+    count = lambda s: len(tokenizer(s, add_special_tokens=False)["input_ids"])
 
     assert count(block_to_tokens(123)) == 16
     for k in (2, 3, 5):
@@ -245,7 +248,7 @@ def test_the_trailing_char_slice_costs_exactly_half_a_block():
     :func:`shareable_block_count` 对未对齐 prompt 的处理正好覆盖它。
     """
     tokenizer = _paper_tokenizer()
-    count = lambda s: len(tokenizer(s, add_special_tokens=False)["input_ids"])  # noqa: E731
+    count = lambda s: len(tokenizer(s, add_special_tokens=False)["input_ids"])
 
     for k in (1, 3, 5):
         ids = [100 + i for i in range(k)]
@@ -356,6 +359,21 @@ def test_one_output_token_per_request_is_what_the_driver_produces():
     assert run.prefill_tokens == 2
 
 
+def test_warmup_prefill_is_excluded_only_at_a_batch_boundary():
+    clock = _FakeClock()
+    run = run_offline_batches(
+        _FakeEngine(clock, step_s=1.0, max_tokens=1),
+        [[1], [2], [3], [4]],
+        [None] * 4,
+        batch_size=2,
+        clock=clock,
+    )
+    assert run.prefill_tokens_by_batch == [2, 2]
+    assert run.measured_prefill_tokens(skip_requests=2) == 2
+    with pytest.raises(ValueError, match="batch 边界"):
+        run.measured_prefill_tokens(skip_requests=1)
+
+
 def test_a_bigger_batch_submits_every_request_in_it_at_once():
     clock = _FakeClock()
     engine = _FakeEngine(clock, step_s=1.0, max_tokens=1)
@@ -381,6 +399,40 @@ def test_offline_driver_rejects_a_non_positive_batch_size():
         run_offline_batches(_FakeEngine(clock), [[1]], [None], batch_size=0, clock=clock)
 
 
+def test_paper_default_policies_include_dbl_without_exposing_a_production_policy():
+    assert PAPER_POLICIES == ("lru", "dbl", "arc")
+    blocks = [Block(i) for i in range(4)]
+    queue = _make_paper_free_block_queue("dbl", blocks)
+    assert queue.stats()["policy"] == "dbl"
+
+    ids = []
+    for h in range(4):
+        block_id = queue.pop_victim(h)
+        blocks[block_id].hash = 100 + h
+        blocks[block_id].last_accessed = float(h)
+        queue.append(block_id)
+        ids.append(block_id)
+    assert queue.stats()["a1in_size"] == 4
+
+    queue.remove(ids[0])
+    queue.append(ids[0])
+    assert queue.stats()["am_size"] == 1, "作者 DBL 的命中块应从 A1in 进入 Am"
+
+
+def test_dbl_duplicate_merge_preserves_partition_without_faking_a_hit():
+    blocks = [Block(i) for i in range(2)]
+    queue = _make_paper_free_block_queue("dbl", blocks)
+    block_id = queue.pop_victim(1)
+    blocks[block_id].hash = 101
+    queue.append(block_id)
+
+    queue.claim_for_merge(block_id)
+    queue.append(block_id)
+    stats = queue.stats()
+    assert stats["a1in_size"] == 1 and stats["am_size"] == 0
+    assert stats["a1out_size"] == 0 and stats["amout_size"] == 0
+
+
 def test_offline_driver_rejects_mismatched_sampling_params():
     clock = _FakeClock()
     with pytest.raises(ValueError):
@@ -390,7 +442,7 @@ def test_offline_driver_rejects_mismatched_sampling_params():
 # --- 汇总口径（缺陷 D3）----------------------------------------------------------
 
 
-def _row(policy: str, *, capture: float, lost: int) -> dict:
+def _row(policy: str, *, capture: float) -> dict:
     """一格最小可判定的 GPU 结果行；只填 ``cell_is_valid`` / 配对检查要读的字段。"""
     return {
         "policy": policy,
@@ -398,54 +450,39 @@ def _row(policy: str, *, capture: float, lost: int) -> dict:
         "pressure": 2.0,
         "status": "ok",
         "preemptions": 0,
-        "recomputed_prefill_tokens": 0,
         "kv_blocks": 4340,
         "trace_fingerprint": "f0",
-        "hit_capture_ratio": capture,
-        "lost_reuse_tokens": lost,
-        "prefill_identity_residual": 0,
+        "reuse_capture_ratio": capture,
+        "prefill_residual_tokens": 0,
         "num_requests_submitted": 512,
     }
 
 
 def test_a_zero_loss_baseline_cell_is_still_judged_not_dropped():
     """D3：LRU 满分、ARC 让出一截——旧口径按相对降幅算是 0/0，整格被丢掉。"""
-    rows = [_row("lru", capture=1.0, lost=0), _row("arc", capture=0.9, lost=4608)]
+    rows = [_row("lru", capture=1.0), _row("arc", capture=0.9)]
     comparison = compare_policies(rows, baseline="lru", candidate="arc")
 
     assert len(comparison) == 1
     entry = comparison[0]
-    assert entry["lost_token_reduction"] is None, "相对降幅在零基线上确实无定义"
     assert entry["capture_delta"] == pytest.approx(-0.1)
 
     verdict = classify_comparison(comparison)
-    assert verdict["verdict"] == "regression", verdict
+    assert verdict["verdict"] == "observed_regression", verdict
     assert verdict["cells"] == 1
-    assert verdict["cells_with_lossless_baseline"] == 1
-    assert verdict["median_lost_token_reduction"] is None
 
 
 def test_a_zero_loss_baseline_cell_with_no_concession_reads_as_no_effect():
-    rows = [_row("lru", capture=1.0, lost=0), _row("arc", capture=1.0, lost=0)]
+    rows = [_row("lru", capture=1.0), _row("arc", capture=1.0)]
     verdict = classify_comparison(compare_policies(rows, baseline="lru", candidate="arc"))
     assert verdict["verdict"] == "no_effect"
     assert verdict["cells"] == 1
 
 
-def test_capture_delta_and_lost_token_reduction_agree_when_the_baseline_has_loss():
-    rows = [_row("lru", capture=0.5, lost=1000), _row("arc", capture=0.75, lost=500)]
-    entry = compare_policies(rows, baseline="lru", candidate="arc")[0]
-    assert entry["lost_token_reduction"] == pytest.approx(0.5)
-    assert entry["capture_delta"] == pytest.approx(0.25)
-    verdict = classify_comparison([entry])
-    assert verdict["verdict"] == "robust_win"
-    assert verdict["median_capture_delta"] == pytest.approx(0.25)
-
-
 def test_an_invalid_cell_never_counts_as_neutral():
     rows = [
-        _row("lru", capture=1.0, lost=0),
-        {**_row("arc", capture=0.9, lost=4608), "preemptions": 50},
+        _row("lru", capture=1.0),
+        {**_row("arc", capture=0.9), "preemptions": 50},
     ]
     comparison = compare_policies(rows, baseline="lru", candidate="arc")
     assert comparison[0]["valid"] is False
@@ -466,6 +503,12 @@ def test_shareable_block_count_drops_the_last_full_block_only_when_aligned():
     assert shareable_block_count(16, 16) == 0
     assert shareable_block_count(5, 16) == 0
     assert shareable_block_count(0, 16) == 0
+
+
+def test_same_batch_requests_cannot_reuse_unpublished_blocks():
+    prompt = list(range(64))
+    assert paper_oracle_reuse_tokens([prompt, prompt], block_size=16, batch_size=2) == [0, 0]
+    assert paper_oracle_reuse_tokens([prompt, prompt], block_size=16, batch_size=1) == [0, 48]
 
 
 def test_the_paper_oracle_counts_the_last_full_block_of_an_unaligned_prompt():
@@ -502,6 +545,17 @@ def test_the_token_fingerprint_separates_different_token_streams():
     assert paper_request_fingerprint([[1, 2, 3]]) != paper_request_fingerprint([[1, 2, 4]])
     assert paper_request_fingerprint([[1, 2], [3]]) != paper_request_fingerprint([[1], [2, 3]])
     assert paper_request_fingerprint([[1, 2, 3]]) == paper_request_fingerprint([[1, 2, 3]])
+
+
+def test_run_paper_group_rejects_a_warmup_inside_a_batch():
+    request_list = build_quality_requests(_corpus(), windows=1, window_size=4)
+    with pytest.raises(ValueError, match="batch_size=2"):
+        run_paper_group(
+            request_list,
+            model_path="/nonexistent",
+            batch_size=2,
+            warmup_requests=1,
+        )
 
 
 def test_run_paper_group_rejects_a_warmup_that_leaves_nothing_to_count():

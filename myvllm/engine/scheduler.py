@@ -1,8 +1,10 @@
 import logging
 from collections import deque
+from dataclasses import dataclass
 
 from myvllm.config import Config
 from myvllm.engine.block_manager import BlockManager
+from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.speculative import (
     NgramProposer,
@@ -11,6 +13,14 @@ from myvllm.engine.speculative import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PreemptionEvent:
+    """一次会使目标 KV 失效、后续需要重新 prefill 的请求级抢占。"""
+
+    step: int
+    recompute_tokens: int
 
 
 class Scheduler:
@@ -29,14 +39,24 @@ class Scheduler:
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
-            getattr(config, "prefix_cache_eviction_policy", "lru"),
+            getattr(config, "prefix_cache_eviction_policy", "arc"),
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.speculative = getattr(config, "speculative", False)
         self.speculative_method = getattr(config, "speculative_method", "ngram")
         self.num_speculative_tokens = getattr(config, "num_speculative_tokens", 4)
-        self.eviction_enabled = getattr(config, "kv_eviction_budget_tokens", None) is not None
+        self.eviction_enabled = getattr(config, "kv_eviction_min_retained_tokens", None) is not None
+        self.eviction: PagedEvictionRunner | None = None
+        self.stats = EvictionStats()
+        self.kv_pressure_critical = False
+        self.step_id = 0
+        self.recent_preemptions: deque[PreemptionEvent] = deque()
+        self.kv_eviction_high_watermark = getattr(config, "kv_eviction_high_watermark", 0.95)
+        self.kv_eviction_low_watermark = getattr(config, "kv_eviction_low_watermark", 0.90)
+        self.kv_eviction_preemption_window = getattr(config, "kv_eviction_preemption_window", 32)
+        self.kv_eviction_preemption_threshold = getattr(config, "kv_eviction_preemption_threshold", 2)
+        self._last_critical_step = -1
         # eagle3 的 draft 在 worker 侧算（需要目标前向的融合特征和一次 GPU 前向），
         # 调度器只预留槽位，因此这里不构造任何 CPU 提案器，也没有共享语料。
         ngram = self.speculative and self.speculative_method == "ngram"
@@ -61,6 +81,45 @@ class Scheduler:
         self.dead_seq_ids: list[int] = []
         # 组合 decode step 的 boundary 起点；postprocess 用它证明最终提交未跨 closure。
         self._eviction_step_starts: dict[int, int] = {}
+
+    def set_eviction_runner(self, runner: PagedEvictionRunner) -> None:
+        """绑定 active reclaim 执行器；CRITICAL 判定仍完全由 scheduler 持有。"""
+        if not self.eviction_enabled:
+            raise ValueError("未配置 kv_eviction_min_retained_tokens，不能绑定 active KV eviction")
+        if runner.block_manager is not self.block_manager:
+            raise ValueError("active KV eviction 必须与 scheduler 共享同一个 BlockManager")
+        if runner.stats is not self.stats:
+            raise ValueError("active KV eviction 必须与 scheduler 共享同一个 EvictionStats")
+        self.eviction = runner
+
+    def clear_kv_pressure_history(self) -> None:
+        """清除上一轮 workload 的 CRITICAL 资格，保留累计统计。"""
+        self.kv_pressure_critical = False
+        self.recent_preemptions.clear()
+        self._last_critical_step = -1
+
+    def _update_pressure_state(self) -> None:
+        """按真实 KV pool utilization 与近期 preemption 更新二态滞回机。"""
+        utilization = self.block_manager.kv_utilization
+        self.stats.max_kv_utilization = max(self.stats.max_kv_utilization, utilization)
+        oldest_step = self.step_id - self.kv_eviction_preemption_window
+        while self.recent_preemptions and self.recent_preemptions[0].step < oldest_step:
+            self.recent_preemptions.popleft()
+
+        if self.kv_pressure_critical:
+            if utilization <= self.kv_eviction_low_watermark:
+                self.kv_pressure_critical = False
+        elif (
+            self.eviction is not None
+            and utilization >= self.kv_eviction_high_watermark
+            and len(self.recent_preemptions) >= self.kv_eviction_preemption_threshold
+        ):
+            self.kv_pressure_critical = True
+            self.stats.critical_entries += 1
+
+        if self.kv_pressure_critical and self._last_critical_step != self.step_id:
+            self.stats.critical_steps += 1
+            self._last_critical_step = self.step_id
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -87,6 +146,8 @@ class Scheduler:
         返回的序列已完成 block 分配及 ``num_scheduled_tokens`` 设置；若内存
         不足，调度器会从队尾抢占较新的 running 序列以释放 blocks。
         """
+        self.step_id += 1
+        self._update_pressure_state()
         scheduled_seqs = []
         num_batched_tokens = 0
         num_prefill_seqs = 0
@@ -100,6 +161,15 @@ class Scheduler:
         ):
             seq = self.running.popleft()
             while not self.block_manager.can_append(seq):
+                self._update_pressure_state()
+                if self.kv_pressure_critical and self.eviction is not None:
+                    # ``decoded`` 已从 running 暂时弹出，但仍是 active request；全局
+                    # reclaim 必须把它们也纳入候选，不能让队列遍历位置改变 victim 集合。
+                    freed = self.eviction.reclaim_one_page([*decoded, *self.running, seq])
+                    if freed > 0:
+                        self.stats.preemptions_avoided += 1
+                        self._update_pressure_state()
+                        continue
                 if self.running:
                     self.preempt(self.running.pop())
                 else:
@@ -175,11 +245,16 @@ class Scheduler:
             scheduled_seqs.append(seq)
             num_prefill_seqs += 1
 
+        self._update_pressure_state()
         assert scheduled_seqs
         return scheduled_seqs, num_prefill_seqs > 0
 
     def preempt(self, seq: Sequence):
         """释放序列的 KV blocks，并把它放回 waiting 队首重新 prefill。"""
+        recompute_tokens = seq.num_cached_tokens
+        self.recent_preemptions.append(PreemptionEvent(self.step_id, recompute_tokens))
+        self.stats.preemptions += 1
+        self.stats.recomputed_prefill_tokens += recompute_tokens
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)

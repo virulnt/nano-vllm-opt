@@ -140,6 +140,11 @@ def test_prepare_prefill_mixed_batch_with_evicted_decode_seq():
     assert context.prefill_groups[1].block_tables is None
     assert context.prefill_groups[1].cu_seqlens_q.tolist() == [0, 300]
     assert context.prefill_groups[1].cu_seqlens_k.tolist() == [0, 300]
+    # decode run 额外带 context_lens：backend 据此改走 decode kernel，避免混批 decode 行
+    # 承担 tiled paged prefill「一个 CTA 串完整条 KV」的固定开销。
+    assert context.prefill_groups[0].context_lens is not None
+    assert context.prefill_groups[0].context_lens.tolist() == [decode_seq.retained_tokens]
+    assert context.prefill_groups[1].context_lens is None
     # 位置保持真实序号
     assert positions[0].item() == decode_seq.num_tokens - 1
     reset_context()

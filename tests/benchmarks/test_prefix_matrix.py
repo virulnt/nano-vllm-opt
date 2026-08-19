@@ -80,7 +80,6 @@ def test_derived_prefill_never_claims_to_be_measured():
     """CPU 侧没有引擎，prefill 只能推导。字段名必须让报告读者看得出这件事。"""
     row = run_matrix(_small_matrix(policies=("lru",), pressures=(2.0,), topology_seeds=(0,)))[0]
     assert row["required_prefill_tokens"] == row["total_prompt_tokens"] - row["hit_tokens"]
-    assert row["ideal_prefill_tokens"] == row["total_prompt_tokens"] - row["oracle_tokens"]
     assert not any(key.startswith("measured_") for key in row), sorted(row)
 
 
@@ -104,8 +103,7 @@ def test_retirements_discard_a_cell():
 # --- 四分类 ----------------------------------------------------------------------
 
 
-def _entry(topology_seed, baseline_capture, candidate_capture, *, lost_baseline=1000, fingerprint=None):
-    lost_candidate = round(lost_baseline * (1 - (candidate_capture - baseline_capture)) if lost_baseline else 0)
+def _entry(topology_seed, baseline_capture, candidate_capture, *, fingerprint=None):
     return {
         "topology_seed": topology_seed,
         "trace_fingerprint": fingerprint or f"fp{topology_seed}",
@@ -113,27 +111,16 @@ def _entry(topology_seed, baseline_capture, candidate_capture, *, lost_baseline=
         "invalid_reason": "",
         "baseline_capture": baseline_capture,
         "candidate_capture": candidate_capture,
-        "baseline_lost_tokens": lost_baseline,
-        "candidate_lost_tokens": lost_candidate,
         "capture_delta": candidate_capture - baseline_capture,
-        "lost_token_reduction": ((lost_baseline - lost_candidate) / lost_baseline) if lost_baseline else None,
     }
 
 
 def test_a_lossless_baseline_must_not_swallow_a_candidate_regression():
-    """判定量必须是捕获率差，不能是相对降幅。
-
-    基线零损失时 `(lost_b - lost_c) / lost_b` 是 0/0，而「LRU 满分、候选让出一截」
-    恰恰是最需要看清的一档——实测 session/2x 就是这个形状（LRU 100%、ARC 92.8%）。
-    用相对降幅驱动判定会把整格当成「无数据」丢掉。
-    """
-    entries = [_entry(t, 1.0, 0.928, lost_baseline=0) for t in range(3)]
-    assert all(e["lost_token_reduction"] is None for e in entries)
+    """捕获率差在 LRU 满分时仍须识别候选策略的退化。"""
+    entries = [_entry(t, 1.0, 0.928) for t in range(3)]
     verdict = summarize(entries)
     assert verdict["verdict"] == "regression"
     assert verdict["median_capture_delta"] == pytest.approx(-0.072)
-    assert verdict["median_lost_token_reduction"] is None
-    assert verdict["shapes_with_lossless_baseline"] == verdict["distinct_traces"]
 
 
 def test_identical_traces_count_as_one_sample():
@@ -142,7 +129,7 @@ def test_identical_traces_count_as_one_sample():
     不去重的话「0/5 退化」读起来像五次独立确认，实际只有一次；重放又是确定性的，
     那五个数字必然一模一样。
     """
-    entries = [_entry(t, 1.0, 0.90, lost_baseline=0, fingerprint="same") for t in range(5)]
+    entries = [_entry(t, 1.0, 0.90, fingerprint="same") for t in range(5)]
     verdict = summarize(entries)
     assert verdict["valid_topologies"] == 5, "原始格数如实保留"
     assert verdict["distinct_traces"] == 1, "样本量是独立形状数"
@@ -196,9 +183,9 @@ def test_comparison_pairs_within_a_topology_not_across_them():
             source = [r for r in rows if r["topology_seed"] == entry["topology_seed"] and r["pressure"] == cell["pressure"]]
             lru = next(r for r in source if r["policy"] == "lru")
             arc = next(r for r in source if r["policy"] == "arc")
-            assert entry["baseline_lost_tokens"] == lru["lost_reuse_tokens"]
-            assert entry["candidate_lost_tokens"] == arc["lost_reuse_tokens"]
             assert entry["capture_delta"] == pytest.approx(arc["capture_ratio"] - lru["capture_ratio"])
+            assert entry["baseline_prefill_tokens"] == lru["required_prefill_tokens"]
+            assert entry["candidate_prefill_tokens"] == arc["required_prefill_tokens"]
 
 
 def test_mechanism_summary_exposes_the_arc_capacity_assumption():

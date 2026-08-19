@@ -259,13 +259,19 @@ def paged_prefill_quantized_cuda(
     """Fused scale-only INT8/FP8 paged prefill CUDA kernel.
 
     Directly dereferences physical block table and FP32 scale pages; it neither
-    materializes dense K/V nor substitutes another backend. One CTA computes one
-    ``(query_row, q_head)`` output with four warps scanning interleaved token
-    subsets, so a mixed batch's ``q_len == 1`` rows cost about the same as the
-    fused decode kernel. Query rows do not share K/V reads, so long
-    chunked-prefill runs stay well behind the tiled Triton path. The causal mask
-    is right-aligned for cached-prefix/chunked prefill and the call is
+    materializes dense K/V nor substitutes another backend. One CTA computes a
+    64-row query tile for one ``q_head``: the K/V tile is dequantized into shared
+    memory once and shared by all 64 rows, and QK/PV run on ``mma.m16n8k16``
+    through the CuTe prefill template. Dequantized K/V round to the model dtype
+    before the MMA (tensor-core operand precision, same as the Triton path), so
+    this is not bit-identical to an FP32-accumulating scalar implementation.
+    Because a CTA streams a full KV tile regardless of query length, ``q_len == 1``
+    rows in a mixed batch cost several times the dedicated decode kernel. The
+    causal mask is right-aligned for cached-prefix/chunked prefill and the call is
     graph-capturable after the extension is built.
+
+    Requires ``head_dim`` in {64, 128}, a power-of-two page ``block_size >= 16``,
+    and 16-byte aligned ``q`` rows; anything else raises instead of falling back.
 
     Args:
         q: FP16/BF16 ``[total_q, q_heads, head_dim]`` query rows.

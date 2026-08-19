@@ -15,6 +15,7 @@ from tests.benchmarks.bench_serving import (
     _merge_repeat_samples,
     _resolved_backend_fields,
     _ServingProbe,
+    format_bottleneck_table,
     interactivity_tok_s,
     iso_interactivity_throughput,
     meets_slo,
@@ -32,7 +33,7 @@ _DEFAULTS = StageSpec(
     kvcache_dtype="fp16",
     attention_backend="triton",
     operator_backend="cutlass",
-    kv_eviction_budget_tokens=None,
+    kv_eviction_min_retained_tokens=None,
     kv_eviction_strategy="score",
     kv_eviction_recent_window=32,
 )
@@ -48,6 +49,29 @@ def _row(concurrency, *, tpot_mean=0.02, tput=100.0, ttft_p99=0.1, tpot_p99=0.02
         "tpot_p99_s": tpot_p99,
         **extra,
     }
+
+
+def test_bottleneck_table_exposes_risk_chain_events():
+    rendered = format_bottleneck_table(
+        [
+            _row(
+                8,
+                kv_utilization_peak=0.99,
+                token_budget_utilization_peak=1.0,
+                preemptions=2,
+                recomputed_prefill_tokens=4096,
+                critical_entries=1,
+                lossy_reclaim_successes=3,
+                preemptions_avoided=3,
+                max_total_scheduled_tokens=8192,
+                max_forward_seqs=8,
+            )
+        ]
+    )
+
+    assert "CRITICAL 进入" in rendered
+    assert "reclaim 成功" in rendered
+    assert "| 2 | 4096 | 1 | 3 | 3 |" in rendered
 
 
 # --- stage 解析 ---------------------------------------------------------------
@@ -115,9 +139,9 @@ def test_resolved_backend_fields_come_from_actual_config():
 
 def test_stage_parses_eviction_ints_and_explicit_none():
     stage = parse_stage_spec("+驱逐:evict=4096,evict_window=64", _DEFAULTS)
-    assert stage.kv_eviction_budget_tokens == 4096
+    assert stage.kv_eviction_min_retained_tokens == 4096
     assert stage.kv_eviction_recent_window == 64
-    assert parse_stage_spec("关驱逐:evict=none", stage).kv_eviction_budget_tokens is None
+    assert parse_stage_spec("关驱逐:evict=none", stage).kv_eviction_min_retained_tokens is None
 
 
 @pytest.mark.parametrize(
@@ -191,7 +215,26 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
         def __init__(self):
             self.waiting = [1, 2]
             self.running = [1]
-            self.block_manager = SimpleNamespace(used_block_ids={3, 4})
+            self.block_manager = SimpleNamespace(
+                used_block_ids={3, 4},
+                stats=SimpleNamespace(
+                    prefix_cached_blocks_reused=2,
+                    prefix_cached_blocks_overwritten=3,
+                    pure_free_blocks_allocated=4,
+                ),
+            )
+            self.stats = SimpleNamespace(
+                evicted_blocks=3,
+                freed_blocks=2,
+                critical_entries=1,
+                critical_steps=2,
+                lossy_reclaim_attempts=2,
+                lossy_reclaim_successes=1,
+                preemptions=4,
+                recomputed_prefill_tokens=768,
+                preemptions_avoided=1,
+                max_kv_utilization=0.97,
+            )
             self.preempted = []
             self.calls = 0
 
@@ -208,20 +251,20 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
         def preempt(self, seq):
             self.preempted.append(seq)
 
-    stats = SimpleNamespace(
-        evicted_blocks=3,
-        freed_blocks=2,
-        prefill_evictions=1,
-        decode_evictions=1,
-    )
-    engine = SimpleNamespace(scheduler=Scheduler(), eviction=SimpleNamespace(stats=stats))
+    scheduler = Scheduler()
+    stats = scheduler.stats
+    engine = SimpleNamespace(scheduler=scheduler, eviction=SimpleNamespace(stats=stats))
     with _ServingProbe(engine) as probe:
         engine.scheduler.schedule()
         seqs, _ = engine.scheduler.schedule()
         engine.scheduler.preempt(seqs[0])
         stats.evicted_blocks += 2
         stats.freed_blocks += 1
-        stats.decode_evictions += 1
+        stats.lossy_reclaim_attempts += 1
+        stats.lossy_reclaim_successes += 1
+        stats.preemptions += 1
+        stats.recomputed_prefill_tokens += 768
+        scheduler.block_manager.stats.prefix_cached_blocks_overwritten += 2
 
     result = probe.to_json()
     assert result["mixed_prefill_steps"] == 1
@@ -238,7 +281,9 @@ def test_serving_probe_records_mixed_shape_and_eviction_deltas():
     assert result["recomputed_prefill_tokens"] == 768
     assert result["evicted_blocks"] == 2
     assert result["freed_blocks"] == 1
-    assert result["decode_evictions"] == 1
+    assert result["lossy_reclaim_attempts"] == 1
+    assert result["lossy_reclaim_successes"] == 1
+    assert result["prefix_cached_blocks_overwritten"] == 2
 
 
 def test_repeat_merge_keeps_mixed_shape_from_one_real_sample():
@@ -398,14 +443,14 @@ def test_render_marks_eviction_stage_that_cannot_trigger():
     rows = [
         _row(
             1,
-            eviction_status="no-op:workload_within_budget",
+            eviction_status="no-op:workload_within_retention_floor",
             evicted_blocks=0,
         ),
         _row(
             8,
             tpot_mean=0.04,
             tput=300.0,
-            eviction_status="no-op:workload_within_budget",
+            eviction_status="no-op:workload_within_retention_floor",
             evicted_blocks=0,
         ),
     ]
@@ -415,7 +460,7 @@ def test_render_marks_eviction_stage_that_cannot_trigger():
         slo_tpot_ms=30,
         iso_target=40.0,
     )
-    assert "no-op:workload_within_budget" in rendered
+    assert "no-op:workload_within_retention_floor" in rendered
     assert "没有发生页级驱逐" in rendered
 
 

@@ -54,7 +54,7 @@ DEFAULT_MAX_MODEL_LEN = 12288
 ENGINE_KWARGS = {
     "enforce_eager": False,
     "gpu_memory_utilization": 0.9,
-    "kv_eviction_budget_tokens": None,
+    "kv_eviction_min_retained_tokens": None,
     "kvcache_block_size": 16,
     "max_model_len": DEFAULT_MAX_MODEL_LEN,
     "max_num_batched_tokens": DEFAULT_MAX_MODEL_LEN,
@@ -87,7 +87,7 @@ def warmup_for(request_list: PaperRequestList) -> int:
     )
 
 
-def main(argv: "list[str] | None" = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workload", required=True, choices=("quality", "wikiqa", "trace_a"))
     parser.add_argument("--windows", type=int, default=6, help="QA 的采样窗口数；论文是 6")
@@ -141,7 +141,7 @@ def main(argv: "list[str] | None" = None) -> int:
 
     comparisons = {
         f"{base}_to_{cand}": compare_policies(rows, baseline=base, candidate=cand)
-        for base, cand in (("legacy", "lru"), ("lru", "arc"))
+        for base, cand in (("legacy", "lru"), ("lru", "dbl"), ("dbl", "arc"), ("lru", "arc"))
         if base in policies and cand in policies
     }
     payload = {
@@ -193,9 +193,10 @@ def main(argv: "list[str] | None" = None) -> int:
             print(f"  {row['policy']:7s} 判废：{row.get('status')}")
             continue
         print(
-            f"  {row['policy']:7s} 捕获率 {row['hit_capture_ratio']:.3%}  "
-            f"丢失 {row['lost_reuse_tokens']:,} tok  实测 prefill {row['measured_prefill_tokens']:,}  "
-            f"mean TTFT {row['mean_ttft_s']:.4f}s  抢占 {row.get('preemptions')}  "
+            f"  {row['policy']:7s} 复用捕获率 {row['reuse_capture_ratio']:.3%}  "
+            f"实测 prefill {row['prefill_tokens_per_request']:.1f} tok/req  "
+            f"mean/p50 TTFT {row['mean_ttft_s']:.4f}/{row['ttft_p50_s']:.4f}s  "
+            f"抢占 {row.get('preemptions')}  "
             f"残差 {row['prefill_residual_tokens']}"
         )
     for name, comparison in comparisons.items():

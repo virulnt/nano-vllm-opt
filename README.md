@@ -6,9 +6,9 @@
 
 核心贡献：
 
-1. 量化推理链路：打通 INT8/FP8 W8A8 与 per-token-per-KV-head 8-bit KV Cache；开环请求压测中，以 99% 请求满足 TTFT≤500 ms、平均 ITL≤30 ms 为服务目标，最高稳定到达率由 FP16 基线的 1 req/s 提升至 INT8 W8A8 的 6 req/s，叠加 INT8 KV 后达到 10 req/s；C-Eval 与 GSM8K 未观察到显著量化精度退化。
+1. 量化推理链路：打通 INT8/FP8 W8A8 与 per-token-per-KV-head 8-bit KV Cache；开环请求压测中，以 99% 请求满足 TTFT≤500 ms、平均 TPOT≤30 ms 为服务目标，最高稳定到达率由 FP16 基线的 1 req/s 提升至 INT8 W8A8 的 6 req/s，叠加 INT8 KV 后达到 10 req/s；C-Eval 与 GSM8K 未观察到显著量化精度退化。
 2. CUDA 算子融合：为 RMSNorm、SiLU 实现 per-token 动态量化融合算子，避免中间激活写回与回读；并将 KV 反量化融合进 Attention 计算路径，相比先反量化再计算的两阶段路径延迟由 3.11 ms 降至 1.26 ms，同时在 16K 上下文、batch=8 下避免物化约 512 MiB FP16 KV 中间张量。
-3. 页级 KV Cache 驱逐：以 V/K 范数比构造 token 重要性评分并按页累计，在 KV 写入阶段提前完成统计；驱逐时仅查询评分元数据，无需回读、反量化并重算历史 KV，使驱逐决策耗时由最高约 2.4 ms 降至 29 µs；8K 上下文下单序列常驻 KV 由 528 页降至 129 页，在相近显存预算下，最大同时 forward 序列由 8 条提升至约 29 条，高负载输出吞吐提升 56%。
+3. 三级 KV 风险驱逐：以真实 KV pool utilization 和近期 preemption 作为 CRITICAL 门槛；仅在严重压力下按 V/K page-mean score 回收一个独占页，避免把有损 reclaim 当成常规压缩。当前 8K 单波实验未达到默认门槛，尚无可宣称吞吐或长上下文质量收益。
 
 ## 环境
 
@@ -42,17 +42,45 @@ uv sync --extra dev
 INT8 KV 未继续提高闭环 SLO 上限（受 token 预算和 prefill 限制），但上限处输出吞吐分别提升至
 1347.7 和 293.5 tok/s，并在长请求中消除抢占与重算。
 
-开环 goodput（512+256，泊松到达，逐请求 TTFT ≤ 500 ms 且平均 ITL ≤ 30 ms，达成率 ≥ 99%）：
+开环 SLO sustainable offered-rate（DistServe / MLPerf server 的 goodput 定义；512+256、泊松到达、
+逐请求 TTFT ≤ 500 ms、平均 TPOT ≤ 30 ms、达成率 ≥ 99%）：
 
-| 阶段 | Goodput | 首个失败到达率 | 该点抢占 | 该点判定 |
+| 阶段 | Sustainable offered-rate 区间 | 首个失败到达率 | 该点抢占 | 该点判定 |
 |---|---|---|--:|---|
-| FP16 基线 | 1..<2 req/s | 2 req/s（96.9%） | 6 | `kv_bound` |
-| +W8A8(INT8 权重) | 6..<8 req/s | 8 req/s（96.1%） | 5 | `kv_bound` |
-| +INT8 KV | **10..<11 req/s** | 11 req/s（88.3%） | 0 | `unsaturated` |
+| FP16 基线 | 1..<2 req/s | 2 req/s（96.9%） | 4 | `kv_bound` |
+| +W8A8(INT8 权重) | 6..<8 req/s | 8 req/s（93.0%） | 4 | `kv_bound` |
+| +INT8 KV | **11..<12 req/s** | 12 req/s（91.4%） | 0 | `unsaturated` |
 
-W8A8 将闭环上限从 8/3 提升至 21/7，开环 goodput 至少提升 3×；INT8 KV 进一步将开环 goodput
-提升至 10..<11 req/s，并在 8 req/s 消除抢占。其 ITL 在所有已测到达率上均低于 FP16 KV 路径。
+W8A8 将闭环上限从 8/3 提升至 21/7，开环 sustainable offered-rate 至少提升 3×；INT8 KV 进一步
+提升至 11..<12 req/s，并在 8 req/s 消除抢占。其 TPOT 在所有已测到达率上均低于 FP16 KV 路径。
 完整瓶颈分析与 kernel 修复过程见[优化报告](docs/optimization-report.md) §3–§4。
+
+### ARC 前缀缓存替换
+
+目标负载为显存受限、共享长前缀且热点随窗口迁移的离线推理。请求内容来自 QuALITY v1.0.1，
+访问顺序使用合成的窗口化热度迁移分布；它不是生产请求 trace。共 3,072 条请求（6 个窗口，
+每窗口 512 条），batch=1、输出 1 token，Qwen3-4B W8A8 + INT8 KV、CUDA Graph、无 PagedEviction
+与 speculative decoding。实际 KV 池为 4,147–4,148 块，工作集 133,769 块，等效压力
+32.25–32.26×。
+
+为控制执行顺序影响，分别运行 LRU→ARC 与 ARC→LRU。下表给出两轮实测值的范围；百分比降幅
+均为每轮内部 ARC 相对 LRU 的配对结果，不是跨轮绝对值直接相除。
+
+| 策略 | reuse capture ↑ | prefill tok/req ↓ | mean TTFT ↓ | p50 TTFT ↓ |
+|---|---:|---:|---:|---:|
+| LRU | 33.84%–33.85% | 4119.5–4119.8 | 313.55–313.63 ms | 307.77–308.49 ms |
+| ARC | 37.67%–37.70% | 3920.8–3922.2 | 301.34–302.51 ms | 243.95–246.01 ms |
+| ARC vs LRU | **+3.83–3.85 pp** | **−4.79%–−4.82%** | **−3.55%–−3.90%** | **−20.25%–−20.74%** |
+
+两轮均为零抢占、prefill accounting residual 为 0，且同轮策略共享 token fingerprint 与物理
+KV 容量。结果支持在该目标负载中默认使用 ARC；它不构成 ARC 对所有访问模式都优于 LRU 的保证。
+
+复现命令：
+
+```bash
+uv run python tests/benchmarks/run_paper_experiments.py --workload quality --windows 6 --policies lru,arc --batch-size 1 --output-tokens 1 --tag stable_ab
+uv run python tests/benchmarks/run_paper_experiments.py --workload quality --windows 6 --policies arc,lru --batch-size 1 --output-tokens 1 --tag stable_ba
+```
 
 ### 完整质量评测
 
@@ -68,47 +96,21 @@ W8A8 将闭环上限从 8/3 提升至 21/7，开环 goodput 至少提升 3×；I
 逐题配对 McNemar exact test 的差异均不显著（p=0.14–0.65）；单 seed 分数不代表量化带来
 能力提升或退化。
 
-### 页级 KV Cache 驱逐
+### 三级 KV 风险驱逐
 
-决策微基准：page size 16、4K 上下文、保留预算 2,048 token。
+生产路径把有损 reclaim 限制为最后一级：Level 1 是无损的 prefix-cache replacement；Level 2 在
+KV allocation failure 时 preempt 并记录重算代价；仅当 KV pool utilization 达到 95%，且最近 32 个
+scheduler step 内已有至少 2 次 preemption 时，Level 3 才进入 CRITICAL，按全局最低 V/K page-mean
+score 回收一个 closed、非 recent、retention floor 以上且独占的页。利用率降至 90% 后退出
+CRITICAL。未达门槛时不会执行有损 reclaim。
 
-| candidates | fused 决策 (µs) | rescan 决策 (µs) | 加速比 |
-|--:|--:|--:|--:|
-| 4 | 29.2 | 198.6 | 6.8× |
-| 12 | 29.6 | 996.3 | 33.7× |
-| 28 | 28.9 | 2436.4 | 84.4× |
+本次 8K 主实验（8192+256、Qwen3-4B W8A8 + INT8 KV）没有形成可报告的 Level 3 收益：90% pool
+时 KV utilization 约 95.8% 但没有 preemption；87% pool 时达到 100% 但只有 1 次 preemption，均不
+满足默认门槛。Baseline/Critical 吞吐分别为 158.16/157.54 tok/s，不能宣称性能收益。
 
-fused 路径只读取 `score_sum`；rescan 需要回读、反量化并重算历史 KV。
-
-8K 闭环 serving：8192+256、W8A8 + INT8 KV、保留预算 2,048 token、recent window 32。
-
-| 并发 | 关驱逐：KV 利用率 / 并行 seq / 输出 tok/s / TTFT p99 | 开驱逐：同上 |
-|--:|--|--|
-| 8 | 0.97 / 8 / 169.1 / 6.23 s | 0.33 / 8 / 214.5 / 6.00 s |
-| 20 | 0.97 / 8 / 161.8 / 27.28 s | 0.68 / 20 / 252.9 / 15.57 s |
-
-驱逐将单序列常驻块从 528 降至 129；并发 20 时吞吐 +56%、TTFT p99 −43%。继续加压后的容量
-边界如下（该轮 KV 池为 4,182 块）：
-
-| 并发 | KV 利用率峰值 | 最大同时执行序列 | 输出吞吐 |
-|---:|---:|---:|---:|
-| 24 | 83.2% | 24 | 248.3 tok/s |
-| 28 | 95.6% | 28 | 249.4 tok/s |
-| 32 | 98.7% | **29** | 235.3 tok/s |
-| 36 | 98.7% | **29** | 237.0 tok/s |
-
-实测同时执行上限为 29；56% 是并发 20 下的同点吞吐收益。
-
-有损质量评测：GSM8K 全量、W8A8 + INT8 KV、eager、seed 0，保留约 20%（预算 256 token、
-窗口 8）。
-
-| 档 | exact match | 累计逐出块 | 累计回收块 | 撞 `max_tokens` 的题数 |
-|---|---:|---:|---:|---:|
-| 关驱逐 | 88.9% | — | — | 0 |
-| Oldest（滑动窗口） | 2.2% | 84,099 | 76,811 | 569 |
-| Score（融合打分） | 67.7% | 82,193 | 77,882 | 456 |
-
-Score 显著优于滑动窗口，但仍比不驱逐低 21.2 个百分点。GSM8K 上下文高度相关；该结果不能
-外推为 8K 长文档的质量损失。
+一次 8K request 的 preemption 会释放约 512 页，足以解除该单波 workload 的压力。要验证真实的
+Level 3 收益，需要持续到达/open-loop 压力或更长 decode；本轮也没有形成可报告的 long-context
+quality-loss 样本。旧的固定预算驱逐、Oldest 对照与“并发 29 / +56%”结果属于已移除实现，不能用于
+描述当前生产行为。
 
 完整的实测口径、结论边界与算子归因见 [优化报告](docs/optimization-report.md)。

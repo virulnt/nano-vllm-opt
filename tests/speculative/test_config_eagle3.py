@@ -64,7 +64,7 @@ def test_eagle3_checkpoint_matching_shape_accepted(tmp_path):
             speculative_method="eagle3",
             eagle3_model=str(tmp_path),
             kvcache_dtype=kvcache_dtype,
-            kv_eviction_budget_tokens=2048,
+            kv_eviction_min_retained_tokens=2048,
         )
         assert combined.speculative
         assert combined.tensor_parallel_size == 1

@@ -13,8 +13,9 @@ from myvllm.engine.sequence import Sequence
 from myvllm.sampling_params import SamplingParams
 from tests.benchmarks.bench_prefix_cache import (
     cell_is_valid,
-    compare_policies,
     classify_comparison,
+    compare_policies,
+    format_table,
     hit_capture,
     pairing_mismatch,
     prefill_accounting,
@@ -126,7 +127,7 @@ def test_hit_capture_splits_lost_reuse_from_impossible_hits():
     stats = hit_capture([0, 32, 16], [0, 48, 16])
     assert stats["prefix_hit_tokens"] == 48
     assert stats["oracle_reuse_tokens"] == 64
-    assert stats["hit_capture_ratio"] == pytest.approx(48 / 64)
+    assert stats["reuse_capture_ratio"] == pytest.approx(48 / 64)
     assert stats["lost_reuse_tokens"] == 16
     assert stats["hits_above_oracle_tokens"] == 0
     # 实际命中超过无限大 cache 的上界 = oracle 与引擎语义脱节，必须被点名
@@ -168,7 +169,7 @@ def _row(policy, pressure, lost, ttft, workload="scan", **overrides):
         "pressure": pressure,
         "num_requests_submitted": 100,
         "preemptions": 0,
-        "hit_capture_ratio": (_ORACLE_TOKENS - lost) / _ORACLE_TOKENS,
+        "reuse_capture_ratio": (_ORACLE_TOKENS - lost) / _ORACLE_TOKENS,
         "lost_reuse_tokens": lost,
         "ttft_p50_s": ttft,
         "trace_fingerprint": f"fp-{workload}-{pressure}",
@@ -244,7 +245,7 @@ def _group_order(requests):
 
 
 def test_topology_seed_is_reproducible_and_defaults_to_the_periodic_order():
-    kw = dict(target_working_set_blocks=800, seed=0)
+    kw = {"target_working_set_blocks": 800, "seed": 0}
     assert trace_fingerprint(build_trace(_spec("scan"), topology_seed=7, **kw)) == trace_fingerprint(
         build_trace(_spec("scan"), topology_seed=7, **kw)
     )
@@ -364,32 +365,38 @@ def test_trace_fingerprint_changes_with_content_and_arrivals():
 
 
 def test_prefill_accounting_closes_when_hits_match_the_oracle():
-    """无抢占且命中打满 oracle 时，实测 prefill 恰好等于理想值，残差为零。"""
+    """prefill 摘要只保留主指标和验证恒等式所需字段。"""
     stats = prefill_accounting(
         total_prompt_tokens=10_000,
         measured_prefill_tokens=6_000,
         prefix_hit_tokens=4_000,
-        oracle_reuse_tokens=4_000,
         num_requests=100,
     )
-    assert stats["ideal_prefill_tokens"] == 6_000
-    assert stats["prefill_residual_tokens"] == 0
-    assert stats["excess_prefill_tokens"] == 0
-    assert stats["prefill_tokens_per_request"] == 60
+    assert stats == {
+        "total_prompt_tokens": 10_000,
+        "measured_prefill_tokens": 6_000,
+        "prefill_tokens_per_request": 60,
+        "prefill_residual_tokens": 0,
+    }
 
 
-def test_lost_reuse_shows_up_as_measured_excess_prefill():
-    """因果链的后半段：丢掉的复用必须以实测 prefill 的形式出现，不是推出来的。"""
-    stats = prefill_accounting(
-        total_prompt_tokens=10_000,
-        measured_prefill_tokens=7_500,
-        prefix_hit_tokens=2_500,
-        oracle_reuse_tokens=4_000,
-        num_requests=100,
+def test_main_table_contains_only_decision_metrics_and_validity():
+    row = _row(
+        "arc",
+        2.0,
+        400,
+        0.25,
+        actual_pressure=2.0,
+        prefill_tokens_per_request=81.5,
+        mean_ttft_s=0.31,
+        prefill_residual_tokens=0,
     )
-    assert stats["prefill_residual_tokens"] == 0
-    assert stats["excess_prefill_tokens"] == 1_500  # == lost_reuse_tokens
-    assert stats["ideal_prefill_tokens"] == 6_000
+    lines = format_table([row]).splitlines()
+    assert lines[1] == (
+        "| workload | pressure | policy | 有效 | 复用捕获率 | "
+        "实测 prefill tok/req | TTFT mean(ms) | TTFT p50(ms) |"
+    )
+    assert lines[3] == "| scan | 2.0 | `arc` | 是 | 90.0% | 81.5 | 310.0 | 250.0 |"
 
 
 def test_a_broken_prefill_identity_discards_the_cell():
@@ -409,7 +416,7 @@ def test_classification_reports_a_win_when_nothing_regresses():
         _row("arc", 4.0, 1000, 0.30),
     ]
     comparison = compare_policies(rows, baseline="lru", candidate="arc")
-    assert [c["lost_token_reduction"] for c in comparison] == [pytest.approx(0.2), pytest.approx(0.5)]
+    assert [c["capture_delta"] for c in comparison] == [pytest.approx(0.05), pytest.approx(0.25)]
     verdict = classify_comparison(comparison)
     assert verdict["verdict"] == "robust_win"
     assert verdict["cells"] == 2

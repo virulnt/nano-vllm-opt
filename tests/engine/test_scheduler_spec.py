@@ -36,7 +36,7 @@ def make_sched(
         num_speculative_tokens=k,
         ngram_max=3,
         ngram_min=2,
-        kv_eviction_budget_tokens=block_size * 4 if eviction else None,
+        kv_eviction_min_retained_tokens=block_size * 4 if eviction else None,
     )
     return Scheduler(cfg)
 

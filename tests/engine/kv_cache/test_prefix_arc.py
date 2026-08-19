@@ -417,6 +417,51 @@ def test_allocate_passes_each_new_blocks_content_hash_to_the_policy():
     )
 
 
+def test_same_batch_duplicate_prefixes_merge_to_one_canonical_block_chain():
+    """同批请求在发布前都会 miss；发布后必须合并，不能让同 hash 占多份 ARC 容量。"""
+    bm = BlockManager(6, BS, "arc")
+    tokens = list(range(2 * BS))
+    first = _seq(tokens, access_time=10.0)
+    second = _seq(tokens, access_time=10.0)
+
+    for seq in (first, second):
+        assert bm.can_allocate(seq) == 0
+        bm.allocate(seq, 0)
+        seq.num_scheduled_tokens = seq.num_tokens
+    bm.hash_blocks(first)
+    bm.hash_blocks(second)
+
+    assert second.block_table == first.block_table
+    assert all(bm.blocks[block_id].ref_count == 2 for block_id in first.block_table)
+    assert len(bm.used_block_ids) == 2
+
+    bm.deallocate(first)
+    bm.deallocate(second)
+    cached_hashes = [block.hash for block in bm.blocks if block.hash != -1]
+    assert len(cached_hashes) == len(set(cached_hashes)) == 2
+    stats = bm.free_block_ids.stats()
+    assert stats["t1_size"] == 2 and stats["t2_size"] == 0, "同批合并不是 prefix hit"
+    assert stats["ghost_overlap"] == 0
+
+
+def test_stale_heap_entry_with_the_same_timestamp_cannot_replace_new_content():
+    """stale 校验必须比较完整抓拍，不能只凭可能相同的 access timestamp。"""
+    queue, blocks = _queue(1)
+    (block_id,) = _fill(queue, blocks, [101], start=1.0)
+    _promote(queue, block_id)
+    _promote(queue, block_id)  # T2 heap 留下同时间戳的 stale 101
+
+    victim = queue.pop_victim(-1)
+    blocks[victim].hash = 202
+    blocks[victim].last_accessed = 1.0
+    queue.append(victim)
+    _promote(queue, victim)  # 新内容 202 也以同一个时间戳进入 T2
+
+    queue.pop_victim(-1)
+    assert 202 in queue._b2
+    assert 101 not in queue._b2
+
+
 def test_can_allocate_has_no_side_effect_on_the_policy():
     """D1 关闭：容量预检查不再学习，重试因此天然幂等。
 

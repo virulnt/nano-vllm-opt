@@ -1,7 +1,4 @@
-"""执行块级 PagedEviction 的触发、候选选择与回收。
-
-候选始终是整块，最近窗口和未封闭尾块受保护；共享块统一由 ``BlockManager.evict`` 按解引用语义处理。
-"""
+"""在严重 KV pressure 下按全局 V/K importance 回收一个 active page。"""
 
 from dataclasses import dataclass
 
@@ -13,99 +10,86 @@ from myvllm.engine.sequence import Sequence
 
 @dataclass
 class EvictionStats:
-    """收益必须分列：解引用只削减注意力读带宽，引用归零才回收显存。"""
+    """三级 KV 风险链中可解释、可用于 serving 对照的累计统计。"""
 
-    evicted_blocks: int = 0  # 从块表移除的块数（带宽削减口径）
-    freed_blocks: int = 0  # 引用归零真实回收的块数（显存回收口径）
-    prefill_evictions: int = 0  # 预填充收口触发次数
-    decode_evictions: int = 0  # 解码期新块封闭触发次数
+    evicted_blocks: int = 0
+    freed_blocks: int = 0
+    critical_entries: int = 0
+    critical_steps: int = 0
+    lossy_reclaim_attempts: int = 0
+    lossy_reclaim_successes: int = 0
+    preemptions: int = 0
+    recomputed_prefill_tokens: int = 0
+    preemptions_avoided: int = 0
+    max_kv_utilization: float = 0.0
 
 
 class PagedEvictionRunner:
-    """每序列绝对保留 token 预算下的两阶段整页驱逐。
+    """从全部 active sequences 中按最低 page-mean score 回收一个独占页。
 
-    阶段一（预填充收口）：序列转入解码的时刻一次性驱逐至预算以内；
-    阶段二（解码期）：保留长度整除块大小（新块封闭）且超预算时驱逐一块。
-    最近 recent_window 个已封闭块与未封闭尾块不进入候选；共享块由
-    BlockManager.evict 统一按解引用语义处理。
+    runner 只实现如何回收，不判断何时进入 CRITICAL。候选必须是已封闭、位于
+    recent window 之前、驱逐后仍不低于 retention floor 且 ``ref_count == 1``
+    的物理页。因此一次成功调用必然真实释放一个 block。
     """
 
     def __init__(
         self,
         block_manager: BlockManager,
         block_size: int,
-        budget_tokens: int,
+        min_retained_tokens: int,
         recent_window: int,
         score_provider,
-        strategy: str = "score",
+        stats: EvictionStats | None = None,
     ):
-        assert budget_tokens % block_size == 0
-        budget_blocks = budget_tokens // block_size
-        assert budget_blocks >= recent_window + 1
-        # score：V/K page mean 最低者被逐；oldest：滑动窗口对照基线。
-        assert strategy in ("score", "oldest")
+        assert min_retained_tokens >= block_size
+        assert min_retained_tokens % block_size == 0
+        assert recent_window >= 0
         self.block_manager = block_manager
         self.block_size = block_size
-        self.budget_blocks = budget_blocks
+        self.min_retained_tokens = min_retained_tokens
         self.recent_window = recent_window
-        # () -> float32[num_blocks, block_size, kv_heads]（engine 侧绑定 rank0 runner）
+        # () -> float32[num_blocks, block_size, kv_heads]（绑定 rank0 runner）
         self.score_provider = score_provider
-        self.strategy = strategy
-        self.stats = EvictionStats()
+        self.stats = stats if stats is not None else EvictionStats()
 
     def candidates(self, seq: Sequence) -> list[int]:
-        """可驱逐的块表下标（升序）。保护项不进入候选。"""
+        """返回当前序列满足无共享、closure、recent 与 retention 契约的块表下标。"""
+        if seq.retained_tokens - self.block_size < self.min_retained_tokens:
+            return []
         num_blocks = len(seq.block_table)
         tail_open = seq.retained_tokens % self.block_size != 0
-        protected_suffix = self.recent_window + (1 if tail_open else 0)
-        end = num_blocks - protected_suffix
-        return list(range(max(0, end)))
+        num_closed = num_blocks - (1 if tail_open else 0)
+        end = max(0, num_closed - self.recent_window)
+        return [
+            index
+            for index in range(end)
+            if self.block_manager.blocks[seq.block_table[index]].ref_count == 1
+        ]
 
-    def step(self, seqs: list[Sequence]) -> None:
+    def reclaim_one_page(self, seqs: list[Sequence]) -> int:
+        """全局选择一个 eligible page，返回真实释放的 physical block 数。"""
+        self.stats.lossy_reclaim_attempts += 1
+        entries: list[tuple[Sequence, int, int]] = []
         for seq in seqs:
             if seq.is_finished or not seq.block_table:
                 continue
-            if seq.num_completion_tokens == 0:
-                continue  # chunked prefill 中间分片，尚未转入解码
-            excess = len(seq.block_table) - self.budget_blocks
-            if excess <= 0:
-                continue
-            # 两个触发时机都驱逐到预算以内：稳态下解码期每次封闭恰好超出
-            # 一块（与论文单页驱逐一致）；抢占后重预填充等罕见路径下 excess
-            # 可能大于 1，一次收敛避免慢速逼近预算。
-            if seq.num_completion_tokens == 1:
-                self._evict(seq, excess, "prefill")  # 预填充收口
-            elif seq.retained_tokens % self.block_size == 0:
-                self._evict(seq, excess, "decode")  # 新块封闭
+            entries.extend((seq, index, seq.block_table[index]) for index in self.candidates(seq))
+        if not entries:
+            return 0
 
-    def _evict(self, seq: Sequence, excess: int, phase: str) -> None:
-        if excess <= 0:
-            return
-        candidate_indices = self.candidates(seq)
-        if self.strategy == "oldest":
-            victims = candidate_indices[:excess]
-        else:
-            victims = self._lowest_score(seq, candidate_indices, excess)
-        if not victims:
-            return
-        freed = self.block_manager.evict(seq, victims)
-        self.stats.evicted_blocks += len(victims)
-        self.stats.freed_blocks += freed
-        if phase == "prefill":
-            self.stats.prefill_evictions += 1
-        else:
-            self.stats.decode_evictions += 1
-
-    def _lowest_score(self, seq: Sequence, candidate_indices: list[int], count: int) -> list[int]:
-        if not candidate_indices:
-            return []
-        count = min(count, len(candidate_indices))
         scores = self.score_provider()
+        if scores is None:
+            raise RuntimeError("active KV eviction 已启用，但 rank0 KV score tensor 尚未分配")
         block_ids = torch.tensor(
-            [seq.block_table[i] for i in candidate_indices],
+            [block_id for _, _, block_id in entries],
             dtype=torch.int64,
             device=scores.device,
         )
-        block_scores = scores[block_ids].mean(dim=(1, 2))
-        order = block_scores.argsort()[:count].cpu().tolist()
-        return [candidate_indices[i] for i in order]
+        page_scores = scores[block_ids].reshape(len(entries), -1).mean(dim=1)
+        victim_seq, victim_index, _ = entries[int(page_scores.argmin().item())]
+        freed = self.block_manager.evict(victim_seq, [victim_index])
+        assert freed == 1, "ref_count == 1 的 active victim 必须真实释放一个 physical block"
+        self.stats.evicted_blocks += 1
+        self.stats.freed_blocks += freed
+        self.stats.lossy_reclaim_successes += 1
+        return freed

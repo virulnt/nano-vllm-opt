@@ -84,6 +84,39 @@ def steady_records(records: Sequence[Mapping[str, Any]], *, warmup_requests: int
     return ordered[warmup_requests:]
 
 
+def steady_window(records: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+    """返回稳态请求窗口的起止、时长与输出 token 数。
+
+    窗口从裁掉爬坡后首条请求的**计划到达**开始，到该集合最后一条请求完成为止；
+    这样请求 goodput 与稳态输出吞吐共享同一分母，也不会把开环收尾阶段悄悄从分母抹掉。
+    缺完成时刻时不猜测时长，调用方保留缺失而非回退到整段墙钟。
+    """
+    if not records:
+        return {"steady_start_s": None, "steady_end_s": None, "steady_duration_s": None, "steady_output_tokens": 0.0}
+    start = records[0].get("arrival_offset_s")
+    if not isinstance(start, (int, float)) or isinstance(start, bool):
+        return {"steady_start_s": None, "steady_end_s": None, "steady_duration_s": None, "steady_output_tokens": 0.0}
+    ends = [
+        record["end_offset_s"]
+        for record in records
+        if isinstance(record.get("end_offset_s"), (int, float)) and not isinstance(record.get("end_offset_s"), bool)
+    ]
+    end = max(ends) if ends else None
+    duration = end - start if end is not None and end > start else None
+    output_tokens = sum(
+        record.get("num_output_tokens", 0)
+        for record in records
+        if isinstance(record.get("num_output_tokens"), (int, float))
+        and not isinstance(record.get("num_output_tokens"), bool)
+    )
+    return {
+        "steady_start_s": float(start),
+        "steady_end_s": float(end) if end is not None else None,
+        "steady_duration_s": duration,
+        "steady_output_tokens": float(output_tokens),
+    }
+
+
 def ttft_trend_ratio(records: Sequence[Mapping[str, Any]]) -> float | None:
     """稳态窗口内后半段与前半段的 TTFT 中位数之比，用来判断队列是否在增长。
 
@@ -124,7 +157,7 @@ def slo_attainment(records: Sequence[Mapping[str, Any]], *, ttft_ms: float, tpot
             continue
         if ttft * 1000.0 > ttft_ms:
             continue
-        # 单 token 输出没有 ITL，此时只受 TTFT 约束——补一个虚构的 TPOT 会凭空
+        # 单 token 输出没有 TPOT，此时只受 TTFT 约束——补一个虚构的 TPOT 会凭空
         # 制造达成或未达成。
         if isinstance(tpot, (int, float)) and not isinstance(tpot, bool) and tpot * 1000.0 > tpot_ms:
             continue
@@ -162,7 +195,7 @@ def load_is_valid(row: Mapping[str, Any]) -> tuple[bool, str | None]:
     return True, None
 
 
-def goodput_capacity(rows: Sequence[Mapping[str, Any]], *, attainment_target: float) -> dict[str, Any]:
+def sustainable_rate_interval(rows: Sequence[Mapping[str, Any]], *, attainment_target: float) -> dict[str, Any]:
     """返回达成率仍不低于目标的最高有效到达率，及其上最低的失败到达率。
 
     只报最高通过速率会把扫描粒度混进结论，理由与闭环入口的 SLO 边界区间相同：
@@ -176,26 +209,27 @@ def goodput_capacity(rows: Sequence[Mapping[str, Any]], *, attainment_target: fl
             continue
         (passing if attainment >= attainment_target else failing).append(float(row["offered_rate_req_s"]))
     if not passing:
-        return {"goodput_req_s": None, "first_failing_req_s": min(failing) if failing else None}
+        return {"sustainable_rate_req_s": None, "first_failing_rate_req_s": min(failing) if failing else None}
     ceiling = max(passing)
     above = [rate for rate in failing if rate > ceiling]
-    return {"goodput_req_s": ceiling, "first_failing_req_s": min(above) if above else None}
+    return {"sustainable_rate_req_s": ceiling, "first_failing_rate_req_s": min(above) if above else None}
 
 
 def format_goodput_table(rows: Sequence[Mapping[str, Any]], *, ttft_ms: float, tpot_ms: float) -> str:
     """渲染开环表；失效格保留原因，不留空也不静默剔除。"""
     lines = [
-        "\n## Open-loop goodput",
+        "\n## Open-loop per-rate SLO measurements",
         (
             "| 到达率 req/s | 状态 | 有效 | 完成 req/s(诊断) | TTFT 趋势 | 稳态样本 | SLO 达成率 | "
-            "TTFT p50 ms | TTFT p99 ms | ITL p50 ms | ITL p99 ms | 输出 tok/s | "
+            "请求 goodput req/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | TPOT p99 ms | "
+            "稳态输出 tok/s | 整段输出 tok/s | "
             "最大入场延迟 ms | 单步最长 ms | preemptions | 瓶颈 |"
         ),
-        "|---:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|",
+        "|---:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|",
     ]
     for row in rows:
         if row.get("status") != "ok":
-            lines.append(f"| {row.get('offered_rate_req_s')} | `{row.get('status')}` " + "| — " * 14 + "|")
+            lines.append(f"| {row.get('offered_rate_req_s')} | `{row.get('status')}` " + "| — " * 17 + "|")
             continue
         valid, reason = load_is_valid(row)
         lines.append(
@@ -205,10 +239,12 @@ def format_goodput_table(rows: Sequence[Mapping[str, Any]], *, ttft_ms: float, t
             f"| {_cell(row.get('ttft_trend_ratio'), '{:.2f}')} "
             f"| {_cell(row.get('num_requests'), '{:.0f}')} "
             f"| {_cell(row.get('attainment'), '{:.1%}')} "
+            f"| {_cell(row.get('request_goodput_req_s'), '{:.2f}')} "
             f"| {_cell(row.get('ttft_p50_s'), '{:.1f}', 1000)} "
             f"| {_cell(row.get('ttft_p99_s'), '{:.1f}', 1000)} "
             f"| {_cell(row.get('tpot_p50_s'), '{:.1f}', 1000)} "
             f"| {_cell(row.get('tpot_p99_s'), '{:.1f}', 1000)} "
+            f"| {_cell(row.get('steady_output_tok_s'), '{:.1f}')} "
             f"| {_cell(row.get('output_tok_s'), '{:.1f}')} "
             f"| {_cell(row.get('max_admission_delay_s'), '{:.1f}', 1000)} "
             f"| {_cell(row.get('max_step_s'), '{:.1f}', 1000)} "
@@ -216,10 +252,10 @@ def format_goodput_table(rows: Sequence[Mapping[str, Any]], *, ttft_ms: float, t
             f"| {classify_bottleneck(row)} |"
         )
     lines.append(
-        f"\nSLO：逐请求 TTFT ≤ {ttft_ms:g} ms 且平均 ITL ≤ {tpot_ms:g} ms。分位数来自裁掉爬坡窗口后的稳态逐请求样本。"
+        f"\nSLO：逐请求 TTFT ≤ {ttft_ms:g} ms 且平均 TPOT ≤ {tpot_ms:g} ms。分位数来自裁掉爬坡窗口后的稳态逐请求样本。"
     )
     lines.append(
-        f"「有效」为否的格不参与 goodput 判定：`driver_cannot_keep_up` 表示最大入场延迟"
+        f"「有效」为否的格不参与 sustainable offered-rate 判定：`driver_cannot_keep_up` 表示最大入场延迟"
         f"超过单步最长墙钟的 {_MAX_ADMISSION_DELAY_STEPS:g} 倍（等一个 step 边界是迭代级"
         f"调度的固有行为、已计入 TTFT，不算失效）；`queue_unbounded` 表示稳态窗口后半段的 TTFT 中位数"
         f"超过前半段的 {_MAX_TTFT_TREND_RATIO:g} 倍（队列在增长，系统吃不下该到达率）。"
@@ -228,8 +264,8 @@ def format_goodput_table(rows: Sequence[Mapping[str, Any]], *, ttft_ms: float, t
 
 
 def format_goodput_summary(rows: Sequence[Mapping[str, Any]], *, attainment_target: float) -> str:
-    capacity = goodput_capacity(rows, attainment_target=attainment_target)
-    ceiling, failing = capacity["goodput_req_s"], capacity["first_failing_req_s"]
+    interval = sustainable_rate_interval(rows, attainment_target=attainment_target)
+    ceiling, failing = interval["sustainable_rate_req_s"], interval["first_failing_rate_req_s"]
     if ceiling is None:
         boundary = f"无（最低失败到达率 {failing}）" if failing is not None else "无有效格"
     elif failing is None:
@@ -237,8 +273,8 @@ def format_goodput_summary(rows: Sequence[Mapping[str, Any]], *, attainment_targ
     else:
         boundary = f"{ceiling:g}..<{failing:g}"
     lines = [
-        f"\n**Goodput（达成率 ≥ {attainment_target:.0%}）：{boundary} req/s**",
-        "边界写成区间时表示真实容量落在该区间内、扫描未测穿；跨配置比较必须比区间。",
+        f"\n**SLO sustainable offered-rate（达成率 ≥ {attainment_target:.0%}）：{boundary} req/s**",
+        "边界写成区间时表示真实可持续到达率落在该区间内、扫描未测穿；跨配置比较必须比区间。",
     ]
     # 被判废的格必须在结论旁点名。否则「未测到失败格」会读成「扫到顶都没压垮」，
     # 而真实情况可能是更高的那几格根本没施加成设定负载。
@@ -361,6 +397,7 @@ def op_goodput_cell(req) -> dict:
 
     records = run.request_records()
     steady = steady_records(records, warmup_requests=warmup_requests)
+    window = steady_window(steady)
     ttfts = [r["ttft_s"] for r in steady if isinstance(r.get("ttft_s"), (int, float))]
     tpots = [r["tpot_mean_s"] for r in steady if isinstance(r.get("tpot_mean_s"), (int, float))]
     output_tokens_total = sum(r.get("num_output_tokens", 0) for r in records)
@@ -384,7 +421,15 @@ def op_goodput_cell(req) -> dict:
         "request_records": records,
     }
     cell["ttft_trend_ratio"] = ttft_trend_ratio(steady)
+    cell.update(window)
     cell.update(slo_attainment(steady, ttft_ms=float(cfg["slo_ttft_ms"]), tpot_ms=float(cfg["slo_tpot_ms"])))
+    steady_duration = cell["steady_duration_s"]
+    if isinstance(steady_duration, (int, float)) and steady_duration > 0:
+        cell["request_goodput_req_s"] = cell["num_ok"] / steady_duration
+        cell["steady_output_tok_s"] = cell["steady_output_tokens"] / steady_duration
+    else:
+        cell["request_goodput_req_s"] = None
+        cell["steady_output_tok_s"] = None
     cell.update(
         _utilization_fields(cell, kv_blocks=kv_blocks, max_num_batched_tokens=llm.config.max_num_batched_tokens)
     )
@@ -439,7 +484,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     parser.add_argument("--enforce-eager", default="1")
-    parser.add_argument("--kv-eviction-budget-tokens", type=int, default=None)
+    parser.add_argument("--kv-eviction-min-retained-tokens", type=int, default=None)
     parser.add_argument("--kv-eviction-strategy", default="score")
     parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
     parser.add_argument("--slo-ttft-ms", type=float, default=_DEFAULT_SLO_TTFT_MS)
@@ -463,7 +508,7 @@ def _stage_from_args(args: argparse.Namespace) -> StageSpec:
         kvcache_dtype=args.kvcache_dtype,
         attention_backend=args.attention_backend,
         operator_backend=args.operator_backend,
-        kv_eviction_budget_tokens=args.kv_eviction_budget_tokens,
+        kv_eviction_min_retained_tokens=args.kv_eviction_min_retained_tokens,
         kv_eviction_strategy=args.kv_eviction_strategy,
         kv_eviction_recent_window=args.kv_eviction_recent_window,
     )

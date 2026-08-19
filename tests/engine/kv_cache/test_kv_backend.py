@@ -961,6 +961,68 @@ def test_quantized_mixed_prefill_splits_fresh_from_cache_backed(monkeypatch):
     assert torch.equal(out[2:], torch.full_like(out[2:], 2))
 
 
+def test_quantized_mixed_prefill_routes_decode_rows_to_decode_kernel(monkeypatch):
+    """带 context_lens 的组是混批里的 decode 行，必须走 decode kernel 而不是 paged prefill。"""
+    storage = _int8_storage(torch.float16, heads=2, head_dim=64)
+    groups = (
+        PrefillGroup(
+            0,
+            2,
+            torch.tensor([0, 1, 2], dtype=torch.int32),
+            torch.tensor([0, 4, 9], dtype=torch.int32),
+            1,
+            5,
+            torch.tensor([[0], [1]], dtype=torch.int32),
+            context_lens=torch.tensor([4, 5], dtype=torch.int32),
+        ),
+        PrefillGroup(
+            2,
+            5,
+            torch.tensor([0, 3], dtype=torch.int32),
+            torch.tensor([0, 6], dtype=torch.int32),
+            3,
+            6,
+            torch.tensor([[2]], dtype=torch.int32),
+        ),
+    )
+    metadata = SimpleNamespace(
+        slot_mapping=torch.arange(5, dtype=torch.int32),
+        prefill_groups=groups,
+    )
+    q = torch.randn(5, 2, 64, dtype=torch.float16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    calls = []
+
+    monkeypatch.setattr(
+        kv_backend,
+        "quantize_and_scatter_per_token_head",
+        lambda *args, **kwargs: calls.append(("store", args[0].shape[0])),
+    )
+    monkeypatch.setattr(
+        kv_backend,
+        "paged_decode_quantized",
+        lambda query, *args, **kwargs: (
+            calls.append(("decode", query.shape[0])),
+            torch.full_like(query, 1),
+        )[1],
+    )
+    monkeypatch.setattr(
+        kv_backend,
+        "paged_prefill_quantized_triton",
+        lambda query, *args, **kwargs: (
+            calls.append(("paged", query.shape[0])),
+            torch.full_like(query, 2),
+        )[1],
+    )
+
+    out = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD).prefill(q, k, v, storage, metadata, 0.125)
+
+    assert calls == [("store", 5), ("decode", 2), ("paged", 3)]
+    assert torch.equal(out[:2], torch.ones_like(out[:2]))
+    assert torch.equal(out[2:], torch.full_like(out[2:], 2))
+
+
 def test_quantized_mixed_prefill_rejects_incomplete_groups(monkeypatch):
     storage = _int8_storage(torch.float16, heads=2, head_dim=64)
     metadata = SimpleNamespace(

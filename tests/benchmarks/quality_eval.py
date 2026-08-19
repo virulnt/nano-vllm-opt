@@ -471,23 +471,26 @@ def op_quality_eval(req) -> dict:
             "records": records,
         }
 
-    # 能否触发只认实测计数：预算大于最长序列时驱逐一次都不发生，而那种「与关驱逐
-    # 逐题相同」是没运行，不是没代价——父进程据此判废，不让它冒充无损结论。
-    budget = llm.config.kv_eviction_budget_tokens
-    if budget is None:
-        result["eviction"] = {"status": "off", "budget_tokens": None}
+    # 能否触发只认实测计数：没有形成 CRITICAL pressure 的质量结果不能冒充
+    # active eviction 的有损质量结论。
+    min_retained_tokens = llm.config.kv_eviction_min_retained_tokens
+    if min_retained_tokens is None:
+        result["eviction"] = {"status": "off", "min_retained_tokens": None}
     else:
         stats = llm.eviction.stats
         result["eviction"] = {
             "status": "triggered" if stats.evicted_blocks > 0 else "no-op:no_evictions_observed",
-            "budget_tokens": budget,
+            "min_retained_tokens": min_retained_tokens,
             "strategy": llm.config.kv_eviction_strategy,
             "recent_window": llm.config.kv_eviction_recent_window,
             "block_size": llm.config.kvcache_block_size,
             "evicted_blocks": stats.evicted_blocks,
             "freed_blocks": stats.freed_blocks,
-            "prefill_evictions": stats.prefill_evictions,
-            "decode_evictions": stats.decode_evictions,
+            "critical_entries": stats.critical_entries,
+            "lossy_reclaim_attempts": stats.lossy_reclaim_attempts,
+            "lossy_reclaim_successes": stats.lossy_reclaim_successes,
+            "preemptions": stats.preemptions,
+            "recomputed_prefill_tokens": stats.recomputed_prefill_tokens,
             "max_sequence_tokens_observed": max_sequence_tokens(result),
         }
 
@@ -536,12 +539,12 @@ def _parser() -> argparse.ArgumentParser:
         help="0=CUDA Graph decode（本机 12GB、并发 8 的 FP16/W8A8 默认）；1=eager 排障档",
     )
     parser.add_argument(
-        "--kv-eviction-budget-tokens",
+        "--kv-eviction-min-retained-tokens",
         type=int,
         default=None,
-        help="每序列绝对保留 token 预算；缺省不开驱逐。开启后若整批没触发任何驱逐则判废",
+        help="active eviction 不可突破的 context retention floor；缺省关闭",
     )
-    parser.add_argument("--kv-eviction-strategy", default="score", choices=("score", "oldest"))
+    parser.add_argument("--kv-eviction-strategy", default="score", choices=("score",))
     parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--json", default=None)
@@ -571,7 +574,7 @@ def format_report(cell: Mapping[str, Any]) -> str:
     ev = cell.get("eviction")
     if ev and ev.get("status") != "off":
         lines.append(
-            f"驱逐 {ev['status']}：预算 {ev['budget_tokens']} token／{ev['strategy']}／"
+            f"驱逐 {ev['status']}：retention floor {ev['min_retained_tokens']} token／{ev['strategy']}／"
             f"窗口 {ev['recent_window']}，实测最长序列 {ev['max_sequence_tokens_observed']} token，"
             f"逐出 {ev['evicted_blocks']} 块（回收 {ev['freed_blocks']}）"
         )
@@ -593,8 +596,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     engine_kwargs: dict[str, Any] = {}
     if args.attention_backend != "triton":
         engine_kwargs["attention_backend"] = args.attention_backend
-    if args.kv_eviction_budget_tokens is not None:
-        engine_kwargs["kv_eviction_budget_tokens"] = args.kv_eviction_budget_tokens
+    if args.kv_eviction_min_retained_tokens is not None:
+        engine_kwargs["kv_eviction_min_retained_tokens"] = args.kv_eviction_min_retained_tokens
         engine_kwargs["kv_eviction_strategy"] = args.kv_eviction_strategy
         engine_kwargs["kv_eviction_recent_window"] = args.kv_eviction_recent_window
 
@@ -688,7 +691,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             "ceval_dataset_id": CEVAL_DATASET_ID if "ceval" in tasks else None,
             "ceval_dataset_revision": CEVAL_DATASET_REVISION if "ceval" in tasks else None,
-            "kv_eviction_budget_tokens": args.kv_eviction_budget_tokens,
+            "kv_eviction_min_retained_tokens": args.kv_eviction_min_retained_tokens,
             "kv_eviction_strategy": args.kv_eviction_strategy,
             "kv_eviction_recent_window": args.kv_eviction_recent_window,
         }
@@ -706,9 +709,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     eviction = cell.get("eviction", {})
     if str(eviction.get("status", "off")).startswith("no-op"):
         raise SystemExit(
-            f"驱逐预算 {eviction['budget_tokens']} token 一次都没触发："
-            f"实测最长序列 {eviction['max_sequence_tokens_observed']} token 未超预算。"
-            "本次结果与关驱逐等价，不能作为驱逐的质量证据"
+            f"retention floor {eviction['min_retained_tokens']} token 下没有 active reclaim："
+            f"实测最长序列 {eviction['max_sequence_tokens_observed']} token。"
+            "本次 workload 未形成可归因的 CRITICAL pressure，不能作为驱逐质量证据"
         )
     return 0
 

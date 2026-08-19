@@ -325,7 +325,10 @@ class Score {
     using ScoreTensorLayout = Layout<Shape<Int<n_tiles>, _4>, Stride<_4, _1>>;
     using ScoreTensor = decltype(cute::make_tensor<ElementAccum>(ScoreTensorLayout{}));
 
-    __device__ Score(const Query<KernelTraits> &query, const Key<KernelTraits> &key) {
+    // K 的类型在此模板化：原精度 Key 与量化 KeyQuant 的 smem layout、swizzle 访问器完全一致，
+    // 只有填充 smem 的方式不同（cp.async 直搬 vs 反量化后写入），因此共用同一条 ldmatrix + MMA 路径。
+    template <typename KeyT>
+    __device__ Score(const Query<KernelTraits> &query, const KeyT &key) {
         score_ = cute::make_tensor<ElementAccum>(ScoreTensorLayout{});
 
         const int warp_idx = threadIdx.x / 32;
@@ -547,9 +550,10 @@ struct Output {
         smem_ = make_tensor(make_smem_ptr<Element>(smem), SmemLayout{});
     }
 
-    template <typename Tensor0>
+    // V 的类型模板化，理由同 Score 的 KeyT。
+    template <typename Tensor0, typename ValueT>
     __device__ void accum(const Softmax<KernelTraits>::RescaleTensor &rescale, Tensor0 const &score,
-                          const Value<KernelTraits> &value) {
+                          const ValueT &value) {
         for (int n = 0; n < n_tiles; n++) {
             float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
 

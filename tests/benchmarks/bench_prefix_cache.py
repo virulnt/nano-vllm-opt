@@ -8,14 +8,14 @@ prefix replacement——`preemptions` 显著非零的格一律判废，不得照
 配置直接缩小：必须先建引擎读回真实块数，再据此生成目标 pressure 的 trace。父进程为此
 先跑一次 capacity 探针。
 
-因果链最短的指标是 `lost_reuse_tokens`：
+主结果沿着一条最短的指标链报告：
 
-    EvictionPolicy → LostReuseTokens → 额外 prefill token → TTFT
+    EvictionPolicy → ReuseCapture → 实测 prefill tok/req → TTFT
 
 只报命中率无法区分「天生第一次出现、永远不可能命中」和「本可命中却被淘汰」，所以每格
 都带 `tests.benchmarks.prefix_trace.oracle_reuse_tokens` 的离线对照。
 
-性能表固定 `kv_eviction_budget_tokens=None` 且 `speculative=False`：active
+性能表固定 `kv_eviction_min_retained_tokens=None` 且 `speculative=False`：active
 eviction 有损且改变有效 context，会让 prefix miss 与 KV 删除无法归因；而前缀命中会
 禁用该序列的 EAGLE-3 投机（`scheduler.py`），命中率一变就会连带改变投机吞吐。
 
@@ -24,10 +24,9 @@ eviction 有损且改变有效 context，会让 prefix miss 与 KV 删除无法�
 policy 必须同进程**则是另一回事：`num_kvcache_blocks` 随实测显存漂移，分进程会让同一
 标称 pressure 的两档策略跑到不同的 trace 与不同的 oracle。详见 `op_prefix_cache_group`。
 
-`lost_reuse_tokens` 是 oracle 与命中量的差，属推导量；与它并列的
 `measured_prefill_tokens` 直接累计 `engine.step()` 返回的 prefill token，是实测量。
-无抢占时两者必须满足 `prefill_accounting` 的恒等式，对不上说明命中口径、chunked
-prefill 或抢占里有一处没被算进去。
+无抢占时它必须等于 prompt 总量减实际命中量；对不上说明命中口径、chunked prefill
+或抢占里有一处没被算进去。
 """
 
 from __future__ import annotations
@@ -102,7 +101,7 @@ def hit_capture(actual_hits: Sequence[int], oracle_hits: Sequence[int]) -> dict[
     return {
         "prefix_hit_tokens": total_actual,
         "oracle_reuse_tokens": total_oracle,
-        "hit_capture_ratio": (total_actual / total_oracle) if total_oracle else None,
+        "reuse_capture_ratio": (total_actual / total_oracle) if total_oracle else None,
         "lost_reuse_tokens": lost,
         "hits_above_oracle_tokens": sum(max(0, a - o) for a, o in zip(actual_hits, oracle_hits)),
     }
@@ -113,31 +112,23 @@ def prefill_accounting(
     total_prompt_tokens: int,
     measured_prefill_tokens: int,
     prefix_hit_tokens: int,
-    oracle_reuse_tokens: int,
     num_requests: int,
 ) -> dict[str, Any]:
-    """把实测 prefill 量与 oracle 推导量摆在一起，并给出两者的残差。
+    """汇总实测 prefill 主指标，并保留可证伪的记账恒等式。
 
-    因果链 ``EvictionPolicy → LostReuseTokens → 额外 prefill`` 的后半段此前是推的：
-    ``lost_reuse_tokens`` 由 oracle 减命中算出，没有任何一处真的数过引擎干了多少
-    prefill。这里补上实测量并留下两条可证伪的恒等式（均只在**无抢占**时成立）：
-
-    - ``measured == total_prompt - prefix_hit``；残差记进 ``prefill_residual_tokens``；
-    - ``measured - ideal == lost_reuse_tokens``，其中 ``ideal`` 是无限大 cache 下的
-      prefill 量。第二条是第一条的代数推论，不单独记。
+    无抢占时必须满足 ``measured == total_prompt - prefix_hit``；残差记进
+    ``prefill_residual_tokens``。oracle 只用于计算 reuse capture，不再重复派生
+    ideal/excess prefill 指标。
 
     抢占会让等式变成不等式（重跑的 prompt 被再算一遍），故残差只有在
     ``preemptions == 0`` 时才是缺陷信号；判断留给调用方，本函数只如实给数。
     """
-    ideal = total_prompt_tokens - oracle_reuse_tokens
     expected = total_prompt_tokens - prefix_hit_tokens
     return {
         "total_prompt_tokens": total_prompt_tokens,
         "measured_prefill_tokens": measured_prefill_tokens,
-        "ideal_prefill_tokens": ideal,
         "prefill_tokens_per_request": (measured_prefill_tokens / num_requests) if num_requests else None,
         "prefill_residual_tokens": measured_prefill_tokens - expected,
-        "excess_prefill_tokens": measured_prefill_tokens - ideal,
     }
 
 
@@ -241,29 +232,30 @@ def compare_policies(rows: Sequence[Mapping[str, Any]], *, baseline: str, candid
             "trace_fingerprint": b.get("trace_fingerprint"),
             "baseline_kv_blocks": b.get("kv_blocks"),
             "candidate_kv_blocks": c.get("kv_blocks"),
-            "baseline_capture": b.get("hit_capture_ratio"),
-            "candidate_capture": c.get("hit_capture_ratio"),
-            "baseline_lost_tokens": b.get("lost_reuse_tokens"),
-            "candidate_lost_tokens": c.get("lost_reuse_tokens"),
-            "baseline_prefill_tokens": b.get("measured_prefill_tokens"),
-            "candidate_prefill_tokens": c.get("measured_prefill_tokens"),
+            "baseline_capture": b.get("reuse_capture_ratio"),
+            "candidate_capture": c.get("reuse_capture_ratio"),
+            "baseline_prefill_per_request": b.get("prefill_tokens_per_request"),
+            "candidate_prefill_per_request": c.get("prefill_tokens_per_request"),
+            "baseline_mean_ttft_s": b.get("mean_ttft_s"),
+            "candidate_mean_ttft_s": c.get("mean_ttft_s"),
             "baseline_ttft_p50_s": b.get("ttft_p50_s"),
             "candidate_ttft_p50_s": c.get("ttft_p50_s"),
         }
-        lost_b, lost_c = entry["baseline_lost_tokens"], entry["candidate_lost_tokens"]
-        entry["lost_token_reduction"] = ((lost_b - lost_c) / lost_b) if lost_b else None
-        # 判定量是**捕获率差**（候选 − 基线，单位是可复用上界的百分点），不是上面的
-        # 相对降幅：后者在基线零损失时是 0/0，而「LRU 满分、候选让出一截」正是最需要
-        # 看清的一档。两者等价于同一个分子除以不同分母
-        # （capture_delta == (lost_b - lost_c) / oracle）。CPU 矩阵层早已改用它，
-        # 这里补齐 GPU 汇总层的口径（缺陷 D3）。
+        # 判定量是捕获率差（候选 − 基线，单位是可复用上界的百分点）。它在 LRU
+        # 满分、候选让出一截时仍有定义，不需要再派生 lost-token 相对降幅。
         cap_b, cap_c = entry["baseline_capture"], entry["candidate_capture"]
         entry["capture_delta"] = (
             cap_c - cap_b if isinstance(cap_b, (int, float)) and isinstance(cap_c, (int, float)) else None
         )
-        pf_b, pf_c = entry["baseline_prefill_tokens"], entry["candidate_prefill_tokens"]
-        entry["prefill_token_reduction"] = (
+        pf_b, pf_c = entry["baseline_prefill_per_request"], entry["candidate_prefill_per_request"]
+        entry["prefill_reduction"] = (
             (pf_b - pf_c) / pf_b if isinstance(pf_b, (int, float)) and isinstance(pf_c, (int, float)) and pf_b else None
+        )
+        mean_b, mean_c = entry["baseline_mean_ttft_s"], entry["candidate_mean_ttft_s"]
+        entry["mean_ttft_reduction"] = (
+            (mean_b - mean_c) / mean_b
+            if isinstance(mean_b, (int, float)) and isinstance(mean_c, (int, float)) and mean_b
+            else None
         )
         ttft_b, ttft_c = entry["baseline_ttft_p50_s"], entry["candidate_ttft_p50_s"]
         entry["ttft_p50_reduction"] = (
@@ -287,17 +279,16 @@ def classify_comparison(
     的形状。压成 pass/fail 只有两个出口：宣布失败并丢掉真实收益，或者挑格凑通过。
     四分类把区间原样报出来：
 
-    - ``robust_win``：有实质改善且无实质退化；
+    - ``robust_win``：多个有效格有实质改善且无实质退化；
+    - ``observed_win`` / ``observed_regression``：只有一个有效格，只报告该点方向；
     - ``tradeoff``：两者都有——这不是失败，是「需要 workload 验证后再开」的结论；
-    - ``regression``：只有退化；
+    - ``regression``：多个有效格只有退化；
     - ``no_effect``：全部落在 ``min_delta`` 以内。
 
     只统计 ``valid`` 的格；配对失效或单格判废的不参与，也不被悄悄当成中性。
 
-    判定量是 ``capture_delta``（捕获率差）而不是 ``lost_token_reduction``（相对降幅）：
-    相对降幅在基线零损失时无定义，用它驱动判定会把「LRU 满分、候选让出一截」这类退化
-    整格丢掉（缺陷 D3）。相对降幅保留为给人读的补充量，基线有损失的格才有值。
-    与 ``prefix_matrix.summarize`` 的口径对齐。
+    判定量是 ``capture_delta``（捕获率差）；它在基线零损失时仍有定义，不会把
+    「LRU 满分、候选让出一截」的退化吞掉。与 ``prefix_matrix.summarize`` 对齐。
     """
     cells = [c for c in comparison if c.get("valid") and c.get("capture_delta") is not None]
     if not cells:
@@ -308,12 +299,12 @@ def classify_comparison(
     if wins and losses:
         verdict = "tradeoff"
     elif wins:
-        verdict = "robust_win"
+        # 单格只能说明该格观察到改善，不能把一个 workload/压力点叫作 robust。
+        verdict = "robust_win" if len(cells) > 1 else "observed_win"
     elif losses:
-        verdict = "regression"
+        verdict = "regression" if len(cells) > 1 else "observed_regression"
     else:
         verdict = "no_effect"
-    reductions = [c["lost_token_reduction"] for c in cells if c.get("lost_token_reduction") is not None]
     return {
         "verdict": verdict,
         "cells": len(cells),
@@ -321,11 +312,6 @@ def classify_comparison(
         "median_capture_delta": statistics.median(deltas),
         "min_capture_delta": min(deltas),
         "max_capture_delta": max(deltas),
-        "median_lost_token_reduction": statistics.median(reductions) if reductions else None,
-        "min_lost_token_reduction": min(reductions) if reductions else None,
-        "max_lost_token_reduction": max(reductions) if reductions else None,
-        # 基线零损失的格数：它们没有相对降幅，但**照常参与判定**
-        "cells_with_lossless_baseline": len(cells) - len(reductions),
         "wins": [(c["workload"], c["pressure"]) for c in wins],
         "losses": [(c["workload"], c["pressure"]) for c in losses],
     }
@@ -337,37 +323,20 @@ def classify_comparison(
 def format_table(rows: Sequence[Mapping[str, Any]]) -> str:
     lines = [
         "",
-        (
-            "| workload | pressure | 实际压力 | policy | 有效 | trace | 请求数 | KV块 | 工作集块 "
-            "| 命中tok | oracle tok | 捕获率 | 丢失tok | 实测prefill | 理想prefill "
-            "| TTFT p50(ms) | TTFT p99(ms) | out tok/s | 抢占 | 抢占重算tok |"
-        ),
-        (
-            "| --- | ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: "
-            "| ---: | ---: | ---: | ---: | ---: |"
-        ),
+        "| workload | pressure | policy | 有效 | 复用捕获率 | 实测 prefill tok/req | TTFT mean(ms) | TTFT p50(ms) |",
+        "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |",
     ]
     for row in sorted(rows, key=lambda r: (str(r.get("workload")), r.get("pressure") or 0, str(r.get("policy")))):
         valid, why = cell_is_valid(row)
         lines.append(
             f"| {row.get('workload')} | {row.get('pressure')} "
-            f"| {_cell(row.get('actual_pressure'), '{:.2f}')} | `{row.get('policy')}` "
+            f"| `{row.get('policy')}` "
             f"| {'是' if valid else '否:' + why} "
-            f"| {row.get('trace_fingerprint') or '—'} "
-            f"| {_cell(row.get('num_requests_submitted'), '{:.0f}')} "
-            f"| {_cell(row.get('kv_blocks'), '{:.0f}')} "
-            f"| {_cell(row.get('working_set_blocks'), '{:.0f}')} "
-            f"| {_cell(row.get('prefix_hit_tokens'), '{:.0f}')} "
-            f"| {_cell(row.get('oracle_reuse_tokens'), '{:.0f}')} "
-            f"| {_cell(row.get('hit_capture_ratio'), '{:.1%}')} "
-            f"| {_cell(row.get('lost_reuse_tokens'), '{:.0f}')} "
-            f"| {_cell(row.get('measured_prefill_tokens'), '{:.0f}')} "
-            f"| {_cell(row.get('ideal_prefill_tokens'), '{:.0f}')} "
+            f"| {_cell(row.get('reuse_capture_ratio'), '{:.1%}')} "
+            f"| {_cell(row.get('prefill_tokens_per_request'), '{:.1f}')} "
+            f"| {_cell(row.get('mean_ttft_s'), '{:.1f}', 1000)} "
             f"| {_cell(row.get('ttft_p50_s'), '{:.1f}', 1000)} "
-            f"| {_cell(row.get('ttft_p99_s'), '{:.1f}', 1000)} "
-            f"| {_cell(row.get('output_tok_s'), '{:.1f}')} "
-            f"| {_cell(row.get('preemptions'), '{:.0f}')} "
-            f"| {_cell(row.get('recomputed_prefill_tokens'), '{:.0f}')} |"
+            "|"
         )
     lines.append(
         f"\n判废规则：`active_memory_pressure` 表示抢占数超过提交请求数的 "
@@ -400,9 +369,9 @@ def format_comparison(
     lines = ["", f"## {title}", ""]
     lines.append(
         f"| workload | pressure | 有效 | {baseline} 捕获率 | {candidate} 捕获率 | 捕获率差 "
-        f"| {baseline} 丢失tok | {candidate} 丢失tok | 丢失量降幅 | 实测prefill 降幅 | TTFT p50 降幅 |"
+        "| 实测 prefill tok/req 降幅 | TTFT mean 降幅 | TTFT p50 降幅 |"
     )
-    lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for entry in comparison:
         lines.append(
             f"| {entry['workload']} | {entry['pressure']} "
@@ -410,10 +379,8 @@ def format_comparison(
             f"| {_cell(entry['baseline_capture'], '{:.1%}')} "
             f"| {_cell(entry['candidate_capture'], '{:.1%}')} "
             f"| {_cell(entry.get('capture_delta'), '{:+.1%}')} "
-            f"| {_cell(entry['baseline_lost_tokens'], '{:.0f}')} "
-            f"| {_cell(entry['candidate_lost_tokens'], '{:.0f}')} "
-            f"| {_cell(entry['lost_token_reduction'], '{:+.1%}')} "
-            f"| {_cell(entry.get('prefill_token_reduction'), '{:+.1%}')} "
+            f"| {_cell(entry.get('prefill_reduction'), '{:+.1%}')} "
+            f"| {_cell(entry.get('mean_ttft_reduction'), '{:+.1%}')} "
             f"| {_cell(entry['ttft_p50_reduction'], '{:+.1%}')} |"
         )
     if verdict is None:
@@ -422,9 +389,11 @@ def format_comparison(
         lines.append("\n**无有效格**：全部配对失效或单格判废，本次对比不构成任何结论。")
         return "\n".join(lines)
     labels = {
-        "robust_win": "稳定获益：有实质改善且无实质退化",
+        "robust_win": "稳定获益：多个有效格有实质改善且无实质退化",
+        "observed_win": "单格观察到获益：尚不能判断稳健性",
         "tradeoff": "有取舍：部分 workload 获益、部分退化——结论是「需 workload 验证后再开」，不是失败",
-        "regression": "退化：只出现劣化",
+        "regression": "退化：多个有效格只出现劣化",
+        "observed_regression": "单格观察到退化：尚不能判断稳健性",
         "no_effect": "无实质差异：全部落在阈值以内",
     }
     lines.append(
@@ -433,11 +402,6 @@ def format_comparison(
         f"{verdict['median_capture_delta']:+.1%}，区间 "
         f"[{verdict['min_capture_delta']:+.1%}, {verdict['max_capture_delta']:+.1%}]。"
     )
-    if verdict.get("cells_with_lossless_baseline"):
-        lines.append(
-            f"- 其中 {verdict['cells_with_lossless_baseline']} 格基线零损失，没有相对降幅，"
-            "但已按捕获率差计入判定"
-        )
     if verdict["wins"]:
         lines.append(f"- 获益格：{'、'.join(f'{w}/{p:g}x' for w, p in verdict['wins'])}")
     if verdict["losses"]:
@@ -446,39 +410,6 @@ def format_comparison(
 
 
 # --- 子进程 op ----------------------------------------------------------------
-
-
-class _PolicyDecisionProbe:
-    """包裹 `pop_victim` 测淘汰决策自身的耗时；默认关闭。
-
-    热路径上加 `perf_counter` 会污染被测对象本身，所以只在显式开启时挂钩，
-    且策略自身的常驻计数器与它无关（那些是无条件累加的廉价计数）。
-    """
-
-    def __init__(self, engine, enabled: bool):
-        self.samples_us: list[float] = []
-        self._queue = engine.scheduler.block_manager.free_block_ids if enabled else None
-        self._original = None
-
-    def __enter__(self):
-        if self._queue is None:
-            return self
-        from time import perf_counter
-
-        self._original = self._queue.pop_victim
-
-        def pop_victim(_original=self._original):
-            start = perf_counter()
-            block_id = _original()
-            self.samples_us.append((perf_counter() - start) * 1e6)
-            return block_id
-
-        self._queue.pop_victim = pop_victim
-        return self
-
-    def __exit__(self, *exc):
-        if self._original is not None:
-            self._queue.pop_victim = self._original
 
 
 def op_prefix_cache_capacity(req) -> dict:
@@ -521,7 +452,7 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
     try:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
-        with _ServingProbe(llm) as serving_probe, _PolicyDecisionProbe(llm, bool(cfg.get("probe_decisions"))) as dp:
+        with _ServingProbe(llm) as serving_probe:
             run = run_open_loop(llm, prompts, params, arrivals, probe_out=probes)
         torch.cuda.synchronize()
     except errors as e:
@@ -563,7 +494,6 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
             total_prompt_tokens=int(capacity["total_prompt_tokens"]),
             measured_prefill_tokens=run.prefill_tokens,
             prefix_hit_tokens=int(capture["prefix_hit_tokens"]),
-            oracle_reuse_tokens=int(capture["oracle_reuse_tokens"]),
             num_requests=len(records),
         ),
         "status": "ok",
@@ -571,6 +501,7 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
         "num_steps": run.num_steps,
         "measured_decode_tokens": run.decode_tokens,
         "output_tok_s": output_total / run.wall_s if run.wall_s > 0 else None,
+        "mean_ttft_s": statistics.fmean(ttfts) if ttfts else None,
         "ttft_p50_s": percentile(ttfts, 50),
         "ttft_p95_s": percentile(ttfts, 95),
         "ttft_p99_s": percentile(ttfts, 99),
@@ -582,9 +513,6 @@ def _policy_cell(llm, policy: str, *, requests, prompts, arrivals, oracle, base,
         "hit_tokens_by_family": hits_by_family,
         "hit_tokens_by_family_by_phase": hits_by_phase,
         "policy_stats": policy_stats,
-        "policy_decision_p50_us": percentile(dp.samples_us, 50),
-        "policy_decision_p99_us": percentile(dp.samples_us, 99),
-        "num_policy_decisions": len(dp.samples_us),
         "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
         "request_records": records,
     }
@@ -751,7 +679,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     parser.add_argument("--enforce-eager", default="1")
-    parser.add_argument("--probe-decisions", default="0", help="1 时测淘汰决策耗时（会轻微污染热路径）")
     parser.add_argument("--slo-ttft-ms", type=float, default=_DEFAULT_SLO_TTFT_MS)
     parser.add_argument("--slo-tpot-ms", type=float, default=_DEFAULT_SLO_TPOT_MS)
     parser.add_argument("--json", default=None)
@@ -770,7 +697,7 @@ def _engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "kvcache_block_size": args.kvcache_block_size,
         "operator_backend": args.operator_backend,
         # 第一版性能表刻意隔离这两条路径，理由见模块 docstring
-        "kv_eviction_budget_tokens": None,
+        "kv_eviction_min_retained_tokens": None,
         "speculative": False,
     }
     if args.attention_backend:
@@ -882,7 +809,6 @@ def _run_rows(args, policies, workloads, pressures) -> list[dict[str, Any]]:
                     "kvcache_block_size": capacity["kvcache_block_size"],
                     "trace_spec": _trace_spec_kwargs(args),
                     "engine_kwargs": engine_kwargs,
-                    "probe_decisions": args.probe_decisions == "1",
                     "slo_ttft_ms": args.slo_ttft_ms,
                     "slo_tpot_ms": args.slo_tpot_ms,
                 }
@@ -902,9 +828,10 @@ def _run_rows(args, policies, workloads, pressures) -> list[dict[str, Any]]:
                     print(
                         f"# [{workload} p={pressure} {cell.get('policy')}] {cell.get('status')} "
                         f"trace={cell.get('trace_fingerprint')} kv={cell.get('kv_blocks')} "
-                        f"capture={cell.get('hit_capture_ratio')} lost={cell.get('lost_reuse_tokens')} "
-                        f"prefill={cell.get('measured_prefill_tokens')} "
-                        f"ttft_p50={cell.get('ttft_p50_s')} preempt={cell.get('preemptions')}",
+                        f"reuse_capture={cell.get('reuse_capture_ratio')} "
+                        f"prefill_per_request={cell.get('prefill_tokens_per_request')} "
+                        f"ttft_mean={cell.get('mean_ttft_s')} ttft_p50={cell.get('ttft_p50_s')} "
+                        f"preempt={cell.get('preemptions')} residual={cell.get('prefill_residual_tokens')}",
                         flush=True,
                     )
     return rows

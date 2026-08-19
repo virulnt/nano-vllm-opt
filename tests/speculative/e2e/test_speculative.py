@@ -72,8 +72,7 @@ def test_eagle3_greedy_output_matches_non_speculative():
 @pytest.mark.optional
 @pytest.mark.parametrize("method", ["ngram", "eagle3"])
 @pytest.mark.parametrize("kvcache_dtype", ["int8", "fp8_per_token_head"])
-@pytest.mark.parametrize("strategy", ["score", "oldest"])
-def test_speculative_eviction_greedy_matches_tokenwise_eviction(method, kvcache_dtype, strategy):
+def test_speculative_active_eviction_greedy_matches_without_pressure(method, kvcache_dtype):
     model = EVICTION_SPEC_MODEL if method == "ngram" else EAGLE3_TARGET_MODEL
     draft = None if method == "ngram" else EAGLE3_DRAFT_MODEL
     if not os.path.isdir(model) or (draft is not None and not os.path.isdir(draft)):
@@ -83,9 +82,8 @@ def test_speculative_eviction_greedy_matches_tokenwise_eviction(method, kvcache_
         "enforce_eager": True,
         "tensor_parallel_size": 1,
         "kvcache_dtype": kvcache_dtype,
-        "kv_eviction_budget_tokens": 64,
+        "kv_eviction_min_retained_tokens": 64,
         "kv_eviction_recent_window": 0,
-        "kv_eviction_strategy": strategy,
         "gpu_memory_utilization": 0.9,
         "max_model_len": 256,
         "max_num_batched_tokens": 256,
@@ -112,7 +110,7 @@ def test_speculative_eviction_greedy_matches_tokenwise_eviction(method, kvcache_
         actual = speculative.generate([prompt], sampling, use_tqdm=False)[0]["token_ids"]
         stats = speculative.eviction.stats
         assert actual == expected
-        assert stats.prefill_evictions > 0
-        assert stats.decode_evictions > 0
+        assert stats.preemptions == 0
+        assert stats.lossy_reclaim_attempts == 0
     finally:
         close_engine(speculative)

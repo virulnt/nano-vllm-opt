@@ -1,202 +1,120 @@
-"""块级 PagedEviction 的触发、候选保护与 page-mean 选择测试。"""
+"""Critical-pressure active KV 的全局单页回收与候选保护测试。"""
 
-import os
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-
-import pytest
 import torch
 
 from myvllm.engine.block_manager import BlockManager
-from myvllm.engine.eviction import PagedEvictionRunner
+from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
 from myvllm.engine.sequence import Sequence
 from myvllm.sampling_params import SamplingParams
 
-BS = 256
-NUM_BLOCKS = 16
+BS = 16
+NUM_BLOCKS = 32
 
 
-def make_runner(
-    bm,
-    scores,
-    budget_blocks=4,
-    recent_window=2,
-    strategy="score",
-):
+def make_runner(bm, scores, min_retained_blocks=2, recent_window=2, stats=None):
     if scores.ndim == 1:
         scores = scores[:, None, None].expand(-1, BS, 1)
     return PagedEvictionRunner(
-        bm,
-        BS,
-        budget_blocks * BS,
-        recent_window,
-        lambda: scores,
-        strategy=strategy,
+        block_manager=bm,
+        block_size=BS,
+        min_retained_tokens=min_retained_blocks * BS,
+        recent_window=recent_window,
+        score_provider=lambda: scores,
+        stats=stats,
     )
 
 
-def make_decoded_seq(bm, prompt_tokens, completion_tokens):
-    """构造完成 prefill 并追加若干 completion 的运行中序列。"""
+def make_active_seq(bm, num_tokens):
     Sequence.block_size = BS
     seq = Sequence(
-        list(range(prompt_tokens)),
+        list(range(num_tokens)),
         SamplingParams(temperature=1.0, ignore_eos=True),
     )
-    for _ in range(completion_tokens):
-        seq.append_token(9)
     bm.allocate(seq, 0)
     seq.num_cached_tokens = seq.num_tokens
     seq.is_prefill = False
     return seq
 
 
-def test_candidates_exclude_recent_pages_and_open_tail():
+def test_candidates_exclude_recent_pages_open_tail_and_shared_blocks():
     bm = BlockManager(NUM_BLOCKS, BS)
-    runner = make_runner(bm, torch.zeros(NUM_BLOCKS))
+    seq = make_active_seq(bm, 6 * BS + 3)
+    shared_index = 1
+    bm.blocks[seq.block_table[shared_index]].ref_count = 2
+    runner = make_runner(bm, torch.zeros(NUM_BLOCKS), recent_window=2)
 
-    # 尾块未封闭：近期 2 个已封闭块与未封闭尾块受保护。
-    seq = make_decoded_seq(bm, 5 * BS + 100, 1)
-    assert runner.candidates(seq) == [0, 1, 2]
-
-    # 尾块恰好封闭：保护后缀只剩近期窗口。
-    bm2 = BlockManager(NUM_BLOCKS, BS)
-    seq2 = make_decoded_seq(bm2, 6 * BS - 1, 1)
-    assert runner.candidates(seq2) == [0, 1, 2, 3]
+    assert runner.candidates(seq) == [0, 2, 3]
 
 
-def test_prefill_closeout_evicts_to_budget_by_lowest_page_mean():
+def test_candidates_stop_at_retention_floor():
     bm = BlockManager(NUM_BLOCKS, BS)
-    scores = torch.zeros(NUM_BLOCKS)
-    runner = make_runner(bm, scores, budget_blocks=4)
-    seq = make_decoded_seq(bm, 5 * BS + 100, 1)
-    first, second = seq.block_table[:2]
-    scores[first] = -2.0
-    scores[second] = -1.0
-    survivors_expected = seq.block_table[2:]
+    seq = make_active_seq(bm, 3 * BS)
+    runner = make_runner(
+        bm,
+        torch.zeros(NUM_BLOCKS),
+        min_retained_blocks=3,
+        recent_window=0,
+    )
 
-    runner.step([seq])
-
-    assert seq.block_table == survivors_expected
-    assert runner.stats.prefill_evictions == 1
-    assert runner.stats.evicted_blocks == 2
-    assert runner.stats.freed_blocks == 2
-    assert seq.num_evicted_tokens == 2 * BS
+    assert runner.candidates(seq) == []
+    assert runner.reclaim_one_page([seq]) == 0
+    assert seq.retained_tokens == 3 * BS
 
 
-def test_decode_closure_evicts_single_lowest_page():
+def test_reclaim_one_page_selects_global_lowest_page_mean():
     bm = BlockManager(NUM_BLOCKS, BS)
-    scores = torch.zeros(NUM_BLOCKS)
-    runner = make_runner(bm, scores, budget_blocks=4)
-    seq = make_decoded_seq(bm, 5 * BS - 2, 2)
-    scores[seq.block_table[2]] = -1.0
-    victim = seq.block_table[2]
+    first = make_active_seq(bm, 5 * BS)
+    second = make_active_seq(bm, 5 * BS)
+    scores = torch.full((NUM_BLOCKS, BS, 2), 10.0)
+    first_victim = first.block_table[1]
+    second_victim = second.block_table[2]
+    scores[first_victim] = 0.2
+    scores[second_victim] = 0.1
+    stats = EvictionStats()
+    runner = make_runner(bm, scores, recent_window=1, stats=stats)
 
-    runner.step([seq])
+    freed = runner.reclaim_one_page([first, second])
 
-    assert len(seq.block_table) == 4
-    assert victim not in seq.block_table
-    assert runner.stats.decode_evictions == 1
-    assert runner.stats.evicted_blocks == 1
+    assert freed == 1
+    assert first_victim in first.block_table
+    assert second_victim not in second.block_table
+    assert len(first.block_table) == 5
+    assert len(second.block_table) == 4
+    assert stats.lossy_reclaim_attempts == 1
+    assert stats.lossy_reclaim_successes == 1
+    assert stats.evicted_blocks == 1
+    assert stats.freed_blocks == 1
 
 
-def test_no_trigger_between_closures_or_under_budget():
+def test_reclaim_one_page_uses_plain_token_head_mean():
     bm = BlockManager(NUM_BLOCKS, BS)
-    runner = make_runner(bm, torch.zeros(NUM_BLOCKS), budget_blocks=4)
-
-    seq = make_decoded_seq(bm, 6 * BS - 2, 3)
-    runner.step([seq])
-    assert len(seq.block_table) == 7
-
-    bm2 = BlockManager(NUM_BLOCKS, BS)
-    runner2 = make_runner(bm2, torch.zeros(NUM_BLOCKS), budget_blocks=8)
-    seq2 = make_decoded_seq(bm2, 6 * BS - 1, 1)
-    runner2.step([seq2])
-    assert len(seq2.block_table) == 6
-    assert runner2.stats.evicted_blocks == 0
-
-
-def test_mid_chunk_prefill_never_triggers():
-    bm = BlockManager(NUM_BLOCKS, BS)
-    runner = make_runner(bm, torch.zeros(NUM_BLOCKS), budget_blocks=4)
-    seq = make_decoded_seq(bm, 6 * BS, 0)
-    runner.step([seq])
-    assert len(seq.block_table) == 6
-    assert runner.stats.evicted_blocks == 0
-
-
-def test_oldest_strategy_is_sliding_window_baseline():
-    bm = BlockManager(NUM_BLOCKS, BS)
-    scores = torch.zeros(NUM_BLOCKS)
-    runner = make_runner(bm, scores, budget_blocks=5, strategy="oldest")
-    seq = make_decoded_seq(bm, 5 * BS + 100, 1)
-    oldest = seq.block_table[0]
-    scores[oldest] = 100.0
-
-    runner.step([seq])
-
-    assert oldest not in seq.block_table
-    assert len(seq.block_table) == 5
-
-
-def test_page_score_is_plain_token_head_mean():
-    bm = BlockManager(NUM_BLOCKS, BS)
-    scores = torch.full((NUM_BLOCKS, BS, 2), 100.0, dtype=torch.float32)
-    runner = make_runner(bm, scores, budget_blocks=5)
-    seq = make_decoded_seq(bm, 5 * BS + 100, 1)
-    uniform, spiky = seq.block_table[0], seq.block_table[1]
+    seq = make_active_seq(bm, 5 * BS)
+    scores = torch.full((NUM_BLOCKS, BS, 2), 100.0)
+    uniform = seq.block_table[0]
+    spiky = seq.block_table[1]
     scores[uniform] = 1.0
     scores[spiky] = 0.0
-    scores[spiky, :4] = 10.0
+    scores[spiky, :2] = 4.0
+    runner = make_runner(bm, scores, recent_window=1)
 
-    runner.step([seq])
+    assert runner.reclaim_one_page([seq]) == 1
 
-    # arithmetic mean: spiky=40/BS < uniform=1，故尖峰块被逐。
     assert spiky not in seq.block_table
     assert uniform in seq.block_table
 
 
-def test_runner_rejects_budget_smaller_than_protected_suffix():
+def test_reclaim_failure_never_dereferences_shared_page():
     bm = BlockManager(NUM_BLOCKS, BS)
-    with pytest.raises(AssertionError):
-        make_runner(bm, torch.zeros(NUM_BLOCKS), budget_blocks=2, recent_window=2)
+    seq = make_active_seq(bm, 4 * BS)
+    for block_id in seq.block_table:
+        bm.blocks[block_id].ref_count = 2
+    stats = EvictionStats()
+    runner = make_runner(bm, torch.zeros(NUM_BLOCKS), recent_window=0, stats=stats)
 
+    assert runner.reclaim_one_page([seq]) == 0
 
-def test_config_rejects_invalid_eviction_combinations():
-    from myvllm.config import Config
-
-    model = os.environ.get("MYVLLM_TEST_MODEL_4B", os.path.expanduser("~/huggingface/Qwen3-4B"))
-    if not os.path.isdir(model):
-        pytest.skip("需要本地模型目录")
-
-    # 驱逐开关覆盖仓库全部规范 KV payload：原精度（随模型为 FP16/BF16）及 INT8/FP8。
-    for kvcache_dtype in ("fp16", "int8", "fp8_per_token_head"):
-        config = Config(model, kvcache_dtype=kvcache_dtype, kv_eviction_budget_tokens=2048)
-        assert config.kv_eviction_budget_tokens == 2048
-    with pytest.raises(AssertionError):
-        Config(model, kvcache_dtype="int8", kv_eviction_budget_tokens=2001)
-    with pytest.raises(AssertionError, match="tp=1"):
-        Config(
-            model,
-            kvcache_dtype="int8",
-            kv_eviction_budget_tokens=2048,
-            tensor_parallel_size=2,
-        )
-    with pytest.raises(AssertionError, match="recent window"):
-        Config(model, kvcache_dtype="int8", kv_eviction_budget_tokens=512)
-
-    for kvcache_dtype in ("int8", "fp8_per_token_head"):
-        for strategy in ("score", "oldest"):
-            combined = Config(
-                model,
-                kvcache_dtype=kvcache_dtype,
-                kv_eviction_budget_tokens=2048,
-                kv_eviction_strategy=strategy,
-                speculative=True,
-                speculative_method="ngram",
-            )
-            assert combined.speculative
-            assert combined.tensor_parallel_size == 1
-
-    # 上述三档均可构造；backend 与 score store 的实际数值路径由 kernel 用例覆盖。
+    assert len(seq.block_table) == 4
+    assert all(bm.blocks[block_id].ref_count == 2 for block_id in seq.block_table)
+    assert stats.lossy_reclaim_attempts == 1
+    assert stats.lossy_reclaim_successes == 0
+    assert stats.evicted_blocks == 0

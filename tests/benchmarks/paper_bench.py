@@ -11,7 +11,7 @@
 剩下的 TTFT 差异只能来自每请求实际要算多少 prefill。两者的 TTFT 起点定义不同，
 结果**不可混表**。
 
-复用而不是重写：探针（``_ServingProbe`` / ``_PolicyDecisionProbe`` / ``_PrefixHitProbe``）、
+复用而不是重写：探针（``_ServingProbe`` / ``_PrefixHitProbe``）、
 命中与 prefill 记账（``hit_capture`` / ``prefill_accounting``）、单格与配对校验
 （``cell_is_valid`` / ``pairing_mismatch``）、汇总（``compare_policies`` /
 ``classify_comparison``）、落盘（``protocol.write_result_document``）全部走既有实现。
@@ -29,6 +29,7 @@ oracle 的口径差异
 from __future__ import annotations
 
 import hashlib
+import heapq
 import math
 import sys
 from collections.abc import Sequence
@@ -39,7 +40,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from myvllm.engine.prefix_cache import _IndexedFreeBlockQueue, make_free_block_queue
 from tests.benchmarks.prefix_trace import closed_block_hashes
+from tests.helpers.prefix_arc_reference import BlockMetaData, ReferenceDblEvictor
 
 __all__ = [
     "PAPER_POLICIES",
@@ -52,9 +55,92 @@ __all__ = [
 ]
 
 #: 论文实验脚本的 `evictor_types=(LRU ARC DBL)`（`wikiqa_dist_test.sh:14`）在本仓库的
-#: 对应物。DBL 不是本项目的生产策略，只在作者参照层存在，因此 GPU 侧只跑这三档，
-#: 并保留 `legacy` 作为本项目自己的回归基线。
-PAPER_POLICIES = ("legacy", "lru", "arc")
+#: 对应物。DBL 只由本文件的 benchmark adapter 提供，不进入 Config 或生产 factory。
+PAPER_POLICIES = ("lru", "dbl", "arc")
+
+
+class _PaperDblFreeBlockQueue(_IndexedFreeBlockQueue):
+    """把作者 DBL evictor 接到本项目 free-block 生命周期，仅供论文 benchmark。"""
+
+    _POLICY_NAME = "dbl"
+
+    def __init__(self, blocks):
+        self._evictor = None
+        self._merge_a1_active: set[int] = set()
+        self._merge_am_active: set[int] = set()
+        super().__init__(blocks)
+
+    def _push_cached(self, block, gen: int) -> None:
+        block_id = block.block_id
+        if block_id in self._merge_a1_active or block_id in self._merge_am_active:
+            table, heap = (
+                (self._evictor.A1in_free_table, self._evictor.A1in_priority_queue)
+                if block_id in self._merge_a1_active
+                else (self._evictor.Am_free_table, self._evictor.Am_priority_queue)
+            )
+            self._merge_a1_active.discard(block_id)
+            self._merge_am_active.discard(block_id)
+            meta = BlockMetaData(block.hash, block.num_hashed_tokens, block.last_accessed)
+            table[block_id] = meta
+            heapq.heappush(
+                heap,
+                (block.last_accessed, -block.num_hashed_tokens, block_id, block.hash),
+            )
+            self._evictor._cleanup_if_necessary(heap, table)
+            return
+        self._evictor.add(
+            block_id,
+            block.hash,
+            block.num_hashed_tokens,
+            block.last_accessed,
+        )
+
+    def _pop_cached_victim(self, content_hash: int = -1) -> int:
+        block_id, _ = self._evictor.evict(None if content_hash == -1 else content_hash)
+        return block_id
+
+    def _remove_cached(self, block_id: int) -> None:
+        self._evictor.remove(block_id)
+
+    def _claim_cached_for_merge(self, block_id: int) -> None:
+        # 同批 duplicate merge 不是命中，不能让 ReferenceDblEvictor.remove() 写 ghost。
+        if self._evictor.A1in_free_table.pop(block_id, None) is not None:
+            self._merge_a1_active.add(block_id)
+            return
+        if self._evictor.Am_free_table.pop(block_id, None) is not None:
+            self._merge_am_active.add(block_id)
+            return
+        raise ValueError(f"block {block_id} 不在 DBL 空闲分区中")
+
+    def _clear_cached(self) -> None:
+        self._merge_a1_active.clear()
+        self._merge_am_active.clear()
+        self._evictor = ReferenceDblEvictor(
+            max_size=len(self._blocks),
+            k=len(self._blocks) // 2,
+        )
+
+    def _cached_entries(self) -> int:
+        return self._evictor.num_blocks
+
+    def _compact_cached(self) -> None:
+        """参照 evictor 在 add 时自行清理 stale heap。"""
+
+    def stats(self) -> dict:
+        return {
+            **super().stats(),
+            "a1in_size": len(self._evictor.A1in_free_table),
+            "am_size": len(self._evictor.Am_free_table),
+            "a1out_size": len(self._evictor.A1out_ghost),
+            "amout_size": len(self._evictor.Amout_ghost),
+            "k": self._evictor.k,
+        }
+
+
+def _make_paper_free_block_queue(policy: str, blocks):
+    if policy == "dbl":
+        return _PaperDblFreeBlockQueue(blocks)
+    return make_free_block_queue(policy, blocks)
 
 
 def shareable_block_count(num_tokens: int, block_size: int) -> int:
@@ -73,31 +159,44 @@ def shareable_block_count(num_tokens: int, block_size: int) -> int:
     return max(0, math.ceil(num_tokens / block_size) - 1)
 
 
-def paper_oracle_reuse_tokens(prompts: "Sequence[Sequence[int]]", block_size: int) -> list[int]:
+def paper_oracle_reuse_tokens(
+    prompts: Sequence[Sequence[int]],
+    block_size: int,
+    *,
+    batch_size: int = 1,
+) -> list[int]:
     """无限大 cache 下每条请求最多能复用的整块 prefix token 数。
 
-    与引擎语义逐条对齐：链式哈希、首次失配即断链、只有**更早到达**的请求写下的块
-    才可能命中、可共享块数按 :func:`shareable_block_count` 取。
+    与引擎语义逐条对齐：链式哈希、首次失配即断链、只有**更早完成的 batch** 写下的块
+    才可能命中、可共享块数按 :func:`shareable_block_count` 取。同一 batch 在 forward
+    前已全部分配，不能互相命中尚未发布的 KV。
 
     注册侧用全部完整块（``hash_blocks`` 就是这么注册的），命中侧只看可共享的那些——
     两者不是同一个集合，混用会让 oracle 偏高或偏低一整块。
     """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size 必须为正，实际 {batch_size}")
     registered: set[int] = set()
     result: list[int] = []
-    for token_ids in prompts:
-        hashes = closed_block_hashes(token_ids, block_size)
-        candidates = min(shareable_block_count(len(token_ids), block_size), len(hashes))
-        hit_blocks = 0
-        for h in hashes[:candidates]:
-            if h not in registered:
-                break
-            hit_blocks += 1
-        result.append(hit_blocks * block_size)
-        registered.update(hashes)
+    for offset in range(0, len(prompts), batch_size):
+        batch_hashes: list[list[int]] = []
+        for token_ids in prompts[offset : offset + batch_size]:
+            hashes = closed_block_hashes(token_ids, block_size)
+            candidates = min(shareable_block_count(len(token_ids), block_size), len(hashes))
+            hit_blocks = 0
+            for h in hashes[:candidates]:
+                if h not in registered:
+                    break
+                hit_blocks += 1
+            result.append(hit_blocks * block_size)
+            batch_hashes.append(hashes)
+        # 同批请求在 forward 前已全部完成分配，不能命中本批尚未发布的 KV。
+        for hashes in batch_hashes:
+            registered.update(hashes)
     return result
 
 
-def paper_working_set_blocks(prompts: "Sequence[Sequence[int]]", block_size: int) -> int:
+def paper_working_set_blocks(prompts: Sequence[Sequence[int]], block_size: int) -> int:
     """互不相同的可缓存块数，即前缀工作集。与实际 KV 块数一起报，读者才能还原压力。"""
     distinct: set[int] = set()
     for token_ids in prompts:
@@ -105,7 +204,7 @@ def paper_working_set_blocks(prompts: "Sequence[Sequence[int]]", block_size: int
     return len(distinct)
 
 
-def paper_request_fingerprint(prompts: "Sequence[Sequence[int]]") -> str:
+def paper_request_fingerprint(prompts: Sequence[Sequence[int]]) -> str:
     """已 tokenize 的请求列表指纹，证明各档策略跑的是同一批 token。
 
     与 ``paper_workloads.fingerprint_prompts``（文本层）分开：tokenizer 或其选项换了,
@@ -130,7 +229,7 @@ def op_paper_cell_group(req) -> dict:
 
     附带效果：Triton autotune 的 warmup 收敛成全组一次且发生在任何计时之前。
 
-    代价是策略之间存在执行顺序（分配器状态、GPU 时钟）。机制量——命中、丢失、实测
+    代价是策略之间存在执行顺序（分配器状态、GPU 时钟）。机制量——capture、实测
     prefill token——是确定性的，不受顺序影响；**延迟量受影响，因此 TTFT 的定量结论
     必须走独立的 AB/BA 配对重复**，不能只读本函数一次输出的排序。
 
@@ -141,9 +240,8 @@ def op_paper_cell_group(req) -> dict:
     import torch
 
     from myvllm import LLM, SamplingParams
-    from tests.benchmarks.bench_prefix_cache import hit_capture, prefill_accounting
-    from tests.benchmarks.bench_serving import _CELL_ERRORS, _ServingProbe
-    from tests.benchmarks.steploop import percentile, run_offline_batches, warmup_shapes
+    from tests.benchmarks.bench_serving import _CELL_ERRORS
+    from tests.benchmarks.steploop import warmup_shapes
 
     cfg = req.config
     policies = list(cfg["policies"])
@@ -163,7 +261,7 @@ def op_paper_cell_group(req) -> dict:
     # **不加 chat template、不 padding、不按块边界对齐**——真实 token 边界差异
     # 本身属于实验（§11.5）。
     token_ids = [llm.tokenizer.encode(p) for p in prompts]
-    oracle = paper_oracle_reuse_tokens(token_ids, block_size)
+    oracle = paper_oracle_reuse_tokens(token_ids, block_size, batch_size=batch_size)
     capacity = {
         "kv_blocks": llm.config.num_kvcache_blocks,
         "kvcache_block_size": block_size,
@@ -246,17 +344,18 @@ def _paper_policy_cell(
     新队列在构造时按块的 ``hash`` 区分「纯空块」与「空闲缓存块」，上一档留下的 hash
     会让它把陈旧内容当成可复用的缓存块建进分区，等于给后一档白送一个热 cache。
     """
+    from collections import Counter
+
     import torch
 
     from myvllm import SamplingParams
-    from myvllm.engine.prefix_cache import make_free_block_queue
-    from tests.benchmarks.bench_prefix_cache import _PolicyDecisionProbe, hit_capture, prefill_accounting
+    from tests.benchmarks.bench_prefix_cache import hit_capture, prefill_accounting
     from tests.benchmarks.bench_serving import _ServingProbe
     from tests.benchmarks.steploop import percentile, run_offline_batches
 
     manager = llm.scheduler.block_manager
     manager.reset_prefix_cache()
-    manager.free_block_ids = make_free_block_queue(policy, manager.blocks)
+    manager.free_block_ids = _make_paper_free_block_queue(policy, manager.blocks)
 
     base = {
         "policy": policy,
@@ -270,11 +369,23 @@ def _paper_policy_cell(
         SamplingParams(temperature=0.0, ignore_eos=True, max_tokens=output_tokens) for _ in prompts
     ]
     probes: list = []
+    policy_stats_trace: list[dict] = []
+
+    def record_policy_stats(batch_no: int) -> None:
+        policy_stats_trace.append({"batch_index": batch_no, **manager.free_block_ids.stats()})
+
     try:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
-        with _ServingProbe(llm) as serving_probe, _PolicyDecisionProbe(llm, bool(cfg.get("probe_decisions"))) as dp:
-            run = run_offline_batches(llm, prompts, params, batch_size=batch_size, probe_out=probes)
+        with _ServingProbe(llm) as serving_probe:
+            run = run_offline_batches(
+                llm,
+                prompts,
+                params,
+                batch_size=batch_size,
+                probe_out=probes,
+                on_batch_complete=record_policy_stats,
+            )
         torch.cuda.synchronize()
     except errors as e:
         return {
@@ -288,23 +399,35 @@ def _paper_policy_cell(
 
     hit_probe = probes[0]
     records = run.request_records()
-    # records 与 prompts 同序（离线批按提交顺序累积），可按下标对齐 oracle
+    # records 与 prompts 同序（离线批按提交顺序累积），可按下标对齐 oracle。
     actual = [hit_probe.hits.get(r["seq_id"], 0) for r in records]
-    capture = hit_capture(actual, oracle)
+    for record, ids, hit in zip(records, token_ids, actual):
+        record["prompt_tokens"] = len(ids)
+        record["prefix_hit_tokens"] = hit
+        record["required_prefill_tokens"] = len(ids) - hit
 
     counted = records[warmup_requests:]
+    counted_actual = actual[warmup_requests:]
+    counted_oracle = oracle[warmup_requests:]
+    counted_token_ids = token_ids[warmup_requests:]
+    capture = hit_capture(counted_actual, counted_oracle)
+    counted_prompt_tokens = sum(len(ids) for ids in counted_token_ids)
+    measured_prefill = run.measured_prefill_tokens(skip_requests=warmup_requests)
     ttfts = [r["ttft_s"] for r in counted if isinstance(r.get("ttft_s"), (int, float))]
+
+    policy_stats = manager.free_block_ids.stats()
+    hash_counts = Counter(block.hash for block in manager.blocks if block.hash != -1)
+    policy_stats["duplicate_cached_blocks"] = sum(count - 1 for count in hash_counts.values())
     cell = {
         **base,
         **capacity,
         **serving_probe.to_json(),
         **capture,
         **prefill_accounting(
-            total_prompt_tokens=int(capacity["total_prompt_tokens"]),
-            measured_prefill_tokens=run.prefill_tokens,
+            total_prompt_tokens=counted_prompt_tokens,
+            measured_prefill_tokens=measured_prefill,
             prefix_hit_tokens=int(capture["prefix_hit_tokens"]),
-            oracle_reuse_tokens=int(capture["oracle_reuse_tokens"]),
-            num_requests=len(records),
+            num_requests=len(counted),
         ),
         "status": "ok",
         "wall_s": run.wall_s,
@@ -316,10 +439,8 @@ def _paper_policy_cell(
         "ttft_p50_s": percentile(ttfts, 50),
         "ttft_p95_s": percentile(ttfts, 95),
         "num_counted_requests": len(counted),
-        "policy_stats": manager.free_block_ids.stats(),
-        "policy_decision_p50_us": percentile(dp.samples_us, 50),
-        "policy_decision_p99_us": percentile(dp.samples_us, 99),
-        "num_policy_decisions": len(dp.samples_us),
+        "policy_stats": policy_stats,
+        "policy_stats_trace": policy_stats_trace,
         "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
         "request_records": records,
     }
@@ -335,12 +456,11 @@ def run_paper_group(
     model_path: str,
     quantization: str | None = "compressed-tensors",
     kvcache_dtype: str = "int8",
-    policies: "Sequence[str]" = PAPER_POLICIES,
+    policies: Sequence[str] = PAPER_POLICIES,
     batch_size: int = 1,
     output_tokens: int = 1,
     warmup_requests: int = 0,
-    engine_kwargs: "dict[str, Any] | None" = None,
-    probe_decisions: bool = False,
+    engine_kwargs: dict[str, Any] | None = None,
     workdir: str | None = None,
 ) -> dict:
     """在子进程里跑一套 workload 的全部策略，返回 ``{"capacity": ..., "rows": [...]}``。
@@ -358,7 +478,6 @@ def run_paper_group(
         batch_size / output_tokens: 论文主实验是 1 / 1，改动会失去可比性。
         warmup_requests: 按**请求下标**裁掉的 warmup 段；这些请求照常执行并写 cache。
         engine_kwargs: 透传给 ``LLM`` 的引擎参数。
-        probe_decisions: 是否采集策略决策耗时（开销必须共同施于三档）。
         workdir: 子进程工作目录；默认用临时目录。
 
     Raises:
@@ -370,6 +489,12 @@ def run_paper_group(
     from tests.benchmarks.subprocess_quant import WorkerRequest, run_worker
 
     warmup_split(len(request_list.prompts), warmup_requests)  # 只为校验，值不用
+    if batch_size <= 0:
+        raise ValueError(f"batch_size 必须为正，实际 {batch_size}")
+    if warmup_requests % batch_size:
+        raise ValueError(
+            f"warmup_requests={warmup_requests} 必须落在 batch_size={batch_size} 的边界"
+        )
 
     config = {
         "policies": list(policies),
@@ -378,7 +503,6 @@ def run_paper_group(
         "batch_size": batch_size,
         "output_tokens": output_tokens,
         "warmup_requests": warmup_requests,
-        "probe_decisions": probe_decisions,
         "engine_kwargs": dict(engine_kwargs or {}),
         "request_list_fields": request_list.manifest_fields(),
     }

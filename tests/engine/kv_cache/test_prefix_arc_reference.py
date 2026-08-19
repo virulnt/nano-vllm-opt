@@ -511,16 +511,16 @@ def test_project_counts_active_blocks_in_the_partition_size():
     assert ids[3] in queue._t2, "T2 里的块没被动"
 
 
-def test_capacity_precheck_retry_no_longer_learns():
-    """D1 关闭：学习点搬到真实分配处后，容量预检查不再有副作用。
+def test_duplicate_ghost_identity_is_disjoint_and_prechecks_do_not_learn():
+    """生产 allocator 即使曾产生同 hash 副本，也不能让 B1/B2 同时保留该身份。
 
-    旧实现在 ``can_allocate`` 里消费 ghost：块池不足时调用方会重试，同一次 miss 被
-    重复计账；同哈希多副本还会让重试做出方向相反的两次学习（同一个哈希同时留在
-    B1 与 B2）。现在预检查完全只读，重复调用天然幂等。
+    作者 allocator 会合并同内容 block，ghost 天然互斥；本项目额外在 victim 入 ghost
+    时清理另一侧，避免历史副本把一次内容 miss 解释成方向相反的两次学习。容量预检
+    仍然完全只读。
     """
     queue, blocks = _project_queue(6)
     dup = H(4242)
-    copy_a = _project_write(queue, blocks, dup, now=1.0)
+    _project_write(queue, blocks, dup, now=1.0)
     copy_b = _project_write(queue, blocks, dup, now=2.0)
     _project_promote(queue, copy_b)
     for i, now in ((801, 3.0), (802, 4.0)):
@@ -528,15 +528,17 @@ def test_capacity_precheck_retry_no_longer_learns():
     for i, now in ((803, 5.0), (804, 6.0)):
         _project_write(queue, blocks, H(i), now)
 
-    _project_write(queue, blocks, H(805), now=7.0)   # 淘汰 T1 头 → dup 进 B1
-    queue.target_t1 = len(blocks)                    # 顶到 c，逼 victim 只能来自 T2
-    _project_write(queue, blocks, H(806), now=8.0)   # 淘汰 T2 头 → dup 进 B2
-    assert dup in queue._b1 and dup in queue._b2, "前置条件：同哈希同时在两个 ghost 列表"
+    _project_write(queue, blocks, H(805), now=7.0)
+    assert dup in queue._b1
+    queue.target_t1 = len(blocks)
+    _project_write(queue, blocks, H(806), now=8.0)
+    assert dup not in queue._b1 and dup in queue._b2
+    assert queue.stats()["ghost_overlap"] == 0
 
     assert not hasattr(queue, "on_lookup_miss"), "预检查侧的学习钩子必须已移除"
     before = queue.stats()
     for _ in range(5):
-        assert dup in queue._b1 and dup in queue._b2
+        assert dup not in queue._b1 and dup in queue._b2
     assert queue.stats() == before, "只读的重试不得改变任何策略状态"
 
 
@@ -549,8 +551,9 @@ class _ProjectAllocator:
     """用本项目的 ``ArcFreeBlockQueue`` 复刻 ``ReferenceAllocator`` 的同一条接线。
 
     对拍的是**策略**，不是 ``BlockManager``：两边的 allocator 语义必须逐字相同，
-    否则差异分不清来自策略还是来自接线。因此这里跟随作者的 allocator——包括
-    「同哈希不留多副本」——而不是本项目 ``hash_blocks`` 允许多副本的行为。
+    否则差异分不清来自策略还是来自接线。因此这里跟随作者的 allocator，包括
+    「同哈希不留多副本」；生产 ``BlockManager`` 现在也在 KV 发布时合并并发副本，
+    但那条接线由 ``test_prefix_arc.py`` 单独覆盖。
     """
 
     def __init__(self, num_blocks: int):
