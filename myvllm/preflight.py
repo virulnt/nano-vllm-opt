@@ -271,8 +271,8 @@ def run_preflight(
         )
         config.kvcache_dtype = canonical
 
-    if config.decode_qkv_preprocess_backend not in ("auto", "unfused"):
-        raise ValueError("decode_qkv_preprocess_backend 必须是 'auto' 或 'unfused'")
+    if config.decode_qkv_preprocess_backend not in ("auto", "unfused", "cuda"):
+        raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
     if config.gdn_decode_frontend_backend not in ("auto", "cuda"):
         raise ValueError("gdn_decode_frontend_backend 必须是 'auto' 或 'cuda'")
     if config.gdn_decode_core_backend not in ("auto", "cuda"):
@@ -553,8 +553,12 @@ def run_preflight(
         raise ValueError(_cuda_gdn_decode_core_error(config) or "CUDA GDN decode 只支持 Qwen3.5 text-only")
     # 否则是非 GDN 模型：两个字段都保持 auto，不参与前向，只作 graph key 的一部分。
 
-    # CUDA decode QK 预处理融合已删除，只剩 unfused；auto 保留为输入别名。
-    config.decode_qkv_preprocess_backend = "unfused"
+    # decode 的 Q/K norm + RoPE 融合只有 Qwen3.5 的 CUDA 实现（operators.quant.cuda.qk_rmsnorm_rope）：
+    # Qwen3.5 上 auto 解析为 cuda，其余模型解析为 unfused；显式 cuda 用在别的模型上报错。
+    if config.decode_qkv_preprocess_backend == "auto":
+        config.decode_qkv_preprocess_backend = "cuda" if is_qwen35 else "unfused"
+    elif config.decode_qkv_preprocess_backend == "cuda" and not is_qwen35:
+        raise ValueError("decode_qkv_preprocess_backend='cuda' 只支持 Qwen3.5 text-only")
 
     config.max_model_len = min(
         config.max_model_len,

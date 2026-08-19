@@ -37,6 +37,8 @@ class Config:
     # 仅选择量化 KV 的 prefill 消费端，不改变写入、decode 或布局。只剩 FlashInfer（新鲜 prefill 读原精度
     # K/V，分页 prefill 直读 FP8 payload 与 per-(token, head) scale）；auto 解析为 flashinfer。
     quantized_prefill_backend: str = "auto"
+    # decode 步 attention 的 Q/K norm + RoPE：cuda 为单 kernel 融合（仅 Qwen3.5），unfused 走模型 torch 算子；
+    # auto 在 Qwen3.5 上解析为 cuda。
     decode_qkv_preprocess_backend: str = "auto"
 
     # Qwen3.5 GDN backends。解码只有 CUDA 实现（auto 解析为 cuda，不支持即报错）；

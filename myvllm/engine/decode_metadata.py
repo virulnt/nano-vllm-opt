@@ -40,50 +40,67 @@ class DecodeMetadataView:
     generation: int
 
 
+def _packed_layout(capacity: int, max_num_blocks: int, with_state_slots: bool):
+    """各字段在打包字节缓冲中的 (名, dtype, 元素数, 字节偏移) 与总字节数。
+
+    64-bit 字段在前、页表在最后：一次 H2D 只需拷到第 n 行页表末尾，前面的标量区整段带上（几 KiB）。
+    """
+    fields = [("input_ids", torch.int64, capacity), ("positions", torch.int64, capacity)]
+    if with_state_slots:
+        fields.append(("state_slots", torch.int64, capacity))
+    fields += [
+        ("slot_mapping", torch.int32, capacity),
+        ("context_lens", torch.int32, capacity),
+        ("block_tables", torch.int32, capacity * max_num_blocks),
+    ]
+    layout, offset = [], 0
+    for name, dtype, numel in fields:
+        layout.append((name, dtype, numel, offset))
+        offset += numel * dtype.itemsize
+    return layout, offset
+
+
+def _bind_packed(target, packed: torch.Tensor, layout, capacity: int, max_num_blocks: int) -> None:
+    """把打包缓冲按 layout 切成各字段的 typed view，挂到 target 上。"""
+    for name, dtype, numel, offset in layout:
+        view = packed[offset : offset + numel * dtype.itemsize].view(dtype)
+        if name == "block_tables":
+            view = view.view(capacity, max_num_blocks)
+        setattr(target, name, view)
+
+
 class _Staging:
-    """一个 pinned host staging slot。"""
+    """一个 pinned host staging slot，与 device 缓冲同一打包布局。
+
+    ``table_rows[r]`` 记录本 slot 第 r 行页表当前内容（list，持有与序列页表相同的 int 对象）；
+    不变式：``block_tables[r, :len(table_rows[r])] == table_rows[r]``，其后全为 -1。
+    """
 
     def __init__(
         self,
         capacity: int,
         max_num_blocks: int,
+        layout,
+        nbytes: int,
         *,
-        with_state_slots: bool,
         pinned: bool,
     ) -> None:
-        kwargs = {"device": "cpu", "pin_memory": pinned}
-        self.input_ids = torch.zeros(capacity, dtype=torch.int64, **kwargs)
-        self.positions = torch.zeros(capacity, dtype=torch.int64, **kwargs)
-        self.slot_mapping = torch.full((capacity,), -1, dtype=torch.int32, **kwargs)
-        self.context_lens = torch.zeros(capacity, dtype=torch.int32, **kwargs)
-        self.block_tables = torch.full(
-            (capacity, max_num_blocks),
-            -1,
-            dtype=torch.int32,
-            **kwargs,
-        )
-        self.state_slots = torch.zeros(capacity, dtype=torch.int64, **kwargs) if with_state_slots else None
-
+        self.packed = torch.zeros(nbytes, dtype=torch.uint8, device="cpu", pin_memory=pinned)
+        _bind_packed(self, self.packed, layout, capacity, max_num_blocks)
+        self.block_tables.fill_(-1)
         # numpy view 直接写 pinned memory，减少 host 侧临时 Tensor。
-        self.np = {
-            name: getattr(self, name).numpy()
-            for name in (
-                "input_ids",
-                "positions",
-                "slot_mapping",
-                "context_lens",
-                "block_tables",
-            )
-        }
-        if with_state_slots:
-            self.np["state_slots"] = self.state_slots.numpy()
+        self.np = {name: getattr(self, name).numpy() for name, *_ in layout}
+        self.table_rows: list[list[int]] = [[] for _ in range(capacity)]
 
         self.event: torch.cuda.Event | None = torch.cuda.Event() if pinned else None
         self.recorded = False
 
 
 class DecodeMetadataBuffers:
-    """固定容量 decode metadata buffers 与 staging ring。"""
+    """固定容量 decode metadata buffers 与 staging ring。
+
+    各字段是同一块打包 device 缓冲的 typed view（CUDA graph 捕获其地址），每次 ``write`` 只发一次 H2D。
+    """
 
     def __init__(
         self,
@@ -105,32 +122,16 @@ class DecodeMetadataBuffers:
         self.device = torch.device(device)
         self.with_state_slots = with_state_slots
         self.generation = 0
+        self.state_slots: torch.Tensor | None = None
 
         pinned = self.device.type == "cuda"
-        self.input_ids = torch.zeros(capacity, dtype=torch.int64, device=self.device)
-        self.positions = torch.zeros(capacity, dtype=torch.int64, device=self.device)
-        self.slot_mapping = torch.full(
-            (capacity,),
-            -1,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.context_lens = torch.zeros(capacity, dtype=torch.int32, device=self.device)
-        self.block_tables = torch.full(
-            (capacity, max_num_blocks),
-            -1,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.state_slots = (
-            torch.zeros(
-                capacity,
-                dtype=torch.int64,
-                device=self.device,
-            )
-            if with_state_slots
-            else None
-        )
+        layout, nbytes = _packed_layout(capacity, max_num_blocks, with_state_slots)
+        self._block_tables_offset = layout[-1][3]
+        self._row_bytes = max_num_blocks * torch.int32.itemsize
+        self._packed = torch.zeros(nbytes, dtype=torch.uint8, device=self.device)
+        _bind_packed(self, self._packed, layout, capacity, max_num_blocks)
+        self.slot_mapping.fill_(-1)
+        self.block_tables.fill_(-1)
 
         # Decode 每条 sequence 一个 query token。
         self.cu_seqlens_q = torch.arange(
@@ -140,12 +141,7 @@ class DecodeMetadataBuffers:
         )
 
         self._staging = [
-            _Staging(
-                capacity,
-                max_num_blocks,
-                with_state_slots=with_state_slots,
-                pinned=pinned,
-            )
+            _Staging(capacity, max_num_blocks, layout, nbytes, pinned=pinned)
             for _ in range(staging_slots)
         ]
         self._next_staging = 0
@@ -194,22 +190,17 @@ class DecodeMetadataBuffers:
         elif state_slots is not None:
             raise ValueError("非 hybrid decode metadata 不接受 state_slots")
 
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens = []
-        tables = []
-
-        for seq in seqs:
-            table = seq.block_table
+        tables = [seq.block_table for seq in seqs]
+        for table in tables:
             if len(table) > self.max_num_blocks:
                 raise ValueError(f"block table 长度 {len(table)} 超过缓冲行宽 {self.max_num_blocks}")
 
-            input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(seq.retained_tokens)
-            slot_mapping.append(table[-1] * block_size + seq.last_block_num_tokens - 1)
-            tables.append(table)
+        input_ids = [seq.last_token for seq in seqs]
+        positions = [len(seq) - 1 for seq in seqs]
+        context_lens = [seq.retained_tokens for seq in seqs]
+        slot_mapping = [
+            table[-1] * block_size + seq.last_block_num_tokens - 1 for seq, table in zip(seqs, tables, strict=True)
+        ]
 
         padding = padded_batch - batch
         if padding:
@@ -217,6 +208,7 @@ class DecodeMetadataBuffers:
             positions += [0] * padding
             slot_mapping += [-1] * padding
             context_lens += [0] * padding
+            tables = tables + [()] * padding
 
         staging = self._acquire_staging()
         n = padded_batch
@@ -226,42 +218,13 @@ class DecodeMetadataBuffers:
         host["positions"][:n] = positions
         host["slot_mapping"][:n] = slot_mapping
         host["context_lens"][:n] = context_lens
-
-        block_rows = host["block_tables"]
-        block_rows[:n] = -1
-        for row, table in enumerate(tables):
-            block_rows[row, : len(table)] = table
-
         if self.with_state_slots:
             host["state_slots"][:n] = state_slots
+        self._write_block_rows(staging, tables)
 
-        non_blocking = staging.event is not None
-        self.input_ids[:n].copy_(
-            staging.input_ids[:n],
-            non_blocking=non_blocking,
-        )
-        self.positions[:n].copy_(
-            staging.positions[:n],
-            non_blocking=non_blocking,
-        )
-        self.slot_mapping[:n].copy_(
-            staging.slot_mapping[:n],
-            non_blocking=non_blocking,
-        )
-        self.context_lens[:n].copy_(
-            staging.context_lens[:n],
-            non_blocking=non_blocking,
-        )
-        self.block_tables[:n].copy_(
-            staging.block_tables[:n],
-            non_blocking=non_blocking,
-        )
-
-        if self.with_state_slots:
-            self.state_slots[:n].copy_(
-                staging.state_slots[:n],
-                non_blocking=non_blocking,
-            )
+        # 一次拷到第 n 行页表末尾；标量区第 n 行之后的旧值随之覆盖 device，但不在任何视图里。
+        nbytes = self._block_tables_offset + n * self._row_bytes
+        self._packed[:nbytes].copy_(staging.packed[:nbytes], non_blocking=staging.event is not None)
 
         if staging.event is not None:
             staging.event.record(torch.cuda.current_stream(self.device))
@@ -281,6 +244,30 @@ class DecodeMetadataBuffers:
             owner=id(self),
             generation=self.generation,
         )
+
+    @staticmethod
+    def _write_block_rows(staging: _Staging, tables) -> None:
+        """只改写本 staging slot 中与上次内容不同的页表元素。
+
+        decode 期间页表多数步不变、换块时只在末尾追加一页；逐行与该 slot 上次写入的内容比较（list 比较
+        先比对象身份，未变时近乎 memcmp），只把变化部分转成 int32。行内容整段比较，因此行换了序列、
+        页表被原地改写或缩短都会落到整行重写，不依赖序列身份。
+        """
+        rows = staging.np["block_tables"]
+        for row, table in enumerate(tables):
+            old = staging.table_rows[row]
+            known = len(old)
+            length = len(table)
+            if length == known and table == old:
+                continue
+            if length > known and table[:known] == old:
+                rows[row, known:length] = table[known:]
+                old.extend(table[known:])
+                continue
+            rows[row, :length] = table
+            if length < known:
+                rows[row, length:known] = -1
+            staging.table_rows[row] = list(table)
 
     def write_capture(
         self,

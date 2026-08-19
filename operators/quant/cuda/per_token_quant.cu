@@ -201,6 +201,9 @@ std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at
                                                    const std::optional<at::Tensor> &residual, double weight_offset);
 std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor &x);
 std::vector<at::Tensor> attention_gate_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate);
+std::vector<at::Tensor> qk_rmsnorm_rope_cuda(const at::Tensor &query, const at::Tensor &key, const at::Tensor &q_weight,
+                                             const at::Tensor &k_weight, const at::Tensor &cos_sin_cache,
+                                             const at::Tensor &positions, int64_t rotary_dim, double eps);
 
 }  // namespace nano_fused_quant
 
@@ -212,4 +215,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rmsnorm_quantized_fp8", &nano_fused_quant::rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("weight"),
           py::arg("eps"), py::arg("residual") = std::nullopt, py::arg("weight_offset") = 0.0);
     m.def("silu_and_mul_quantized_fp8", &nano_fused_quant::silu_and_mul_quantized_fp8_cuda, py::arg("x"));
+    m.def("qk_rmsnorm_rope", &nano_fused_quant::qk_rmsnorm_rope_cuda, py::arg("query"), py::arg("key"),
+          py::arg("q_weight"), py::arg("k_weight"), py::arg("cos_sin_cache"), py::arg("positions"),
+          py::arg("rotary_dim"), py::arg("eps"));
 }

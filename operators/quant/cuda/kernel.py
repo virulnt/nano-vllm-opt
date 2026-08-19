@@ -15,6 +15,7 @@ __all__ = [
     "attention_gate_quantized_fp8",
     "fp8_quant_per_token",
     "load_extension",
+    "qk_rmsnorm_rope",
     "rmsnorm_quantized_fp8",
     "silu_and_mul_quantized_fp8",
 ]
@@ -29,11 +30,14 @@ _EXTENSION = LazyCudaExtension(
     sources=[
         _NATIVE_DIR / "per_token_quant.cu",
         _NATIVE_DIR / "producer_fp8.cu",
+        _NATIVE_DIR / "qk_norm_rope.cu",
     ],
     include_dirs=[_NATIVE_DIR],
     extra_cuda_cflags=[
         "--expt-relaxed-constexpr",
         "--expt-extended-lambda",
+        # qk_rmsnorm_rope 的 RoPE position 越界防护是 device assert，不能被 NDEBUG 删掉。
+        "-UNDEBUG",
         # 不开 --use_fast_math：expf 换为 __expf 会改变 SiLU 输出及量化舍入。
     ],
 )
@@ -110,3 +114,30 @@ def silu_and_mul_quantized_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
         形状 ``x.shape[:-1]``。
     """
     return tuple(load_extension().silu_and_mul_quantized_fp8(x))
+
+
+def qk_rmsnorm_rope(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    rotary_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Qwen3.5 attention 的 Q/K 1-centered RMSNorm + 部分 RoPE，一次 launch 输出连续 BF16 Q/K。
+
+    Args:
+        query: ``[T, NQ, D]`` BF16，末维连续；允许 q_proj 输出 split gate 后带 stride 的 view。
+        key: ``[T, NK, D]`` BF16，约束同 ``query``。
+        q_weight / k_weight: ``[D]`` BF16，1-centered（实际乘 ``1 + w``）。
+        cos_sin_cache: ``[max_pos, 1, rotary_dim]`` FP32，``RotaryEmbedding.cos_sin_cache``。
+        positions: ``[T]`` int64 CUDA；越界由 device assert 拒绝。
+        rotary_dim: 前 ``rotary_dim`` 维做 RoPE，其余原样输出。
+
+    norm 结果先舍到 BF16 再旋转，旋转的乘法分别舍入、不收缩为 FMA，与 eager 的
+    ``Qwen3_5RMSNorm`` + ``apply_rotary_emb`` 舍入点一致；平方和归约次序不同，norm 输出可差 1 个 BF16 ulp。
+    """
+    return tuple(load_extension().qk_rmsnorm_rope(
+        query, key, q_weight, k_weight, cos_sin_cache, positions, int(rotary_dim), float(eps)))

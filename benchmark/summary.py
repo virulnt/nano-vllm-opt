@@ -1239,10 +1239,10 @@ def render_tables(summary: dict) -> str:
         lines.append("")
         t1_matrix = summary.get("matrix", {}).get("table1", {})
         if _seed_count(t1_matrix) == 1:
-            lines.append(f"成对降幅（相对 Baseline；{_repeat_text(t1_matrix)}，逐组配对后取中位数；"
+            lines.append(f"成对降幅（相对 {TABLE1_ROW_LABELS[spec.baseline_arm]}；{_repeat_text(t1_matrix)}，逐组配对后取中位数；"
                          "重复只反映运行波动，不是多个独立负载）：")
         else:
-            lines.append("成对降幅（相对 Baseline，逐组配对后取中位数；两轴有重叠，不可相加）：")
+            lines.append(f"成对降幅（相对 {TABLE1_ROW_LABELS[spec.baseline_arm]}，逐组配对后取中位数；两轴有重叠，不可相加）：")
         lines.append("")
         lines += ["| 执行路径 | " + " | ".join(f"C={c}" for c in columns) + " |",
                   "| --- | " + " | ".join("---:" for _ in columns) + " |"]

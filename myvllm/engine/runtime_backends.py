@@ -240,6 +240,15 @@ def _warmup_gdn_flashinfer(config) -> None:
 def bind_model_backends(model, config, enforce_eager: bool) -> int:
     """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
     _warmup_cute_gemm(model, config)
+    qkv_binder = getattr(model, "set_decode_qkv_preprocess_backend", None)
+    if qkv_binder is not None:
+        if config.decode_qkv_preprocess_backend == "cuda":
+            from operators.quant.cuda import load_extension as load_quant_extension
+
+            load_quant_extension()  # 服务前完成 JIT，graph capture 时不再编译
+        qkv_binder(config.decode_qkv_preprocess_backend)
+    elif config.decode_qkv_preprocess_backend != "unfused":
+        raise RuntimeError(f"当前模型不支持 decode_qkv_preprocess_backend={config.decode_qkv_preprocess_backend!r}")
     backend = config.gdn_decode_frontend_backend
     binder = getattr(model, "set_gdn_decode_frontend_backend", None)
     if binder is None:
