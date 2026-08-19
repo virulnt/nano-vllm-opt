@@ -957,7 +957,45 @@ prefill 与延迟均按各自轮内配对报告范围，不把它们伪装成完
 
 ## 7. 质量与正确性
 
-完整 C-Eval（1,346 题）与 GSM8K（1,319 题）历史评测使用 CUDA Graph、seed 0：
+### 7.1 日常 PPL 质量门禁
+
+日常量化质量观测使用固定的 WikiText-2 raw test，而不是 C-Eval/GSM8K。语料为
+`Salesforce/wikitext` 的 `wikitext-2-raw-v1` / `test`；固定文件
+`tests/benchmarks/wikitext2_test.raw.txt` 的 SHA256 是
+`173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08`。worker 将全文以
+`tokenizer.encode(raw_text, add_special_tokens=False)` 编为一个连续 stream：不插 BOS/EOS，不套
+chat template，不生成文本，也不调用 sampler。
+
+每个 window 的 logits 第 `i` 行预测 token `i+1`；首窗计分 `[1, end)`，后续滑窗只计最后
+`stride` 个 target。NLL 在 FP32 的 cross entropy 中逐块计算并以 Python float 累计，最终使用全局
+`sum_nll / num_scored_tokens`，不平均各 window 的 PPL。固定协议为 `context_length=2048`、
+`stride=512`、`cache_chunk_size=256`、`enforce_eager=True`；`cache_aware` 强制调用
+`forward_logits_chunked()`，后续 chunk 回读分页 KV。
+
+在 RTX 4070 SUPER 12 GB、Qwen3-4B、299,078 tokenizer tokens、582 windows 上的完整四配置
+cache-aware 结果如下。每项 JSON 和 manifest 位于本地 ignored 的 `data/ppl/`，文件名对应表中
+配置的 `*-cache-aware-full.{json,manifest.json}`：
+
+| 配置 | mean NLL | PPL | 配对 reference | Δmean NLL | PPL ratio |
+|---|---:|---:|---|---:|---:|
+| FP16 权重 + FP16 KV | 2.428460 | 11.341404 | — | — | — |
+| W8A8 权重 + FP16 KV | 2.423051 | 11.280226 | FP16 + FP16 KV | −0.005409 | 0.994606 |
+| W8A8 权重 + INT8 KV | 2.424764 | 11.299559 | W8A8 + FP16 KV | +0.001712 | 1.001714 |
+| W8A8 权重 + FP8 KV | 2.425828 | 11.311589 | W8A8 + FP16 KV | +0.002776 | 1.002780 |
+
+同一 FP16 格重跑一次的 Δmean NLL、ΔPPL 均为 0。64K-token profile 保留了 W8A8 的三种 KV
+配置排序（FP16 KV < INT8 KV < FP8 KV）；16K profile 将 INT8 KV 排到 W8A8 FP16 KV 之前，未保留
+完整 split 排序，故不能作日常 regression profile。当前证据只足以报告指标，尚未校准阻断阈值。
+
+PPL 只测平均 next-token distribution 变化，不能换算 task accuracy，更不能作为 active eviction
+质量证据：`forward_logits_chunked()` 不进入 scheduler 的 CRITICAL pressure 状态机，不证明
+`evicted_blocks > 0`。真实 active eviction 的质量证据仍是
+`tests/benchmarks/eviction_retention.py`，它必须同时报告 reclaim telemetry 与 retention 结果。
+
+### 7.2 按需 task validation（历史）
+
+完整 C-Eval（1,346 题）与 GSM8K（1,319 题）的历史评测使用 CUDA Graph、seed 0；它们保留为
+按需 task validation，不再是每次量化回归的默认门禁：
 
 | 配置 | C-Eval macro accuracy | GSM8K exact match |
 |---|---:|---:|
@@ -1008,8 +1046,8 @@ prefill 与延迟均按各自轮内配对报告范围，不把它们伪装成完
   **该格作废**（指纹校验会自动判出这种格）。两批产物由**不同的 ARC 实现**产生，不可混读；
 - 历史原始 JSON、manifest、日志和旧入口已经清理，本报告保留数字与方法边界，但不构成当前
   工作树的可复现 benchmark 声明。本轮（§4.5 之后）的原始 JSON、manifest 与日志在本地
-  `logs/bench-2026-09-03/`，§5.3 的三档质量结果在本地 `data/quality-eval-local/`；两个目录
-  按 `.gitignore` 均不入库。
+  `logs/bench-2026-09-03/`，历史 task validation 在 `data/quality-eval-local/`，§7.1 的 PPL
+  JSON 与 manifest 在 `data/ppl/`；三个目录均按 `.gitignore` 不入库。
 
 ## 9. 验证
 
@@ -1017,7 +1055,8 @@ prefill 与延迟均按各自轮内配对报告范围，不把它们伪装成完
 
 ```bash
 uv sync --extra dev
-uv run python -m compileall -q myvllm operators
+uv run python -m compileall -q myvllm operators tests/benchmarks/ppl_eval.py
+uv run pytest tests/benchmarks/test_ppl_eval.py -q
 uv run pytest tests -q -m "not gpu"
 uv run pytest tests -q
 ```
