@@ -240,8 +240,7 @@ def op_paper_cell_group(req) -> dict:
     import torch
 
     from myvllm import LLM, SamplingParams
-    from tests.benchmarks.bench_serving import _CELL_ERRORS
-    from tests.benchmarks.steploop import warmup_shapes
+    from tests.benchmarks.serving_common import _CELL_ERRORS, warmup_shapes
 
     cfg = req.config
     policies = list(cfg["policies"])
@@ -350,7 +349,7 @@ def _paper_policy_cell(
 
     from myvllm import SamplingParams
     from tests.benchmarks.bench_prefix_cache import hit_capture, prefill_accounting
-    from tests.benchmarks.bench_serving import _ServingProbe
+    from tests.benchmarks.serving_common import _ServingProbe
     from tests.benchmarks.steploop import percentile, run_offline_batches
 
     manager = llm.scheduler.block_manager

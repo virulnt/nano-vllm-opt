@@ -13,11 +13,11 @@ from operators.kv_cache.contracts import KV_SCALE_MIN, SCORE_EPS
 
 __all__ = [
     "fused_qk_norm_rope_quant_store",
+    "load_extension",
+    "materialize_quantized",
+    "store_fp8",
     "store_fp16",
     "store_int8",
-    "store_fp8",
-    "materialize_quantized",
-    "load_extension",
 ]
 
 _NATIVE_DIR = Path(__file__).resolve().parent

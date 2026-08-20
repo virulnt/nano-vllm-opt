@@ -1,0 +1,288 @@
+"""Qwen3.5 dense text backbone for the initial BF16 hybrid-model bring-up."""
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from transformers import Qwen3_5TextConfig
+
+from myvllm.layers.activation import SiluAndMul
+from myvllm.layers.attention import Attention
+from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
+from myvllm.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
+from myvllm.layers.rotary_embedding import get_rope
+from myvllm.utils.context import get_context
+
+
+def _fla_gated_delta_rule(decode: bool, *args, **kwargs):
+    """调用显式要求的 FLA GDN kernel；缺依赖时禁止退回 PyTorch recurrence。"""
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+    except ImportError as exc:
+        raise ImportError(
+            "Qwen3.5 GDN 需要 flash-linear-attention；请安装项目锁定的 CUDA extra"
+        ) from exc
+    impl = fused_recurrent_gated_delta_rule if decode else chunk_gated_delta_rule
+    return impl(*args, **kwargs)
+
+
+class Qwen3_5RMSNorm(nn.Module):
+    """Qwen3.5 的 1-centered RMSNorm；checkpoint 权重以零为中心。"""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.zeros(hidden_size))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        output = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
+        return (output * (1.0 + self.weight.float())).to(x.dtype)
+
+
+class Qwen3_5RMSNormGated(nn.Module):
+    """GDN 输出的 per-value-head RMSNorm + SiLU gate。"""
+
+    def __init__(self, head_dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(head_dim))
+
+    def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        normalized = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
+        normalized = self.weight * normalized.to(x.dtype)
+        return (normalized * F.silu(gate.float())).to(x.dtype)
+
+
+class Qwen3_5Attention(nn.Module):
+    """8 个 full-attention layer 使用的 gated GQA + partial RoPE。"""
+
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        super().__init__()
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+        self.scaling = self.head_dim**-0.5
+
+        # q_proj 的后半部分是 attention output gate，不属于 attention query。
+        self.q_proj = ColumnParallelLinear(config.hidden_size, self.q_size * 2, bias=config.attention_bias)
+        self.k_proj = ColumnParallelLinear(config.hidden_size, self.kv_size, bias=config.attention_bias)
+        self.v_proj = ColumnParallelLinear(config.hidden_size, self.kv_size, bias=config.attention_bias)
+        self.o_proj = RowParallelLinear(self.q_size, config.hidden_size, bias=config.attention_bias)
+        self.q_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps)
+        self.k_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps)
+
+        rope = config.rope_parameters
+        rotary_dim = int(self.head_dim * rope.get("partial_rotary_factor", 1.0))
+        self.rotary_emb = get_rope(
+            self.head_dim,
+            rotary_dim=rotary_dim,
+            max_position=config.max_position_embeddings,
+            base=rope["rope_theta"],
+        )
+        self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
+
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        query, gate = self.q_proj(hidden_states).view(-1, self.num_heads, self.head_dim * 2).chunk(2, dim=-1)
+        key = self.k_proj(hidden_states).view(-1, self.num_kv_heads, self.head_dim)
+        value = self.v_proj(hidden_states).view(-1, self.num_kv_heads, self.head_dim)
+        query = self.q_norm(query)
+        key = self.k_norm(key)
+        query, key = self.rotary_emb(positions, query, key)
+        output = self.attn(query, key, value).flatten(1)
+        output = output * torch.sigmoid(gate.flatten(1))
+        return self.o_proj(output)
+
+
+class Qwen3_5GatedDeltaNet(nn.Module):
+    """FLA Gated DeltaNet over packed token-major sequences.
+
+    ``conv_state_cache`` has layout ``(capacity, conv_dim, kernel)`` in model
+    dtype; ``recurrent_state_cache`` is ``(capacity, value_heads, key_dim,
+    value_dim)`` FP32. ModelRunner binds one layer slice after warmup.
+    """
+
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        super().__init__()
+        self.num_key_heads = config.linear_num_key_heads
+        self.num_value_heads = config.linear_num_value_heads
+        self.key_head_dim = config.linear_key_head_dim
+        self.value_head_dim = config.linear_value_head_dim
+        self.key_dim = self.num_key_heads * self.key_head_dim
+        self.value_dim = self.num_value_heads * self.value_head_dim
+        self.conv_dim = self.key_dim * 2 + self.value_dim
+        self.conv_kernel_size = config.linear_conv_kernel_dim
+
+        self.in_proj_qkv = ColumnParallelLinear(config.hidden_size, self.conv_dim, bias=False)
+        self.in_proj_z = ColumnParallelLinear(config.hidden_size, self.value_dim, bias=False)
+        self.in_proj_b = ColumnParallelLinear(config.hidden_size, self.num_value_heads, bias=False)
+        self.in_proj_a = ColumnParallelLinear(config.hidden_size, self.num_value_heads, bias=False)
+        self.conv1d = nn.Conv1d(
+            self.conv_dim,
+            self.conv_dim,
+            self.conv_kernel_size,
+            groups=self.conv_dim,
+            bias=False,
+        )
+        self.dt_bias = nn.Parameter(torch.ones(self.num_value_heads))
+        self.A_log = nn.Parameter(torch.empty(self.num_value_heads, dtype=torch.float32))
+        self.norm = Qwen3_5RMSNormGated(self.value_head_dim, config.rms_norm_eps)
+        self.out_proj = RowParallelLinear(self.value_dim, config.hidden_size, bias=False)
+
+        # 空张量表示 warmup/no-cache；正式请求前由 hybrid state layout 绑定。
+        self.conv_state_cache = torch.tensor([])
+        self.recurrent_state_cache = torch.tensor([])
+
+    def _causal_conv(self, mixed_qkv: torch.Tensor) -> torch.Tensor:
+        context = get_context()
+        lengths = context.query_lengths or (mixed_qkv.shape[0],)
+        if sum(lengths) != mixed_qkv.shape[0]:
+            raise ValueError(f"GDN query_lengths 覆盖 {sum(lengths)}/{mixed_qkv.shape[0]} 个 token")
+        has_cache = self.conv_state_cache.numel() > 0
+        if has_cache:
+            if context.state_slots is None or context.state_slots.numel() != len(lengths):
+                raise RuntimeError("GDN state cache 已绑定，但 Context.state_slots 与序列数不一致")
+            states = self.conv_state_cache.index_select(0, context.state_slots)
+        else:
+            states = mixed_qkv.new_zeros((len(lengths), self.conv_dim, self.conv_kernel_size))
+
+        outputs = []
+        next_states = []
+        offset = 0
+        for index, length in enumerate(lengths):
+            current = mixed_qkv[offset : offset + length].transpose(0, 1)
+            history_and_current = torch.cat((states[index], current), dim=-1)
+            # valid depthwise convolution 的第 0 行只覆盖旧 history；从第 1 行起
+            # 才依次对应本轮 token，避免 packed sequences 在卷积窗口内串扰。
+            convolved = F.conv1d(history_and_current.unsqueeze(0), self.conv1d.weight, groups=self.conv_dim)
+            outputs.append(F.silu(convolved[0, :, 1:].transpose(0, 1)))
+            next_states.append(history_and_current[:, -self.conv_kernel_size :])
+            offset += length
+        if has_cache:
+            self.conv_state_cache.index_copy_(0, context.state_slots, torch.stack(next_states))
+        return torch.cat(outputs, dim=0)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        context = get_context()
+        if context.cu_seqlens_q is None:
+            raise RuntimeError("Qwen3.5 GDN 需要 packed sequence cu_seqlens_q")
+
+        mixed_qkv = self._causal_conv(self.in_proj_qkv(hidden_states))
+        query, key, value = mixed_qkv.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
+        query = query.view(1, -1, self.num_key_heads, self.key_head_dim)
+        key = key.view(1, -1, self.num_key_heads, self.key_head_dim)
+        value = value.view(1, -1, self.num_value_heads, self.value_head_dim)
+        z = self.in_proj_z(hidden_states).view(-1, self.value_head_dim)
+        beta = self.in_proj_b(hidden_states).sigmoid().view(1, -1, self.num_value_heads)
+        a = self.in_proj_a(hidden_states)
+        gate = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        gate = gate.view(1, -1, self.num_value_heads)
+
+        repeats = self.num_value_heads // self.num_key_heads
+        query = query.repeat_interleave(repeats, dim=2)
+        key = key.repeat_interleave(repeats, dim=2)
+        has_cache = self.recurrent_state_cache.numel() > 0
+        initial_state = (
+            self.recurrent_state_cache.index_select(0, context.state_slots) if has_cache else None
+        )
+        output, final_state = _fla_gated_delta_rule(
+            not context.is_prefill,
+            query,
+            key,
+            value,
+            g=gate,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=has_cache,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=context.cu_seqlens_q,
+        )
+        if has_cache:
+            self.recurrent_state_cache.index_copy_(0, context.state_slots, final_state.float())
+        output = self.norm(output.reshape(-1, self.value_head_dim), z)
+        return self.out_proj(output.view(-1, self.value_dim))
+
+
+class Qwen3_5MLP(nn.Module):
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            config.hidden_size, [config.intermediate_size, config.intermediate_size], bias=False
+        )
+        self.down_proj = RowParallelLinear(config.intermediate_size, config.hidden_size, bias=False)
+        self.act_fn = SiluAndMul()
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.act_fn(self.gate_up_proj(hidden_states)))
+
+
+class Qwen3_5DecoderLayer(nn.Module):
+    def __init__(self, config: Qwen3_5TextConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.layer_type = config.layer_types[layer_idx]
+        if self.layer_type == "linear_attention":
+            self.linear_attn = Qwen3_5GatedDeltaNet(config)
+        elif self.layer_type == "full_attention":
+            self.self_attn = Qwen3_5Attention(config)
+        else:
+            raise ValueError(f"未知 Qwen3.5 layer type: {self.layer_type!r}")
+        self.mlp = Qwen3_5MLP(config)
+        self.input_layernorm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        normalized = self.input_layernorm(hidden_states)
+        if self.layer_type == "linear_attention":
+            hidden_states = hidden_states + self.linear_attn(normalized)
+        else:
+            hidden_states = hidden_states + self.self_attn(positions, normalized)
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+
+
+class Qwen3_5Model(nn.Module):
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        super().__init__()
+        self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [Qwen3_5DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+        )
+        self.norm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            hidden_states = layer(positions, hidden_states)
+        return self.norm(hidden_states)
+
+
+class Qwen3_5ForCausalLM(nn.Module):
+    """只加载官方 multimodal checkpoint 的 language model 权重。"""
+
+    packed_modules_mapping = {
+        "gate_proj": ("gate_up_proj", 0),
+        "up_proj": ("gate_up_proj", 1),
+    }
+
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        super().__init__()
+        self.model = Qwen3_5Model(config)
+        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        if not config.tie_word_embeddings:
+            raise ValueError("Qwen3.5 text-only 首阶段只支持 tied embeddings")
+        self.lm_head.weight = self.model.embed_tokens.weight
+
+    @staticmethod
+    def map_checkpoint_weight_name(name: str) -> str | None:
+        """把 conditional-generation checkpoint 映射到 text-only module tree。"""
+        if name.startswith("model.visual.") or name.startswith("mtp."):
+            return None
+        prefix = "model.language_model."
+        if name.startswith(prefix):
+            return "model." + name[len(prefix) :]
+        return name
+
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        return self.model(input_ids, positions)
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(hidden_states)

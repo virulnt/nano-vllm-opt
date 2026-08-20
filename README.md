@@ -6,7 +6,7 @@
 
 核心贡献：
 
-1. 量化推理链路：打通 INT8/FP8 W8A8 与 per-token-per-KV-head 8-bit KV Cache；开环请求压测中，以 99% 请求满足 TTFT≤500 ms、平均 TPOT≤30 ms 为服务目标，最高稳定到达率由 FP16 基线的 1 req/s 提升至 INT8 W8A8 的 6 req/s，叠加 INT8 KV 后达到 10 req/s；固定 WikiText-2 raw PPL 作为日常量化质量观测门禁，C-Eval/GSM8K 保留为按需 task validation。
+1. 量化推理链路：打通 INT8/FP8 W8A8 与 per-token-per-KV-head 8-bit KV Cache；固定 WikiText-2 raw PPL 作为日常量化质量观测门禁，C-Eval/GSM8K 保留为按需 task validation。Serving 指标已切换至新的 open-loop 协议，正式多 seed 结果待重测确认。
 2. CUDA 算子融合：为 RMSNorm、SiLU 实现 per-token 动态量化融合算子，避免中间激活写回与回读；并将 KV 反量化融合进 Attention 计算路径，相比先反量化再计算的两阶段路径延迟由 3.11 ms 降至 1.26 ms，同时在 16K 上下文、batch=8 下避免物化约 512 MiB FP16 KV 中间张量。
 3. 三级 KV 风险驱逐：以真实 KV pool utilization 和近期 preemption 作为 CRITICAL 门槛；仅在严重压力下按 V/K page-mean score 回收一个独占页，避免把有损 reclaim 当成常规压缩。当前 8K 单波实验未达到默认门槛，尚无可宣称吞吐或长上下文质量收益。
 
@@ -18,42 +18,24 @@ uv sync --extra dev
 
 ## 实测结果
 
-### Serving 消融
+### Serving（待新协议重测）
 
-统一配置：Qwen3-4B、CUDA attention、eager、`max_num_batched_tokens=8192`、
-`max_num_seqs=64`；逐请求分位数跨 wave 汇合，SLO 上限补测至相邻整数。
+Serving 已统一为持续泊松到达的 open-loop：engine warmup 后依次执行 traffic warmup、measurement 与 drain。请求级报告 TTFT、request TPOT、E2E/TTLT，流式交付报告真实 token-level ITL；同一测量窗口分列 offered、admitted、completed、request goodput 与 output throughput。timeout 和未完成请求保留在联合 SLO 分母中，逐秒保存 queue、KV 利用率、preemption 与 recomputed prefill token 时间序列。
 
-短请求 512+256，Interactive 档（TTFT p99 ≤ 500 ms / TPOT p99 ≤ 30 ms）：
+旧的 closed-loop 并发上限、旧 finite-request goodput 和相关数字已删除，不能与新 JSON 比较或换名复用。正式 headline 仅在每个边界 rate 完成至少 3 seeds、每 seed 至少 100 条且聚合至少 1,000 条 measurement 请求后填写；其名称为“有限测量窗口内最高确认 SLO 通过到达率”，不表示生产长期稳定 QPS。
 
-| 阶段 | KV 容量(token) | SLO 并发上限 | 最低失败并发 | 上限处瓶颈 | 上限处 KV 利用率 | 上限处输出吞吐 |
-|---|--:|--:|--:|---|--:|--:|
-| FP16 基线 | 11056 | 8 | 9 | `unsaturated` | 55.6% | 360.1 tok/s |
-| +W8A8(INT8 权重) | 36064(3.26×) | 21 | 22 | `token_budget_bound` | 44.7% | 1163.7 tok/s |
-| +INT8 KV | 69952(1.94×) | 21 | 22 | `token_budget_bound` | 23.1% | **1347.7 tok/s** |
+复现入口：
 
-长请求 4096+256，Server 档（2000 ms / 100 ms）：
+```bash
+uv run python tests/benchmarks/bench_serving.py \
+  --model "$MYVLLM_TEST_MODEL_4B" \
+  --quantization none --kvcache-dtype fp16 --workload short \
+  --rates 1 --seeds 0 \
+  --warmup-duration-s 5 --measurement-duration-s 15 --drain-timeout-s 60 \
+  --json data/serving/fp16-smoke.json
+```
 
-| 阶段 | KV 容量(token) | SLO 并发上限 | 最低失败并发 | 上限处输出吞吐 | 最大抢占 | 最大重算 prefill token |
-|---|--:|--:|--:|--:|--:|--:|
-| FP16 基线 | 13008 | 3 | 4 | 86.0 tok/s | 4 | 17265 |
-| +W8A8(INT8 权重) | 37888 | 7 | 8 | 232.6 tok/s | 1 | 4201 |
-| +INT8 KV | 73504 | 7 | 8 | **293.5 tok/s** | 0 | 0 |
-
-INT8 KV 未继续提高闭环 SLO 上限（受 token 预算和 prefill 限制），但上限处输出吞吐分别提升至
-1347.7 和 293.5 tok/s，并在长请求中消除抢占与重算。
-
-开环 SLO sustainable offered-rate（DistServe / MLPerf server 的 goodput 定义；512+256、泊松到达、
-逐请求 TTFT ≤ 500 ms、平均 TPOT ≤ 30 ms、达成率 ≥ 99%）：
-
-| 阶段 | Sustainable offered-rate 区间 | 首个失败到达率 | 该点抢占 | 该点判定 |
-|---|---|---|--:|---|
-| FP16 基线 | 1..<2 req/s | 2 req/s（96.9%） | 4 | `kv_bound` |
-| +W8A8(INT8 权重) | 6..<8 req/s | 8 req/s（93.0%） | 4 | `kv_bound` |
-| +INT8 KV | **11..<12 req/s** | 12 req/s（91.4%） | 0 | `unsaturated` |
-
-W8A8 将闭环上限从 8/3 提升至 21/7，开环 sustainable offered-rate 至少提升 3×；INT8 KV 进一步
-提升至 11..<12 req/s，并在 8 req/s 消除抢占。其 TPOT 在所有已测到达率上均低于 FP16 KV 路径。
-完整瓶颈分析与 kernel 修复过程见[优化报告](docs/optimization-report.md) §3–§4。
+完整协议、结果边界和重测状态见[优化报告](docs/optimization-report.md) §3。
 
 ### ARC 前缀缓存替换
 

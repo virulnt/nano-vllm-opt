@@ -40,7 +40,8 @@ def op_kv_tier_scan(req) -> dict:
     from myvllm import LLM, SamplingParams
     from myvllm.engine.kv_backend import set_kv_backend
     from tests.benchmarks.kv_budget import budget_cell, probe_kv_budget
-    from tests.benchmarks.steploop import run_with_latency, warmup_shapes
+    from tests.benchmarks.serving_common import warmup_shapes
+    from tests.benchmarks.steploop import run_decode_diagnostic
 
     cfg = req.config
     tier = cfg["tier"]
@@ -121,7 +122,7 @@ def op_kv_tier_scan(req) -> dict:
         try:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
-            run = run_with_latency(llm, prompts, params)  # LLM 即 LLMEngine
+            run = run_decode_diagnostic(llm, prompts, params)  # LLM 即 LLMEngine
             torch.cuda.synchronize()
         except oom_errors as e:
             cells.append({**base, "status": f"oom:{e!r}"[:300]})
@@ -143,7 +144,7 @@ def op_kv_tier_scan(req) -> dict:
 def format_slope(rows: list[dict], batches: list[int], contexts: list[int]) -> str:
     """稳态逐 token 延迟（ms）对上下文长度，三档同表——斜率图的数据源。
 
-    取 `tpot_steady_mean_s`：batch>1 时后到序列的预填充步会插进先到序列的 token
+    取 `decode_interval_mean_s`：batch>1 时后到序列的预填充步会插进先到序列的 token
     间隔，整段 TPOT 会被抬高数倍，那是预填充成本而非解码成本。
     """
     index = {(r["tier"], r["batch"], r["length"]): r for r in rows}
@@ -161,7 +162,7 @@ def format_slope(rows: list[dict], batches: list[int], contexts: list[int]) -> s
                 elif row["status"] != "ok":
                     cells.append("池不足" if row["status"] == "kv_pool_too_small" else "OOM")
                 else:
-                    value = row.get("tpot_steady_mean_s") or row.get("tpot_mean_s")
+                    value = row.get("decode_interval_mean_s")
                     cells.append(f"{value * 1000:.1f}" if value else "—")
             lines.append(f"| {tier} | " + " | ".join(cells) + " |")
     return "\n".join(lines)

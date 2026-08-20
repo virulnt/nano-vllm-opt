@@ -1,4 +1,11 @@
-"""逐序列 TTFT 与逐 token 延迟埋点，直接驱动 `LLMEngine` 的请求与 step 循环。单步产出多个 token 时，时间戳均匀分配到上次记账时刻与本步结束时刻之间，以处理投机解码。"""
+"""逐序列 TTFT 与逐 token 延迟埋点，直接驱动 `LLMEngine` 的请求与 step 循环。单步产出
+多个 token 时，时间戳均匀分配到上次记账时刻与本步结束时刻之间，以处理投机解码。
+
+只保留诊断与离线批驱动（`run_decode_diagnostic`、`run_offline_batches`）：serving 的
+open-loop 到达驱动与真实交付时刻记录已迁到 `serving_runner.py`（不做均匀插值），
+不在本模块重复。`run_decode_diagnostic` 仍对多 token 做均匀插值，是 eviction_matrix
+/ kv_engine_scan 的归因近似，不代表 serving 路径的真实观测。
+"""
 
 import math
 from dataclasses import dataclass, field
@@ -12,18 +19,18 @@ class SeqLatency:
 
     seq_id: int
     ttft_s: float | None  # 首字延迟；序列未产出任何 token 时为 None
-    tpot_mean_s: float | None  # 逐 token 延迟均值；输出 ≤1 token 时为 None
-    tpot_p50_s: float | None
-    tpot_p99_s: float | None
+    diagnostic_interval_mean_s: float | None  # 诊断用的逐 token 间隔均值；输出 ≤1 token 时为 None
+    diagnostic_interval_p50_s: float | None
+    diagnostic_interval_p99_s: float | None
     # 稳态逐 token 延迟：只统计「全部序列都已出首字」之后、且本步没有混入
     # 其它序列预填充工作的间隔。批量场景下后加入序列的预填充步会插在先到
     # 序列的两个 token 之间，把它算进 TPOT 会得到虚高数倍的值——那是预填充
     # 成本，不是解码成本。仅按「首字时刻」过滤不够：固定显存池下序列分批
     # 錯开入场（一条跑完、下一条才开始预填充）时，后一波的预填充会插在
     # 已经过了稳态起点的序列的最后一个间隔里，必须额外按「产出该 token 的
-    # 那一步是否混有预填充」逐 token 过滤才能排除（见 run_with_latency）。
-    tpot_steady_mean_s: float | None
-    tpot_steady_p99_s: float | None
+    # 那一步是否混有预填充」逐 token 过滤才能排除（见 run_decode_diagnostic）。
+    decode_interval_mean_s: float | None
+    decode_interval_p99_s: float | None
     num_output_tokens: int
     num_cached_tokens: int  # 前缀命中的 prompt token 数
     finish_reason: str | None
@@ -50,8 +57,8 @@ class RunLatency:
             {
                 "seq_id": s.seq_id,
                 "ttft_s": s.ttft_s,
-                "tpot_mean_s": s.tpot_mean_s,
-                "tpot_steady_mean_s": s.tpot_steady_mean_s,
+                "diagnostic_interval_mean_s": s.diagnostic_interval_mean_s,
+                "decode_interval_mean_s": s.decode_interval_mean_s,
                 "num_output_tokens": s.num_output_tokens,
                 "num_cached_tokens": s.num_cached_tokens,
                 "finish_reason": s.finish_reason,
@@ -68,8 +75,8 @@ class RunLatency:
         中位数。
         """
         ttfts = [s.ttft_s for s in self.seqs if s.ttft_s is not None]
-        tpots = [s.tpot_mean_s for s in self.seqs if s.tpot_mean_s is not None]
-        steady = [s.tpot_steady_mean_s for s in self.seqs if s.tpot_steady_mean_s is not None]
+        intervals = [s.diagnostic_interval_mean_s for s in self.seqs if s.diagnostic_interval_mean_s is not None]
+        steady = [s.decode_interval_mean_s for s in self.seqs if s.decode_interval_mean_s is not None]
         output_tokens = sum(s.num_output_tokens for s in self.seqs)
         return {
             "num_seqs": len(self.seqs),
@@ -81,12 +88,12 @@ class RunLatency:
             "ttft_mean_s": sum(ttfts) / len(ttfts) if ttfts else None,
             "ttft_p50_s": percentile(ttfts, 50),
             "ttft_p99_s": percentile(ttfts, 99),
-            "tpot_mean_s": sum(tpots) / len(tpots) if tpots else None,
-            "tpot_p50_s": percentile(tpots, 50),
-            "tpot_p99_s": percentile(tpots, 99),
-            "tpot_steady_mean_s": sum(steady) / len(steady) if steady else None,
-            "tpot_steady_p99_s": percentile(
-                [s.tpot_steady_p99_s for s in self.seqs if s.tpot_steady_p99_s is not None], 99
+            "diagnostic_interval_mean_s": sum(intervals) / len(intervals) if intervals else None,
+            "diagnostic_interval_p50_s": percentile(intervals, 50),
+            "diagnostic_interval_p99_s": percentile(intervals, 99),
+            "decode_interval_mean_s": sum(steady) / len(steady) if steady else None,
+            "decode_interval_p99_s": percentile(
+                [s.decode_interval_p99_s for s in self.seqs if s.decode_interval_p99_s is not None], 99
             ),
             "cached_tokens": sum(s.num_cached_tokens for s in self.seqs),
         }
@@ -169,11 +176,11 @@ class SeqRecorder:
         return SeqLatency(
             seq_id=self.seq_id,
             ttft_s=self.ttft,
-            tpot_mean_s=sum(deltas) / len(deltas) if deltas else None,
-            tpot_p50_s=percentile(deltas, 50),
-            tpot_p99_s=percentile(deltas, 99),
-            tpot_steady_mean_s=sum(steady) / len(steady) if steady else None,
-            tpot_steady_p99_s=percentile(steady, 99),
+            diagnostic_interval_mean_s=sum(deltas) / len(deltas) if deltas else None,
+            diagnostic_interval_p50_s=percentile(deltas, 50),
+            diagnostic_interval_p99_s=percentile(deltas, 99),
+            decode_interval_mean_s=sum(steady) / len(steady) if steady else None,
+            decode_interval_p99_s=percentile(steady, 99),
             num_output_tokens=self.num_tokens,
             num_cached_tokens=self.num_cached_tokens,
             finish_reason=self.finish_reason,
@@ -255,7 +262,7 @@ def warmup_shapes(engine, sampling_params_factory, prompt_len: int, max_batch: i
         )
 
 
-def run_with_latency(engine, prompts, sampling_params, clock=perf_counter) -> RunLatency:
+def run_decode_diagnostic(engine, prompts, sampling_params, clock=perf_counter) -> RunLatency:
     """提交 prompts 并驱动 step 循环至全部结束，返回逐序列延迟观测。
 
     Args:
@@ -311,169 +318,15 @@ def run_with_latency(engine, prompts, sampling_params, clock=perf_counter) -> Ru
 
 
 @dataclass(slots=True)
-class OpenLoopRun:
-    """一轮开环（按到达时刻加压）step 循环的观测。
-
-    与 `RunLatency` 分开而不是复用：闭环把「并发」当自变量，开环把「请求速率」当
-    自变量，两者的容量读数不能互相替代，共用一个返回类型迟早会被混着解读。
-    """
-
-    seqs: list[SeqLatency] = field(default_factory=list)
-    arrival_offsets_s: list[float] = field(default_factory=list)
-    admission_delays_s: list[float] = field(default_factory=list)
-    wall_s: float = 0.0
-    num_steps: int = 0
-    # 本轮实际执行的预填充 / 解码 token 数，逐 step 累计 `engine.step()` 的返回值。
-    # prefix cache 评测需要的是「实际重算了多少」这个实测量，而不是从 oracle 与命中
-    # 量推导出来的估计；两者对不上就说明命中口径、抢占或 chunked prefill 里有一处
-    # 没被算进去（见 bench_prefix_cache 的 prefill 恒等式）。
-    prefill_tokens: int = 0
-    decode_tokens: int = 0
-    # 单步最长墙钟。入场延迟的合理上界就是它：迭代级调度下，落在某一步执行期间的到达
-    # 只能等该步结束才被接纳。用它把「系统 step 本来就长」和「驱动自己拖后腿」分开。
-    max_step_s: float = 0.0
-
-    def request_records(self) -> list[dict]:
-        """逐请求原始观测；`arrival_offset_s` 供上层裁掉爬坡窗口。"""
-        return [
-            {
-                "seq_id": s.seq_id,
-                "arrival_offset_s": arrival,
-                "admission_delay_s": delay,
-                "ttft_s": s.ttft_s,
-                "tpot_mean_s": s.tpot_mean_s,
-                "tpot_steady_mean_s": s.tpot_steady_mean_s,
-                "num_output_tokens": s.num_output_tokens,
-                "num_cached_tokens": s.num_cached_tokens,
-                "finish_reason": s.finish_reason,
-                "end_offset_s": s.end_offset_s,
-            }
-            for s, arrival, delay in zip(self.seqs, self.arrival_offsets_s, self.admission_delays_s)
-        ]
-
-
-def run_open_loop(
-    engine,
-    prompts,
-    sampling_params,
-    arrival_offsets_s,
-    *,
-    clock=perf_counter,
-    sleep=None,
-    probe_out=None,
-) -> OpenLoopRun:
-    """按给定到达时刻表提交请求并驱动 step 循环，返回逐请求观测。
-
-    TTFT 的起点是**计划到达时刻**而不是实际 `add_request` 时刻。驱动线程与
-    `engine.step()` 在同一个线程里，落在某一步执行期间的到达只能等到该步结束才
-    被接纳；把起点记成实际提交时刻会把这段排队从 TTFT 里抹掉，正好抹掉开环压测
-    要测的东西。这段等待是迭代级调度的固有性质（vLLM 的 async engine 同样只在
-    scheduler 迭代边界收请求），属于被测系统而不是测量误差，必须留在 TTFT 里。
-
-    它同时单独记进 `admission_delays_s`，与 `max_step_s` 对照即可区分两件事：延迟与
-    单步时长同量级说明只是在等 step 边界（正常）；显著超过单步时长才说明驱动线程自己
-    拖了后腿，此时施加的负载已不是设定的到达率，该格结论必须作废而不是照报。
-
-    Args:
-        engine: LLMEngine（或提供同名接口的桩）。
-        prompts: prompt 序列，与 `arrival_offsets_s` 等长。
-        sampling_params: 单个 SamplingParams 或与 prompts 等长的列表。
-        arrival_offsets_s: 各请求相对起点的到达时刻（秒），无需预先排序。
-        clock: 计时函数，测试注入假时钟用。
-        sleep: 空闲等待函数；默认 `time.sleep`，假时钟测试传入推进时钟的桩。
-        probe_out: 传入一个 list 时，内部的 `_PrefixHitProbe` 会追加进去，供调用方
-            读取逐请求命中量与标签。不改延迟统计，也不改返回类型。
-
-    Returns:
-        OpenLoopRun，seqs 顺序与到达时刻升序一致（不是 prompts 的原始顺序）。
-    """
-    if not isinstance(sampling_params, list):
-        sampling_params = [sampling_params] * len(prompts)
-    if len(sampling_params) != len(prompts) or len(arrival_offsets_s) != len(prompts):
-        raise ValueError("prompts、sampling_params 与 arrival_offsets_s 长度必须一致")
-    if sleep is None:
-        from time import sleep as _sleep
-
-        sleep = _sleep
-
-    schedule = sorted(zip(arrival_offsets_s, range(len(prompts))))
-    start = clock()
-    recorders: list[SeqRecorder] = []
-    by_id: dict[int, SeqRecorder] = {}
-    arrivals: list[float] = []
-    delays: list[float] = []
-    pending = 0
-    num_steps = 0
-    max_step_s = 0.0
-    total_prefill_tokens = 0
-    total_decode_tokens = 0
-
-    with _PrefixHitProbe(engine) as probe:
-        if probe_out is not None:
-            probe_out.append(probe)
-        while pending < len(schedule) or not engine.is_finished():
-            now = clock() - start
-            while pending < len(schedule) and schedule[pending][0] <= now:
-                offset, index = schedule[pending]
-                recorder = _submit_one(engine, prompts[index], sampling_params[index], clock)
-                # 时间原点回拨到计划到达时刻，让 TTFT 含入场排队。
-                recorder.submit_t = start + offset
-                recorder.mark_t = recorder.submit_t
-                recorders.append(recorder)
-                by_id[recorder.seq_id] = recorder
-                arrivals.append(offset)
-                delays.append(now - offset)
-                pending += 1
-            if engine.is_finished():
-                # 池子空了但还有未到达的请求：等到下一个到达时刻，不空转烧 CPU。
-                sleep(max(0.0, schedule[pending][0] - (clock() - start)))
-                continue
-            step_started = clock()
-            outputs, prefill_tokens, step_decode_tokens = engine.step()
-            now = clock()
-            num_steps += 1
-            max_step_s = max(max_step_s, now - step_started)
-            total_prefill_tokens += prefill_tokens
-            total_decode_tokens += step_decode_tokens
-            step_had_prefill = prefill_tokens > 0
-            for seq_id, delta, finish in outputs:
-                recorder = by_id.get(seq_id)
-                if recorder is None:
-                    continue
-                recorder.observe(now, len(delta), contaminated=step_had_prefill)
-                if finish is not None:
-                    recorder.finish_reason = finish
-                    recorder.end_t = now
-
-    for seq_id, hit in probe.hits.items():
-        recorder = by_id.get(seq_id)
-        if recorder is not None:
-            recorder.num_cached_tokens = hit
-
-    # 开环下请求持续入场，任何时刻都可能混有别人的预填充；没有全局稳态起点这个
-    # 概念，稳态 TPOT 只由逐 token 的污染标记过滤（steady_from 取起点即全程）。
-    return OpenLoopRun(
-        seqs=[r.finalize(start, origin_t=start) for r in recorders],
-        arrival_offsets_s=arrivals,
-        admission_delays_s=delays,
-        wall_s=clock() - start,
-        num_steps=num_steps,
-        prefill_tokens=total_prefill_tokens,
-        decode_tokens=total_decode_tokens,
-        max_step_s=max_step_s,
-    )
-
-
-@dataclass(slots=True)
 class OfflineBatchRun:
     """一轮**离线批**驱动的观测：当前批全部结束后才提交下一批。
 
-    与 `RunLatency`（一次提交全部、并发定死）和 `OpenLoopRun`（按到达时刻表加压）
-    都不同，因此单列一个返回类型，不复用——三者的 TTFT 起点定义不一样，混用必被
-    误读：
+    与 `RunLatency`（一次提交全部、并发定死）和 `serving_runner.SessionTrace`
+    （按到达时刻表加压，含排队与 warmup/measurement/drain 阶段）都不同，因此单列
+    一个返回类型，不复用——三者的 TTFT 起点定义不一样，混用必被误读：
 
     - `RunLatency`：起点是一次性提交的时刻，全部请求同时排队；
-    - `OpenLoopRun`：起点是**计划**到达时刻，含排队；
+    - `serving_runner.SessionTrace`：起点是**计划**到达时刻，含排队；
     - `OfflineBatchRun`：起点是**本批提交**的时刻，批与批之间不重叠，因此完全没有
       跨批排队。论文主实验（batch=1、每请求输出 1 token）用的就是这一条，它把排队
       与 decode 干扰一起排除掉，剩下的 TTFT 差异只能来自 prefill 量。
@@ -504,7 +357,7 @@ class OfflineBatchRun:
                 "seq_id": s.seq_id,
                 "batch_index": batch,
                 "ttft_s": s.ttft_s,
-                "tpot_mean_s": s.tpot_mean_s,
+                "diagnostic_interval_mean_s": s.diagnostic_interval_mean_s,
                 "num_output_tokens": s.num_output_tokens,
                 "num_cached_tokens": s.num_cached_tokens,
                 "finish_reason": s.finish_reason,

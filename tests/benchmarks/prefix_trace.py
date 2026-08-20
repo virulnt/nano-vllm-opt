@@ -66,7 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from myvllm.engine.block_manager import BlockManager
 
-# 合成 token 的取值域。与 bench_serving._make_prompts 同口径，避免命中真实 BPE 结构。
+# 合成 token 的取值域。与 serving_common 的 synthetic prompt 生成同口径，避免命中真实 BPE 结构。
 _VOCAB = 10_000
 
 # trace 家族名；引擎侧不可见，只用于生成与结果分析
