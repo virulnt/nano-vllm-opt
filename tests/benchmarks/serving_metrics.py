@@ -415,6 +415,13 @@ def bin_timeline(samples: Sequence[Mapping[str, Any]], *, bin_s: float = 1.0) ->
             "output_tokens_cumulative": last["output_tokens_cumulative"],
             "preemptions_cumulative": last["preemptions_cumulative"],
             "recomputed_prefill_tokens_cumulative": last["recomputed_prefill_tokens_cumulative"],
+            # transient swap 队列取 bin 内峰值：它们的意义是「同时有多少请求不可调度」，
+            # 取均值会把短促但致命的尖峰抹平。老 timeline 没有这些键时保持缺省 0。
+            "swapping_out_requests_max": max(sample.get("swapping_out_requests", 0) for sample in group),
+            "swapped_requests_max": max(sample.get("swapped_requests", 0) for sample in group),
+            "restoring_requests_max": max(sample.get("restoring_requests", 0) for sample in group),
+            "swap_preemptions_cumulative": last.get("swap_preemptions_cumulative", 0),
+            "swap_overflow_recompute_cumulative": last.get("swap_overflow_recompute_cumulative", 0),
             "max_step_s": _max_optional([sample.get("max_step_s") for sample in group]),
         }
         elapsed = row["bin_start_s"] - prev["bin_start_s"] if prev is not None else 0.0

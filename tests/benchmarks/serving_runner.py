@@ -123,6 +123,13 @@ def _scheduler_snapshot(engine) -> dict[str, Any]:
         "kv_utilization": (kv_used / total_blocks) if total_blocks > 0 else None,
         "preemptions_cumulative": scheduler.stats.preemptions,
         "recomputed_prefill_tokens_cumulative": scheduler.stats.recomputed_prefill_tokens,
+        # 三个 transient 队列都不在可调度集合里：它们同时为 0 而 waiting 仍在涨，
+        # 说明压力不是 swap 造成的；持续非零则说明请求卡在传输而不是算力上。
+        "swapping_out_requests": len(scheduler.swapping_out),
+        "swapped_requests": len(scheduler.swapped),
+        "restoring_requests": len(scheduler.restoring),
+        "swap_preemptions_cumulative": scheduler.stats.swap_preemptions,
+        "swap_overflow_recompute_cumulative": scheduler.stats.swap_overflow_recompute,
     }
 
 
@@ -141,6 +148,11 @@ def _timeline_sample(
         "kv_utilization": snapshot["kv_utilization"],
         "preemptions_cumulative": snapshot["preemptions_cumulative"],
         "recomputed_prefill_tokens_cumulative": snapshot["recomputed_prefill_tokens_cumulative"],
+        "swapping_out_requests": snapshot["swapping_out_requests"],
+        "swapped_requests": snapshot["swapped_requests"],
+        "restoring_requests": snapshot["restoring_requests"],
+        "swap_preemptions_cumulative": snapshot["swap_preemptions_cumulative"],
+        "swap_overflow_recompute_cumulative": snapshot["swap_overflow_recompute_cumulative"],
         "max_step_s": max_step_s,
     }
 

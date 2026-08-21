@@ -131,14 +131,28 @@ class Config:
     # 默认取 arc：它保留 lru 的纯空块优先语义，并把已观测的高压前缀复用收益用于
     # 常规请求；需要固定 recency 基线时必须显式传 "lru"。
     prefix_cache_eviction_policy: str = "arc"
-    # Qwen3.5 首阶段没有可随 prefix block 一起保存/恢复的 GDN recurrent state，
-    # 因此必须显式关闭；Qwen3/Llama 保持原有默认行为。
     enable_prefix_cache: bool = True
+    # 含 linear_attention 的模型（Qwen3.5）额外需要一份 GDN state 检查点池，前缀命中
+    # 才能从中途起算。一份快照的字节数与它覆盖多少 token 无关（Qwen3.5-4B 上 49.5 MiB，
+    # 相当于 6.2 个 256-token KV block），因此间隔必须远大于 block size，并作为独立
+    # 开关而不是从 kvcache_block_size 推导。interval 必须是 kvcache_block_size 的整数
+    # 倍：检查点边界要正好落在一个封闭块的末尾，才能直接复用链式块哈希作为身份。
+    # 默认 4096 token / 8 槽位 ≈ 396 MiB，覆盖 32K token 的不同前缀点。
+    hybrid_state_cache_slots: int = 8
+    hybrid_state_cache_interval: int = 4096
     # Request preemption 的恢复策略。hybrid_swap 只为 Qwen3.5 text-only 的完整
     # Attention KV + GDN persistent state checkpoint 开放；不会悄悄退化为 recompute。
     preemption_recovery: str = "recompute"
     hybrid_swap_max_checkpoints: int = 1
     hybrid_swap_overflow: str = "recompute"
+    # KV checkpoint 的搬运与 host 驻留粒度，按字节表达。被约束的是 GPU staging 的
+    # 字节数，而 block 的字节数随 kvcache_block_size 变化（Qwen3.5 的 fp16 KV 强制
+    # 256），所以用块数表达会让同一个默认值在不同 block size 下相差 16 倍。
+    # GDN state 不参与分块：它沿 token 轴不可分割。
+    hybrid_swap_chunk_bytes: int = 16 * 2**20
+    # pinned host KV chunk 池的字节预算。None 表示按最坏情况配足
+    # max_checkpoints 个满长度 checkpoint（保持既有容量语义）。
+    hybrid_swap_host_bytes: int | None = None
     # 量化模式（默认 None=fp16）：
     #   "int8"      在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
     #   "w8a8_int8" 离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
@@ -329,6 +343,22 @@ class Config:
             raise ValueError("hybrid_swap_max_checkpoints 必须 >= 1")
         if self.hybrid_swap_overflow not in ("recompute", "reject"):
             raise ValueError("hybrid_swap_overflow 必须是 'recompute' 或 'reject'")
+        if self.hybrid_state_cache_slots < 1:
+            raise ValueError("hybrid_state_cache_slots 必须 >= 1")
+        if self.hybrid_state_cache_interval < self.kvcache_block_size:
+            raise ValueError(
+                f"hybrid_state_cache_interval 必须 >= kvcache_block_size={self.kvcache_block_size}，"
+                f"实际 {self.hybrid_state_cache_interval}"
+            )
+        if self.hybrid_state_cache_interval % self.kvcache_block_size:
+            raise ValueError(
+                f"hybrid_state_cache_interval 必须是 kvcache_block_size={self.kvcache_block_size} "
+                f"的整数倍，实际 {self.hybrid_state_cache_interval}"
+            )
+        if self.hybrid_swap_chunk_bytes < 1:
+            raise ValueError("hybrid_swap_chunk_bytes 必须 >= 1")
+        if self.hybrid_swap_host_bytes is not None and self.hybrid_swap_host_bytes < 1:
+            raise ValueError("hybrid_swap_host_bytes 必须为正数或 None")
         assert self.speculative_method in ("ngram", "eagle3")
         assert self.num_speculative_tokens >= 1
         assert self.ngram_max >= self.ngram_min >= 1
@@ -414,8 +444,6 @@ class Config:
                     unsupported.append("FP8 KV 要求 attention_backend='triton'")
             else:
                 unsupported.append("kvcache_dtype 仅支持 'fp16' 或 'fp8_e4m3fn'")
-            if self.enable_prefix_cache:
-                unsupported.append("enable_prefix_cache 必须为 False")
             if self.quantization not in (None, "w8a8_int8", "w8a8_fp8"):
                 unsupported.append("权重量化仅支持 compressed-tensors W8A8 INT8/FP8")
             if self.kv_eviction_min_retained_tokens is not None:

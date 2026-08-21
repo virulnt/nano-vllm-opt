@@ -6,7 +6,12 @@ from torch import nn
 
 import myvllm.config as config_module
 from myvllm.config import Config
-from myvllm.engine.hybrid_state import HybridStatePool, bind_hybrid_state_to_modules, hybrid_state_bytes
+from myvllm.engine.hybrid_state import (
+    HybridStateCheckpointPool,
+    HybridStatePool,
+    bind_hybrid_state_to_modules,
+    hybrid_state_bytes,
+)
 from myvllm.engine.kv_layout import build_kv_cache, kv_block_bytes
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence, SequenceStatus
@@ -48,7 +53,9 @@ def _outer_config():
 
 def test_qwen35_config_flattens_text_config_and_allows_cuda_graph(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module.AutoConfig, "from_pretrained", lambda _: _outer_config())
-    with pytest.raises(ValueError, match="attention_backend.*enable_prefix_cache"):
+    # enable_prefix_cache 已不在不支持列表里（GDN 检查点见 hybrid_prefix），
+    # 默认配置仍因 attention backend 与 block size 被拒。
+    with pytest.raises(ValueError, match="attention_backend.*kvcache_block_size"):
         Config(str(tmp_path))
 
     config = Config(
@@ -160,6 +167,48 @@ def test_hybrid_state_pool_clears_reused_slot_and_binds_layers():
     assert second.item() == first.item()
     assert torch.count_nonzero(pool.conv_states[:, second.item()]).item() == 0
     assert torch.count_nonzero(pool.recurrent_states[:, second.item()]).item() == 0
+
+
+def test_hybrid_state_checkpoint_round_trip_is_bitwise_identical():
+    """检查点必须逐位还原 active state：命中前缀的输出不能与未命中时不同。"""
+    config = _text_config()
+    pool = HybridStatePool(config, capacity=2, device=torch.device("cpu"))
+    checkpoints = HybridStateCheckpointPool(config, capacity=1, device=torch.device("cpu"))
+
+    producer = pool.slots_for([100]).item()
+    torch.manual_seed(0)
+    conv = torch.randn_like(pool.conv_states[:, producer])
+    recurrent = torch.randn_like(pool.recurrent_states[:, producer])
+    pool.conv_states[:, producer].copy_(conv)
+    pool.recurrent_states[:, producer].copy_(recurrent)
+
+    checkpoints.save_from(pool, 100, 0)
+    # 写回后改动 producer，证明 load 读的是检查点而不是原槽位
+    pool.conv_states[:, producer].fill_(0)
+    pool.recurrent_states[:, producer].fill_(0)
+
+    consumer = pool.slots_for([200]).item()
+    assert consumer != producer
+    checkpoints.load_into(pool, 200, 0)
+
+    assert torch.equal(pool.conv_states[:, consumer], conv)
+    assert torch.equal(pool.recurrent_states[:, consumer], recurrent)
+    assert pool.recurrent_states.dtype == torch.float32
+    assert pool.conv_states.dtype == config.dtype
+
+
+def test_hybrid_state_checkpoint_rejects_out_of_range_and_unbound_sequences():
+    config = _text_config()
+    pool = HybridStatePool(config, capacity=1, device=torch.device("cpu"))
+    checkpoints = HybridStateCheckpointPool(config, capacity=2, device=torch.device("cpu"))
+    pool.slots_for([100])
+
+    with pytest.raises(IndexError, match="越界，容量 2"):
+        checkpoints.save_from(pool, 100, 2)
+    with pytest.raises(IndexError, match="越界，容量 2"):
+        checkpoints.load_into(pool, 100, -1)
+    with pytest.raises(RuntimeError, match="没有已分配的 GDN state slot"):
+        checkpoints.save_from(pool, 999, 0)
 
 
 def test_hybrid_state_slots_keep_mixed_batch_sequence_order():

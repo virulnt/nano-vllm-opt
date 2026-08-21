@@ -6,6 +6,7 @@ from typing import Protocol
 from myvllm.config import Config
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
+from myvllm.engine.hybrid_prefix import HybridStateIndex, is_hybrid_model
 from myvllm.engine.hybrid_swap import HybridTransferQuarantined
 from myvllm.engine.sequence import Sequence, SequenceStatus
 from myvllm.engine.speculative import (
@@ -51,11 +52,22 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
+        enable_prefix_cache = getattr(config, "enable_prefix_cache", True)
+        self.hybrid_state_index = (
+            HybridStateIndex(
+                config.hybrid_state_cache_slots,
+                config.hybrid_state_cache_interval,
+                config.kvcache_block_size,
+            )
+            if enable_prefix_cache and is_hybrid_model(getattr(config, "hf_config", None))
+            else None
+        )
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
             getattr(config, "prefix_cache_eviction_policy", "arc"),
-            getattr(config, "enable_prefix_cache", True),
+            enable_prefix_cache,
+            self.hybrid_state_index,
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -165,6 +177,7 @@ class Scheduler:
                 if seq.seq_id == seq_id:
                     q.remove(seq)
                     self.block_manager.deallocate(seq)
+                    self._drop_hybrid_checkpoint(seq)
                     self.dead_seq_ids.append(seq.seq_id)
                     seq.status = SequenceStatus.FINISHED
                     return True
@@ -290,20 +303,119 @@ class Scheduler:
                         seq.seq_id,
                         num_cached_blocks,
                     )
-            seq.num_scheduled_tokens = min(num_tokens, remaining)
+            seq.num_scheduled_tokens = self._align_prefill_chunk(seq, min(num_tokens, remaining))
             num_batched_tokens += seq.num_scheduled_tokens
-            if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
+            completed = seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens
+            if completed:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
             scheduled_seqs.append(seq)
             num_prefill_seqs += 1
+            if not completed:
+                # 本 seq 仍是 waiting 队首，继续循环会在同一批里把它排第二次。原先靠
+                # 「截断只发生在 remaining 耗尽时」隐式成立，检查点对齐会在预算充足时
+                # 也截断，因此必须显式收尾。代价是本步剩余 budget 空着，下一步补上。
+                break
+
+        # 预留必须晚于全部 allocate：命中槽位在 allocate 里被钉住，之后淘汰才不会
+        # 挑中本步正要载入的那一份。
+        for seq in scheduled_seqs:
+            self._reserve_hybrid_checkpoint(seq)
 
         self._update_pressure_state()
         if not scheduled_seqs and (self.swapping_out or self.swapped or self.restoring):
             return [], False
         assert scheduled_seqs
         return scheduled_seqs, num_prefill_seqs > 0
+
+    def _align_prefill_chunk(self, seq: Sequence, num_tokens: int) -> int:
+        """把 prefill chunk 截断到下一个 GDN 检查点位置，使状态落在可寻址边界上。
+
+        GDN state 只在一次前向结束时才是「到某个 token 为止」的完整快照，中途取不到。
+        不做这个截断，chunk 末尾几乎不会正好落在想要的位置上，检查点目录就永远填不满，
+        前缀缓存对 linear-attention 层等于没开。这与上游 vLLM 的 block-aligned
+        scheduling 是同一个手段，代价是长 prompt 多几次前向；attention 侧多出的那几次
+        读的是已写入的分页 KV，走既有 chunked prefill 路径。
+
+        停靠点有两类，缺一不可：
+
+        - **固定 interval**：无条件覆盖，第一条请求就能播种，没有检测延迟；
+        - **检测到的分叉点**：本请求与已缓存内容分叉的位置。固定 interval 的位置由
+          几何决定，共享前缀短于 interval 时前缀里一个检查点都没有，复用直接归零
+          （vLLM issue #45238 的失败模式）。分叉点由 workload 决定，正好补上这一段。
+        """
+        index = self.hybrid_state_index
+        if index is None or num_tokens <= 0:
+            return num_tokens
+        boundary = (seq.num_cached_tokens // index.interval + 1) * index.interval
+        junction = seq.hybrid_state_junction_tokens
+        if junction > seq.num_cached_tokens:
+            # 内容驱动放置：分叉点通常不在 interval 的整数倍上，必须单独当作一个
+            # 停靠点。取二者中更近的那个，保证每个想要的位置都被精确落到。
+            boundary = min(boundary, junction)
+        return min(num_tokens, boundary - seq.num_cached_tokens)
+
+    def _reserve_hybrid_checkpoint(self, seq: Sequence) -> None:
+        """本步末尾正好落在检查点边界时预留一个写回槽位；预留失败只是没缓存成。"""
+        index = self.hybrid_state_index
+        if index is None or seq.eviction_dirty:
+            return
+        if seq.draft_tokens:
+            # 前向覆盖的是全部 draft，真正提交的只有被接受的前缀；两者不一致时槽位里
+            # 的 state 不对应任何已提交前缀。投机与 hybrid 目前互斥（见 Config），
+            # 这里显式拒绝而不是赌接受长度，避免将来放开时静默发布错内容。
+            return
+        boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
+        if boundary == 0:
+            return
+        at_junction = boundary == seq.hybrid_state_junction_tokens
+        if boundary % index.interval and not at_junction:
+            return
+        slot = index.reserve()
+        if slot == -1:
+            return
+        seq.hybrid_state_save_slot = slot
+        if at_junction and boundary % index.interval:
+            # 只统计「不在间隔网格上、纯粹因分叉点才存在」的检查点，否则两类停靠点
+            # 重合时会把间隔覆盖的功劳记到内容驱动放置头上。
+            index.stats.junction_reserved += 1
+
+    def _settle_hybrid_checkpoint(self, seq: Sequence) -> None:
+        """前向已完成：归还命中 pin，并按本步真实边界发布或放弃写回槽位。
+
+        必须在 ``hash_blocks`` 之后、``num_cached_tokens`` 推进之前调用——发布用的
+        身份是本步刚注册的那个块的链式哈希。
+        """
+        index = self.hybrid_state_index
+        if index is None:
+            return
+        if seq.hybrid_state_load_slot != -1:
+            index.release(seq.hybrid_state_load_slot)
+            seq.hybrid_state_load_slot = -1
+        slot = seq.hybrid_state_save_slot
+        if slot == -1:
+            return
+        seq.hybrid_state_save_slot = -1
+        content_hash = self.block_manager.hybrid_checkpoint_hash(seq, seq.num_cached_tokens + seq.num_scheduled_tokens)
+        if content_hash == -1:
+            index.abort(slot)
+        else:
+            index.publish(slot, content_hash)
+
+    def _drop_hybrid_checkpoint(self, seq: Sequence) -> None:
+        """请求在本步前向之外离场：无条件归还它占住的检查点槽位。"""
+        index = self.hybrid_state_index
+        if index is None:
+            return
+        if seq.hybrid_state_load_slot != -1:
+            index.release(seq.hybrid_state_load_slot)
+            seq.hybrid_state_load_slot = -1
+        if seq.hybrid_state_save_slot != -1:
+            index.abort(seq.hybrid_state_save_slot)
+            seq.hybrid_state_save_slot = -1
+        # 块表已归还，旧分叉点不再对应任何缓存内容；重新入场时由 can_allocate 重测。
+        seq.hybrid_state_junction_tokens = -1
 
     def preempt(self, seq: Sequence):
         """按显式配置走 recompute baseline 或完整 hybrid-state swap。"""
@@ -322,6 +434,8 @@ class Scheduler:
         seq.is_prefill = True
         seq.swap_num_blocks = 0
         self.block_manager.deallocate(seq)
+        # KV 与 GDN state 一起作废，命中/写回槽位都不再对应本序列的任何前缀。
+        self._drop_hybrid_checkpoint(seq)
         # 目标 KV 已作废、序列将重新 prefill，draft 侧的 KV 与位置一并失效。
         self.dead_seq_ids.append(seq.seq_id)
         seq.drop_drafts()
@@ -461,6 +575,7 @@ class Scheduler:
         """提交普通解码结果并同步缓存进度、停止状态与 block 引用。"""
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
+            self._settle_hybrid_checkpoint(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
@@ -476,6 +591,7 @@ class Scheduler:
             if seq.is_prefill:
                 # prefill 段的 query 都是真实 prompt token，不按 verify 返回长度裁剪。
                 self.block_manager.hash_blocks(seq)
+                self._settle_hybrid_checkpoint(seq)
                 seq.num_cached_tokens += query_rows
                 seq.num_scheduled_tokens = 0
                 if accepted:
@@ -483,6 +599,8 @@ class Scheduler:
                     self._check_finish(seq, accepted[0])
             else:
                 # decode 段：EOS/max_tokens 二次截断后才是逻辑接受前缀。
+                # 接受长度小于前向长度时槽位内容不对应已提交前缀，本步不发布检查点。
+                self._drop_hybrid_checkpoint(seq)
                 accepted = self._truncate_on_stop(seq, accepted)
                 seq.commit_verified(accepted)
                 if self.corpus is not None:  # eagle3 模式没有共享语料
@@ -532,6 +650,7 @@ class Scheduler:
     def _finish(self, seq: Sequence):
         seq.status = SequenceStatus.FINISHED
         self.block_manager.deallocate(seq)
+        self._drop_hybrid_checkpoint(seq)
         self.dead_seq_ids.append(seq.seq_id)
         self.running.remove(seq)
 

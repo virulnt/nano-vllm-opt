@@ -61,6 +61,10 @@ Qwen3.5 是 hybrid 模型（8 层 full-attention + 24 层 Gated DeltaNet），�
 时两个分量的 H2D completion 都到达后才重新可调度。它是 Level 2 抢占的另一条恢复路径，与
 §2.3 的 active eviction 不是同一条线；实测与边界见 §7。
 
+同一个「GDN state 无法从中途起算」的约束也决定了 Qwen3.5 的前缀复用形态：跳过的 token 必须
+有一份覆盖到该位置的 state 快照，因此前缀命中被夹在「KV 全命中」与「检查点边界」之间。契约
+与容量算术见 §6.9；该条线本轮只有主机侧记账证据，没有真机数字。
+
 ## 3. Serving 测量协议（待重测）
 
 旧的 closed-loop 并发阶梯与有限请求 goodput 结果已随指标协议删除。本节不保留旧表、旧数字或由它们推导的端到端结论；历史证据由版本控制与实施计划保存，不能换名写入新 schema。
@@ -768,6 +772,148 @@ prefill 与延迟均按各自轮内配对报告范围，不把它们伪装成完
 - 性能表固定关 PagedEviction 与投机解码，组合路径只有正确性用例，没有组合性能数据；
 - CPU 矩阵的 workload 是合成 trace，不代表真实在线到达分布；复用的时间尺度是人为设定的。
 
+### 6.9 Hybrid（GDN）前缀复用：契约与容量算术
+
+§6.1–6.8 的三档替换策略只管 KV block。Qwen3.5 的 24 层 Gated DeltaNet 还持有 per-sequence
+的 conv 与 FP32 recurrent state，而 recurrent state **无法从序列中途起算**：跳过前 L 个
+token 就必须有一份覆盖到第 L 个 token 的 state 快照。这条线补上那份快照，使
+`enable_prefix_cache=True` 在 Qwen3.5 上从「配置期直接拒绝」变为可用。
+
+**为什么检查点间隔不是 block size。** 一份 GDN 快照的字节数与它覆盖多少 token 无关，
+恒为 `layers × (conv + recurrent)`：
+
+| 量 | Qwen3.5-4B 取值 |
+|---|--:|
+| conv（24 层 × 8192 × 4，BF16） | 1.50 MiB |
+| recurrent（24 层 × 32 × 128 × 128，FP32） | 48.00 MiB |
+| **一份快照合计** | **49.50 MiB** |
+| 一个 KV block（256 token、8 层 full-attention、FP16） | 8.00 MiB |
+| 一份快照 ≡ | 6.19 个 KV block ≈ 1584 token 的 KV |
+
+按 KV block 逐块存快照要付 619% 于 KV 本身的显存，容量上不可行。检查点间隔因此是 recurrent
+geometry 自己的属性（`hybrid_state_cache_interval`），只要求是 `kvcache_block_size` 的整数倍
+——这样边界恰好落在一个封闭块的末尾，可以直接复用 `BlockManager` 的链式块哈希作为身份，
+不引入第二套内容寻址。默认 4096 token / 8 槽位 ≈ 396 MiB，快照开销占该段 KV 的 38.7%。
+
+**上游血缘。** 结构取自 vLLM 的 Mamba prefix caching，分两层：
+
+1. **块对齐调度 + chunk 粒度缓存 state**——PR #28176（"Lighter Mamba Prefix Cache"，
+   closed）提出，PR #30877（"align mode"，2026-01-23 合入 `5206e5e`）改用与 FullAttention
+   相同的内存布局后合入。两者出于同一个容量原因都不做 block 粒度快照。
+2. **稀疏保留 + 内容驱动放置**——`prefix_cache_retention_interval`（env
+   `VLLM_PREFIX_CACHE_RETENTION_INTERVAL`，PR #43447）与 `MambaManager.reachable_block_mask`
+   把保留位置稀疏化；PR #37898（Marconi 式 admission）在**检测到的公共前缀边界**处切 chunk
+   并落 checkpoint，而不是只按几何间隔放。相关的失败模式记在 issue #45238，形式化的放置
+   问题见 arXiv 2605.05219（把 checkpoint 放置写成 overlap 分布下的 DP）。
+
+需要说明的是，vLLM **并未**放弃页大小对齐：hybrid allocator 至今仍把 attention 的
+`block_size` 调大到 `block_size × kv_hidden_size_att ≥ state_size` 再 padding mamba page
+（`mamba_block_size`、`mamba_page_size_padded`），align 模式下两者相等；稀疏的是「哪些边界
+拿到真 block 并被注册」。本实现在这一点上走得更远：检查点池完全独立于 KV block 池，不做
+padding 也不做页大小对齐——按 256-token block 对齐要付 619% 开销，在 12 GB 上不成立。
+GDN kernel 未作任何改动。
+
+**生产契约**（`Config.__post_init__` 校验）：
+
+| 字段 | 取值 | 语义 |
+|---|---|---|
+| `hybrid_state_cache_slots` | 正整数（默认 8） | GDN 检查点槽位数；与 active pool 一起从 cache budget 里扣，KV block 数用剩余部分推导 |
+| `hybrid_state_cache_interval` | `kvcache_block_size` 的正整数倍（默认 4096） | 相邻检查点的 token 间隔 |
+
+**检查点放在哪：两类停靠点。** 只有固定间隔是不够的。间隔位置由几何决定，共享前缀短于
+`interval` 时前缀里一份检查点都没有，KV 明明全命中却整段作废——这正是 vLLM issue #45238
+报的失败模式。因此除固定间隔外，还在**检测到的分叉点**落一份：
+
+| 停靠点 | 位置来源 | 检测延迟 | 作用 |
+|---|---|---|---|
+| 固定 `interval` | 几何 | 无，第一条请求即播种 | 覆盖长 prompt，保证长前缀总有落点 |
+| 分叉点 | workload（本请求与已缓存内容分叉处） | 一次（第二条请求负责播种） | 补上短于 `interval` 的共享前缀 |
+
+分叉点就是 `can_allocate` 里 KV 链式哈希停止匹配的那个块边界——它直接等于「未来共享同一
+前缀的请求想从哪里恢复」。两者都保留：上游自己的实测也显示 Marconi 与无条件间隔检查点互补
+（issue #45238 线程中 40/64 vs 48/64）。
+
+因为分叉点不落在 `interval` 的整数倍上，**查找必须逐块从右往左回扫**，不能假设固定 stride；
+`interval` 因此只是放置策略，不再是查找约束。
+
+必须成立的不变式：
+
+- **可复用前缀 = KV 全命中 ∩ 已有检查点位置**，取下确界。KV 命中更长的部分用不上，是这条
+  设计的真实代价，不是缺陷（`test_pure_kv_prefix_reaches_further_than_hybrid_clamp` 锁住
+  差值），差额记进 `clamped_blocks`——它把「本来就没有共享前缀」与「有共享前缀却因稀疏保留
+  用不上」分开，二者在 `hits` 上无法分辨；
+- prefill chunk 被截断到下一个停靠点（间隔边界与分叉点取更近者），否则 chunk 末尾几乎不会
+  落在想要的位置上，目录永远填不满。代价是长 prompt 多几次前向，且被截断的那一步会空掉
+  剩余 token budget；
+- **短于 `interval` 的 prompt 需要一次分叉才开始复用**：第一条请求没有可分叉的已缓存内容，
+  第二条检测到分叉点并播种，第三条起命中。这一次延迟是内容驱动放置的固有代价；
+- 检查点身份只在**前向完成后**才发布（scheduler `postprocess`），与 `hash_blocks` 只在
+  postprocess 注册 KV 块哈希同理。发布前槽位对 lookup 不可见，中途失败由 `abort` 回收；
+- 载入是逐位还原，不做 dtype 转换或近似：命中前缀的输出必须与未命中时一致；
+- 与 `preemption_recovery="hybrid_swap"` **互斥**（配置期报错）：swap restore 要求独占物理页；
+- 与投机解码互斥（Qwen3.5 capability matrix 本就拒绝）：前向覆盖全部 draft，提交的只有被接受
+  的前缀，两者不一致时槽位内容不对应任何已提交前缀。`_reserve_hybrid_checkpoint` 对带 draft
+  的序列显式拒绝预留，而不是赌接受长度。
+
+**真机数值一致性（已测）。** RTX 4070 SUPER 12 GB、`Qwen/Qwen3.5-4B` BF16，
+`enforce_eager=True`、`tensor_parallel_size=1`、`kvcache_block_size=256`、`kvcache_dtype=fp16`、
+`attention_backend=flash_attn`、`max_num_seqs=2`、`gpu_memory_utilization=0.85`、
+`hybrid_state_cache_slots=8`，串行提交，greedy（`temperature=0`、48 个 token）。两档只差
+`hybrid_state_cache_interval` 与请求数：
+
+**（甲）长前缀档**：`hybrid_state_cache_interval=512`，2 条 prompt 共享 2341 token 前缀、
+后缀不同，`max_num_batched_tokens=512`：
+
+| 档 | published | junction | hits | clamped | 复用 KV block | 输出 |
+|---|--:|--:|--:|--:|--:|---|
+| `enable_prefix_cache=False` | — | — | — | — | 0 | 基线 |
+| `enable_prefix_cache=True` | 5 | 1 | 1 | 1 | 8 | **与基线逐 token 相同** |
+
+`published=5` = 512/1024/1536/2048 四个间隔边界 + 分叉点 1280 一个；`hits=1` 是第二条请求，
+它复用 8 个 block = 2048 token（自己的 KV 命中到 2304，被夹回最近的检查点 2048，差额记进
+`clamped=1`）。它落下的 1280 分叉点检查点供后续请求使用。
+
+**（乙）短前缀档**：`hybrid_state_cache_interval=4096`（**出厂默认**），共享前缀 2341 token
+**短于 interval**，3 条后缀不同的请求，两档都用 `max_num_batched_tokens=256`——等于
+`kvcache_block_size`，对齐截断因此永不生效，两档逐块边界完全一致，输出差异只可能来自
+检查点内容本身：
+
+| 档 | published | junction | hits | clamped | 复用 KV block | 输出 |
+|---|--:|--:|--:|--:|--:|---|
+| `enable_prefix_cache=False` | — | — | — | — | 0 | 基线 |
+| `enable_prefix_cache=True` | 1 | 1 | 1 | 9 | 9 | **与基线逐 token 相同** |
+
+读法：`published=1` 且 `junction=1`，**唯一那份检查点完全来自分叉点**。prompt 最长
+2351 token 而 interval 是 4096——没有任何间隔边界可达，仅靠固定间隔时 `published` 必为 0、
+复用必为 0（这是算术，不是推测），即 issue #45238 的归零失败模式。`clamped=9` 是第二条
+请求的检测延迟代价：KV 命中 9 个块但当时还没有检查点。第三条起 `hits=1`，复用 9 个
+block = 2304 token。
+
+复现：`hybrid_prefix_ab.py`（会话脚本，未入库；`off` / `on` 两个独立进程 + `diff`，
+`AB_INTERVAL` / `AB_PROMPTS` / `AB_BATCH` 控制上述两档）。
+
+**一个必须记录的副作用：对齐本身会改变 chunked prefill 的数值。** 首次对照时 off 档用
+`max_num_batched_tokens=4096`（首条 prompt 一个 chunk 跑完），on 档被对齐切成 5 个 chunk，
+**没有命中缓存的那条请求**也在第 37 个 token 后分叉。把 off 档的 budget 也设为 512、令两档
+分块边界一致后，两条 prompt 都逐 token 相同。这是 chunked prefill 固有的浮点归约顺序差异，
+不是检查点内容有误；但它意味着**在 hybrid 路径上打开 prefix cache 会改变未命中请求的输出**，
+凡是做 token 级 golden 对照的评测都必须把这一项算进去。
+
+**仍未实测：**
+
+- **没有性能数字**：TTFT 收益、块对齐截断的吞吐代价、被截断步空掉的 token budget 的影响都
+  未测量，不得引用。上表只证明正确性，不证明收益；
+- `hybrid_state_cache_interval` / `slots` 的默认值是按上表算术选的，**没有做过扫描**；
+- 上表是单格单次（一套 prompt、一个共享前缀长度、串行到达），不是命中率或收益的分布；
+- 主机侧记账证据见 `tests/engine/kv_cache/test_hybrid_state_index.py` 与
+  `tests/engine/kv_cache/test_hybrid_prefix_scheduling.py`，设备侧逐位往返见
+  `test_hybrid_state_checkpoint_round_trip_is_bitwise_identical`；
+- **分叉点放置只在单一 workload 形状上测过**：一个共享前缀长度、串行到达、2–3 条请求。
+  多前缀组、并发到达、以及分叉点检查点相互挤占容量时的行为未测；
+- **未做放置策略对照**。arXiv 2605.05219 的 DP-optimal / √L / Balanced 都没实现，也没有
+  与本实现的「固定间隔 + 分叉点」比过。因此只能说当前策略消除了 issue #45238 的归零失败
+  模式，不能说它是好的放置策略。
+
 ## 7. Qwen3.5 混合状态抢占恢复
 
 Qwen3.5 是 hybrid 模型：8 层 full-attention 持有分页 KV，24 层 Gated DeltaNet 持有
@@ -785,13 +931,15 @@ eviction——Qwen3.5 的 capability matrix 显式拒绝 active eviction，两�
 
 ### 7.1 生产契约
 
-`Config` 是执行路径的事实源，本轮新增三个字段并在 `__post_init__` 校验：
+`Config` 是执行路径的事实源，本轮新增五个字段并在 `__post_init__` 校验：
 
 | 字段 | 取值 | 语义 |
 |---|---|---|
 | `preemption_recovery` | `"recompute"`（默认）/ `"hybrid_swap"` | Level 2 抢占后的恢复方式 |
-| `hybrid_swap_max_checkpoints` | 正整数 | 同时在飞的 checkpoint 上限，决定 pinned host / GPU staging 的静态上界 |
+| `hybrid_swap_max_checkpoints` | 正整数 | 同时在飞的 checkpoint 上限 |
 | `hybrid_swap_overflow` | `"recompute"` / `"reject"` | checkpoint 资源耗尽时的显式出口，没有 silent fallback |
+| `hybrid_swap_chunk_bytes` | 正整数（默认 16 MiB） | KV checkpoint 的搬运与 host 驻留粒度；块数由它除以单块字节推导，因此不随 `kvcache_block_size` 漂移 |
+| `hybrid_swap_host_bytes` | 正整数 / `None` | pinned host KV chunk 池的字节预算；`None` 按最坏情况配足 |
 
 `hybrid_swap` 仅在 `Qwen3_5ForCausalLM` text-only + `enforce_eager=True` + `tensor_parallel_size=1`
 + `enable_prefix_cache=False` 下可选，其它模型直接在配置期报错。必须成立的所有权契约：
@@ -968,8 +1116,9 @@ C 60.1 / 57.1 ms、D 84.9 / 84.3 ms，同步档阻塞时间为 29.5 / 29.2 ms。
 - 本轮没有观察到 swap 与 recompute 的 crossover：1K–8K 全部长度点上 swap 都更便宜。
   crossover 只可能出现在 checkpoint 字节数远大于重算成本的更短上下文或更慢的 host 链路上，
   本轮没有测到，不做外推；
-- pinned host 与 GPU staging 的上界由 `max_model_len / kvcache_block_size × hybrid_swap_max_checkpoints`
-  静态决定，与 checkpoint 内容无关；超出即在启动期失败，而不是首次抢占时才报错；
+- GPU staging 是一个 `hybrid_swap_chunk_bytes` 大小的固定工作区，与 `max_model_len` 无关；
+  pinned host 是定长 chunk 池，一个 checkpoint 按真实 block 数领取若干 chunk，因此 2K 与
+  128K 请求的驻留成本不再相等。容量不足在启动期失败，而不是首次抢占时才报错；
 - 输出一致性只覆盖 greedy（`temperature=0`）解码与本节列出的六格配置，不构成质量结论；
 - 未覆盖：prefix cache、active KV eviction、speculative decoding 与 swap 的组合（capability
   matrix 目前显式拒绝），TP>1、CUDA graph、vision/MTP 路径，以及 host checkpoint 的压缩、

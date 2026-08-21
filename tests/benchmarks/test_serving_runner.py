@@ -38,12 +38,18 @@ class _FakeStats:
     def __init__(self):
         self.preemptions = 0
         self.recomputed_prefill_tokens = 0
+        self.swap_preemptions = 0
+        self.swap_overflow_recompute = 0
 
 
 class _FakeScheduler:
     def __init__(self):
         self.waiting: list[SimpleNamespace] = []
         self.running: list[SimpleNamespace] = []
+        # 真实 Scheduler 无条件建这三个 transient 队列，与 preemption_recovery 无关。
+        self.swapping_out: list[SimpleNamespace] = []
+        self.swapped: list[SimpleNamespace] = []
+        self.restoring: list[SimpleNamespace] = []
         self.block_manager = _FakeBlockManager()
         self.stats = _FakeStats()
 

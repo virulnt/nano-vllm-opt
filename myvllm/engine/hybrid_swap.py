@@ -4,6 +4,14 @@ A checkpoint is intentionally a raw-storage snapshot: paged KV payload/scale pag
 GDN conv/recurrent state cross the host boundary without quantization or conversion.
 The scheduler owns request state transitions; this module owns CUDA streams, events and
 leases.  Neither side may publish a half-restored checkpoint.
+
+The two halves have different geometry and are moved differently.  Paged KV is divisible
+along the token axis, so it streams through one bounded staging chunk and a pinned host
+chunk pool whose cost tracks the request's real context length.  GDN state is a single
+prefix point -- one indivisible 49.5 MiB blob per request regardless of context -- so it
+moves whole, per lease.  Chunking changes only the *copy* granularity: both halves still
+join one completion event, so the checkpoint is still published atomically at one token
+boundary (H2/H3).
 """
 
 from __future__ import annotations
@@ -15,6 +23,35 @@ from time import monotonic
 import torch
 
 from myvllm.engine.hybrid_state import HybridStatePool
+
+
+def kv_chunk_bytes(payload: torch.Tensor, scale_cache: torch.Tensor | None, chunk_blocks: int) -> int:
+    """一个 host KV chunk 的字节数，含同搬运的 scale 页。
+
+    Config 用字节表达 host tier 预算，本模块用 chunk 计数执行；两者的换算只在这里
+    发生，避免预算除法与真实分配走不同的几何。
+    """
+    per_block = payload[:, :, 0].numel() * payload.element_size()
+    if scale_cache is not None:
+        per_block += scale_cache[:, :, 0].numel() * scale_cache.element_size()
+    return per_block * chunk_blocks
+
+
+def chunk_blocks_for_budget(
+    payload: torch.Tensor,
+    scale_cache: torch.Tensor | None,
+    chunk_bytes: int,
+    max_blocks_per_checkpoint: int,
+) -> int:
+    """把 chunk 的字节预算换算成块数。
+
+    被约束的是 GPU staging 的字节数。单个 KV block 的字节数随 ``kvcache_block_size``
+    变化（Qwen3.5 的 fp16 KV 强制 256，是默认 16 的十六倍），所以直接用块数表达预算
+    会让同一个默认值在不同 block size 下相差同样的倍数。至少取一块，否则无法搬运任何
+    checkpoint；至多不超过一个满长度 checkpoint。
+    """
+    block_bytes = kv_chunk_bytes(payload, scale_cache, 1)
+    return max(1, min(chunk_bytes // block_bytes, max_blocks_per_checkpoint))
 
 
 class HybridTransferQuarantined(RuntimeError):
@@ -40,6 +77,7 @@ class HybridStateCheckpoint:
     phase: TransferPhase
     created_at: float
     source_blocks: tuple[int, ...]
+    host_chunks: tuple[int, ...] = ()
     destination_blocks: tuple[int, ...] = ()
     destination_slot: int | None = None
     source_released: bool = False
@@ -67,21 +105,40 @@ class HybridSwapManager:
         state_pool: HybridStatePool,
         max_checkpoints: int,
         max_blocks_per_checkpoint: int,
+        chunk_blocks: int = 32,
+        host_chunk_capacity: int | None = None,
     ) -> None:
         if payload.device.type != "cuda":
             raise ValueError("HybridSwapManager 只支持 CUDA KV cache")
         if max_checkpoints < 1 or max_blocks_per_checkpoint < 1:
             raise ValueError("hybrid swap checkpoint 容量和 block 容量必须 >= 1")
+        if chunk_blocks < 1:
+            raise ValueError("hybrid swap chunk_blocks 必须 >= 1")
+        chunk_blocks = min(chunk_blocks, max_blocks_per_checkpoint)
+        chunks_per_full_checkpoint = -(-max_blocks_per_checkpoint // chunk_blocks)
+        if host_chunk_capacity is None:
+            host_chunk_capacity = max_checkpoints * chunks_per_full_checkpoint
+        # 一个满长度 checkpoint 必须始终装得下，否则最坏情况会退化成永远走 overflow。
+        if host_chunk_capacity < chunks_per_full_checkpoint:
+            raise ValueError(
+                f"hybrid swap host chunk 容量 {host_chunk_capacity} 不足以容纳一个满长度 "
+                f"checkpoint（需要 {chunks_per_full_checkpoint} 个 chunk）"
+            )
         self.payload = payload
         self.scale_cache = scale_cache
         self.state_pool = state_pool
         self.max_checkpoints = max_checkpoints
         self.max_blocks_per_checkpoint = max_blocks_per_checkpoint
+        self.chunk_blocks = chunk_blocks
+        self.host_chunk_capacity = host_chunk_capacity
         self.copy_stream = torch.cuda.Stream(device=payload.device)
         self._records: dict[tuple[int, int], HybridStateCheckpoint] = {}
         self._free_leases = list(range(max_checkpoints - 1, -1, -1))
+        self._free_chunks = list(range(host_chunk_capacity - 1, -1, -1))
         self._compute_events = [torch.cuda.Event() for _ in range(max_checkpoints)]
         self._transfer_events = [torch.cuda.Event() for _ in range(max_checkpoints)]
+        # 索引表按 lease 整条写入一次并随传输一起入队；分块只切它的 device 视图，
+        # 不在飞行中重写 pinned 源，避免 CPU 覆盖尚未读完的 H2D 源。
         self.index_staging = torch.empty(
             (max_checkpoints, max_blocks_per_checkpoint), dtype=torch.int64, device=payload.device
         )
@@ -89,37 +146,48 @@ class HybridSwapManager:
             (max_checkpoints, max_blocks_per_checkpoint), dtype=torch.int64, device="cpu", pin_memory=True
         )
 
-        # Staging is a bounded gather/scatter workspace.  Pinned tensors are persistent
-        # so a request never allocates host memory in the scheduler hot path.
-        page_shape = tuple(payload.shape[:2]) + (max_blocks_per_checkpoint,) + tuple(payload.shape[3:])
-        self.payload_staging = torch.empty(
-            (max_checkpoints, *page_shape), dtype=payload.dtype, device=payload.device
-        )
-        self.payload_host = torch.empty(
-            (max_checkpoints, *page_shape), dtype=payload.dtype, device="cpu", pin_memory=True
+        # GPU staging 是单个 chunk 大小的 gather/scatter 工作区，与 max_model_len 无关。
+        # 单条 in-order copy stream 已把每个 chunk 的 gather 与 D2H 串成序列，因此一个
+        # buffer 就是安全的：下一个 chunk 的 gather 排在上一个 chunk 的 copy 之后。
+        # payload      (2, num_layers, num_blocks,    block_size, num_kv_heads, head_dim)
+        # chunk_shape  (2, num_layers, chunk_blocks,  block_size, num_kv_heads, head_dim)
+        chunk_shape = tuple(payload.shape[:2]) + (chunk_blocks,) + tuple(payload.shape[3:])
+        self.payload_staging = torch.empty(chunk_shape, dtype=payload.dtype, device=payload.device)
+        # Host 侧是定长 chunk 池；一个 checkpoint 按真实 block 数领取若干 chunk，
+        # 所以 2K 与 128K 请求的驻留成本不再相等。
+        self.payload_host = torch.empty(  # (host_chunk_capacity, *chunk_shape)
+            (host_chunk_capacity, *chunk_shape), dtype=payload.dtype, device="cpu", pin_memory=True
         )
         if scale_cache is None:
             self.scale_staging = self.scale_host = None
         else:
-            scale_shape = tuple(scale_cache.shape[:2]) + (max_blocks_per_checkpoint,) + tuple(scale_cache.shape[3:])
+            # scale_chunk_shape (2, num_layers, chunk_blocks, block_size, num_kv_heads)
+            scale_chunk_shape = tuple(scale_cache.shape[:2]) + (chunk_blocks,) + tuple(scale_cache.shape[3:])
             self.scale_staging = torch.empty(
-                (max_checkpoints, *scale_shape), dtype=scale_cache.dtype, device=payload.device
+                scale_chunk_shape, dtype=scale_cache.dtype, device=payload.device
             )
             self.scale_host = torch.empty(
-                (max_checkpoints, *scale_shape), dtype=scale_cache.dtype, device="cpu", pin_memory=True
+                (host_chunk_capacity, *scale_chunk_shape), dtype=scale_cache.dtype, device="cpu", pin_memory=True
             )
-        self.conv_staging = torch.empty(
-            (max_checkpoints, *state_pool.conv_states.shape[:1], *state_pool.conv_states.shape[2:]),
-            dtype=state_pool.conv_states.dtype,
-            device=payload.device,
+        # GDN state 的身份是一个前缀点，不沿 token 轴分割：整份搬，不分块。
+        # 但 staging 只是把 `conv_states[:, slot]` 这个 strided 视图整理成连续内存的
+        # 中转，和 KV 的 chunk staging 一样由单条 in-order copy stream 串成序列，因此
+        # 一份就够；host 侧才是 checkpoint 真正的存放处，必须按 lease 独立。
+        # 按 lease 分配 staging 会让每提高一个 checkpoint 上限就多占 49.5 MiB 显存，
+        # 正是这项开销在实测中把 swap 档的并发压到 overflow。
+        # conv_staging      (num_gdn_layers, conv_dim, kernel)
+        # conv_host         (max_checkpoints, num_gdn_layers, conv_dim, kernel)
+        conv_shape = (*state_pool.conv_states.shape[:1], *state_pool.conv_states.shape[2:])
+        self.conv_staging = torch.empty(conv_shape, dtype=state_pool.conv_states.dtype, device=payload.device)
+        self.conv_host = torch.empty(
+            (max_checkpoints, *conv_shape), dtype=state_pool.conv_states.dtype, device="cpu", pin_memory=True
         )
-        self.conv_host = torch.empty_like(self.conv_staging, device="cpu", pin_memory=True)
-        self.recurrent_staging = torch.empty(
-            (max_checkpoints, *state_pool.recurrent_states.shape[:1], *state_pool.recurrent_states.shape[2:]),
-            dtype=torch.float32,
-            device=payload.device,
+        # recurrent_staging (num_gdn_layers, num_value_heads, key_dim, value_dim)
+        recurrent_shape = (*state_pool.recurrent_states.shape[:1], *state_pool.recurrent_states.shape[2:])
+        self.recurrent_staging = torch.empty(recurrent_shape, dtype=torch.float32, device=payload.device)
+        self.recurrent_host = torch.empty(
+            (max_checkpoints, *recurrent_shape), dtype=torch.float32, device="cpu", pin_memory=True
         )
-        self.recurrent_host = torch.empty_like(self.recurrent_staging, device="cpu", pin_memory=True)
 
     @property
     def active_count(self) -> int:
@@ -139,6 +207,26 @@ class HybridSwapManager:
     def _release_lease(self, record: HybridStateCheckpoint) -> None:
         self._records.pop((record.seq_id, record.generation), None)
         self._free_leases.append(record.lease)
+        # host chunk 与 lease 同生命周期：两者都只在 completion event 之后归还，
+        # 所以飞行中的 copy 不会读到已被别的 checkpoint 领走的 chunk。
+        self._free_chunks.extend(record.host_chunks)
+        record.host_chunks = ()
+
+    def _num_chunks(self, num_blocks: int) -> int:
+        return -(-num_blocks // self.chunk_blocks)
+
+    def _acquire_chunks(self, count: int) -> tuple[int, ...]:
+        if len(self._free_chunks) < count:
+            raise RuntimeError(
+                f"hybrid swap host chunk pool 不足：需要 {count}，剩余 {len(self._free_chunks)}"
+            )
+        return tuple(self._free_chunks.pop() for _ in range(count))
+
+    def _chunk_spans(self, record: HybridStateCheckpoint):
+        """按 chunk 切出 ``(host chunk id, 起始 block 序号, 本段 block 数)``。"""
+        for position, chunk_id in enumerate(record.host_chunks):
+            start = position * self.chunk_blocks
+            yield chunk_id, start, min(self.chunk_blocks, record.num_blocks - start)
 
     def _mark_failed(self, record: HybridStateCheckpoint, error: BaseException) -> None:
         """让失败前已排队的 copy 汇入同一 event，cleanup 只能在其完成后发生。"""
@@ -196,8 +284,16 @@ class HybridSwapManager:
         key = (seq_id, generation)
         if key in self._records:
             raise RuntimeError(f"seq {seq_id} generation {generation} 已有 checkpoint")
-        lease = self._acquire_lease()
+        # 无副作用的校验必须排在任何资源领取之前：scheduler 把 start_swap_out 的
+        # RuntimeError 兜成 recompute，若在持有 lease/chunk 之后才抛，两个池都会
+        # 被漏掉，之后每次抢占都永久退化为 recompute——正是 H10 禁止的静默降级。
         source_slot = self.state_pool.slot_for(seq_id)
+        lease = self._acquire_lease()
+        try:
+            host_chunks = self._acquire_chunks(self._num_chunks(len(block_ids)))
+        except RuntimeError:
+            self._free_leases.append(lease)
+            raise
         record = HybridStateCheckpoint(
             seq_id=seq_id,
             generation=generation,
@@ -205,6 +301,7 @@ class HybridSwapManager:
             num_blocks=len(block_ids),
             source_slot=source_slot,
             source_blocks=tuple(block_ids),
+            host_chunks=host_chunks,
             phase=TransferPhase.SWAPPING_OUT,
             created_at=monotonic(),
             swap_out_started_at=monotonic(),
@@ -216,30 +313,32 @@ class HybridSwapManager:
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(compute_done)
                 indexes = self._fill_indexes(lease, block_ids)
-                torch.index_select(
-                    self.payload,
-                    2,
-                    indexes,
-                    out=self.payload_staging[lease, :, :, : record.num_blocks],
-                )
-                self.payload_host[lease, :, :, : record.num_blocks].copy_(
-                    self.payload_staging[lease, :, :, : record.num_blocks], non_blocking=True
-                )
-                if self.scale_cache is not None:
-                    assert self.scale_staging is not None and self.scale_host is not None
+                for chunk_id, start, count in self._chunk_spans(record):
+                    chunk_indexes = indexes[start : start + count]
                     torch.index_select(
-                        self.scale_cache,
+                        self.payload,
                         2,
-                        indexes,
-                        out=self.scale_staging[lease, :, :, : record.num_blocks],
+                        chunk_indexes,
+                        out=self.payload_staging[:, :, :count],
                     )
-                    self.scale_host[lease, :, :, : record.num_blocks].copy_(
-                        self.scale_staging[lease, :, :, : record.num_blocks], non_blocking=True
+                    self.payload_host[chunk_id, :, :, :count].copy_(
+                        self.payload_staging[:, :, :count], non_blocking=True
                     )
-                self.conv_staging[lease].copy_(self.state_pool.conv_states[:, source_slot], non_blocking=True)
-                self.conv_host[lease].copy_(self.conv_staging[lease], non_blocking=True)
-                self.recurrent_staging[lease].copy_(self.state_pool.recurrent_states[:, source_slot], non_blocking=True)
-                self.recurrent_host[lease].copy_(self.recurrent_staging[lease], non_blocking=True)
+                    if self.scale_cache is not None:
+                        assert self.scale_staging is not None and self.scale_host is not None
+                        torch.index_select(
+                            self.scale_cache,
+                            2,
+                            chunk_indexes,
+                            out=self.scale_staging[:, :, :count],
+                        )
+                        self.scale_host[chunk_id, :, :, :count].copy_(
+                            self.scale_staging[:, :, :count], non_blocking=True
+                        )
+                self.conv_staging.copy_(self.state_pool.conv_states[:, source_slot], non_blocking=True)
+                self.conv_host[lease].copy_(self.conv_staging, non_blocking=True)
+                self.recurrent_staging.copy_(self.state_pool.recurrent_states[:, source_slot], non_blocking=True)
+                self.recurrent_host[lease].copy_(self.recurrent_staging, non_blocking=True)
                 record.event = self._transfer_events[lease]
                 record.event.record(self.copy_stream)
         except (RuntimeError, TypeError, ValueError) as error:
@@ -299,29 +398,31 @@ class HybridSwapManager:
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(compute_done)
                 indexes = self._fill_indexes(record.lease, block_ids)
-                self.payload_staging[record.lease, :, :, : record.num_blocks].copy_(
-                    self.payload_host[record.lease, :, :, : record.num_blocks], non_blocking=True
-                )
-                # CUDA has no float8 index_copy_ kernel.  Copy raw storage so FP8 remains
-                # lossless and every payload dtype shares the checkpoint byte contract.
-                self.payload.view(torch.uint8).index_copy_(
-                    2,
-                    indexes,
-                    self.payload_staging[record.lease, :, :, : record.num_blocks].view(torch.uint8),
-                )
-                if self.scale_cache is not None:
-                    assert self.scale_staging is not None and self.scale_host is not None
-                    self.scale_staging[record.lease, :, :, : record.num_blocks].copy_(
-                        self.scale_host[record.lease, :, :, : record.num_blocks], non_blocking=True
+                for chunk_id, start, count in self._chunk_spans(record):
+                    chunk_indexes = indexes[start : start + count]
+                    self.payload_staging[:, :, :count].copy_(
+                        self.payload_host[chunk_id, :, :, :count], non_blocking=True
                     )
-                    self.scale_cache.index_copy_(
-                        2, indexes, self.scale_staging[record.lease, :, :, : record.num_blocks]
+                    # CUDA has no float8 index_copy_ kernel.  Copy raw storage so FP8 remains
+                    # lossless and every payload dtype shares the checkpoint byte contract.
+                    self.payload.view(torch.uint8).index_copy_(
+                        2,
+                        chunk_indexes,
+                        self.payload_staging[:, :, :count].view(torch.uint8),
                     )
-                self.conv_staging[record.lease].copy_(self.conv_host[record.lease], non_blocking=True)
-                self.state_pool.conv_states[:, destination_slot].copy_(self.conv_staging[record.lease], non_blocking=True)
-                self.recurrent_staging[record.lease].copy_(self.recurrent_host[record.lease], non_blocking=True)
+                    if self.scale_cache is not None:
+                        assert self.scale_staging is not None and self.scale_host is not None
+                        self.scale_staging[:, :, :count].copy_(
+                            self.scale_host[chunk_id, :, :, :count], non_blocking=True
+                        )
+                        self.scale_cache.index_copy_(
+                            2, chunk_indexes, self.scale_staging[:, :, :count]
+                        )
+                self.conv_staging.copy_(self.conv_host[record.lease], non_blocking=True)
+                self.state_pool.conv_states[:, destination_slot].copy_(self.conv_staging, non_blocking=True)
+                self.recurrent_staging.copy_(self.recurrent_host[record.lease], non_blocking=True)
                 self.state_pool.recurrent_states[:, destination_slot].copy_(
-                    self.recurrent_staging[record.lease], non_blocking=True
+                    self.recurrent_staging, non_blocking=True
                 )
                 record.event = self._transfer_events[record.lease]
                 record.event.record(self.copy_stream)
@@ -411,8 +512,8 @@ class HybridSwapManager:
         }
         result["kv_scale"] = (
             0
-            if self.scale_host is None
-            else self.scale_host[record.lease, :, :, :blocks].numel() * self.scale_host.element_size()
+            if self.scale_cache is None
+            else self.scale_cache[:, :, :blocks].numel() * self.scale_cache.element_size()
         )
         result["total"] = sum(result.values())
         return result

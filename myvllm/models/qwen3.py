@@ -364,3 +364,17 @@ class Qwen3ForCausalLM(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         return self.lm_head(hidden_states)
+
+    def producer_fusion_capability(self) -> dict[str, bool]:
+        """报告实际接线的 producer fusion，而不是配置意图。
+
+        `Qwen3DecoderLayer.w8a8` 由 `qkv_proj.producer_fused` 在构造期一次性决定，
+        并同时门控 attention 与 MLP 两段融合数据流，因此三个 producer 同真同假。
+        """
+        fused = all(layer.w8a8 for layer in self.model.layers) if self.model.layers else False
+        return {
+            "rmsnorm_qkv": fused,
+            "rmsnorm_gate_up": fused,
+            "silu_mul_down": fused,
+            "o_proj": False,
+        }

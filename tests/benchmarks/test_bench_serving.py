@@ -27,6 +27,10 @@ def _args(**overrides):
         "kv_eviction_min_retained_tokens": None,
         "kv_eviction_strategy": "score",
         "kv_eviction_recent_window": 32,
+        "preemption_recovery": "recompute",
+        "hybrid_swap_max_checkpoints": 1,
+        "hybrid_swap_host_bytes": None,
+        "enable_prefix_cache": "1",
         "warmup_duration_s": 10.0,
         "measurement_duration_s": 120.0,
         "drain_timeout_s": 60.0,
@@ -84,7 +88,13 @@ def test_cell_config_passes_every_open_loop_and_engine_value_to_worker():
     assert cfg["measurement_duration_s"] == 120.0
     assert cfg["drain_timeout_s"] == 60.0
     assert cfg["timeline_bin_s"] == 1.0
-    assert cfg["engine_kwargs"] == {"attention_backend": "triton", "operator_backend": "cutlass"}
+    assert cfg["engine_kwargs"] == {
+        "attention_backend": "triton",
+        "operator_backend": "cutlass",
+        "preemption_recovery": "recompute",
+        "hybrid_swap_max_checkpoints": 1,
+        "enable_prefix_cache": True,
+    }
 
 
 def test_render_payload_requires_new_schema_and_keeps_failed_seed_visible():
@@ -173,3 +183,47 @@ def test_render_payload_adds_pressure_evidence_table():
         ],
     }
     assert "Pressure evidence" in render_payload(payload)
+
+
+def test_pressure_summary_separates_real_swaps_from_overflow_recompute():
+    """overflow 不为零意味着该格已被重算污染，不能当作纯 swap 结果引用。"""
+    from tests.benchmarks.bench_serving import _pressure_summary
+
+    seed_cells = [
+        {
+            "swap_preemptions": 6,
+            "swap_overflow_recompute": 2,
+            "swap_failures": 0,
+            "swap_out_bytes": 4096,
+            "preemptions": 8,
+            "recomputed_prefill_tokens": 512,
+            "timeline": [
+                {"phase": "measurement", "waiting_requests_mean": 1.0, "kv_utilization_max": 0.9,
+                 "max_step_s": 0.05, "swapped_requests_max": 2},
+                {"phase": "measurement", "waiting_requests_mean": 3.0, "kv_utilization_max": 0.95,
+                 "max_step_s": 0.07, "swapped_requests_max": 5},
+                # drain 阶段不得并入 measurement 窗口的读数。
+                {"phase": "drain", "waiting_requests_mean": 0.0, "kv_utilization_max": 0.2,
+                 "max_step_s": 0.01, "swapped_requests_max": 9},
+            ],
+        }
+    ]
+    summary = _pressure_summary(seed_cells)
+    assert summary["swap_preemptions"] == 6
+    assert summary["swap_overflow_recompute"] == 2
+    assert summary["swap_failures"] == 0
+    assert summary["swap_out_bytes"] == 4096
+    assert summary["swapped_requests_peak"] == 5
+
+
+def test_pressure_summary_reports_zero_swap_evidence_for_the_recompute_arm():
+    from tests.benchmarks.bench_serving import _pressure_summary
+
+    summary = _pressure_summary(
+        [{"preemptions": 3, "recomputed_prefill_tokens": 256, "timeline": [
+            {"phase": "measurement", "waiting_requests_mean": 2.0, "kv_utilization_max": 0.8, "max_step_s": 0.04}
+        ]}]
+    )
+    assert summary["swap_preemptions"] == 0
+    assert summary["swapped_requests_peak"] == 0
+    assert summary["recomputed_prefill_tokens"] == 256
