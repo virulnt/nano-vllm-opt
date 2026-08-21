@@ -60,11 +60,17 @@ Level 3 是 Level 2 的另一条恢复路径，不是新的 prefix tier，也不
 Qwen3 实验性 active KV eviction 属于另一条线（见下文「三级 KV 风险驱逐」），不是 Qwen3.5 的
 Level 3。
 
+启用该路径必须显式设置正数 `hybrid_swap_host_bytes`。它是 KV 与 GDN 共用的单个 pinned
+host 页池总预算，`index_host` 也从中扣除；`hybrid_swap_max_checkpoints` 只限制同时持有的
+checkpoint 数，不再按该上限自动预留多份 GDN host state。预算不足以容纳一个满长度
+checkpoint 时启动直接失败，不会静默扩大分配。
+
 固定 trace 四档对照（A 无抢占上界 / B recompute / C 同步 swap / D 异步 swap）的复现入口：
 
 ```bash
 uv run python -m tests.benchmarks.hybrid_swap_bench \
   --contexts 1024,4096,8192 --kv fp16 --weights bf16 --arms A,B,C,D \
+  --hybrid-swap-host-bytes 8589934592 \
   --json data/hybrid_swap/context-sweep.json
 ```
 

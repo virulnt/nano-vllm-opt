@@ -25,6 +25,19 @@ def _raw_bytes(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().contiguous().view(torch.uint8).cpu()
 
 
+def _manager_budget(payload, scales, state_pool, max_checkpoints, max_blocks, chunk_blocks):
+    page_bytes = (
+        payload[:, :, 0].numel() * payload.element_size()
+        + (0 if scales is None else scales[:, :, 0].numel() * scales.element_size())
+    ) * chunk_blocks
+    gdn_bytes = (
+        state_pool.conv_states[:, 0].numel() * state_pool.conv_states.element_size()
+        + state_pool.recurrent_states[:, 0].numel() * state_pool.recurrent_states.element_size()
+    )
+    pages_per_checkpoint = -(-max_blocks // chunk_blocks) + -(-gdn_bytes // page_bytes)
+    return max_checkpoints * max_blocks * 8 + max_checkpoints * pages_per_checkpoint * page_bytes
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("payload_dtype", [torch.bfloat16, torch.int8, torch.float8_e4m3fn])
 def test_gpu_checkpoint_keeps_source_owned_then_restores_raw_bytes(payload_dtype, hybrid_config):
@@ -58,7 +71,15 @@ def test_gpu_checkpoint_keeps_source_owned_then_restores_raw_bytes(payload_dtype
     previous_default = torch.get_default_device()
     torch.set_default_device(device)
     try:
-        manager = HybridSwapManager(payload, scales, state_pool, max_checkpoints=1, max_blocks_per_checkpoint=2)
+        manager = HybridSwapManager(
+            payload,
+            scales,
+            state_pool,
+            max_checkpoints=1,
+            max_blocks_per_checkpoint=2,
+            chunk_blocks=2,
+            host_bytes=_manager_budget(payload, scales, state_pool, 1, 2, 2),
+        )
     finally:
         torch.set_default_device(previous_default)
     manager.start_swap_out(source_seq, generation=1, block_ids=source_blocks)
@@ -108,7 +129,9 @@ def test_d2h_queue_failure_releases_source_slot_and_checkpoint_lease(monkeypatch
     state_pool = HybridStatePool(hybrid_config, capacity=1, device=device)
     seq_id = 201
     state_pool.reserve_slot(seq_id)
-    manager = HybridSwapManager(payload, None, state_pool, max_checkpoints=1, max_blocks_per_checkpoint=1)
+    manager = HybridSwapManager(
+        payload, None, state_pool, 1, 1, 1, _manager_budget(payload, None, state_pool, 1, 1, 1)
+    )
 
     def fail_index_select(*_args, **_kwargs):
         raise RuntimeError("injected D2H gather failure")
@@ -122,6 +145,8 @@ def test_d2h_queue_failure_releases_source_slot_and_checkpoint_lease(monkeypatch
     manager.discard_after_completion(seq_id, generation=1)
 
     assert manager.active_count == 0
+    assert manager.leased_page_count == 0
+    assert len(manager._free_pages) == manager.host_page_capacity
     assert seq_id not in state_pool._sequence_to_slot
 
 
@@ -132,7 +157,9 @@ def test_event_query_failure_enters_cleanup_ready_terminal_state(hybrid_config):
     state_pool = HybridStatePool(hybrid_config, capacity=1, device=device)
     seq_id = 203
     state_pool.reserve_slot(seq_id)
-    manager = HybridSwapManager(payload, None, state_pool, max_checkpoints=1, max_blocks_per_checkpoint=1)
+    manager = HybridSwapManager(
+        payload, None, state_pool, 1, 1, 1, _manager_budget(payload, None, state_pool, 1, 1, 1)
+    )
     record = manager.start_swap_out(seq_id, generation=1, block_ids=[0])
     torch.cuda.synchronize(device)
 
@@ -158,7 +185,9 @@ def test_query_and_stream_sync_failure_quarantines_lease_and_source_slot(hybrid_
     state_pool = HybridStatePool(hybrid_config, capacity=1, device=device)
     seq_id = 204
     source_slot = state_pool.reserve_slot(seq_id)
-    manager = HybridSwapManager(payload, None, state_pool, max_checkpoints=1, max_blocks_per_checkpoint=1)
+    manager = HybridSwapManager(
+        payload, None, state_pool, 1, 1, 1, _manager_budget(payload, None, state_pool, 1, 1, 1)
+    )
     record = manager.start_swap_out(seq_id, generation=1, block_ids=[0])
     torch.cuda.synchronize(device)
 
@@ -176,6 +205,7 @@ def test_query_and_stream_sync_failure_quarantines_lease_and_source_slot(hybrid_
         manager.poll_swap_out(seq_id, generation=1)
 
     assert manager.active_count == 1
+    assert manager.leased_page_count == len(record.host_chunks) + len(record.gdn_pages)
     assert state_pool.slot_for(seq_id) == source_slot
     assert not record.cleanup_ready
 
@@ -187,7 +217,9 @@ def test_h2d_queue_failure_releases_destination_slot_and_checkpoint_lease(monkey
     state_pool = HybridStatePool(hybrid_config, capacity=1, device=device)
     seq_id = 202
     state_pool.reserve_slot(seq_id)
-    manager = HybridSwapManager(payload, None, state_pool, max_checkpoints=1, max_blocks_per_checkpoint=1)
+    manager = HybridSwapManager(
+        payload, None, state_pool, 1, 1, 1, _manager_budget(payload, None, state_pool, 1, 1, 1)
+    )
     manager.start_swap_out(seq_id, generation=1, block_ids=[0])
     torch.cuda.synchronize(device)
     assert manager.poll_swap_out(seq_id, generation=1)
@@ -209,6 +241,8 @@ def test_h2d_queue_failure_releases_destination_slot_and_checkpoint_lease(monkey
     manager.discard_after_completion(seq_id, generation=1)
 
     assert manager.active_count == 0
+    assert manager.leased_page_count == 0
+    assert len(manager._free_pages) == manager.host_page_capacity
     assert seq_id not in state_pool._sequence_to_slot
 
 
@@ -228,10 +262,21 @@ def qwen35_gdn_config():
 
 def _make_manager(payload, scales, state_pool, max_checkpoints, max_blocks):
     """pin_memory 只接受 CPU 分配，构造期必须把默认 device 还原成 CPU。"""
+    chunk_blocks = min(32, max_blocks)
     previous_default = torch.get_default_device()
     torch.set_default_device(torch.device("cpu"))
     try:
-        return HybridSwapManager(payload, scales, state_pool, max_checkpoints, max_blocks)
+        return HybridSwapManager(
+            payload,
+            scales,
+            state_pool,
+            max_checkpoints,
+            max_blocks,
+            chunk_blocks,
+            _manager_budget(
+                payload, scales, state_pool, max_checkpoints, max_blocks, chunk_blocks
+            ),
+        )
     finally:
         torch.set_default_device(previous_default)
 
@@ -282,6 +327,9 @@ def test_full_24_layer_gdn_checkpoint_round_trips_bitwise(qwen35_gdn_config):
     reported = manager.checkpoint_bytes(seq_id, generation=1)
     assert (reported["gdn_conv"], reported["gdn_recurrent"]) == (1_572_864, 50_331_648)
     assert reported["kv_scale"] == 0
+    assert reported["gdn_conv"] + reported["gdn_recurrent"] == manager.gdn_checkpoint_bytes
+    assert manager.gdn_pages_per_checkpoint * manager.host_page_bytes >= manager.gdn_checkpoint_bytes
+    assert reported["total"] < manager.leased_host_bytes
     manager.complete_restore(seq_id, generation=1)
 
     assert destination_slot != source_slot
@@ -424,8 +472,8 @@ def test_repeated_cycles_allocate_nothing_and_teardown_returns_memory(hybrid_con
     seq_id = 801
     state_pool.reserve_slot(seq_id)
     manager = _make_manager(payload, None, state_pool, max_checkpoints=1, max_blocks=1)
-    assert manager.payload_host.is_pinned() and manager.conv_host.is_pinned()
-    assert manager.recurrent_host.is_pinned() and manager.index_host.is_pinned()
+    assert manager.payload_host.is_pinned() and manager.host_arena.is_pinned()
+    assert manager.index_host.is_pinned()
 
     gc.collect()
     torch.cuda.synchronize(device)

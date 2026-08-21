@@ -158,11 +158,7 @@ def test_recovery_stage_carries_only_the_ablation_axis():
 
 
 def test_host_budget_reaches_the_engine_only_when_set():
-    """pinned 内存不可换出，最坏情况配额在多 checkpoint 下会触发主机 OOM。
-
-    预算必须能显式钳制；不设时不得凭空塞一个值进 engine kwargs，否则会覆盖掉
-    HybridSwapManager 「按最坏情况配足」这条既有语义。
-    """
+    """stage 不伪造预算；hybrid_swap 缺值由 Config 明确拒绝。"""
     from dataclasses import replace
 
     assert "hybrid_swap_host_bytes" not in _engine_kwargs_for_stage(_DEFAULTS)

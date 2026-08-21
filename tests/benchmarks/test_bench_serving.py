@@ -8,6 +8,7 @@ from tests.benchmarks.bench_serving import (
     SCHEMA_VERSION,
     _cell_config,
     _stage_from_args,
+    _validate_hybrid_swap_budgets,
     expand_cells,
     main,
     format_rate_table,
@@ -95,6 +96,27 @@ def test_cell_config_passes_every_open_loop_and_engine_value_to_worker():
         "hybrid_swap_max_checkpoints": 1,
         "enable_prefix_cache": True,
     }
+
+
+@pytest.mark.parametrize("budget", [None, 0, -1])
+def test_serving_rejects_swap_stage_without_positive_host_budget(budget):
+    stage = _stage_from_args(
+        _args(preemption_recovery="hybrid_swap", hybrid_swap_host_bytes=budget)
+    )
+    with pytest.raises(SystemExit, match="swap_host_bytes"):
+        _validate_hybrid_swap_budgets([stage])
+
+
+def test_cell_config_propagates_explicit_swap_host_budget():
+    args = _args(
+        preemption_recovery="hybrid_swap",
+        hybrid_swap_max_checkpoints=8,
+        hybrid_swap_host_bytes=2**31,
+    )
+    cfg = _cell_config(args, _stage_from_args(args), 4.0, 7)
+    assert cfg["engine_kwargs"]["preemption_recovery"] == "hybrid_swap"
+    assert cfg["engine_kwargs"]["hybrid_swap_max_checkpoints"] == 8
+    assert cfg["engine_kwargs"]["hybrid_swap_host_bytes"] == 2**31
 
 
 def test_render_payload_requires_new_schema_and_keeps_failed_seed_visible():

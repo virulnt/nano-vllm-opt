@@ -489,7 +489,7 @@ def _parser() -> argparse.ArgumentParser:
         "--hybrid-swap-host-bytes",
         type=int,
         default=None,
-        help="pinned host KV chunk 池的字节预算；缺省按最坏情况配足，多 checkpoint 时可能触发主机 OOM",
+        help="hybrid_swap 必填：KV/GDN 共用 pinned host 页池的总字节预算",
     )
     parser.add_argument(
         "--enable-prefix-cache",
@@ -559,6 +559,16 @@ def _config_for_manifest(args: argparse.Namespace, stages: Sequence[StageSpec], 
     }
 
 
+def _validate_hybrid_swap_budgets(stages: Sequence[StageSpec]) -> None:
+    for stage in stages:
+        if stage.preemption_recovery != "hybrid_swap":
+            continue
+        if type(stage.hybrid_swap_host_bytes) is not int or stage.hybrid_swap_host_bytes < 1:
+            raise SystemExit(
+                f"--stage {stage.label!r} 使用 hybrid_swap 时必须显式设置正数 swap_host_bytes"
+            )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from tests.benchmarks.protocol import fingerprint_dataset, write_result_document
 
@@ -603,6 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for stage in stages:
         if not stage.model:
             raise SystemExit(f"--stage {stage.label!r} 没有 model，且顶层 --model 也为空")
+    _validate_hybrid_swap_budgets(stages)
     expand_cells(stages, rates, seeds)  # 提前校验 (stage, rate, seed) 无重复
 
     payload: dict[str, Any] = {

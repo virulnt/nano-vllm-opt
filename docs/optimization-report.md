@@ -58,7 +58,8 @@ table、payload 与 scale 的生命周期一致。它不是每序列固定预算
 Qwen3.5 是 hybrid 模型（8 层 full-attention + 24 层 Gated DeltaNet），被抢占的请求需要同时
 保住分页 KV 与 GDN 的 conv/recurrent state。`preemption_recovery="hybrid_swap"` 把两者作为
 同一个 generation、同一个 token boundary 的 checkpoint 异步换出到 pinned host memory，恢复
-时两个分量的 H2D completion 都到达后才重新可调度。它是 Level 2 抢占的另一条恢复路径，与
+时两个分量的 H2D completion 都到达后才重新可调度。KV 与 GDN 共用显式字节预算内的 pinned
+页池，不再按 checkpoint 上限额外预留 GDN 副本。它是 Level 2 抢占的另一条恢复路径，与
 §2.3 的 active eviction 不是同一条线；实测与边界见 §7。
 
 同一个「GDN state 无法从中途起算」的约束也决定了 Qwen3.5 的前缀复用形态：跳过的 token 必须
@@ -968,7 +969,15 @@ eviction——Qwen3.5 的 capability matrix 显式拒绝 active eviction，两�
 | `hybrid_swap_max_checkpoints` | 正整数 | 同时在飞的 checkpoint 上限 |
 | `hybrid_swap_overflow` | `"recompute"` / `"reject"` | checkpoint 资源耗尽时的显式出口，没有 silent fallback |
 | `hybrid_swap_chunk_bytes` | 不小于单个 KV block 的字节数（默认 16 MiB） | KV checkpoint 的搬运与 host 驻留粒度；块数由它除以单块字节推导，因此不随 `kvcache_block_size` 漂移。装不下一个 block 时在启动期报错，不向上取整——取整会让实际 staging 超出该预算 |
-| `hybrid_swap_host_bytes` | 正整数 / `None` | pinned host KV chunk 池的字节预算；`None` 按最坏情况配足 |
+| `hybrid_swap_host_bytes` | 显式正整数 | KV 与 GDN 共用的 pinned host 页池总字节预算；`index_host` 也从中扣除 |
+
+host 页大小沿用一个 KV chunk 的真实 payload + scale 字节数。一份 GDN 按 `[conv | recurrent]`
+逻辑字节流跨 `ceil(gdn_bytes / page_bytes)` 个同规格页，页不要求连续；KV 与 GDN 从同一个 free
+list 领取并可在释放后互换用途。`hybrid_swap_max_checkpoints` 仍限制同时持有数，但不再据此
+预留完整 GDN host 副本。构造期先核算 `index + 满长度 KV 页 + GDN 页` 的最小预算，过小则在
+分配 pinned arena 前失败；启动日志 `HYBRID_SWAP_HOST_POOL` 记录预算、arena/index、页几何与
+单份 GDN 实际/占页字节。这里约束 manager 显式分配的 pinned tensor storage，不是进程 RSS 或
+PyTorch allocator reserved bytes。
 
 `hybrid_swap` 仅在 `Qwen3_5ForCausalLM` text-only + `enforce_eager=True` + `tensor_parallel_size=1`
 + `enable_prefix_cache=False` 下可选，其它模型直接在配置期报错。必须成立的所有权契约：
@@ -1027,11 +1036,13 @@ manifest 指纹；两个抢占边界按逻辑 token 状态定义，而不是 ste
 ```bash
 uv run python -m tests.benchmarks.hybrid_swap_bench \
   --contexts 1024,4096,8192 --kv fp16 --weights bf16 --arms A,B,C,D \
+  --hybrid-swap-host-bytes 8589934592 \
   --json data/hybrid_swap/context-sweep.json
 
 uv run python -m tests.benchmarks.hybrid_swap_bench \
   --contexts 1024 --kv fp16,fp8_per_token_head \
   --weights bf16,int8_w8a8,fp8_w8a8 --arms A,B,C,D \
+  --hybrid-swap-host-bytes 8589934592 \
   --json data/hybrid_swap/supported-matrix.json
 ```
 
@@ -1043,7 +1054,9 @@ uv run python -m tests.benchmarks.hybrid_swap_bench \
 环境：RTX 4070 SUPER 12 GB、driver 610.57.04、torch 2.10.0+cu128、Triton 3.6.0、CUDA 12.8，
 `Qwen/Qwen3.5-4B` BF16，`enforce_eager=True`、`tensor_parallel_size=1`、`enable_prefix_cache=False`、
 `max_num_seqs=2`、`kvcache_block_size=256`、`hybrid_swap_max_checkpoints=2`、
-`hybrid_swap_overflow="reject"`、每条请求 32 个 greedy token。
+`hybrid_swap_overflow="reject"`、每条请求 32 个 greedy token。以下性能数字来自 V2.5 统一页池
+之前的存储实现；V2.5 保留传输字节与时序，但尚未重跑真实模型 benchmark，因此这些数字只作
+历史基线，不表示新页池已复现相同耗时。
 
 **整条 trace 的完成时间（ms）**
 
@@ -1164,7 +1177,30 @@ RTX 4070 SUPER + PCIe 4.0 x16，5 次取中位数：
 512 block（128K 上下文）时 0.870 ms，换成一次性 `copy_` 分别是 0.005 / 0.016 ms。相对 22 ms
 的传输不构成瓶颈，**未改**，记录在此备查。
 
-### 7.7 结论边界
+### 7.7 V2.5 统一 host 页池验证（2026-09-08）
+
+V2.5 只改变 host storage 与预算语义，没有改 checkpoint 的传输字节、CUDA event 或 scheduler
+状态机。RTX 4070 SUPER 上实际运行完整 `tests/engine/hybrid_swap/`，59 个 CPU/GPU 用例通过；
+覆盖 BF16/INT8/FP8 payload、量化 scale、非连续页、partial tail、GDN 跨页、容量不足原子失败、
+abort/failure/quarantine/stale generation 与 KV/GDN 释放页互换。
+
+真实模型补跑两格固定 trace：BF16 权重 + BF16 KV（8K）及 BF16 权重 + FP8 per-token-head KV
+（1K），A/B/C/D 均与各自 A no-preempt greedy tokens 逐 token 相同，且 swap failure/overflow
+为 0。V2.5 benchmark manifest 现在显式记录 host budget，事件另记实际 pool accounting：
+
+| geometry | budget | allocated | page | pages | GDN raw / pages | GDN waste | decode checkpoint leased |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| BF16 KV, 8K | 1,073,741,824 | 1,056,965,136 | 16,777,216 | 63 | 51,904,512 / 4 | 15,204,352 | 352,321,536 |
+| FP8 KV, 1K | 536,870,912 | 536,740,960 | 16,773,120 | 32 | 51,904,512 / 4 | 15,187,968 | 100,638,720 |
+
+其中 `allocated` 是 arena 与 `index_host` 两份 pinned tensor storage 之和，始终不超过预算；
+`leased` 包含该 checkpoint 的 KV 与 GDN 占页，padding 不进入 `checkpoint_bytes()`。BF16 8K
+的 C sync-swap 独立进程重复 5 次，同一 harness 的 prefill/decode 阻塞时间分别为
+28.4–29.2 ms（中位 28.8）和 17.8–18.5 ms（中位 18.0）。该样本未见相对历史路径的明显退化，
+但不是吞吐提升证据，也不改写 §7.4–§7.6 的历史性能结论。原始 JSON 与 manifest 位于本地
+`data/hybrid_swap/v2.5-*.json`（不入库）。
+
+### 7.8 结论边界
 
 - 仅覆盖 Qwen3.5-4B text-only、单张 RTX 4070 SUPER 12 GB、`tensor_parallel_size=1`、eager、
   `max_num_seqs=2`、两条请求的固定 trace；不能外推到别的模型、卡、并发或 CUDA graph 路径；
@@ -1182,8 +1218,9 @@ RTX 4070 SUPER + PCIe 4.0 x16，5 次取中位数：
 - §7.6 的微基准只覆盖一种 checkpoint 大小（64 block / 512 MiB）与两种极端 block table
   形状（全碎片 / 全连续），真实抢占的连续段长分布未测；
 - GPU staging 是一个 `hybrid_swap_chunk_bytes` 大小的固定工作区，与 `max_model_len` 无关；
-  pinned host 是定长 chunk 池，一个 checkpoint 按真实 block 数领取若干 chunk，因此 2K 与
-  128K 请求的驻留成本不再相等。容量不足在启动期失败，而不是首次抢占时才报错；
+  pinned host 是 KV/GDN 共用的定长页池，一个 checkpoint 按真实 KV block 数和固定 GDN 页数
+  一次领齐。页大小沿用 KV chunk；例如 16 MiB 页下 49.5 MiB GDN 占 64 MiB，接受 14.5 MiB
+  尾页浪费以换取单 free list。容量不足在启动期或运行期以专用容量异常显式处理；
 - 输出一致性只覆盖 greedy（`temperature=0`）解码与本节列出的六格配置，不构成质量结论；
 - 未覆盖：prefix cache、active KV eviction、speculative decoding 与 swap 的组合（capability
   matrix 目前显式拒绝），TP>1、CUDA graph、vision/MTP 路径，以及 host checkpoint 的压缩、
