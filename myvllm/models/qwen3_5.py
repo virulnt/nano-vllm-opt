@@ -97,6 +97,12 @@ class Qwen3_5Attention(nn.Module):
         self.k_proj = ColumnParallelLinear(config.hidden_size, self.kv_size, bias=config.attention_bias)
         self.v_proj = ColumnParallelLinear(config.hidden_size, self.kv_size, bias=config.attention_bias)
         self.o_proj = RowParallelLinear(self.q_size, config.hidden_size, bias=config.attention_bias)
+        # 与 GDN 一样在构造期捕获配置，forward 不重读 ModelRunner 已重置的全局状态。
+        self.attention_fp8_fused = (
+            self.o_proj.producer_fused
+            and self.o_proj.execution_plan is ExecutionPlan.W8A8_FP8
+            and get_w8a8_fp8_producer_backend() == "cuda"
+        )
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps)
 
@@ -117,8 +123,17 @@ class Qwen3_5Attention(nn.Module):
         query = self.q_norm(query)
         key = self.k_norm(key)
         query, key = self.rotary_emb(positions, query, key)
-        output = self.attn(query, key, value).flatten(1)
-        output = output * torch.sigmoid(gate.flatten(1))
+        output = self.attn(query, key, value).view(-1, self.num_heads, self.head_dim)
+        return self._project_output(output, gate)
+
+    def _project_output(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """消费 attention readout，融合时保留 gate 的 Q/G split stride，避免展平拷贝。"""
+        if self.attention_fp8_fused:
+            from operators.fused_quant.cuda import attention_gate_quantized_fp8
+
+            output_q, output_scale = attention_gate_quantized_fp8(output, gate)
+            return self.o_proj.forward_quantized(output_q.flatten(1), output_scale)
+        output = output.flatten(1) * torch.sigmoid(gate.flatten(1))
         return self.o_proj(output)
 
 
@@ -348,15 +363,15 @@ class Qwen3_5ForCausalLM(nn.Module):
     def producer_fusion_capability(self) -> dict[str, bool]:
         """报告实际接线的 producer fusion，而不是配置意图。
 
-        Qwen3.5 只融合了 GDN 的 gated RMSNorm -> FP8 quant -> out_proj 一段。
-        attention 走分离的 q/k/v_proj（无 merged QKV），MLP 走未融合的
-        down_proj(act_fn(gate_up_proj))，两者都还没有 producer 融合路径。
+        CUDA FP8 支持 GDN gated RMSNorm -> out_proj 和 attention sigmoid gate -> o_proj。
+        attention 的 q/k/v_proj 仍分离，MLP 仍走未融合的 down_proj(act_fn(gate_up_proj))。
         """
         gdn = [layer.linear_attn for layer in self.model.layers if layer.layer_type == "linear_attention"]
+        attention = [layer.self_attn for layer in self.model.layers if layer.layer_type == "full_attention"]
         return {
             "gdn_norm_out_proj": all(module.gdn_fp8_fused for module in gdn) if gdn else False,
             "rmsnorm_qkv": False,
             "rmsnorm_gate_up": False,
             "silu_mul_down": False,
-            "o_proj": False,
+            "o_proj": all(module.attention_fp8_fused for module in attention) if attention else False,
         }

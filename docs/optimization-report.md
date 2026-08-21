@@ -944,6 +944,128 @@ block = 2304 token。
   与本实现的「固定间隔 + KV 前缀边界」比过。因此只能说当前策略消除了 issue #45238 的归零失败
   模式，不能说它是好的放置策略。
 
+### 6.10 Hybrid 前缀复用的 CPU 检查点层
+
+§6.9 的检查点池在 HBM 里，容量是 `hybrid_state_cache_slots` 份 × 49.50 MiB。这一节记录
+它在回访型 workload 下的失效方式，以及加一层容量便宜得多的 CPU 存储之后的实测结果。
+
+**先量失效，再谈收益。** 合成 trace：6 篇互不相同的 8 块（2048 token）文档，`seed` 阶段
+各跑一遍，`revisit` 阶段用「同一篇文档 + 各自不同的一个尾块」回访。KV block 池有数百块而
+检查点池只有几份，所以回访时 KV 前缀几乎必然还在。RTX 4070 SUPER 12 GB、Qwen3.5-4B BF16、
+原精度 KV、`enforce_eager=True`、block 256、`hybrid_state_cache_interval=512`，
+下表是 **revisit 阶段的增量**：
+
+| 配置 | 有 KV 前缀的请求 | GDN 兑现块 | 被夹掉的块 |
+|---|--:|--:|--:|
+| 6 篇 / 2 槽位 | 6 / 6 | 0 | 48 |
+| 6 篇 / 8 槽位（出厂默认容量档） | 6 / 6 | 0 | 48 |
+| **2 篇 / 8 槽位（正对照）** | 2 / 2 | **16** | 0 |
+
+第三行是必需的正对照：没有它，前两行的「0 兑现」无法与「trace 根本测不出命中」区分开。
+两档槽位给出**相同**结果，因为回访流自身一轮就发布 24 份检查点，足以把 8 个槽位整体冲刷
+一遍——**调大 HBM 槽位数解决不了这个场景**，容量竞争来自回访流本身。48 块 = 12,288 token
+的重算，是这条 trace 上可回收量的上界。
+
+**方案：两层查找，只搬 GDN。** 在 KV 连续命中范围内取 GPU / CPU 两层中最深的有效检查点，
+同边界优先 GPU（同样深度不值得多付一趟 H2D）。CPU 命中时只搬完整的 GDN conv + recurrent，
+**不搬 Full Attention KV**——KV 已经在 GPU 上命中着，重复搬运没有意义。写入是 write-through：
+在选定的精确落点主动 capture，不等 GPU 淘汰时才 write-back。
+
+**生产契约**（`Config.__post_init__` 校验，默认全关）：
+
+| 字段 | 取值 | 语义 |
+|---|---|---|
+| `hybrid_state_host_bytes` | 非负整数（默认 **0 = 关闭**） | pinned GDN 张量的总字节预算；份数 = `floor(预算 / 49.50 MiB)`，装不下一份直接启动失败 |
+| `hybrid_state_host_staging_slots` | 正整数（默认 1） | 同时在飞的 capture/restore 份数；每份约一份检查点的显存，**在推导 KV block 数之前**扣除 |
+| `hybrid_state_host_lookup` | bool（默认 True） | **测量对照开关**：False 时照常 capture 但查找侧看不见，用来单独量化写入税 |
+
+启用要求 `enforce_eager=True`、`enable_prefix_cache=True`、`preemption_recovery="recompute"`、
+Qwen3.5 text-only、TP=1；与 `hybrid_swap` 互斥（两者是两个互不借用的 pinned 池，语义不同）。
+
+**staging 份数必须 ≥ `max_num_seqs`。** 同一命令只改这一项（6 篇文档、24 个边界、
+`max_num_seqs=2`）：
+
+| staging 份数 | 每阶段 published | 每阶段 aborted |
+|---|--:|--:|
+| 1（当前默认） | 12 | 12 |
+| 2 | 24 | 0 |
+
+并发推进的两条请求在同一次 postprocess 落到同一个边界，第二条拿不到 staging，按设计走
+「跳过本次缓存写入」。这是有界 best-effort 的明确契约且丢弃可观测，但**默认值 1 与
+`max_num_seqs` 的默认值不匹配**，并发度大于 1 时写入覆盖率按比例掉。
+
+**容量必须覆盖工作集的边界数。** 同一条 trace 只改预算：
+
+| 配置 | 兑现块 | 被夹掉的块 |
+|---|--:|--:|
+| 仅 GPU（基线） | 0 | 48 |
+| CPU 层 1 GiB（20 份） | 0 | 48 |
+| CPU 层 2 GiB（41 份） | **48** | **0** |
+
+1 GiB 一份也没兑现：20 份装不下每阶段 24 个边界，LRU 在顺序扫描下级联失效，与 HBM 层
+同一个病。**容量不足时 CPU 层只是多付了一趟 D2H。**
+
+**性能（实测）。** 三臂，同一条 trace、同一份 prompt 指纹、`max_num_seqs=2`、staging 2、
+CPU 层 2 GiB，1 次 warmup + 3 次计入统计的完整重放（每次重放前清空前缀缓存），取中位数：
+
+| 臂 | seed 中位（min–max） | revisit 中位（min–max） | revisit 兑现块 |
+|---|--:|--:|--:|
+| A 仅 GPU | 2.198 s (2.195–2.201) | 2.482 s (2.481–2.485) | 0 |
+| B 只 capture、不回填 | 2.218 s (2.217–2.220) | 2.493 s (2.486–2.499) | 0 |
+| **D 完整两层** | 2.215 s (2.214–2.225) | **0.541 s** (0.536–0.543) | 48 |
+
+- **写入税**（B − A）：seed **+0.020 s（+0.9%）**、revisit +0.011 s。seed 一档的两臂
+  min/max 区间不重叠，因此这个差值是可分辨的，不是噪声。seed 阶段搬了
+  24 × 49.50 MiB = 1.16 GiB 到 host，D2H 走独立 copy stream 与计算重叠，
+  因此可见成本远小于 PCIe 时间（1.16 GiB / 0.020 s 折合 58 GB/s，超过 PCIe 4.0 x16
+  的单向带宽——说明大部分传输时间确实被计算掩盖了，0.020 s 是**未被掩盖的残差**）。
+- **回填收益**（D vs A 的 revisit）：2.482 s → 0.541 s，**4.6×**。
+- B 与 D 的 seed 相位在统计上一致（2.218 / 2.215），符合预期——两臂在 seed 阶段做的事
+  完全相同，差别只在查找侧是否可见。
+
+其他权重/KV 组合，同 trace、同重放协议：
+
+| 组合 | A revisit | D revisit | 比值 |
+|---|--:|--:|--:|
+| BF16 权重 + 原精度 KV | 2.482 s | 0.541 s | 4.6× |
+| BF16 权重 + FP8 KV | 2.543 s | 0.583 s | 4.4× |
+| W8A8 INT8 权重 + 原精度 KV | 1.732 s | 0.533 s | 3.25× |
+
+W8A8 的 A 臂本身比 BF16 快（INT8 GEMM 加速 prefill），可回收的绝对时间因此更少，比值随之
+下降；D 臂三档接近，因为恢复之后只剩 300 token 的尾部要算。**这三档 W8A8 数字必须带
+warmup**：同一对照在 warmup=0 时测出 4.107 s / 3.013 s（1.36×），差异全部来自 INT8 GEMM
+首次遇到新 M 的 autotune 落进了计时。
+
+**数值一致性（实测）。** 正确的 oracle 是**固定 chunk 边界**下比较 GPU 恢复与 CPU 恢复：
+两者都在 B8 恢复、都只 prefill 300 token 的尾巴，差异因此只可能来自搬运内容本身。
+`max_num_seqs=1`（固定 batch 组成）、32 个输出 token：
+
+| 权重 | GPU 在 B8 恢复 vs CPU 在 B8 恢复 |
+|---|---|
+| BF16 | **逐 token 相同** |
+| W8A8 INT8 | **逐 token 相同** |
+
+跨臂（A vs D）在 BF16 + 原精度 KV 与 BF16 + FP8 KV 下也逐 token 相同；**W8A8 下不同**。
+这不是搬运错误，而是 §6.9 末尾已经记过的那条：A 臂整段重算 2348 token、D 臂只算 300 token，
+chunk 分割不同，INT8 路径对归约顺序更敏感。做 token 级 golden 对照的评测必须固定 chunk 分割。
+用来判断 oracle 是否有区分度的对照：同一 trace 换 FP8 KV 会给出不同指纹，说明它不是恒等函数。
+
+设备侧逐字节往返、producer 在快照排队后立即改写 source 仍拿到旧内容、传输不触碰 KV
+payload/scale 的哨兵，见 `tests/engine/hybrid_prefix/test_offload_transfer.py`。
+
+**仍未实测：**
+
+- **没有 TTFT / TPOT / P95**：上表是相位墙钟中位数，不是 serving 延迟分布。本节不支持
+  任何关于尾延迟的结论；
+- **没有 C 臂（同步恢复对照）**：它需要第二条只服务于测量的恢复代码路径，本轮未实现，
+  因此「异步机制本身值多少」没有直接证据；
+- 只测了一种 workload 形状（6 篇 × 8 块、串行到达、单一共享前缀长度），
+  `interval` / `slots` / 容量没有做网格扫描；
+- **默认仍为关闭**。上表不构成「应当默认开启」的依据：收益依赖回访型 workload 与
+  足够覆盖工作集的 CPU 容量，两者都不是通用假设；
+- same-step preempt→重入、destination 侧在飞传输的生命周期压力、长跑饥饿只做过代码走查
+  或单点验证，没有压力测试。
+
 ## 7. Qwen3.5 混合状态抢占恢复
 
 Qwen3.5 是 hybrid 模型：8 层 full-attention 持有分页 KV，24 层 Gated DeltaNet 持有

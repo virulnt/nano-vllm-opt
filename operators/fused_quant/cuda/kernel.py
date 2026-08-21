@@ -11,13 +11,14 @@ from pathlib import Path
 import torch
 
 __all__ = [
-    "quant_per_token",
+    "attention_gate_quantized_fp8",
     "fp8_quant_per_token",
+    "load_extension",
+    "quant_per_token",
     "rmsnorm_quantized",
     "rmsnorm_quantized_fp8",
     "silu_and_mul_quantized",
     "silu_and_mul_quantized_fp8",
-    "load_extension",
 ]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
@@ -50,6 +51,7 @@ def load_extension(verbose: bool = False):
                 str(_NATIVE_DIR / "quant_per_token.cu"),
                 str(_NATIVE_DIR / "quant_per_token_fp8.cu"),
                 str(_NATIVE_DIR / "producer_fp8.cu"),
+                str(_NATIVE_DIR / "attention_gate_quant.cu"),
                 str(_NATIVE_DIR / "rmsnorm_quant.cu"),
                 str(_NATIVE_DIR / "silu_mul_quant.cu"),
             ],
@@ -81,6 +83,25 @@ def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     污染同行 scale。完整依据见 `operators/fused_quant/triton/per_token_fp8.py`。
     """
     return tuple(load_extension().fp8_quant_per_token(x))
+
+
+def attention_gate_quantized_fp8(
+    x: torch.Tensor, gate: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """融合 Attention sigmoid gate、乘法与 token-wide FP8 量化。
+
+    Args:
+        x: ``[M,H,D]`` FP16/BF16 CUDA readout，末维连续。
+        gate: 与 x 同 shape/dtype/device，允许 Q/G split 后带 head/token stride 的 view。
+
+    Returns:
+        连续 ``[M,H,D]`` float8_e4m3fn payload 与 ``[M]`` FP32 scale；不修改输入。
+        sigmoid 和乘法分别舍回 model dtype，再量化，与 eager 模型一致。
+
+    Raises:
+        RuntimeError: dtype/layout/device 或 shared-memory 容量不满足 native 契约。
+    """
+    return tuple(load_extension().attention_gate_quantized_fp8(x, gate))
 
 
 def rmsnorm_quantized(

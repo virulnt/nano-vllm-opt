@@ -123,11 +123,13 @@ def _scheduler_snapshot(engine) -> dict[str, Any]:
         "kv_utilization": (kv_used / total_blocks) if total_blocks > 0 else None,
         "preemptions_cumulative": scheduler.stats.preemptions,
         "recomputed_prefill_tokens_cumulative": scheduler.stats.recomputed_prefill_tokens,
-        # 三个 transient 队列都不在可调度集合里：它们同时为 0 而 waiting 仍在涨，
-        # 说明压力不是 swap 造成的；持续非零则说明请求卡在传输而不是算力上。
+        # 四个 transient 队列都不在可调度集合里：它们同时为 0 而 waiting 仍在涨，
+        # 说明压力不是传输造成的；持续非零则说明请求卡在传输而不是算力上。少记一个
+        # 队列，卡在那里的请求在监控里就既不 waiting 也不 running，凭空消失。
         "swapping_out_requests": len(scheduler.swapping_out),
         "swapped_requests": len(scheduler.swapped),
         "restoring_requests": len(scheduler.restoring),
+        "prefix_restoring_requests": len(scheduler.prefix_restoring),
         "swap_preemptions_cumulative": scheduler.stats.swap_preemptions,
         "swap_overflow_recompute_cumulative": scheduler.stats.swap_overflow_recompute,
     }

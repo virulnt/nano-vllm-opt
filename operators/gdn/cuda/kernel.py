@@ -69,7 +69,9 @@ def gated_rmsnorm_quantized_fp8(
 
     Returns:
         ``(q, scale)``：``q`` 是 ``[M, H, K]`` 的 ``float8_e4m3fn`` activation，
-        ``scale`` 是 ``[M]`` 的 FP32 per-token scale。
+        ``scale`` 是 ``[M]`` 的 FP32 per-token scale。NaN 不进入 absmax 但保留 payload；
+        Inf gated 输出饱和到 +/-448，scale 可为 Inf；全零/全 NaN token 的 scale 为 1。
+        极小 BF16 输出保留 FP32 subnormal scale，reciprocal 溢出时直接除以 scale。
 
     Raises:
         RuntimeError: CUDA 不可用，或输入不满足 native kernel 的 dtype/layout 契约时。

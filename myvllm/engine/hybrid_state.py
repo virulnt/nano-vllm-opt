@@ -29,6 +29,29 @@ def hybrid_state_bytes(hf_config, capacity: int, world_size: int = 1) -> int:
     return conv + recurrent
 
 
+def host_checkpoint_capacity(hf_config, host_bytes: int, world_size: int = 1) -> int:
+    """按字节预算换算 CPU 侧 GDN 检查点份数；正预算装不下一份即报错。
+
+    一份快照的字节数与它覆盖多少 token 无关，所以容量就是一次整除，没有碎片可谈。
+    **不向下凑合、也不向上取整**：正预算连一份都装不下时，静默给出容量 0 会让 host
+    层看起来开着却永远不发布任何东西，配置错误要到跑完一整轮 benchmark 才发现。
+    """
+    if host_bytes < 0:
+        raise ValueError(f"hybrid_state_host_bytes 必须非负，实际 {host_bytes}")
+    if host_bytes == 0:
+        return 0
+    per_checkpoint = hybrid_state_bytes(hf_config, 1, world_size)
+    if per_checkpoint == 0:
+        raise ValueError("模型不含 linear_attention 层，不需要 GDN 检查点 host 池")
+    capacity = host_bytes // per_checkpoint
+    if capacity < 1:
+        raise ValueError(
+            f"hybrid_state_host_bytes={host_bytes} 装不下一份 GDN 检查点（需要 {per_checkpoint} 字节）；"
+            "请调高预算或设为 0 关闭 host 层"
+        )
+    return capacity
+
+
 class HybridStatePool:
     """固定容量 GDN state pool，slot 归请求所有。
 
@@ -65,6 +88,11 @@ class HybridStatePool:
         )
         self._sequence_to_slot: dict[int, int] = {}
         self._free_slots = deque(range(capacity))
+
+    @property
+    def free_slots(self) -> int:
+        """尚未绑定给任何请求的 active slot 数；准入据此判断能否再收一个恢复。"""
+        return len(self._free_slots)
 
     def slots_for_with_new(self, sequence_ids: list[int]) -> tuple[torch.Tensor, tuple[bool, ...]]:
         """取得批次 state slots，并标出本次新建、已清零的 slot。"""

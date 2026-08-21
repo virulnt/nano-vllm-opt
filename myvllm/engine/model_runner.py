@@ -9,10 +9,16 @@ import torch.distributed as dist
 
 from myvllm.config import Config
 from myvllm.engine.hybrid_prefix import is_hybrid_model
+from myvllm.engine.hybrid_prefix_offload import (
+    HybridPrefixOffloadPool,
+    HybridPrefixStagingBusy,
+    HybridPrefixTransfer,
+)
 from myvllm.engine.hybrid_state import (
     HybridStateCheckpointPool,
     HybridStatePool,
     bind_hybrid_state_to_modules,
+    host_checkpoint_capacity,
     hybrid_state_bytes,
 )
 from myvllm.engine.hybrid_swap import HybridSwapManager, chunk_blocks_for_budget
@@ -150,6 +156,12 @@ class ModelRunner:
         self.hybrid_state_pool = None
         self.hybrid_state_checkpoints = None
         self.hybrid_swap_manager = None
+        self.hybrid_prefix_offload = None
+        # 在飞传输；scheduler 只认槽位号，event 与 staging 归 runner。capture 按
+        # host_slot 索引（同一身份同时只会有一趟），restore 必须按 (seq_id, host_slot)
+        # 索引——一份 host 检查点可以被多个请求同时读，只按槽位号会互相覆盖。
+        self._prefix_captures: dict[int, HybridPrefixTransfer] = {}
+        self._prefix_restores: dict[tuple[int, int], HybridPrefixTransfer] = {}
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -174,6 +186,12 @@ class ModelRunner:
         torch.cuda.set_device(self.rank)
 
     def exit(self):
+        if self.hybrid_prefix_offload is not None:
+            # 先结束在飞的 GDN 传输再拆环境：pinned host 与 staging 都会随进程销毁，
+            # 而一趟还没停的 DMA 写进已释放的显存是未定义行为。drain 内部允许同步。
+            self.hybrid_prefix_offload.drain()
+            self._prefix_captures.clear()
+            self._prefix_restores.clear()
         if self.world_size > 1:
             self.shm.close()
             dist.barrier()
@@ -283,7 +301,13 @@ class ModelRunner:
             # 检查点池与 active pool 同 geometry，一起从 cache budget 里扣：两者都是
             # 前向必须常驻的显存，KV block 数只能用剩下的部分去除。
             checkpoint_slots = config.hybrid_state_cache_slots if config.enable_prefix_cache else 0
-            required = hybrid_state_bytes(hf_config, config.max_num_seqs + checkpoint_slots, self.world_size)
+            # CPU 检查点层的 staging 同样是前向期间常驻的显存，必须在推导 KV block 数
+            # **之前**扣掉；等 KV 池吃满显存再补分配只会在第一次 capture 时 OOM。
+            host_capacity = host_checkpoint_capacity(hf_config, config.hybrid_state_host_bytes, self.world_size)
+            staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
+            required = hybrid_state_bytes(
+                hf_config, config.max_num_seqs + checkpoint_slots + staging_slots, self.world_size
+            )
             free, total = torch.cuda.mem_get_info()
             peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
             current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
@@ -292,8 +316,9 @@ class ModelRunner:
                 raise MemoryError(
                     f"GDN state pool 需要 {required / 2**20:.1f} MiB（active {config.max_num_seqs} + "
                     f"checkpoint {checkpoint_slots} 槽位），但当前 cache budget 仅剩 "
-                    f"{max(0, available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs} "
-                    f"或 hybrid_state_cache_slots={config.hybrid_state_cache_slots}"
+                    f"{max(0, available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs}、"
+                    f"hybrid_state_cache_slots={config.hybrid_state_cache_slots} "
+                    f"或 hybrid_state_host_staging_slots={staging_slots}"
                 )
             self.hybrid_state_pool = HybridStatePool(
                 hf_config,
@@ -308,6 +333,27 @@ class ModelRunner:
                     checkpoint_slots,
                     torch.device("cuda", self.rank),
                     self.world_size,
+                )
+            if host_capacity:
+                self.hybrid_prefix_offload = HybridPrefixOffloadPool(
+                    self.hybrid_state_pool,
+                    hf_config,
+                    host_capacity,
+                    staging_slots,
+                    self.world_size,
+                )
+                print(
+                    "HYBRID_PREFIX_HOST_POOL "
+                    + json.dumps(
+                        {
+                            "checkpoints": host_capacity,
+                            "host_bytes": self.hybrid_prefix_offload.host_bytes,
+                            "staging_slots": staging_slots,
+                            "staging_bytes": self.hybrid_prefix_offload.staging_bytes,
+                        },
+                        sort_keys=True,
+                    ),
+                    flush=True,
                 )
 
         free, total = torch.cuda.mem_get_info()
@@ -765,6 +811,88 @@ class ModelRunner:
             return accepted_lists
         finally:
             reset_context()
+
+    def prefix_capture_available(self) -> bool:
+        """还有没有空闲 staging 可以再排一趟 D2H。
+
+        调用方据此在**动目录之前**决定放弃：`reserve_capture` 在池满时会淘汰一份
+        READY checkpoint，而那次写入根本不会发生。
+        """
+        if self.hybrid_prefix_offload is None:
+            return False
+        return self.hybrid_prefix_offload.free_staging() > 0
+
+    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
+        """由 scheduler 在 postprocess 发起 GDN 快照 + D2H；没有 staging 时返回 False。
+
+        返回 False 是「本次缓存写入跳过」这一条正常策略分支，不是错误：设备错误由
+        ``HybridPrefixOffloadPool`` 显式抛出，不会被折叠成容量语义。
+        """
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        try:
+            transfer = self.hybrid_prefix_offload.start_capture(host_slot, seq_id)
+        except HybridPrefixStagingBusy:
+            return False
+        self._prefix_captures[host_slot] = transfer
+        return True
+
+    def prefix_restore_available(self) -> bool:
+        """还有没有资源再接一趟 H2D：一份 staging 加一个空闲 active slot。"""
+        if self.hybrid_prefix_offload is None:
+            return False
+        return self.hybrid_prefix_offload.free_staging() > 0 and self.hybrid_state_pool.free_slots > 0
+
+    def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
+        """为请求预留 active slot 并排一趟 H2D；资源不足时完整回滚后返回 False。"""
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        if not self.prefix_restore_available():
+            return False
+        destination_slot = self.hybrid_state_pool.reserve_slot(seq_id)
+        try:
+            transfer = self.hybrid_prefix_offload.start_restore(host_slot, seq_id)
+        except HybridPrefixStagingBusy:
+            self.hybrid_state_pool.release_slot(seq_id, destination_slot)
+            return False
+        self._prefix_restores[seq_id, host_slot] = transfer
+        return True
+
+    def finish_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        """让 compute stream 排在 H2D 之后，并交还 staging；active slot 归请求所有。"""
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        transfer = self._prefix_restores.pop((seq_id, host_slot))
+        self.hybrid_prefix_offload.wait_on_compute(transfer)
+        self.hybrid_prefix_offload.release(transfer)
+
+    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        """放弃一趟在飞的 H2D：先确认拷贝停了，再回收 staging 与 active slot。
+
+        顺序不能反——目标 slot 还在被 DMA 写的时候把它还给别的请求，会让那个请求的
+        state 在前向中途被改写。
+        """
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        transfer = self._prefix_restores.pop((seq_id, host_slot), None)
+        if transfer is not None:
+            self.hybrid_prefix_offload.drain_transfer(transfer)
+        self.hybrid_state_pool.release_slot_if_owned(seq_id, transfer.state_slot if transfer else -1)
+
+    def poll_prefix_capture(self, host_slot: int) -> bool:
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        return self.hybrid_prefix_offload.poll(self._prefix_captures[host_slot])
+
+    def release_prefix_capture(self, host_slot: int) -> None:
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        self.hybrid_prefix_offload.release(self._prefix_captures.pop(host_slot))
+
+    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
+        if self.hybrid_prefix_offload is None:
+            raise RuntimeError("hybrid prefix offload pool 未初始化")
+        return self.hybrid_prefix_offload.poll(self._prefix_restores[seq_id, host_slot])
 
     def start_hybrid_swap_out(self, seq_id: int, generation: int, block_ids: list[int]) -> dict[str, int]:
         """由 scheduler 安全点发起 D2H；source KV/GDN 仍保持被请求拥有。"""

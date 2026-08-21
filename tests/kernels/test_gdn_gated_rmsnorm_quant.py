@@ -101,6 +101,72 @@ def test_gated_rmsnorm_quantized_fp8_is_cuda_graph_capturable(dtype):
     assert torch.equal(captured_scale, eager_scale)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("case", ["constant", "outlier", "tiny", "nan_gate", "nan_head", "nan_token", "overflow"])
+def test_gdn_quant_numerical_boundaries(dtype, case):
+    x = torch.ones(2, 3, 129, device="cuda", dtype=dtype)
+    gate = torch.ones_like(x)
+    weight = torch.ones(129, device="cuda", dtype=dtype)
+    if case == "outlier":
+        x[0, 1, 0] = 60000
+    elif case == "tiny":
+        weight.fill_(1e-36 if dtype == torch.bfloat16 else torch.finfo(dtype).tiny)
+        gate[..., ::3] = 0
+        gate[..., 1::3] = 0.25
+    elif case == "nan_gate":
+        gate[0, 1, 3] = float("nan")
+    elif case == "nan_head":
+        x[0, 1, 3] = float("nan")
+    elif case == "nan_token":
+        x[0] = float("nan")
+    elif case == "overflow":
+        weight.fill_(torch.finfo(dtype).max)
+        gate.fill_(2)
+        gate[..., ::2] = 0
+
+    q, scale = gated_rmsnorm_quantized_fp8(x, gate, weight, 1e-6)
+    q_ref, scale_ref = gated_rmsnorm_quantized_fp8_ref(x, gate, weight, 1e-6)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(scale, scale_ref, rtol=SCALE_REL_TOL, atol=0)
+    assert torch.equal(q.float().isnan(), q_ref.float().isnan())
+    finite = q_ref.float().isfinite()
+    assert int(grid_steps(q.float()[finite], q_ref.float()[finite]).max()) <= 1
+    if case == "tiny":
+        assert torch.count_nonzero(q.float()[..., ::3]).item() == 0, "零不能因 reciprocal 溢出而饱和"
+    elif case == "nan_token":
+        assert scale[0].item() == 1.0 and q[0].float().isnan().all()
+    elif case == "nan_head":
+        assert q[0, 1].float().isnan().all()
+        assert q.float()[0, [0, 2]].isfinite().all(), "单个 head 的 RMS NaN 不应污染其他 head"
+    elif case == "overflow":
+        assert scale.isinf().all() and q.float().isfinite().all()
+        assert (q.float()[..., 1::2] == 448).all()
+
+
+def test_gdn_quant_shared_memory_precheck_counts_scratch():
+    from operators.gdn.cuda import load_extension
+
+    # Python metadata 暴露的是含 static+dynamic 的整块上限；H=1 时 row+rms 恰好用完该上限。
+    limit = torch.cuda.get_device_properties(0).shared_memory_per_block_optin
+    k = limit // 4 - 1
+    x = torch.ones(1, 1, k, device="cuda", dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="operators.gdn.cuda needs.*shared memory"):
+        load_extension().gated_rmsnorm_quantized_fp8(x, x, x.flatten(), 1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_gdn_quant_accepts_independent_head_and_token_strides(dtype):
+    torch.manual_seed(21)
+    x = torch.randn(10, 3, 130, device="cuda", dtype=dtype)[::2, :, 1:]
+    gate = torch.randn(5, 3, 258, device="cuda", dtype=dtype)[..., 129:]
+    weight = torch.ones(129, device="cuda", dtype=dtype)
+    q, scale = gated_rmsnorm_quantized_fp8(x, gate, weight, 1e-6)
+    q_ref, scale_ref = gated_rmsnorm_quantized_fp8_ref(x, gate, weight, 1e-6)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(scale, scale_ref, rtol=SCALE_REL_TOL, atol=0)
+    assert int(grid_steps(q.float(), q_ref.float()).max()) <= 1
+
+
 @pytest.mark.parametrize("backend, expected", [("cuda", True), ("triton", False)])
 def test_qwen35_gated_norm_captures_fp8_cuda_dispatch(backend, expected):
     from myvllm.layers.linear import set_quant_mode, set_w8a8_fp8_producer_backend

@@ -140,6 +140,26 @@ class Config:
     # 默认 4096 token / 8 槽位 ≈ 396 MiB，覆盖 32K token 的不同前缀点。
     hybrid_state_cache_slots: int = 8
     hybrid_state_cache_interval: int = 4096
+    # GDN 检查点的 CPU 层（V3-A）：0 表示关闭，是默认。正数是 pinned GDN 张量的
+    # **总字节预算**，份数 = floor(预算 / 单份字节数)，装不下一份直接启动失败。
+    # 与 hybrid_swap_host_bytes 是两个互不借用的池：那个装 swap 的 KV+GDN 页、
+    # 绑定被冻结的请求；这个只装 prefix 检查点的 GDN、内容寻址、可被任意请求命中。
+    # 两者语义不同，共用一个预算会让「谁挤掉了谁」不可解释，因此刻意分开。
+    hybrid_state_host_bytes: int = 0
+    # 同时在飞的 capture/restore 各需一份独立的连续 GPU staging：快照必须先在
+    # compute stream 上 D2D 到这里才能异步 D2H，否则下一步前向会覆盖 source
+    # （swap 那条路径读的是已冻结的请求，没有这个约束）。每份约等于一份检查点的
+    # 显存，必须在推导 KV block 数之前扣除，不能等 KV 池吃满显存后再补分配。
+    hybrid_state_host_staging_slots: int = 1
+    # **测量对照开关**：False 时 CPU 层照常 capture，但查找侧看不见它，等价于
+    # 「只付写入税、不拿回填收益」。用来把 write-through 的成本与更深命中的收益
+    # 拆开量化（见 spec §7 的 B 臂）。它改变执行路径，因此必须在 Config 里显式声明
+    # 而不是由 benchmark 伸手改内部状态。生产配置不要动它。
+    hybrid_state_host_lookup: bool = True
+    # **测量对照开关**：True 时命中 CPU 检查点的请求在准入处**同步**等 H2D 落地，
+    # 而不是让出一步走异步恢复队列。用来把「更深命中本身值多少」与「异步机制值多少」
+    # 拆开（spec §7 的 C 臂）。它会阻塞调度线程，生产配置不要开。
+    hybrid_state_host_sync_restore: bool = False
     # Request preemption 的恢复策略。hybrid_swap 只为 Qwen3.5 text-only 的完整
     # Attention KV + GDN persistent state checkpoint 开放；不会悄悄退化为 recompute。
     preemption_recovery: str = "recompute"
@@ -353,6 +373,14 @@ class Config:
                 f"hybrid_state_cache_interval 必须 >= kvcache_block_size={self.kvcache_block_size}，"
                 f"实际 {self.hybrid_state_cache_interval}"
             )
+        if type(self.hybrid_state_host_bytes) is not int or self.hybrid_state_host_bytes < 0:
+            raise ValueError("hybrid_state_host_bytes 必须是非负整数（0 表示关闭 host 层）")
+        if type(self.hybrid_state_host_staging_slots) is not int or self.hybrid_state_host_staging_slots < 1:
+            raise ValueError("hybrid_state_host_staging_slots 必须 >= 1")
+        if type(self.hybrid_state_host_lookup) is not bool:
+            raise TypeError("hybrid_state_host_lookup 必须是 bool")
+        if type(self.hybrid_state_host_sync_restore) is not bool:
+            raise TypeError("hybrid_state_host_sync_restore 必须是 bool")
         if self.hybrid_state_cache_interval % self.kvcache_block_size:
             raise ValueError(
                 f"hybrid_state_cache_interval 必须是 kvcache_block_size={self.kvcache_block_size} "
@@ -465,10 +493,21 @@ class Config:
                     unsupported.append("hybrid_swap 要求 enforce_eager=True")
                 if self.enable_prefix_cache:
                     unsupported.append("hybrid_swap 要求 enable_prefix_cache=False")
+            if self.hybrid_state_host_bytes:
+                # host 检查点层是 prefix 复用的扩展，与 swap 的请求冻结语义互斥；
+                # 首版也不开放 CUDA graph（异步传输要在 capture 之外排队）。
+                if not self.enforce_eager:
+                    unsupported.append("hybrid_state_host_bytes 要求 enforce_eager=True")
+                if not self.enable_prefix_cache:
+                    unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
+                if self.preemption_recovery != "recompute":
+                    unsupported.append("hybrid_state_host_bytes 要求 preemption_recovery='recompute'")
             if unsupported:
                 raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
         elif self.preemption_recovery == "hybrid_swap":
             raise ValueError("hybrid_swap 仅支持 Qwen3.5 text-only")
+        elif self.hybrid_state_host_bytes:
+            raise ValueError("hybrid_state_host_bytes 仅支持 Qwen3.5 text-only")
         cuda_preprocess_error = _cuda_decode_qkv_preprocess_error(self)
         if self.decode_qkv_preprocess_backend == "auto":
             # auto 是配置期、可审计的默认策略：只按静态能力矩阵选择，不在 ModelRunner

@@ -63,14 +63,16 @@ __device__ __forceinline__ float block_reduce_max(float value, float *warp_scrat
     return warp_scratch[0];
 }
 
-__device__ __forceinline__ __nv_fp8_e4m3 quantize_e4m3(float value, float inv_scale) {
+__device__ __forceinline__ __nv_fp8_e4m3 quantize_e4m3(float value, float scale, float inv_scale) {
     if (isnan(value)) {
         return __nv_fp8_e4m3(value);
     }
     if (isinf(value)) {
         return __nv_fp8_e4m3(copysignf(kFp8E4M3Max, value));
     }
-    const float scaled = fminf(kFp8E4M3Max, fmaxf(-kFp8E4M3Max, value * inv_scale));
+    // BF16 非零输出可使 FP32 reciprocal 溢出；直接除法保留零和小数比例，不能让 0*Inf 进入 clamp。
+    const float ratio = isfinite(inv_scale) ? value * inv_scale : __fdiv_rn(value, scale);
+    const float scaled = fminf(kFp8E4M3Max, fmaxf(-kFp8E4M3Max, ratio));
     return __nv_fp8_e4m3(scaled);
 }
 
@@ -87,7 +89,7 @@ __global__ void gated_rmsnorm_quant_fp8_kernel(
     extern __shared__ float shared[];
     float *row = shared;                    // [H, K]
     float *inv_rms_by_head = row + heads * k; // [H]
-    __shared__ float warp_scratch[kMaxWarps];
+    float *warp_scratch = inv_rms_by_head + heads; // [kMaxWarps], 纳入同一份 dynamic smem 预算
 
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
@@ -111,7 +113,7 @@ __global__ void gated_rmsnorm_quant_fp8_kernel(
     }
     __syncthreads();  // 所有 warp 必须先发布各 head 的 x 与 inv_rms，才能计算 gated 输出。
 
-    // 阶段 2: 复现 Qwen3.5 的两次 model-dtype 舍入，并跨本 CTA 的全部 heads 求 absmax。
+    // 阶段 2: 归一化、权重乘法、gate 乘法分别舍回 model dtype，跨全部 heads 求 absmax。
     float absmax = 0.0f;
     for (int head = warp; head < heads; head += kMaxWarps) {
         const float inv_rms = inv_rms_by_head[head];
@@ -132,7 +134,7 @@ __global__ void gated_rmsnorm_quant_fp8_kernel(
 
     // 阶段 3: token-wide scale 与 out_proj 的 per-row ABI 一致；归约同步也保护 row 的最终写入。
     const float token_absmax = block_reduce_max(absmax, warp_scratch);
-    const float token_scale = token_absmax == 0.0f ? 1.0f : token_absmax / kFp8E4M3Max;
+    const float token_scale = token_absmax == 0.0f ? 1.0f : __fdiv_rn(token_absmax, kFp8E4M3Max);
     if (threadIdx.x == 0) {
         scale[token] = token_scale;
     }
@@ -140,7 +142,7 @@ __global__ void gated_rmsnorm_quant_fp8_kernel(
     for (int index = threadIdx.x; index < heads * k; index += blockDim.x) {
         const int head = index / k;
         const int column = index - head * k;
-        q_token[head * stride_q_head + column] = quantize_e4m3(row[index], inv_scale);
+        q_token[head * stride_q_head + column] = quantize_e4m3(row[index], token_scale, inv_scale);
     }
 }
 
@@ -175,6 +177,8 @@ void check_common_inputs(const at::Tensor &x, const at::Tensor &gate, const at::
 /// 每个 head 独立 RMSNorm，单个 token 的全部 heads 共用一个 FP8 scale，因而 q 可直接展平为
 /// [M, H*K] 交给 out_proj。入口在当前 CUDA stream 异步执行，无 host 同步且可被 CUDA graph
 /// 捕获；[H, K] 过大而无法容纳 FP32 shared memory 时显式报错，不提供精度或 backend fallback。
+/// NaN 不进入 absmax 但保留 payload；Inf gated 输出饱和到 +/-448，scale 可为 Inf。
+/// BF16 极小非零 scale 保留 FP32 subnormal；reciprocal 溢出时以直接除法量化。
 std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate,
                                                           const at::Tensor &weight, double eps) {
     check_common_inputs(x, gate, weight);
@@ -190,7 +194,7 @@ std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, co
     auto scale = at::empty({m}, x.options().dtype(at::kFloat));
     if (m > 0) {
         const size_t row_elements = static_cast<size_t>(heads) * static_cast<size_t>(k);
-        const size_t smem = (row_elements + static_cast<size_t>(heads)) * sizeof(float);
+        const size_t smem = (row_elements + static_cast<size_t>(heads) + kMaxWarps) * sizeof(float);
         int max_smem = 0;
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, x.device().index()));
         TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "operators.gdn.cuda needs ", smem,
