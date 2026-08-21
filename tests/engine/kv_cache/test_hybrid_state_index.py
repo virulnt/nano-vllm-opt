@@ -208,3 +208,36 @@ def test_record_allocation_separates_no_prefix_from_unusable_prefix():
     index.record_allocation(kv_hit_blocks=5, cached_blocks=4)
     assert (index.stats.lookups, index.stats.hits) == (3, 1)
     assert index.stats.clamped_blocks == 4, "命中但被夹紧，差额继续累加"
+
+
+def test_record_allocation_tracks_the_effective_hit_rate_denominator():
+    """``hits / lookups`` 的分母混进了「本来就没有共享前缀」的请求，必须另记一个。"""
+    index = make_index()
+
+    index.record_allocation(kv_hit_blocks=0, cached_blocks=0)  # 无共享前缀，不进分母
+    index.record_allocation(kv_hit_blocks=3, cached_blocks=0)  # 有前缀但没检查点，未兑现
+    index.record_allocation(kv_hit_blocks=5, cached_blocks=4)  # 有前缀且兑现
+
+    assert index.stats.lookups == 3
+    assert index.stats.lookups_with_kv_prefix == 2
+    assert index.stats.hits == 1
+    # 粗命中率 1/3，有可复用内容时的真实命中率 1/2
+    assert index.stats.hits / index.stats.lookups_with_kv_prefix == 0.5
+    # 兑现的复用量只算被夹紧后真正跳过的块
+    assert index.stats.reused_blocks == 4
+
+
+def test_orphan_slots_counts_checkpoints_whose_kv_prefix_is_gone():
+    index = make_index(capacity=3)
+    publish(index, 111)
+    publish(index, 222)
+    publish(index, 333)
+
+    assert index.orphan_slots({111: 0, 222: 1, 333: 2}) == 0, "KV 全在时没有孤儿"
+    # 222 对应的 KV 块被前缀缓存回收，哈希项随之删除
+    assert index.orphan_slots({111: 0, 333: 2}) == 1
+    assert index.orphan_slots({}) == 3
+    # 未发布的槽位不计入：pending 槽位还没有身份
+    empty = make_index(capacity=2)
+    empty.reserve()
+    assert empty.orphan_slots({}) == 0

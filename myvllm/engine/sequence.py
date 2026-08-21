@@ -75,10 +75,12 @@ class Sequence:
         # 里清零并归还 pin——Sequence 状态的唯一写入者仍是 Scheduler。
         self.hybrid_state_load_slot = -1
         self.hybrid_state_save_slot = -1
-        # 内容驱动放置：本请求与已缓存内容分叉的位置（token 数，块对齐），-1 表示
-        # 未检测到。它是「未来共享同一前缀的请求想从哪里恢复」的直接证据，比固定
-        # 间隔更贴 workload，因此除 interval 边界外还要在这里额外落一份检查点。
-        self.hybrid_state_junction_tokens = -1
+        # 内容驱动放置：本请求的 KV 前缀命中到此为止（token 数，块对齐），-1 表示
+        # 一块都没命中。**这不是「内容分叉点」**——`can_allocate` 的链式哈希匹配停在
+        # 这里可能有三种原因：真的分叉、该块已被前缀缓存淘汰、或该内容从未被播种过。
+        # 但作为检查点位置它对三种原因都成立：这一段接下来由本请求自己 prefill 并
+        # 注册 KV 块，前向结束后该位置必定存在完整 KV 前缀，检查点因此可兑现。
+        self.hybrid_state_kv_frontier_tokens = -1
         self.temperature = sampling_params.temperature
         self.top_p = sampling_params.top_p
         self.top_k = sampling_params.top_k

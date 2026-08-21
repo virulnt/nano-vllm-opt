@@ -341,19 +341,25 @@ class Scheduler:
         停靠点有两类，缺一不可：
 
         - **固定 interval**：无条件覆盖，第一条请求就能播种，没有检测延迟；
-        - **检测到的分叉点**：本请求与已缓存内容分叉的位置。固定 interval 的位置由
-          几何决定，共享前缀短于 interval 时前缀里一个检查点都没有，复用直接归零
-          （vLLM issue #45238 的失败模式）。分叉点由 workload 决定，正好补上这一段。
+        - **KV 前缀边界**：本请求可复用的已缓存内容到此为止的位置。固定 interval 的
+          位置由几何决定，共享前缀短于 interval 时前缀里一个检查点都没有，复用直接
+          归零（vLLM issue #45238 的失败模式）。这个边界由 workload 决定，正好补上
+          这一段。
+
+        这个边界**不是内容分叉点**：`can_allocate` 的链式哈希匹配停在那里可能因为真
+        分叉、该块已被淘汰或从未播种，三者分辨不出来。但作为停靠点三种原因都成立，
+        因为这一段接下来由本请求自己 prefill 并注册 KV 块，前向后该位置必有完整 KV
+        前缀。真正的 content divergence boundary 需要请求级标签，此处拿不到。
         """
         index = self.hybrid_state_index
         if index is None or num_tokens <= 0:
             return num_tokens
         boundary = (seq.num_cached_tokens // index.interval + 1) * index.interval
-        junction = seq.hybrid_state_junction_tokens
-        if junction > seq.num_cached_tokens:
-            # 内容驱动放置：分叉点通常不在 interval 的整数倍上，必须单独当作一个
+        frontier = seq.hybrid_state_kv_frontier_tokens
+        if frontier > seq.num_cached_tokens:
+            # 内容驱动放置：前缀边界通常不在 interval 的整数倍上，必须单独当作一个
             # 停靠点。取二者中更近的那个，保证每个想要的位置都被精确落到。
-            boundary = min(boundary, junction)
+            boundary = min(boundary, frontier)
         return min(num_tokens, boundary - seq.num_cached_tokens)
 
     def _reserve_hybrid_checkpoint(self, seq: Sequence) -> None:
@@ -369,17 +375,17 @@ class Scheduler:
         boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
         if boundary == 0:
             return
-        at_junction = boundary == seq.hybrid_state_junction_tokens
-        if boundary % index.interval and not at_junction:
+        at_frontier = boundary == seq.hybrid_state_kv_frontier_tokens
+        if boundary % index.interval and not at_frontier:
             return
         slot = index.reserve()
         if slot == -1:
             return
         seq.hybrid_state_save_slot = slot
-        if at_junction and boundary % index.interval:
-            # 只统计「不在间隔网格上、纯粹因分叉点才存在」的检查点，否则两类停靠点
-            # 重合时会把间隔覆盖的功劳记到内容驱动放置头上。
-            index.stats.junction_reserved += 1
+        if at_frontier and boundary % index.interval:
+            # 只统计「不在间隔网格上、纯粹因 KV 前缀边界才存在」的检查点，否则两类
+            # 停靠点重合时会把间隔覆盖的功劳记到内容驱动放置头上。
+            index.stats.kv_frontier_reserved += 1
 
     def _settle_hybrid_checkpoint(self, seq: Sequence) -> None:
         """前向已完成：归还命中 pin，并按本步真实边界发布或放弃写回槽位。
@@ -414,8 +420,8 @@ class Scheduler:
         if seq.hybrid_state_save_slot != -1:
             index.abort(seq.hybrid_state_save_slot)
             seq.hybrid_state_save_slot = -1
-        # 块表已归还，旧分叉点不再对应任何缓存内容；重新入场时由 can_allocate 重测。
-        seq.hybrid_state_junction_tokens = -1
+        # 块表已归还，旧的前缀边界不再对应任何缓存内容；重新入场时由 can_allocate 重测。
+        seq.hybrid_state_kv_frontier_tokens = -1
 
     def preempt(self, seq: Sequence):
         """按显式配置走 recompute baseline 或完整 hybrid-state swap。"""

@@ -148,6 +148,9 @@ class Config:
     # KV checkpoint 的搬运与 host 驻留粒度，按字节表达。被约束的是 GPU staging 的
     # 字节数，而 block 的字节数随 kvcache_block_size 变化（Qwen3.5 的 fp16 KV 强制
     # 256），所以用块数表达会让同一个默认值在不同 block size 下相差 16 倍。
+    # 装不下一个 block 时在 KV cache 分配期报错（chunk_blocks_for_budget），不向上取整：
+    # 取整会让实际 staging 超出这里给的字节数，预算本身就失效了。这里只能校验 >= 1，
+    # 单块字节数要到 hf_config / kvcache_dtype 齐备后才算得出来。
     # GDN state 不参与分块：它沿 token 轴不可分割。
     hybrid_swap_chunk_bytes: int = 16 * 2**20
     # pinned host KV chunk 池的字节预算。None 表示按最坏情况配足

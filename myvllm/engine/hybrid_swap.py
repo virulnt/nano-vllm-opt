@@ -47,11 +47,22 @@ def chunk_blocks_for_budget(
 
     被约束的是 GPU staging 的字节数。单个 KV block 的字节数随 ``kvcache_block_size``
     变化（Qwen3.5 的 fp16 KV 强制 256，是默认 16 的十六倍），所以直接用块数表达预算
-    会让同一个默认值在不同 block size 下相差同样的倍数。至少取一块，否则无法搬运任何
-    checkpoint；至多不超过一个满长度 checkpoint。
+    会让同一个默认值在不同 block size 下相差同样的倍数。至多不超过一个满长度
+    checkpoint——再大的预算也没有东西可搬。
+
+    预算装不下一个 block 时**显式失败**。搬运的最小单位就是一个 block，向上取整到一块
+    会让实际 staging 超出用户给的字节数（block 8 MiB 时，4 MiB 的预算仍会分配 8 MiB），
+    「staging 受 chunk_bytes 严格约束」这个契约随之失效。host tier 那一侧
+    （``hybrid_swap_host_bytes``）预算不足时已经是硬失败，两侧必须一致，也符合 H10
+    对静默降级的禁止。
     """
     block_bytes = kv_chunk_bytes(payload, scale_cache, 1)
-    return max(1, min(chunk_bytes // block_bytes, max_blocks_per_checkpoint))
+    if chunk_bytes < block_bytes:
+        raise ValueError(
+            f"hybrid_swap_chunk_bytes={chunk_bytes} 装不下一个 KV block（{block_bytes} 字节）；"
+            f"请调高预算或降低 kvcache_block_size"
+        )
+    return min(chunk_bytes // block_bytes, max_blocks_per_checkpoint)
 
 
 class HybridTransferQuarantined(RuntimeError):

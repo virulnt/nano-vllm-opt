@@ -96,6 +96,17 @@ class BlockManager:
         total = self.num_blocks
         return 0.0 if total == 0 else len(self.used_block_ids) / total
 
+    @property
+    def orphan_checkpoint_slots(self) -> int:
+        """GDN 检查点里已无对应 KV 前缀的槽位数下界；未启用 hybrid 目录时为 0。
+
+        两侧的淘汰独立，只有同时持有 ``hash_to_block_id`` 与目录的这里能算。语义与
+        下界的成因见 ``HybridStateIndex.orphan_slots``。
+        """
+        if self.hybrid_state_index is None:
+            return 0
+        return self.hybrid_state_index.orphan_slots(self.hash_to_block_id)
+
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
         """计算链式块哈希，使相同 token block 在不同前缀下不会混淆。"""
@@ -187,10 +198,14 @@ class BlockManager:
             block_hashes.append(h)
         num_cached_blocks = len(block_hashes)
         if self.hybrid_state_index is not None:
-            # 记录内容分叉点。这是对 seq 的**幂等**写入，不是替换策略的学习信号：
-            # 容量不足时调用方会重试 can_allocate，重复写同一个值无副作用，因此
-            # 不会重蹈 on_lookup_miss 被重复计账的缺陷 D1。
-            seq.hybrid_state_junction_tokens = num_cached_blocks * self.block_size if num_cached_blocks else -1
+            # 记录 KV 前缀命中边界。链式哈希在上面的循环里停止匹配可能因为真分叉、
+            # 该块已被淘汰或从未播种，三者在这里分辨不出来，所以它是 **KV 命中边界**
+            # 而不是内容分叉点（命名同此）。作为检查点位置三种原因都成立：这一段
+            # 接下来由本请求自己 prefill 并注册，前向后该位置必有完整 KV 前缀。
+            # 这是对 seq 的**幂等**写入，不是替换策略的学习信号：容量不足时调用方会
+            # 重试 can_allocate，重复写同一个值无副作用，因此不会重蹈 on_lookup_miss
+            # 被重复计账的缺陷 D1。
+            seq.hybrid_state_kv_frontier_tokens = num_cached_blocks * self.block_size if num_cached_blocks else -1
             # GDN recurrent state 不能从序列中途起算：跳过的 token 必须有一份覆盖到
             # 该位置的 state 快照，否则 linear-attention 层拿不到历史。因此可复用
             # 前缀是「KV 全命中」与「末尾正好是检查点边界」的下确界，通常严格短于
@@ -229,9 +244,9 @@ class BlockManager:
             self.stats.prefix_cached_blocks_reused += 1
             seq.block_table.append(block_id)
         if self.hybrid_state_index is not None:
-            # 分叉点位置即 KV 侧命中长度；两者之差是被稀疏保留夹掉的部分。
-            junction = seq.hybrid_state_junction_tokens
-            kv_hit_blocks = junction // self.block_size if junction > 0 else 0
+            # 前缀边界位置即 KV 侧命中长度；与 num_cached_blocks 之差是被稀疏保留夹掉的部分。
+            frontier = seq.hybrid_state_kv_frontier_tokens
+            kv_hit_blocks = frontier // self.block_size if frontier > 0 else 0
             self.hybrid_state_index.record_allocation(kv_hit_blocks, num_cached_blocks)
         if self.hybrid_state_index is not None and num_cached_blocks > 0:
             # h 是第 num_cached_blocks-1 块的哈希，而 can_allocate 已保证该块正好落在

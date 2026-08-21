@@ -121,9 +121,9 @@ def test_prompt_shorter_than_interval_seeds_no_checkpoint_on_first_request():
     sched = make_scheduler()
     first = make_seq(range(400))
     assert run_prefill(sched, first) == [400]
-    # 400 < interval，且首条请求没有任何已缓存内容可分叉，两类停靠点都不产生检查点
+    # 400 < interval，且首条请求没有任何已缓存内容可命中，两类停靠点都不产生检查点
     assert len(sched.hybrid_state_index) == 0
-    assert first.hybrid_state_junction_tokens == -1
+    assert first.hybrid_state_kv_frontier_tokens == -1
 
     second = make_seq(list(range(400)) + list(range(9000, 9010)))
     # block 0 的 KV 是命中的，但此刻还没有任何 GDN 检查点，只能整段重算
@@ -132,7 +132,7 @@ def test_prompt_shorter_than_interval_seeds_no_checkpoint_on_first_request():
 
 
 def test_short_shared_prefix_becomes_reusable_after_one_divergence():
-    """共享前缀短于 interval 时，固定间隔一份检查点都落不下；分叉点检测补上这一段。
+    """共享前缀短于 interval 时，固定间隔一份检查点都落不下；KV 前缀边界补上这一段。
 
     这是 vLLM issue #45238 的失败模式：检查点位置由几何决定，落在共享前缀之外，
     KV 明明全命中却整段作废。代价是一次检测延迟——第二条请求负责播种。
@@ -142,13 +142,13 @@ def test_short_shared_prefix_becomes_reusable_after_one_divergence():
     index = sched.hybrid_state_index
 
     run_prefill(sched, make_seq(prefix + list(range(9000, 9040))))
-    assert index.stats.junction_reserved == 0, "首条请求无可分叉的已缓存内容"
+    assert index.stats.kv_frontier_reserved == 0, "首条请求无可命中的已缓存内容"
 
     second = make_seq(prefix + list(range(9100, 9140)))
-    # 分叉点在 block 0 末尾（256），chunk 必须停在那里才能落下检查点
+    # KV 前缀边界在 block 0 末尾（256），chunk 必须停在那里才能落下检查点
     assert run_prefill(sched, second) == [256, 184]
-    assert second.hybrid_state_junction_tokens == 256
-    assert index.stats.junction_reserved == 1
+    assert second.hybrid_state_kv_frontier_tokens == 256
+    assert index.stats.kv_frontier_reserved == 1
     assert len(index) == 1
 
     third = make_seq(prefix + list(range(9200, 9240)))
@@ -157,8 +157,8 @@ def test_short_shared_prefix_becomes_reusable_after_one_divergence():
     assert third.num_cached_tokens == 256, "第三条请求起，共享前缀真正被复用"
 
 
-def test_junction_checkpoint_lands_off_the_interval_grid():
-    """分叉点通常不是 interval 的整数倍；查找必须逐块回扫才能命中它。"""
+def test_kv_frontier_checkpoint_lands_off_the_interval_grid():
+    """KV 前缀边界通常不是 interval 的整数倍；查找必须逐块回扫才能命中它。"""
     sched = make_scheduler()
     index = sched.hybrid_state_index
     run_prefill(sched, make_seq(range(1500)))
@@ -167,13 +167,32 @@ def test_junction_checkpoint_lands_off_the_interval_grid():
     # KV 命中 5 块（1280），检查点只到 4 块（1024）；1280 不是 512 的整数倍
     assert sched.block_manager.can_allocate(second) == 4
     assert run_prefill(sched, second) == [256, 256, 64]
-    assert second.hybrid_state_junction_tokens == 1280
-    assert index.stats.junction_reserved == 1
+    assert second.hybrid_state_kv_frontier_tokens == 1280
+    assert index.stats.kv_frontier_reserved == 1
     assert index.lookup(sched.block_manager.blocks[second.block_table[4]].hash) != -1
 
     third = make_seq(list(range(1500)) + list(range(9300, 9400)))
     # 现在可复用前缀推进到 1280，而不再被夹回 1024
     assert sched.block_manager.can_allocate(third) == 5
+
+
+def test_kv_frontier_is_cache_residency_not_content_divergence():
+    """前缀边界由「KV 匹配到哪」决定，不是「内容在哪分叉」——两者可以差很远。
+
+    second 与 first 的内容一直到 1500 都完全相同，分叉在 1500。但边界落在 1280：
+    first 的第 5 块（1280..1500）是没写满的尾块，从不注册哈希，匹配只能停在那里。
+    这是「从未播种」而非分叉，命名与叙述必须按前者写。
+    """
+    sched = make_scheduler()
+    first = make_seq(range(1500))
+    run_prefill(sched, first)
+
+    second = make_seq(list(range(1500)) + list(range(9000, 9100)))
+    sched.block_manager.can_allocate(second)
+
+    divergence = 1500
+    assert second.token_ids[:divergence] == first.token_ids[:divergence], "1500 之前不存在内容分叉"
+    assert second.hybrid_state_kv_frontier_tokens == 1280 < divergence
 
 
 def test_second_request_hits_checkpoint_and_skips_prefill_chunks():
@@ -184,7 +203,7 @@ def test_second_request_hits_checkpoint_and_skips_prefill_chunks():
     second = make_seq(list(range(1500)) + list(range(9000, 9100)))
     chunks = run_prefill(sched, second)
 
-    # 从检查点 1024 起算，停靠点依次是分叉点 1280、interval 边界 1536、prompt 末尾 1600
+    # 从检查点 1024 起算，停靠点依次是 KV 前缀边界 1280、interval 边界 1536、prompt 末尾 1600
     assert chunks == [256, 256, 64]
     assert second.num_cached_tokens == 1600
     assert sched.hybrid_state_index.stats.hits == 1
@@ -250,3 +269,36 @@ def test_decode_crossing_a_boundary_publishes_a_checkpoint():
     assert seq.num_cached_tokens == 512
     assert index.stats.published == 1
     assert index.lookup(sched.block_manager.blocks[seq.block_table[1]].hash) != -1
+
+
+def test_evicting_kv_blocks_orphans_their_gdn_checkpoints():
+    """KV 块被回收后检查点仍留在目录里，成为占着 49.5 MiB 却永不可命中的死槽位。
+
+    两侧的淘汰完全独立：``BlockManager._allocate_block`` 回收带哈希的块时删掉
+    ``hash_to_block_id`` 项，检查点目录收不到任何通知。正确性不受影响（查找以 KV
+    匹配为先），但槽位只有 ``hybrid_state_cache_slots`` 个，所以要能观测到。
+    """
+    # 池子正好装下一条 1500 token 的请求，逼出「B 必须回收 A 的全部块」
+    sched = make_scheduler(num_blocks=6)
+    bm = sched.block_manager
+    first = make_seq(range(1500))
+    run_prefill(sched, first)
+
+    # 1500 = 5×256 + 220：前 5 块封闭并注册哈希，尾块开放不注册
+    assert len(sched.hybrid_state_index) == 2, "512 与 1024 两个间隔边界各一份检查点"
+    assert bm.orphan_checkpoint_slots == 0, "KV 前缀还在，两份都可兑现"
+
+    bm.deallocate(first)
+    assert bm.orphan_checkpoint_slots == 0, "deallocate 只还引用，前缀内容仍可命中"
+
+    # 内容完全不同的请求占满整个池，A 的块全部被当作 victim 回收
+    second = make_seq(range(9000, 10500))
+    assert bm.can_allocate(second) == 0
+    bm.allocate(second, 0)
+
+    index = sched.hybrid_state_index
+    assert not index._hash_to_slot.keys() & bm.hash_to_block_id.keys(), (
+        "A 的块哈希在回收时被删除，目录里的检查点再也凑不齐 KV 前缀"
+    )
+    assert len(index) == 2, "检查点没有被通知，仍在目录里"
+    assert bm.orphan_checkpoint_slots == 2, "两份检查点都已无对应 KV 前缀"
