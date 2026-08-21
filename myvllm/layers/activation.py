@@ -12,13 +12,6 @@ from operators.quant.cuda import (
 )
 
 
-def _silu_and_mul_quantized_impl(plan: ExecutionPlan, backend: str):
-    """解析唯一的 CUDA producer，拒绝其他后端。"""
-    if backend != "cuda":
-        raise ValueError(f"未知 fused activation producer backend: {backend!r}")
-    return silu_and_mul_quantized_fp8_cuda
-
-
 class SiluAndMul(nn.Module):
     """把末维等分为 gate/up，计算 ``silu(gate) * up``。
 
@@ -28,8 +21,7 @@ class SiluAndMul(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        # 与 RMSNorm 同一模式（见 layernorm.py 的注释）：构造期捕获一次执行方案，
-        # 不在 forward_quantized 里重读可能已被重置的进程级模块状态。
+        # 捕获构造时的配置，避免后续全局重置影响已有层。
         self.execution_plan = get_execution_plan()
         self.fp8_producer_backend = (
             get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
@@ -42,11 +34,11 @@ class SiluAndMul(nn.Module):
 
     def forward_quantized(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """SiluAndMul 直接产生 A8，避免写回 FP 中间激活。"""
-        assert self.execution_plan in (
-            ExecutionPlan.W8A8_FP8,
-        ), (
+        assert self.execution_plan in (ExecutionPlan.W8A8_FP8,), (
             f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
             f"方案 {self.execution_plan!r} 未注册融合量化核"
         )
         backend = self.fp8_producer_backend
-        return _silu_and_mul_quantized_impl(self.execution_plan, backend)(x)
+        if backend != "cuda":
+            raise ValueError(f"未知 fused activation producer backend: {backend!r}")
+        return silu_and_mul_quantized_fp8_cuda(x)

@@ -1,11 +1,10 @@
-// GDN 前缀检查点递归状态的 FP8 量化与反量化：每（层，头，v）列沿 K 归约一个 FP32 缩放因子。
+// GDN FP8 状态：检查点编解码，以及 FlashInfer 与状态池之间的布局转换。
 //
-//   FP32 state (L, HV, K, V) --列 absmax over K--> scale (L, HV, V) --KVFp8Policy--> payload
+//   FP32 [L,HV,K,V] -> 沿 K 求列 absmax -> FP8 payload + FP32 scale [L,HV,V]
+//   pool [N,H,K,V] <-> gather/scatter + 转置 <-> FlashInfer [N,H,V,K]
 //
-// 一个 lane 独占一列并遍历 K，无需跨线程归约；warp 同时访问相邻 32 列。
-// KV policy 固定为 FP8：div.rn、scale 下限、非有限列写 0/1，钳位后 RN 转 E4M3。
-// 逐位对照见本地 tests/oracles/gdn/checkpoint_quant.py。
-// 层维允许任意步长（检查点池 [:, slot] 视图），层内 (HV, K, V) 连续。
+// 量化复用 KVFp8Policy：scale 有下限，非有限列写 payload=0、scale=1。
+// 检查点层内连续，层维可带步长；数值对照见 tests/oracles/gdn/checkpoint_quant.py。
 
 #include "../../../kv/cuda/kv_quant_policy.cuh"
 #include "fp8_state_codec.cuh"
@@ -48,8 +47,8 @@ __device__ __forceinline__ ColumnIndex column_index(int heads, int key_dim, int 
             tile < num_tiles && v < value_dim};
 }
 
-// 检查点量化：一个 lane 两遍扫同一列 K，第一遍求 absmax，第二遍按 Policy 写 8-bit 负载。
-// 列之间没有 warp 级同步，尾段（v >= V）与多余 warp 直接退出。
+// 一个 lane 独占一列：扫 K 求 absmax -> 再扫 K 量化，无跨线程归约。
+// warp 访问相邻 V 列；尾列和多余 warp 可直接退出。
 template <typename Policy>
 __global__ void quantize_state_kernel(const float *__restrict__ src,  // (L, HV, K, V):(src_layer_stride, K*V, V, 1)
                                       typename Policy::payload_t *__restrict__ q,  // (L, HV, K, V):(q_layer_stride, K*V, V, 1)
@@ -198,9 +197,8 @@ void checkpoint_dequantize_state_cuda(const at::Tensor &q, const at::Tensor &sca
 
 namespace nano_gdn {
 namespace {
-// FlashInfer 的一列 K 在内存连续。warp 沿 K 归约，shared memory 把量化结果转成池的 [K,V]。
-// 每 CTA 处理 32 列；各 warp 分时处理四列，所有线程再合并写出连续的 V 字节。
-// Codec 复用 decode 的修正除法与字节打包；scale 仍由公共 KV policy 决定。
+// FP8 scatter：[V,K] -> warp 沿 K 量化 -> shared 转置 -> 池 [K,V]。
+// 每 CTA 32 列，各 warp 轮转四列；数值复用 decode codec 与 KV policy。
 __global__ void fi_quantize_scatter(const float* src, uint8_t* dst, float* scales,
                                     const int64_t* rows, int64_t pool_rows, int heads, int kd, int vd,
                                     int64_t src_stride, int64_t dst_stride, int64_t scale_stride,
@@ -248,8 +246,8 @@ __global__ void fi_quantize_scatter(const float* src, uint8_t* dst, float* scale
     }
 }
 
-// 32x32 shared tile 隔开两种布局：池侧 warp 沿 V 访问，FlashInfer 侧 warp 沿 K 访问。
-// Gather 同时反量化；FP32 双向拷贝复用同一映射，不制造额外的 index_select/index_copy。
+// 32x32 shared tile 转置：池侧沿 V，FlashInfer 侧沿 K，保证两侧连续访问。
+// gather 同时反量化；FP32 双向拷贝共用此映射。
 template<typename Payload, bool Gather, bool FP8>
 __global__ void fi_transpose_pool(const Payload* pool_in, Payload* pool_out, const float* scales,
                                  const float* fi_in, float* fi_out, const int64_t* rows, int64_t pool_rows,

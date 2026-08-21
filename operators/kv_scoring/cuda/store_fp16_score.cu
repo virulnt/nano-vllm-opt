@@ -1,9 +1,9 @@
-// 原精度 FP16/BF16 K/V 的 PagedEviction 驱逐分数归约：‖V‖₂/(‖K‖₂+ε)，按 (token, kv_head) 写入 FP32 分数页。
-// 每 CTA 归约一个 (token, kv_head)，与 kv/cuda 的 payload scatter 共用 slot/head 索引，但读的是写入前的 K/V，
-// 因此与 scatter 的先后顺序无关；layer 0 覆盖、后续层饱和累加，slot=-1 不写。
-// 量化路径（FP8/fused QK）的分数在各自 store kernel 内融合归约，不经过本文件。
-
-// block_reduce / score_ratio / atomic_add_score 与 kv/cuda 的量化 store kernel 共用同一实现（include path 指向 operators/kv/cuda）。
+// 原精度 KV 的驱逐评分，一个 CTA 处理一个 (token,kv_head)。
+//
+//   写入前的 FP16/BF16 K/V -> L2(V)/(L2(K)+eps) -> FP32 分数页
+//
+// layer 0 覆盖、后续层饱和累加；slot=-1 跳过。只读源 K/V，与 payload scatter 顺序无关。
+// FP8 评分在 KV store 内融合；归约和分数 helper 共用 kv/cuda/reduce.cuh。
 #include "kv_quant_policy.cuh"
 #include "reduce.cuh"
 
@@ -96,7 +96,7 @@ void check_score_inputs(const at::Tensor &key, const at::Tensor &value, const at
     TORCH_CHECK(key.dim() == 3 && value.sizes() == key.sizes(),
                 "key/value must share [tokens, kv_heads, head_dim] shape");
     TORCH_CHECK(key.stride(2) == 1 && value.stride(2) == 1, "key/value head_dim must be contiguous");
-    // kernel 按元素序索引 slot_mapping（不接受 stride），非连续视图会取到相邻 token 的槽位。
+    // slot_mapping 按连续元素寻址，不能接受带 stride 的视图。
     TORCH_CHECK(slot_mapping.scalar_type() == at::kInt && slot_mapping.dim() == 1 &&
                     slot_mapping.numel() == key.size(0) && slot_mapping.is_contiguous(),
                 "slot_mapping must be contiguous int32 [tokens]");

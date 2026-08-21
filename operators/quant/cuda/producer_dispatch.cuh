@@ -17,9 +17,8 @@
 namespace nano_fused_quant::detail {
 
 constexpr int kProducerThreads = 256;
-// SiLU*Mul / attention gate 只归约 absmax，可调线程数而不改舍入；小 M 缩短行内循环，大 M 保留驻留数。
-// 阈值来自 RTX PRO 6000、27B 形状（K=17408、H*D=6144）的扫描。
-// RMSNorm 的平方和会随线程数改变舍入，固定用 kProducerThreads。
+// absmax 不受归约顺序影响，SiLU*Mul / attention gate 可按 M 调线程数。
+// RMSNorm 平方和的舍入依赖顺序，固定用 kProducerThreads。
 inline int max_reduce_producer_threads(int64_t m) { return m <= 512 ? 1024 : kProducerThreads; }
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
@@ -82,23 +81,14 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda_impl(const at::Tensor &x, const a
                                    is_aligned(x_ptr, 16) && is_aligned(w_ptr, 16) && is_aligned(q_ptr, 8) &&
                                    (!has_residual || ((stride_res % kVec == 0) && (stride_res_out % kVec == 0) &&
                                                       is_aligned(res_ptr, 16) && is_aligned(res_out_ptr, 16)));
-                               if (vectorized) {
-                                   auto kernel = rmsnorm_quant_kernel<scalar_t, true, QuantPolicy>;
-                                   C10_CUDA_CHECK(cudaFuncSetAttribute(
-                                       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-                                   kernel<<<static_cast<int>(m), kProducerThreads, smem, stream>>>(
-                                       x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k,
-                                       static_cast<float>(eps), static_cast<float>(weight_offset), stride_x, stride_res,
-                                       stride_res_out, stride_q, has_residual);
-                               } else {
-                                   auto kernel = rmsnorm_quant_kernel<scalar_t, false, QuantPolicy>;
-                                   C10_CUDA_CHECK(cudaFuncSetAttribute(
-                                       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-                                   kernel<<<static_cast<int>(m), kProducerThreads, smem, stream>>>(
-                                       x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k,
-                                       static_cast<float>(eps), static_cast<float>(weight_offset), stride_x, stride_res,
-                                       stride_res_out, stride_q, has_residual);
-                               }
+                               auto kernel = vectorized ? rmsnorm_quant_kernel<scalar_t, true, QuantPolicy>
+                                                        : rmsnorm_quant_kernel<scalar_t, false, QuantPolicy>;
+                               C10_CUDA_CHECK(cudaFuncSetAttribute(
+                                   kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+                               kernel<<<static_cast<int>(m), kProducerThreads, smem, stream>>>(
+                                   x_ptr, w_ptr, res_ptr, res_out_ptr, q_ptr, scale.data_ptr<float>(), k,
+                                   static_cast<float>(eps), static_cast<float>(weight_offset), stride_x, stride_res,
+                                   stride_res_out, stride_q, has_residual);
                            }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -142,19 +132,12 @@ std::vector<at::Tensor> silu_and_mul_quantized_cuda_impl(const at::Tensor &x, at
                                const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) &&
                                                        (stride_q % kVec == 0) && is_aligned(x_ptr, 16) &&
                                                        is_aligned(q_ptr, 8);
-                               if (vectorized) {
-                                   auto kernel = silu_mul_quant_kernel<scalar_t, true, QuantPolicy>;
-                                   C10_CUDA_CHECK(cudaFuncSetAttribute(
-                                       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-                                   kernel<<<static_cast<int>(m), max_reduce_producer_threads(m), smem, stream>>>(
-                                       x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
-                               } else {
-                                   auto kernel = silu_mul_quant_kernel<scalar_t, false, QuantPolicy>;
-                                   C10_CUDA_CHECK(cudaFuncSetAttribute(
-                                       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-                                   kernel<<<static_cast<int>(m), max_reduce_producer_threads(m), smem, stream>>>(
-                                       x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
-                               }
+                               auto kernel = vectorized ? silu_mul_quant_kernel<scalar_t, true, QuantPolicy>
+                                                        : silu_mul_quant_kernel<scalar_t, false, QuantPolicy>;
+                               C10_CUDA_CHECK(cudaFuncSetAttribute(
+                                   kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+                               kernel<<<static_cast<int>(m), max_reduce_producer_threads(m), smem, stream>>>(
+                                   x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
                            }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }

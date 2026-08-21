@@ -15,8 +15,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# --- 常量：v0.1 支持集 ---------------------------------------------------------
-
 FORMAT_VERSION = "0.1.0"
 # 本 loader 能理解的最高 (major, minor)。新增能力必须提升 minor 并同步这里。
 SUPPORTED_FORMAT = (0, 1)
@@ -35,15 +33,8 @@ class QuantArtifactError(RuntimeError):
     """量化产物本身有问题：manifest 结构错、文件缺失、size/hash 对不上等。"""
 
 
-# --- 规范化 JSON ---------------------------------------------------------------
-
-
 def _ensure_finite(value: Any, pointer: str = "") -> None:
-    """递归拒绝 NaN/Inf，并在异常里给出出错位置的路径。
-
-    NaN/Inf 是 Python json 的扩展语法，写进结果文件后别的工具读不了；更重要的是它
-    几乎总意味着上游的测量或数值计算已经坏了，静默落盘等于把故障埋进事实源。
-    """
+    """拒绝非标准 JSON 的 NaN/Inf，异常包含字段路径。"""
     if isinstance(value, bool):
         return
     if isinstance(value, float) and not math.isfinite(value):
@@ -59,8 +50,7 @@ def _ensure_finite(value: Any, pointer: str = "") -> None:
 def canonical_json_text(value: Any, *, indent: int | None = 2) -> str:
     """规范化 JSON 文本：UTF-8、key 排序、有限浮点、末尾换行。
 
-    字节稳定是硬要求——manifest 的 hash、结果文件的 diff 都建立在"同一内容必然产出
-    同一字节"之上。`indent=None` 用于 JSONL 的单行紧凑形式。
+    字节稳定供 manifest 哈希使用；indent=None 用于 JSONL 的单行紧凑形式。
     """
     _ensure_finite(value)
     separators = (",", ": ") if indent is not None else (",", ":")
@@ -98,11 +88,7 @@ def dump_canonical_json(value: Any, path: Path | str) -> None:
 
 
 def dump_canonical_jsonl(rows: Iterable[Mapping[str, Any]], path: Path | str) -> None:
-    """把若干条记录以每行一条紧凑规范化 JSON 原子写入 path。
-
-    先在内存里序列化完整份内容再落盘：任何一行含 NaN/Inf 都在写文件之前中止，
-    结果事实源要么完整正确、要么根本不存在，不留半份。
-    """
+    """完整序列化后原子写入 JSONL；任一行含 NaN/Inf 都不改动文件。"""
     payload = "".join(canonical_json_text(dict(row), indent=None) for row in rows)
     _write_bytes_atomic(Path(path), payload.encode("utf-8"))
 
@@ -118,11 +104,7 @@ def sha256_file(path: Path | str, chunk_bytes: int = 8 << 20) -> str:
 
 @contextmanager
 def _reporting_path(path: Path, error: type[Exception]):
-    """把校验异常补上文件路径再抛出。
-
-    dataclass 的 `__post_init__` 只看得见字段，看不见自己是从哪个文件读出来的；
-    而多 artifact 并存时"哪份产物错了"恰恰是最先要回答的问题。
-    """
+    """为 dataclass 校验异常补上源文件路径，保留异常类型与因果链。"""
     try:
         yield
     except error as exc:
@@ -146,9 +128,6 @@ def load_json_object(path: Path | str, error: type[Exception] = QuantConfigError
     if not isinstance(payload, dict):
         raise error(f"{path} 顶层必须是 object，实际是 {type(payload).__name__}")
     return payload
-
-
-# --- 通用校验助手 --------------------------------------------------------------
 
 
 def _parse_format_version(raw: Any, error: type[Exception]) -> tuple[int, int, int]:

@@ -20,10 +20,7 @@
 namespace nano_gdn {
 namespace fp8_state {
 
-/// \brief NaN 传播的 max（PTX max.NaN，sm_80+）。
-///
-/// 用于列 absmax：fmaxf 是 ignore-NaN 语义，会把含 NaN 的列当成有效列。这里 NaN 与 Inf 都留在结果里，
-/// 归约结束后 !isfinite(absmax) 与 absmax_with_nonfinite 的 invalid 判定等价；有效列的 max 值相同。
+/// \brief 列 absmax 保留 NaN/Inf，使 !isfinite 能拒绝整列；不能用忽略 NaN 的 fmaxf（sm_80+）。
 __device__ __forceinline__ float max_nan(float a, float b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 #error "fp8_state::max_nan 需要 sm_80+ 的 max.NaN.f32"
@@ -33,9 +30,7 @@ __device__ __forceinline__ float max_nan(float a, float b) {
     return result;
 }
 
-/// \brief __fdiv_rn 快路径中只依赖除数的部分：MUFU.RCP 近似倒数加一步 Newton 修正。
-///
-/// 一列 K 行共用同一个 scale，因此每列只算一次，代替每个元素各一条 MUFU.RCP。
+/// \brief 近似倒数 + Newton 修正；每列只算一次，供 K 行共用。
 __device__ __forceinline__ float refined_reciprocal(float scale) {
     float approx;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(approx) : "f"(scale));
@@ -65,8 +60,7 @@ __device__ __forceinline__ float divide(float value, float scale, float reciproc
 }
 
 /// \brief 4 列各自量化后打包成 4 个 E4M3 字节（内存序与 dequant_x4 相同）。
-/// \param keep 每列一个字节掩码：有效列 0xFF、invalid 列 0x00；E4M3 的 0x00 即 +0，对应 KVFp8Policy 的
-///        「invalid 列负载为 0」。
+/// \param keep 每列一个字节：有效为 0xFF，invalid 为 0x00（负载置 +0，与 KVFp8Policy 一致）。
 __device__ __forceinline__ uint32_t quantize_x4(float4 value, float4 scale, float4 reciprocal, uint32_t keep) {
     // __nv_cvt_float2_to_fp8x2 把 .x 放在低字节。
     const uint32_t low = __nv_cvt_float2_to_fp8x2(

@@ -1,22 +1,19 @@
-"""sm_120 专用 FP8 GEMM：TMA 搬运 + mbarrier 多级流水 + warp specialization + stmatrix / TMA store 尾处理。
+"""sm_120 FP8 GEMM：TMA 搬运与 MMA warp 分工。
 
-与 sm80.py 对照（数学契约、tile 表、MMA 指令、ldmatrix 视图、scale 融合顺序、split-K 归约顺序都相同）：
+    生产 warp：等 empty -> TMA A/B -> full
+                                      |
+    MMA warps：等 full -> ldmatrix + mma -> 释放 empty
+                                      |
+          可选 split-K 固定序归约 -> scale -> stmatrix -> TMA store
 
-- 主循环搬运：sm80 由全部线程发 16 B cp.async 并自算地址；这里由 1 个生产 warp 发 TMA，每个 stage 只需一条
-  A、一条 B 的 bulk tensor 指令，完成后由硬件对该 stage 的 full mbarrier 记账。MMA warp 只做
-  ldmatrix 与 mma，读完一个 stage 后在 empty mbarrier 上释放给生产 warp。
-- 边界：TMA 对越界的行 / 列 / K 尾部自动填零，越界输出由 TMA store 自动裁剪，所以没有 sm80 的 K 余数
-  左移与整除特化，每个 (tile, dtype, splits) 只编译一份。
-- 尾处理：scale 融合后用 stmatrix 写进 128 B swizzle 的 sC（与 TMA store 的 swizzle 相同），再由一个 warp
-  发 TMA store；sm80 是逐 4 B 写 sC 再逐 16 B 读回写 gmem。
-
-线程组织：warp 0..W-1 是 MMA warp（排布与 sm80 同一 TileConfig），warp W 是生产 warp，共 (W + 1) * 32 线程。
-CTA 不常驻（每个 CTA 一个输出 tile），所以尾处理的 sC 与主循环 stage 复用同一块 smem。
-
-依赖 sm_90+ 的 TMA / mbarrier / stmatrix；入口只在 sm_120 上选用本实现。
+warp 0..W-1 计算，warp W 搬运；主循环 stage 与输出暂存复用 smem。
+TMA 自动补零输入尾部、裁剪输出，无需整除特化。数学和 split-K 契约同 sm80.py。
+依赖 TMA/mbarrier/stmatrix，入口仅在 sm_120 选用。
 """
 
 from __future__ import annotations
+
+from typing import cast
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -49,8 +46,7 @@ class Fp8GemmKernel:
     """
 
     def __init__(self, cfg: TileConfig, out_dtype: type[cutlass.Numeric], splits: int = 1):
-        # 不复用 TileConfig.validate：其中的 cp.async / 逐线程写回排布约束只属于 sm80 的搬运方式，
-        # TMA 没有这些限制，例如 BM=16 配 8 个 MMA warp 在这里合法。
+        # 不复用 sm80 的 cp.async 线程约束；TMA 允许不同的 tile/warp 排布。
         mma_m, mma_n, _ = _MMA_SHAPE
         if cfg.bm % (cfg.warps_m * mma_m) or cfg.bn % (cfg.warps_n * mma_n * 2):
             raise ValueError(f"{cfg}: BM/BN 必须整除 warp 排布 × MMA 形状")
@@ -103,8 +99,7 @@ class Fp8GemmKernel:
         mSB = cute.make_tensor(b_scale_ptr, cute.make_layout(n))  # (N,)，FP32
 
         tiler = (cfg.bm, cfg.bn, cfg.bk)
-        # K-major FP8：BK=128 B 选 128 B swizzle 原子，BK=64 B 选 64 B；与 sm80 的手写 smem 布局逐位相同，
-        # 同一份 ldmatrix 视图可以直接读，TMA 写入时按同一 swizzle 模式排布。
+        # BK=128/64 B 对应同宽 swizzle，TMA 写布局与 sm80 的 ldmatrix 读视图一致。
         sA_layout = sm90_utils.make_smem_layout_a(utils.LayoutEnum.ROW_MAJOR, tiler, cutlass.Float8E4M3FN, cfg.stages)
         sB_layout = sm90_utils.make_smem_layout_b(utils.LayoutEnum.ROW_MAJOR, tiler, cutlass.Float8E4M3FN, cfg.stages)
         # 输出 N-major，BN >= 64 个 16 位元素恰为 128 B swizzle 原子宽；TMA store 按 64 列拆成多条指令。
@@ -179,8 +174,8 @@ class Fp8GemmKernel:
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_b)
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_c)
 
-            # 阶段 1：smem。主循环 stage 与尾处理 sC 复用同一块（CTA 只算一个 tile，主循环结束后 stage 不再写入）；
-            # 128 B swizzle 要求 1024 B 对齐。mbarrier、scale 与 split 计数单独分配：主循环与尾处理期间都要用。
+            # 阶段 1：stage/sC 复用 smem，128 B swizzle 要求基址 1024 B 对齐。
+            # mbarrier、scale 和计数器跨阶段存活，单独分配。
             @cute.struct
             class StorageAB:
                 __annotations__ = {
@@ -199,14 +194,16 @@ class Fp8GemmKernel:
             mbar = smem.allocate_tensor(cutlass.Int64, cute.make_layout(2 * cfg.stages), byte_alignment=8)  # (2 * stages,)
             sSA = smem.allocate_tensor(cutlass.Float32, cute.make_layout(cfg.bm), byte_alignment=16)  # (BM,)
             sSB = smem.allocate_tensor(cutlass.Float32, cute.make_layout(cfg.bn), byte_alignment=16)  # (BN,)
+            # 非 split 路径不访问计数器；借用已有 view，不额外分配 smem。
+            sArrive = sSA
             if cutlass.const_expr(self.split):
                 sArrive = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1), byte_alignment=4)  # (1,)
             sA = StorageAB(raw).a.get_tensor(sA_layout.outer, swizzle=sA_layout.inner)  # (BM, BK, stages)
             sB = StorageAB(raw).b.get_tensor(sB_layout.outer, swizzle=sB_layout.inner)  # (BN, BK, stages)
             sC = StorageC(raw).c.get_tensor(sC_layout.outer, swizzle=sC_layout.inner)  # (BM, BN)
 
-            # 阶段 2：流水。full[s] 由生产 warp 的 arrive_and_expect_tx 加 TMA 完成的字节数翻转；empty[s] 由每个
-            # MMA warp 的 0 号 lane 各 arrive 一次。create 内含 mbarrier 初始化 fence 与一次 sync_threads。
+            # 阶段 2：full 等 TMA 字节到齐，empty 等每个 MMA warp 的 lane0 释放。
+            # create 内含初始化 fence 与全 CTA 同步。
             stage_bytes = (cfg.bm + cfg.bn) * cfg.bk  # TMA 对越界部分填零，也按整箱计字节
             mainloop = pipeline.PipelineTmaAsync.create(
                 num_stages=cfg.stages,
@@ -229,7 +226,7 @@ class Fp8GemmKernel:
             if warp_idx < self.mma_warps:
                 self._mma_warps(
                     mainloop, sA, sB, sC, sSA, sSB, mSA, mSB, gC, mW, cnt_ptr,
-                    sArrive if cutlass.const_expr(self.split) else sSA,
+                    sArrive,
                     tma_c, mma, tidx, warp_idx, tile_m, tile_n, tiles_n, bidz, k_tiles, M, N,
                 )
             else:
@@ -242,15 +239,14 @@ class Fp8GemmKernel:
                     tma_b, 0, cute.make_layout(1), cute.group_modes(sB, 0, 2), cute.group_modes(gB, 0, 2)
                 )
                 state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, cfg.stages)
-                for kt in range(k_tiles, unroll=1):
+                for kt in cutlass.range(k_tiles, unroll=1):
                     mainloop.producer_acquire(state)
                     bar = mainloop.producer_get_barrier(state)
                     cute.copy(tma_a, tAgA[None, k_begin + kt], tAsA[None, state.index], tma_bar_ptr=bar)
                     cute.copy(tma_b, tBgB[None, k_begin + kt], tBsB[None, state.index], tma_bar_ptr=bar)
                     mainloop.producer_commit(state)
                     state.advance()
-                # 等 MMA warp 把最后几个 stage 释放，生产 warp 才退出：退出后 empty mbarrier 上的 arrive 没有等待方，
-                # 但 CTA 内 smem 仍被 MMA warp 使用，这里只是保持与上游 producer_tail 相同的收尾约定。
+                # 按上游 producer_tail 约定，等 MMA 释放剩余 stage 后再退出生产 warp。
                 mainloop.producer_tail(state)
 
     @cute.jit
@@ -282,18 +278,17 @@ class Fp8GemmKernel:
                 src = (s + 1) % cfg.stages
                 phase_next = phase
                 if cutlass.const_expr(src == 0):
-                    phase_next = phase ^ 1
+                    # 上游 XOR 只标注 Numeric；Int32 与整数 1 异或仍为 Int32。
+                    phase_next = cast(cutlass.Int32, phase ^ 1)
                 if kt + 1 < k_tiles:
                     mainloop.consumer_wait(pipeline.PipelineState(cfg.stages, cutlass.Int32(0), src, phase_next))
-            # ldmatrix 不放进上面的运行时分支：最后一个 k-tile 读到的旧 stage 不会被使用，
-            # 而条件读会让片段寄存器在汇合点生成 phi，ptxas 为此在 mma 之间插入大量 MOV。
+            # ldmatrix 保持无条件，避免分支汇合产生片段 phi/MOV；末 tile 多读的旧值不会使用。
             cute.copy(s2r_A, tXsA[None, None, kb_next, src], tXrA[None, None, kb_next])
             cute.copy(s2r_B, tXsB[None, None, kb_next, src], tXrB[None, None, kb_next])
             cute.gemm(mma, acc, tCrA[None, None, kb], tCrB[None, None, kb], acc)
             if cutlass.const_expr(kb == k_blocks - 1):
-                # 本 stage 最后一个 k-block 的 ldmatrix 在上一轮发出，要到这里的 mma 读寄存器时才等它的
-                # scoreboard；mbarrier arrive 不等 ldmatrix 读完 smem。所以 stage 只能在这条 mma 之后交还，
-                # 否则生产 warp 的下一条 TMA 可能覆盖还没读完的数据（一个 SM 驻留 2 个 CTA 时 5090 上实测出错）。
+                # 必须在这条 MMA 后释放 stage：它等待最后一次 ldmatrix 完成。
+                # mbarrier arrive 本身不等待读取，提前释放会让 TMA 覆盖仍在读的 smem。
                 mainloop.consumer_release(pipeline.PipelineState(cfg.stages, cutlass.Int32(0), s, phase))
 
     @cute.jit
@@ -326,8 +321,7 @@ class Fp8GemmKernel:
         cfg = self.cfg
         mma_sync = pipeline.NamedBarrier(barrier_id=_MMA_BARRIER_ID, num_threads=self.mma_threads)
 
-        # 阶段 3（MMA warp）：scale 用 4 B cp.async 预取进 smem，尾处理前才等待；DRAM 延迟藏在主循环里。
-        # 越界行 / 列不搬，对应输出由 TMA store 裁掉。
+        # 阶段 3（MMA warp）：4 B cp.async 预取 scale，尾处理前等待；越界输出由 TMA 裁剪。
         scale_atom = cute.make_copy_atom(
             cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.ALWAYS), cutlass.Float32, num_bits_per_copy=32
         )
@@ -369,17 +363,14 @@ class Fp8GemmKernel:
         tXsB = s2r_B.get_slice(tidx).partition_S(sB)
         tXrB = s2r_B.get_slice(tidx).retile(tCrB)
 
-        # 阶段 5：主循环。寄存器双缓冲跨 k-tile：当前 k-tile 最后一个 k-block 之前释放本 stage、等下一个 stage，
-        # 再把下一 k-tile 的第 0 个 k-block 读进寄存器，与本 k-block 的 mma 交错。每个 split 至少 1 个 k-tile。
-        # 按 stages 静态展开：stage 号是编译期常量，swizzle 后的 ldmatrix 偏移在编译期算完（同 sm80）；
-        # 用 PipelineState 的动态 stage 号时每次 ldmatrix 都要在运行时重算地址。第 r 轮的 full 相位是 r % 2。
-        mainloop.consumer_wait(pipeline.PipelineState(cfg.stages, cutlass.Int32(0), 0, cutlass.Int32(0)))
+        # 阶段 5：跨 tile 寄存器双缓冲，ldmatrix 与 MMA 交错；每个 split 至少一个 k-tile。
+        # stages 静态展开，固定 swizzle 地址；第 r 轮 full 相位为 r%2，stage 释放点见 _k_tile。
+        mainloop.consumer_wait(pipeline.PipelineState(cfg.stages, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)))
         cute.copy(s2r_A, tXsA[None, None, 0, 0], tXrA[None, None, 0])
         cute.copy(s2r_B, tXsB[None, None, 0, 0], tXrB[None, None, 0])
-        # 完整轮次里没有包住数据的运行时分支（只有 mbarrier 等待是条件执行），累加器与片段寄存器不产生 phi；
-        # 不满一轮的尾部单独展开，只执行一次。
+        # 完整轮次不加数据分支，避免片段 phi；不足一轮的尾部单独展开。
         n_full = k_tiles // cfg.stages
-        for r in range(n_full, unroll=1):
+        for r in cutlass.range(n_full, unroll=1):
             for s in cutlass.range_constexpr(cfg.stages):
                 self._k_tile(mainloop, mma, acc, tCrA, tCrB, s2r_A, s2r_B, tXsA, tXrA, tXsB, tXrB,
                              s, r % 2, r * cfg.stages + s, k_tiles)
@@ -397,12 +388,12 @@ class Fp8GemmKernel:
 
         # 阶段 5b：split-K 归约，与 sm80 相同的 workspace 格式与固定 z 序求和。
         is_last = cutlass.Boolean(True)
+        tile_id = tile_m * tiles_n + tile_n
+        cW = cute.local_tile(
+            cute.make_identity_tensor((M, cute.size(mW, mode=[1]))), (cfg.bm, cfg.bn), (tile_m, tile_n)
+        )
+        tCcW = thr_mma.partition_C(cW)
         if cutlass.const_expr(self.split):
-            tile_id = tile_m * tiles_n + tile_n
-            cW = cute.local_tile(
-                cute.make_identity_tensor((M, cute.size(mW, mode=[1]))), (cfg.bm, cfg.bn), (tile_m, tile_n)
-            )
-            tCcW = thr_mma.partition_C(cW)
             tCgW = thr_mma.partition_C(cute.local_tile(mW[None, None, bidz], (cfg.bm, cfg.bn), (tile_m, tile_n)))
             for i in cutlass.range_constexpr(cute.size(acc)):
                 if cute.elem_less(tCcW[i][0], M):
@@ -435,8 +426,7 @@ class Fp8GemmKernel:
             for i in cutlass.range_constexpr(cute.size(acc)):
                 out[i] = ((acc[i] * sa[offsets[i][0]]) * sb[offsets[i][1]]).to(self.out_dtype)
 
-            # 阶段 7：stmatrix 写 sC，再由 0 号 warp 发 TMA store。sC 的 128 B swizzle 让 stmatrix 的 8 行
-            # 写入落在不同 bank，同时是 TMA store 要求的 smem 排布。
+            # 阶段 7：stmatrix -> sC -> warp0 TMA store；128 B swizzle 同时匹配两侧布局。
             r2s = cute.make_tiled_copy_S(
                 cute.make_copy_atom(cute.nvgpu.warp.StMatrix8x8x16bOp(False, 4), self.out_dtype),
                 cute.make_tiled_copy_C_atom(

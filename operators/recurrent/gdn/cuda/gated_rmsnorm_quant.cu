@@ -10,8 +10,7 @@
 //          |
 //       out_proj
 //
-// FP8 共用线程与共享内存布局，由 activation_quant_policy.cuh 决定量化规则。
-// 归约复用 block_reduce.cuh；输出格式固定为 FP8。
+// 量化规则见 activation_quant_policy.cuh，归约见 block_reduce.cuh；输出固定 FP8。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -49,11 +48,9 @@ constexpr int kWarps = kThreads / 32;
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 payload 会错位");
 
-// GDN per-head RMSNorm + token-wide FP8 quant kernel。
-// 该 kernel 替代「per-head RMSNorm -> model dtype 写回 -> SiLU gate -> model dtype 写回 ->
-// per-token 量化」链。一个 CTA 映射一个 [H, K] token，warp 以步长 8 轮转 heads；
-// row[H, K] 保存最终 model-dtype 值的 FP32 表示，供 token-wide absmax 与量化复用。
-// 量化尾段由 QuantPolicy 注入，FP8 共用同一份线程映射与 shared memory 布局。
+// 一个 CTA 处理一个 [H,K] token，8 个 warp 轮转各 head。
+//   RMS 归一化 -> 乘 weight -> 乘 SiLU(gate) -> token absmax -> FP8
+// 每级舍回模型 dtype，row 缓存最终值的 FP32 表示；head 独立归一化，token 共用 scale。
 template <typename scalar_t, typename QuantPolicy>
 __global__ void gated_rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
                                            const scalar_t *__restrict__ weight,
@@ -139,8 +136,7 @@ void check_common_inputs(const at::Tensor &x, const at::Tensor &gate, const at::
     TORCH_CHECK(x.size(2) > 0, "K must be positive");
 }
 
-// FP8 入口共用的 host skeleton：校验、smem 预算、dispatch 与 launch 只随 payload dtype 和
-// QuantPolicy 变化。
+// host 入口：校验 -> 检查 smem 预算 -> 按 dtype 发射。
 template <typename QuantPolicy>
 std::vector<at::Tensor> gated_rmsnorm_quant_cuda_impl(const at::Tensor &x, const at::Tensor &gate,
                                                       const at::Tensor &weight, double eps,
@@ -194,9 +190,8 @@ std::vector<at::Tensor> gated_rmsnorm_quant_cuda_impl(const at::Tensor &x, const
 /// \param eps RMSNorm epsilon。
 /// \return {q, scale}：q 为 [M, H, K] float8_e4m3fn，scale 为 [M] float32。
 ///
-/// 每个 head 独立 RMSNorm，单个 token 的全部 heads 共用一个 FP8 scale，因而 q 可直接展平为
-/// [M, H*K] 交给 out_proj。入口在当前 CUDA stream 异步执行，无 host 同步且可被 CUDA graph
-/// 捕获；[H, K] 过大而无法容纳 FP32 shared memory 时显式报错，不提供精度或 backend fallback。
+/// head 独立归一化、token 共用 scale；q 可展平为 [M,H*K] 交给 out_proj。
+/// 当前 stream 异步执行、可捕获 graph；布局不合法或 smem 不足时报错，不回退。
 /// NaN 不进入 absmax 但保留 payload；Inf gated 输出饱和到 +/-448，scale 可为 Inf。
 /// BF16 极小非零 scale 保留 FP32 subnormal；reciprocal 溢出时以直接除法量化。
 std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate,
@@ -208,8 +203,7 @@ std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, co
 }  // namespace nano_gdn
 
 namespace nano_gdn {
-// 定义在 causal_conv_update_qkv.cu；整个 extension 只能有一处 PYBIND11_MODULE，新入口在这里
-// 前置声明后注册。
+// extension 只在此处绑定；以下入口实现在 causal_conv_update_qkv.cu。
 std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                                     const at::Tensor &weight, const at::Tensor &state_slots,
                                                     int64_t num_key_heads, int64_t head_dim);

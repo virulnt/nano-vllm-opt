@@ -38,18 +38,15 @@ namespace nano_gdn {
 
 namespace {
 
-// 每 CTA 128 线程、每线程一个 channel。channel tile 取 128 而不是 256，是为了在 B=1 时仍能
-// 铺开足够多的 CTA（C=8192 -> 64 个）；本 kernel 访存量小，tile 再大只会减少并行度。
+// 每 CTA 128 个 channel；小 batch 也能沿 channel 展开足够多的 CTA。
 constexpr int kThreads = 128;
 using conv_update::BF16x4;
 using conv_update::conv_update_channel;
 using conv_update::kConvWidth;
 
-// slot-aware conv/SiLU/QKV producer。
-// 线程映射：blockIdx.y = 序列，blockIdx.x * kThreads + threadIdx.x = channel；每线程独占一个
-// channel，因此不同 CTA 的写区间互不重叠，不需要 atomics 或跨 CTA 同步。channel 区间
-// [0, key_dim) / [key_dim, 2*key_dim) / [2*key_dim, C) 分别落到 Q/K/V；key_dim 是 kThreads 的
-// 整数倍（wrapper 已校验），所以同一个 CTA 只写一块 buffer，没有分支发散。
+// 拆分输出：projected -> slot history + conv/SiLU -> 连续 Q/K/V。
+// grid.y 对应序列，每线程独占一个 channel，无跨 CTA 写冲突。
+// Q/K 各占 key_dim 个 channel，其余为 V；边界按 CTA 对齐。
 __global__ void causal_conv_update_qkv_kernel(
     const __nv_bfloat16 *__restrict__ projected,  // [B, C]，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,       // [capacity, C, 4]，原地更新
@@ -65,8 +62,7 @@ __global__ void causal_conv_update_qkv_kernel(
     }
     const int64_t sequence = blockIdx.y;
     const int64_t slot = state_slots[sequence];
-    // 非法 slot 必须显式失败：把它当成可忽略的 padding 会静默改写别的请求的 state。
-    // 构建时传入 -UNDEBUG，保证该断言不会被优化掉（越界用例在独立进程中运行）。
+    // slot 不是 padding；越界必须失败，-UNDEBUG 保留断言，防止写坏其它请求的状态。
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
 
     // 阶段 1: helper 完成 history 读、卷积、移位写回与 SiLU。
@@ -86,10 +82,8 @@ __global__ void causal_conv_update_qkv_kernel(
     }
 }
 
-// packed 变体：SiLU 结果原地覆盖 projected 的同一元素。每线程先把 current 读进寄存器再写，
-// channel 间无依赖，原地安全；输出布局与输入相同 [B, C]，供 decode core 按 stride 直接寻址。
-// 可选 PDL 发射（见 programmatic_launch.cuh）：wait 之前只读 conv 权重；wait 之后才允许 decode core
-// launch，core 的 slot 读取与状态预取因此与本 kernel 的主体重叠，而不会越过本 kernel 的前驱。
+// packed：同一线程先读后写，安全地原地覆盖 projected [B,C]。
+// PDL：读权重 -> wait(前驱) -> 放行 core -> conv/SiLU；core 可提前预取状态。
 __global__ void causal_conv_update_packed_kernel(
     __nv_bfloat16 *__restrict__ projected,     // [B, C]，原地，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,    // [capacity, C, 4]，原地
@@ -111,10 +105,9 @@ __global__ void causal_conv_update_packed_kernel(
     *element = conv_update_channel(state_row, taps, *element);
 }
 
-// 投机验证的逐位置变体：一条序列的 T_b 个 token（行 [cu[b], cu[b+1])）按时间顺序推进同一段寄存器 history，
-// 第 t 个 token 之后的 history 写进 out_slots[b, t] 的行；初始 history 从 state_slots[b] 读，
-// 只读不写（除非它恰好也是某个 out_slots）。逐 token 调用同一个 conv_update_channel，
-// 所以与「T 次单 token packed 调用」逐位一致。PDL 约束同 packed 变体：wait 之前只读 conv 权重。
+// packed_multi：读初始槽 -> 按时间推进寄存器 history -> 逐 token 写 out_slots[b,t]。
+// 初始槽只读，除非也被选为输出槽；共用单 token helper，保持相同舍入。
+// PDL 同 packed：wait 前只读权重。
 __global__ void causal_conv_update_packed_multi_kernel(
     __nv_bfloat16 *__restrict__ projected,     // [N, C]，原地，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,    // [capacity, C, 4]
@@ -147,9 +140,8 @@ __global__ void causal_conv_update_packed_multi_kernel(
     }
 }
 
-// projected_qkv 的行步长：最后维必须连续，行步长可以大于 C——它通常是 in_proj_qkvz 输出
-// [B, C + value_dim] 的前 C 列视图（qkvz 合并 GEMM 的输出，不为 conv 单独 contiguous）。B<=1 时
-// stride(0) 不参与寻址，按 C 取。
+// qkvz 的前 C 列是带行步长的视图，不必 contiguous；末维必须连续。
+// B<=1 不使用行步长，按 C 取。
 int64_t projected_row_stride(const char *name, const at::Tensor &projected_qkv) {
     const int64_t conv_dim = projected_qkv.size(1);
     TORCH_CHECK(projected_qkv.size(1) == 0 || projected_qkv.stride(1) == 1, name,
@@ -162,9 +154,8 @@ int64_t projected_row_stride(const char *name, const at::Tensor &projected_qkv) 
     return projected_qkv.stride(0);
 }
 
-// 两个 wrapper 共用的契约校验：dtype、维度、连续性、channel 计数、conv 宽度、索引范围与
-// 8 字节对齐。projected_qkv 只要求最后维连续（行步长见 projected_row_stride），其余张量
-// contiguous。head 几何只有拆分变体需要，留在各自 wrapper。
+// 共用布局校验：projected_qkv 末维连续，其余张量 contiguous；history/taps 须 8 字节对齐。
+// 拆分输出额外校验 head 几何。
 void check_conv_update_contract(const char *name, const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                 const at::Tensor &weight, const at::Tensor &state_slots) {
     TORCH_CHECK(projected_qkv.is_cuda() && conv_state.is_cuda() && weight.is_cuda() && state_slots.is_cuda(), name,
@@ -197,8 +188,7 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
                 ", weight=", weight.size(1));
     TORCH_CHECK(conv_dim <= std::numeric_limits<int>::max() && capacity <= std::numeric_limits<int>::max(),
                 "conv_dim/capacity exceed the CUDA kernel index range");
-    // history 与 taps 按 8 字节向量读写。contiguous 不蕴含 8 字节对齐：任意 storage
-    // offset 的 view 也是 contiguous，所以这里按地址显式校验，而不是靠分配器的惯例。
+    // contiguous 视图仍可能带 storage offset；向量读写须单独检查首地址对齐。
     for (const auto &tensor : {std::cref(conv_state), std::cref(weight)}) {
         TORCH_CHECK((reinterpret_cast<uintptr_t>(tensor.get().data_ptr()) & 0x7) == 0,
                     "conv_state and weight must be 8-byte aligned for vectorized history access");
@@ -213,9 +203,8 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
 /// \param conv_state [capacity, C, 4] BF16 CUDA，当前层的 conv state pool slice，contiguous；
 ///        **原地**改写 state_slots 指向的行，其余行逐位不变。不触碰 recurrent state。
 /// \param weight [C, 4] BF16 CUDA contiguous，即 conv1d.weight.squeeze(1)。
-/// \param state_slots [B] int64 CUDA contiguous，必须互异且落在 [0, capacity)。唯一性由请求
-///        所有权与批次构建保证（见 ModelRunner._hybrid_state_slots），此处不做 GPU 侧去重
-///        检测——那需要 host 同步；越界由 device assert 拦截。
+/// \param state_slots [B] int64 CUDA contiguous，互异且在 [0, capacity)。调用方保证唯一性，
+///        避免同步去重；越界由 device assert 拒绝。
 /// \param num_key_heads Q/K 的 head 数；value heads 由 (C - 2*num_key_heads*head_dim)/head_dim 得到。
 /// \param head_dim 每个 head 的维度，Q/K/V 相同。
 /// \return {query, key, value}：Q/K 为 [1, B, num_key_heads, head_dim]，V 为
@@ -284,8 +273,7 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
 /// \param programmatic 以 PDL 发射（programmatic_launch.cuh）；调用方须满足其中的前驱契约，cc < 9.0 时忽略。
 /// \return projected_qkv 本身（同一 storage、同一 data_ptr）。
 ///
-/// 数值、conv state 更新与 slot 契约和拆分变体逐位一致（同一 device helper）；区别只是输出保持
-/// packed [B, C]，供 gdn_decode_core 按 stride 直接寻址。B=0 不 launch、不写 state。
+/// 共用拆分变体的数值与状态更新；保留 packed [B,C] 供 core 直接读取。B=0 不 launch、不写 state。
 at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                           const at::Tensor &weight, const at::Tensor &state_slots, bool programmatic) {
     check_conv_update_contract("causal_conv_update_packed", projected_qkv, conv_state, weight, state_slots);

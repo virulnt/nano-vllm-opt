@@ -35,13 +35,10 @@ def get_execution_plan() -> ExecutionPlan | None:
 
 
 def set_quantized_module_names(names) -> None:
-    """设置当前 artifact 里实际量化的 Linear checkpoint 全名集合。
+    """设置产物实际量化的 Linear checkpoint 全名集合。
 
-    与 `_QUANT_MODE` 分工不同：`_QUANT_MODE` 只回答"已量化模块按哪套执行方案跑"，
-    这个集合回答"某个具体 checkpoint 模块是否属于已量化集合"——由
-    `QuantArtifactMetadata.quantized_modules`（compressed-tensors `ignore` 逐模块
-    校验的结果）决定，不能从 `_QUANT_MODE` 反推：同为 `w8a8_fp8` 的不同 artifact，
-    GDN 投影是否量化可能不同（见 rules/quantization.md 的血缘分离）。
+    集合来自 QuantArtifactMetadata.quantized_modules；同一量化模式下，不同产物的
+    GDN 投影也可能不同，不能从 _QUANT_MODE 推断。
     """
     global _QUANTIZED_MODULE_NAMES
     _QUANTIZED_MODULE_NAMES = frozenset(names)
@@ -224,16 +221,6 @@ class ColumnParallelLinear(LinearBase):
     """完整输出维线性投影。"""
 
     quantizable = True
-
-    def __init__(
-        self,
-        input_size: int,
-        output_size: int,
-        bias: bool = False,
-        *,
-        quantize: bool = True,
-    ):
-        super().__init__(input_size, output_size, bias, quantize=quantize)
 
     def weight_loader(
         self,
@@ -427,16 +414,6 @@ class RowParallelLinear(LinearBase):
 
     quantizable = True
 
-    def __init__(
-        self,
-        input_size: int,
-        output_size: int,
-        bias: bool = False,
-        *,
-        quantize: bool = True,
-    ):
-        super().__init__(input_size, output_size, bias, quantize=quantize)
-
     def weight_loader(
         self,
         param: nn.Parameter,
@@ -446,9 +423,6 @@ class RowParallelLinear(LinearBase):
             param.copy_(loaded_weight)
             return
 
-        if param.data.ndim == 1:
-            param.data.copy_(loaded_weight)
-            return
         self._copy_loaded_weight(param, loaded_weight)
 
     def forward(

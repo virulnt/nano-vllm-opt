@@ -1,11 +1,4 @@
-"""各算子族 CUDA extension 的惰性 JIT 加载。
-
-    load() -> 已加载？ -> 返回模块
-                 |
-                 否 -> 加锁并复查 -> 按当前设备架构编译 / 读缓存
-
-各算子族提供源文件、编译参数和最低架构。CUDA、架构或头文件不满足时直接报错。
-"""
+"""按当前设备架构惰性编译并复用 CUDA extension；CUDA、架构或头文件不满足时直接报错。"""
 
 from __future__ import annotations
 
@@ -23,11 +16,9 @@ PathsOrFactory = Sequence[Path] | Callable[[], Sequence[Path]]
 
 
 class LazyCudaExtension:
-    """首次 ``load()`` 时编译或复用磁盘缓存的 torch C++/CUDA extension，之后返回同一模块。
+    """首次 load 编译/读磁盘缓存，之后复用同一模块；锁避免并发首次编译。
 
-    ``torch.utils.cpp_extension.load`` 自带磁盘缓存，但并发首次调用仍可能重复进入编译，
-    所以用锁把它收敛成一次。``include_dirs`` 可以是 callable，用于只在加载时才解析、且解析
-    失败应当报错的路径。
+    include_dirs 可用 callable 延迟解析，失败时直接报错。
 
     Args:
         name: extension 模块名，同时是 torch 构建缓存目录名。

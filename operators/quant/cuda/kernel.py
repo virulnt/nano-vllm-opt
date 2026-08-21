@@ -1,6 +1,9 @@
-"""原生 CUDA producer-fused FP8 量化 backend 的加载与包装。
+"""激活预处理与 FP8 量化的 CUDA 入口。
 
-导入不构建 extension；CUDA 不可用时显式报错，且不回退到其他实现。
+    norm / gate -> 保留模型舍入 -> per-token FP8 + scale
+    Q/K         -> 1-centered RMSNorm + RoPE -> 连续 BF16
+
+首次调用才加载 extension；CUDA 或构建不可用时直接报错，不回退。
 """
 
 from __future__ import annotations
@@ -85,9 +88,7 @@ def rmsnorm_quantized_fp8(
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """融合 RMSNorm、可选 residual add 与 per-token FP8 E4M3 A8。
 
-    使用 E4M3 量化网格、NaN 保留与 Inf 饱和口径；
-    `(normalized * weight)` 先舍回
-    模型 dtype 再决定 absmax 这一顺序不可省。
+    norm * weight 必须先舍回模型 dtype，再取 absmax；NaN 保留、Inf 饱和。
 
     Args:
         x: ``[..., K]`` FP16/BF16 CUDA tensor，最后一维连续。
@@ -136,8 +137,8 @@ def qk_rmsnorm_rope(
         positions: ``[T]`` int64 CUDA；越界由 device assert 拒绝。
         rotary_dim: 前 ``rotary_dim`` 维做 RoPE，其余原样输出。
 
-    norm 结果先舍到 BF16 再旋转，旋转的乘法分别舍入、不收缩为 FMA，与 eager 的
-    ``Qwen3_5RMSNorm`` + ``apply_rotary_emb`` 舍入点一致；平方和归约次序不同，norm 输出可差 1 个 BF16 ulp。
+    norm -> BF16 -> RoPE，旋转乘法分别舍入、不合并 FMA；舍入点同 eager。
+    平方和归约顺序不同，norm 输出可差 1 个 BF16 ulp。
     """
     return tuple(load_extension().qk_rmsnorm_rope(
         query, key, q_weight, k_weight, cos_sin_cache, positions, int(rotary_dim), float(eps)))

@@ -1,7 +1,7 @@
-// 将原精度 FP16/BF16 K/V scatter 到分页 payload。
-// 每 CTA 写一个 token 的连续 [kv_heads, head_dim] 行，slot=-1 不写。
-// 仅接受同卡 FP16/BF16、连续 payload layout 与 INT32 slot mapping；不支持的输入显式拒绝。
-// 驱逐分数页由 operators/kv_scoring/cuda/store_fp16_score.cu 独立归约，本文件不接受 score 参数。
+// 原精度 KV 写入：FP16/BF16 K/V -> slot_mapping -> 分页 payload。
+// 每 CTA 写一个 token 的连续 [kv_heads,head_dim] 行；slot=-1 跳过。
+// 输入同卡、cache 连续、slot 为 int32，不满足时报错。
+// 本文件不评分；驱逐分数由 kv_scoring/cuda/store_fp16_score.cu 单独计算。
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -12,18 +12,16 @@ namespace {
 
 constexpr int kThreads = 256;
 
-// 标量 scatter：每个 CTA 负责一个 token 的连续 [kv_heads, head_dim] 行；不量化也不归约，
-// 因而沿用原精度 payload 的 layout 与当前 stream 语义。
+// 一个 CTA = 一个 token，每线程轮转行内元素。
+// 原样 scatter，不量化、不归约；输入保留 token stride，目标行连续。
 template <typename scalar_t>
 __global__ void store_fp16_kernel(const scalar_t *__restrict__ key, const scalar_t *__restrict__ value,
                                   const int32_t *__restrict__ slot_mapping, scalar_t *__restrict__ k_cache,
                                   scalar_t *__restrict__ v_cache, int64_t key_stride_t, int64_t value_stride_t,
                                   int row_width) {
-    // 阶段 1: padding 不得修改 payload。
     const int token = blockIdx.x;
     const int32_t slot = slot_mapping[token];
     if (slot == -1) return;
-    // 阶段 2: 保留输入 token stride，写入物理 slot 的连续行。
     const int64_t src_k = static_cast<int64_t>(token) * key_stride_t;
     const int64_t src_v = static_cast<int64_t>(token) * value_stride_t;
     const int64_t dst = static_cast<int64_t>(slot) * row_width;
@@ -56,7 +54,7 @@ void check_store_fp16_inputs(const at::Tensor &key, const at::Tensor &value, con
         "key/value token rows must have contiguous [kv_heads, head_dim] layout");
     TORCH_CHECK(k_cache.is_contiguous() && v_cache.is_contiguous(),
                 "operators.kv.cuda.store_fp16 requires contiguous caches");
-    // kernel 按元素序索引 slot_mapping（不接受 stride），非连续视图会取到相邻 token 的槽位。
+    // slot_mapping 按连续元素寻址，不能接受带 stride 的视图。
     TORCH_CHECK(slot_mapping.scalar_type() == at::kInt && slot_mapping.dim() == 1 &&
                     slot_mapping.numel() == key.size(0) && slot_mapping.is_contiguous(),
                 "slot_mapping must be contiguous int32 [tokens]");

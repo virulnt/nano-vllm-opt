@@ -15,10 +15,8 @@
 
 namespace nano_fused_quant {
 
-// RMSNorm(+residual) 融合 per-token 量化：一个 block 处理一行，FP32 行数据经 shared
-// memory 周转；对齐时整体使用向量化布局。weight_offset 在 FP32 里加到每个 weight 上，
-// 供 Qwen3.5 的 1-centered RMSNorm（y = x * inv_rms * (1 + w)）复用同一 kernel；
-// weight_offset=0 时 IEEE754 加 +0.0 是恒等操作，普通 RMSNorm 的数值不受影响。
+// 一个 CTA = 一行：x(+residual) -> RMSNorm -> 模型 dtype -> FP8。
+// FP32 行经 shared 周转，对齐时向量化；weight_offset=1 表示 Qwen3.5 的 1-centered norm。
 template <typename scalar_t, bool kVectorized, typename QuantPolicy>
 __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ weight,
                                      const scalar_t *__restrict__ residual, scalar_t *__restrict__ residual_out,
@@ -29,8 +27,7 @@ __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scala
     // 前 k 个 float 存这一行 residual-add 之后的 FP32 值；归约的 scratch 紧随其后。
     float *row = reinterpret_cast<float *>(smem_raw);
     float *scratch = row + k;
-    // 向量化路径按 float4 成对读写这块 smem：每组 kVec=8 个元素占 32 字节，即两个 float4，
-    // 组起点的字节偏移是 32 的倍数，故 16 字节对齐由 smem_raw 的 __align__(16) 保证。
+    // 每组 8 个 FP32 = 两个 float4；组间隔 32 B，smem_raw 保证 16 B 对齐。
     float4 *row_vec = reinterpret_cast<float4 *>(row);
 
     const int m = blockIdx.x;
@@ -41,8 +38,7 @@ __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scala
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
         const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
-        // 关掉 residual 时这两个指针是 nullptr，不能参与指针算术；显式取 nullptr 而不是
-        // 依赖 host 恰好传了 stride=0。
+        // residual 关闭时保持 nullptr，不能对空指针做偏移。
         const uint4 *res_vec =
             has_residual ? reinterpret_cast<const uint4 *>(residual + static_cast<int64_t>(m) * stride_res) : nullptr;
         uint4 *res_out_vec =
@@ -91,8 +87,7 @@ __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scala
     const float variance = block_reduce(sumsq, 0.0f, scratch, SumOp{}) / static_cast<float>(k);
     const float inv_rms = rsqrtf(variance + eps);
 
-    // 阶段 2: 算 y 并求 absmax。y 立刻舍回模型 dtype 再转 FP32，与生产 opmath 对齐；
-    // 结果写回同一块 shared memory，省掉第三次读全局。
+    // 阶段 2: norm -> 模型 dtype -> absmax；舍入后的值复用 shared，不能直接量化 FP32 结果。
     float absmax = 0.0f;
     if constexpr (kVectorized) {
         const int num_vec = k / kVec;
@@ -131,7 +126,7 @@ __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scala
         scale[m] = row_scale;
     }
 
-    // 阶段 3: 量化写回。除法只做一次，其余乘倒数，与 Triton 同口径。
+    // 阶段 3: 按公共 Policy 量化；通常乘倒数，倒数溢出时直接除法。
     const float inv_scale = 1.0f / row_scale;
     typename QuantPolicy::payload_t *q_row = q + static_cast<int64_t>(m) * stride_q;
     if constexpr (kVectorized) {
@@ -155,15 +150,14 @@ __global__ void rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scala
     }
 }
 
-// SiLU-and-Mul 融合 per-token 量化：一个 block 处理 [M, 2K] 的一行；y 以模型 dtype
-// 缓存进 shared memory——量化契约本就要求先舍回 dtype 再取 absmax，缓存不引入精度损失。
+// 一个 CTA = 一行 [gate|up]：SiLU(gate)*up -> 模型 dtype -> absmax -> FP8。
+// shared 缓存舍入后的 y，保持独立算子的量化边界。
 template <typename scalar_t, bool kVectorized, typename QuantPolicy>
 __global__ void silu_mul_quant_kernel(const scalar_t *__restrict__ x, typename QuantPolicy::payload_t *__restrict__ q,
                                       float *__restrict__ scale, int k, int64_t stride_x, int64_t stride_q) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     scalar_t *y_row = reinterpret_cast<scalar_t *>(smem_raw);
-    // k 为奇数时 y 占的字节数不是 4 的倍数，向上取整到 float 边界，否则 block_reduce
-    // 会对未对齐地址做 32 位访问。
+    // 奇数 K 的 y 尾部可能未对齐；scratch 向上取到 4 B 边界，供 float 归约访问。
     float *scratch =
         reinterpret_cast<float *>(smem_raw + ((static_cast<size_t>(k) * sizeof(scalar_t) + 3) & ~size_t(3)));
 
@@ -210,7 +204,7 @@ __global__ void silu_mul_quant_kernel(const scalar_t *__restrict__ x, typename Q
         scale[m] = row_scale;
     }
 
-    // 阶段 2: 量化。读回的 y 已是 dtype，直接乘倒数。
+    // 阶段 2: 量化已舍入的 y；Policy 处理倒数溢出。
     const float inv_scale = 1.0f / row_scale;
     typename QuantPolicy::payload_t *q_row = q + static_cast<int64_t>(m) * stride_q;
     if constexpr (kVectorized) {
@@ -234,10 +228,9 @@ __global__ void silu_mul_quant_kernel(const scalar_t *__restrict__ x, typename Q
     }
 }
 
-// Attention output * sigmoid(gate) 融合 per-token 量化：一个 CTA 负责一个 token 的
-// 所有 heads，共用一个 scale。线程线性遍历 [H,D]，以独立 token/head stride 读取 x 与
-// gate；sigmoid 与乘法各舍回 model dtype，等价于现有 eager 模型而非无限精度融合公式。
-// 量化尾段由 QuantPolicy 固定 FP8 口径，不改变线程映射与 shared memory 布局。
+// 一个 CTA = 一个 token 的全部 heads，共用一个 scale。
+//   sigmoid(gate) -> 模型 dtype -> x * gate -> 模型 dtype -> FP8
+// x/gate 各自保留 token/head stride；两处模型舍入不能省。
 template <typename scalar_t, typename QuantPolicy>
 __global__ void attention_gate_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
                                             typename QuantPolicy::payload_t *__restrict__ q, float *__restrict__ scale,

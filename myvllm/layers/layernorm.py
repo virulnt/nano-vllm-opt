@@ -8,15 +8,6 @@ from myvllm.layers.linear import (
 from myvllm.quant.scheme import ExecutionPlan
 
 
-def _rmsnorm_quantized_impl(plan: ExecutionPlan, backend: str):
-    """解析唯一的 CUDA producer，拒绝其他后端。"""
-    if backend != "cuda":
-        raise ValueError(f"未知 fused RMSNorm producer backend: {backend!r}")
-    from operators.quant.cuda import rmsnorm_quantized_fp8
-
-    return rmsnorm_quantized_fp8
-
-
 class RMSNorm(nn.Module):
     """支持 residual-add 融合与 W8A8 producer 融合的 RMSNorm。
 
@@ -32,9 +23,7 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(hidden_size))
-        # 与 LinearBase.execution_plan 同一模式：构造期捕获一次，不在 forward_quantized
-        # 里重读进程级模块状态——测试等调用方可能在构造完各层后把 set_quant_mode 重置回
-        # None，构造之后再调用 forward_quantized 时读实时全局状态会读到已重置的模式。
+        # 捕获构造时的配置，避免后续全局重置影响已有层。
         self.execution_plan = get_execution_plan()
         self.fp8_producer_backend = (
             get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
@@ -73,8 +62,7 @@ class RMSNorm(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             return self.rms_forward(x)
-        else:
-            return self.add_rms_forward(x, residual)
+        return self.add_rms_forward(x, residual)
 
     def forward_quantized(
         self,
@@ -82,11 +70,13 @@ class RMSNorm(nn.Module):
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """RMSNorm 直接产生 A8；有 residual 时同时返回更新后的 residual。"""
-        assert self.execution_plan in (
-            ExecutionPlan.W8A8_FP8,
-        ), (
+        assert self.execution_plan in (ExecutionPlan.W8A8_FP8,), (
             f"forward_quantized 只应在 producer fusion 启用时调用，构造期捕获的执行"
             f"方案 {self.execution_plan!r} 未注册融合量化核"
         )
         backend = self.fp8_producer_backend
-        return _rmsnorm_quantized_impl(self.execution_plan, backend)(x, self.weight, self.eps, residual)
+        if backend != "cuda":
+            raise ValueError(f"未知 fused RMSNorm producer backend: {backend!r}")
+        from operators.quant.cuda import rmsnorm_quantized_fp8
+
+        return rmsnorm_quantized_fp8(x, self.weight, self.eps, residual)

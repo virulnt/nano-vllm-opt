@@ -3,16 +3,13 @@
 #include <algorithm>
 #include <cstdint>
 
-// 为 FP8 warp store 提供 lane 局部定宽拷贝及 host 侧公共地址对齐查询。
-// lane l 搬运 [l*count, (l+1)*count)；所有行基址和 lane 步长须对齐到所选 1--16 B 宽度。
-// 拷贝逐字节等价；调用方必须在 count 非 2 次幂或对齐不足时拒绝 warp dispatch，helper 不作运行期降级。
+// FP8 warp store 的向量搬运：lane l 独占 [l*count,(l+1)*count)。
+// host 检查共同对齐 -> 选 16/8/4/2 B 拷贝，不改变内容。
+// count 须为 2 的幂；不满足长度或对齐条件时，调用方不能选择 warp 路径。
 
 namespace nano_kv_cache {
 
-/// \brief 由地址、stride 与长度的按位或求共同保证的最大访问宽度，取 1..16 的 2 的幂。
-///
-/// 调用方把所有会加进地址的量（基址、各维 stride 的字节数、每 lane 的字节数）或在
-/// 一起：结果的末尾零位数即所有可能地址的公共对齐位数。
+/// \brief 基址、stride 字节数与 lane 字节数按位或；末尾零位给出共同对齐，最多 16 B。
 inline int lane_vector_bytes(uintptr_t mask) {
     if ((mask & 15u) == 0u) return 16;
     if ((mask & 7u) == 0u) return 8;
@@ -21,22 +18,14 @@ inline int lane_vector_bytes(uintptr_t mask) {
     return 1;
 }
 
-/// \brief copy_lane_vector 在 count 个 T 元素上实际会用到的最宽访问，单位字节。
-///
-/// count 为 2 的幂时级联恰好整除，只会用到这一个宽度；因此调用方还须自行确认
-/// `count` 是 2 的幂，否则级联会降到更窄的宽度、需求与实际不再是同一个数。
+/// \brief count 为 2 的幂时，整段拷贝所需的对齐字节数，最多 16 B；调用方校验 count。
 inline int lane_vector_required_bytes(int count, int elem_bytes) {
     return std::min(16, count * elem_bytes);
 }
 
-/// \brief 把 src 起的 count 个 T 元素搬进 dst，按固定级联取最宽粒度。
-/// \param dst 目标首地址；与 src 至少一侧是 lane 局部数组（alignas(16)，不构成约束）。
-/// \param src 源首地址。
-/// \param count 本次搬运的元素数，调用方须保证是 2 的幂且 count * sizeof(T) >= 2（级联最窄
-///        一级是 2 字节，1 字节元素 count=1 时不会搬运任何数据），两侧地址都已对齐到
-///        lane_vector_required_bytes(count, sizeof(T))。
-///
-/// 按 16/8/4/2 字节依次搬运，改变访问宽度但不改变内容。
+/// \brief 按 16/8/4/2 B 级联拷贝 count 个 T，不改变内容。
+/// count 须为 2 的幂且总长至少 2 B（不支持单字节拷贝）。
+/// src/dst 均按 lane_vector_required_bytes 对齐；至少一侧是 alignas(16) 的 lane 局部数组。
 template <typename T>
 __device__ __forceinline__ void copy_lane_vector(T *dst, const T *src, int count) {
     constexpr int kPerU4 = 16 / static_cast<int>(sizeof(T));

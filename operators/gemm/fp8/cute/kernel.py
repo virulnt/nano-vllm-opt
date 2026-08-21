@@ -1,13 +1,11 @@
-"""CuTe DSL FP8 GEMM 的 Torch 入口、tile 分档与编译缓存。
+"""CuTe DSL FP8 GEMM：Torch 入口、分档与编译缓存，引擎默认 backend。
 
-引擎默认的 W8A8 FP8 GEMM backend（``Config.w8a8_fp8_gemm_backend='cute'``）。tile id 与自动分档移植自
-已删除的 CUTLASS 2.x backend 的 ``select_tile_*``，阈值来自它在 RTX 4070 SUPER / RTX PRO 6000 / RTX 5090
-上的冷 L2 测量；sm_89 只在 4096 < N <= 8192 的大 M 档偏离（见 ``_select_sm89``）。RTX 5090 上 Qwen3.5-9B
-的投影形状改用本实现实测的 (tile, split-K) 表 ``_RTX5090_PLAN``；其余 sm_120 形状与设备的分档未在本实现上实测。
-两份实现共用 tile 表与 split-K 入口约定：sm_120 一律走 sm120.py（TMA + warp 特化），其余设备走 sm80.py
-（cp.async 多级流水）。
+    E4M3 A/B + scale -> 选择 (tile, split-K) -> 缓存 / 编译 -> 当前 stream 发射
+                                                |
+                              sm_120: TMA；其余: cp.async
 
-依赖 nvidia-cutlass-dsl==4.6.1；只在非空 CUDA 调用时导入。
+通用阈值沿用原 CUTLASS 2.x 分档；RTX 5090 的 9B 投影使用实测表 _RTX5090_PLAN。
+其余设备与形状未全部实测。依赖 nvidia-cutlass-dsl==4.6.1，首次非空 CUDA 调用才导入。
 """
 
 from __future__ import annotations
@@ -20,12 +18,8 @@ import torch
 
 __all__ = ["TILE_IDS", "fp8_gemm", "select_tile", "warmup"]
 
-# (BM, BN, BK, stages, warps_m, warps_n)。CTA tile 与流水级数沿用 CUTLASS 同名档位，warp 排布不同：
-# - m16 / m32：CUTLASS 在 K 方向放 2 个 warp（CTA 内 sliced-K），这里的 MMA 排布不切 K，
-#   同样的 CTA tile 改在 M/N 方向摆 warp；
-# - vllm_*（128x128x64）：CUTLASS 用 4 个 warp（warp tile 64x64），这里用 8 个（64x32）。该档 smem
-#   占满一个 SM 只能驻留一个 CTA，4 个 warp 掩盖不了 ldmatrix 与地址计算的延迟（ncu 锁频对比见
-#   本地 data/cute-fp8-gemm/）；每线程寄存器也从约 235 降下来，ptxas 不再每个 k-tile 重算地址。
+# (BM, BN, BK, stages, warps_m, warps_n)。CTA tile 沿用 CUTLASS 同名档，warp 只沿 M/N 排布。
+# m16/m32 不做 CTA 内 sliced-K；128x128x64 档用 8 个 warp。
 _TILES: dict[str, tuple[int, int, int, int, int, int]] = {
     "m16": (16, 64, 128, 5, 1, 2),
     "m32": (32, 64, 128, 5, 2, 2),
@@ -39,8 +33,7 @@ _TILES: dict[str, tuple[int, int, int, int, int, int]] = {
     "m64n128": (64, 128, 128, 4, 2, 2),
     "m64n256": (64, 256, 64, 4, 2, 4),
     "m96n128": (96, 128, 128, 3, 2, 2),
-    # sm120（TMA）专用变体：CTA tile 与流水同名档，MMA warp 加倍。TMA 版的 MMA warp 只做 ldmatrix + mma，
-    # 4 个 warp 不足以掩盖其依赖延迟；只由 RTX 5090 分档表选用。
+    # sm120 TMA 专用：同 CTA tile、MMA warp 加倍，仅 RTX 5090 分档表选用。
     "m16w4": (16, 64, 128, 5, 1, 4),
     # N=1024、16 < M <= 24：缩短每个 split 的流水环，CTA / MMA 排布保持不变。
     "m16w4_p4": (16, 64, 128, 4, 1, 4),
@@ -49,8 +42,8 @@ _TILES: dict[str, tuple[int, int, int, int, int, int]] = {
     "m64n128w8": (64, 128, 128, 4, 2, 4),
     "m96n128w8": (96, 128, 128, 3, 2, 4),
     "widew8": (128, 64, 128, 3, 4, 2),
-    # sm120 decode 档：TMA 不受 cp.async 每线程搬运量约束，可用 BM=16 配 8 个 MMA warp、宽 BN 配少 warp；
-    # BK=64 的档把 smem 压到能放下更宽的 BN。sm80 的线程排布校验会拒绝其中一部分。
+    # sm120 decode 档：TMA 不受 cp.async 线程搬运量约束；BK=64 为宽 BN 留出 smem。
+    # 部分排布不满足 sm80 的线程约束。
     "m16n128": (16, 128, 128, 5, 1, 4),
     "m16n128w8": (16, 128, 128, 5, 1, 8),
     "m32n128": (32, 128, 128, 4, 2, 2),
@@ -68,11 +61,8 @@ _RASTER = {"vllm_n4k_streamk": 8}
 
 # 与 CUTLASS 分档同源的阈值，见文件头。
 _STREAMK_RASTER_MIN_M = 4096
-# 5090 分档表外（M > 2048）的 9B 投影按「wave 数 × BM·BN × 成本系数」选 tile。
-# - 不含 256x128（vllm_n8k）：sm120（TMA）实现跑它比 sm80 同 tile 慢 13–29×，MMA warp 加倍到 16 个（4x4 / 8x2、
-#   3 或 4 级流水）仍慢 3–4×，sm_120 自动分档不选它。
-# - widew8（128x64，8 个 MMA warp）系数由 M ∈ {2112..8192} 的配对扫描拟合：wave 尾部占比高的点它比 128x128
-#   更省（如 N=1024 的大 M），整 wave 的点 128x128 仍更优。
+# RTX 5090 表外大 M：按 wave 数 * BM * BN * 成本系数选 tile。
+# 候选排除 vllm_n8k。
 _RTX5090_WAVE_COST = (
     ("m32", 32, 64, 1.259),
     ("wide", 128, 64, 0.840),
@@ -80,12 +70,9 @@ _RTX5090_WAVE_COST = (
     ("widew8", 128, 64, 0.800),
 )
 
-# RTX 5090（170 SM）上 Qwen3.5-9B 投影的 sm120 分档：(N, K) -> [(max_m, tile, splits), ...]，M 落在第一个
-# max_m >= M 的档，覆盖 M <= 2048。断点是 sm120 候选逐测点扫描（与旧纯 sm80 表成对交替比较）的测点：M <= 128 全部形状，
-# 另加 N=64 的 M ∈ (432, 2016]；其余 M > 128 沿用此前的断点与 (tile, splits)，原 sm80 档换成同 CTA tile 的
-# MMA warp 加倍变体。N=1024 的 M <= 128 与 N=64 的 512 < M <= 1536 另经轮换输入的 CUDA graph 配对复测，
-# 合并相邻同配置档；版本仍统一由 _default_version 选择，不按测点混用实现。
-# M 超出表尾或形状不在表内时走 _select_rtx5090 的旧分档、不切 K。
+# RTX 5090 / 9B：(N,K) -> [(max_m,tile,splits), ...]，取首个 max_m >= M 的档。
+# 表覆盖 M<=2048；超出表尾或形状不匹配时走 _select_rtx5090，不切 K。
+# 版本统一由 _default_version 选择。
 _RTX5090_PLAN: dict[tuple[int, int], tuple[tuple[int, str, int], ...]] = {
     (64, 4096): ((48, "m16w4", 8), (56, "m16w4", 6), (88, "m16w4", 8), (96, "m16w4", 6), (160, "m16w4", 8), (208, "m16w4", 6), (256, "m16w4", 8), (416, "m16w4", 6), (432, "m16w4", 4), (448, "m16w4", 6), (512, "m32w8", 8), (1344, "m32w8", 4), (1536, "m32w8", 2), (1800, "m64n64w8", 4), (2016, "m64n64", 4), (2048, "m64n64w8", 2)),
     (1024, 4096): ((12, "m16w4", 6), (16, "m16w4", 4), (24, "m16w4_p4", 6), (32, "m16w4", 4), (48, "m16w4", 2), (64, "m32w8", 4), (160, "m32w8", 2), (320, "m64n64w8", 2), (640, "m64n64w8", 1), (672, "m32w8", 1), (864, "m96n128w8", 2), (1344, "m64n128w8", 1), (2016, "m96n128w8", 1), (2048, "vllm_big", 1)),
@@ -109,11 +96,7 @@ _VERSIONS = ("sm80", "sm120")
 
 
 def _default_version(index: int) -> str:
-    """默认入口的实现：sm_120 走 sm120（TMA），其余走 sm80（cp.async）。
-
-    fp8_gemm（引擎入口）与 warmup 都经这里选版本：编译缓存按版本隔离，预热别的版本等于没预热，
-    首次 prefill 会在请求路径上现编译。
-    """
+    """sm_120 选 TMA，其余选 cp.async；执行与 warmup 必须选同一版本，缓存不能跨版本复用。"""
     return "sm120" if _device_info(index)[0][0] == 12 else "sm80"
 
 # split-K 计数器：每设备一份、初始为零，kernel 内最后到达的 CTA 自行复位。同一设备上不能有两个
@@ -123,8 +106,7 @@ _COUNTERS: dict[int, torch.Tensor] = {}
 
 
 def _select_sm89(m: int, n: int, k: int) -> str:
-    # 与 CUTLASS 分档的唯一差异：4096 < N <= 8192 的大 M 不用 256x128（vllm_n8k），改用 128x128 的 2x4 warp
-    # 排布（vllm_big）；冷 L2 对照见本地 data/cute-fp8-gemm-sm89-1106/。
+    # sm_89 的大 M、4096<N<=8192 改用 vllm_big，不沿用 CUTLASS 的 vllm_n8k。
     if m <= 64:
         return "m32"
     if m <= 512:
@@ -135,8 +117,7 @@ def _select_sm89(m: int, n: int, k: int) -> str:
 
 
 def _select_sm120_large(m: int, n: int, k: int) -> str:
-    # sm_120 大 M 分档照搬 CUTLASS 的 select_tile_sm120（其大 M 段沿用 sm_89 的 CUTLASS 阈值），未在 sm_120 实测；
-    # 唯一差异：4096 < N <= 8192 不用 256x128（vllm_n8k），原因见 _RTX5090_WAVE_COST。
+    # 沿用 CUTLASS 的 sm120 大 M 阈值，但排除 vllm_n8k；此通用分档未在 sm_120 实测。
     if n <= 4096:
         return "vllm_n4k_streamk" if (k >= 8192 and m > _STREAMK_RASTER_MIN_M) else "vllm_n4k"
     return "vllm_big"
@@ -188,7 +169,7 @@ def _device_info(index: int) -> tuple[tuple[int, int], str, int]:
 
 def select_tile(m: int, n: int, k: int, device: torch.device | int | None = None) -> str:
     """返回 ``(M, N, K)`` 在指定设备上自动分档选中的 tile id。"""
-    index = torch.cuda.current_device() if device is None else torch.device("cuda", device).index
+    index = device.index if isinstance(device, torch.device) else device
     return _select_tile(m, n, k, index if index is not None else torch.cuda.current_device())
 
 
@@ -256,8 +237,7 @@ def _compile(tile: str, out_dtype: torch.dtype, even: bool, version: str, splits
     ]
     ptrs += [make_ptr(cutlass.Float32, 16, gmem, assumed_align=16), make_ptr(cutlass.Int32, 16, gmem, assumed_align=4)]
     ints = [cutlass.Int32(128)] * 5 + [cutlass.Int32(1)] * 2
-    # TVM-FFI 调用约定：运行时指针、整数与 stream 都以 Python int 传入，省掉逐参数构造 DSL 对象，
-    # 单次 host 提交开销与 C++ extension 同量级。
+    # TVM-FFI 用 Python int 传指针、整数和 stream，避免逐参数构造 DSL 对象。
     return cute.compile(gemm, *ptrs, *ints, _cu_stream(0), options="--enable-tvm-ffi")
 
 
