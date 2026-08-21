@@ -11,6 +11,9 @@ class SequenceStatus(Enum):
 
     WAITING = auto()
     RUNNING = auto()
+    SWAPPING_OUT = auto()
+    SWAPPED = auto()
+    RESTORING = auto()
     FINISHED = auto()
 
 
@@ -40,6 +43,8 @@ class Sequence:
             sampling_params = SamplingParams()
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
+        self.swap_generation = 0
+        self.swap_num_blocks = 0
         # 这条外部请求的逻辑访问时刻，构造后不可变。它不表示 engine 内部的重试、
         # 抢占或恢复时刻：若在 preempt 里刷新，系统越忙 → 抢占越多 → 块看起来越
         # 「新」→ 越不易被淘汰，等于把 scheduler pressure 混进 cache reuse 模型。
@@ -111,6 +116,14 @@ class Sequence:
     def block(self, i):
         assert 0 <= i < self.num_blocks
         return self.token_ids[i * self.block_size : (i + 1) * self.block_size]
+
+    def begin_hybrid_swap(self) -> int:
+        """冻结 source block count 并创建防陈旧 completion 的 generation。"""
+        if not self.block_table:
+            raise RuntimeError("hybrid swap 需要非空 source block table")
+        self.swap_num_blocks = len(self.block_table)
+        self.swap_generation += 1
+        return self.swap_generation
 
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)
@@ -197,6 +210,7 @@ class Sequence:
         # num_evicted_tokens 随行：worker 侧槽位与解码上下文长度由保留长度推导。
         tokens = self.token_ids if self.is_prefill else self.token_ids[self.num_cached_tokens :]
         return (
+            self.seq_id,
             self.is_prefill,
             self.num_tokens,
             self.num_prompt_tokens,
@@ -209,6 +223,7 @@ class Sequence:
 
     def __setstate__(self, state):
         (
+            self.seq_id,
             self.is_prefill,
             self.num_tokens,
             self.num_prompt_tokens,

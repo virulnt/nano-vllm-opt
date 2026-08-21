@@ -54,6 +54,11 @@ def set_quant_mode(mode: str | None):
     _QUANT_MODE = mode
 
 
+def get_quant_mode() -> str | None:
+    """返回当前进程中后续 Linear 使用的量化模式。"""
+    return _QUANT_MODE
+
+
 def get_execution_plan() -> ExecutionPlan | None:
     """当前进程级量化模式对应的执行方案。
 
@@ -140,6 +145,8 @@ class LinearBase(nn.Module):
         output_size: int,
         bias: bool = False,
         tp_dim: int | None = None,
+        *,
+        quantize: bool = True,
     ):
         super().__init__()
         self.tp_dim = tp_dim
@@ -147,7 +154,7 @@ class LinearBase(nn.Module):
         self.tp_size = dist.get_world_size()
         # 预量化输入不再携带原始 FP 激活，输出 dtype 必须在模型构造期固定。
         self.output_dtype = torch.get_default_dtype()
-        self.quant_mode = _QUANT_MODE if self.quantizable else None
+        self.quant_mode = _QUANT_MODE if self.quantizable and quantize else None
         # int8 是加载 FP 权重后在线量化的对照路径；w8a8_int8/w8a8_fp8 是正式离线
         # 产物直载路径，两者共享同一张 quant_mode -> ExecutionPlan 表（见模块顶部）。
         self.execution_plan = _EXECUTION_PLAN_BY_QUANT_MODE.get(self.quant_mode)
@@ -287,9 +294,11 @@ class ColumnParallelLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        *,
+        quantize: bool = True,
     ):
         tp_size = dist.get_world_size()
-        super().__init__(input_size, divide(output_size, tp_size), bias, 0)
+        super().__init__(input_size, divide(output_size, tp_size), bias, 0, quantize=quantize)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         if self.quantized and param is self.weight_scale:
@@ -333,9 +342,11 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         input_size: int,
         output_sizes: list[int],
         bias: bool = False,
+        *,
+        quantize: bool = True,
     ):
         self.output_sizes = output_sizes
-        super().__init__(input_size, sum(output_sizes), bias)
+        super().__init__(input_size, sum(output_sizes), bias, quantize=quantize)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int):
         if self.w4a16:
@@ -372,6 +383,8 @@ class QKVParallelLinear(ColumnParallelLinear):
         total_num_heads: int,
         total_num_kv_heads: int | None = None,
         bias: bool = False,
+        *,
+        quantize: bool = True,
     ):
         tp_size = dist.get_world_size()
         total_num_kv_heads = total_num_kv_heads or total_num_heads
@@ -379,7 +392,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         self.num_heads = divide(total_num_heads, tp_size)
         self.num_kv_heads = divide(total_num_kv_heads, tp_size)
         output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
-        super().__init__(hidden_size, output_size, bias)
+        super().__init__(hidden_size, output_size, bias, quantize=quantize)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str):
         assert loaded_shard_id in ["q", "k", "v"]
@@ -422,9 +435,11 @@ class RowParallelLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        *,
+        quantize: bool = True,
     ):
         tp_size = dist.get_world_size()
-        super().__init__(divide(input_size, tp_size), output_size, bias, 1)
+        super().__init__(divide(input_size, tp_size), output_size, bias, 1, quantize=quantize)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         if self.quantized and param is self.weight_scale:

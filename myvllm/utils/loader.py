@@ -96,13 +96,22 @@ def load_model(
     """
     root = Path(path)
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
+    weight_name_mapper = getattr(model, "map_checkpoint_weight_name", lambda name: name)
     if metadata is None:
         files = tuple(Path(file) for file in sorted(glob(os.path.join(path, "*.safetensors"))))
         expected_names: tuple[str, ...] = ()
     else:
         files, expected_names = _strict_files_and_names(root, metadata)
         model_expected = _expand_model_source_names(model, metadata.ignore)
-        missing_model_tensors = sorted(model_expected - set(expected_names))
+        mapped_checkpoint_names: set[str] = set()
+        for source_name in expected_names:
+            mapped = weight_name_mapper(source_name)
+            if mapped is None or mapped.endswith(".weight_shape"):
+                continue
+            if mapped.endswith(".weight_packed"):
+                mapped = mapped[: -len(".weight_packed")] + ".weight"
+            mapped_checkpoint_names.add(mapped)
+        missing_model_tensors = sorted(model_expected - mapped_checkpoint_names)
         if missing_model_tensors:
             raise ValueError(f"checkpoint 缺少模型期望张量: {missing_model_tensors[:4]}")
 
@@ -123,18 +132,30 @@ def load_model(
                 if weight_name.endswith(".weight_shape"):
                     skipped_names.append(weight_name)
                     continue
+                mapped_name = weight_name_mapper(weight_name)
+                if mapped_name is None:
+                    skipped_names.append(weight_name)
+                    continue
                 loaded_weight = f.get_tensor(weight_name)
                 source_base = None
                 if weight_name.endswith(".weight_packed"):
                     source_base = weight_name[: -len(".weight_packed")]
                     if source_base not in weight_shapes:
                         raise ValueError(f"{weight_name} 缺少配套 weight_shape")
-                    param_target = source_base + ".weight"
+                    mapped_base = weight_name_mapper(source_base)
+                    if mapped_base is None:
+                        skipped_names.append(weight_name)
+                        continue
+                    param_target = mapped_base + ".weight"
                 elif weight_name.endswith(".weight_scale"):
                     source_base = weight_name[: -len(".weight_scale")]
-                    param_target = source_base + ".weight_scale"
+                    mapped_base = weight_name_mapper(source_base)
+                    if mapped_base is None:
+                        skipped_names.append(weight_name)
+                        continue
+                    param_target = mapped_base + ".weight_scale"
                 else:
-                    param_target = weight_name
+                    param_target = mapped_name
                 for k in packed_modules_mapping:
                     if k in param_target.split("."):
                         v, shard_id = packed_modules_mapping[k]
@@ -171,13 +192,16 @@ def load_model(
     loaded_tuple = tuple(sorted(loaded_names))
     skipped_tuple = tuple(sorted(skipped_names))
     unexpected_tuple = tuple(sorted(unexpected_names))
-    if metadata is not None and (loaded_tuple != expected_names or skipped_tuple or unexpected_tuple):
-        missing = sorted(set(expected_names) - set(loaded_tuple))
-        raise ValueError(
-            "权重加载集合不完整："
-            f"missing={missing[:4]}, skipped={list(skipped_tuple[:4])}, "
-            f"unexpected={list(unexpected_tuple[:4])}"
-        )
+    if metadata is not None:
+        covered = set(loaded_tuple) | set(skipped_tuple)
+        missing = sorted(set(expected_names) - covered)
+        extra = sorted(covered - set(expected_names))
+        if missing or extra or unexpected_tuple:
+            raise ValueError(
+                "权重加载集合不完整："
+                f"missing={missing[:4]}, extra={extra[:4]}, "
+                f"unexpected={list(unexpected_tuple[:4])}"
+            )
     return LoadReport(
         expected=expected_names,
         loaded=loaded_tuple,

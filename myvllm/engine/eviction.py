@@ -22,6 +22,15 @@ class EvictionStats:
     recomputed_prefill_tokens: int = 0
     preemptions_avoided: int = 0
     max_kv_utilization: float = 0.0
+    swap_preemptions: int = 0
+    swap_out_bytes: int = 0
+    swap_out_pending_ms: float = 0.0
+    swap_in_bytes: int = 0
+    swap_restore_ready_ms: float = 0.0
+    swap_event_wait_ms: float = 0.0
+    swap_overflow_recompute: int = 0
+    swapped_requests_peak: int = 0
+    swap_failures: int = 0
 
 
 class PagedEvictionRunner:

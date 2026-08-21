@@ -7,6 +7,12 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from myvllm.quant.artifact import (
+    ARTIFACT_MANIFEST_FILENAME,
+    ArtifactManifest,
+    build_artifact_files,
+    dump_canonical_json,
+)
 from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.scheme import ExecutionPlan
 
@@ -305,6 +311,16 @@ def _minimal_fp8_artifact(root: Path) -> Path:
         tensors[f"{prefix}.weight"] = torch.full(shape, float(index), dtype=torch.bfloat16).to(torch.float8_e4m3fn)
         tensors[f"{prefix}.weight_scale"] = torch.full((shape[0], 1), index / 10, dtype=torch.bfloat16)
     save_file(tensors, root / "model.safetensors")
+    manifest = ArtifactManifest(
+        model_version="Qwen-test@revision",
+        quant_version="compressed-tensors-test",
+        kernel_version="nano-vllm-opt-test",
+        source_model="Qwen-test",
+        source_revision="revision",
+        created_at="2026-09-08T00:00:00+00:00",
+        files=build_artifact_files(root, ("config.json", "model.safetensors")),
+    )
+    dump_canonical_json(manifest.to_json(), root / ARTIFACT_MANIFEST_FILENAME)
     return root
 
 

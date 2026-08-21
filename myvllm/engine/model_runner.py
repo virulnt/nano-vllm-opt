@@ -8,6 +8,8 @@ import torch
 import torch.distributed as dist
 
 from myvllm.config import Config
+from myvllm.engine.hybrid_state import HybridStatePool, bind_hybrid_state_to_modules, hybrid_state_bytes
+from myvllm.engine.hybrid_swap import HybridSwapManager
 from myvllm.engine.kv_backend import (
     build_kv_backend,
     set_kv_backend,
@@ -32,6 +34,7 @@ from myvllm.layers.sampler import Sampler
 from myvllm.models.eagle3 import load_eagle3_checkpoint
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.models.qwen3 import Qwen3ForCausalLM, set_decode_qkv_preprocess_backend
+from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 from myvllm.utils.context import PrefillGroup, get_context, reset_context, set_context
 from myvllm.utils.loader import load_model
@@ -39,6 +42,7 @@ from myvllm.utils.loader import load_model
 # 按 hf_config.architectures 选择模型实现。新增模型只需在此注册。
 MODEL_REGISTRY = {
     "Qwen3ForCausalLM": Qwen3ForCausalLM,
+    "Qwen3_5ForCausalLM": Qwen3_5ForCausalLM,
     "LlamaForCausalLM": LlamaForCausalLM,
 }
 
@@ -135,8 +139,10 @@ class ModelRunner:
                 eagle3_model, config.num_speculative_tokens, config.eagle3_draft_kv_max_tokens
             )
         self.sampler = Sampler()
-        # 驱逐分数张量在 allocate_kv_cache 才存在；warmup 序列无 block_table 不触碰。
+        # KV/GDN state 在 allocate_kv_cache 才存在；warmup 不持久化 cache。
         self.kv_score_sum = None
+        self.hybrid_state_pool = None
+        self.hybrid_swap_manager = None
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -266,6 +272,25 @@ class ModelRunner:
     def allocate_kv_cache(self):
         config = self.config
         hf_config = config.hf_config
+        if "linear_attention" in (getattr(hf_config, "layer_types", None) or []):
+            required = hybrid_state_bytes(hf_config, config.max_num_seqs, self.world_size)
+            free, total = torch.cuda.mem_get_info()
+            peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
+            current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+            available = int(total * config.gpu_memory_utilization) - (total - free) - max(0, peak - current)
+            if required >= available:
+                raise MemoryError(
+                    f"GDN state pool 需要 {required / 2**20:.1f} MiB，但当前 cache budget 仅剩 "
+                    f"{max(0, available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs}"
+                )
+            self.hybrid_state_pool = HybridStatePool(
+                hf_config,
+                config.max_num_seqs,
+                torch.device("cuda", self.rank),
+                self.world_size,
+            )
+            bind_hybrid_state_to_modules(self.model, self.hybrid_state_pool)
+
         free, total = torch.cuda.mem_get_info()
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
@@ -294,7 +319,19 @@ class ModelRunner:
         self.kv_cache = payload
         self.kv_scale_cache = scale_cache
         self.kv_score_sum = score_sum
-        bind_kv_cache_to_modules(self.model, payload, scale_cache, score_sum)
+        bound_layers = bind_kv_cache_to_modules(self.model, payload, scale_cache, score_sum)
+        if bound_layers != payload.shape[1]:
+            raise RuntimeError(f"KV cache 绑定层数应为 {payload.shape[1]}，实际 {bound_layers}")
+        if config.preemption_recovery == "hybrid_swap":
+            if self.hybrid_state_pool is None:
+                raise RuntimeError("hybrid_swap 需要 Qwen3.5 GDN state pool")
+            self.hybrid_swap_manager = HybridSwapManager(
+                payload,
+                scale_cache,
+                self.hybrid_state_pool,
+                config.hybrid_swap_max_checkpoints,
+                (config.max_model_len + self.block_size - 1) // self.block_size,
+            )
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -410,6 +447,12 @@ class ModelRunner:
                 run_start = run_end
             prefill_groups = tuple(groups)
 
+        hybrid_state_pool = getattr(self, "hybrid_state_pool", None)
+        state_slots = (
+            hybrid_state_pool.slots_for([seq.seq_id for seq in seqs])
+            if hybrid_state_pool is not None
+            else None
+        )
         set_context(
             True,
             cu_seqlens_q,
@@ -420,6 +463,8 @@ class ModelRunner:
             None,
             block_tables,
             prefill_groups=prefill_groups,
+            query_lengths=tuple(query_lengths),
+            state_slots=state_slots,
         )
         return input_ids, positions
 
@@ -444,12 +489,23 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
+        cu_seqlens_q = torch.arange(len(seqs) + 1, dtype=torch.int32, device=input_ids.device)
+        hybrid_state_pool = getattr(self, "hybrid_state_pool", None)
+        state_slots = (
+            hybrid_state_pool.slots_for([seq.seq_id for seq in seqs])
+            if hybrid_state_pool is not None
+            else None
+        )
         set_context(
             False,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=1,
             max_seqlen_k=max_seqlen_k,
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            query_lengths=(1,) * len(seqs),
+            state_slots=state_slots,
         )
         return input_ids, positions
 
@@ -508,6 +564,10 @@ class ModelRunner:
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, : context.block_tables.size(1)] = context.block_tables
+            if "state_slots" in graph_vars:
+                if context.state_slots is None or context.state_slots.numel() != bs:
+                    raise RuntimeError("CUDA graph GDN decode 需要与 batch 一一对应的 state_slots")
+                graph_vars["state_slots"][:bs] = context.state_slots
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
@@ -646,10 +706,59 @@ class ModelRunner:
         finally:
             reset_context()
 
-    def release_speculative_states(self, seq_ids: list[int]) -> None:
-        """同一步释放 finish 序列的 EAGLE 持久状态；ngram 模式为空操作。"""
+    def start_hybrid_swap_out(self, seq_id: int, generation: int, block_ids: list[int]) -> dict[str, int]:
+        """由 scheduler 安全点发起 D2H；source KV/GDN 仍保持被请求拥有。"""
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        self.hybrid_swap_manager.start_swap_out(seq_id, generation, block_ids)
+        return self.hybrid_swap_manager.checkpoint_bytes(seq_id, generation)
+
+    def poll_hybrid_swap_out(self, seq_id: int, generation: int) -> bool:
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        return self.hybrid_swap_manager.poll_swap_out(seq_id, generation)
+
+    def release_hybrid_swap_source(self, seq_id: int, generation: int) -> None:
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        self.hybrid_swap_manager.release_source(seq_id, generation)
+
+    def start_hybrid_restore(self, seq_id: int, generation: int, block_ids: list[int]) -> None:
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        self.hybrid_swap_manager.start_restore(seq_id, generation, block_ids)
+
+    def poll_hybrid_restore(self, seq_id: int, generation: int) -> bool:
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        return self.hybrid_swap_manager.poll_restore(seq_id, generation)
+
+    def finish_hybrid_restore(self, seq_id: int, generation: int) -> None:
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        self.hybrid_swap_manager.wait_for_restore(seq_id, generation)
+        self.hybrid_swap_manager.complete_restore(seq_id, generation)
+
+    def discard_hybrid_checkpoint(self, seq_id: int, generation: int) -> None:
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        self.hybrid_swap_manager.discard_after_completion(seq_id, generation)
+
+    def discard_failed_hybrid_checkpoint(self, seq_id: int, generation: int) -> None:
+        if self.hybrid_swap_manager is None:
+            raise RuntimeError("hybrid swap manager 未初始化")
+        self.hybrid_swap_manager.discard_failed_after_completion(seq_id, generation)
+
+    def release_sequence_states(self, seq_ids: list[int]) -> None:
+        """释放 finish/abort/preempt 序列拥有的 draft 与 GDN persistent state。"""
         if self.eagle3_proposer is not None:
             self.eagle3_proposer.release(seq_ids)
+        if self.hybrid_state_pool is not None:
+            self.hybrid_state_pool.release(seq_ids)
+
+    def release_speculative_states(self, seq_ids: list[int]) -> None:
+        """兼容旧调用名；新路径统一释放请求拥有的全部模型侧 state。"""
+        self.release_sequence_states(seq_ids)
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -665,6 +774,10 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
+        # Hybrid 模型的 GDN state 按 sequence slot 读写。图内必须持有稳定地址的 slot
+        # 张量，replay 前再把本轮真实 slot 拷入；直接捕获 prepare_decode 产生的临时
+        # state_slots 会把首次请求的槽位永久固化到图中。
+        state_slots = torch.arange(max_bs, dtype=torch.int64, device=input_ids.device) if self.hybrid_state_pool else None
         self.graph_bs = sorted({bs for bs in [1, 2, 4, 8] if bs <= max_bs} | set(range(16, max_bs + 1, 16)) | {max_bs})
         self.graphs = {}
         self.graph_pool = None
@@ -673,9 +786,12 @@ class ModelRunner:
             graph = torch.cuda.CUDAGraph()
             set_context(
                 False,
+                cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=input_ids.device),
                 slot_mapping=slot_mapping[:bs],
                 context_lens=context_lens[:bs],
                 block_tables=block_tables[:bs],
+                query_lengths=(1,) * bs,
+                state_slots=state_slots[:bs] if state_slots is not None else None,
             )
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # warmup
             with torch.cuda.graph(graph, self.graph_pool):
@@ -693,12 +809,13 @@ class ModelRunner:
             context_lens=context_lens,
             block_tables=block_tables,
             outputs=outputs,
+            **({"state_slots": state_slots} if state_slots is not None else {}),
         )
         self.cudagraph_signature = self._current_cudagraph_signature()
 
     def _current_cudagraph_signature(
         self,
-    ) -> tuple[str, str, str, str, str, str, str]:
+    ) -> tuple[str, str, str, str, str, str, str, str]:
         """graph 绑定 artifact、KV/preprocess/GEMM/量化 backend 与 kernel 版本。
 
         全部 backend 选择都必须入签名：它们在图里捕获的是不同 kernel，切后端后复用
@@ -711,6 +828,7 @@ class ModelRunner:
             getattr(self.config, "w8a8_int8_gemm_backend", "triton"),
             getattr(self.config, "w8a8_int8_producer_backend", "triton"),
             getattr(self.config, "w8a8_fp8_producer_backend", "triton"),
+            getattr(self.config, "w8a8_fp8_gemm_backend", "auto_probe"),
             "qwen3-decode-qkv-preprocess-v1",
         )
 

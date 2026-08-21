@@ -10,7 +10,13 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
-from myvllm.quant.artifact import QuantArtifactError
+from myvllm.quant.artifact import (
+    ARTIFACT_MANIFEST_FILENAME,
+    ArtifactManifest,
+    QuantArtifactError,
+    build_artifact_files,
+    dump_canonical_json,
+)
 from myvllm.quant.compressed_tensors import inspect_quant_artifact
 from myvllm.utils.loader import load_model
 
@@ -92,6 +98,16 @@ def _write_artifact(
     root.mkdir()
     (root / "config.json").write_text(json.dumps(config or _model_config()), encoding="utf-8")
     save_file(tensors or _artifact_tensors(), root / "model.safetensors")
+    manifest = ArtifactManifest(
+        model_version="Qwen-test@revision",
+        quant_version="compressed-tensors-test",
+        kernel_version="nano-vllm-opt-test",
+        source_model="Qwen-test",
+        source_revision="revision",
+        created_at="2026-09-08T00:00:00+00:00",
+        files=build_artifact_files(root, ("config.json", "model.safetensors")),
+    )
+    dump_canonical_json(manifest.to_json(), root / ARTIFACT_MANIFEST_FILENAME)
     return root
 
 

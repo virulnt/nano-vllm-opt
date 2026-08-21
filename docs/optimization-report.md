@@ -53,6 +53,14 @@ KV 写入时累计 V/K page score；仅在 CRITICAL 下的 allocation failure，
 table、payload 与 scale 的生命周期一致。它不是每序列固定预算或常规压缩机制；当前质量与性能证据
 边界见 §5.2–§5.3。
 
+### 2.4 Qwen3.5 混合状态抢占恢复
+
+Qwen3.5 是 hybrid 模型（8 层 full-attention + 24 层 Gated DeltaNet），被抢占的请求需要同时
+保住分页 KV 与 GDN 的 conv/recurrent state。`preemption_recovery="hybrid_swap"` 把两者作为
+同一个 generation、同一个 token boundary 的 checkpoint 异步换出到 pinned host memory，恢复
+时两个分量的 H2D completion 都到达后才重新可调度。它是 Level 2 抢占的另一条恢复路径，与
+§2.3 的 active eviction 不是同一条线；实测与边界见 §7。
+
 ## 3. Serving 测量协议（待重测）
 
 旧的 closed-loop 并发阶梯与有限请求 goodput 结果已随指标协议删除。本节不保留旧表、旧数字或由它们推导的端到端结论；历史证据由版本控制与实施计划保存，不能换名写入新 schema。
@@ -760,9 +768,216 @@ prefill 与延迟均按各自轮内配对报告范围，不把它们伪装成完
 - 性能表固定关 PagedEviction 与投机解码，组合路径只有正确性用例，没有组合性能数据；
 - CPU 矩阵的 workload 是合成 trace，不代表真实在线到达分布；复用的时间尺度是人为设定的。
 
-## 7. 质量与正确性
+## 7. Qwen3.5 混合状态抢占恢复
 
-### 7.1 日常 PPL 质量门禁
+Qwen3.5 是 hybrid 模型：8 层 full-attention 持有分页 KV，24 层 Gated DeltaNet 持有
+per-sequence 的 conv 与 FP32 recurrent state。请求被抢占时只处理其中一半是不成立的，
+因此这条线把**完整可执行状态**作为一个 checkpoint 搬运：
+
+```text
+RequestExecutionState = AttentionPagedKV + GDNConvState + GDNRecurrentState
+ResumeReady           = KVReady AND GDNReady
+```
+
+本节只描述 Qwen3.5 的三级链路。它的 Level 3 是 hybrid-state swap，**不是** §5 的 active KV
+eviction——Qwen3.5 的 capability matrix 显式拒绝 active eviction，两者不共享 victim 选择，
+数字也不可互相引用。
+
+### 7.1 生产契约
+
+`Config` 是执行路径的事实源，本轮新增三个字段并在 `__post_init__` 校验：
+
+| 字段 | 取值 | 语义 |
+|---|---|---|
+| `preemption_recovery` | `"recompute"`（默认）/ `"hybrid_swap"` | Level 2 抢占后的恢复方式 |
+| `hybrid_swap_max_checkpoints` | 正整数 | 同时在飞的 checkpoint 上限，决定 pinned host / GPU staging 的静态上界 |
+| `hybrid_swap_overflow` | `"recompute"` / `"reject"` | checkpoint 资源耗尽时的显式出口，没有 silent fallback |
+
+`hybrid_swap` 仅在 `Qwen3_5ForCausalLM` text-only + `enforce_eager=True` + `tensor_parallel_size=1`
++ `enable_prefix_cache=False` 下可选，其它模型直接在配置期报错。必须成立的所有权契约：
+
+- 一个 checkpoint 绑定唯一 `(seq_id, generation)`；旧 generation 的 event 或 completion
+  不能改变重新使用同一 `seq_id` 的请求；
+- KV payload、量化 KV 的 scale 页、GDN conv、FP32 recurrent 属于同一个 token boundary，
+  不单独发布也不单独恢复；
+- `SWAPPING_OUT` 期间 source KV block 与 GDN slot 仍归该请求所有，D2H completion 之后才
+  一起释放；restore 先租用新的物理页与新 slot，H2D completion 之前它们既不可执行也不可被
+  别的请求夺走；
+- 搬的是 raw stored bytes：BF16/FP8/INT8 payload 与对应 FP32 scale 原样往返，swap 不引入
+  任何量化、反量化或数值近似；
+- copy stream 与 compute stream 之间用 CUDA event 串联，正常路径不做 `torch.cuda.synchronize()`；
+  transfer 失败先让已排队的 copy 汇入同一个 event 再回收资源，连 stream 同步都无法确认停止时
+  隔离 scheduler 并把相关 storage 留到 engine teardown。
+
+### 7.2 指标定义
+
+`recomputed_prefill_tokens` 只统计 recompute 路径，与 swap 计数严格分开。swap 侧的字段为
+`swap_preemptions`、`swap_out_bytes`、`swapped_requests_peak`、`swap_overflow_recompute`、
+`swap_failures`。benchmark 另外记录三个时间量，含义不同、不可互相替代：
+
+- **resume ready**——从抢占发生到该请求重新处于 `RUNNING` 且缓存回到 checkpoint 边界的
+  墙钟时间。`prefill_mid` 边界的这个量包含未缓存 prompt 后缀的正常 prefill，四档都要付；
+  只有 `decode_mid` 边界才是纯恢复代价的对比；
+- **blocking wait**——同步档里 checkpoint + restore 全程占用关键路径的时间，等于
+  D2H + 资源交接 + H2D + scatter 的实测成本；
+- **trace wall**——整条 trace 的完成时间，即恢复策略对端到端的净影响。
+
+### 7.3 固定 trace 与四档对照
+
+四档跑的是**同一条 trace**：两条请求同时到达，prompt token ids 由固定 seed 生成并记入
+manifest 指纹；两个抢占边界按逻辑 token 状态定义，而不是 step 序号——
+
+1. `prefill_mid`：请求 1 缓存了首个 prefill chunk、尚未 prefill 完时抢占；
+2. `decode_mid`：请求 0 产出第 `max_tokens/2` 个 token 后抢占。
+
+只有按语义边界定义，B 的重新 prefill 步数与 C/D 的恢复步数不同才不会让 trace 失配。两个边界
+必须错开：同时把两条请求都移出可执行集合会让异步档无计算可重叠，测到的就只是空转轮询。
+
+| 档 | 配置 | 含义 |
+|---|---|---|
+| A no-preempt | `recompute`，不触发事件 | 无抢占上界 |
+| B recompute | `recompute` | 既有 destructive preempt → 重新 prefill |
+| C sync-swap | `hybrid_swap`，harness 阻塞到恢复完成 | 只作 transfer-path 对照 |
+| D async-swap | `hybrid_swap`，只在 scheduler 边界轮询 | 候选实现 |
+
+`preemption_recovery` 是构建期配置，A/B 与 C/D 各建一次引擎；组内两档只差 harness 是否阻塞。
+每一档在测量前先把整条 trace 空跑一遍：chunked prefill 的分块 M 与恢复后未缓存后缀的 M 都
+不等于 prompt 长度，W8A8 的 int8 GEMM 每遇到新 M 要跑约两秒自动调优，不预热会整段落进某一次
+抢占恢复里。
+
+复现入口与原始数据：
+
+```bash
+uv run python -m tests.benchmarks.hybrid_swap_bench \
+  --contexts 1024,4096,8192 --kv fp16 --weights bf16 --arms A,B,C,D \
+  --json data/hybrid_swap/context-sweep.json
+
+uv run python -m tests.benchmarks.hybrid_swap_bench \
+  --contexts 1024 --kv fp16,fp8_per_token_head \
+  --weights bf16,int8_w8a8,fp8_w8a8 --arms A,B,C,D \
+  --json data/hybrid_swap/supported-matrix.json
+```
+
+结果与 manifest 在本地 `data/hybrid_swap/`（按 `.gitignore` 不入库）；`--render-json` 可以
+在不跑引擎的情况下重新渲染本节的全部表格。
+
+### 7.4 context 扫描实测（BF16 权重 + BF16 KV）
+
+环境：RTX 4070 SUPER 12 GB、driver 610.57.04、torch 2.10.0+cu128、Triton 3.6.0、CUDA 12.8，
+`Qwen/Qwen3.5-4B` BF16，`enforce_eager=True`、`tensor_parallel_size=1`、`enable_prefix_cache=False`、
+`max_num_seqs=2`、`kvcache_block_size=256`、`hybrid_swap_max_checkpoints=2`、
+`hybrid_swap_overflow="reject"`、每条请求 32 个 greedy token。
+
+**整条 trace 的完成时间（ms）**
+
+| 档 | 1024 | 4096 | 8192 |
+|---|--:|--:|--:|
+| A no-preempt | 1227.7 | 2199.9 | 3768.7 |
+| B recompute | 1433.9 | 3166.7 | 5859.7 |
+| C sync-swap | 1306.5 | 2295.1 | 3886.3 |
+| D async-swap | 1296.6 | 2335.9 | 3908.7 |
+
+两次抢占让 recompute 在 8K 上把整条 trace 拉长到无抢占上界的 1.56×，两档 swap 都在 1.04×
+以内。
+
+**decode 中段抢占的恢复耗时（ms，恢复到同一逻辑边界）**
+
+| 档 | 1024 | 4096 | 8192 |
+|---|--:|--:|--:|
+| B recompute | 203.7 | 705.5 | 1484.4 |
+| C sync-swap | 36.0 | 47.6 | 57.1 |
+| D async-swap | 87.1 | 83.0 | 84.3 |
+
+**prefill 中段抢占的恢复耗时（ms）**
+
+| 档 | 1024 | 4096 | 8192 |
+|---|--:|--:|--:|
+| B recompute | 208.2 | 705.8 | 1486.1 |
+| C sync-swap | 141.8 | 423.3 | 865.0 |
+| D async-swap | 201.1 | 474.2 | 912.6 |
+
+这一列含未缓存 prompt 后缀的正常 prefill（四档都要付），所以差距远小于 decode 一列，
+不能当作恢复代价本身。
+
+**checkpoint 字节数与同步档的阻塞时间**
+
+| context | KV payload (decode_mid) | KV scale | GDN conv | GDN recurrent | 合计 | C 阻塞 |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1024 | 41,943,040 | 0 | 1,572,864 | 50,331,648 | 93,847,552 | 8.4 ms |
+| 4096 | 142,606,336 | 0 | 1,572,864 | 50,331,648 | 194,510,848 | 17.3 ms |
+| 8192 | 276,824,064 | 0 | 1,572,864 | 50,331,648 | 328,728,576 | 29.2 ms |
+
+checkpoint 里 GDN 部分是常数 51,904,512 B（1.5 MiB conv + 48 MiB FP32 recurrent），KV 部分
+随 context 线性增长。把往返字节数（D2H + H2D）除以阻塞时间得到 22.3 / 22.5 / 22.5 GB/s，
+三个长度点完全一致——`T_swap(L) = T_kv(L) + T_gdn + pack/unpack + event_wait` 的线性模型在
+本机成立，pack/unpack 与 event join 没有在这三个点上引入可见的额外项。
+
+**异步档在本轮没有胜过同步档。** C 只在 checkpoint/restore 期间阻塞 8–43 ms 的纯 CUDA 等待，
+而 D 要多等 2–3 个 scheduler step 才轮询到 completion，所以 D 的 `decode_mid` 恢复反而慢
+27–51 ms；两档的 trace 完成时间在 8K 上分别是 3886.3 / 3908.7 ms，差异落在噪声内。本轮只有
+两条请求、每次只有一条被抢占，异步能重叠的计算量本来就等于另一条请求的一个 step，所以
+overlap 的上限就是这个量级。这是如实记录的中性结果，不据此追加 proactive/预测性 swap 策略。
+
+同一方法独立跑两轮的复现性：8K 的 `decode_mid` 恢复耗时两轮分别为 B 1486.4 / 1484.4 ms、
+C 60.1 / 57.1 ms、D 84.9 / 84.3 ms，同步档阻塞时间为 29.5 / 29.2 ms。个位数百分比的差异按
+噪声读取；表中给出的是后一轮（落盘产物对应的那一轮）。
+
+对照 recompute：B 每恢复一个 token 需要约 0.18 ms（三个长度点为 0.196 / 0.172 / 0.181），
+而 swap 的 KV 部分折合每 token 约 0.0036 ms。**常数项决定 crossover**：单独搬 GDN state 的
+往返约 4.7 ms，等价于重算约 26 个 token。因此在本机、本配置下，只有缓存不足几十个 token 的
+请求才可能让 recompute 更便宜；1K–8K 三个长度点上 swap 全面更优，没有观察到 crossover。
+
+### 7.5 支持组合矩阵与输出一致性（context = 1024）
+
+三档权重 × 两档 KV 的六格全部跑完 A/B/C/D 四档，同一条 trace、同一组 prompt 指纹。权重血缘
+记入 manifest 的 `weight_lineage`：BF16 为原精度（无 `quantization_config`），INT8 W8A8 为
+`compressed-tensors / int-quantized / 0.14.1.a20260325`，FP8 W8A8 为
+`compressed-tensors / float-quantized / 0.16.0`——两者是不同产物，不可混读。
+
+| 权重 | KV | KV 池（块） | decode_mid 恢复：B / C / D（ms） | C 阻塞（ms） | checkpoint 合计（B） |
+|---|---|--:|--:|--:|--:|
+| BF16 | BF16 | 141 | 201.3 / 36.0 / 79.5 | 8.4 | 179,306,496 |
+| BF16 | FP8 per-token-head | 4,450 | 211.8 / 40.9 / 96.0 | 7.2 | 138,153,984 |
+| INT8 W8A8 | BF16 | 416 | 182.5 / 51.9 / 124.1 | 8.4 | 179,306,496 |
+| INT8 W8A8 | FP8 per-token-head | 13,137 | 187.3 / 58.1 / 143.8 | 6.6 | 138,153,984 |
+| FP8 W8A8 | BF16 | 536 | 218.9 / 62.0 / 146.8 | 8.4 | 179,306,496 |
+| FP8 W8A8 | FP8 per-token-head | 16,918 | 233.4 / 64.1 / 161.0 | 6.5 | 138,153,984 |
+
+「checkpoint 合计」是本条 trace 两次抢占的 `swap_out_bytes` 之和，只随 KV 精度变化，与权重
+量化无关——weight 量化不进 checkpoint。FP8 KV 把 payload 减半，scale 页随 payload 一起搬运
+（1024 context 的 decode 边界为 17,039,360 B payload + 266,240 B scale），因此阻塞时间从
+约 8.4 ms 降到约 6.5–7.2 ms；GDN 的 51,904,512 B 常数项在两档 KV 下相同，是 FP8 KV 收益打折的
+原因。KV 池块数不可跨 KV 精度横比：FP8 KV 用 16-token page，BF16 KV 用 256-token page。
+
+**输出一致性：18 组对比（6 格 × B/C/D）全部与各自的 A no-preempt 基线逐 token 相同**，
+输出 SHA256 一致。六格的 `swap_failures`、`swap_overflow_recompute` 均为 0，C/D 的
+`recomputed_prefill_tokens` 为 0，B 的为 1,550（两次抢占的重算量，六格相同，证明 trace 对齐）。
+
+### 7.6 结论边界
+
+- 仅覆盖 Qwen3.5-4B text-only、单张 RTX 4070 SUPER 12 GB、`tensor_parallel_size=1`、eager、
+  `max_num_seqs=2`、两条请求的固定 trace；不能外推到别的模型、卡、并发或 CUDA graph 路径；
+- 抢占由 harness 在语义边界强制触发，**不是**自然 KV 压力下的调度决策。自然压力下的
+  `RUNNING → SWAPPING_OUT → SWAPPED → RESTORING → RUNNING` 另有独立证据（4 个物理 KV 页、
+  两条请求、2 次自动 swap），但那条 trace 不做性能计时；
+- 四档中 A/B 与 C/D 分属两个进程，KV 池由启动 profiling 的显存余量决定，跨进程可能有个位数
+  块的漂移（先前一轮 8K 格曾出现 88 / 90，本轮四档一致为 90）。该 trace 不触发自然 KV 压力，
+  池大小差异不改变调度，但跨轮引用绝对值前要先核对每格记录的 `kv_blocks`；
+- `resume ready` 的 `prefill_mid` 一列含未缓存 prompt 后缀的正常 prefill，不是纯恢复代价；
+  跨档比较只应使用 `decode_mid` 一列；
+- 本轮没有观察到 swap 与 recompute 的 crossover：1K–8K 全部长度点上 swap 都更便宜。
+  crossover 只可能出现在 checkpoint 字节数远大于重算成本的更短上下文或更慢的 host 链路上，
+  本轮没有测到，不做外推；
+- pinned host 与 GPU staging 的上界由 `max_model_len / kvcache_block_size × hybrid_swap_max_checkpoints`
+  静态决定，与 checkpoint 内容无关；超出即在启动期失败，而不是首次抢占时才报错；
+- 输出一致性只覆盖 greedy（`temperature=0`）解码与本节列出的六格配置，不构成质量结论；
+- 未覆盖：prefix cache、active KV eviction、speculative decoding 与 swap 的组合（capability
+  matrix 目前显式拒绝），TP>1、CUDA graph、vision/MTP 路径，以及 host checkpoint 的压缩、
+  SSD 落盘或 proactive swap 策略。
+
+## 8. 质量与正确性
+
+### 8.1 日常 PPL 质量门禁
 
 日常量化质量观测使用固定的 WikiText-2 raw test，而不是 C-Eval/GSM8K。语料为
 `Salesforce/wikitext` 的 `wikitext-2-raw-v1` / `test`；固定文件
@@ -797,7 +1012,7 @@ PPL 只测平均 next-token distribution 变化，不能换算 task accuracy，�
 `evicted_blocks > 0`。真实 active eviction 的质量证据仍是
 `tests/benchmarks/eviction_retention.py`，它必须同时报告 reclaim telemetry 与 retention 结果。
 
-### 7.2 按需 task validation（历史）
+### 8.2 按需 task validation（历史）
 
 完整 C-Eval（1,346 题）与 GSM8K（1,319 题）的历史评测使用 CUDA Graph、seed 0；它们保留为
 按需 task validation，不再是每次量化回归的默认门禁：
@@ -819,9 +1034,11 @@ PPL 只测平均 next-token distribution 变化，不能换算 task accuracy，�
 - CUDA graph capture/replay、block table 边界与 payload/scale 生命周期由测试覆盖；
 - benchmark correctness 与性能计时分离，失败格保留错误状态。
 
-## 8. 结论边界
+## 9. 结论边界
 
-- 仅覆盖 Qwen3-4B 与一张 RTX 4070 SUPER 12 GB，不能外推到其它 GPU 或模型；
+- 仅覆盖 Qwen3-4B（§3–§6、§8）与 Qwen3.5-4B text-only（§7），以及一张 RTX 4070 SUPER 12 GB，
+  不能外推到其它 GPU 或模型；两个模型的三级链路不同，§5 的 active eviction 与 §7 的
+  hybrid-state swap 不可互相引用；
 - open-loop runner 与 `engine.step()` 同线程，请求只能在 scheduler 迭代边界入场；这段延迟已计入 TTFT，驱动开销仍未与引擎分离；
 - serving workload 以固定长度 synthetic 请求为主，不代表真实在线到达分布；
 - serving 结果须结合 queue、KV、preemption 与 recompute 时间序列判读；没有新的 confirmation 结果前，不对 KV 容量推导 serving 收益；
@@ -835,6 +1052,10 @@ PPL 只测平均 next-token distribution 变化，不能换算 task accuracy，�
 - 当前实现没有可报告的 long-context quality-loss 样本，不能用旧固定预算实现的 GSM8K 或 needle
   结果替代；
 - 驱逐与 CUDA graph decode 的组合没有测试覆盖；当前 8K 结论在 eager 下取得；
+- §7 的抢占由 benchmark 在语义边界强制触发，不是自然 KV 压力下的调度决策；异步相对同步
+  swap 没有测到优势，该结论只对本轮的两请求 trace 成立；
+- §7 的原始 JSON 与 manifest 在本地 `data/hybrid_swap/`（按 `.gitignore` 不入库）：
+  context 扫描 `context-sweep.json`、支持组合矩阵 `supported-matrix.json`；
 - §6 的原始 JSON 与 manifest 在本地 `data/prefix_cache/`（按 `.gitignore` 不入库）。
   **移植后**（§6.2 起）的产物：CPU 全矩阵 `cpu_matrix_p4.json`、用于分离模拟器效应的
   「旧算法 + 新模拟器」对照 `cpu_matrix_p4_oldarc.json`、QuALITY 的当前 AB/BA 两轮
@@ -845,10 +1066,10 @@ PPL 只测平均 next-token distribution 变化，不能换算 task accuracy，�
   **该格作废**（指纹校验会自动判出这种格）。两批产物由**不同的 ARC 实现**产生，不可混读；
 - 历史原始 JSON、manifest、日志和旧入口已经清理，本报告保留数字与方法边界，但不构成当前
   工作树的可复现 benchmark 声明。本轮（§4.5 之后）的原始 JSON、manifest 与日志在本地
-  `logs/bench-2026-09-03/`，历史 task validation 在 `data/quality-eval-local/`，§7.1 的 PPL
+  `logs/bench-2026-09-03/`，历史 task validation 在 `data/quality-eval-local/`，§8.1 的 PPL
   JSON 与 manifest 在 `data/ppl/`；三个目录均按 `.gitignore` 不入库。
 
-## 9. 验证
+## 10. 验证
 
 当前实现可通过以下命令验证：
 
@@ -856,6 +1077,8 @@ PPL 只测平均 next-token distribution 变化，不能换算 task accuracy，�
 uv sync --extra dev
 uv run python -m compileall -q myvllm operators tests/benchmarks/ppl_eval.py
 uv run pytest tests/benchmarks/test_ppl_eval.py -q
+uv run pytest tests/benchmarks/test_hybrid_swap_bench.py -q
+uv run pytest tests/engine/hybrid_swap -q
 uv run pytest tests -q -m "not gpu"
 uv run pytest tests -q
 ```

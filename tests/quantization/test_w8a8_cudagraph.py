@@ -91,6 +91,52 @@ def test_mixed_prefill_keeps_model_runner_on_eager_path():
     assert torch.equal(logits, torch.tensor([[1.0, 0.0], [2.0, 1.0]], device="cuda"))
 
 
+@pytest.mark.gpu
+def test_hybrid_graph_replay_copies_current_gdn_state_slots():
+    """Qwen3.5 graph 的 state slot 是动态输入，不能固化为 capture 时的序列槽位。"""
+    from myvllm.engine.model_runner import ModelRunner
+    from myvllm.utils.context import reset_context, set_context
+
+    class _Model:
+        @staticmethod
+        def compute_logits(hidden):
+            return hidden
+
+    class _Graph:
+        def replay(self):
+            return None
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.enforce_eager = False
+    runner.model = _Model()
+    runner.graph_bs = [1]
+    runner.graphs = {1: _Graph()}
+    runner.graph_vars = {
+        "input_ids": torch.zeros(1, dtype=torch.int64, device="cuda"),
+        "positions": torch.zeros(1, dtype=torch.int64, device="cuda"),
+        "slot_mapping": torch.zeros(1, dtype=torch.int32, device="cuda"),
+        "context_lens": torch.zeros(1, dtype=torch.int32, device="cuda"),
+        "block_tables": torch.zeros(1, 1, dtype=torch.int32, device="cuda"),
+        "state_slots": torch.zeros(1, dtype=torch.int64, device="cuda"),
+        "outputs": torch.zeros(1, 2, device="cuda"),
+    }
+    input_ids = torch.tensor([7], device="cuda")
+    positions = torch.tensor([3], device="cuda")
+    set_context(
+        False,
+        slot_mapping=torch.tensor([9], dtype=torch.int32, device="cuda"),
+        context_lens=torch.tensor([4], dtype=torch.int32, device="cuda"),
+        block_tables=torch.tensor([[5]], dtype=torch.int32, device="cuda"),
+        state_slots=torch.tensor([13], dtype=torch.int64, device="cuda"),
+    )
+    try:
+        ModelRunner.run_model(runner, input_ids, positions, is_prefill=False)
+    finally:
+        reset_context()
+
+    assert runner.graph_vars["state_slots"].tolist() == [13]
+
+
 def test_backend_change_invalidates_runner_graph_registry(tmp_path):
     from myvllm.engine.model_runner import ModelRunner
 
