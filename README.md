@@ -49,6 +49,36 @@ BF16 最后一个 prompt token 的 logits 与 Transformers BF16 baseline 对拍�
 和 INT8 W8A8 + FP8 KV 在该 smoke prompt 上也都产生同一组 16 个 greedy token；六格
 （三档权重 × 两档 KV）的 16 个 greedy token 与 SHA256 完全一致。
 
+### Qwen3.5 GDN decode frontend（默认关闭）
+
+`gdn_decode_frontend_backend="cuda"` 把 GDN 的 decode 前半段——按 slot 读取 persistent conv
+state、W=4 移位、depthwise 卷积、SiLU、切成连续 grouped Q/K/V——收进**一个** CUDA kernel，
+原地更新 conv state，不再经过 pool gather/scatter，也不再对 Q/K 做 `repeat_interleave`。
+FLA recurrence、Q/K L2Norm、beta/decay 与既有 FP8 producer fusion 都不变。
+
+默认仍是 `"unfused"`。选 `"cuda"` 需要 Qwen3.5 text-only、TP=1、BF16、
+linear key/value heads 与 head dim 及 conv 宽度为 16/32/128/128/4、sm_89；任何一项不满足在
+`Config.__post_init__` 或 ModelRunner 直接报错，没有 auto 档，也不按 shape 猜测派发。
+prefill、chunked prefill、prefix hit 与混批的 `is_prefill=True` 一律走原路径。
+
+**hybrid decode 的 CUDA graph 只回放精确 bucket**，没有精确 bucket 就 eager（两种 frontend
+共用）。GDN 层会对图内**全部** bucket 行 `index_copy_` 写回 conv/recurrent state，用邻近
+bucket 回放时 padding 行携带的旧 slot 会被写坏——`tests/quantization/test_gdn_frontend_cudagraph.py`
+用真实层 + 真实 state pool 复现了这条路径。非 hybrid 模型的 padded graph 语义不变。
+
+数值上这不是近似替换：frontend 输出、conv state 与整层输出对独立 oracle 与 unfused 路径
+**逐位一致**（256 步 rollout、batch/slot 每步重排后仍为 0 误差）；真实 Qwen3.5-4B 的 BF16 与
+compressed-tensors W8A8-FP8 贪心解码逐 token 相同，INT8 权重冒烟同样相同。
+
+```bash
+uv run pytest tests/kernels/test_gdn_causal_conv_update_qkv.py tests/kernels/test_gdn_frontend_oracle.py -q
+uv run pytest tests/basic_correctness/test_gdn_frontend_dispatch.py tests/quantization/test_gdn_frontend_cudagraph.py -q
+uv run pytest tests/engine/kv_cache/test_gdn_frontend_state_lifecycle.py -q
+uv run pytest tests/benchmarks/test_gdn_frontend.py -q -m "gpu and slow"
+```
+
+实测口径与结论边界见 `docs/optimization-report.md` §4.7。
+
 ### Qwen3.5 CUDA producer fusion
 
 设置 `quantization="w8a8_fp8"`、`w8a8_fp8_producer_backend="cuda"` 和

@@ -109,6 +109,10 @@ def test_hybrid_graph_replay_copies_current_gdn_state_slots():
     runner = ModelRunner.__new__(ModelRunner)
     runner.enforce_eager = False
     runner.model = _Model()
+    runner.hybrid_state_pool = None
+    # 真实 runner 在 __init__ 里建这两项并由 run_model 记录实际执行路径；桩要跟着建。
+    runner.last_decode_execution = None
+    runner.decode_execution_counts = {"eager": 0, "graph": 0}
     runner.graph_bs = [1]
     runner.graphs = {1: _Graph()}
     runner.graph_vars = {

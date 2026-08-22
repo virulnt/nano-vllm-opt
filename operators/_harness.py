@@ -62,7 +62,7 @@ class Report:
     def section(self, name: str) -> None:
         print(f"\n--- {name} ---")
 
-    def guard(self, name: str) -> "_Guard":
+    def guard(self, name: str) -> _Guard:
         """把一组用例包起来，异常记为 ERROR 而不是让整个入口中断。"""
         return _Guard(self, name)
 

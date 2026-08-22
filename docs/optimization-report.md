@@ -466,6 +466,131 @@ Qwen3-4B GQA 形状、batch=8、context=16K 的历史 kernel 微基准如下，*
 原生 CUDA 与 Triton 还呈现 batch crossover：batch=1 时 CUDA v1 较慢，batch≥16 的已测格
 CUDA 快约 28%–34%。该现象未完成全矩阵 profiler 归因，不作为通用架构结论。
 
+### 4.7 Qwen3.5 GDN decode frontend 融合
+
+把 GDN decode 的前半段——按 slot 读 persistent conv state、W=4 移位、depthwise 卷积、SiLU、
+切成连续 grouped Q/K/V——收进一个 CUDA kernel（`gdn_decode_frontend_backend="cuda"`，默认关闭）。
+FLA recurrence、Q/K L2Norm、beta/decay 与既有 FP8 producer fusion 都不在这条改动里。
+结果与 manifest 落 `data/gdn-decode-frontend/`。
+
+**先修一个既有缺陷。** `ModelRunner.run_model` 原本按最近 bucket 取图，只覆盖 `graph_vars`
+的前 `bs` 行；GDN 层随后对**全部** bucket 行 `index_copy_` 写回 conv/recurrent state，于是
+`[bs, bucket)` 这些 padding 行把用陈旧 token 算出的结果写进它们携带的旧 slot。真实单层 +
+真实 `HybridStatePool` 的多步回放复现（batch 3 → bucket 4，padding 行携带受害请求的 slot 5）
+显示该 slot 的两份 state 双双被改写；`graph_vars["state_slots"]` 初值是 `arange(max_bs)`，
+首轮 padding 行天然指向活跃 slot。修法是所有 hybrid decode 只回放精确 bucket，没有就 eager；
+非 hybrid 模型的 padded graph 语义不变。**下面所有对照都建立在这个修复之后**，收益不含它。
+
+**数值不是近似替换。** BF16 与 BF16 的乘积在 FP32 内精确，因此 kernel 的 FMA 链与独立
+oracle 的「先乘后加」只在单个乘积溢出 FP32（|x·w| > 3.4e38，超出 BF16 activation 的动态范围）
+时才分歧，实测该分歧集合被溢出通道严格包含。删掉 Q/K 的 `repeat_interleave` 同样不引入变化：
+FLA 的 grouped-head 路径与显式复制在 B≤32、256 步 rollout 下逐位相同。实际对拍结果：
+
+| 比较 | 结果 |
+|---|---|
+| kernel 输出 vs 独立 oracle（B=1..64，shuffled + contiguous slots，含非 128 倍数尾块） | 逐位一致，conv state 逐位一致，未参与 slot 不变 |
+| kernel 的 NaN/Inf/极小/极大输入 vs oracle | 位置分类与符号逐元素一致 |
+| 整层输出 + conv state + recurrent state，cuda vs unfused（eager） | 逐位一致（B=1/2/4） |
+| 整层**精确 bucket CUDA graph replay** vs unfused eager（三轮换 slot） | 逐位一致 |
+| 256 步 rollout（batch 2/3/4 交替、slot 每步重排） | 每一步最大绝对误差 **0** |
+| 真实 Qwen3.5-4B 贪心解码，BF16 / W8A8-FP8 / W8A8-INT8 | 逐 token 相同 |
+| host 检查点层与 `hybrid_swap` 恢复配置（均 eager） | 逐 token 相同 |
+
+`compute-sanitizer` 的 memcheck 与 racecheck 各 `0 errors`。profiler 证实非空 batch 恰好
+**1 次 kernel launch**、之后没有 QKV 拷贝，空 batch 不 launch 也不写 state。
+
+**frontend 微基准。** 四条臂消费同一份 history/projection/weight/slots，计时起点在 raw
+projection 之后、终点在 conv state 已更新且 Q/K/V 已连续化之后，FLA 的隐藏 contiguous copy
+计入臂内。一次采样顺序跑 24 层各自的 conv pool，下表是**每层**中位数（µs，shuffled slots，
+20 warmup / 200 samples）：
+
+| B | A0 现生产 eager | B 强 baseline eager | C 本实现 eager | A0 graph | A1 grouped graph | B graph | C graph |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 67.8 | 86.3 | 6.20 | 11.90 | 9.64 | 7.04 | **1.09** |
+| 2 | 95.5 | 103.8 | 6.23 | 18.26 | 18.43 | 11.52 | **1.15** |
+| 4 | 144.6 | 99.8 | 5.94 | 28.84 | 28.71 | 12.50 | **1.32** |
+| 8 | 235.0 | 98.5 | 6.05 | 50.39 | 49.49 | 14.59 | **1.58** |
+| 16 | 421.5 | 99.7 | 6.27 | 100.14 | 91.56 | 19.11 | **2.22** |
+| 32 | 818.3 | 105.8 | 7.28 | 176.77 | 177.24 | 22.40 | **7.51** |
+| 64 | 1575.3 | 102.9 | 19.37 | 345.09 | 345.37 | 36.74 | **19.54** |
+
+强 baseline B 是 FLA 的 Triton `causal_conv1d_update(activation=None)` 加本仓库口径的 SiLU，
+含 pool gather/scatter；用 `activation=None` 是因为 FLA 内置的 SiLU 直接吃掉一次中间舍入，
+让 baseline 靠改数学变快，比出来的就不是同一个函数。A1 只去掉 `repeat_interleave`，与 A0
+基本重合——**收益不来自去掉复制，来自 conv 的结构改写**。全矩阵（两种 slot pattern）C 相对
+A0 降 90.9%–97.8%（graph）/ 90.6%–99.2%（eager），相对强 baseline B 降 46.3%–90.0%（graph）/
+81.2%–94.3%（eager）。
+
+**这张表的 L2 口径有偏。** 轮换 24 层是为了不让同一层的 state 与权重在采样之间一直驻留
+L2，但真正被触碰的字节是 `层数 × (64 KiB 权重 + B × 160 KiB)`：B=1 约 5.4 MiB、B=8 约
+31 MiB，都在 48 MiB L2 之内，只有 B≥16 才真正溢出。所以**小 B 档仍是 L2 驻留口径、绝对值
+偏乐观**；四条臂同口径，跨臂比值不受影响，绝对带宽结论只在大 B 档成立。B=64 的 19.5 µs 与
+该批次访存量（≈10 MiB）在 ~500 GB/s 下的 ~20 µs 下界同量级。
+
+**整层口径。** 24 层各持独立权重与 state（单层四个 projection 约 84 MiB，共用一份会让权重
+留在缓存热区、把 frontend 占比夸大）。整层的**轮间**方差大于轮内，故跑 3 轮并交替 backend
+顺序，下表是轮间中位数与极差（µs / 层）：
+
+| B | unfused eager | cuda eager | 降幅 | unfused graph | cuda graph | 降幅 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 544.6 [541.8–550.3] | 384.3 [378.0–390.4] | 29.4% | 240.0 [239.9–240.3] | 229.0 [228.6–238.2] | 4.6% |
+| 2 | 625.4 [619.7–630.1] | 417.2 [414.5–419.1] | 33.3% | 330.1 [324.8–331.0] | 307.1 [299.8–310.6] | 7.0% |
+| 4 | 698.4 [692.6–700.3] | 407.3 [394.3–410.4] | 41.7% | 378.1 [364.4–386.9] | 345.1 [340.3–360.5] | 8.7% |
+| 8 | 854.9 [846.7–857.2] | 436.5 [424.3–463.3] | 48.9% | 464.8 [450.1–492.1] | 447.6 [418.8–450.2] | 3.7% |
+
+graph 档降幅明显小于 eager，原因就在微基准表：graph 已经消掉 host launch 开销，A0 的
+frontend 在整层里只剩个位数百分比。**kernel 加速不等于端到端加速**——B≥16 起 recurrent
+state 的 gather/scatter 与 FLA 三者共同主导（每 slot 2 MiB，B=64 时单层逻辑读写 256 MiB），
+indexed recurrent state 是另一条尚未做的分支。
+
+**端到端。** Qwen3.5-4B BF16、原精度 KV + flash_attn + block 256、prompt 128 / output 256、
+贪心采样；5 组成对运行、每组交替 A0/C 顺序；每格一个独立进程（同进程串行建引擎会命中下面
+说的既有缺陷，且独占进程本来就消除跨引擎的 allocator 与 graph pool 污染）。TPOT 与 ITL 取
+`steploop` 的稳态口径（含 prefill 的步不计入），**ITL 报的是 P99**——既有 harness 算的就是
+P99，比 P90 更严，不为对齐字面另造一套分位数。
+
+`enforce_eager=True` 档，59/60 格成功：
+
+| 并发 | unfused TPOT (ms) | cuda TPOT (ms) | ΔTPOT | ΔITL P99 | 配对样本 |
+|---|---:|---:|---:|---:|---|
+| 1 | 24.962 | 23.255 | **−6.8%** | −4.5% | 5v5 |
+| 2 | 26.436 | 25.249 | **−4.5%** | −6.4% | 5v5 |
+| 3 | 27.550 | 25.390 | **−7.8%** | −10.7% | 5v5 |
+| 4 | 28.187 | 26.505 | **−6.0%** | −2.9% | 5v5 |
+| 7 | 31.165 | 27.154 | **−12.9%** | −15.8% | 5v4 |
+| 8 | 31.596 | 27.675 | **−12.4%** | −17.2% | 5v5 |
+
+`enforce_eager=False` 档只有 29/60 格成功（原因见下），配对严重不齐，**只有并发 1 是完整
+5v5**，其余按样本数打折看：
+
+| 并发 | 实际执行路径（测量窗口 255 步） | ΔTPOT | ΔITL P99 | 配对样本 |
+|---|---|---:|---:|---|
+| 1 | 全 graph | −2.1% | −6.2% | 5v5 |
+| 2 | 全 graph | −2.6% | −2.0% | 2v5 |
+| 3 | 全 eager（非精确 bucket 路由） | −8.4% | −12.8% | 1v5 |
+| 4 | 全 graph | −2.7% | −3.4% | 1v5 |
+| 7 / 8 | — | 未采集 | 未采集 | 0v0 / 0v0 |
+
+「实际执行路径」一列取自引擎观测的逐步计数，不是从 `enforce_eager` 推断：并发 3 的 255 步
+全部 eager、0 步 graph，正是精确 bucket 策略的直接证据。
+
+**第二个既有缺陷，未修复，它决定了 graph 档的覆盖面。** Qwen3.5-4B + `enforce_eager=False`
+时，回放 hybrid decode 的 CUDA graph 会触发 illegal memory access；`CUDA_LAUNCH_BLOCKING=1`
+下同样确定复现。判定它与本条工作线无关的证据：`gdn_decode_frontend_backend="unfused"`
+（默认、未改动的执行路径）复现，把精确 bucket 路由还原成修复前的最近 bucket 也复现（且更早
+——修复前 batch 7 就挂，修复后 batch 7 走 eager 而不挂），`enforce_eager=True` 不复现。
+上表 60 格里 31 格因此失败，两种 frontend 都中招（unfused 挂在并发 2/3/4/7/8，cuda 挂在
+7/8）；失败格已按原样保留在结果文件里。`compute-sanitizer` 在该模型规模下自身 OOM，未取到
+出错 kernel，**根因未定**。
+
+**结论边界。** 数值与状态生命周期上，这是逐位等价替换，可以按等价对待。性能上：frontend
+本身在精确 batch graph 下相对现生产降 90.9%–97.8%、相对成熟 Triton baseline 降
+46.3%–90.0%；整层 eager 降 29.4%–48.9%、graph 降 3.7%–8.7%；端到端 eager 档 TPOT 稳定降
+4.5%–12.9%。**graph 档的端到端结论未定**——覆盖不全、配对不齐，且受上述既有缺陷限制，
+现有数字（−2.1%~−8.4%）不足以支撑一个稳定结论。§6.2 冻结矩阵里的 2048/256 prompt 档、
+W8A8-FP8 权重档与 FP8 KV + Triton 兼容档均**未采集**。register/occupancy/spill 未用
+profiler 采集，同样未覆盖。默认仍是 `unfused`。
+
 ## 5. 三级 KV 风险驱逐
 
 ### 5.1 生产契约

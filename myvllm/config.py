@@ -22,6 +22,37 @@ if TYPE_CHECKING:
     from myvllm.quant.compressed_tensors import QuantArtifactMetadata
 
 
+def _cuda_gdn_decode_frontend_error(config: "Config") -> str | None:
+    """返回 CUDA GDN decode frontend 的静态能力矩阵拒绝原因。
+
+    只判断配置期就能确定的模型、几何与 dtype；GPU 架构由 ModelRunner 检查，实际张量
+    契约由 native wrapper 检查。三层各查各的，不互相假定对方已经查过。
+    """
+    architectures = getattr(config.hf_config, "architectures", None) or []
+    if "Qwen3_5ForCausalLM" not in architectures:
+        return "CUDA GDN decode frontend 只支持 Qwen3.5 text-only"
+    if config.tensor_parallel_size != 1:
+        return "CUDA GDN decode frontend 只支持 tensor_parallel_size=1"
+    geometry = (
+        getattr(config.hf_config, "linear_num_key_heads", None),
+        getattr(config.hf_config, "linear_num_value_heads", None),
+        getattr(config.hf_config, "linear_key_head_dim", None),
+        getattr(config.hf_config, "linear_value_head_dim", None),
+        getattr(config.hf_config, "linear_conv_kernel_dim", None),
+    )
+    if geometry != (16, 32, 128, 128, 4):
+        return (
+            "CUDA GDN decode frontend v1 要求 linear key/value heads、key/value head dim 与 conv "
+            f"kernel 宽度为 16/32/128/128/4，当前 {geometry}"
+        )
+    if getattr(config.hf_config, "dtype", None) is not torch.bfloat16:
+        return (
+            "CUDA GDN decode frontend v1 只支持 BF16 activation 与 conv state，当前 "
+            f"{getattr(config.hf_config, 'dtype', None)}"
+        )
+    return None
+
+
 def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
     """返回 CUDA decode QK 融合的静态能力矩阵拒绝原因。"""
     architectures = getattr(config.hf_config, "architectures", None) or []
@@ -106,6 +137,10 @@ class Config:
     # 矩阵内解析为 "cuda"，其他配置解析为 "unfused"；这是调用方明确选定的默认
     # 策略，而非运行时 fallback。显式 "cuda" 不支持时一律报错。
     decode_qkv_preprocess_backend: str = "auto"
+    # Qwen3.5 GDN decode frontend（conv state 更新 + SiLU + 连续 grouped QKV）。
+    # 不设 "auto"：它改变的是持久 conv state 的写入路径，默认必须是既有 PyTorch 实现，
+    # 显式选 "cuda" 而能力矩阵不满足时一律报错，不按 shape 或性能猜测派发。
+    gdn_decode_frontend_backend: str = "unfused"
     # Active KV eviction 是严重压力下的最后一级回收；该字段是有损驱逐不可突破的
     # context retention floor（None=关闭），不是每序列固定预算或常规压缩目标。
     kv_eviction_min_retained_tokens: int | None = None
@@ -340,6 +375,8 @@ class Config:
         # warp 协作实现。backend 只按显式解析结果派发，不做运行时 fallback。
         if self.decode_qkv_preprocess_backend not in ("auto", "unfused", "cuda"):
             raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
+        if self.gdn_decode_frontend_backend not in ("unfused", "cuda"):
+            raise ValueError("gdn_decode_frontend_backend 必须是 'unfused' 或 'cuda'")
         if self.quantization == "w8a8":
             logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
             self.quantization = "w8a8_int8"
@@ -522,6 +559,10 @@ class Config:
             raise ValueError("hybrid_swap 仅支持 Qwen3.5 text-only")
         elif self.hybrid_state_host_bytes:
             raise ValueError("hybrid_state_host_bytes 仅支持 Qwen3.5 text-only")
+        if self.gdn_decode_frontend_backend == "cuda":
+            gdn_frontend_error = _cuda_gdn_decode_frontend_error(self)
+            if gdn_frontend_error:
+                raise ValueError(gdn_frontend_error)
         cuda_preprocess_error = _cuda_decode_qkv_preprocess_error(self)
         if self.decode_qkv_preprocess_backend == "auto":
             # auto 是配置期、可审计的默认策略：只按静态能力矩阵选择，不在 ModelRunner
