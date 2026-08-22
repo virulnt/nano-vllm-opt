@@ -6,11 +6,8 @@ import os
 import sys
 import tempfile
 
-# 对照组 → 引擎驱逐旋钮（full 不开驱逐）
-MODES = {
-    "full": None,
-    "paged": {"kv_eviction_strategy": "score"},
-}
+# full 不开驱逐；paged 使用唯一的 V/K page-mean score 策略。
+MODES = ("full", "paged")
 # 场景 → 解码长度：A 短输出；B 长输出；C 按完整上下文估算并发起点。
 SCENARIO_DECODE = {"A": 128, "B": 1536}
 PROMPT_MARGIN = 64
@@ -19,10 +16,11 @@ _OOM_ERRORS = (RuntimeError, AssertionError, MemoryError)
 
 def engine_kwargs_for(mode: str, min_retained_tokens: int) -> dict:
     """按对照组构造 kv_eviction_* 引擎参数。"""
-    knobs = MODES[mode]
-    if knobs is None:
+    if mode == "full":
         return {}
-    return {"kv_eviction_min_retained_tokens": min_retained_tokens, **knobs}
+    if mode not in MODES:
+        raise ValueError(f"未知 mode：{mode}")
+    return {"kv_eviction_min_retained_tokens": min_retained_tokens}
 
 
 class _BlockUsageProbe:

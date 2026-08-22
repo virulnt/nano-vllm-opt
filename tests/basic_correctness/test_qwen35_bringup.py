@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from helpers import make_scheduler_config
 from torch import nn
 
 import myvllm.config as config_module
@@ -224,13 +225,11 @@ def test_hybrid_state_slots_keep_mixed_batch_sequence_order():
 def test_qwen35_terminal_and_recompute_events_release_gdn_slot(event):
     Sequence.block_size = 16
     scheduler = Scheduler(
-        SimpleNamespace(
+        make_scheduler_config(
             max_num_seqs=1,
             max_num_batched_tokens=32,
-            eos=-1,
             kvcache_block_size=16,
             num_kvcache_blocks=2,
-            preemption_recovery="recompute",
             enable_prefix_cache=False,
         )
     )

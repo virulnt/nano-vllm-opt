@@ -22,6 +22,7 @@ openwiki:
 - `ColumnParallelLinear` 沿输出维分片；`RowParallelLinear` 沿输入维分片并执行 `all_reduce`。普通和 W8A8 权重的逻辑布局为 `[out_features,in_features]`。
 - `LinearBase` 的正式 W8A8 消费约定是 `(a_q[M,K], b_q[N,K], a_scale[M], b_scale[N], out_dtype) -> [M,N]`。A8/权重 payload 为 INT8 或 `float8_e4m3fn`；两个运行时 scale 都是 FP32。`forward_quantized()` 只消费 producer 已给出的 A8，禁止二次量化。
 - compressed-tensors W8A8 层构造时断言 `tp=1`。在线 `quantization="int8"` 仅是对照路径，不能将其同正式工件血缘混写，详见[正式 W8A8](../quantization/w8a8.md)。
+- W4A16 是另一条模型层消费面：`linear.py` 硬导入 `operators/w4a16/triton/`，并断言 `tp=1`。它不经 compressed-tensors W8A8 的 `QuantScheme` 或 `w8a8_*_gemm_backend` 分派；没有 `w4a16_backend`，Marlin 也已删除。算子契约与变更边界见[算子子系统](../operators/overview.md)。
 - `Attention` 接收 token-major `q:[T,Hq,D]`、`k/v:[T,Hkv,D]`，只通过 `Context` 与 KV backend 接触缓存。KV payload/scale/layout 的正本在[分页 KV Cache](../architecture/kv-cache.md)。
 - RoPE、RMSNorm、embedding、LM head 和 `Sampler` 是共享基础；采样与投机验证的关系在[投机解码](../engine/speculative.md)。
 

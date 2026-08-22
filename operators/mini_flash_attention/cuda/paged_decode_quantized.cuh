@@ -20,9 +20,7 @@ inline constexpr int kHeadDim = 128;                                  // v1 冻�
 inline constexpr int kBlockSize = 16;                                 // v1 冻结页长
 
 // token 组映射：kLanesPerToken 个 lane 分摊一个 token 的整行 head_dim，每 lane 一次
-// 16 字节向量载入。之前是「一个 warp 算一个 token」——32 个 lane 各读 4 字节、做 5 步
-// XOR 归约，访存指令与归约步数都按 token 线性增长。改成 8 lane 一组后，一个 warp 一次
-// 覆盖 4 个 token，归约降到 3 步，且一条 LDG.E.128 就喂满 4 个 token 的 K 或 V。
+// 16 字节向量载入。一个 warp 覆盖 4 个 token；每组仅在 8 个 lane 内做 XOR 归约。
 inline constexpr int kElemsPerThread = 16;                                // 16 字节 payload
 inline constexpr int kLanesPerToken = kHeadDim / kElemsPerThread;         // 8
 inline constexpr int kTokensPerBlock = kThreadsPerBlock / kLanesPerToken;  // 16
@@ -40,8 +38,7 @@ static_assert(kTokensPerBlock == kBlockSize, "CTA 的 token 组数必须等于�
 //
 // 调用方必须保证 payload 基址 16 字节对齐（由 kernel.cu 的
 // check_paged_decode_quantized_inputs 显式断言；页内所有偏移都是 head_dim=128 的倍数，
-// 段内偏移是 kElemsPerThread=16 的倍数，因此基址对齐即全程对齐）。早期版本用定长 memcpy
-// 从指针读，nvcc 无法证明对齐，每个 payload 被编成 4 条 LDG.E.U8。
+// 段内偏移是 kElemsPerThread=16 的倍数，因此基址对齐即全程对齐）。
 __device__ __forceinline__ uint4 load_payload16(const void *ptr) {
     return *reinterpret_cast<const uint4 *>(ptr);
 }

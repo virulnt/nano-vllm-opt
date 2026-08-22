@@ -58,6 +58,21 @@ class InterruptingLLM:
         self.aborted_request_ids.append(request_id)
 
 
+def test_parse_args_uses_claude_code_style_prompt_and_print_mode():
+    args = main.parse_args(["-p", "--output-format", "json", "summarize this log"])
+
+    assert args.prompt == "summarize this log"
+    assert args.print_mode is True
+    assert args.output_format == "json"
+
+
+def test_build_request_keeps_piped_content_separate_from_the_instruction():
+    assert main.build_request("summarize", "line one\nline two") == (
+        "summarize\n\n<standard-input>\nline one\nline two\n</standard-input>"
+    )
+    assert main.build_request(None, "line one") == "line one"
+
+
 def test_render_chat_prompt_disables_thinking_by_default_choice():
     tokenizer = FakeTokenizer()
     messages = [{"role": "user", "content": "你好"}]
@@ -107,6 +122,14 @@ def test_multiline_input_uses_ctrl_j_for_a_manual_newline():
     with create_pipe_input() as pipe:
         session = main.create_input_session(input=pipe, output=DummyOutput())
         pipe.send_text("first line\x0asecond line\r")
+
+        assert session.prompt(multiline=True) == "first line\nsecond line"
+
+
+def test_multiline_input_uses_backslash_enter_for_a_manual_newline():
+    with create_pipe_input() as pipe:
+        session = main.create_input_session(input=pipe, output=DummyOutput())
+        pipe.send_text("first line\\\rsecond line\r")
 
         assert session.prompt(multiline=True) == "first line\nsecond line"
 

@@ -122,7 +122,6 @@ def engine_kwargs_for(mode: str, min_retained_tokens: int | None, recent_window:
         raise ValueError(f"{mode} 必须提供 min_retained_tokens")
     return {
         "kv_eviction_min_retained_tokens": min_retained_tokens,
-        "kv_eviction_strategy": "score",
         "kv_eviction_recent_window": recent_window,
     }
 

@@ -481,7 +481,7 @@ def op_quality_eval(req) -> dict:
         result["eviction"] = {
             "status": "triggered" if stats.evicted_blocks > 0 else "no-op:no_evictions_observed",
             "min_retained_tokens": min_retained_tokens,
-            "strategy": llm.config.kv_eviction_strategy,
+            "strategy": "score",
             "recent_window": llm.config.kv_eviction_recent_window,
             "block_size": llm.config.kvcache_block_size,
             "evicted_blocks": stats.evicted_blocks,
@@ -544,7 +544,6 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="active eviction 不可突破的 context retention floor；缺省关闭",
     )
-    parser.add_argument("--kv-eviction-strategy", default="score", choices=("score",))
     parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--json", default=None)
@@ -598,7 +597,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         engine_kwargs["attention_backend"] = args.attention_backend
     if args.kv_eviction_min_retained_tokens is not None:
         engine_kwargs["kv_eviction_min_retained_tokens"] = args.kv_eviction_min_retained_tokens
-        engine_kwargs["kv_eviction_strategy"] = args.kv_eviction_strategy
         engine_kwargs["kv_eviction_recent_window"] = args.kv_eviction_recent_window
 
     cfg = {
@@ -692,7 +690,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "ceval_dataset_id": CEVAL_DATASET_ID if "ceval" in tasks else None,
             "ceval_dataset_revision": CEVAL_DATASET_REVISION if "ceval" in tasks else None,
             "kv_eviction_min_retained_tokens": args.kv_eviction_min_retained_tokens,
-            "kv_eviction_strategy": args.kv_eviction_strategy,
+            "kv_eviction_strategy": "score",
             "kv_eviction_recent_window": args.kv_eviction_recent_window,
         }
         artifact_path = args.model if quantization in ("w8a8", "w8a8_fp8") else None

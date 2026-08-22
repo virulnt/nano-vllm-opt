@@ -2,10 +2,10 @@
 
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
+from helpers import make_scheduler_config
 
 from myvllm.engine.eviction import PagedEvictionRunner
 from myvllm.engine.scheduler import Scheduler
@@ -30,18 +30,12 @@ def _sample_tokens(engine, n: int) -> list[int]:
 def _pressure_scheduler() -> tuple[Scheduler, torch.Tensor]:
     block_size = 16
     Sequence.block_size = block_size
-    config = SimpleNamespace(
+    config = make_scheduler_config(
         max_num_seqs=16,
         max_num_batched_tokens=256,
-        eos=-1,
         kvcache_block_size=block_size,
         num_kvcache_blocks=20,
-        speculative=False,
         kv_eviction_min_retained_tokens=2 * block_size,
-        kv_eviction_high_watermark=0.95,
-        kv_eviction_low_watermark=0.90,
-        kv_eviction_preemption_window=32,
-        kv_eviction_preemption_threshold=2,
         kv_eviction_recent_window=1,
     )
     scheduler = Scheduler(config)

@@ -35,7 +35,6 @@ _DEFAULTS = StageSpec(
     attention_backend="triton",
     operator_backend="cutlass",
     kv_eviction_min_retained_tokens=None,
-    kv_eviction_strategy="score",
     kv_eviction_recent_window=32,
 )
 
@@ -225,6 +224,13 @@ def test_resolved_backend_fields_come_from_actual_config():
     assert fields["w8a8_int8_gemm_backend"] == "cutlass"
     assert fields["resolved_quantization"] == "w8a8_int8"
     assert "w8a8_fp8_gemm_backend" not in fields
+
+    assert (
+        _resolved_backend_fields(config, requested_attention_backend="triton", requested_operator_backend="cuda")[
+            "operator_backend"
+        ]
+        == "cutlass"
+    )
 
     config.attention_backend = "cuda"
     with pytest.raises(RuntimeError, match="请求与实际 Config 后端不一致"):

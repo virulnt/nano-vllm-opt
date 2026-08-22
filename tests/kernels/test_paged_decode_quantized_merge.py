@@ -3,7 +3,9 @@
 import pytest
 import torch
 
-from operators.mini_flash_attention.triton.paged_decode_quantized import MAX_SPLITS
+from operators.mini_flash_attention.quantized_decode import (
+    MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
+)
 from operators.mini_flash_attention.triton.paged_decode_quantized_merge import (
     merge_paged_decode_quantized_splits,
 )

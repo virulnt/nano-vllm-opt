@@ -7,7 +7,6 @@ import triton.language as tl
 
 from operators.mini_flash_attention.quantized_decode import (
     DECODE_NUM_WARPS,
-    MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
     auto_quantized_decode_num_splits,
 )
 

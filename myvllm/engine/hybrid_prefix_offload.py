@@ -178,6 +178,27 @@ class HybridPrefixOffloadPool:
             raise HybridPrefixStagingBusy(f"{self.staging_slots} 份 GDN staging 全部在用，本次传输跳过")
         return self._free_staging.popleft()
 
+    def _begin(self, kind: TransferKind, host_slot: int, sequence_id: int) -> HybridPrefixTransfer:
+        """登记一趟在飞传输并领取 staging。
+
+        无副作用的校验全部排在领取 staging 之前：越界或没有 active slot 是调用方的
+        bug，不能留下半份 lease，也不能被 ``HybridPrefixStagingBusy`` 的容量语义吞掉。
+        """
+        self._check_host_slot(host_slot)
+        state_slot = self.state_pool.slot_for(sequence_id)
+        staging = self._lease()
+        transfer = HybridPrefixTransfer(
+            kind=kind,
+            host_slot=host_slot,
+            staging=staging,
+            sequence_id=sequence_id,
+            state_slot=state_slot,
+            phase=TransferPhase.RUNNING,
+            started_at=monotonic(),
+        )
+        self._in_flight[staging] = transfer
+        return transfer
+
     def _mark_failed(self, transfer: HybridPrefixTransfer, error: BaseException) -> None:
         """标记失败并尽力记一个可轮询的 event，用来确认 DMA 真的停了。"""
         transfer.error = error
@@ -217,24 +238,10 @@ class HybridPrefixOffloadPool:
         return ready
 
     def start_capture(self, host_slot: int, sequence_id: int) -> HybridPrefixTransfer:
-        """把请求当前的 active state 快照下来并异步搬到 host。
-
-        无副作用的校验全部排在领取 staging 之前：越界或没有 active slot 是调用方的
-        bug，不能留下半份 lease，也不能被 ``HybridPrefixStagingBusy`` 的容量语义吞掉。
-        """
-        self._check_host_slot(host_slot)
-        source_slot = self.state_pool.slot_for(sequence_id)
-        staging = self._lease()
-        transfer = HybridPrefixTransfer(
-            kind=TransferKind.CAPTURE,
-            host_slot=host_slot,
-            staging=staging,
-            sequence_id=sequence_id,
-            state_slot=source_slot,
-            phase=TransferPhase.RUNNING,
-            started_at=monotonic(),
-        )
-        self._in_flight[staging] = transfer
+        """把请求当前的 active state 快照下来并异步搬到 host。"""
+        transfer = self._begin(TransferKind.CAPTURE, host_slot, sequence_id)
+        staging = transfer.staging
+        source_slot = transfer.state_slot
         try:
             # 阶段 1（compute stream）：先把 active slot 定格成一份不可变快照。
             # producer 的下一步前向排在这行之后，因此它覆盖 source 也伤不到副本。
@@ -259,19 +266,9 @@ class HybridPrefixOffloadPool:
         目标槽位在 ``reserve_slot`` 时刚被 compute stream 清零，所以 copy stream
         必须先等那次清零落地，否则 H2D 写进去的内容会被清零覆盖。
         """
-        self._check_host_slot(host_slot)
-        destination_slot = self.state_pool.slot_for(sequence_id)
-        staging = self._lease()
-        transfer = HybridPrefixTransfer(
-            kind=TransferKind.RESTORE,
-            host_slot=host_slot,
-            staging=staging,
-            sequence_id=sequence_id,
-            state_slot=destination_slot,
-            phase=TransferPhase.RUNNING,
-            started_at=monotonic(),
-        )
-        self._in_flight[staging] = transfer
+        transfer = self._begin(TransferKind.RESTORE, host_slot, sequence_id)
+        staging = transfer.staging
+        destination_slot = transfer.state_slot
         try:
             compute_done = self._snapshot_events[staging]
             compute_done.record(torch.cuda.current_stream(self.device))

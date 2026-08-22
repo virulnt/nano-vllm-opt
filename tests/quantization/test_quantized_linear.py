@@ -58,20 +58,41 @@ def test_row_parallel_int8_matches_fp16():
 
 def test_qkv_int8_fused_shards():
     from myvllm.layers.linear import QKVParallelLinear, set_quant_mode
+    from myvllm.layers.quant import quant_per_channel
 
     torch.manual_seed(1)
     hidden, head_dim, nh, nkv = 1024, 128, 8, 8
     set_quant_mode("int8")
     q = QKVParallelLinear(hidden, head_dim, nh, nkv)
     assert q.weight.dtype == torch.int8
-    # 三段各自加载并量化，不报错、scale 全部被写入(>0)
-    wq = torch.randn(nh * head_dim, hidden, dtype=torch.float16) * 0.1
-    wk = torch.randn(nkv * head_dim, hidden, dtype=torch.float16) * 0.1
-    wv = torch.randn(nkv * head_dim, hidden, dtype=torch.float16) * 0.1
-    q.weight_loader(q.weight, wq, "q")
-    q.weight_loader(q.weight, wk, "k")
-    q.weight_loader(q.weight, wv, "v")
-    assert (q.weight_scale > 0).all()
+    weights = [
+        torch.randn(nh * head_dim, hidden, dtype=torch.float16) * 0.1,
+        torch.randn(nkv * head_dim, hidden, dtype=torch.float16) * 0.1,
+        torch.randn(nkv * head_dim, hidden, dtype=torch.float16) * 0.1,
+    ]
+    for shard_id, weight in zip(("q", "k", "v"), weights, strict=True):
+        q.weight_loader(q.weight, weight, shard_id)
+    expected = [quant_per_channel(weight) for weight in weights]
+
+    assert torch.equal(q.weight, torch.cat([item[0] for item in expected]))
+    assert torch.equal(q.weight_scale, torch.cat([item[1] for item in expected]))
+    set_quant_mode(None)
+
+
+def test_merged_int8_loader_preserves_output_offsets():
+    from myvllm.layers.linear import MergedColumnParallelLinear, set_quant_mode
+    from myvllm.layers.quant import quant_per_channel
+
+    torch.manual_seed(2)
+    set_quant_mode("int8")
+    linear = MergedColumnParallelLinear(256, [128, 256])
+    weights = [torch.randn(128, 256), torch.randn(256, 256)]
+    for shard_id, weight in enumerate(weights):
+        linear.weight_loader(linear.weight, weight, shard_id)
+    expected = [quant_per_channel(weight) for weight in weights]
+
+    assert torch.equal(linear.weight, torch.cat([item[0] for item in expected]))
+    assert torch.equal(linear.weight_scale, torch.cat([item[1] for item in expected]))
     set_quant_mode(None)
 
 

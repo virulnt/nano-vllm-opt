@@ -507,24 +507,32 @@ class HybridSwapManager:
             self._mark_failed(record, error)
         return record
 
-    def poll_swap_out(self, seq_id: int, generation: int) -> bool:
-        """Publish D2H readiness only when all KV and GDN copies share a completed event."""
-        record = self._record(seq_id, generation)
+    def _transfer_ready(self, record: HybridStateCheckpoint, failure: str) -> bool:
+        """查询已排队 copy 的完成情况；设备错误按 fail-stop 抛出，不伪装成未完成。
+
+        失败记录也从这里进：只有确认 copy stream 已经停止，资源才可以回收，否则
+        ``_failed_copy_ready`` 会继续返回 False 或升级成 quarantine。
+        """
         if record.phase is TransferPhase.FAILED:
             if not self._failed_copy_ready(record):
                 return False
-            raise RuntimeError("hybrid swap D2H 失败") from record.error
-        if record.phase is not TransferPhase.SWAPPING_OUT:
-            return record.phase is TransferPhase.SWAPPED
+            raise RuntimeError(failure) from record.error
         assert record.event is not None
         try:
-            ready = record.event.query()
+            return record.event.query()
         except RuntimeError as error:
             record.error = error
             record.phase = TransferPhase.FAILED
             self._confirm_failed_stream_stopped(record)
-            raise RuntimeError("hybrid swap D2H 失败") from error
-        if not ready:
+            raise RuntimeError(failure) from error
+
+    def poll_swap_out(self, seq_id: int, generation: int) -> bool:
+        """Publish D2H readiness only when all KV and GDN copies share a completed event."""
+        record = self._record(seq_id, generation)
+        if record.phase not in (TransferPhase.FAILED, TransferPhase.SWAPPING_OUT):
+            # 已发布的 checkpoint 仍算完成；RESTORING 是另一趟传输，不由这里回答。
+            return record.phase is TransferPhase.SWAPPED
+        if not self._transfer_ready(record, "hybrid swap D2H 失败"):
             return False
         record.phase = TransferPhase.SWAPPED
         record.swap_out_ready_at = monotonic()
@@ -594,22 +602,11 @@ class HybridSwapManager:
     def poll_restore(self, seq_id: int, generation: int) -> bool:
         """Return ready only after KV and GDN H2D/scatter completion has joined."""
         record = self._record(seq_id, generation)
-        if record.phase is TransferPhase.FAILED:
-            if not self._failed_copy_ready(record):
-                return False
-            raise RuntimeError("hybrid swap H2D 失败") from record.error
-        if record.phase is not TransferPhase.RESTORING:
+        if record.phase not in (TransferPhase.FAILED, TransferPhase.RESTORING):
             return False
-        assert record.event is not None
-        try:
-            ready = record.event.query()
-        except RuntimeError as error:
-            record.error = error
-            record.phase = TransferPhase.FAILED
-            self._confirm_failed_stream_stopped(record)
-            raise RuntimeError("hybrid swap H2D 失败") from error
-        if not ready:
+        if not self._transfer_ready(record, "hybrid swap H2D 失败"):
             return False
+        # 相位仍留在 RESTORING：lease 要等 complete_restore 才归还。
         record.restore_ready_at = monotonic()
         record.cleanup_ready = True
         return True
@@ -666,15 +663,12 @@ class HybridSwapManager:
     def checkpoint_bytes(self, seq_id: int, generation: int) -> dict[str, int]:
         record = self._record(seq_id, generation)
         blocks = record.num_blocks
-        result = {
-            "kv_payload": self.payload[:, :, :blocks].numel() * self.payload.element_size(),
-            "gdn_conv": self.conv_staging.numel() * self.conv_staging.element_size(),
-            "gdn_recurrent": self.recurrent_staging.numel() * self.recurrent_staging.element_size(),
-        }
-        result["kv_scale"] = (
-            0
-            if self.scale_cache is None
-            else self.scale_cache[:, :, :blocks].numel() * self.scale_cache.element_size()
-        )
+        result = {"kv_payload": self.payload[:, :, :blocks].numel() * self.payload.element_size(),
+                  "gdn_conv": self.conv_staging.numel() * self.conv_staging.element_size(),
+                  "gdn_recurrent": self.recurrent_staging.numel() * self.recurrent_staging.element_size(), "kv_scale": (
+                0
+                if self.scale_cache is None
+                else self.scale_cache[:, :, :blocks].numel() * self.scale_cache.element_size()
+            )}
         result["total"] = sum(result.values())
         return result

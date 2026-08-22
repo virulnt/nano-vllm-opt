@@ -122,15 +122,8 @@ class Config:
     num_kvcache_blocks: int = -1
     # attention 后端（全链路 prefill+decode）："triton"（默认）| "cuda"（原生）|
     # "flash_attn"（仅原精度对比基线，需装库）。
-    # 算子后端主开关：为下面各子字段提供默认值，子字段显式传入时优先，解析在
-    # __post_init__ 完成并记入日志（声明式默认值来源，不是运行期 fallback）。
-    #   "triton"            全部走 Triton（历史默认，可显式传入以复现旧行为）
-    #   "cuda" / "cutlass"  性能优先：逐算子族在手写 CUDA 与 CUTLASS 间取实测更快的
-    #                       一个（当前默认）；两键当前解析结果相同，理由见
-    #                       _OPERATOR_BACKEND_DEFAULTS
-    # 默认脱离 Triton 是 CUTLASS/CUDA 迁移完成后的明确决定，分档取舍的冻结结论边界见
-    # docs/optimization-report.md。要强制某个算子族走
-    # 特定实现（数值对拍、复现旧路径）请显式传对应子字段，子字段一律压过主开关。
+    # 算子后端主开关为子字段提供默认值；"triton" 保留旧复现路径，"cutlass" 是性能
+    # 预设，输入别名 "cuda" 在初始化时规范化为 "cutlass"。显式子字段始终优先。
     operator_backend: str = "cutlass"
     attention_backend: str | None = None
     # Qwen3 decode Q/K Norm + RoPE + 量化 KV 写侧。默认 "auto" 在下方静态冻结
@@ -154,8 +147,7 @@ class Config:
     # "最近约 512 token"这个 token 数语义；不是"保护最近 2 个块"这个块数语义——
     # 后者在 16 粒度下只等价 32 token，保护强度形同虚设。
     kv_eviction_recent_window: int = 32
-    # 生产路径只保留 V/K page-mean score，不再携带滑动窗口等多策略分支。
-    kv_eviction_strategy: str = "score"
+    # 生产路径固定使用 V/K page-mean score，不提供策略选择面。
     # Prefix Cache 替换策略：决定 ref_count 归零的空闲块被覆盖的顺序。与
     # kv_eviction_*（active KV 的有损驱逐）是两套独立机制，不共享 victim 分数，
     # 命名空间也刻意分开。取值见 myvllm/engine/prefix_cache.py：
@@ -181,34 +173,13 @@ class Config:
     # 绑定被冻结的请求；这个只装 prefix 检查点的 GDN、内容寻址、可被任意请求命中。
     # 两者语义不同，共用一个预算会让「谁挤掉了谁」不可解释，因此刻意分开。
     hybrid_state_host_bytes: int = 0
-    # 同时在飞的 capture/restore 各需一份独立的连续 GPU staging：快照必须先在
-    # compute stream 上 D2D 到这里才能异步 D2H，否则下一步前向会覆盖 source
-    # （swap 那条路径读的是已冻结的请求，没有这个约束）。每份约等于一份检查点的
-    # 显存，必须在推导 KV block 数之前扣除，不能等 KV 池吃满显存后再补分配；只在
-    # ``hybrid_state_host_bytes > 0`` 时才扣，所以关闭 CPU 层时这个值不占任何显存。
-    #
-    # **默认取 2 而不是 1：一份 staging 无法流水线。** 传输在本步 postprocess 发起、
-    # 下一步 schedule 开头的 ``poll_host_captures`` 才回收，两者之间几乎没有 GPU 时间
-    # 流逝，于是下一步的检查点边界必然撞上 staging 仍在用而被跳过，隔一步丢一次。
-    # 实测 seed 相位的检查点写入覆盖率（Qwen3.5-4B，6 篇 2048 token 文档）：
-    #
-    #     interval=512   staging=1 → 50% (12/24)   staging=2 → 100% (24/24)
-    #     interval=1024  staging=1 → 92% (11/12)   staging=2 → 100% (12/12)
-    #     interval=2048  staging=1 → 100% (6/6)    staging=2 → 100% (6/6)
-    #
-    # 损失与 ``max_num_seqs`` 无关（1/2/4 都是 50%），是单缓冲的结构性结果而不是并发
-    # 争用，因此 staging=1 下没有任何配置手段能拿回来——调大 interval 只是把检查点变
-    # 稀疏，用密度换覆盖率，不是修复。写入覆盖就是 CPU 层存在的理由，省这一份显存等于
-    # 关掉一半的功能。
+    # 每趟 capture/restore 独占一份连续 GPU staging：capture 先在 compute stream 上
+    # D2D，异步 D2H 才不会读到下一步前向覆盖的 source。仅启用 host 层时才从 KV 预算
+    # 扣除；两份允许 postprocess 发起的传输与下一步的回收流水线并存，单份会跳过部分写入。
     hybrid_state_host_staging_slots: int = 2
-    # **测量对照开关**：False 时 CPU 层照常 capture，但查找侧看不见它，等价于
-    # 「只付写入税、不拿回填收益」。用来把 write-through 的成本与更深命中的收益
-    # 拆开量化（见 spec §7 的 B 臂）。它改变执行路径，因此必须在 Config 里显式声明
-    # 而不是由 benchmark 伸手改内部状态。生产配置不要动它。
+    # 测量对照：仍 capture，但 lookup 不可见，用来分离 write-through 成本。
     hybrid_state_host_lookup: bool = True
-    # **测量对照开关**：True 时命中 CPU 检查点的请求在准入处**同步**等 H2D 落地，
-    # 而不是让出一步走异步恢复队列。用来把「更深命中本身值多少」与「异步机制值多少」
-    # 拆开（spec §7 的 C 臂）。它会阻塞调度线程，生产配置不要开。
+    # 测量对照：命中时同步等待 H2D，而非进入异步恢复队列；生产保持关闭。
     hybrid_state_host_sync_restore: bool = False
     # Request preemption 的恢复策略。hybrid_swap 只为 Qwen3.5 text-only 的完整
     # Attention KV + GDN persistent state checkpoint 开放；不会悄悄退化为 recompute。
@@ -278,9 +249,11 @@ class Config:
     # 看到的上下文，属于 CLAUDE.md 禁止的 silent fallback。
     eagle3_draft_kv_max_tokens: int | None = None
 
-    # operator_backend -> 各子字段默认值。GEMM 与 producer 字段只在对应 quantization
-    # 下才被主开关填成非 triton 值：它们的既有断言要求非默认值必须搭配对应的
-    # quantization，否则 `operator_backend="cutlass"` 在未量化模型上会直接报错。
+    # 输入别名只在 Config 边界存在；下游与解析结果只看到 canonical plan。
+    _OPERATOR_BACKEND_ALIASES = {"cuda": "cutlass"}  # noqa: RUF012
+
+    # GEMM 与 producer 字段只在对应 quantization 下才由预设填成非 Triton 值，避免
+    # 普通 FP16 模型违反这些字段的量化作用域断言。
     _OPERATOR_BACKEND_DEFAULTS = {  # noqa: RUF012
         "triton": {
             "attention_backend": "triton",
@@ -289,19 +262,8 @@ class Config:
             "w8a8_int8_gemm_backend": "triton",
             "w8a8_fp8_gemm_backend": "auto_probe",
         },
-        # "cuda"/"cutlass" 当前逐字段解析结果相同（两键分开写因为相同来自实测而非
-        # 设计不变式，某算子族反超时只改一行）。GEMM 均指向 cutlass 而非手写 CUDA
-        # GEMM（operators/gemm/cuda、operators/quant_fp8/cuda）：后者结构性慢于
-        # tensor core 路线，是数值对拍用的 correctness-first 基线；历史逐 shape
-        # 原始表已在冻结阶段清理。要用手写 CUDA GEMM
-        # 请显式传 w8a8_int8_gemm_backend="cuda" / w8a8_fp8_gemm_backend="cuda"。
-        "cuda": {
-            "attention_backend": "cuda",
-            "w8a8_int8_producer_backend": "cuda",
-            "w8a8_fp8_producer_backend": "cuda",
-            "w8a8_int8_gemm_backend": "cutlass",
-            "w8a8_fp8_gemm_backend": "cutlass",
-        },
+        # 性能预设使用原生 attention/producer 与 CUTLASS GEMM；手写 CUDA GEMM
+        # 仍可由对应显式子字段选择，用作数值对拍基线。
         "cutlass": {
             "attention_backend": "cuda",
             "w8a8_int8_producer_backend": "cuda",
@@ -320,18 +282,17 @@ class Config:
     }
 
     def _resolve_operator_backend(self) -> None:
-        """把 None 的后端子字段解析成具体值，并记录解析结果。
+        """规范化预设并填充未显式指定的后端子字段。
 
         显式传入的子字段一律优先——这正是子字段默认值取 ``None`` 而不是 ``"triton"``
         的原因：用 ``"triton"`` 作默认就无法区分"用户显式要 Triton"和"用户没传"，
-        `operator_backend="cutlass"` 会静默覆盖前者。
-
-        解析结果写进日志（照 ``decode_qkv_preprocess_backend="auto"`` 的既有先例），
-        让"这次实际走哪条路径"始终是日志可查的事实，而不是从配置反推。
+        `operator_backend="cutlass"` 会静默覆盖前者，这正是本项目禁止的 silent fallback。
         """
+        requested_backend = self.operator_backend
+        self.operator_backend = self._OPERATOR_BACKEND_ALIASES.get(requested_backend, requested_backend)
         if self.operator_backend not in self._OPERATOR_BACKEND_DEFAULTS:
             raise ValueError(
-                f"operator_backend 必须是 {tuple(self._OPERATOR_BACKEND_DEFAULTS)} 之一，实际 {self.operator_backend!r}"
+                f"operator_backend 必须是 'triton'、'cutlass' 或输入别名 'cuda'，实际 {requested_backend!r}"
             )
         defaults = self._OPERATOR_BACKEND_DEFAULTS[self.operator_backend]
         triton_defaults = self._OPERATOR_BACKEND_DEFAULTS["triton"]
@@ -351,8 +312,9 @@ class Config:
 
         if self.operator_backend != "triton":
             logger.info(
-                "operator_backend=%r 解析为 %s（未列出的字段为显式传入或不适用于 quantization=%r）",
+                "operator_backend=%r%s 解析为 %s（未列出的字段为显式传入或不适用于 quantization=%r）",
                 self.operator_backend,
+                f"（由 {requested_backend!r} 规范化）" if requested_backend != self.operator_backend else "",
                 resolved,
                 self.quantization,
             )
@@ -391,8 +353,6 @@ class Config:
             raise ValueError("KV eviction preemption window 必须 >= 1")
         if self.kv_eviction_preemption_threshold < 1:
             raise ValueError("KV eviction preemption threshold 必须 >= 1")
-        if self.kv_eviction_strategy != "score":
-            raise ValueError("KV eviction 生产策略只支持 score")
         if self.kv_eviction_min_retained_tokens is not None:
             # score 页与 payload 解耦：原精度及两种量化 KV 都按同一物理 slot/head
             # 生命周期统计 V/K 范数比，不能因 payload dtype 而改变驱逐语义。

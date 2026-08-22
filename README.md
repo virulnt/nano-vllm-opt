@@ -28,6 +28,13 @@ FP8 W8A8（Shashwat42）产物；三档权重各自可搭配 BF16 KV 或运行�
 # FP8 W8A8 权重 + 运行时 FP8 KV（默认，启动终端对话）
 uv run python main.py
 
+# 附带初始消息后仍进入交互会话（与 `claude "..."` 一致）
+uv run python main.py "解释当前目录的推理链路"
+
+# 单次生成后退出；可将管道内容作为请求上下文（与 `claude -p` 一致）
+uv run python main.py -p "解释 FP8 KV 的约束"
+cat logs/server.log | uv run python main.py -p "总结下面的错误"
+
 # 默认关闭 Qwen thinking mode，以流式 Markdown 输出优先展示首 token；需要时显式开启
 uv run python main.py --thinking
 
@@ -38,9 +45,10 @@ uv run python main.py \
 
 终端对话使用 Rich 的轻量 inline transcript：生成时只刷新当前 assistant 卡片，完成后保留在
 终端 scrollback；每轮显示 input/output tokens、TTFT、TPOT、TTLT 和 prompt/decode/E2E 吞吐，`/stats`
-查看当前会话的 p50/p95/p99 SLI。输入采用简化的 Claude Code 快捷键：`Enter` 发送、`Ctrl+J` 换行，
-可直接粘贴多行代码；生成中按 `Ctrl+C` 强制中止当前请求并继续对话。`/clear` 清空本次上下文，
-`/exit`（或 `/quit`）退出。
+查看当前会话的 p50/p95/p99 SLI。输入采用简化的 Claude Code 快捷键：`Enter` 发送、`Ctrl+J` 或
+`\\` + `Enter` 换行，可直接粘贴多行代码；生成中按 `Ctrl+C` 强制中止当前请求并继续对话。`/clear`
+清空本次上下文，`/exit`（或 `/quit`）退出。`-p` / `--print` 仅输出回复正文后退出，
+`--output-format json` 可供脚本消费。
 
 该路径只为 8 层 full-attention 分配 paged KV，并为 24 层 Gated DeltaNet 按 active sequence
 维护 conv/recurrent state；序列结束、abort 或 preempt 时回收 state slot。RTX 4070 SUPER 上，

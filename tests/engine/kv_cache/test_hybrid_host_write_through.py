@@ -20,6 +20,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from helpers import make_scheduler_config
+
 from myvllm.engine.hybrid_prefix_offload import HybridPrefixTransferQuarantined
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
@@ -66,10 +68,8 @@ class FakeTransferHooks:
 
 def make_scheduler(host_bytes=PER_CHECKPOINT * 4, staging_slots=1, gpu_slots=4, num_blocks=64, host_lookup=True):
     Sequence.block_size = BLOCK_SIZE
-    cfg = SimpleNamespace(
-        max_num_seqs=8,
+    cfg = make_scheduler_config(
         max_num_batched_tokens=8192,
-        eos=-1,
         kvcache_block_size=BLOCK_SIZE,
         num_kvcache_blocks=num_blocks,
         enable_prefix_cache=True,

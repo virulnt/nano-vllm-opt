@@ -122,12 +122,24 @@ def test_prepare_prefill_mixed_batch_with_evicted_decode_seq():
     context = get_context()
     torch.cuda.synchronize()
 
-    # KV 可见长度：decode 序列 = 保留长度；prefill 序列 = 真实长度
-    seqlens_k = (context.cu_seqlens_k[1:] - context.cu_seqlens_k[:-1]).tolist()
-    assert seqlens_k == [decode_seq.retained_tokens, 300]
-    # decode 序列的写槽位与 prepare_decode 口径一致（保留长度推导）
+    assert input_ids.tolist() == [decode_seq.last_token, *range(300)]
+    assert positions.tolist() == [decode_seq.num_tokens - 1, *range(300)]
+    assert context.cu_seqlens_q.tolist() == [0, 1, 301]
+    assert context.cu_seqlens_k.tolist() == [0, decode_seq.retained_tokens, decode_seq.retained_tokens + 300]
+    assert context.max_seqlen_q == 300
+    assert context.max_seqlen_k == decode_seq.retained_tokens
+    assert context.query_lengths == (1, 300)
+    assert context.block_tables.tolist() == [
+        decode_seq.block_table,
+        [*prefill_seq.block_table, -1],
+    ]
+
     expected_slot = decode_seq.block_table[-1] * BS + decode_seq.last_block_num_tokens - 1
-    assert context.slot_mapping[0].item() == expected_slot
+    expected_prefill_slots = [
+        *range(prefill_seq.block_table[0] * BS, (prefill_seq.block_table[0] + 1) * BS),
+        *range(prefill_seq.block_table[1] * BS, prefill_seq.block_table[1] * BS + 44),
+    ]
+    assert context.slot_mapping.tolist() == [expected_slot, *expected_prefill_slots]
     # mixed batch 必须保留一次 model forward，但 attention metadata 分成
     # cache-backed decode 与 fresh prefill；后者不能继承整批 block table。
     assert context.prefill_groups is not None
@@ -167,9 +179,44 @@ def test_prepare_decode_uses_retained_addressing():
     torch.cuda.synchronize()
 
     # RoPE 位置 = 真实序号；上下文长度与槽位 = 保留长度推导（手工截断期望）
-    assert positions.item() == seq.num_tokens - 1
-    assert context.context_lens.item() == seq.retained_tokens
+    assert input_ids.tolist() == [seq.last_token]
+    assert positions.tolist() == [seq.num_tokens - 1]
+    assert context.cu_seqlens_q.tolist() == [0, 1]
+    assert context.cu_seqlens_k is None
+    assert context.max_seqlen_q == 1
+    assert context.max_seqlen_k == seq.retained_tokens
+    assert context.context_lens.tolist() == [seq.retained_tokens]
+    assert context.query_lengths == (1,)
     expected_slot = seq.block_table[-1] * BS + seq.last_block_num_tokens - 1
-    assert context.slot_mapping.item() == expected_slot
-    assert context.block_tables[0].tolist() == seq.block_table
+    assert context.slot_mapping.tolist() == [expected_slot]
+    assert context.block_tables.tolist() == [seq.block_table]
+    reset_context()
+
+
+@pytest.mark.gpu
+def test_prepare_prefill_keeps_multi_token_draft_metadata():
+    from myvllm.engine.model_runner import ModelRunner
+    from myvllm.utils.context import get_context, reset_context
+
+    bm = BlockManager(num_blocks=16, block_size=BS)
+    seq = prefilled(bm, 3 * BS + 5)
+    seq.num_cached_tokens = seq.num_tokens - 1
+    seq.stage_drafts([900, 901])
+    seq.num_scheduled_tokens = 3
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.block_size = BS
+    input_ids, positions = ModelRunner.prepare_prefill(runner, [seq])
+    context = get_context()
+    torch.cuda.synchronize()
+
+    assert input_ids.tolist() == [3 * BS + 4, 900, 901]
+    assert positions.tolist() == [3 * BS + 4, 3 * BS + 5, 3 * BS + 6]
+    assert context.cu_seqlens_q.tolist() == [0, 3]
+    assert context.cu_seqlens_k.tolist() == [0, 3 * BS + 7]
+    assert context.query_lengths == (3,)
+    expected_start = seq.block_table[-1] * BS + 4
+    assert context.slot_mapping.tolist() == [expected_start, expected_start + 1, expected_start + 2]
+    assert context.block_tables.tolist() == [seq.block_table]
+    assert context.prefill_groups is None
     reset_context()

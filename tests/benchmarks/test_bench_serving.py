@@ -27,7 +27,6 @@ def _args(**overrides):
         "attention_backend": "triton",
         "operator_backend": "cutlass",
         "kv_eviction_min_retained_tokens": None,
-        "kv_eviction_strategy": "score",
         "kv_eviction_recent_window": 32,
         "preemption_recovery": "recompute",
         "hybrid_swap_max_checkpoints": 1,

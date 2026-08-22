@@ -8,11 +8,12 @@ active eviction 又有损且改变有效 context，混在一起测吞吐无法�
 
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from helpers import make_scheduler_config
 
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.scheduler import Scheduler
@@ -48,15 +49,11 @@ def _check_pool(bm):
 
 def _scheduler(policy, **overrides):
     Sequence.block_size = BS
-    cfg = SimpleNamespace(
-        max_num_seqs=8,
+    cfg = make_scheduler_config(
         max_num_batched_tokens=4096,
-        eos=-1,
         kvcache_block_size=BS,
         num_kvcache_blocks=NUM_BLOCKS,
         prefix_cache_eviction_policy=policy,
-        ngram_max=3,
-        ngram_min=2,
         ngram_corpus_max_entries=1024,
         **overrides,
     )

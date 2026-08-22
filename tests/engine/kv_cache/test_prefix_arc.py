@@ -12,11 +12,10 @@
 
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from helpers import make_scheduler_config
 
 from myvllm.engine.block_manager import Block, BlockManager
 from myvllm.engine.prefix_cache import ArcFreeBlockQueue
@@ -104,25 +103,6 @@ def test_allocation_registers_the_active_partition_and_return_redeems_it():
     blocks[ghost].hash, blocks[ghost].last_accessed = 901, 11.0
     queue.append(ghost)
     assert ghost in queue._t2
-
-
-def test_a_shared_hit_alone_does_not_change_partition_ownership():
-    """作者的 allocator 在共享命中路径上不通知策略；``touch`` 因此不得改归属。
-
-    复用信号走的是 ``BlockManager.allocate`` 刷新 ``last_accessed``（见
-    ``test_shared_hit_refreshes_the_recency_key_through_block_manager``），不是 touch。
-    旧实现在这里把块记成「已复用」并路由进 T2，与作者不等价。
-    """
-    queue, blocks = _queue(4)
-    _fill(queue, blocks, [101, 202, 303, 404])
-    block_id = queue.pop_victim(-1)  # cold miss → 登记 T1_active
-
-    queue.touch(block_id)
-
-    assert block_id in queue._t1_active and block_id not in queue._t2_active
-    blocks[block_id].hash, blocks[block_id].last_accessed = 555, 20.0
-    queue.append(block_id)
-    assert block_id in queue._t1, "touch 不应把块推进 T2"
 
 
 def test_a_block_returning_without_a_hash_drops_its_active_registration():
@@ -541,10 +521,8 @@ def test_arc_reaches_the_engine_through_config_and_scheduler():
     from myvllm.engine.scheduler import Scheduler
 
     Sequence.block_size = BS
-    cfg = SimpleNamespace(
-        max_num_seqs=8,
+    cfg = make_scheduler_config(
         max_num_batched_tokens=1024,
-        eos=-1,
         kvcache_block_size=BS,
         num_kvcache_blocks=16,
         prefix_cache_eviction_policy="arc",

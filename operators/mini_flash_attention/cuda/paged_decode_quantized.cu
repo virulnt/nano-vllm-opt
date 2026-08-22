@@ -18,8 +18,7 @@ namespace {
 
 // 一个 block 处理一个 (batch, q_head)。token 组 g（= threadIdx.x / kLanesPerToken）负责
 // 每一物理页的第 g 个 token，组内 8 个 lane 各持 head_dim 的一段；页内没有 token 循环。
-// 之前是「一个 warp 一个 token」：32 lane 各读 4 字节、做 5 步全 warp 归约，访存指令和
-// 归约步数都按 token 线性增长。现在一条 LDG.E.128 喂满 4 个 token，归约降到 3 步。
+// 每 lane 用一条 LDG.E.128 载入 16 字节 payload，归约只在 token 组内进行。
 template <typename scalar_t, typename payload_t>
 __global__ void paged_decode_quantized_kernel(
     const scalar_t *__restrict__ q, const payload_t *__restrict__ k_cache, const payload_t *__restrict__ v_cache,

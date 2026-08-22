@@ -256,9 +256,8 @@ class BlockManager:
             # 破坏 LRU 的排序前提。
             block.last_accessed = max(block.last_accessed, seq.cache_access_time)
             if block_id in self.used_block_ids:
-                # 命中一个仍在用的共享块：不经过空闲队列，但「又有请求复用了它」
-                # 同样是复用信号，必须显式告知策略，否则全部共享命中都不可见。
-                self.free_block_ids.touch(block_id)
+                # 作者路径的共享命中不通知空闲块策略；刷新时间戳已保留这次访问，
+                # 块最终回池时会以新 recency 参与分区内排序。
                 block.ref_count += 1
             else:
                 block.ref_count = 1

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import myvllm.engine.kv_backend as kv_backend
+import operators.kv_cache.triton as triton_kv
 from myvllm.engine.kv_backend import (
     Fp16KVBackend,
     KVCacheStorage,
@@ -226,7 +227,7 @@ def test_quantized_store_dispatches_idempotent_score_and_layer_id(monkeypatch, w
     calls = []
 
     monkeypatch.setattr(
-        kv_backend,
+        triton_kv,
         "quantize_and_scatter_per_token_head",
         lambda *args, **kwargs: calls.append(kwargs),
     )
@@ -266,6 +267,38 @@ def _int8_storage(dtype, *, device="cpu", blocks=2, heads=2, head_dim=64, payloa
         k_scale_cache=torch.ones(blocks, 256, heads, dtype=torch.float32, device=device),
         v_scale_cache=torch.ones(blocks, 256, heads, dtype=torch.float32, device=device),
     )
+
+
+def test_quantized_backend_binds_store_and_consumer_at_construction(monkeypatch):
+    calls = []
+    expected = torch.randn(2, 2, 64)
+    monkeypatch.setattr(
+        triton_kv,
+        "quantize_and_scatter_per_token_head",
+        lambda *args, **kwargs: calls.append("store"),
+    )
+    monkeypatch.setattr(
+        kv_backend,
+        "varlen_prefill_triton",
+        lambda *args, **kwargs: calls.append("fresh") or expected,
+    )
+    backend = QuantizedKVBackend(KVQuantMode.INT8_PER_TOKEN_HEAD, "triton")
+    monkeypatch.setattr(
+        triton_kv,
+        "quantize_and_scatter_per_token_head",
+        lambda *args, **kwargs: pytest.fail("store 不应在热路径重新选择"),
+    )
+    monkeypatch.setattr(
+        kv_backend,
+        "varlen_prefill_triton",
+        lambda *args, **kwargs: pytest.fail("consumer 不应在热路径重新选择"),
+    )
+    q = torch.randn(2, 2, 64)
+
+    actual = backend.prefill(q, q, q, _int8_storage(torch.float16), _metadata(prefill=True, paged=False), 0.125)
+
+    assert actual is expected
+    assert calls == ["store", "fresh"]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -563,11 +596,8 @@ def test_cuda_backend_decode_dispatches_to_fused_kernel(monkeypatch):
 
     assert actual is sentinel
     assert len(calls) == 1
-    assert calls[0][0][0] is q
-    assert calls[0][0][1] is storage.k_cache
-    assert calls[0][0][3] is storage.k_scale_cache
-    assert calls[0][1]["scale"] == 0.125
-    assert calls[0][1]["max_context_len"] == 8192
+    assert calls[0][0] == (q, storage, metadata, 0.125)
+    assert calls[0][1] == {}
 
 
 @pytest.mark.gpu
@@ -933,7 +963,7 @@ def test_quantized_mixed_prefill_splits_fresh_from_cache_backed(monkeypatch):
     calls = []
 
     monkeypatch.setattr(
-        kv_backend,
+        triton_kv,
         "quantize_and_scatter_per_token_head",
         lambda *args, **kwargs: calls.append(("store", args[0].shape[0])),
     )
@@ -995,7 +1025,7 @@ def test_quantized_mixed_prefill_routes_decode_rows_to_decode_kernel(monkeypatch
     calls = []
 
     monkeypatch.setattr(
-        kv_backend,
+        triton_kv,
         "quantize_and_scatter_per_token_head",
         lambda *args, **kwargs: calls.append(("store", args[0].shape[0])),
     )
@@ -1039,7 +1069,7 @@ def test_quantized_mixed_prefill_rejects_incomplete_groups(monkeypatch):
         )
     )
     monkeypatch.setattr(
-        kv_backend,
+        triton_kv,
         "quantize_and_scatter_per_token_head",
         lambda *args, **kwargs: pytest.fail("metadata 非法时不应先写 cache"),
     )
@@ -1056,7 +1086,7 @@ def test_quantized_fresh_prefill_uses_triton_varlen_by_default(monkeypatch):
     expected = torch.randn(2, 2, 64)
     calls = []
 
-    monkeypatch.setattr(kv_backend, "quantize_and_scatter_per_token_head", lambda *a, **k: None)
+    monkeypatch.setattr(triton_kv, "quantize_and_scatter_per_token_head", lambda *a, **k: None)
     monkeypatch.setattr(
         kv_backend,
         "varlen_prefill_triton",

@@ -1,8 +1,9 @@
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from helpers import make_scheduler_config
 
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence, SequenceStatus
@@ -25,17 +26,14 @@ def make_sched(
     eviction=False,
 ):
     Sequence.block_size = block_size
-    cfg = SimpleNamespace(
+    cfg = make_scheduler_config(
         max_num_seqs=8,
         max_num_batched_tokens=max_tokens_budget,
-        eos=-1,
         kvcache_block_size=block_size,
         num_kvcache_blocks=num_blocks,
         speculative=spec,
         speculative_method=method,
         num_speculative_tokens=k,
-        ngram_max=3,
-        ngram_min=2,
         kv_eviction_min_retained_tokens=block_size * 4 if eviction else None,
     )
     return Scheduler(cfg)

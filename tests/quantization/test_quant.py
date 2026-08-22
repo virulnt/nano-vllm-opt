@@ -8,11 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 
-from myvllm.layers.quant import (
-    quant_per_channel,
-    quant_per_token,
-    quant_per_token_reference,
-)
+from myvllm.layers.quant import quant_per_channel, quant_per_token
+from operators.fused_quant.pytorch import quant_per_token_reference
 from operators.fused_quant.triton import quant_per_token as quant_per_token_triton
 
 # 本文件每个用例都要真实 CUDA（Triton kernel / CUDA graph / 设备张量），

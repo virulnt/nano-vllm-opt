@@ -76,23 +76,25 @@ class Scheduler:
     """
 
     def __init__(self, config: Config):
+        # 所有字段直接从 config 读取，不在本类里重复 Config 的默认值——Config 是
+        # 执行路径的唯一事实源（见 CLAUDE.md）。传非 Config 对象（测试桩）必须显式
+        # 提供 Scheduler 会读到的全部字段，见 `tests/helpers/scheduler_config.py`。
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        enable_prefix_cache = getattr(config, "enable_prefix_cache", True)
+        enable_prefix_cache = config.enable_prefix_cache
         gpu_index = (
             HybridStateIndex(
                 config.hybrid_state_cache_slots,
                 config.hybrid_state_cache_interval,
                 config.kvcache_block_size,
             )
-            if enable_prefix_cache and is_hybrid_model(getattr(config, "hf_config", None))
+            if enable_prefix_cache and is_hybrid_model(config.hf_config)
             else None
         )
-        # CPU 检查点层（V3-A）：容量由字节预算换算，与 HBM 槽位数无关——两者是
-        # 两种价格完全不同的存储，共用一个数量参数会让预算含义不可解释。
-        host_bytes = getattr(config, "hybrid_state_host_bytes", 0)
+        # host 内存容量
+        host_bytes = config.hybrid_state_host_bytes
         host_index = (
             HostCheckpointIndex(
                 host_checkpoint_capacity(config.hf_config, host_bytes),
@@ -113,7 +115,7 @@ class Scheduler:
                 # 查找可见性与 reset 所有权是两件事：关掉可见性只是让 match 看不见
                 # 它，目录本身仍归约束在 reset 时清空。混在一起会让对照组的 reset
                 # 漏清 host 层，warmup 之后的写入成本随之消失。
-                getattr(config, "hybrid_state_host_lookup", True),
+                config.hybrid_state_host_lookup,
             )
             if gpu_index is not None
             else None
@@ -130,37 +132,37 @@ class Scheduler:
         # 且引擎不得继续调度——与 hybrid swap 的 fatal 处理同一套原则。
         self._hybrid_prefix_fatal_error: BaseException | None = None
         # C 臂对照：命中 CPU 检查点时就地等 H2D，不走异步恢复队列。见 Config 注释。
-        self.host_sync_restore = bool(getattr(config, "hybrid_state_host_sync_restore", False))
+        self.host_sync_restore = bool(config.hybrid_state_host_sync_restore)
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
-            getattr(config, "prefix_cache_eviction_policy", "arc"),
+            config.prefix_cache_eviction_policy,
             enable_prefix_cache,
             self.gdn,
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
-        self.preemption_recovery = getattr(config, "preemption_recovery", "recompute")
-        self.hybrid_swap_overflow = getattr(config, "hybrid_swap_overflow", "recompute")
+        self.preemption_recovery = config.preemption_recovery
+        self.hybrid_swap_overflow = config.hybrid_swap_overflow
         self.swapping_out: deque[Sequence] = deque()
         self.swapped: deque[Sequence] = deque()
         self.restoring: deque[Sequence] = deque()
         self._swap_aborted: set[tuple[int, int]] = set()
         self._hybrid_swap_hooks: HybridSwapHooks | None = None
         self._hybrid_swap_fatal_error: HybridTransferQuarantined | None = None
-        self.speculative = getattr(config, "speculative", False)
-        self.speculative_method = getattr(config, "speculative_method", "ngram")
-        self.num_speculative_tokens = getattr(config, "num_speculative_tokens", 4)
-        self.eviction_enabled = getattr(config, "kv_eviction_min_retained_tokens", None) is not None
+        self.speculative = config.speculative
+        self.speculative_method = config.speculative_method
+        self.num_speculative_tokens = config.num_speculative_tokens
+        self.eviction_enabled = config.kv_eviction_min_retained_tokens is not None
         self.eviction: PagedEvictionRunner | None = None
         self.stats = EvictionStats()
         self.kv_pressure_critical = False
         self.step_id = 0
         self.recent_preemptions: deque[PreemptionEvent] = deque()
-        self.kv_eviction_high_watermark = getattr(config, "kv_eviction_high_watermark", 0.95)
-        self.kv_eviction_low_watermark = getattr(config, "kv_eviction_low_watermark", 0.90)
-        self.kv_eviction_preemption_window = getattr(config, "kv_eviction_preemption_window", 32)
-        self.kv_eviction_preemption_threshold = getattr(config, "kv_eviction_preemption_threshold", 2)
+        self.kv_eviction_high_watermark = config.kv_eviction_high_watermark
+        self.kv_eviction_low_watermark = config.kv_eviction_low_watermark
+        self.kv_eviction_preemption_window = config.kv_eviction_preemption_window
+        self.kv_eviction_preemption_threshold = config.kv_eviction_preemption_threshold
         self._last_critical_step = -1
         # eagle3 的 draft 在 worker 侧算（需要目标前向的融合特征和一次 GPU 前向），
         # 调度器只预留槽位，因此这里不构造任何 CPU 提案器，也没有共享语料。
@@ -176,7 +178,7 @@ class Scheduler:
                 config.num_speculative_tokens,
                 config.ngram_max,
                 config.ngram_min,
-                max_entries=getattr(config, "ngram_corpus_max_entries", 65536),
+                max_entries=config.ngram_corpus_max_entries,
             )
             if ngram
             else None
@@ -226,8 +228,9 @@ class Scheduler:
             self.stats.critical_steps += 1
             self._last_critical_step = self.step_id
 
-    def is_finished(self):
-        """引擎是否已无活可干。
+    @property
+    def _holds_resources_outside_run_queues(self) -> bool:
+        """是否还有持有资源、却不在 waiting/running 里的请求。
 
         ``prefix_restoring`` 必须算进来：这些请求既不在 waiting 也不在 running，但它们
         的 H2D 还在飞，漏掉会让 ``generate`` 在请求没跑完时就退出（与 B.5 记的
@@ -236,16 +239,16 @@ class Scheduler:
         在飞的 capture 同样算：请求走完不等于后台写入走完。提前宣告空闲，那份已经
         付过的 D2H 就再也没人 poll，host 槽位永远停在 CAPTURING，等于白搬一趟还漏掉
         一份容量。多转几步等它落地是有界的（一份 49.5 MiB 的 D2H）。
+
+        ``swapping_out``/``restoring``/``prefix_restoring``/``_host_captures`` 是真正
+        在飞的传输；``swapped`` 不是——它是 D2H 已落地、稳定停靠在 host 的请求，没有
+        DMA 在跑，但同样持有 host 检查点资源、既不在 waiting 也不在 running。
         """
-        return not (
-            self.waiting
-            or self.running
-            or self.swapping_out
-            or self.swapped
-            or self.restoring
-            or self.prefix_restoring
-            or self._host_captures
-        )
+        return bool(self.swapping_out or self.swapped or self.restoring or self.prefix_restoring or self._host_captures)
+
+    def is_finished(self):
+        """引擎是否已无活可干。"""
+        return not (self.waiting or self.running or self._holds_resources_outside_run_queues)
 
     @property
     def hybrid_state_index(self) -> HybridStateIndex | None:
@@ -360,27 +363,7 @@ class Scheduler:
             if seq is None:
                 continue
             seq.is_prefill = False
-            draft_limit = self.num_speculative_tokens
-            if self.speculative and self.eviction_enabled:
-                self._eviction_step_starts[seq.seq_id] = seq.retained_tokens
-                draft_limit = max_speculative_drafts_before_eviction_boundary(
-                    seq.retained_tokens, self.block_size, self.num_speculative_tokens
-                )
-            if self.speculative and self.speculative_method == "eagle3":
-                # 只预留长度；真实 draft 由 ModelRunner 在目标前向前回填。
-                if not seq.speculation_disabled and draft_limit > 0:
-                    seq.reserve_draft_slots(draft_limit)
-                    if not self.block_manager.can_append(seq):  # draft 需要的块不够
-                        seq.drop_drafts()
-            elif self.speculative and draft_limit > 0:
-                draft = self.proposer.propose(seq.token_ids)
-                if not draft:
-                    draft = self.corpus.lookup(seq.token_ids)  # 自身无重复，退而找共享语料
-                draft = draft[:draft_limit]
-                if draft:
-                    seq.stage_drafts(draft)
-                    if not self.block_manager.can_append(seq):  # draft 需要的块不够
-                        seq.drop_drafts()
+            self._stage_drafts(seq)
             seq.num_scheduled_tokens = 1 + len(seq.draft_tokens)
             self.block_manager.may_append(seq)
             num_batched_tokens += seq.num_scheduled_tokens
@@ -425,7 +408,9 @@ class Scheduler:
                         seq.seq_id,
                         num_cached_blocks,
                     )
-            seq.num_scheduled_tokens = self._align_prefill_chunk(seq, min(num_tokens, remaining))
+            chunk = min(num_tokens, remaining)
+            # 截断到下一个 GDN 检查点停靠点；策略见 ``GDNCheckpointManager.chunk_limit``。
+            seq.num_scheduled_tokens = chunk if self.gdn is None else self.gdn.chunk_limit(seq, chunk)
             num_batched_tokens += seq.num_scheduled_tokens
             completed = seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens
             if completed:
@@ -441,9 +426,10 @@ class Scheduler:
                 break
 
         # 预留必须晚于全部 allocate：命中槽位在 allocate 里被钉住，之后淘汰才不会
-        # 挑中本步正要载入的那一份。
-        for seq in scheduled_seqs:
-            self._reserve_hybrid_checkpoint(seq)
+        # 挑中本步正要载入的那一份。预留失败只是这一步没缓存成，不改变调度结果。
+        if self.gdn is not None:
+            for seq in scheduled_seqs:
+                self.gdn.reserve(seq)
 
         self._update_pressure_state()
         if not scheduled_seqs and (
@@ -451,11 +437,7 @@ class Scheduler:
             # 最后一笔在飞传输就会走到这里：引擎的循环条件是 is_finished()，而它在
             # poll 之前为 False，所以这条路径必然由真实调度入口走到，不是理论情形。
             not (self.waiting or self.running)
-            or self.swapping_out
-            or self.swapped
-            or self.restoring
-            or self.prefix_restoring
-            or self._host_captures
+            or self._holds_resources_outside_run_queues
             # 队首请求命中了 CPU 检查点但本步拿不到传输资源，它被有意推迟而不是降级。
             or self._restore_deferred
         ):
@@ -463,16 +445,37 @@ class Scheduler:
         assert scheduled_seqs
         return scheduled_seqs, num_prefill_seqs > 0
 
-    def _align_prefill_chunk(self, seq: Sequence, num_tokens: int) -> int:
-        """把 prefill chunk 截断到下一个 GDN 检查点停靠点；策略见 ``chunk_limit``。"""
-        if self.gdn is None:
-            return num_tokens
-        return self.gdn.chunk_limit(seq, num_tokens)
+    def _stage_drafts(self, seq: Sequence) -> None:
+        """给一个 decode 序列挂上本步的 draft token；块不够就整体退回非投机。
 
-    def _reserve_hybrid_checkpoint(self, seq: Sequence) -> None:
-        """本步末尾正好落在检查点边界时预留一个写回槽位；预留失败只是没缓存成。"""
-        if self.gdn is not None:
-            self.gdn.reserve(seq)
+        开启 eviction 时 draft 不能跨过 closure 边界，所以先按 ``retained_tokens``
+        收紧长度，并记下起点，供 postprocess 反证最终提交没有跨界。
+        """
+        if not self.speculative:
+            return
+        draft_limit = self.num_speculative_tokens
+        if self.eviction_enabled:
+            self._eviction_step_starts[seq.seq_id] = seq.retained_tokens
+            draft_limit = max_speculative_drafts_before_eviction_boundary(
+                seq.retained_tokens, self.block_size, self.num_speculative_tokens
+            )
+        if draft_limit <= 0:
+            return
+        if self.speculative_method == "eagle3":
+            # 只预留长度；真实 draft 由 ModelRunner 在目标前向前回填。
+            if seq.speculation_disabled:
+                return
+            seq.reserve_draft_slots(draft_limit)
+        else:
+            draft = self.proposer.propose(seq.token_ids)
+            if not draft:
+                draft = self.corpus.lookup(seq.token_ids)  # 自身无重复，退而找共享语料
+            draft = draft[:draft_limit]
+            if not draft:
+                return
+            seq.stage_drafts(draft)
+        if not self.block_manager.can_append(seq):  # draft 需要的块不够
+            seq.drop_drafts()
 
     def _settle_hybrid_checkpoint(self, seq: Sequence) -> None:
         """前向已完成：结算 GPU 层的 pin 与写回槽位，并把新边界排进 CPU 层。
@@ -753,67 +756,69 @@ class Scheduler:
             seq.status = SequenceStatus.FINISHED
             self.dead_seq_ids.append(seq.seq_id)
 
+    def _poll_swap_transfer(self, seq: Sequence, poll, queue: deque[Sequence]) -> bool:
+        """轮询一笔 hybrid swap 传输：隔离与「已确认停止」的故障走不同的回收路径。
+
+        隔离时不能证明 DMA 已停，只记 fatal 让后续 schedule 显式失败，资源留到
+        teardown；已停止的故障才允许当场回收该 generation 的全部 ownership。
+        """
+        try:
+            return poll(seq)
+        except HybridTransferQuarantined as error:
+            self.stats.swap_failures += 1
+            self._hybrid_swap_fatal_error = error
+            raise
+        except RuntimeError:
+            self.stats.swap_failures += 1
+            self._fail_hybrid_transfer(seq, queue)
+            raise
+
+    def _consume_swap_abort(self, seq: Sequence, deallocate: bool) -> bool:
+        """本代次是否已被 abort；是则在传输落地后的此刻才回收，绝不提前暴露资源。"""
+        key = (seq.seq_id, seq.swap_generation)
+        if key not in self._swap_aborted:
+            return False
+        self._swap_aborted.remove(key)
+        if deallocate:
+            self.block_manager.deallocate(seq)
+        assert self._hybrid_swap_hooks is not None
+        self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
+        self.dead_seq_ids.append(seq.seq_id)
+        return True
+
     def poll_hybrid_transfers(self) -> None:
         """Commit transfer completion at scheduler boundaries, never in a CUDA callback."""
         if self.preemption_recovery != "hybrid_swap":
             return
-        assert self._hybrid_swap_hooks is not None
+        hooks = self._hybrid_swap_hooks
+        assert hooks is not None
         for seq in list(self.swapping_out):
-            try:
-                done = self._hybrid_swap_hooks.poll_hybrid_swap_out(seq)
-            except HybridTransferQuarantined as error:
-                self.stats.swap_failures += 1
-                self._hybrid_swap_fatal_error = error
-                raise
-            except RuntimeError:
-                self.stats.swap_failures += 1
-                self._fail_hybrid_transfer(seq, self.swapping_out)
-                raise
-            if not done:
+            if not self._poll_swap_transfer(seq, hooks.poll_hybrid_swap_out, self.swapping_out):
                 continue
             released_blocks = self.block_manager.release_for_swap(seq)
             try:
-                self._hybrid_swap_hooks.release_hybrid_swap_source(seq)
+                hooks.release_hybrid_swap_source(seq)
             except RuntimeError:
                 self.block_manager.restore_swap_source_ownership(seq, released_blocks)
                 self.stats.swap_failures += 1
                 self._fail_hybrid_transfer(seq, self.swapping_out)
                 raise
             self.swapping_out.remove(seq)
-            key = (seq.seq_id, seq.swap_generation)
-            if key in self._swap_aborted:
-                self._swap_aborted.remove(key)
-                self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
-                self.dead_seq_ids.append(seq.seq_id)
+            if self._consume_swap_abort(seq, deallocate=False):
                 continue
             seq.status = SequenceStatus.SWAPPED
             self.swapped.append(seq)
             self.stats.swapped_requests_peak = max(self.stats.swapped_requests_peak, len(self.swapped))
 
         for seq in list(self.restoring):
-            try:
-                done = self._hybrid_swap_hooks.poll_hybrid_restore(seq)
-            except HybridTransferQuarantined as error:
-                self.stats.swap_failures += 1
-                self._hybrid_swap_fatal_error = error
-                raise
-            except RuntimeError:
-                self.stats.swap_failures += 1
-                self._fail_hybrid_transfer(seq, self.restoring)
-                raise
-            if not done:
+            if not self._poll_swap_transfer(seq, hooks.poll_hybrid_restore, self.restoring):
                 continue
             self.restoring.remove(seq)
-            key = (seq.seq_id, seq.swap_generation)
-            if key in self._swap_aborted:
-                self._swap_aborted.remove(key)
-                self.block_manager.deallocate(seq)
-                self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
-                self.dead_seq_ids.append(seq.seq_id)
+            if self._consume_swap_abort(seq, deallocate=True):
                 continue
             # An explicit wait_event retains the stream dependency even if a future
             # implementation polls readiness from a different host thread.
-            self._hybrid_swap_hooks.finish_hybrid_restore(seq)
+            hooks.finish_hybrid_restore(seq)
             seq.swap_num_blocks = 0
             if seq.num_cached_tokens < seq.num_prompt_tokens:
                 # 只有未缓存 prompt suffix 才是 chunked prefill。完整 prefill 刚产出首个
@@ -858,8 +863,7 @@ class Scheduler:
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
             seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
-                self._finish(seq)
+            self._check_finish(seq, token_id)
 
     def postprocess_speculative(self, seqs: list[Sequence], accepted_lists: list[list[int]]) -> None:
         """提交投机验证结果并维护 block-boundary 与开放尾块边界。"""

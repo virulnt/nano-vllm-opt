@@ -30,7 +30,7 @@ scale-only INT8/FP8 分页 KV Cache、融合 attention 与缓存管理。
 
 | 路径 | 职责 |
 | --- | --- |
-| `myvllm/engine/` | 调度、block manager、KV backend/layout、驱逐、PD、投机 |
+| `myvllm/engine/` | 调度、block manager、KV backend/layout、驱逐、投机 |
 | `operators/` | attention、量化、GEMM、KV cache 算子实现与独立 oracle |
 | `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN/SmoothQuant oracle |
 | `myvllm/layers/` | linear、attention、量化层、sampler 等模型组件 |

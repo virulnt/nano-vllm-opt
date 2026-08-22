@@ -1,4 +1,4 @@
-"""Qwen3.5 dense text backbone for the initial BF16 hybrid-model bring-up."""
+"""Qwen3.5 hybrid（full attention + GDN）text backbone，支持 BF16 与 W8A8 FP8 producer fusion。"""
 
 from typing import ClassVar
 

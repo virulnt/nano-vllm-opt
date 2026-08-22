@@ -1,9 +1,11 @@
 """KV cache 的 Triton store/dequant backend。"""
 
-from .materialize_quantized import materialize_paged_quantized_kv
+from .materialize_quantized import materialize_paged_quantized_kv as materialize_paged_quantized_kv
 from .store_fp16 import store_kvcache
-from .store_int8 import quantize_and_scatter_int8
-from .store_per_token_head import quantize_and_scatter_per_token_head
+from .store_per_token_head import (
+    quantize_and_scatter_int8,
+    quantize_and_scatter_per_token_head,
+)
 
 # materialize_paged_quantized_kv 刻意不进 __all__：它只是评测「乙档」的物化基线
 # （见 materialize_quantized.py 模块 docstring），不进生产推理路径。只允许
