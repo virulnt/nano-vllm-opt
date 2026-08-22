@@ -52,11 +52,19 @@ def _per_token_quant_int8_kernel(
     # 第二遍：乘以 scale 的倒数而不是逐元素除法——除法在 SM 上比乘法贵得多，
     # 而这里一行只算一次倒数，引入的误差远小于 1 LSB
     inv_scale = 1.0 / scale
+    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
+    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -127。条件是逐行标量，分支对整个
+    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    reciprocal_ok = inv_scale < float("inf")
     for k0 in range(0, K, BLOCK_K):
         offs = k0 + tl.arange(0, BLOCK_K)
         mask = offs < K
         vals = tl.load(x_row + offs, mask=mask, other=0.0).to(tl.float32)
-        q = tl.extra.cuda.libdevice.rint(vals * inv_scale)
+        if reciprocal_ok:
+            ratio = vals * inv_scale
+        else:
+            ratio = vals / scale
+        q = tl.extra.cuda.libdevice.rint(ratio)
         q = tl.clamp(q, -_SYM_MAX_TL, _SYM_MAX_TL)
         tl.store(q_row + offs, q.to(tl.int8), mask=mask)
 

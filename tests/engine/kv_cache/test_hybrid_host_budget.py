@@ -96,11 +96,15 @@ def _config(tmp_path, monkeypatch, *, hf_config=None, **kwargs):
 
 
 def test_host_tier_is_off_by_default(tmp_path, monkeypatch):
-    """默认路径必须一个 host 字节、一份 staging 都不额外要，旧行为完全不变。"""
+    """默认路径必须一个 host 字节都不额外要，旧行为完全不变。
+
+    staging 份数默认 2（单缓冲无法流水线，见 Config 注释），但它只在
+    ``hybrid_state_host_bytes > 0`` 时才参与显存推导，所以默认路径仍然零开销。
+    """
     config = _config(tmp_path, monkeypatch)
 
     assert config.hybrid_state_host_bytes == 0
-    assert config.hybrid_state_host_staging_slots == 1
+    assert config.hybrid_state_host_staging_slots == 2
 
 
 def test_host_bytes_must_be_a_non_negative_int(tmp_path, monkeypatch):

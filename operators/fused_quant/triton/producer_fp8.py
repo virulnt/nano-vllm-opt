@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .kernel import _validate_fp_input
+from .kernel import _validate_fp_input, _validate_rmsnorm_weight
 
 __all__ = ["rmsnorm_quantized_fp8", "silu_and_mul_quantized_fp8"]
 
@@ -61,7 +61,13 @@ def _rmsnorm_quant_fp8_kernel(
     tl.store(scale_ptr + row, scale)
 
     inv_scale = 1.0 / scale
-    scaled = output_f32 * inv_scale
+    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
+    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -448。条件是逐行标量，分支对整个
+    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    if inv_scale < float("inf"):
+        scaled = output_f32 * inv_scale
+    else:
+        scaled = output_f32 / scale
     # ±Inf：inv_scale 可能已是 0，vals*0 会产生伪 NaN（IEEE inf*0=nan）；显式饱和到
     # ±448（FP8 E4M3 没有 inf 编码），不依赖乘法自然产生的值。
     scaled = tl.where(output_f32 == float("inf"), _FP8_MAX_TL, scaled)
@@ -104,7 +110,13 @@ def _silu_and_mul_quant_fp8_kernel(
     tl.store(scale_ptr + row, scale)
 
     inv_scale = 1.0 / scale
-    scaled = output_f32 * inv_scale
+    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
+    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -448。条件是逐行标量，分支对整个
+    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    if inv_scale < float("inf"):
+        scaled = output_f32 * inv_scale
+    else:
+        scaled = output_f32 / scale
     scaled = tl.where(output_f32 == float("inf"), _FP8_MAX_TL, scaled)
     scaled = tl.where(output_f32 == float("-inf"), -_FP8_MAX_TL, scaled)
     is_nan = output_f32 != output_f32
@@ -128,12 +140,7 @@ def rmsnorm_quantized_fp8(
     """融合 RMSNorm、可选 residual add 与 per-token FP8 E4M3 A8。"""
     _validate_fp_input(x, "x")
     k = x.shape[-1]
-    if (
-        weight.device != x.device
-        or weight.dtype != x.dtype
-        or tuple(weight.shape) != (k,)
-    ):
-        raise ValueError("RMSNorm weight 必须与 x 同 device/dtype 且 shape=[K]")
+    _validate_rmsnorm_weight(weight, x, k)
     if residual is not None and (
         residual.device != x.device
         or residual.dtype != x.dtype

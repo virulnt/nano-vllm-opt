@@ -149,8 +149,23 @@ class Config:
     # 同时在飞的 capture/restore 各需一份独立的连续 GPU staging：快照必须先在
     # compute stream 上 D2D 到这里才能异步 D2H，否则下一步前向会覆盖 source
     # （swap 那条路径读的是已冻结的请求，没有这个约束）。每份约等于一份检查点的
-    # 显存，必须在推导 KV block 数之前扣除，不能等 KV 池吃满显存后再补分配。
-    hybrid_state_host_staging_slots: int = 1
+    # 显存，必须在推导 KV block 数之前扣除，不能等 KV 池吃满显存后再补分配；只在
+    # ``hybrid_state_host_bytes > 0`` 时才扣，所以关闭 CPU 层时这个值不占任何显存。
+    #
+    # **默认取 2 而不是 1：一份 staging 无法流水线。** 传输在本步 postprocess 发起、
+    # 下一步 schedule 开头的 ``poll_host_captures`` 才回收，两者之间几乎没有 GPU 时间
+    # 流逝，于是下一步的检查点边界必然撞上 staging 仍在用而被跳过，隔一步丢一次。
+    # 实测 seed 相位的检查点写入覆盖率（Qwen3.5-4B，6 篇 2048 token 文档）：
+    #
+    #     interval=512   staging=1 → 50% (12/24)   staging=2 → 100% (24/24)
+    #     interval=1024  staging=1 → 92% (11/12)   staging=2 → 100% (12/12)
+    #     interval=2048  staging=1 → 100% (6/6)    staging=2 → 100% (6/6)
+    #
+    # 损失与 ``max_num_seqs`` 无关（1/2/4 都是 50%），是单缓冲的结构性结果而不是并发
+    # 争用，因此 staging=1 下没有任何配置手段能拿回来——调大 interval 只是把检查点变
+    # 稀疏，用密度换覆盖率，不是修复。写入覆盖就是 CPU 层存在的理由，省这一份显存等于
+    # 关掉一半的功能。
+    hybrid_state_host_staging_slots: int = 2
     # **测量对照开关**：False 时 CPU 层照常 capture，但查找侧看不见它，等价于
     # 「只付写入税、不拿回填收益」。用来把 write-through 的成本与更深命中的收益
     # 拆开量化（见 spec §7 的 B 臂）。它改变执行路径，因此必须在 Config 里显式声明
@@ -180,7 +195,6 @@ class Config:
     #   "int8"      在线对照路径：加载 FP 权重后 per-channel 量化，激活 per-token 动态 int8
     #   "w8a8_int8" 离线交付路径：直载 compressed-tensors int-quantized 正式产物 + producer fusion
     #   "w8a8_fp8"  离线交付路径：直载 compressed-tensors float-quantized（FP8_DYNAMIC）正式产物
-    #   "w4a16"     权重 group int4 packed + group scale，激活保持 fp16
     # "w8a8" 是 "w8a8_int8" 的输入别名，__post_init__ 就地规范化，写法逐字对齐
     # kvcache_dtype 的 "int8" → "int8_per_token_head"（见 myvllm/engine/kv_quant.py）。
     quantization: str | None = None
@@ -232,7 +246,7 @@ class Config:
     # operator_backend -> 各子字段默认值。GEMM 与 producer 字段只在对应 quantization
     # 下才被主开关填成非 triton 值：它们的既有断言要求非默认值必须搭配对应的
     # quantization，否则 `operator_backend="cutlass"` 在未量化模型上会直接报错。
-    _OPERATOR_BACKEND_DEFAULTS = {
+    _OPERATOR_BACKEND_DEFAULTS = {  # noqa: RUF012
         "triton": {
             "attention_backend": "triton",
             "w8a8_int8_producer_backend": "triton",
@@ -263,7 +277,7 @@ class Config:
     }
 
     # 仅在对应 quantization 下才由主开关填值的字段。
-    _QUANT_SCOPED_BACKEND_FIELDS = {
+    _QUANT_SCOPED_BACKEND_FIELDS = {  # noqa: RUF012
         "w8a8_int8_producer_backend": "w8a8_int8",
         "w8a8_int8_gemm_backend": "w8a8_int8",
         "w8a8_fp8_producer_backend": "w8a8_fp8",
@@ -329,7 +343,7 @@ class Config:
         if self.quantization == "w8a8":
             logger.info("quantization %r 规范化为 %r", "w8a8", "w8a8_int8")
             self.quantization = "w8a8_int8"
-        assert self.quantization in (None, "int8", "w4a16", "w8a8_int8", "w8a8_fp8")
+        assert self.quantization in (None, "int8", "w8a8_int8", "w8a8_fp8")
         self._resolve_operator_backend()
         assert self.attention_backend in ("flash_attn", "triton", "cuda")
         assert 1 <= self.tensor_parallel_size <= 8

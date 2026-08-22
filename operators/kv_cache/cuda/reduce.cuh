@@ -72,19 +72,9 @@ __device__ __forceinline__ float block_reduce(float value, float identity, float
 /// \param value_absmax value 向量的 absmax。
 /// \param key_rms sqrt(Σ(k/key_absmax)²)，key_absmax<=0 时该项被 0 权重乘掉，不影响结果。
 /// \param value_rms sqrt(Σ(v/value_absmax)²)，同上（value_absmax<=0 时）。
-/// \param score_eps 分母下限，必须与 Triton/PyTorch oracle 使用同一常量。
+/// \param score_eps 分母下限
 /// \return 与 `value_norm/(key_norm+score_eps)` 代数等价的分数，但避免直接相乘
-/// absmax*rms——bf16/fp32 极值输入下该中间量会先溢出成 inf 再参与除法，产出
-/// NaN（`tests/kernels/test_store_kvcache_int8.py::test_int8_finite_bf16_extrema_produce_finite_stable_score`
-/// 实测触发）。早期版本按 key_absmax 单边归一
-/// （`(value_absmax/key_absmax)*rms` 之比），key_absmax 极小时该单边比值本身
-/// 会越界溢出，把真实有限值（如 key_absmax=1e-38, value_absmax=1.0，真值约
-/// 1.13e7）算成 inf——是比 NaN 更隐蔽的回归
-/// （`test_int8_small_key_absmax_produces_finite_stable_score` 实测触发）。
-/// 现按两个 absmax 中较大者 `m` 归一：两个比值 absmax/m 都落在 [0,1]，不会
-/// 反向放大。key_absmax<=0（key 恒零）时 m=value_absmax、key_absmax/m=0，
-/// 与旧的零 key 分支代数等价，不再需要单独分支。真值超出 FP32 值域时
-/// 饱和到 FLT_MAX：score 页是持久排序元数据，有限模型输入不得留下 inf。
+/// absmax*rms——bf16/fp32 极值输入下该中间量会先溢出成 inf 再参与除法，产出 NaN
 __device__ __forceinline__ float score_ratio(float key_absmax, float value_absmax, float key_rms, float value_rms,
                                              float score_eps) {
     const float m = fmaxf(key_absmax, value_absmax);

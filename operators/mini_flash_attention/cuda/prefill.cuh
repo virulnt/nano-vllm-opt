@@ -380,8 +380,11 @@ class Score {
     template <typename Tensor0>
     __device__ void compute_row_max(Tensor0 &row_max) const {
         // 每线程为 16x8 tile 的第 0/8 行计算局部最大值.
-        ElementAccum row_0_max = cuda::std::numeric_limits<ElementAccum>::min();
-        ElementAccum row_1_max = cuda::std::numeric_limits<ElementAccum>::min();
+        // 归约初值必须是 -inf: numeric_limits<float>::min() 是最小正正规数 (~1.18e-38),
+        // 整行 logit 为负时会把 row_max 抬到约 0, 减最大值稳定化失效; 随后 P 被转成
+        // FP16/BF16 参与 PV, exp 直接下溢成 0, 输出恒为 0.
+        ElementAccum row_0_max = -cuda::std::numeric_limits<ElementAccum>::infinity();
+        ElementAccum row_1_max = -cuda::std::numeric_limits<ElementAccum>::infinity();
         for (int n = 0; n < size<0>(score_); n++) {
             row_0_max = max(row_0_max, max(score_(n, 0), score_(n, 1)));
             row_1_max = max(row_1_max, max(score_(n, 2), score_(n, 3)));
@@ -468,18 +471,28 @@ class Softmax {
         auto new_row_max = cute::make_tensor<ElementAccum>(RowMaxTensorLayout{});
         score.compute_row_max(new_row_max);
 
-// 阶段 2: 对已有累加状态计算重标定系数.
+        // 阶段 2: 对已有累加状态计算重标定系数.
+        // 两处 -inf 需要单独处理, 否则 (-inf) - (-inf) 会产生 NaN:
+        //   - row_max_ 仍是 -inf 表示此前没有任何未被 mask 的列, expsum_ 与 rmem_ 都是 0,
+        //     重标定系数取 0 (即 exp(-inf - finite)) 既数学正确又不会放大出 inf;
+        //   - new_max 仍是 -inf 表示整行至今全被 mask (causal 下 kBlockN < kBlockM 时,
+        //     同一 M block 靠前的 warp 会遇到整块位于对角线右侧的 N tile),
+        //     指数化基准取 0, 使该行所有 exp2f 结果保持 0.
+        constexpr ElementAccum kNegInf = -cuda::std::numeric_limits<ElementAccum>::infinity();
+        ElementAccum max_scaled[2];
 #pragma unroll
         for (int i = 0; i < size<0>(row_max_); i++) {
-            ElementAccum new_max = max(new_row_max(i), row_max_(i));
-            rescale_(i) = exp2f((row_max_(i) - new_max) * softmax_scale_log2);
+            const ElementAccum prev_max = row_max_(i);
+            const ElementAccum new_max = max(new_row_max(i), prev_max);
             row_max_(i) = new_max;
+            rescale_(i) = prev_max == kNegInf ? ElementAccum{0} : exp2f((prev_max - new_max) * softmax_scale_log2);
+            max_scaled[i] = new_max == kNegInf ? ElementAccum{0} : new_max * softmax_scale_log2;
         }
 
         // 阶段 3: 用更新后的 row_max 指数化 score.
         float sum_0 = 0.0f, sum_1 = 0.0f;
-        const float max_scaled_0 = row_max_(0) * softmax_scale_log2;
-        const float max_scaled_1 = row_max_(1) * softmax_scale_log2;
+        const float max_scaled_0 = max_scaled[0];
+        const float max_scaled_1 = max_scaled[1];
 
 #pragma unroll
         for (int n = 0; n < size<0>(score.score()); n++) {

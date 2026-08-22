@@ -26,6 +26,7 @@ vLLM issue #45238 描述的失败模式，也是 V3-A 的目标场景。
 import argparse
 import hashlib
 import json
+import math
 import statistics
 import sys
 import time
@@ -69,9 +70,11 @@ def _percentile(values: list[float], fraction: float) -> float:
     """最近秩分位数。样本量小时它就是「第 k 大」，因此调用方必须一起报 n。"""
     if not values:
         return float("nan")
+    if not 0 <= fraction <= 1:
+        raise ValueError(f"fraction 必须在 [0, 1]，实际 {fraction}")
     ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
-    return ordered[index]
+    rank = max(1, math.ceil(fraction * len(ordered)))
+    return ordered[rank - 1]
 
 
 def drive(llm, prompts, params) -> tuple[float, list[float], list[float], str]:
@@ -128,7 +131,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-tokens", type=int, default=4)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     parser.add_argument("--host-bytes", type=int, default=0, help="CPU 检查点层预算；0 关闭（默认基线）")
-    parser.add_argument("--host-staging-slots", type=int, default=1)
+    parser.add_argument("--host-staging-slots", type=int, default=2)
     parser.add_argument("--max-num-seqs", type=int, default=2)
     parser.add_argument("--host-lookup", type=int, default=1, help="0 = 只 capture 不回填（B 臂）")
     parser.add_argument("--host-sync-restore", type=int, default=0, help="1 = 同步恢复对照（C 臂）")
@@ -226,11 +229,11 @@ def main(argv: list[str] | None = None) -> int:
         tpots = [value for replay in replays for value in replay[name]["tpot_s"]]
         phases[name]["ttft_samples"] = len(ttfts)
         phases[name]["ttft_median_s"] = statistics.median(ttfts) if ttfts else None
-        phases[name]["ttft_p95_s"] = _percentile(ttfts, 0.95)
+        phases[name]["ttft_p95_s"] = _percentile(ttfts, 0.95) if ttfts else None
         phases[name]["ttft_max_s"] = max(ttfts) if ttfts else None
         phases[name]["tpot_samples"] = len(tpots)
         phases[name]["tpot_median_s"] = statistics.median(tpots) if tpots else None
-        phases[name]["tpot_p95_s"] = _percentile(tpots, 0.95)
+        phases[name]["tpot_p95_s"] = _percentile(tpots, 0.95) if tpots else None
 
     capacity = {
         "kv_blocks": llm.config.num_kvcache_blocks,

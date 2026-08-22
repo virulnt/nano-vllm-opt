@@ -42,6 +42,28 @@ def test_cuda_operator_modules_do_not_import_triton():
     assert offenders == []
 
 
+def test_split_merge_constants_depend_on_backend_neutral_module():
+    neutral_module = "operators.mini_flash_attention.quantized_decode"
+    expected = {
+        "paged_decode_quantized_splitk.py": {
+            "DECODE_NUM_WARPS",
+            "MAX_QUANTIZED_DECODE_SPLITS",
+        },
+        "paged_decode_quantized_merge.py": {"MAX_QUANTIZED_DECODE_SPLITS"},
+    }
+    triton_dir = ROOT / "operators" / "mini_flash_attention" / "triton"
+
+    for filename, required_names in expected.items():
+        tree = ast.parse((triton_dir / filename).read_text(encoding="utf-8"))
+        imported_names = {
+            alias.name
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == neutral_module
+            for alias in node.names
+        }
+        assert required_names <= imported_names
+
+
 def test_layernorm_does_not_import_a_producer_backend_at_module_load():
     imports = _module_import_targets(ROOT / "myvllm/layers/layernorm.py")
     assert "operators.fused_quant.cuda" not in imports
@@ -64,11 +86,7 @@ import importlib
 import sys
 for name in {modules!r}:
     importlib.import_module(name)
-leaked = [
-    name for name in sys.modules
-    if (name.startswith("operators.") and ".triton" in name)
-    or name == "myvllm.layers.w4a16_triton"
-]
+leaked = [name for name in sys.modules if name.startswith("operators.") and ".triton" in name]
 if leaked:
     raise SystemExit("loaded Triton implementations: " + ", ".join(sorted(leaked)))
 """

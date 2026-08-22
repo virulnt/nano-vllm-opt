@@ -1,68 +1,73 @@
 ---
 type: 架构总览
 title: nano-vllm-opt 架构与能力边界
-description: 面向 Qwen3-4B 的 compressed-tensors W8A8 INT8/FP8、scale-only 分页 KV Cache 与显式 Triton/CUDA 推理链路总览，说明实现归属、对照来源和能力边界。
-tags: [architecture, inference, w8a8, kv-cache]
+description: 说明 Qwen3、Qwen3.5 text-only 与 Llama 的推理引擎如何组合 compressed-tensors W8A8、分页 KV、混合状态和显式算子后端，并界定当前证据范围。
+tags: [architecture, inference, w8a8, kv-cache, qwen35]
+openwiki:
+  roles: [architecture, repository]
+  change_kinds: [inference, quantization, lifecycle, backend]
+  source_paths: [myvllm/config.py, myvllm/engine/llm_engine.py, myvllm/engine/scheduler.py, myvllm/engine/model_runner.py]
+  symbols: [Config, LLMEngine, Scheduler, ModelRunner]
+  test_paths: [tests/engine/test_scheduler.py, tests/engine/test_model_runner_spec.py]
+  invariants: [目标算子与量化路径由配置显式选择且不可用时失败。, 正式 W8A8 只接受 compressed-tensors 工件。]
+  validation_commands: [uv run pytest tests/engine/test_scheduler.py tests/engine/test_model_runner_spec.py -q]
 ---
 
 # 架构与能力边界
 
-本仓库在 nano-vLLM 的小型推理引擎基础上，面向单张 RTX 4070 SUPER 12GB 的 Qwen3-4B 推理实验，连接三条核心优化：**compressed-tensors W8A8 INT8/FP8 权重与动态 A8 激活**、**在线 scale-only INT8/FP8 分页 KV Cache**、以及从 `operators/` 接线的 Triton 与显式 CUDA 注意力、producer 融合量化和 GEMM 算子。请求的调度、分页块表和模型计算由 `myvllm/` 管理；历史性能与质量数字及其适用边界由 `docs/optimization-report.md` 集中说明，不应被当前代码的可运行性替代。
+本仓库以 `myvllm/` 的同步 `LLMEngine` 为核心，服务 Qwen3-4B 的单卡量化推理，同时已接入 Qwen3.5 text-only 的混合 attention/Gated DeltaNet（GDN）模型。`Config` 在构造期将模型、量化工件、KV 格式、算子后端和可选生命周期特性校验为自洽组合；`Scheduler` 是请求状态和物理块引用的唯一宿主写入者，`ModelRunner` 只执行 rank-local 模型与设备侧缓存。
 
-## 事实裁决与能力归属
+发生冲突时遵循：当前任务要求 > 已确认 feature spec > `results/` 实测（当前工作树未提供该目录）> 代码、测试与配置 > README 和 wiki。`docs/optimization-report.md` 是历史实测说明而非当前功能开关的事实源；`data/`、`logs/`、`.codegraph/` 不作为架构证据。项目范围和导航由本页与[快速开始](../quickstart.md)承担。
 
-发生冲突时，本文档采用如下顺序：当前任务要求 > `.superpowers/specs/` 中已确认的 feature spec（本地保留、未随仓库公开）> `docs/optimization-report.md` 的历史实测与边界 > 当前代码、测试和配置 > README 与本 wiki。`data/`、`logs/`、`.codegraph/` 是生成物或索引，不作为事实源；`.superpowers/plans/` 是历史计划。项目范围与架构导航原先由 `docs/project-design-report.md` 和 `docs/architecture.md` 承担，两者已从仓库移除，改由本页和 [导航与任务路由](../quickstart.md) 承担。未实测的数字不构成已验证结论。
+## 系统归属
 
-| 类别 | 本仓库实际接线/实现 | 不能据此声称的能力 |
+| 系统 | 拥有者与职责 | 关键边界 |
 |---|---|---|
-| 调度和前缀复用 | `Scheduler`、`BlockManager`、`Sequence` 负责本仓库的接线、INT8 适配和驱逐协同 | 前缀链式哈希、引用计数、空闲队列来自 nano-vLLM 的既有设计；不是本项目原创 |
-| W8A8 | compressed-tensors `int-quantized` 与 `float-quantized` 分别匹配正式 `w8a8_int8`、`w8a8_fp8`；`config_groups` 语义与存储格式必须一致，见 [W8A8 工件与执行](../quantization/w8a8.md) | `rtn.py`、`smoothquant.py` 和在线 `int8` 不能替代该生产血缘；FP8_BLOCK 被明确拒绝 |
-| 注意力/融合量化 | `Config.operator_backend` 默认 `"cutlass"`，在配置期将 attention 与 producer 子后端解析为 CUDA；`"triton"` 明确保留 Triton 路径，`attention_backend="cuda"` 也可直接指定原生 CUDA | 算子包不自动择优；PyTorch 多数入口是 oracle。已解析目标 backend 不可用必须报错，不能在运行期退回 |
-| 8-bit KV | INT8 使用 signed `torch.int8`、FP8 使用 `torch.float8_e4m3fn`；两者都将逐 token、逐 KV head 的 FP32 scale 与 payload 分页同槽绑定；Triton 与显式 CUDA consumer 都直接融合读取 | 旧 asymmetric `uint8 + [scale,zero]` 仅是冻结对照；8-bit KV 不支持 FlashAttention；CUDA 正确性证据不能外推性能 |
-| W4A16 | `myvllm.layers.linear` 直接调用项目内 `myvllm.layers.w4a16_triton.w4a16_gemm`，GPTQ packed 权重当前仅支持 TP=1 | Marlin 已删除；不存在 `w4a16_backend` 配置、`marlin` extra 或 `operators/w4a16/` 多后端族 |
-| PD 与投机 | N-gram 在 scheduler 侧提案；EAGLE-3 由 scheduler 预留槽位并在 worker 侧维护 draft KV、生成提案；PD 是双 worker 原型 | EAGLE-3 尚无接受长度、W8A8/INT8 KV 组合或端到端性能结论；PD 不共享主引擎的 prefix cache/BlockManager |
-| 外部组件 | FlashAttention 仅对照后端；llm-compressor 生产量化工件 | 不应把外部库、上游 vLLM/nano-vLLM、EAGLE/SGLang 的能力归功本仓库 |
+| 请求与分页调度 | `LLMEngine`、`Scheduler`、`BlockManager`、`Sequence` | 前缀哈希、引用计数和空闲块队列是 nano-vLLM 的既有基础；本项目在其上接入量化、替换策略和状态恢复 |
+| KV 存储与 consumer | `kv_quant.py`、`kv_layout.py`、`kv_backend.py` 和 `operators/` | payload、FP32 scale、block table 的契约见[分页 KV Cache](kv-cache.md) |
+| 模型与量化 Linear | `myvllm/models/`、`myvllm/layers/`、`myvllm/quant/` | 正式 W8A8 的唯一输入是 compressed-tensors；RTN/SmoothQuant 仅是数学参考，见[正式 W8A8](../quantization/w8a8.md) |
+| 算子实现 | `operators/` | PyTorch、Triton、CUDA/CUTLASS 是显式后端，不自动择优或失败回退，见[算子子系统](../operators/overview.md) |
+| Qwen3.5 持久状态 | `hybrid_state.py`、`hybrid_prefix*.py`、`hybrid_swap.py` | GDN state 不属于 paged KV；其前缀检查点、host 层和 swap 由独立池管理，见[Qwen3.5 混合状态](../engine/hybrid-qwen35.md) |
+| 投机与 PD | `speculative.py`、`pd_engine.py` | EAGLE-3 已接线但只有正确性/生命周期证据；PD 是独立原型，见[投机解码](../engine/speculative.md)和[PD 原型](../engine/pd.md) |
 
 ## 主运行链路
 
 ```mermaid
 flowchart TD
-    Client["LLM 或 AsyncLLMEngine"] --> Engine["LLMEngine"]
-    Engine --> Sched["Scheduler 与 BlockManager"]
-    Sched --> Runner["ModelRunner"]
-    Runner --> Model["Qwen3 或 Llama 模型层"]
-    Runner --> Layout["KV layout 和 block table"]
-    Model --> KVBackend["KVCacheBackend"]
-    KVBackend --> Ops["operators 显式 Triton 或 CUDA attention"]
-    Model --> Gemm["INT8 或 FP8 GEMM 或 W4A16"]
-    Layout --> KVBackend
-    Sched --> Evict["PagedEvictionRunner 可选"]
+    Client["LLM 调用"] --> Engine["LLMEngine"]
+    Engine --> Scheduler["Scheduler 与 BlockManager"]
+    Scheduler --> Runner["ModelRunner"]
+    Runner --> Model["Qwen3 Qwen3.5 或 Llama"]
+    Model --> Store["KV backend 写入"]
+    Store --> Cache["分页 payload 与可选 FP32 scale"]
+    Cache --> Attention["显式 attention consumer"]
+    Attention --> Commit["Scheduler postprocess"]
+    Commit --> Prefix["前缀复用或替换"]
 ```
 
-图示为同步主引擎：`LLMEngine.step()` 先由 `Scheduler.schedule()` 分配 prefill/decode 批和物理块，随后 `ModelRunner.run()` 生成 device metadata 并执行模型，最后由 `postprocess` 提交 token、缓存进度和释放。驱逐仅在已配置时位于模型步之后。详见[引擎执行与调度](engine.md)、[分页 KV Cache](kv-cache.md)。
+图示为同步主引擎的所有权顺序。`LLMEngine.step()` 先调用 `Scheduler.schedule()` 分配 prefill/decode 工作和块，再由 runner 形成 device metadata 并运行模型；结果必须经 `postprocess` 提交 token、缓存进度和释放，之后才可能进行驱逐或前缀策略操作。调度账本与 CUDA graph 条件见[引擎执行](engine.md)。
 
-## 不可弱化的不变式
+## 不可弱化的契约
 
-1. **真实 W8A8 只接受 compressed-tensors。** `Config.__post_init__` 识别 `quant_method="compressed-tensors"` 后，以顶层 `format` 预判 `w8a8_int8` 或 `w8a8_fp8`，再由 `inspect_quant_artifact()` 按 `config_groups` 匹配 `QuantScheme` 并核对存储格式；检查、加载和 Linear 的严格契约见[W8A8 工件与执行](../quantization/w8a8.md)。
-2. **8-bit KV 是在线 scale-only 对称量化。** INT8 payload 是 signed `torch.int8`，FP8 payload 是 `torch.float8_e4m3fn`；每个 token、每个 KV head 都有同位置 FP32 scale，生命周期与物理 block 一致，绝不能脱离 payload 跨槽复用。模式名与执行分派集中在 `KVQuantMode`；详见[分页 KV Cache](kv-cache.md)。
-3. **`kvcache_block_size` 不是普通调参。** 默认 16，且必须为不小于 16 的 2 的幂；这是 Triton tile/warp 对齐以及布局、slot 映射、驱逐闭块判定共同依赖的硬约束。详见[引擎执行与调度](engine.md)。
-4. **禁止 silent fallback。** 未注册模型、未知量化/KV/注意力后端、缺失 FlashAttention、非法工件和 EAGLE-3 draft KV 超限均显式报错；EAGLE-3 前缀命中时会可观测地禁用该序列投机，而不是用残缺历史。W8A8 INT8 profile 非严格不兼容可观测地禁用 producer fusion 并发 `W8A8_DISPATCH` warning；FP8 `auto_probe` 是 Config 明确选择的实测路由，损坏的跨进程性能缓存只会触发重测，不会改变候选执行语义。算子注册表不自动选择后端。
-5. **评测口径必须指明路径。** fresh PPL 不读取 8-bit KV；只有 chunked 路径会消费分页量化 KV。性能、精度、抽样与环境口径见[质量评测协议](../profiling/evaluation.md)和[性能实验](../profiling/benchmarks.md)。
+1. **生产 W8A8 工件血缘。** 只有 `quant_method="compressed-tensors"` 且经 `inspect_quant_artifact()`、`QuantScheme` 验证的工件能进入 `w8a8_int8`/`w8a8_fp8`。在线 `int8`、`rtn.py`、`smoothquant.py` 不构成生产路径。
+2. **INT8 KV 的布局。** 当前 INT8 是在线、对称、逐 token、逐 KV head 的 signed `torch.int8` payload，加一个同槽 `torch.float32` scale；没有零点。FP8 同样有同槽 FP32 scale。scale 与物理块同生共死，且 INT8 新布局相对于退役的 `uint8 + [scale,zero]` 契约逐字节等大，不能称为 metadata 显存收益。
+3. **块大小。** `kvcache_block_size` 默认 16，必须是大于等于 16 的 2 的幂。这是 layout、slot、Triton tile 和完整块生命周期的共同约束，不是普通调度调参。Qwen3.5 的原精度 FlashAttention 路径另要求它是 256 的倍数。
+4. **显式失败。** 未知格式、无效 shape/dtype、缺失目标扩展或不支持的组合必须报错。`operator_backend`、`attention_backend` 与量化子后端在配置期解析；`auto`/`auto_probe` 仅在 Config 明确选择的静态能力矩阵或受限探测范围内路由，均不是运行期失败 fallback。
+5. **量化 CUDA attention 的证据范围。** `attention_backend="cuda"` 的 INT8/FP8 写入、prefix/chunked paged prefill 与 decode 已接线；量化 paged prefill 直接读取 payload、FP32 scale 页和 block table，不物化 dense KV，也不回落 Triton。现有证据是正确性与 standalone kernel CUDA graph capture/replay，不是端到端性能结论。
+6. **Qwen3.5 是受限新路径。** 仅 text-only、TP=1；FP16 KV 必须配 `flash_attn` 和 256 对齐块，FP8 KV 必须配 Triton。GDN 的 recurrent state 是每请求历史状态，不能伪装为 attention KV 页。
 
-## 页面导航
+## 导航与变更
 
-- [引擎执行与调度](engine.md)：请求状态、混合批、CUDA graph、TP 和 block size 传播。
-- [分页 KV Cache](kv-cache.md)：布局、backend、前缀复用、驱逐、物理生命周期。
-- [W8A8 工件与执行](../quantization/w8a8.md)：compressed-tensors INT8/FP8 生产血缘、方案与后端。
-- [模型层与加载](../model/layers.md)：Qwen3/Llama、TP Linear、attention 与采样。
-- [算子](../operators/overview.md)：Triton 接线、oracle、GEMM、KV 写入和 W4A16。
-- [异步引擎](../engine/async.md)、[N-gram/EAGLE-3 投机](../engine/speculative.md)与 [PD 原型](../engine/pd.md)：附加运行模型的状态所有权和能力边界。
-
-## 验证
+- [引擎执行](engine.md)：调度、混合批、提交顺序、块大小与 CUDA graph。
+- [分页 KV Cache](kv-cache.md)：量化布局、后端、驱逐与物理块生命周期。
+- [Qwen3.5 混合状态](../engine/hybrid-qwen35.md)：GDN state、前缀检查点、CPU offload 与 request swap。
+- [模型与层](../model/layers.md)：三类已注册模型及层级消费面。
+- [算子子系统](../operators/overview.md)：抽象、后端与具体 kernel。
+- [正式 W8A8](../quantization/w8a8.md)：工件预检和 Linear/GEMM 接线。
+- [投机解码](../engine/speculative.md)：N-gram/EAGLE-3 状态契约；[性能分析](../profiling/benchmarks.md)定义性能主张所需证据链。
 
 ```bash
-uv run pytest tests -q -m "not gpu"
-uv run pytest tests -q
+uv run pytest tests/engine/test_scheduler.py tests/engine/test_model_runner_spec.py -q
 ```
 
-第一条是 CPU 快回归；第二条在无 CUDA 时会按 `tests/conftest.py` 的 marker 跳过 GPU 用例，不能等同于 GPU kernel、CUDA graph 或真实模型验证。 graph 或真实模型验证。
+这是普通引擎改动的窄回归。改动 KV consumer、CUDA kernel、Qwen3.5 状态传输或性能结论时，应从对应页面的条件性 GPU/模型检查开始，而不默认把全仓模型实验当作快速验证。

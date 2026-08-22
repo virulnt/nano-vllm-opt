@@ -117,9 +117,10 @@ void check_store_fp16_inputs(const at::Tensor &key, const at::Tensor &value, con
         "key/value token rows must have contiguous [kv_heads, head_dim] layout");
     TORCH_CHECK(k_cache.is_contiguous() && v_cache.is_contiguous(),
                 "operators.kv_cache.cuda.store_fp16 requires contiguous caches");
-    TORCH_CHECK(
-        slot_mapping.scalar_type() == at::kInt && slot_mapping.dim() == 1 && slot_mapping.numel() == key.size(0),
-        "slot_mapping must be int32 [tokens]");
+    // kernel 按元素序索引 slot_mapping（不接受 stride），非连续视图会取到相邻 token 的槽位。
+    TORCH_CHECK(slot_mapping.scalar_type() == at::kInt && slot_mapping.dim() == 1 &&
+                    slot_mapping.numel() == key.size(0) && slot_mapping.is_contiguous(),
+                "slot_mapping must be contiguous int32 [tokens]");
     if (score_sum.has_value()) {
         const auto &score = score_sum.value();
         TORCH_CHECK(score.is_cuda() && score.device() == key.device() && score.scalar_type() == at::kFloat &&

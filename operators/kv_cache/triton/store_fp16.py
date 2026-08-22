@@ -79,7 +79,11 @@ def _store_score_kernel(
     if IS_FIRST_LAYER:
         tl.store(score_sum_ptr + index, score)
     else:
+        # 单层 score 已饱和到 FLT_MAX，但跨层累加仍会溢出成 inf，污染持久化的驱逐分数页
+        # （PagedEviction 的 argsort 因此失去排序语义）。add 后再 atomic_min 收回上界，
+        # 与 store_per_token_head.py 同一写法、与 CUDA 的 atomic_add_score 同一契约。
         tl.atomic_add(score_sum_ptr + index, score)
+        tl.atomic_min(score_sum_ptr + index, _FP32_MAX)
 
 
 def store_kvcache(
@@ -112,7 +116,9 @@ def store_kvcache(
     assert key.stride(-1) == 1 and value.stride(-1) == 1
     assert key.stride(1) == head_dim and value.stride(1) == head_dim
     assert k_cache.stride(1) == row_width and v_cache.stride(1) == row_width
+    # 两个 kernel 都按元素序读 slot_mapping_ptr + token（不传 stride）。
     assert slot_mapping.numel() == num_tokens
+    assert slot_mapping.ndim == 1 and slot_mapping.stride(0) == 1, "slot_mapping 必须连续"
     if score_sum is not None:
         if (
             score_sum.dtype != torch.float32

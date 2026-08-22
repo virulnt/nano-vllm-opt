@@ -137,11 +137,10 @@ def test_forward_quantized_matches_dynamic_forward_without_requantizing(kind, dt
         set_quant_mode(None)
 
 
-@pytest.mark.parametrize("mode", [None, "w4a16"])
-def test_forward_quantized_rejects_non_w8a8_modes(mode):
+def test_forward_quantized_rejects_non_w8a8_modes():
     from myvllm.layers.linear import ColumnParallelLinear, set_quant_mode
 
-    set_quant_mode(mode)
+    set_quant_mode(None)
     try:
         linear = ColumnParallelLinear(256, 128)
         with pytest.raises(RuntimeError, match="W8A8"):

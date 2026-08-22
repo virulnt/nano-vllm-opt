@@ -51,13 +51,8 @@ __global__ void attention_gate_quant_fp8_kernel(
     }
     const float inv_scale = 1.0f / s;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        const float y = static_cast<float>(row[i]);
-        // 极小 BF16 scale 的 reciprocal 可为 Inf；直接除法避免把零量化成饱和值。
-        if (isinf(inv_scale) && isfinite(y)) {
-            q[token * width + i] = __nv_fp8_e4m3(fminf(kFp8Max, fmaxf(-kFp8Max, __fdiv_rn(y, s))));
-        } else {
-            q[token * width + i] = quantize_fp8(y, inv_scale);
-        }
+        // 极小 BF16 scale 让 inv_scale 溢出成 Inf 的情形由 quantize_fp8 内的 quant_ratio 统一处理。
+        q[token * width + i] = quantize_fp8(static_cast<float>(row[i]), s, inv_scale);
     }
 }
 

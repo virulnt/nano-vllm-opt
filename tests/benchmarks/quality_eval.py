@@ -506,7 +506,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quantization",
         default="none",
-        choices=("none", "int8", "w8a8", "w8a8_fp8", "w4a16"),
+        choices=("none", "int8", "w8a8", "w8a8_fp8"),
     )
     parser.add_argument(
         "--kvcache-dtype",

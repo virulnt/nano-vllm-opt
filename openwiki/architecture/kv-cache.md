@@ -102,13 +102,13 @@ CUDA 量化 KV 当前定位为 **correctness-first**：测试覆盖引擎能力�
 完整变更面不是只加一个 kernel：
 
 1. 在 `myvllm/engine/kv_quant.py` 增加 `KVQuantMode`、规范名、payload dtype 和边界；别名只有兼容证据时才添加。
-2. 更新 `kv_layout.py` 的字节账和张量布局，确保预算计算与真实分配使用相同 `enable_eviction_score`。
+2. 更新 `kv_layout.py` 的字节账和张量布局，确保预算计算与真实分配使用相同 `enable_eviction_score`；混合模型只为 `full_attention` 层分配 paged KV，不能把 GDN recurrent state 计作 KV layer。
 3. 在 `operators/kv_cache/` 增加独立 PyTorch oracle 及所需 Triton/CUDA 写入；在 `operators/mini_flash_attention/` 增加对应 consumer，并更新算子族 `__init__.py` 的能力说明与本地 `test.py` 直接对拍。当前没有集中式 `SPEC` 注册层；若某后端未实现，应显式拒绝而非回退。
 4. 在 `kv_backend.py` 完成 `(KVQuantMode, attention_backend)` 构造、fresh/paged/decode 接线及 FlashAttention 拒绝语义；保持 fresh prefill 与分页 consumer 的既定分流。
 5. 核对 `Config` 校验、`ModelRunner` 分配/绑定、驱逐支持集合，以及真实消费者使用的 `myvllm` 导入路径。
 6. 先跑模式、布局和 backend CPU 测试，再跑写入、paged prefill/decode GPU 对拍；质量或性能声明还须走[质量门禁](../profiling/evaluation.md)和[性能分析](../profiling/benchmarks.md)。
 
-内部正确性不等于交付面正确：oracle 通过只说明数学；必须验证 `Config -> build_kv_backend -> Attention -> operators` 的实际导入、配置派发和消费链。
+内部正确性不等于交付面正确：oracle 通过只说明数学；必须验证 `Config -> build_kv_backend -> Attention -> operators` 的实际导入、配置派发和消费链。对 Qwen3.5，另须核对其受限 capability matrix 与独立 GDN state 生命周期，见[Qwen3.5 混合状态](../engine/hybrid-qwen35.md)。
 
 ## 聚焦验证
 
@@ -124,4 +124,4 @@ uv run pytest tests/kernels/test_paged_prefill_quantized_cuda.py tests/kernels/t
 # 条件性质量入口已归档；当前工作树不提供对应的评测命令。
 ```
 
-无需因普通块管理改动默认运行真实模型矩阵；只有跨越量化数学、consumer 或性能声明边界时，才执行对应 GPU、质量和端到端实验。�时，才执行对应 GPU、质量和端到端实验。�时，才执行对应 GPU、质量和端到端实验。
+无需因普通块管理改动默认运行真实模型矩阵；只有跨越量化数学、consumer 或性能声明边界时，才执行对应 GPU、质量和端到端实验。

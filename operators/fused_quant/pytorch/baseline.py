@@ -29,7 +29,11 @@ def quantize_per_token_ref(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     y_f32 = y.float()
     absmax = y_f32.abs().amax(dim=-1)
     scale = torch.where(absmax == 0, torch.ones_like(absmax), absmax / _SYM_MAX)
-    q = torch.round(y_f32 * (1.0 / scale).unsqueeze(-1))
+    # 倒数溢出（BF16 subnormal 行）时改用除法：其余行仍走乘倒数，与三个 backend 的
+    # quant_ratio 同口径，正常输入的舍入结果不变。
+    inv_scale = (1.0 / scale).unsqueeze(-1)
+    scale_col = scale.unsqueeze(-1)
+    q = torch.round(torch.where(inv_scale.isfinite(), y_f32 * inv_scale, y_f32 / scale_col))
     q = q.clamp(-_SYM_MAX, _SYM_MAX).to(torch.int8)
     return q, scale
 

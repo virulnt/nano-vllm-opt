@@ -137,13 +137,13 @@ __global__ void rmsnorm_quant_fp8_kernel(const scalar_t *__restrict__ x, const s
             __align__(8) __nv_fp8_e4m3 out[kVec];
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
-                out[j] = quantize_fp8(vals[j], inv_scale);
+                out[j] = quantize_fp8(vals[j], row_scale, inv_scale);
             }
             q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
-            q_row[i] = quantize_fp8(row[i], inv_scale);
+            q_row[i] = quantize_fp8(row[i], row_scale, inv_scale);
         }
     }
 }
@@ -216,13 +216,13 @@ __global__ void silu_mul_quant_fp8_kernel(const scalar_t *__restrict__ x, __nv_f
             __align__(8) __nv_fp8_e4m3 out[kVec];
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
-                out[j] = quantize_fp8(static_cast<float>(vals[j]), inv_scale);
+                out[j] = quantize_fp8(static_cast<float>(vals[j]), row_scale, inv_scale);
             }
             q_vec[i] = *reinterpret_cast<const uint2 *>(out);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
-            q_row[i] = quantize_fp8(static_cast<float>(y_row[i]), inv_scale);
+            q_row[i] = quantize_fp8(static_cast<float>(y_row[i]), row_scale, inv_scale);
         }
     }
 }

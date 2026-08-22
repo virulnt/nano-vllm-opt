@@ -7,14 +7,6 @@ from myvllm.layers.quant import fp8_quant_per_token, quant_per_channel, quant_pe
 from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
 
-
-def w4a16_gemm(*args, **kwargs):
-    """W4A16 是显式 Triton 模式；其他执行方案不加载其实现模块。"""
-    from myvllm.layers.w4a16_triton import w4a16_gemm as _impl
-
-    return _impl(*args, **kwargs)
-
-
 # 未融合路径（producer 没有直接吐出预量化 A8）时，按执行方案选激活量化 kernel——
 # W8A8_INT8 与 W8A8_FP8 的权重/GEMM 已经分叉，激活量化如果仍硬调 INT8 版
 # quant_per_token，会把 FP8 层的激活错误量化成 int8 传给 FP8 GEMM（dtype 不匹配，
@@ -38,8 +30,7 @@ _W8A8_FP8_GEMM_BACKEND = "auto_probe"
 # 离线 compressed-tensors 产物路径；三者在 GEMM 语义上分别对应
 # `myvllm/quant/scheme.py:match_execution_plan` 匹配表的 W8A8_INT8/W8A8_FP8 两行
 # （在线 int8 与离线 int8 复用同一执行方案，权重/激活语义
-# 逐位相同，区别只在权重来自在线量化还是产物直载）。"w4a16" 不在这张表里，
-# 走 LinearBase 里独立的 packed-int4 分支，不经 QuantScheme。
+# 逐位相同，区别只在权重来自在线量化还是产物直载）。
 _EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
     "int8": ExecutionPlan.W8A8_INT8,
     "w8a8_int8": ExecutionPlan.W8A8_INT8,
@@ -50,7 +41,7 @@ _EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
 def set_quant_mode(mode: str | None):
     """设置后续构造 Linear 层使用的进程级量化模式。"""
     global _QUANT_MODE
-    assert mode in (None, "int8", "w4a16", "w8a8_int8", "w8a8_fp8")
+    assert mode in (None, "int8", "w8a8_int8", "w8a8_fp8")
     _QUANT_MODE = mode
 
 
@@ -130,10 +121,9 @@ def divide(numerator, denominator):
 
 
 class LinearBase(nn.Module):
-    """FP、W8A8、在线 INT8 与 W4A16 线性层的公共存储和执行入口。
+    """FP、W8A8 与在线 INT8 线性层的公共存储和执行入口。
 
-    FP/INT8 权重遵循 ``[out_features, in_features]``；W4A16 保持
-    ``[K // 8, N]`` 的 GPTQ packed 布局。具体子类决定 TP 分片维与 collective。
+    权重遵循 ``[out_features, in_features]``；具体子类决定 TP 分片维与 collective。
     ``forward_quantized`` 只接受上游已经生成的 per-token A8，不允许再次动态量化。
     """
 
@@ -161,7 +151,6 @@ class LinearBase(nn.Module):
         self.quantized = self.execution_plan is not None
         self.offline_w8a8 = self.quant_mode in ("w8a8_int8", "w8a8_fp8")
         self.producer_fused = self.offline_w8a8 and _W8A8_PRODUCER_FUSION
-        self.w4a16 = self.quant_mode == "w4a16"
         if self.quantized:
             if self.offline_w8a8:
                 assert self.tp_size == 1, "compressed-tensors W8A8 当前仅支持 tp=1"
@@ -180,20 +169,6 @@ class LinearBase(nn.Module):
             self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=weight_dtype), requires_grad=False)
             scale_dtype = torch.float32 if self.offline_w8a8 else torch.float16
             self.register_buffer("weight_scale", torch.empty(output_size, dtype=scale_dtype))
-            self.weight_scale.weight_loader = self.weight_loader
-        elif self.quant_mode == "w4a16":
-            # GPTQ 原生 layout：沿 K（输入维）每 8 个 int4 LSB-first 打包进一个 int32，
-            # 输出维在 dim 1，便于 loader 直接 copy checkpoint 的 qweight/scales，
-            # 也让 forward 传给 w4a16_gemm 的张量稳定（重排缓存可命中）。
-            self.g_size = 128
-            assert input_size % 8 == 0 and input_size % self.g_size == 0
-            self.weight = nn.Parameter(
-                torch.empty(input_size // 8, output_size, dtype=torch.int32), requires_grad=False
-            )
-            # weight_scale 设为 Parameter（非 buffer），使 loader 的 get_parameter 能寻址到它
-            self.weight_scale = nn.Parameter(
-                torch.empty(input_size // self.g_size, output_size, dtype=torch.float16), requires_grad=False
-            )
             self.weight_scale.weight_loader = self.weight_loader
         else:
             self.weight = nn.Parameter(torch.empty(output_size, input_size))
@@ -304,11 +279,6 @@ class ColumnParallelLinear(LinearBase):
         if self.quantized and param is self.weight_scale:
             param.copy_(loaded_weight)
             return
-        if self.w4a16:
-            # GPTQ 直存：qweight/scales 直接 copy（tp=1 无需分片）；输出维在 dim 1
-            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
-            param.data.copy_(loaded_weight)
-            return
         shard_size = self.weight.size(self.tp_dim)
         start_idx = self.tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
@@ -323,11 +293,6 @@ class ColumnParallelLinear(LinearBase):
             param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.w4a16:
-            y = w4a16_gemm(x, self.weight, self.weight_scale, self.g_size)
-            if self.bias is not None:
-                y = y + self.bias
-            return y
         if self.quantized:
             x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
             return self._forward_w8a8(x_q, x_scale, out_dtype=x.dtype)
@@ -349,13 +314,6 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         super().__init__(input_size, sum(output_sizes), bias, quantize=quantize)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int):
-        if self.w4a16:
-            # GPTQ 直存：按输出维（dim 1）把该 shard 放进合并权重/scale 的对应区段
-            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
-            shard_offset = sum(self.output_sizes[:loaded_shard_id])
-            shard_size = self.output_sizes[loaded_shard_id]
-            param.data.narrow(1, shard_offset, shard_size).copy_(loaded_weight)
-            return
         shard_offset = sum(self.output_sizes[:loaded_shard_id]) // self.tp_size
         shard_size = self.output_sizes[loaded_shard_id] // self.tp_size
         if self.quantized and param is self.weight_scale:
@@ -405,11 +363,6 @@ class QKVParallelLinear(ColumnParallelLinear):
         else:
             shard_size = self.num_kv_heads * self.head_size
             shard_offset = self.num_heads * self.head_size + self.num_kv_heads * self.head_size
-        if self.w4a16:
-            # GPTQ 直存：按输出维（dim 1）把 q/k/v 放进合并 qkv 权重/scale 的对应区段
-            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
-            param.data.narrow(1, shard_offset, shard_size).copy_(loaded_weight)
-            return
         if self.quantized and param is self.weight_scale:
             param.narrow(0, shard_offset, shard_size).copy_(loaded_weight)
             return
@@ -448,11 +401,6 @@ class RowParallelLinear(LinearBase):
         if param.data.ndim == 1:  # bias，不量化
             param.data.copy_(loaded_weight)
             return
-        if self.w4a16:
-            # GPTQ 直存：qweight/scales 直接 copy（tp=1 无需沿输入维分片）
-            assert self.tp_size == 1, "w4a16 暂不支持 TP>1（packed 权重分片未实现）"
-            param.data.copy_(loaded_weight)
-            return
         shard_size = self.weight.size(self.tp_dim)
         start_idx = self.tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, shard_size)
@@ -467,11 +415,7 @@ class RowParallelLinear(LinearBase):
             param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.w4a16:
-            y = w4a16_gemm(x, self.weight, self.weight_scale, self.g_size)
-            if self.bias is not None and self.tp_rank == 0:
-                y = y + self.bias
-        elif self.quantized:
+        if self.quantized:
             x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
             return self._forward_w8a8(x_q, x_scale, out_dtype=x.dtype)
         else:

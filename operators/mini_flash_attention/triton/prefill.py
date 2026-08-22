@@ -176,11 +176,17 @@ def _varlen_prefill_kernel(
     tl.store(o_ptrs, out.to(Out_ptr.dtype.element_ty), mask=mask_m[:, None])
 
 
-def _check_prefill_args(q, num_kv_heads):
+def _check_prefill_args(q, num_kv_heads, cu_seqlens_q, cu_seqlens_k):
     _, num_q_heads, head_dim = q.shape
     assert head_dim & (head_dim - 1) == 0, f"head_dim 必须是 2 的幂，收到 {head_dim}"
     assert num_q_heads % num_kv_heads == 0, "num_q_heads 必须是 num_kv_heads 的整数倍"
     assert q.dtype in (torch.float16, torch.bfloat16), f"仅支持 fp16/bf16，收到 {q.dtype}"
+    # kernel 按元素序读 CuSeqlensQ/K_ptr + seq_idx（不传 stride）：非连续视图会取到相邻
+    # 元素，序列边界整体错位，输出没有任何运行期迹象地读到别的序列的 KV。
+    for name, tensor in (("cu_seqlens_q", cu_seqlens_q), ("cu_seqlens_k", cu_seqlens_k)):
+        assert tensor.dtype == torch.int32, f"{name} 必须为 int32，收到 {tensor.dtype}"
+        assert tensor.ndim == 1 and tensor.stride(0) == 1, f"{name} 必须为连续一维 tensor"
+    assert cu_seqlens_q.numel() == cu_seqlens_k.numel(), "cu_seqlens_q/k 长度必须一致"
 
 
 def varlen_prefill_triton(
@@ -207,7 +213,7 @@ def varlen_prefill_triton(
     """
     total_q, num_q_heads, head_dim = q.shape
     _, num_kv_heads, _ = k.shape
-    _check_prefill_args(q, num_kv_heads)
+    _check_prefill_args(q, num_kv_heads, cu_seqlens_q, cu_seqlens_k)
     if scale is None:
         scale = head_dim ** -0.5
 
@@ -271,7 +277,7 @@ def paged_prefill_triton(
     """
     total_q, num_q_heads, head_dim = q.shape
     num_blocks, block_size, num_kv_heads, _ = k_cache.shape
-    _check_prefill_args(q, num_kv_heads)
+    _check_prefill_args(q, num_kv_heads, cu_seqlens_q, cu_seqlens_k)
     assert block_tables.stride(1) == 1, "block_tables 需按行连续"
     bm, bn, num_warps, num_stages = _prefill_tile_config(block_size, int8=False)
     assert block_size % bn == 0, \
@@ -338,7 +344,7 @@ def paged_prefill_quantized_triton(
     """
     total_q, num_q_heads, head_dim = q.shape
     num_blocks, block_size, num_kv_heads, _ = k_cache.shape
-    _check_prefill_args(q, num_kv_heads)
+    _check_prefill_args(q, num_kv_heads, cu_seqlens_q, cu_seqlens_k)
     if k_cache.dtype != v_cache.dtype or k_cache.dtype not in (
         torch.int8,
         torch.float8_e4m3fn,

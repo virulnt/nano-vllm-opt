@@ -45,6 +45,15 @@ def _make_storage(num_blocks: int, block_size: int, kv_heads: int, head_dim: int
     return k_cache, v_cache, k_scales, v_scales
 
 
+def _make_score(num_blocks: int, block_size: int, kv_heads: int) -> torch.Tensor:
+    """分数页与 payload 共用物理槽布局：shape 必须是 ``payload.shape[:-1]``。
+
+    早先这里按一维 ``[num_blocks]`` 分配，两个 backend 的入口校验都会直接拒绝，
+    数值对拍和 graph 验证还没开始就报错。
+    """
+    return torch.zeros(num_blocks, block_size, kv_heads, dtype=torch.float32, device=DEV)
+
+
 def _make_kv(kind: str, tokens: int, kv_heads: int, head_dim: int, dtype: torch.dtype,
             seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     torch.manual_seed(seed)
@@ -146,7 +155,7 @@ def _numeric_cases(report: Report, label: str, fn) -> None:
 
                         ref = _make_storage(NUM_BLOCKS, block_size, kv_heads, head_dim, dtype)
                         got = _make_storage(NUM_BLOCKS, block_size, kv_heads, head_dim, dtype)
-                        score_ref = torch.zeros(NUM_BLOCKS, dtype=torch.float32, device=DEV)
+                        score_ref = _make_score(NUM_BLOCKS, block_size, kv_heads)
                         score_got = torch.zeros_like(score_ref)
 
                         scatter_int8_reference(key, value, slots, *ref, score_ref)
@@ -165,7 +174,7 @@ def _numeric_cases(report: Report, label: str, fn) -> None:
 
             ref = _make_storage(NUM_BLOCKS, block_size, kv_heads, head_dim, dtype)
             got = _make_storage(NUM_BLOCKS, block_size, kv_heads, head_dim, dtype)
-            score_ref = torch.zeros(NUM_BLOCKS, dtype=torch.float32, device=DEV)
+            score_ref = _make_score(NUM_BLOCKS, block_size, kv_heads)
             score_got = torch.zeros_like(score_ref)
 
             scatter_int8_reference(key, value, slots, *ref, score_ref)
@@ -196,7 +205,7 @@ def _numeric_cases(report: Report, label: str, fn) -> None:
         slots = torch.full((tokens,), -1, device=DEV, dtype=torch.int32)
         ref = _make_storage(NUM_BLOCKS, block_size, kv_heads, head_dim, dtype)
         got = _make_storage(NUM_BLOCKS, block_size, kv_heads, head_dim, dtype)
-        score_ref = torch.zeros(NUM_BLOCKS, dtype=torch.float32, device=DEV)
+        score_ref = _make_score(NUM_BLOCKS, block_size, kv_heads)
         score_got = torch.zeros_like(score_ref)
         scatter_int8_reference(key, value, slots, *ref, score_ref)
         fn(key, value, slots, *got, score_got)
@@ -251,7 +260,7 @@ def _graph_replay(report: Report, label: str, fn) -> None:
         k_cache, v_cache, k_scales, v_scales = _make_storage(
             NUM_BLOCKS, block_size, kv_heads, head_dim, dtype
         )
-        score_sum = torch.zeros(NUM_BLOCKS, dtype=torch.float32, device=DEV)
+        score_sum = _make_score(NUM_BLOCKS, block_size, kv_heads)
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -283,7 +292,7 @@ def _graph_replay(report: Report, label: str, fn) -> None:
             eager_kc, eager_vc, eager_ks, eager_vs = _make_storage(
                 NUM_BLOCKS, block_size, kv_heads, head_dim, dtype
             )
-            eager_score = torch.zeros(NUM_BLOCKS, dtype=torch.float32, device=DEV)
+            eager_score = _make_score(NUM_BLOCKS, block_size, kv_heads)
             fn(new_key, new_value, slots, eager_kc, eager_vc, eager_ks, eager_vs, eager_score)
 
             _check_case(report, f"{label} graph replay seed={seed}", eager_kc, eager_vc,

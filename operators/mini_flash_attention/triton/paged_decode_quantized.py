@@ -5,22 +5,13 @@ import torch
 import triton
 import triton.language as tl
 
-# 启动 warps 数。提出为常量而非写死在 launch 处：预填充侧就是因为 num_warps 被当成
-# 跟着别处走的常数、从未单独扫过，导致 query_len≥128 时白白慢 1.5 倍
-# （见 triton_prefill.INT8_NUM_WARPS 的注释）。本值的扫描结果记在
-# tests/kernels/test_paged_decode_quantized.py::test_decode_num_warps_is_tuned 的注释里。
-DECODE_NUM_WARPS = 4
-
 from operators.mini_flash_attention.quantized_decode import (
+    DECODE_NUM_WARPS,
     MAX_QUANTIZED_DECODE_SPLITS as MAX_SPLITS,
-)
-from operators.mini_flash_attention.quantized_decode import (
     auto_quantized_decode_num_splits,
 )
 
-# split-K kernel 反向复用本模块的 launch 配置，因此延迟导入具体实现以避免循环初始化；
-# host 路由契约已在 backend-neutral 模块中，不参与这个循环。
-from .paged_decode_quantized_splitk import paged_decode_quantized_splitk  # noqa: E402
+from .paged_decode_quantized_splitk import paged_decode_quantized_splitk
 
 
 @triton.jit
@@ -208,12 +199,15 @@ def paged_decode_quantized(
         or block_tables.stride(1) != 1
     ):
         raise ValueError("block_tables 必须为按行连续的 [batch, max_blocks] int32")
+    # kernel 按元素序读 context_lens_ptr + batch_idx（不传 stride）：非连续视图会让某条
+    # 序列按相邻元素的长度扫 KV，多读或少读的 token 都不会报错。split-K 路径复用本校验。
     if (
         context_lens.dtype != torch.int32
         or context_lens.ndim != 1
         or context_lens.numel() != batch
+        or context_lens.stride(0) != 1
     ):
-        raise ValueError("context_lens 必须为 [batch] int32")
+        raise ValueError("context_lens 必须为连续 [batch] int32")
 
     block_n = min(64, block_size)
     if block_size % block_n:

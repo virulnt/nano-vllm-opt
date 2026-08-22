@@ -15,11 +15,11 @@ import torch
 __all__ = [
     "Case",
     "Report",
-    "relative_error",
-    "make_arg_parser",
-    "selected",
     "dtype_tag",
+    "make_arg_parser",
+    "relative_error",
     "require_cuda",
+    "selected",
     "try_load",
 ]
 

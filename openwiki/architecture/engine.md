@@ -62,7 +62,7 @@ sequenceDiagram
 | prefill | 打包 `input_ids`、真实绝对 `positions`；`cu_seqlens_q/k` 为 `int32` | 有缓存前缀时构造 `block_tables` 和 `slot_mapping`；驱逐后写入位置按保留长度折算 |
 | decode | 每序列 `last_token` 与 `len(seq)-1` | `slot_mapping`、`context_lens=retained_tokens`、补齐后的 `block_tables` |
 
-`run_model()` 对 prefill、`enforce_eager=True` 或 batch 大于 512 直接 eager；其他 decode batch 重放预捕获 CUDA graph。图签名不能跨 W8A8 profile 复用。多 rank 时 rank 0 经共享内存广播方法调用，NCCL 负责模型内 collective；`MODEL_REGISTRY` 只接受 Qwen3/Llama，未知 architecture 明确 `ValueError`。
+`run_model()` 对 prefill、`enforce_eager=True` 或 batch 大于 512 直接 eager；其他 decode batch 重放预捕获 CUDA graph。图签名不能跨 W8A8 profile 复用。多 rank 时 rank 0 经共享内存广播方法调用，NCCL 负责模型内 collective；`MODEL_REGISTRY` 接受 Qwen3、Qwen3.5 text-only 与 Llama，未知 architecture 明确 `ValueError`。Qwen3.5 的持久 GDN state、前缀 checkpoint 与 request swap 另由[Qwen3.5 混合状态](../engine/hybrid-qwen35.md)管理，不能当作普通 KV block。
 
 ## 块大小是全链路硬约束
 
@@ -78,7 +78,7 @@ sequenceDiagram
 
 ## 扩展与验证
 
-- 新模型：在 `MODEL_REGISTRY` 注册、实现模型契约，并同步量化工件校验的受支持 architecture；详见[模型层与加载](../model/layers.md)。
+- 新模型：在 `MODEL_REGISTRY` 注册、实现模型契约，并同步量化工件校验的受支持 architecture；Qwen3.5 类混合模型还必须接入独立 state pool 和恢复生命周期。详见[模型层与加载](../model/layers.md)及[Qwen3.5 混合状态](../engine/hybrid-qwen35.md)。
 - 新调度策略：保持 `Scheduler` 对 sequence 状态和 block 引用的单一写入权；不得由 runner 直接改变 host 元数据。
 - 重点测试：`tests/engine/test_scheduler.py`、`test_mixed_prefill.py`、`test_engine_step_delta.py`、`test_sequence_spec.py`、`test_model_runner_spec.py`；块相关测试在 `tests/engine/kv_cache/`。
 

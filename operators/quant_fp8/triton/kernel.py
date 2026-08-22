@@ -87,6 +87,11 @@ def fp8_gemm_triton_epilogue(
     n, kb = b.shape
     if k != kb:
         raise ValueError(f"K 不匹配：a={tuple(a.shape)} b={tuple(b.shape)}")
+    # epilogue 按元素序读 As_ptr/Bs_ptr（不传 scale stride），非连续视图会静默读错元素。
+    if not a_scale.is_contiguous() or not b_scale.is_contiguous():
+        raise ValueError("a_scale/b_scale 必须连续；请先 .contiguous()")
+    if a_scale.numel() != m or b_scale.numel() != n:
+        raise ValueError("a_scale/b_scale 元素数必须分别等于 M/N")
     c = torch.empty((m, n), dtype=out_dtype, device=a.device)
     if m == 0 or n == 0:
         return c

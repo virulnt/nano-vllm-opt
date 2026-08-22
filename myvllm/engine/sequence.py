@@ -3,6 +3,7 @@ from copy import copy
 from enum import Enum, auto
 from itertools import count
 
+from myvllm.engine.hybrid_prefix import GDNPrefixState
 from myvllm.sampling_params import SamplingParams
 
 
@@ -72,26 +73,10 @@ class Sequence:
         # 的二选一，这里取"显式禁用该序列的投机"，而不是拿残缺历史继续投机。
         # 由 Scheduler 在分配 block 时写入（它是 Sequence 状态的唯一写入者）。
         self.speculation_disabled = False
-        # GDN 前缀检查点槽位，-1 表示无。load 由 BlockManager 在前缀命中时写入、
-        # ModelRunner 在本次前向前消费；save 由 Scheduler 在本步末尾正好落在检查点
-        # 边界时预留、ModelRunner 在前向后写回。两者都由 Scheduler 在 postprocess
-        # 里清零并归还 pin——Sequence 状态的唯一写入者仍是 Scheduler。
-        self.hybrid_state_load_slot = -1
-        self.hybrid_state_save_slot = -1
-        # 两层查找的结论：命中落在哪一层、边界那个块的链式哈希。由 BlockManager 在
-        # can_allocate 里幂等写入（容量不足会重试，重复写同一个值无副作用）。
-        self.hybrid_prefix_tier = "none"
-        # 已 pin 住的 CPU 检查点身份，None 表示本请求不走 host 恢复。
-        self.hybrid_prefix_handle = None
-        # H2D 落地后才会成为 num_cached_tokens 的那个边界。**在此之前它不是**——
-        # num_cached_tokens 的含义是「这一段可以直接跳过前向」，而 state 还没到位。
-        self.hybrid_prefix_pending_tokens = 0
-        # 内容驱动放置：本请求的 KV 前缀命中到此为止（token 数，块对齐），-1 表示
-        # 一块都没命中。**这不是「内容分叉点」**——`can_allocate` 的链式哈希匹配停在
-        # 这里可能有三种原因：真的分叉、该块已被前缀缓存淘汰、或该内容从未被播种过。
-        # 但作为检查点位置它对三种原因都成立：这一段接下来由本请求自己 prefill 并
-        # 注册 KV 块，前向结束后该位置必定存在完整 KV 前缀，检查点因此可兑现。
-        self.hybrid_state_kv_frontier_tokens = -1
+        # GDN 前缀检查点状态。各字段含义与它们之间的成对约束见 ``GDNPrefixState``；
+        # Sequence 本身不需要知道 linear attention 的任何细节，写入者仍然只有
+        # Scheduler 与它委托的 BlockManager 分配路径。
+        self.gdn = GDNPrefixState()
         self.temperature = sampling_params.temperature
         self.top_p = sampling_params.top_p
         self.top_k = sampling_params.top_k
@@ -241,8 +226,8 @@ class Sequence:
             self.num_scheduled_tokens,
             self.num_evicted_tokens,
             self.block_table,
-            self.hybrid_state_load_slot,
-            self.hybrid_state_save_slot,
+            self.gdn.load_slot,
+            self.gdn.save_slot,
             tokens,
         )
 
@@ -256,10 +241,13 @@ class Sequence:
             self.num_scheduled_tokens,
             self.num_evicted_tokens,
             self.block_table,
-            self.hybrid_state_load_slot,
-            self.hybrid_state_save_slot,
+            load_slot,
+            save_slot,
             tokens,
         ) = state
+        # worker 只需要本步前向要用的两个槽位；tier/handle/pending 是主机侧的准入
+        # 决策，不过江。
+        self.gdn = GDNPrefixState(load_slot=load_slot, save_slot=save_slot)
         self.draft_tokens = []
         if self.is_prefill:
             self.token_ids = tokens

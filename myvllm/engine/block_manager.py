@@ -1,11 +1,44 @@
 from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 import xxhash
 
-from myvllm.engine.hybrid_prefix import HostCheckpointIndex, HybridStateIndex, match_checkpoint_prefix
 from myvllm.engine.prefix_cache import FreeBlockQueue, make_free_block_queue
 from myvllm.engine.sequence import Sequence
+
+
+class PrefixConstraint(Protocol):
+    """对 KV 前缀命中的二次夹紧。
+
+    ``BlockManager`` 只知道「这一段 token 的 KV 还在不在」。模型里可能还存在第二种
+    跨步状态——当前是 Qwen3.5 的 GDN recurrent state——它有自己的可恢复边界，命中必须
+    取二者的下确界。BlockManager 不需要知道那是什么状态、存在哪一层、要不要搬运，只
+    需要知道「命中要被夹到多短」和「夹完之后现在能不能用」。纯 attention 模型传
+    ``None``，KV 路径逐字不变。
+
+    ``clamp`` 会随物理块容量不足被调用方反复重试，因此**必须无副作用**（对 ``seq`` 的
+    幂等写入除外）；复用信号与记账只能落在 ``bind`` 那一次。这条约束原先只靠注释维持
+    （缺陷 D1），拆成两个方法之后 ``clamp`` 在接口上就拿不到记账时机。
+
+    实现见 ``hybrid_prefix.GDNCheckpointManager``。
+    """
+
+    def clamp(self, seq: Sequence, block_hashes: list[int]) -> int:
+        """在 KV 已全部命中的 ``block_hashes`` 里返回真正可复用的块数。"""
+        ...
+
+    def bind(self, seq: Sequence, content_hash: int, num_blocks: int) -> bool:
+        """兑现一次命中：钉住资源并记账。返回这段前缀现在是否就能跳过前向。"""
+        ...
+
+    def reset(self) -> None:
+        """随 ``reset_prefix_cache`` 清空自己的目录。"""
+        ...
+
+    def orphan_slots(self, live_block_hashes) -> int:
+        """已发布但其 KV 块已不在前缀缓存里的槽位数下界。"""
+        ...
 
 
 @dataclass
@@ -68,21 +101,13 @@ class BlockManager:
         block_size: int,
         policy: str = "arc",
         enable_prefix_cache: bool = True,
-        hybrid_state_index: HybridStateIndex | None = None,
-        hybrid_host_index: HostCheckpointIndex | None = None,
-        hybrid_host_lookup: bool = True,
+        constraint: PrefixConstraint | None = None,
     ):
         self.block_size = block_size
         self.enable_prefix_cache = enable_prefix_cache
-        # 非 None 表示模型含 linear_attention 层：KV 前缀命中还要被 GDN 检查点边界
-        # 二次夹紧（见 can_allocate）。纯 attention 模型恒为 None，路径不变。
-        self.hybrid_state_index = hybrid_state_index
-        # CPU 检查点层；None 表示关闭，此时两层查找退化成与原来逐字一致的 GPU 查找。
-        # **持有它就要负责在 reset_prefix_cache 里清空它**，与 hybrid_state_index 同理。
-        self.hybrid_host_index = hybrid_host_index
-        # 查找是否看得见 CPU 层。False 是测量对照（照常 capture、不回填），**只影响
-        # 可见性，不影响所有权**——目录仍然由这里 reset。
-        self.hybrid_host_lookup = hybrid_host_lookup
+        # 非 None 表示 KV 前缀命中还要被第二种跨步状态的可恢复边界夹紧（见
+        # PrefixConstraint）。**持有它就要负责在 reset_prefix_cache 里清空它。**
+        self.constraint = constraint
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = {}
         # 空闲块池即 Prefix Cache 替换策略对象；对外仍以 free_block_ids 暴露，
@@ -106,14 +131,14 @@ class BlockManager:
 
     @property
     def orphan_checkpoint_slots(self) -> int:
-        """GDN 检查点里已无对应 KV 前缀的槽位数下界；未启用 hybrid 目录时为 0。
+        """约束侧已发布但已无对应 KV 前缀的槽位数下界；无约束时为 0。
 
         两侧的淘汰独立，只有同时持有 ``hash_to_block_id`` 与目录的这里能算。语义与
-        下界的成因见 ``HybridStateIndex.orphan_slots``。
+        下界的成因见 ``PrefixConstraint.orphan_slots`` 的实现。
         """
-        if self.hybrid_state_index is None:
+        if self.constraint is None:
             return 0
-        return self.hybrid_state_index.orphan_slots(self.hash_to_block_id)
+        return self.constraint.orphan_slots(self.hash_to_block_id)
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
@@ -172,10 +197,8 @@ class BlockManager:
         assert not self.used_block_ids, (
             f"reset_prefix_cache 只能在所有序列结束后调用，当前仍有 {len(self.used_block_ids)} 个在用块"
         )
-        if self.hybrid_state_index is not None:
-            self.hybrid_state_index.reset()
-        if self.hybrid_host_index is not None:
-            self.hybrid_host_index.reset()
+        if self.constraint is not None:
+            self.constraint.reset()
         self.hash_to_block_id.clear()
         for block in self.blocks:
             block.hash = -1
@@ -207,24 +230,10 @@ class BlockManager:
                 break
             block_hashes.append(h)
         num_cached_blocks = len(block_hashes)
-        if self.hybrid_state_index is not None:
-            # 记录 KV 前缀命中边界。链式哈希在上面的循环里停止匹配可能因为真分叉、
-            # 该块已被淘汰或从未播种，三者在这里分辨不出来，所以它是 **KV 命中边界**
-            # 而不是内容分叉点（命名同此）。作为检查点位置三种原因都成立：这一段
-            # 接下来由本请求自己 prefill 并注册，前向后该位置必有完整 KV 前缀。
-            # 这是对 seq 的**幂等**写入，不是替换策略的学习信号：容量不足时调用方会
-            # 重试 can_allocate，重复写同一个值无副作用，因此不会重蹈 on_lookup_miss
-            # 被重复计账的缺陷 D1。
-            seq.hybrid_state_kv_frontier_tokens = num_cached_blocks * self.block_size if num_cached_blocks else -1
-            # GDN recurrent state 不能从序列中途起算：跳过的 token 必须有一份覆盖到
-            # 该位置的 state 快照，否则 linear-attention 层拿不到历史。因此可复用
-            # 前缀是「KV 全命中」与「末尾正好是检查点边界」的下确界，通常严格短于
-            # 纯 attention 模型的命中长度。两层里取最深的那个合法边界，同深度优先 GPU。
-            host_index = self.hybrid_host_index if self.hybrid_host_lookup else None
-            match = match_checkpoint_prefix(block_hashes, self.hybrid_state_index, host_index)
-            # 对 seq 的**幂等**写入，与上面的 frontier 同理：容量不足时调用方会重试。
-            seq.hybrid_prefix_tier = match.tier
-            num_cached_blocks = match.num_blocks
+        if self.constraint is not None:
+            # 第二种跨步状态的可恢复边界通常严格短于 KV 命中长度，取下确界。夹紧的
+            # 理由、两层查找与统计全在约束那边，这里只接受一个更短的块数。
+            num_cached_blocks = self.constraint.clamp(seq, block_hashes)
         num_new_blocks = seq.num_blocks
         for i in range(num_cached_blocks):
             if self.hash_to_block_id[block_hashes[i]] in self.used_block_ids:
@@ -257,42 +266,19 @@ class BlockManager:
                 self.used_block_ids.add(block_id)
             self.stats.prefix_cached_blocks_reused += 1
             seq.block_table.append(block_id)
-        if self.hybrid_state_index is not None:
-            # 前缀边界位置即 KV 侧命中长度；与 num_cached_blocks 之差是被稀疏保留夹掉的部分。
-            frontier = seq.hybrid_state_kv_frontier_tokens
-            kv_hit_blocks = frontier // self.block_size if frontier > 0 else 0
-            self.hybrid_state_index.record_allocation(kv_hit_blocks, num_cached_blocks)
-        if self.hybrid_host_index is not None and self.hybrid_host_lookup:
-            # probes/hits 记在真正分配的这一次，不记在 match 里：can_allocate 会随容量
-            # 重试被反复调用，放在查找侧会重复计账（与 on_lookup_miss 的缺陷 D1 同源）。
-            self.hybrid_host_index.stats.probes += 1
-            if seq.hybrid_prefix_tier == "host":
-                self.hybrid_host_index.stats.hits += 1
-        if self.hybrid_state_index is not None and num_cached_blocks > 0:
-            # h 是第 num_cached_blocks-1 块的哈希，而 can_allocate 已保证该块正好落在
-            # 检查点边界上，所以这次 acquire 必定命中。两次调用之间没有任何淘汰时机
-            # （reserve 只在本轮全部 allocate 之后进行），命中不了说明目录被并发改动。
-            if seq.hybrid_prefix_tier == "host":
-                handle = self.hybrid_host_index.acquire(h)
-                if handle is None:
-                    raise RuntimeError(f"seq {seq.seq_id} 的 CPU 检查点在 allocate 前消失，前缀命中不可兑现")
-                seq.hybrid_prefix_handle = handle
-            else:
-                slot = self.hybrid_state_index.acquire(h)
-                if slot == -1:
-                    raise RuntimeError(f"seq {seq.seq_id} 的 GDN 检查点在 allocate 前消失，前缀命中不可兑现")
-                seq.hybrid_state_load_slot = slot
-        # h 此刻正是第 num_cached_blocks-1 块的哈希，链继续往下算即可
+        # h 此刻正是第 num_cached_blocks-1 块的哈希，兑现要用它做身份；必须赶在下面
+        # 的新块循环继续推进这条链之前调用。
+        prefix_usable = self.constraint.bind(seq, h, num_cached_blocks) if self.constraint is not None else True
+        # 链继续往下算即可
         for i in range(num_cached_blocks, seq.num_blocks):
             content_hash = self._predicted_hash(seq, i, h)
             if content_hash != -1:
                 h = content_hash
             seq.block_table.append(self._allocate_block(seq, content_hash))
-        if seq.hybrid_prefix_handle is not None:
-            # H2D 还没落地，这一段还不能跳过前向。num_cached_tokens 的含义是「可以直接
-            # 跳过」，提前写进去等于让调度器拿一份不存在的 state 往下算。
-            seq.hybrid_prefix_pending_tokens = num_cached_blocks * self.block_size
-        else:
+        if prefix_usable:
+            # 约束报「还不能用」时这里绝不能写 num_cached_tokens。它的含义是「这一段
+            # 可以直接跳过前向」，而那份状态可能还在异步恢复的路上，提前写进去等于让
+            # 调度器拿一份不存在的状态往下算。兑现由持有那趟传输的一方完成。
             seq.num_cached_tokens = num_cached_blocks * self.block_size
 
     def deallocate(self, seq: Sequence):
@@ -424,12 +410,13 @@ class BlockManager:
         canonical.last_accessed = max(canonical.last_accessed, seq.cache_access_time)
         seq.block_table[index] = canonical_id
 
-    def hybrid_checkpoint_hash(self, seq: Sequence, prefix_tokens: int) -> int:
+    def block_hash_at(self, seq: Sequence, prefix_tokens: int) -> int:
         """返回覆盖前 ``prefix_tokens`` 个 token 的最后一个块的链式哈希，不可用返回 -1。
 
-        这是 GDN 检查点的身份：只有当该边界正好是一个**已注册**的封闭块末尾时，
-        检查点才能被别的请求以同一套链式哈希寻址到。必须在 ``hash_blocks`` 之后调用，
-        否则本步刚写满的块还没拿到哈希。
+        这是一个前缀边界的**内容身份**：只有当该边界正好是一个**已注册**的封闭块末尾
+        时，别的请求才能以同一套链式哈希寻址到它。约束侧的检查点复用这套身份，不引入
+        第二套内容寻址。必须在 ``hash_blocks`` 之后调用，否则本步刚写满的块还没拿到
+        哈希。
         """
         if seq.eviction_dirty or prefix_tokens <= 0 or prefix_tokens % self.block_size:
             return -1

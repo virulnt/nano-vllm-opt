@@ -59,4 +59,4 @@ RTN/SmoothQuant 测试只证明公式与 fold 行为，它们是[量化数学参
 - 改生成、采样、量化权重、KV store 或 attention consumer：先运行 `uv run pytest tests/benchmarks/test_quality_eval.py -q` 验证任务协议；如需发表 GSM8K/C-Eval 质量结论，再条件性运行 `uv run python -m tests.benchmarks.quality_eval --help` 查阅真实模型入口并记录运行身份。
 - 当前可执行的最小通用回归是 `uv run pytest tests -q`。真实模型质量实验仍是条件性长检查，必须显式提供模型工件、语料/任务、输出位置和运行身份。
 
-`docs/optimization-report.md` 中的历史数值只在报告写明的样本、环境和路径下成立。当前工具存在不表示旧实验可直接重跑；缺少对应结构化结果、manifest 或报告条件时，任何性能/质量数字都应标为“未覆盖”。
+`docs/optimization-report.md` 中的历史数值只在报告写明的样本、环境和路径下成立。当前工作树没有 `results/` 目录；当前工具存在不表示旧实验可直接重跑。缺少对应结构化结果、manifest 或报告条件时，任何性能/质量数字都应标为“未覆盖”。

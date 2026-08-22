@@ -6,7 +6,12 @@ from typing import Protocol
 from myvllm.config import Config
 from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
-from myvllm.engine.hybrid_prefix import HostCheckpointIndex, HybridStateIndex, is_hybrid_model
+from myvllm.engine.hybrid_prefix import (
+    GDNCheckpointManager,
+    HostCheckpointIndex,
+    HybridStateIndex,
+    is_hybrid_model,
+)
 from myvllm.engine.hybrid_prefix_offload import HybridPrefixTransferQuarantined
 from myvllm.engine.hybrid_state import host_checkpoint_capacity
 from myvllm.engine.hybrid_swap import HybridSwapCapacityError, HybridTransferQuarantined
@@ -76,7 +81,7 @@ class Scheduler:
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         enable_prefix_cache = getattr(config, "enable_prefix_cache", True)
-        self.hybrid_state_index = (
+        gpu_index = (
             HybridStateIndex(
                 config.hybrid_state_cache_slots,
                 config.hybrid_state_cache_interval,
@@ -88,13 +93,29 @@ class Scheduler:
         # CPU 检查点层（V3-A）：容量由字节预算换算，与 HBM 槽位数无关——两者是
         # 两种价格完全不同的存储，共用一个数量参数会让预算含义不可解释。
         host_bytes = getattr(config, "hybrid_state_host_bytes", 0)
-        self.hybrid_host_index = (
+        host_index = (
             HostCheckpointIndex(
                 host_checkpoint_capacity(config.hf_config, host_bytes),
                 config.hybrid_state_cache_interval,
                 config.kvcache_block_size,
             )
-            if self.hybrid_state_index is not None and host_bytes
+            if gpu_index is not None and host_bytes
+            else None
+        )
+        # 两层目录与「本步该在哪里停、停下之后发布什么」这套边界策略的所有者。
+        # 纯 attention 模型恒为 None，所有 GDN 路径都不存在。搬运不归它——排队、
+        # staging 与 CUDA event 仍在本类里，见 _start_host_capture / poll_*。
+        self.gdn = (
+            GDNCheckpointManager(
+                gpu_index,
+                host_index,
+                config.kvcache_block_size,
+                # 查找可见性与 reset 所有权是两件事：关掉可见性只是让 match 看不见
+                # 它，目录本身仍归约束在 reset 时清空。混在一起会让对照组的 reset
+                # 漏清 host 层，warmup 之后的写入成本随之消失。
+                getattr(config, "hybrid_state_host_lookup", True),
+            )
+            if gpu_index is not None
             else None
         )
         self._hybrid_prefix_hooks: HybridPrefixHooks | None = None
@@ -115,12 +136,7 @@ class Scheduler:
             config.kvcache_block_size,
             getattr(config, "prefix_cache_eviction_policy", "arc"),
             enable_prefix_cache,
-            self.hybrid_state_index,
-            self.hybrid_host_index,
-            # 查找可见性与 reset 所有权是两件事：关掉可见性只是让 match 看不见它，
-            # 目录本身仍归 BlockManager 在 reset_prefix_cache 里清空。混在一起会让
-            # 对照组的 reset 漏清 host 层，warmup 之后的写入成本随之消失。
-            getattr(config, "hybrid_state_host_lookup", True),
+            self.gdn,
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -230,6 +246,16 @@ class Scheduler:
             or self.prefix_restoring
             or self._host_captures
         )
+
+    @property
+    def hybrid_state_index(self) -> HybridStateIndex | None:
+        """GPU 层 GDN 检查点目录；所有权在 ``self.gdn``，这里只是只读观测入口。"""
+        return None if self.gdn is None else self.gdn.gpu
+
+    @property
+    def hybrid_host_index(self) -> HostCheckpointIndex | None:
+        """CPU 层 GDN 检查点目录；所有权在 ``self.gdn``，这里只是只读观测入口。"""
+        return None if self.gdn is None else self.gdn.host
 
     def set_hybrid_swap_hooks(self, hooks: HybridSwapHooks) -> None:
         """绑定唯一可持有 CUDA tensor/stream 的 ModelRunner owner。"""
@@ -377,7 +403,7 @@ class Scheduler:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
                     break
-                if seq.hybrid_prefix_tier == "host" and num_cached_blocks > 0:
+                if seq.gdn.tier == "host" and num_cached_blocks > 0:
                     if not self._admit_prefix_restore(seq, num_cached_blocks):
                         break
                     continue
@@ -438,95 +464,25 @@ class Scheduler:
         return scheduled_seqs, num_prefill_seqs > 0
 
     def _align_prefill_chunk(self, seq: Sequence, num_tokens: int) -> int:
-        """把 prefill chunk 截断到下一个 GDN 检查点位置，使状态落在可寻址边界上。
-
-        GDN state 只在一次前向结束时才是「到某个 token 为止」的完整快照，中途取不到。
-        不做这个截断，chunk 末尾几乎不会正好落在想要的位置上，检查点目录就永远填不满，
-        前缀缓存对 linear-attention 层等于没开。这与上游 vLLM 的 block-aligned
-        scheduling 是同一个手段，代价是长 prompt 多几次前向；attention 侧多出的那几次
-        读的是已写入的分页 KV，走既有 chunked prefill 路径。
-
-        停靠点有两类，缺一不可：
-
-        - **固定 interval**：无条件覆盖，第一条请求就能播种，没有检测延迟；
-        - **KV 前缀边界**：本请求可复用的已缓存内容到此为止的位置。固定 interval 的
-          位置由几何决定，共享前缀短于 interval 时前缀里一个检查点都没有，复用直接
-          归零（vLLM issue #45238 的失败模式）。这个边界由 workload 决定，正好补上
-          这一段。
-
-        这个边界**不是内容分叉点**：`can_allocate` 的链式哈希匹配停在那里可能因为真
-        分叉、该块已被淘汰或从未播种，三者分辨不出来。但作为停靠点三种原因都成立，
-        因为这一段接下来由本请求自己 prefill 并注册 KV 块，前向后该位置必有完整 KV
-        前缀。真正的 content divergence boundary 需要请求级标签，此处拿不到。
-        """
-        index = self.hybrid_state_index
-        if index is None or num_tokens <= 0:
+        """把 prefill chunk 截断到下一个 GDN 检查点停靠点；策略见 ``chunk_limit``。"""
+        if self.gdn is None:
             return num_tokens
-        boundary = (seq.num_cached_tokens // index.interval + 1) * index.interval
-        frontier = seq.hybrid_state_kv_frontier_tokens
-        if frontier > seq.num_cached_tokens:
-            # 内容驱动放置：前缀边界通常不在 interval 的整数倍上，必须单独当作一个
-            # 停靠点。取二者中更近的那个，保证每个想要的位置都被精确落到。
-            boundary = min(boundary, frontier)
-        return min(num_tokens, boundary - seq.num_cached_tokens)
-
-    def _checkpoint_boundary(self, seq: Sequence) -> int:
-        """本步末尾若正好落在检查点停靠点上则返回该 token 边界，否则返回 0。
-
-        两类停靠点见 ``_align_prefill_chunk``：固定 interval 与 KV 前缀边界。这个判定
-        由 reserve 与 settle 共用——各写一遍的话，GPU 层与 CPU 层迟早在「什么算一个
-        边界」上悄悄分岔，而两层用的必须是同一套身份。
-
-        ``draft_tokens`` 非空时前向覆盖的是全部 draft，真正提交的只有被接受的前缀，
-        槽位里的 state 不对应任何已提交前缀。投机与 hybrid 目前互斥（见 Config），
-        这里显式拒绝而不是赌接受长度，避免将来放开时静默发布错内容。
-        """
-        index = self.hybrid_state_index
-        if index is None or seq.eviction_dirty or seq.draft_tokens:
-            return 0
-        boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
-        if boundary == 0:
-            return 0
-        if boundary % index.interval and boundary != seq.hybrid_state_kv_frontier_tokens:
-            return 0
-        return boundary
+        return self.gdn.chunk_limit(seq, num_tokens)
 
     def _reserve_hybrid_checkpoint(self, seq: Sequence) -> None:
         """本步末尾正好落在检查点边界时预留一个写回槽位；预留失败只是没缓存成。"""
-        index = self.hybrid_state_index
-        boundary = self._checkpoint_boundary(seq)
-        if boundary == 0:
-            return
-        slot = index.reserve()
-        if slot == -1:
-            return
-        seq.hybrid_state_save_slot = slot
-        if boundary % index.interval:
-            # 只统计「不在间隔网格上、纯粹因 KV 前缀边界才存在」的检查点，否则两类
-            # 停靠点重合时会把间隔覆盖的功劳记到内容驱动放置头上。
-            index.stats.kv_frontier_reserved += 1
+        if self.gdn is not None:
+            self.gdn.reserve(seq)
 
     def _settle_hybrid_checkpoint(self, seq: Sequence) -> None:
-        """前向已完成：归还命中 pin，并按本步真实边界发布或放弃写回槽位。
+        """前向已完成：结算 GPU 层的 pin 与写回槽位，并把新边界排进 CPU 层。
 
         必须在 ``hash_blocks`` 之后、``num_cached_tokens`` 推进之前调用——发布用的
         身份是本步刚注册的那个块的链式哈希。
         """
-        index = self.hybrid_state_index
-        if index is None:
+        if self.gdn is None:
             return
-        if seq.hybrid_state_load_slot != -1:
-            index.release(seq.hybrid_state_load_slot)
-            seq.hybrid_state_load_slot = -1
-        boundary = self._checkpoint_boundary(seq)
-        content_hash = self.block_manager.hybrid_checkpoint_hash(seq, boundary) if boundary else -1
-        slot = seq.hybrid_state_save_slot
-        if slot != -1:
-            seq.hybrid_state_save_slot = -1
-            if content_hash == -1:
-                index.abort(slot)
-            else:
-                index.publish(slot, content_hash)
+        content_hash = self.gdn.settle(seq, self.block_manager.block_hash_at)
         if content_hash != -1:
             # CPU 层的预留独立于 HBM 槽位：稀缺的是 HBM，容量便宜的是 host，前者满了
             # 不能连累后者——被 HBM 冲刷掉的那些边界正是 CPU 层存在的理由。
@@ -586,14 +542,13 @@ class Scheduler:
             self._restore_deferred = True
             return False
         self.block_manager.allocate(seq, num_cached_blocks)
-        handle = seq.hybrid_prefix_handle
+        handle = seq.gdn.handle
         assert handle is not None, "host tier 命中必须在 allocate 里 pin 住 handle"
         if not hooks.start_prefix_restore(seq.seq_id, handle.slot):
             # 资源在两次调用之间被抢走：完整回滚，绝不留下半份准入状态。
             self.block_manager.deallocate(seq)
             self.hybrid_host_index.release(handle)
-            seq.hybrid_prefix_handle = None
-            seq.hybrid_prefix_pending_tokens = 0
+            seq.gdn.release_host()
             self._restore_deferred = True
             return False
         self.hybrid_host_index.stats.admitted += 1
@@ -619,9 +574,8 @@ class Scheduler:
         assert self._hybrid_prefix_hooks is not None and self.hybrid_host_index is not None
         self._hybrid_prefix_hooks.finish_prefix_restore(seq.seq_id, handle.slot)
         self.hybrid_host_index.release(handle)
-        seq.hybrid_prefix_handle = None
-        seq.num_cached_tokens = seq.hybrid_prefix_pending_tokens
-        seq.hybrid_prefix_pending_tokens = 0
+        # 此刻才兑现：release_host 交还的边界正是这一段已经就位、可以跳过前向的前缀。
+        seq.num_cached_tokens = seq.gdn.release_host()
         self.hybrid_host_index.stats.completed += 1
         self.hybrid_host_index.stats.restored_blocks += seq.num_cached_tokens // self.block_size
 
@@ -659,7 +613,7 @@ class Scheduler:
         resumed: list[Sequence] = []
         while self.prefix_restoring:
             seq = self.prefix_restoring.popleft()
-            handle = seq.hybrid_prefix_handle
+            handle = seq.gdn.handle
             assert handle is not None
             try:
                 done = hooks.poll_prefix_restore(seq.seq_id, handle.slot)
@@ -692,14 +646,13 @@ class Scheduler:
 
     def _cancel_prefix_restore(self, seq: Sequence) -> None:
         """放弃一次在飞的 H2D：归还 host pin 与 runner 侧的 active slot/staging。"""
-        handle = seq.hybrid_prefix_handle
+        handle = seq.gdn.handle
         if handle is None:
             return
         assert self._hybrid_prefix_hooks is not None and self.hybrid_host_index is not None
         self._hybrid_prefix_hooks.cancel_prefix_restore(seq.seq_id, handle.slot)
         self.hybrid_host_index.release(handle)
-        seq.hybrid_prefix_handle = None
-        seq.hybrid_prefix_pending_tokens = 0
+        seq.gdn.release_host()
 
     def poll_host_captures(self) -> None:
         """发布已完成的 CPU 检查点传输并交还 staging。
@@ -738,17 +691,8 @@ class Scheduler:
 
     def _drop_hybrid_checkpoint(self, seq: Sequence) -> None:
         """请求在本步前向之外离场：无条件归还它占住的检查点槽位。"""
-        index = self.hybrid_state_index
-        if index is None:
-            return
-        if seq.hybrid_state_load_slot != -1:
-            index.release(seq.hybrid_state_load_slot)
-            seq.hybrid_state_load_slot = -1
-        if seq.hybrid_state_save_slot != -1:
-            index.abort(seq.hybrid_state_save_slot)
-            seq.hybrid_state_save_slot = -1
-        # 块表已归还，旧的前缀边界不再对应任何缓存内容；重新入场时由 can_allocate 重测。
-        seq.hybrid_state_kv_frontier_tokens = -1
+        if self.gdn is not None:
+            self.gdn.drop(seq)
 
     def preempt(self, seq: Sequence):
         """按显式配置走 recompute baseline 或完整 hybrid-state swap。"""

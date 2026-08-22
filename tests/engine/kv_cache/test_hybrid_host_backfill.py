@@ -241,7 +241,7 @@ def test_host_miss_keeps_the_existing_gpu_clamp():
     assert second in seqs, "GPU 命中是同步载入，不需要等待"
     assert second.num_cached_tokens == 4 * BLOCK_SIZE == 1024
     assert hooks.restores == []
-    assert second.hybrid_state_load_slot != -1, "仍走 GPU 检查点载入路径"
+    assert second.gdn.load_slot != -1, "仍走 GPU 检查点载入路径"
 
 
 def test_same_depth_in_both_tiers_stays_on_gpu():

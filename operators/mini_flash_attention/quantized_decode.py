@@ -8,6 +8,9 @@ import math
 
 import torch
 
+# Triton 单核与 split-K 第一阶段必须用同一 launch 配置；放在此无 backend import 的
+# 模块中，避免 split 实现反向依赖单核 wrapper。
+DECODE_NUM_WARPS = 4
 MAX_QUANTIZED_DECODE_SPLITS = 16
 
 # 目标驻留 CTA 数 = SM 数 × 本常量。decode CTA 只有 128 线程且 shared memory 很小，
@@ -19,10 +22,8 @@ TARGET_RESIDENT_CTAS_PER_SM = 16
 # 单 CTA 的 token 数决定延迟；这是延迟隐藏意义上的阈值，不是占用率意义上的。
 TOKENS_PER_SPLIT = 128
 
-# 串行下界单独设上限：机器一旦被填满，再切只剩 merge 与 partial 写回的开销。
-# 实测（RTX 4070 SUPER，Qwen3-4B GQA 32:8）batch=32/context=512 与 batch=64/context=768
-# 从 4 切到 8 会各退 5%，而低并发格从 8 切到 16 仍有 14%–35% 收益——所以两个下界
-# 不能共用同一个上限：占用率下界是在补并行度，串行下界只是在断依赖链。
+# 串行下界单独设上限：机器填满后继续切分只会增加 merge 与 partial 写回开销；
+# 它不能与补足 CTA 并行度的占用率下界共用上限。
 MAX_SERIAL_SPLITS = 4
 
 

@@ -978,6 +978,7 @@ block = 2304 token。
 | `hybrid_state_host_bytes` | 非负整数（默认 **0 = 关闭**） | pinned GDN 张量的总字节预算；份数 = `floor(预算 / 49.50 MiB)`，装不下一份直接启动失败 |
 | `hybrid_state_host_staging_slots` | 正整数（默认 1） | 同时在飞的 capture/restore 份数；每份约一份检查点的显存，**在推导 KV block 数之前**扣除 |
 | `hybrid_state_host_lookup` | bool（默认 True） | **测量对照开关**：False 时照常 capture 但查找侧看不见，用来单独量化写入税 |
+| `hybrid_state_host_sync_restore` | bool（默认 False） | **测量对照开关**：True 时命中后在准入点阻塞等待 H2D；只用于 C 臂，生产不要开 |
 
 启用要求 `enforce_eager=True`、`enable_prefix_cache=True`、`preemption_recovery="recompute"`、
 Qwen3.5 text-only、TP=1；与 `hybrid_swap` 互斥（两者是两个互不借用的 pinned 池，语义不同）。
@@ -1053,16 +1054,68 @@ chunk 分割不同，INT8 路径对归约顺序更敏感。做 token 级 golden 
 设备侧逐字节往返、producer 在快照排队后立即改写 source 仍拿到旧内容、传输不触碰 KV
 payload/scale 的哨兵，见 `tests/engine/hybrid_prefix/test_offload_transfer.py`。
 
-**仍未实测：**
+**C 臂、请求级延迟与分阶段扫描（实测）。** `hybrid_state_host_sync_restore=True`
+是只服务于测量的同步 H2D 控制：它与 D 臂复用相同的 host entry、KV 命中、GDN 内容和
+staging 配置，唯一差别是 C 在 admission 处阻塞等 H2D，D 进入 `PREFIX_RESTORING` 后让出
+当前 scheduler step。它默认关闭，生产配置不得开启。
 
-- **没有 TTFT / TPOT / P95**：上表是相位墙钟中位数，不是 serving 延迟分布。本节不支持
-  任何关于尾延迟的结论；
-- **没有 C 臂（同步恢复对照）**：它需要第二条只服务于测量的恢复代码路径，本轮未实现，
-  因此「异步机制本身值多少」没有直接证据；
-- 只测了一种 workload 形状（6 篇 × 8 块、串行到达、单一共享前缀长度），
-  `interval` / `slots` / 容量没有做网格扫描；
-- **默认仍为关闭**。上表不构成「应当默认开启」的依据：收益依赖回访型 workload 与
-  足够覆盖工作集的 CPU 容量，两者都不是通用假设；
+同一 6 篇 × 8 块 closed-batch revisit trace、`max_num_seqs=2`、staging=2、CPU=4 GiB、
+1 次 warmup + **5** 次重放（请求级延迟样本 `n=30`）得到：
+
+| 臂 | revisit 墙钟中位 | TTFT p50 / p95 | request TPOT p50 / p95 | 兑现块 |
+|---|---:|---:|---:|---:|
+| A 仅 GPU | 2.818 s | 1.498 / 2.635 s | 70 / 71 ms | 0 |
+| C 同步 host restore | **0.834 s** | **0.363 / 0.645 s** | 28 / 29 ms | 48 |
+| D 异步 host restore | 0.865 s | 0.376 / 0.679 s | **27 / 32 ms** | 48 |
+
+三臂的 greedy 输出指纹相同。C/D 直接对照显示：在这个**闭环批量** trace 上，异步没有
+降低端到端恢复延迟，反而多等一个 scheduler step；C 比 D 墙钟低约 4%。这不是“同步一定更好”
+的结论：它只量化当前 scheduler 交织下异步机制的净值，不能外推到有并发 decode 可与 H2D
+重叠的 serving workload。
+
+`hybrid_prefix_sweep.py` 的 28 格、5-repeat 分阶段网格覆盖 interval 512/1024/2048/4096、
+GPU slots 1/2/8、host 0.5/1/2/4 GiB、staging 1/2/4、256/2K/4K/8K 共享前缀及
+`max_num_seqs=1/2`。稳定的机制结论是：512/1024/2048 的 4 GiB 档都兑现 48 块；4096 没有
+可用 checkpoint；0.5/1 GiB 覆盖不住工作集而兑现 0 块，2 GiB 开始兑现全部 48 块；slots=1/2/8
+都无法替代 CPU 容量。staging=1 只兑现 36/48 块，staging=2/4 都兑现 48 块；2K/4K/8K 形状分别
+兑现 16/32/64 块，256-token（短于 interval）负对照兑现 0。所有格仍是该 synthetic trace，
+不是默认参数推荐。
+
+**仍未覆盖 / 不可外推：**
+
+- `bench_serving.py --traffic-pattern revisit` 已接入 V3-A serving workload：先在统计窗口外
+  播种循环共享文档，再在 Poisson open-loop 中用「共享前缀 + 唯一尾部」请求回访；JSON 分开
+  记录 seed 与 measurement 的 host `published/hits/admitted/completed/restored_blocks`。
+  **confirmation 实测**为 RTX 4070 SUPER、Qwen3.5-4B、6×2K prefix、512 interval、2 HBM
+  slots、2 GiB host、staging=2、3 req/s、10 s traffic warmup、120 s measurement、120 s drain、
+  3 seeds（共 1,072 条请求；commit `bb0367e1`）：
+
+  | 臂 | TTFT p50 / p95 / p99 | request TPOT p50 / p95 | request goodput | 联合 SLO 达成 |
+  |---|---:|---:|---:|---:|
+  | A GPU-only | 29.1 / 49.5 / 56.7 s | 71 / 72 ms | 0.00 req/s | 0.0% |
+  | B capture-only | 27.6 / 46.2 / 53.0 s | 70 / 71 ms | 0.00 req/s | 0.0% |
+  | C sync restore | **65 / 284 / 432 ms** | 31 / 33 ms | 1.41 req/s | 47.5% |
+  | D async restore | 76 / 307 / **422 ms** | **29 / 32 ms** | **1.54 req/s** | **51.8%** |
+
+  C/D 两臂各有 967 次 `hits=admitted=completed`、累计恢复 7,736 blocks、零 transfer failure；
+  B/C/D seed 合计各发布 72 个 host checkpoint。A/B 的队列 p95 约 103/98，请求显著积压；
+  C/D 分别为 0.7/0.4。rate=3 是一个已测压力点，而非容量或最高 SLO 通过率：D 的联合 SLO
+  仍只有 51.8%，不能标为稳定服务上限；
+- **queueing confirmation（6 req/s）**：同一 120 s × 3 seeds 的 A/B/C/D 压力格中，A/B
+  的 queue p95 为 477/478、TTFT p95 约 151 s，且各有 723/724 条 timeout；C/D 的 queue p95
+  为 7.2/7.1、无 timeout，TTFT p95 为 1.165/1.300 s，goodput 为 0.68/1.16 req/s，联合 SLO
+  为 11.2%/19.1%。这证明 V3-A 消除了大部分 prefix-recompute 排队，但 6 req/s 下 D 仍未
+  达到联合 SLO；
+- **producer fusion microbenchmark**：Qwen3.5-4B BF16 实际 geometry（GDN `H=32,K=128`，
+  attention `H=16,D=256`），CUDA Event、100 warmup + 1,000 repeats、独立 eager pipeline 对照。
+  decode `M=1`：GDN Gated RMSNorm + SiLU + FP8 quant 为 129.9 → 11.3 us（11.53×），attention
+  sigmoid gate + FP8 quant 为 82.9 → 11.5 us（7.24×）；prefill `M=1024` 分别为 704.6 → 39.9 us
+  （17.64×）及 411.6 → 36.9 us（11.17×）。这些仅量化 producer，不包含下游 FP8 GEMM；
+- 扩展形状扫描（短于 interval、2K/4K/8K 共享前缀）与串行/并发扫描的 5-repeat 运行因
+  独立子进程启动时 GDN pool 预算波动而存在失败格；失败 JSON 保留在
+  `.pi/work/v3a-sweep-v2.json`，不能删掉后只报告成功格；
+- **默认仍为关闭**。收益依赖回访型 workload 与足够覆盖工作集的 CPU 容量，两者都不是
+  通用假设；
 - same-step preempt→重入、destination 侧在飞传输的生命周期压力、长跑饥饿只做过代码走查
   或单点验证，没有压力测试。
 

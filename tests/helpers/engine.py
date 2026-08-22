@@ -7,14 +7,12 @@ import torch
 
 
 def close_engine(engine):
-    """显式释放引擎（LLMEngine 或 AsyncLLMEngine）。幂等，可在测试中途提前调用。
+    """显式释放 LLMEngine；幂等，可在测试中途提前调用。
 
     atexit 持有 engine.exit 的 bound method 引用，光 del 不释放权重；
     同进程串行建多个引擎必须显式退出，否则 KV cache 按剩余显存分配会失败。
     """
-    if hasattr(engine, "shutdown"):  # AsyncLLMEngine，自身幂等
-        engine.shutdown()
-    elif hasattr(engine, "model_runner"):  # LLMEngine，exit 后属性被删，以此判幂等
+    if hasattr(engine, "model_runner"):  # exit 后属性被删，以此判幂等
         atexit.unregister(engine.exit)
         engine.exit()
     gc.collect()
