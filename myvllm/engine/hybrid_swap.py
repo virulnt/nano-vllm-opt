@@ -660,6 +660,16 @@ class HybridSwapManager:
             record.source_released = True
         self._release_lease(record)
 
+    def checkpoint_record(self, seq_id: int, generation: int) -> HybridStateCheckpoint:
+        """返回在飞 checkpoint 的记录对象本身，供观测方读取传输里程碑时间戳。
+
+        只读用途。``_release_lease`` 归还 lease 时会把记录从表中移除，但不清空
+        ``*_started_at`` / ``*_ready_at``；观测方必须在 D2H 发起后立刻取得引用并一直读
+        同一个对象，否则恢复完成时刻会随记录一起消失。记录与 ``(seq_id, generation)``
+        绑定，同一 seq 的下一次抢占是另一个对象，不会污染已保留的引用。
+        """
+        return self._record(seq_id, generation)
+
     def checkpoint_bytes(self, seq_id: int, generation: int) -> dict[str, int]:
         record = self._record(seq_id, generation)
         blocks = record.num_blocks

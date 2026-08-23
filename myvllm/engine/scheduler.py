@@ -374,11 +374,18 @@ class Scheduler:
 
         # ---- 用剩余 budget 排 prefill（chunked）：不早退，与 decode 同批 ----
         while self.waiting and len(scheduled_seqs) < self._state_slot_budget():
-            if self.preemption_recovery == "hybrid_swap" and (self.swapped or self.restoring):
-                # FIFO restore 尚未取得/写完 destination 时不接纳新请求，否则它可抢走
-                # 刚释放的 KV/GDN capacity，使最老 checkpoint 永久无法恢复。
-                break
             seq = self.waiting[0]
+            if (
+                self.preemption_recovery == "hybrid_swap"
+                and (self.swapped or self.restoring)
+                and not seq.block_table
+            ):
+                # FIFO restore 尚未取得/写完 destination 时不接纳新请求，否则它可抢走
+                # 刚释放的 KV/GDN capacity，使最老 checkpoint 永久无法恢复。已持有
+                # block_table 的 chunked prefill 是已接纳的在途工作，拦它并不腾出
+                # 容量，只会让异步恢复窗口没有任何可调度工作而空转；它的增量页由
+                # _start_one_hybrid_restore 的 required_free 一并预留。
+                break
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
                 break

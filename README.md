@@ -2,13 +2,17 @@
 
 ## 项目介绍
 
-项目描述：基于 nano-vLLM 优化 Qwen3-4B 在 RTX 4070 SUPER 12 GB 单卡上的推理性能，围绕低比特量化、KV Cache 压缩与页级驱逐、CUDA 算子融合，提升显存受限场景下的长上下文与并发推理能力。
+**nano-vllm-opt：混合模型推理与状态管理优化**（2026.03—至今）
 
-核心贡献：
+基于 nano-vLLM，面向 RTX 4070 SUPER 12 GB 单卡上的 Qwen3.5-4B 文本推理，围绕低比特量化、
+CUDA 算子融合与混合状态管理，降低解码延迟、重复前缀计算和抢占后的重算开销。
 
-1. 量化推理链路：打通 INT8/FP8 W8A8 与 per-token-per-KV-head 8-bit KV Cache；固定 WikiText-2 raw PPL 作为日常量化质量观测门禁，C-Eval/GSM8K 保留为按需 task validation。Serving 指标已切换至新的 open-loop 协议，正式多 seed 结果待重测确认。
-2. CUDA 算子融合：为 RMSNorm、SiLU 实现 per-token 动态量化融合算子，避免中间激活写回与回读；并将 KV 反量化融合进 Attention 计算路径，相比先反量化再计算的两阶段路径延迟由 3.11 ms 降至 1.26 ms，同时在 16K 上下文、batch=8 下避免物化约 512 MiB FP16 KV 中间张量。
-3. 三级 KV 风险驱逐：以真实 KV pool utilization 和近期 preemption 作为 CRITICAL 门槛；仅在严重压力下按 V/K page-mean score 回收一个独占页，避免把有损 reclaim 当成常规压缩。当前 8K 单波实验未达到默认门槛，尚无可宣称吞吐或长上下文质量收益。
+- **量化与 CUDA 融合**：INT8/FP8 W8A8 权重 + FP8 KV 推理链路，GDN decode frontend 与
+  producer 量化融合合入 CUDA kernel，降低稳态 TPOT。
+- **混合前缀复用**：ARC 管理可回收 KV 前缀块，配合 GPU/CPU 两层 GDN 状态检查点池，提升
+  联合 SLO 下的通过到达率。
+- **混合状态抢占恢复**：KV 与 GDN 状态作为同一 checkpoint 异步换出/恢复，降低抢占后的
+  token 停顿。
 
 ## 环境
 
@@ -16,95 +20,36 @@
 uv sync --extra dev
 ```
 
+硬件与版本：RTX 4070 SUPER 12 GB；CUDA 12.8、PyTorch 2.10.0+cu128、Triton 3.6.0。
+
 ### Qwen3.5-4B text-only bring-up
 
-已支持单卡 text-only：官方 BF16 权重，以及 compressed-tensors 的 INT8 W8A8（RedHatAI）与
-FP8 W8A8（Shashwat42）产物；三档权重各自可搭配 BF16 KV 或运行时 FP8 per-token-head KV。
-全部使用 eager，vision tower、MTP、prefix cache、KV eviction 与 speculative decoding 暂不接入。
-原精度 KV 使用 FlashAttention，且 paged decode 要求 `kvcache_block_size` 是 256 的倍数；
-运行时 FP8 KV 使用现有 Triton consumer-fused 路径和 16-token page。
+支持官方 BF16 权重与 compressed-tensors 的 INT8/FP8 W8A8 产物，可搭配 BF16 KV 或运行时
+FP8 per-token-head KV；均为 eager，text-only（vision tower、MTP、prefix cache、KV eviction、
+speculative decoding 暂不接入）。
 
 ```bash
-# FP8 W8A8 权重 + 运行时 FP8 KV（默认，启动终端对话）
-uv run python main.py
-
-# 附带初始消息后仍进入交互会话（与 `claude "..."` 一致）
-uv run python main.py "解释当前目录的推理链路"
-
-# 单次生成后退出；可将管道内容作为请求上下文（与 `claude -p` 一致）
-uv run python main.py -p "解释 FP8 KV 的约束"
-cat logs/server.log | uv run python main.py -p "总结下面的错误"
-
-# 默认关闭 Qwen thinking mode，以流式 Markdown 输出优先展示首 token；需要时显式开启
-uv run python main.py --thinking
-
-# 官方 BF16 权重 + BF16 KV
-uv run python main.py \
-  --model "$HOME/huggingface/Qwen3.5-4B" --no-fp8-kv
+uv run python main.py                                                     # FP8 W8A8 + 运行时 FP8 KV（默认）
+uv run python main.py -p "解释 FP8 KV 的约束"                              # 单次生成后退出
+uv run python main.py --model "$HOME/huggingface/Qwen3.5-4B" --no-fp8-kv  # BF16 权重 + BF16 KV
 ```
-
-终端对话使用 Rich 的轻量 inline transcript：生成时只刷新当前 assistant 卡片，完成后保留在
-终端 scrollback；每轮显示 input/output tokens、TTFT、TPOT、TTLT 和 prompt/decode/E2E 吞吐，`/stats`
-查看当前会话的 p50/p95/p99 SLI。输入采用简化的 Claude Code 快捷键：`Enter` 发送、`Ctrl+J` 或
-`\\` + `Enter` 换行，可直接粘贴多行代码；生成中按 `Ctrl+C` 强制中止当前请求并继续对话。`/clear`
-清空本次上下文，`/exit`（或 `/quit`）退出。`-p` / `--print` 仅输出回复正文后退出，
-`--output-format json` 可供脚本消费。
-
-该路径只为 8 层 full-attention 分配 paged KV，并为 24 层 Gated DeltaNet 按 active sequence
-维护 conv/recurrent state；序列结束、abort 或 preempt 时回收 state slot。RTX 4070 SUPER 上，
-BF16 最后一个 prompt token 的 logits 与 Transformers BF16 baseline 对拍为 `max_abs=0.125`、
-`mean_abs=0.02263`，同一 chat prompt 的 16 个 greedy token 完全一致；INT8 W8A8 + BF16 KV
-和 INT8 W8A8 + FP8 KV 在该 smoke prompt 上也都产生同一组 16 个 greedy token；六格
-（三档权重 × 两档 KV）的 16 个 greedy token 与 SHA256 完全一致。
 
 ### Qwen3.5 GDN decode frontend（默认关闭）
 
-`gdn_decode_frontend_backend="cuda"` 把 GDN 的 decode 前半段——按 slot 读取 persistent conv
-state、W=4 移位、depthwise 卷积、SiLU、切成连续 grouped Q/K/V——收进**一个** CUDA kernel，
-原地更新 conv state，不再经过 pool gather/scatter，也不再对 Q/K 做 `repeat_interleave`。
-FLA recurrence、Q/K L2Norm、beta/decay 与既有 FP8 producer fusion 都不变。
-
-默认仍是 `"unfused"`。选 `"cuda"` 需要 Qwen3.5 text-only、TP=1、BF16、
-linear key/value heads 与 head dim 及 conv 宽度为 16/32/128/128/4、sm_89；任何一项不满足在
-`Config.__post_init__` 或 ModelRunner 直接报错，没有 auto 档，也不按 shape 猜测派发。
-prefill、chunked prefill、prefix hit 与混批的 `is_prefill=True` 一律走原路径。
-
-**hybrid decode 的 CUDA graph 只回放精确 bucket**，没有精确 bucket 就 eager（两种 frontend
-共用）。GDN 层会对图内**全部** bucket 行 `index_copy_` 写回 conv/recurrent state，用邻近
-bucket 回放时 padding 行携带的旧 slot 会被写坏——`tests/quantization/test_gdn_frontend_cudagraph.py`
-用真实层 + 真实 state pool 复现了这条路径。非 hybrid 模型的 padded graph 语义不变。
-
-数值上这不是近似替换：frontend 输出、conv state 与整层输出对独立 oracle 与 unfused 路径
-**逐位一致**（256 步 rollout、batch/slot 每步重排后仍为 0 误差）；真实 Qwen3.5-4B 的 BF16 与
-compressed-tensors W8A8-FP8 贪心解码逐 token 相同，INT8 权重冒烟同样相同。
+`gdn_decode_frontend_backend="cuda"` 把 GDN decode 前半段合入一个 CUDA kernel，要求
+Qwen3.5 text-only、TP=1、BF16、指定 head dim/conv 宽度、sm_89，不满足在 `Config.__post_init__`
+直接报错；数值上与 unfused 路径逐位一致。
 
 ```bash
 uv run pytest tests/kernels/test_gdn_causal_conv_update_qkv.py tests/kernels/test_gdn_frontend_oracle.py -q
 uv run pytest tests/basic_correctness/test_gdn_frontend_dispatch.py tests/quantization/test_gdn_frontend_cudagraph.py -q
 uv run pytest tests/engine/kv_cache/test_gdn_frontend_state_lifecycle.py -q
-uv run pytest tests/benchmarks/test_gdn_frontend.py -q -m "gpu and slow"
 ```
-
-实测口径与结论边界见 `docs/optimization-report.md` §4.7。
 
 ### Qwen3.5 CUDA producer fusion
 
-设置 `quantization="w8a8_fp8"`、`w8a8_fp8_producer_backend="cuda"` 和
-`w8a8_producer_fusion=True` 后，两条 producer 直接生成量化 Linear 所需的 FP8 A8 + FP32 scale：
-
-- `operators/gdn/`：per-head RMSNorm → weight → SiLU gate → per-token quant → `out_proj`。
-- `operators/fused_quant/cuda/attention_gate_quant.cu`：sigmoid gate → multiply → per-token quant →
-  `o_proj`；直接读取 Q/G split 的 strided gate，不额外物化连续 gate 或 FP gated activation。
-
-两者均保留模型的 dtype 舍入位置，scale 覆盖整个 token，而不是每个 head。GDN 的 NaN/Inf
-oracle、极小 BF16 scale 倒数溢出和 shared-memory 容量边界有回归测试；算子支持预热后的
-CUDA graph capture，但这不等于整模型 graph / PPL / 性能验证。独立 eager baseline 对照的
-CUDA Event microbenchmark（100 warmup + 1,000 repeats）在 RTX 4070 SUPER 上测得：decode `M=1`
-的 GDN producer 为 **11.53×**（129.9 → 11.3 us），attention gate producer 为 **7.24×**
-（82.9 → 11.5 us）；prefill `M=1024` 分别为 **17.64×** 与 **11.17×**。这些数字不含下游
-FP8 GEMM，完整口径见 `docs/optimization-report.md` §6.10。INT8 GDN projections 在当前工件中
-保留为 BF16，不启用该 FP8 fusion；Qwen3.5 的 MLP producer、Q/K norm + partial RoPE 融合仍未
-接入，FLA recurrence 不变。运行状态以 `producer_fusion_capability()` 为准。
+`quantization="w8a8_fp8"` + `w8a8_fp8_producer_backend="cuda"` + `w8a8_producer_fusion=True`
+把 GDN 归一化门控与 attention 输出门控直接融合进 FP8 per-token 量化产出，跳过中间 BF16 物化。
 
 ```bash
 uv run pytest tests/kernels/test_gdn_gated_rmsnorm_quant.py tests/kernels/test_attention_gate_quant.py -q
@@ -113,198 +58,224 @@ uv run python -m tests.benchmarks.gdn_producer_fusion --json .pi/work/gdn-produc
 
 ### Qwen3.5 混合状态抢占恢复
 
-Qwen3.5 的显存回收链路分三级，**不含 active KV eviction**（capability matrix 显式拒绝它）：
+`preemption_recovery="hybrid_swap"`（需 `enable_prefix_cache=False`、正数
+`hybrid_swap_host_bytes`）把 KV payload 与 24 层 GDN conv/recurrent state 作为同一
+checkpoint 异步换出到 pinned host memory，替代默认的 `recompute`（释放状态后重新 prefill）。
 
-1. **Level 1 Prefix Reclaim**——回收 `ref_count == 0` 的 inactive prefix block。Qwen3.5 上
-   前缀复用还要额外一份 GDN state 检查点（`hybrid_state_cache_*`），可复用前缀因此被夹在
-   「KV 全命中」与「末尾正好是检查点边界」之间；`preemption_recovery="hybrid_swap"` 仍要求
-   `enable_prefix_cache=False`。检查点池在 HBM 里，容量有限，回访型 workload 会把它整体
-   冲刷掉——`hybrid_state_host_bytes` 因此可选地再加一层 CPU 检查点（见下）；
-2. **Level 2 Request Preemption**——显存不足时暂停 running request，默认恢复方式是释放状态
-   后重新 prefill（`preemption_recovery="recompute"`）；
-3. **Level 3 Hybrid-State Swap**——`preemption_recovery="hybrid_swap"` 时，把该请求的 KV
-   payload（及量化 KV 的 scale 页）与 24 层 GDN conv/FP32 recurrent state 作为**同一个
-   generation、同一个 token boundary 的 checkpoint** 异步换出到 pinned host memory；恢复时
-   重新租用物理页与 state slot，`SWAPPED → RESTORING → RUNNING` 只在 KV 与 GDN 的 H2D
-   completion event 都完成后发生。搬运的是 raw stored bytes，不额外量化或近似。
-
-Level 3 是 Level 2 的另一条恢复路径，不是新的 prefix tier，也不是 eviction policy。既有的
-Qwen3 实验性 active KV eviction 属于另一条线（见下文「三级 KV 风险驱逐」），不是 Qwen3.5 的
-Level 3。
-
-启用该路径必须显式设置正数 `hybrid_swap_host_bytes`。它是 KV 与 GDN 共用的单个 pinned
-host 页池总预算，`index_host` 也从中扣除；`hybrid_swap_max_checkpoints` 只限制同时持有的
-checkpoint 数，不再按该上限自动预留多份 GDN host state。预算不足以容纳一个满长度
-checkpoint 时启动直接失败，不会静默扩大分配。
+```bash
+uv run python -m benchmark.hybrid_state_preemption
+```
 
 ### GDN 检查点的 CPU 层（可选，默认关闭）
 
-HBM 检查点池的容量竞争来自回访流本身，调大 `hybrid_state_cache_slots` 解决不了；
-`hybrid_state_host_bytes` 给出一份**只装 GDN、不装 KV** 的 pinned host 检查点层。查找时在
-KV 连续命中范围内取 GPU / CPU 两层中最深的有效边界，同边界优先 GPU；CPU 命中走异步 H2D，
-请求在 `PREFIX_RESTORING` 期间持有 KV 引用但不进模型 batch。
-
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `hybrid_state_host_bytes` | `0`（关闭） | pinned GDN 张量总预算；份数 = 预算 / 单份大小，装不下一份直接启动失败 |
-| `hybrid_state_host_staging_slots` | `1` | 同时在飞的传输份数，**应设为 ≥ `max_num_seqs`**，否则同批请求会互相挤掉写入 |
-| `hybrid_state_host_lookup` | `True` | 测量对照开关，False 只 capture 不回填；生产不要动 |
-| `hybrid_state_host_sync_restore` | `False` | 测量对照开关，True 阻塞等待 H2D；仅 C 臂使用，生产不要动 |
-
-要求 `enforce_eager=True`、`enable_prefix_cache=True`、`preemption_recovery="recompute"`、
-TP=1，与 `hybrid_swap` 互斥（两者是互不借用的两个 pinned 池）。容量必须覆盖工作集的边界数，
-否则只是多付一趟 D2H。固定 revisit trace 的 A/B/C/D、请求级 TTFT/TPOT/P95 与 interval/slots/
-容量扫描见 [`docs/optimization-report.md`](docs/optimization-report.md) §6.10；它们不是 open-loop
-serving 尾延迟结论。复现入口为 `tests/benchmarks/hybrid_prefix_trace.py` 与
-`tests/benchmarks/hybrid_prefix_sweep.py`。open-loop revisit A/B/C/D 用统一 serving harness：
+`hybrid_state_host_bytes` 给 GDN 状态检查点加一层 pinned host 层（只装 GDN、不装 KV），缓解
+HBM 检查点池被回访流冲刷的问题；要求 `enforce_eager=True`、`enable_prefix_cache=True`、
+`preemption_recovery="recompute"`、TP=1，与 `hybrid_swap` 互斥。
 
 ```bash
-uv run python -m tests.benchmarks.bench_serving \
-  --model <Qwen3.5-4B> --prompt-tokens 2304 --output-tokens 8 \
-  --traffic-pattern revisit --revisit-docs 6 --revisit-prefix-tokens 2048 \
-  --kvcache-dtype fp16 --attention-backend flash_attn --kvcache-block-size 256 \
-  --hybrid-state-cache-interval 512 --hybrid-state-cache-slots 2 \
-  --stage A:host_bytes=0 \
-  --stage B:host_bytes=2147483648,host_staging_slots=2,host_lookup=0 \
-  --stage C:host_bytes=2147483648,host_staging_slots=2,host_lookup=1,host_sync_restore=1 \
-  --stage D:host_bytes=2147483648,host_staging_slots=2,host_lookup=1,host_sync_restore=0
+uv run python -m tests.benchmarks.hybrid_prefix_sweep
 ```
-
-该入口会把 seed 与 measurement 的 host checkpoint 计数、TTFT/request TPOT/E2E/ITL 分位数和
-pressure timeline 一起写入 JSON；按 benchmark protocol 跑够多 seed/样本前，结果只作 exploratory
-诊断，不改变默认配置。
-
-固定 trace 四档对照（A 无抢占上界 / B recompute / C 同步 swap / D 异步 swap）的复现入口：
-
-```bash
-uv run python -m tests.benchmarks.hybrid_swap_bench \
-  --contexts 1024,4096,8192 --kv fp16 --weights bf16 --arms A,B,C,D \
-  --hybrid-swap-host-bytes 8589934592 \
-  --json data/hybrid_swap/context-sweep.json
-```
-
-RTX 4070 SUPER、Qwen3.5-4B BF16 + BF16 KV、两条请求的固定 trace 上：decode 中段抢占后恢复到
-同一逻辑边界，8K context 下 recompute 需 1484.4 ms，同步 swap 57.1 ms、异步 swap 84.3 ms；
-整条 trace 的完成时间 recompute 为无抢占上界的 1.56×，两档 swap 均在 1.04× 以内。四档、三个
-context 的 greedy token 输出逐 token 相同；三档权重 × 两档 KV 的六格支持组合同样逐 token
-一致。口径、边界与原始数据见[优化报告](docs/optimization-report.md) §7。
 
 ## 实测结果
 
-### Serving（待新协议重测）
+### 公共实验参数
 
-Serving 已统一为持续泊松到达的 open-loop：engine warmup 后依次执行 traffic warmup、measurement 与 drain。请求级报告 TTFT、request TPOT、E2E/TTLT，流式交付报告真实 token-level ITL；同一测量窗口分列 offered、admitted、completed、request goodput 与 output throughput。timeout 和未完成请求保留在联合 SLO 分母中，逐秒保存 queue、KV 利用率、preemption 与 recomputed prefill token 时间序列。
+三张主表共用同一硬件与协议基线，同组对照内保持一致；每张表下方只记录与该表相关的偏差。
 
-旧的 closed-loop 并发上限、旧 finite-request goodput 和相关数字已删除，不能与新 JSON 比较或换名复用。正式 headline 仅在每个边界 rate 完成至少 3 seeds、每 seed 至少 100 条且聚合至少 1,000 条 measurement 请求后填写；其名称为“有限测量窗口内最高确认 SLO 通过到达率”，不表示生产长期稳定 QPS。
+| 参数 | 内容 |
+|---|---|
+| 硬件与版本 | RTX 4070 SUPER 12 GB；CUDA 12.8、PyTorch 2.10.0+cu128、Triton 3.6.0；有 manifest 的批次以其记录定位本地工作树，不能统称 `main` 实测；表 1 历史批次缺 manifest |
+| 模型与精度 | Qwen3.5-4B；权重与 KV dtype 见各表表头 |
+| 执行方式 | eager（`enforce_eager=True`），CUDA graph 未覆盖 |
+| 请求配置 | 输入/输出 token 数、并发数或到达率见各表表头 |
+| 调度与容量 | `kvcache_block_size`、KV 容量与 host/staging 预算见各表表注 |
+| 测量协议 | warmup、重复次数与请求数见各表表注；计时口径见各表脚本 docstring |
 
-复现入口：
+三张表分别对应三条简历叙事：
 
-```bash
-uv run python tests/benchmarks/bench_serving.py \
-  --model "$MYVLLM_TEST_MODEL_4B" \
-  --quantization none --kvcache-dtype fp16 --workload short \
-  --rates 1 --seeds 0 \
-  --warmup-duration-s 5 --measurement-duration-s 15 --drain-timeout-s 60 \
-  --json data/serving/fp16-smoke.json
-```
+| 简历贡献 | 主指标 |
+|---|---|
+| 量化与 CUDA 融合 | 稳态 TPOT 降幅 |
+| 混合前缀复用 | 联合 SLO 下的通过到达率提升 |
+| 混合状态抢占恢复 | 相比重算的抢占后 token 停顿下降 |
 
-完整协议、结果边界和重测状态见[优化报告](docs/optimization-report.md) §3。
+仓库根 `benchmark/` 保留固定参数入口，**并非自包含**：四个入口都依赖本地 `tests/` 中的
+harness、protocol 或 engine helper。`tests/`、模型及 `data/` 原始结果不随此展示仓库发布，
+因此下方命令仅适用于保有这些依赖的本地检出，不能承诺新 clone 后一键复现。
+ARC 命中率、kernel 微秒数、PCIe 带宽和 ITL 分布等更细粒度的证据保留在
+[优化报告](docs/optimization-report.md) 附录，供面试时解释收益来源。
 
-### ARC 前缀缓存替换
+### 表 1：量化与 CUDA 融合
 
-目标负载为显存受限、共享长前缀且热点随窗口迁移的离线推理。请求内容来自 QuALITY v1.0.1，
-访问顺序使用合成的窗口化热度迁移分布；它不是生产请求 trace。共 3,072 条请求（6 个窗口，
-每窗口 512 条），batch=1、输出 1 token，Qwen3-4B W8A8 + INT8 KV、CUDA Graph、无 PagedEviction
-与 speculative decoding。实际 KV 池为 4,147–4,148 块，工作集 133,769 块，等效压力
-32.25–32.26×。
+固定 FP8 W8A8 + FP8 KV、eager、128 输入 / 256 输出，比较 GDN decode frontend 融合与 producer
+量化融合的独立收益与组合收益。
 
-为控制执行顺序影响，分别运行 LRU→ARC 与 ARC→LRU。下表给出两轮实测值的范围；百分比降幅
-均为每轮内部 ARC 相对 LRU 的配对结果，不是跨轮绝对值直接相除。
-
-| 策略 | reuse capture ↑ | prefill tok/req ↓ | mean TTFT ↓ | p50 TTFT ↓ |
+| 配置 | 稳态 TPOT，并发 1（ms）↓ | 稳态 TPOT，并发 8（ms）↓ | 输出吞吐，并发 8（tok/s）↑ | 并发 8 TPOT 降幅 |
 |---|---:|---:|---:|---:|
-| LRU | 33.84%–33.85% | 4119.5–4119.8 | 313.55–313.63 ms | 307.77–308.49 ms |
-| ARC | 37.67%–37.70% | 3920.8–3922.2 | 301.34–302.51 ms | 243.95–246.01 ms |
-| ARC vs LRU | **+3.83–3.85 pp** | **−4.79%–−4.82%** | **−3.55%–−3.90%** | **−20.25%–−20.74%** |
+| 两种融合均关闭 | 30.599 | 36.494 | 216.38 | 基线 |
+| 仅 GDN frontend 融合 | 27.377 | 27.963 | 280.81 | **23.4%** |
+| 仅 producer 量化融合 | 28.225 | 34.122 | 231.32 | **6.5%** |
+| 两种融合同时开启 | 24.903 | 25.653 | 305.75 | **29.7%** |
 
-两轮均为零抢占、prefill accounting residual 为 0，且同轮策略共享 token fingerprint 与物理
-KV 容量。结果支持在该目标负载中默认使用 ARC；它不构成 ARC 对所有访问模式都优于 LRU 的保证。
+5 组成对运行（组间轮换四种消融配置顺序），报告中位数。稳态 TPOT 使用 `decode_interval_mean_s`：
+全部序列已出首字、且本步未混入其它序列 prefill 的区间均值；输出吞吐使用总输出 tokens / 整段
+trace wall，**分母包含 prefill，与稳态 TPOT 不是同一窗口**。原始样本为本地
+`data/quant_cuda_fusion/table1.json`；该历史批次未保存 manifest，不能事后补造其运行身份。
+FP8 W8A8 + FP8 KV 与 GDN CUDA frontend + CUDA producer fusion 的这一组合此前未被采集过
+（`docs/optimization-report.md` §4.7 明确记为未采集），本表是首次数据。
 
-复现命令：
+复现：
 
 ```bash
-uv run python tests/benchmarks/run_paper_experiments.py --workload quality --windows 6 --policies lru,arc --batch-size 1 --output-tokens 1 --tag stable_ab
-uv run python tests/benchmarks/run_paper_experiments.py --workload quality --windows 6 --policies arc,lru --batch-size 1 --output-tokens 1 --tag stable_ba
+uv run python -m benchmark.quant_cuda_fusion_ablation  # 默认即上表配置
 ```
 
-### 日常 PPL 质量门禁
+**简历主指标：** 最终组合相对基线，并发 8 下稳态 TPOT 降低 **29.7%**（36.494 → 25.653 ms）。
 
-固定 WikiText-2 raw test（299,078 tokenizer tokens）的 teacher-forced、cache-aware PPL 是日常
-量化质量观测入口。协议使用 `context_length=2048`、`stride=512`、`cache_chunk_size=256`、eager，
-不加 BOS/chat template、不生成文本；所有 PPL 以全局 token-weighted NLL 聚合。RTX 4070 SUPER
-12 GB 的完整四配置结果如下，`Δmean NLL` 只与表中指定 reference 配对：
+量化的容量与质量另附一个小表（同一份总显存预算，`gpu_memory_utilization` 固定，
+`enable_prefix_cache=False` 不涉及 `hybrid_state_cache_slots`；不同 KV 路径的
+`kvcache_block_size` 与 attention backend 见环境章节 Qwen3.5-4B bring-up 小节）：
 
-| 配置 | mean NLL | PPL | reference | Δmean NLL |
-|---|---:|---:|---|---:|
-| FP16 权重 + FP16 KV | 2.428460 | 11.341404 | — | — |
-| W8A8 权重 + FP16 KV | 2.423051 | 11.280226 | FP16 + FP16 KV | −0.005409 |
-| W8A8 权重 + INT8 KV | 2.424764 | 11.299559 | W8A8 + FP16 KV | +0.001712 |
-| W8A8 权重 + FP8 KV | 2.425828 | 11.311589 | W8A8 + FP16 KV | +0.002776 |
+| 配置 | 权重显存（GiB）↓ | 可用 KV 容量（tokens）↑ | cache-aware PPL ↓† |
+|---|---:|---:|---:|
+| BF16 权重 + 原精度 KV | 7.834 | 61,696 | 8.506520 |
+| FP8 W8A8 + 原精度 KV | 4.510 | 168,448（2.73×） | 8.547795（1.0049×） |
+| FP8 W8A8 + FP8 KV | 4.510 | 331,760（5.38×） | 8.557832（1.0012×） |
 
-FP16 重跑的 `Δmean NLL=0.000000`。64K-token regression profile 保留了三种 W8A8 KV 配置的
-排序（FP16 KV < INT8 KV < FP8 KV）；16K profile 未保留该排序，不能用于日常回归。当前仅报告
-指标，不设阻断阈值。原始 JSON 与 manifest 位于本地 ignored 的 `data/ppl/`。
-
-复现一格：
+`gpu_memory_utilization=0.97`、`max_num_seqs=1`（BF16 权重在这张 12GB 卡上已经吃掉几乎全部
+预算，1 是三档都能跑通的唯一公约值，因此权重显存与 KV 容量在这个并发规模下可比，不代表
+生产 `max_num_seqs` 设置）；KV 容量以 token 数归一化，跨 block size（256 vs 16）可比。
+† cache-aware PPL 与前两列不同源，由 `tests/benchmarks/ppl_eval.py` 单独实测：WikiText-2 raw
+test 全量 297,192 个计分 token、578 个窗口，`context_length=2048`、`stride=512`、
+`cache_chunk_size=256`、`seed=0`，完整协议与证据边界见 `docs/optimization-report.md` §8.1。括号
+内是相对上一行的 PPL 比值：FP8 权重对 BF16 为 1.004852，FP8 KV 再对 FP8 权重 + 原精度 KV 为
+1.001174——但第三行同时换了 attention backend 与 block size（能力矩阵不接受 `triton` + 原精度
+KV），那个比值是整套配置的差异而非 FP8 量化本身的误差，第二行对第一行才是干净的权重格式对照。
+这一列用 `gpu_memory_utilization=0.80` 且关闭 prefix cache，不是前两列的 0.97——
+Qwen3.5 的 GDN 检查点池按 `enable_prefix_cache` 从 cache budget 扣 8 槽约 396 MiB，而 2048 上下文
+的一份输出 logits 就要 970 MiB（vocab 248,320），两者在这张 12GB 卡上放不下；PPL 是单序列
+teacher forcing，不跨请求复用前缀，关掉检查点池不改变数值。
 
 ```bash
+uv run python -m benchmark.capacity_profile  # 默认即上表前两列
+
+# PPL 列：三行依次跑，后两行带配对 reference
 uv run python tests/benchmarks/ppl_eval.py \
-  --model "$HOME/huggingface/w8a8-community/llmc-a0.8" \
-  --quantization w8a8 \
-  --kvcache-dtype int8_per_token_head \
-  --mode cache_aware \
-  --context-length 2048 --stride 512 --cache-chunk-size 256 \
-  --reference-json data/ppl/w8a8-fp16-cache-aware-full.json \
-  --json data/ppl/w8a8-int8-cache-aware-full.json
+  --model ~/huggingface/Qwen3.5-4B --kvcache-dtype fp16 \
+  --attention-backend flash_attn --kvcache-block-size 256 \
+  --gpu-memory-utilization 0.80 --disable-prefix-cache \
+  --json data/ppl/qwen35-bf16-cache-aware-full.json
+uv run python tests/benchmarks/ppl_eval.py \
+  --model ~/huggingface/Qwen3.5-4B-W8A8-FP8 --quantization w8a8_fp8 --kvcache-dtype fp16 \
+  --attention-backend flash_attn --kvcache-block-size 256 \
+  --gpu-memory-utilization 0.80 --disable-prefix-cache \
+  --reference-json data/ppl/qwen35-bf16-cache-aware-full.json \
+  --json data/ppl/qwen35-w8a8fp8-fp16kv-cache-aware-full.json
+uv run python tests/benchmarks/ppl_eval.py \
+  --model ~/huggingface/Qwen3.5-4B-W8A8-FP8 --quantization w8a8_fp8 \
+  --kvcache-dtype fp8_per_token_head --attention-backend triton --kvcache-block-size 16 \
+  --gpu-memory-utilization 0.80 --disable-prefix-cache \
+  --reference-json data/ppl/qwen35-w8a8fp8-fp16kv-cache-aware-full.json \
+  --json data/ppl/qwen35-w8a8fp8-fp8kv-cache-aware-full.json
 ```
 
-PPL 评价 next-token distribution，不能换算为 task accuracy，也不是 active eviction 质量证据；
-后者仍由 `tests/benchmarks/eviction_retention.py` 的 scheduler-driven retention workload 验证。
+### 表 2：混合前缀复用
 
-### 按需 task validation（历史）
+固定共享文档数、共享前缀/输出长度、checkpoint 间隔和资源预算；各行使用相同请求 trace。
 
-完整 C-Eval（1,346 题）与 GSM8K（1,319 题）的历史 CUDA Graph、seed 0 结果保留用于按需 task
-validation，而不再是日常量化门禁：
+| 配置 | 实际 prefill tokens/请求 ↓ | TTFT p50/p99（ms）↓ | request TPOT p50/p99（ms）↓ | 联合 SLO 达成率 ↑ | 最高已确认通过到达率（req/s）↑ |
+|---|---:|---:|---:|---:|---:|
+| 仅 GPU checkpoint | 2304.0 | 426.6 / 1235.1 | 26.6 / 99.9 | 46.5% [41.3%, 51.8%] | — |
+| GPU＋CPU，同步恢复 | 256.0 | 50.7 / 127.6 | 25.6 / 38.0 | 86.0% [81.9%, 89.2%] | — |
+| GPU＋CPU，异步恢复 | 256.0 | 50.8 / 136.9 | 25.9 / 36.9 | 85.4% [81.2%, 88.7%] | — |
 
-| 配置 | C-Eval macro acc | GSM8K EM |
-|---|---:|---:|
-| FP16 权重 + FP16 KV | 73.5% | 87.7% |
-| W8A8 权重 + FP16 KV | 72.6% | 88.9% |
-| W8A8 权重 + INT8 KV | 73.6% | 89.2% |
-| W8A8 权重 + FP8 KV | 72.9% | 88.1% |
+标称到达率 1 req/s（实测 offered/admitted 0.95 req/s）、`max_num_seqs=6`（GDN active +
+checkpoint 槽位共享 cache budget，更大的并发在本卡上会把 GDN state pool 挤爆）、6 篇 ×
+2,048-token 共享前缀、2 GiB CPU 检查点层、staging=2、3 seeds × 120 s measurement（measurement
+段共 342 条完成请求，另有 27 条 warmup 请求不计入指标）。`实际 prefill tokens/请求` 由
+`prefix_cached_blocks_reused` 推得：GPU-only 为 0，两档 CPU 检查点均为 2,952 blocks。该计数器
+统计引擎整个生命周期（warmup + measurement 合计 369 条请求），2,952 / 369 = 每请求 8 个
+256-token block = 2,048 token 命中，故实际 prefill 为 2,304 − 2,048 = 256 token，与共享前缀
+契约精确吻合。
 
-逐题配对 McNemar exact test 的差异均不显著（p=0.14–0.65）；单 seed 分数不代表量化带来
-能力提升或退化。
+联合 SLO：
 
-### 三级 KV 风险驱逐
+```text
+#{同时满足 TTFT 和 request TPOT 阈值的请求} / #{测量请求，含失败与超时} ≥ 99%
+```
 
-本节描述 Qwen3-4B 实验线的三级链路，其 Level 3 是有损的 active KV eviction；Qwen3.5 的
-capability matrix 显式拒绝 active eviction，它的 Level 3 是上文的 hybrid-state swap，两条链路
-不共享 victim 选择，也不能互相引用结论。
+阈值在测试前确定（沿用 `bench_serving.py` 的 short workload 档：TTFT ≤500 ms、request
+TPOT ≤30 ms）。**本次窗口 measurement 段聚合 342 条请求，未达到确认协议门槛**（至少 3 seeds、
+每 seed ≥120 s 且 ≥100 条、聚合 ≥1,000 条；本轮每 seed 101/131/110 条，per-seed 门槛已过，
+差在聚合量）——按门槛需要把 measurement duration 从 120 s 提到约
+400 s，本轮未跑；因此上表标记为 exploratory，只能定位边界，不是 confirmation 级 headline。
 
-生产路径把有损 reclaim 限制为最后一级：Level 1 是无损的 prefix-cache replacement；Level 2 在
-KV allocation failure 时 preempt 并记录重算代价；仅当 KV pool utilization 达到 95%，且最近 32 个
-scheduler step 内已有至少 2 次 preemption 时，Level 3 才进入 CRITICAL，按全局最低 V/K page-mean
-score 回收一个 closed、非 recent、retention floor 以上且独占的页。利用率降至 90% 后退出
-CRITICAL。未达门槛时不会执行有损 reclaim。
+复现：
 
-本次 8K 主实验（8192+256、Qwen3-4B W8A8 + INT8 KV）没有形成可报告的 Level 3 收益：90% pool
-时 KV utilization 约 95.8% 但没有 preemption；87% pool 时达到 100% 但只有 1 次 preemption，均不
-满足默认门槛。Baseline/Critical 吞吐分别为 158.16/157.54 tok/s，不能宣称性能收益。
+```bash
+uv run python -m benchmark.hybrid_prefix_reuse  # 默认即上表配置（rate=1、3 seeds、max-num-seqs=6）
+```
 
-一次 8K request 的 preemption 会释放约 512 页，足以解除该单波 workload 的压力。要验证真实的
-Level 3 收益，需要持续到达/open-loop 压力或更长 decode；本轮也没有形成可报告的 long-context
-quality-loss 样本。旧的固定预算驱逐、Oldest 对照与“并发 29 / +56%”结果属于已移除实现，不能用于
-描述当前生产行为。
+**简历主指标：** 固定到达率 1 req/s 下，联合 SLO 由仅 GPU checkpoint 的 46.5% 提升到
+GPU＋CPU 异步恢复的 85.4%（+38.9 pp）；尚未测出满足 confirmation 门槛且 ≥99% 的通过到达率，
+不据此宣称具体 req/s 数字。作为负载条件明确的替代证据，`docs/optimization-report.md` §6.10
+的固定回访阶段耗时（同样的 6 篇 × 8 块 revisit、2 GiB CPU 层）从仅 GPU 的 2.482 s 降到
+异步恢复的 0.541 s（4.6×）。
+
+### 表 3：混合状态抢占恢复
+
+固定 8K 上下文、输出长度、请求 trace 和 decode 抢占边界；关闭 prefix cache（`enable_prefix_cache=False`
+是 `hybrid_swap` 的前置要求），单独测恢复机制。两条请求的固定 trace，`max_num_seqs=2`，
+BF16 权重 + BF16 KV，`hybrid_swap_host_bytes=8 GiB`，`max_num_batched_tokens=256`，
+`gpu_memory_utilization=0.92`。2026-09-10 重测 **5 组，表内各列取中位数**；每组重建 A/B 与 C/D
+两个引擎，各臂先完整 warmup trace 一次，组间轮换 ABCD/DCBA 顺序。
+
+`preemption_recovery` 只有 `recompute` 与 `hybrid_swap` 两个取值，**hybrid_swap 只有异步一条
+实现路径**。下表最后一行的「阻塞式对照」不是可选配置，是 benchmark 在抢占后就地自旋到恢复完成
+的实验臂，用来给出「这条传输路径在完全不与计算重叠时要多久」的参考。
+
+| 配置 | 状态恢复完成（ms）↓ | 被抢占请求 token 停顿（ms）↓ | 整条 trace 完成时间（s）↓ | 额外重算 tokens ↓ |
+|---|---:|---:|---:|---:|
+| 无抢占参考 | 不适用 | 不适用 | 4.151 | 0 |
+| Recompute | 不适用 | 1655.9 | 5.856 | 8,462 |
+| **hybrid_swap（生产实现）** | **126.9** | **179.3** | **4.232** | **0** |
+| 阻塞式对照（benchmark 实验臂，非配置） | 30.4 | 84.3 | 4.234 | 0 |
+
+- 前两列是两个口径，不可互换。**状态恢复完成**取自引擎内 `HybridStateCheckpoint` 的 host 时间戳
+  （H2D 完成被发现并当场发布状态的时刻），Recompute 没有 checkpoint 因此不适用；**token 停顿**是
+  被抢占请求再次产出 token 的时刻，比前者多一次重新入选批次并跑完的 forward（本工作点约 52 ms）。
+  更早的版本只在 `llm.step()` 返回后采样，两列必然相等——那是采样点的性质，不是结论。
+- 阻塞式对照的 30.4 ms **不是纯传输时间**：它含提交、gather/scatter、pack/unpack 与完成检测，
+  不能据此折算纯 DMA 带宽。历史单轮中约 12.6 ms 的提交窗口拆分见报告 §7.8，不与本轮中位数混算。
+- **生产实现的 token 停顿高于阻塞式对照，如实保留。** 本轮成对恢复完成差值的中位数在
+  batched=256 下为 96.5 ms，4096 下为 51.4 ms；与此前随 forward 时长变化的观测方向一致。
+  完成检测仅在 `schedule()` 边界发生是主要候选原因，设备侧排他归因（CUDA event 时间线）尚未做。
+- **重复测量仍不足以判定 C/D 的 trace 完成时间优劣。** 256 档成对 D−C wall 差值中位数为
+  +19.3 ms，范围 −117.8～+49.5 ms；4096 档为 +19.3 ms，范围 −111.7～+38.1 ms，均有正负翻转。
+  表内 C/D 各自中位数之差不等于「每组先相减再取中位数」。这些数据不支持 serving 吞吐结论。
+- 被抢占请求 token 停顿的五组范围：重算 1649.8～1660.5 ms，hybrid_swap 178.4～184.2 ms；
+  成对 B/D 倍率中位数为 **9.20×**，范围 8.98～9.31×。
+- 额外重算 tokens 为整条 trace 两次抢占（`prefill_mid` + `decode_mid`）的合计，与本表其余数字同属
+  `max_num_batched_tokens=256`；4096 档为 12,302，不要跨配置引用。checkpoint 每次抢占约 313.5 MiB
+  （KV payload + GDN conv/recurrent）。
+- 两个工作点共 40 格，greedy 输出与各组无抢占参考逐 token 相同，`idle_poll_steps` 均为 0；
+  五组内各臂 KV 池一致，256 档均为 216 blocks，4096 档均为 157 blocks。桌面进程仍占用 GPU，非独占环境。
+- 原始样本、逐轮 manifest 与汇总：`data/hybrid_swap/readme-repeats-20260910/`（不入库，本地保留）。
+  完整协议、范围与旧单轮结果的区别见报告 §7.8.1。
+
+复现：
+
+```bash
+# 同工作点单轮诊断；不是五组汇总
+uv run python -m benchmark.hybrid_state_preemption
+
+# 本地主表复测：256/4096 各五组；输出目录必须尚不存在，需完整 tests/ 与模型
+TORCH_COMPILE_DISABLE=0 HYBRID_SWAP_REPEAT_DIR=data/hybrid_swap/readme-repeats-new \
+  uv run pytest tests/benchmarks/test_hybrid_swap_repeats.py::test_measure_readme_table3_repeats -q -s
+```
+
+**简历主指标：** 8K 上下文下 decode 中段抢占，重算到下一 token 的停顿中位数为 1655.9 ms，
+hybrid_swap 为 179.3 ms，成对倍率中位数 **9.20×**，且零额外重算 token。该结论只覆盖本节固定
+trace；阻塞式对照不是可选配置，也不能把 C/D 的全部恢复差值确定归因于完成检测。暂未做并发调度重构。
 
 完整的实测口径、结论边界与算子归因见 [优化报告](docs/optimization-report.md)。

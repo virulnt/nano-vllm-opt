@@ -210,3 +210,10 @@ ci-requirements.txt
 .openwikiignore
 .pi/
 AGENTS.md
+
+# tests/ 是内部验证与探索性 harness，不进入这个对外展示仓库；本地保留、照常可跑，
+# benchmark/ 仅保留参数入口，仍依赖这里的本地 harness，不承诺新 clone 后自包含复现。
+/tests/
+
+# 实测摘要报告是本地事实源，同样不进入这个对外展示仓库；本地保留、README 仍引用其章节。
+/docs/optimization-report.md
