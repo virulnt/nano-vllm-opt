@@ -70,7 +70,7 @@ EAGLE-3 的 `advance()` 只接收已确定的真实区间。decode 时仅将 acc
 
 ## 证据边界
 
-当前源码已经完成 EAGLE-3 worker 侧提案与引擎接线，不再是只有 Stage A 探针的状态。历史报告不应被用于判断该接线的当前状态；`docs/optimization-report.md` 也没有 EAGLE-3 的当前引擎性能结论。
+当前源码已经完成 EAGLE-3 worker 侧提案与引擎接线，不再是只有 Stage A 探针的状态。接线状态由代码和测试判断；历史报告不能用于判断当前状态，也不能代替 `results/` 中的当前引擎性能证据。
 
 现有证据包括 CPU 的配对、KV 上限、clone 与 release 生命周期测试，以及条件性 GPU e2e 的贪心输出逐 token 等价。接受长度、TTFT、TPOT、吞吐、W8A8/INT8 KV 组合或端到端加速均是**未覆盖**，不能从接线完成外推性能。性能测量需遵循[三层性能分析](../profiling/benchmarks.md)，质量结论需遵循[质量门禁](../profiling/evaluation.md)。
 
@@ -90,4 +90,4 @@ EAGLE3_TARGET_MODEL=/path/to/target EAGLE3_DRAFT_MODEL=/path/to/draft \
   uv run pytest tests/speculative/e2e/test_speculative.py -q -k eagle3
 ```
 
-只有修改性能主张时才进一步运行接受长度与 serving 实验，并将带 manifest 的结果归档并同步更新 `docs/optimization-report.md`；普通生命周期改动不需要默认运行完整长评测。
+只有修改性能主张时才进一步运行接受长度与 serving 实验，并将带 manifest 的结果归档到 `results/`；普通生命周期改动不需要默认运行完整长评测。

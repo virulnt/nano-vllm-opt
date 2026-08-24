@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from benchmark.readme_fp8.config import (
+from benchmark.config import (
     ARM_TABLES,
     PATHS,
     RESOLVED_CONFIG_FIELDS,
@@ -23,7 +23,7 @@ from benchmark.readme_fp8.config import (
     TABLES,
     synthetic_prompt_tokens,
 )
-from benchmark.readme_fp8.summary import CELL_SCHEMA, record_in_index
+from benchmark.summary import CELL_SCHEMA, record_in_index
 
 
 class OrchestratorError(RuntimeError):
@@ -524,8 +524,8 @@ def verify_frozen_correctness(frozen: FrozenBatch, *, repo_root: Path | str) -> 
     import json
     from hashlib import sha256
 
-    from benchmark.readme_fp8 import correctness as rfcorrect
-    from benchmark.readme_fp8.summary import load_cells
+    from benchmark import correctness as rfcorrect
+    from benchmark.summary import load_cells
 
     root = Path(repo_root)
     metadata = frozen.metadata
@@ -793,7 +793,7 @@ def _serving_worker(payload: dict, workdir: Path | str) -> dict:
     # 队列、抢占和 SLO 都从 raw timeline/records 派生；最终 strict render 会再次调用
     # 同一纯函数并与 compact observation 逐字段对账。
     observation = _table2_observation(cell, workload)
-    from benchmark.readme_fp8.evidence import split_worker_result
+    from benchmark.evidence import split_worker_result
 
     raw_result = Path(workdir) / "result.json"
     if raw_result.is_file():

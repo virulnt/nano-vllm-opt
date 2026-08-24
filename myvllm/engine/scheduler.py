@@ -8,6 +8,7 @@ from myvllm.engine.block_manager import BlockManager
 from myvllm.engine.eviction import EvictionStats, PagedEvictionRunner
 from myvllm.engine.hybrid_prefix import (
     GDNCheckpointManager,
+    HostCheckpointHandle,
     HostCheckpointIndex,
     HybridStateIndex,
     is_hybrid_model,
@@ -63,8 +64,24 @@ class HybridPrefixHooks(Protocol):
     # 恢复必须按 (seq_id, host_slot) 寻址：一份 host 检查点可以同时被多个请求读，
     # 只按槽位号索引会让后来的那趟覆盖前一趟的 event。
     def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool: ...
-    def finish_prefix_restore(self, seq_id: int, host_slot: int) -> None: ...
+    # 两步收尾拆开：排序在准入时就做（compute stream wait_event，不同步 CPU），
+    # staging 与 host pin 要等 poll 确认 DMA 落地后才能归还。
+    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None: ...
+    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None: ...
     def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None: ...
+
+
+@dataclass
+class PrefixRestoreLease:
+    """一趟已在 GPU 侧排好序、但 staging 与 host pin 尚未归还的 H2D 恢复。
+
+    请求本身已经回到普通的 waiting/running 生命周期，这里只跟资源走：请求提前结束
+    或被 abort 都不影响归还时机——归还只看 DMA 是否落地。
+    """
+
+    seq_id: int
+    handle: HostCheckpointHandle
+    num_blocks: int
 
 
 class Scheduler:
@@ -123,15 +140,16 @@ class Scheduler:
         self._hybrid_prefix_hooks: HybridPrefixHooks | None = None
         # host_slot -> content_hash：已排进 copy stream、尚未发布的 capture。
         self._host_captures: dict[int, int] = {}
-        # 命中 CPU 检查点、等 H2D 落地的请求；它们持有 KV 引用但不进模型 batch。
-        self.prefix_restoring: deque[Sequence] = deque()
+        # 已排序、等 DMA 落地后归还 staging 与 host pin 的恢复；请求本身已在
+        # waiting/running 里正常调度，不在这里。
+        self.prefix_restore_leases: deque[PrefixRestoreLease] = deque()
         # 上一次 schedule 里有恢复因为拿不到资源而被推迟。周期性写入据此让位，
         # 否则连续 write-through 会把 H2D 饿死（staging 是有界的）。
         self._restore_deferred = False
         # 传输被隔离后不能确认 DMA 已停，相关 host 存储必须保留到 teardown，
         # 且引擎不得继续调度——与 hybrid swap 的 fatal 处理同一套原则。
         self._hybrid_prefix_fatal_error: BaseException | None = None
-        # C 臂对照：命中 CPU 检查点时就地等 H2D，不走异步恢复队列。见 Config 注释。
+        # 对照臂：命中 CPU 检查点时 CPU 就地等 H2D 落地再排序。见 Config 注释。
         self.host_sync_restore = bool(config.hybrid_state_host_sync_restore)
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
@@ -232,19 +250,18 @@ class Scheduler:
     def _holds_resources_outside_run_queues(self) -> bool:
         """是否还有持有资源、却不在 waiting/running 里的请求。
 
-        ``prefix_restoring`` 必须算进来：这些请求既不在 waiting 也不在 running，但它们
-        的 H2D 还在飞，漏掉会让 ``generate`` 在请求没跑完时就退出（与 B.5 记的
-        active slot 超发同源——新队列打破了「持有资源的请求一定在某个旧队列里」）。
+        在飞的 capture 与恢复 lease 都要算：请求走完不等于后台传输走完。提前宣告
+        空闲，那份已经付过的 DMA 就再也没人 poll——capture 的 host 槽位永远停在
+        CAPTURING，恢复的 staging 与 host pin 永远不归还。多转几步等它落地是有界的
+        （一份 49.5 MiB 的传输）。
 
-        在飞的 capture 同样算：请求走完不等于后台写入走完。提前宣告空闲，那份已经
-        付过的 D2H 就再也没人 poll，host 槽位永远停在 CAPTURING，等于白搬一趟还漏掉
-        一份容量。多转几步等它落地是有界的（一份 49.5 MiB 的 D2H）。
-
-        ``swapping_out``/``restoring``/``prefix_restoring``/``_host_captures`` 是真正
-        在飞的传输；``swapped`` 不是——它是 D2H 已落地、稳定停靠在 host 的请求，没有
-        DMA 在跑，但同样持有 host 检查点资源、既不在 waiting 也不在 running。
+        ``swapping_out``/``restoring``/``prefix_restore_leases``/``_host_captures`` 是
+        真正在飞的传输；``swapped`` 不是——它是 D2H 已落地、稳定停靠在 host 的请求，
+        没有 DMA 在跑，但同样持有 host 检查点资源、既不在 waiting 也不在 running。
         """
-        return bool(self.swapping_out or self.swapped or self.restoring or self.prefix_restoring or self._host_captures)
+        return bool(
+            self.swapping_out or self.swapped or self.restoring or self.prefix_restore_leases or self._host_captures
+        )
 
     def is_finished(self):
         """引擎是否已无活可干。"""
@@ -285,15 +302,6 @@ class Scheduler:
                     self.dead_seq_ids.append(seq.seq_id)
                     seq.status = SequenceStatus.FINISHED
                     return True
-        for seq in self.prefix_restoring:
-            if seq.seq_id == seq_id:
-                self.prefix_restoring.remove(seq)
-                self._cancel_prefix_restore(seq)
-                self.block_manager.deallocate(seq)
-                self._drop_hybrid_checkpoint(seq)
-                self.dead_seq_ids.append(seq.seq_id)
-                seq.status = SequenceStatus.FINISHED
-                return True
         for q in (self.swapping_out, self.restoring):
             for seq in q:
                 if seq.seq_id == seq_id:
@@ -327,9 +335,9 @@ class Scheduler:
             ) from self._hybrid_prefix_fatal_error
         self.poll_hybrid_transfers()
         self.poll_host_captures()
+        self.poll_prefix_restores()
         # 每步重新评估：让位只持续到下一次调度真正接纳或放弃那个恢复为止。
         self._restore_deferred = False
-        self.poll_prefix_restores()
         self._start_one_hybrid_restore()
         self._update_pressure_state()
         scheduled_seqs = []
@@ -340,7 +348,7 @@ class Scheduler:
         decoded = []
         while (
             self.running
-            and len(scheduled_seqs) < self._state_slot_budget()
+            and len(scheduled_seqs) < self.max_num_seqs
             and num_batched_tokens < self.max_num_batched_tokens
         ):
             seq = self.running.popleft()
@@ -373,7 +381,7 @@ class Scheduler:
         self.running.extendleft(reversed(decoded))
 
         # ---- 用剩余 budget 排 prefill（chunked）：不早退，与 decode 同批 ----
-        while self.waiting and len(scheduled_seqs) < self._state_slot_budget():
+        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             if (
                 self.preemption_recovery == "hybrid_swap"
@@ -396,6 +404,8 @@ class Scheduler:
                 if seq.gdn.tier == "host" and num_cached_blocks > 0:
                     if not self._admit_prefix_restore(seq, num_cached_blocks):
                         break
+                    # 已接纳：block_table 已绑好、num_cached_tokens 已提交，
+                    # 本轮循环按普通 chunked prefill 排它。
                     continue
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
@@ -538,16 +548,26 @@ class Scheduler:
         拿不到传输资源时**原样推迟，不降级成更浅的命中**：降级会立刻把
         ``[C_gpu, C*)`` 重算掉，而那一段的 state 下一步就再也换不回来了。推迟只是
         多等一步，代价可逆。
+
+        接纳成功即提交 ``num_cached_tokens``，请求留在 waiting 队首，**本步**就按普通
+        prefill 排进 batch。H2D 与前向的先后由 CUDA event 在 GPU 侧表达
+        （``order_prefix_restore_before_compute``），CPU 不等它落地：等到下一步再放行
+        会把一趟 3–4 ms 的 DMA 量化成整整一个 engine step 的可见延迟。
         """
         hooks = self._hybrid_prefix_hooks
         if hooks is None:
             raise RuntimeError("开启 CPU 检查点层必须先绑定 hybrid prefix transfer hooks")
         if self._active_state_holders() >= self.max_num_seqs:
             # 恢复要独占一个 active slot，而 GDN active pool 的容量就是 max_num_seqs。
-            # 只看 batch size 是不够的：正在恢复的请求和分块 prefill 到一半的请求都
-            # 已经占着 slot 却不在 batch 里，不算进来就会在下一次前向撞上 pool 已满。
+            # 只看 batch size 是不够的：分块 prefill 到一半的请求已经占着 slot 却
+            # 不在 batch 里，不算进来就会在下一次前向撞上 pool 已满。
             self._restore_deferred = True
             return False
+        if not hooks.prefix_restore_available() and self.prefix_restore_leases:
+            # staging 被上一趟恢复占着：等它落地（有界，一趟 DMA）好过把这个请求推到
+            # 下一步——否则 staging 份数就成了每步准入上限，多出来的请求整整晚一步。
+            self.poll_prefix_restores(wait_oldest=True)
+            self.hybrid_host_index.stats.lease_waits += 1
         if not hooks.prefix_restore_available():
             self._restore_deferred = True
             return False
@@ -563,96 +583,88 @@ class Scheduler:
             return False
         self.hybrid_host_index.stats.admitted += 1
         if self.host_sync_restore:
-            # C 臂：就地等 H2D 落地。**阻塞调度线程正是这条对照路径的全部意义**——
-            # 它测的就是「不让出这一步」值多少。请求留在 waiting 队首，下一轮循环按
-            # 普通 prefill 排它（此时 block_table 已绑好、num_cached_tokens 已提交）。
+            # 对照臂：就地忙等 H2D 落地再排序。**阻塞调度线程正是这条路径的全部
+            # 意义**——它测的就是「CPU 等这一趟 DMA」值多少。
             while not hooks.poll_prefix_restore(seq.seq_id, handle.slot):
                 pass
-            self._complete_prefix_restore(seq, handle)
-            return True
-        self.waiting.popleft()
-        seq.status = SequenceStatus.PREFIX_RESTORING
-        self.prefix_restoring.append(seq)
-        return True
-
-    def _complete_prefix_restore(self, seq: Sequence, handle) -> None:
-        """H2D 已落地：交还 staging、归还 pin，此刻才提交 num_cached_tokens。
-
-        提交必须晚于 ``finish_prefix_restore``——后者负责让 compute stream 排在 H2D
-        之后，在那之前这一段并不真的可以跳过前向。
-        """
-        assert self._hybrid_prefix_hooks is not None and self.hybrid_host_index is not None
-        self._hybrid_prefix_hooks.finish_prefix_restore(seq.seq_id, handle.slot)
-        self.hybrid_host_index.release(handle)
-        # 此刻才兑现：release_host 交还的边界正是这一段已经就位、可以跳过前向的前缀。
+        try:
+            hooks.order_prefix_restore_before_compute(seq.seq_id, handle.slot)
+        except RuntimeError:
+            # 入队阶段就失败：还没有任何东西提交，完整回滚后 fail-stop。
+            self.hybrid_host_index.stats.transfer_failures += 1
+            self._cancel_prefix_restore(seq)
+            self.block_manager.deallocate(seq)
+            self.waiting.popleft()
+            self.dead_seq_ids.append(seq.seq_id)
+            seq.status = SequenceStatus.FINISHED
+            raise
+        # 此刻兑现：compute stream 已排在 H2D 之后，这一段前缀对前向而言已经就位。
+        # release_host 交还的边界正是可以跳过前向的那段。
         seq.num_cached_tokens = seq.gdn.release_host()
-        self.hybrid_host_index.stats.completed += 1
-        self.hybrid_host_index.stats.restored_blocks += seq.num_cached_tokens // self.block_size
-
-    def _state_slot_budget(self) -> int:
-        """本步最多还能让几个请求进 batch。
-
-        GDN active pool 的容量就是 ``max_num_seqs``，而正在恢复的请求**占着 slot 却
-        不在 batch 里**——这是 V3-A 引入的新情况：在此之前每个持有 slot 的请求要么在
-        running 里被 decode 调度、要么是 waiting 队首的分块 prefill，下一步必定进
-        batch，所以「batch 大小 ≤ max_num_seqs」隐含了「slot 不超发」。恢复队列打破
-        了这个隐含关系，必须显式扣除，否则下一次前向会撞上 pool 已满。
-        """
-        return self.max_num_seqs - len(self.prefix_restoring)
+        self.prefix_restore_leases.append(
+            PrefixRestoreLease(seq.seq_id, handle, seq.num_cached_tokens // self.block_size)
+        )
+        if self.host_sync_restore:
+            # 传输已经落地，资源没有理由再压一步。
+            self.poll_prefix_restores()
+        return True
 
     def _active_state_holders(self) -> int:
         """当前可能持有 GDN active slot 的请求数。
 
-        三类都算：在跑的、正在恢复的、以及分块 prefill 到一半仍留在 waiting 里的
-        （它们已经跑过至少一次前向，slot 已经分出去了）。
+        在跑的、以及分块 prefill 到一半仍留在 waiting 里的都算（后者已经跑过至少
+        一次前向或刚被 host 恢复接纳，slot 已经分出去了）。
         """
-        return len(self.running) + len(self.prefix_restoring) + sum(1 for seq in self.waiting if seq.block_table)
+        return len(self.running) + sum(1 for seq in self.waiting if seq.block_table)
 
-    def poll_prefix_restores(self) -> None:
-        """把 H2D 已落地的请求放回 waiting，并在此刻才提交 num_cached_tokens。
+    def poll_prefix_restores(self, wait_oldest: bool = False) -> None:
+        """归还 DMA 已落地的恢复 lease：staging 与 host pin，并在此刻记 completed。
 
-        提交必须晚于 wait_event：``finish_prefix_restore`` 负责让 compute stream 排在
-        H2D 之后，之后这一段才真的可以跳过前向。
+        请求早已按 event 顺序在跑，这里只管资源。传输失败按 fail-stop 处理：请求
+        可能已经拿着这份 state 跑过前向，不试图撤回——引擎不再继续调度。
+
+        ``wait_oldest`` 让最老的一趟忙等到落地：只在 staging 被占满、否则要把请求
+        推到下一步时使用，等待上限就是一趟传输。
         """
-        if not self.prefix_restoring:
+        if not self.prefix_restore_leases:
             return
         hooks = self._hybrid_prefix_hooks
         index = self.hybrid_host_index
         assert hooks is not None and index is not None
-        pending: deque[Sequence] = deque()
-        resumed: list[Sequence] = []
-        while self.prefix_restoring:
-            seq = self.prefix_restoring.popleft()
-            handle = seq.gdn.handle
-            assert handle is not None
+        pending: deque[PrefixRestoreLease] = deque()
+        while self.prefix_restore_leases:
+            lease = self.prefix_restore_leases.popleft()
             try:
-                done = hooks.poll_prefix_restore(seq.seq_id, handle.slot)
+                done = hooks.poll_prefix_restore(lease.seq_id, lease.handle.slot)
+                while wait_oldest and not done:
+                    done = hooks.poll_prefix_restore(lease.seq_id, lease.handle.slot)
+                wait_oldest = False
             except HybridPrefixTransferQuarantined as error:
                 # 与 capture 同理：不能确认停止就不回收，也不继续调度。这里连
                 # cancel 都不做——cancel 会把 destination slot 还回去，而 DMA 可能
                 # 还在写它。整条队列原样放回，一个资源持有者都不能丢。
-                pending.append(seq)
-                pending.extend(self.prefix_restoring)
-                self.prefix_restoring = pending
+                pending.append(lease)
+                pending.extend(self.prefix_restore_leases)
+                self.prefix_restore_leases = pending
                 self._hybrid_prefix_fatal_error = error
                 raise
             except RuntimeError:
+                # 非隔离的失败意味着 copy stream 已确认停止，slot 可以安全回收。
                 index.stats.transfer_failures += 1
-                self._cancel_prefix_restore(seq)
-                self.block_manager.deallocate(seq)
-                self.dead_seq_ids.append(seq.seq_id)
-                seq.status = SequenceStatus.FINISHED
+                pending.extend(self.prefix_restore_leases)
+                self.prefix_restore_leases = pending
+                self.abort(lease.seq_id)
+                hooks.cancel_prefix_restore(lease.seq_id, lease.handle.slot)
+                index.release(lease.handle)
                 raise
             if not done:
-                pending.append(seq)
+                pending.append(lease)
                 continue
-            self._complete_prefix_restore(seq, handle)
-            seq.status = SequenceStatus.WAITING
-            resumed.append(seq)
-        self.prefix_restoring = pending
-        # 恢复完成的请求已经等过一轮，放回队首而不是队尾。
-        for seq in reversed(resumed):
-            self.waiting.appendleft(seq)
+            hooks.release_prefix_restore(lease.seq_id, lease.handle.slot)
+            index.release(lease.handle)
+            index.stats.completed += 1
+            index.stats.restored_blocks += lease.num_blocks
+        self.prefix_restore_leases = pending
 
     def _cancel_prefix_restore(self, seq: Sequence) -> None:
         """放弃一次在飞的 H2D：归还 host pin 与 runner 侧的 active slot/staging。"""

@@ -38,8 +38,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
 
-from benchmark.readme_fp8.config import ARM_TABLES
-from benchmark.readme_fp8.orchestrator import (
+from benchmark.config import ARM_TABLES
+from benchmark.orchestrator import (
     TABLE3_ARM_TO_HARNESS,
     TABLE3_DIAGNOSTIC_ARMS,
     TABLE3_RECOVERY_ARMS,
@@ -47,7 +47,7 @@ from benchmark.readme_fp8.orchestrator import (
     arm_engine_kwargs,
     check_resolved,
 )
-from benchmark.readme_fp8.summary import CELL_SCHEMA, record_in_index
+from benchmark.summary import CELL_SCHEMA, record_in_index
 
 CASE_FUSION = "fusion"
 CASE_PREFIX = "prefix_host"
@@ -98,7 +98,7 @@ class CorrectnessSpec:
 
 def load_config(path: Path | str) -> tuple[CorrectnessSpec, str]:
     """读入门禁配置并返回 (spec, 指纹)。指纹是整份文件的 sha256，与冻结配置同一口径。"""
-    from benchmark.readme_fp8.orchestrator import _reject_placeholders
+    from benchmark.orchestrator import _reject_placeholders
 
     path = Path(path)
     raw = path.read_bytes()
@@ -540,7 +540,7 @@ def _swap_observation(harness_cell: dict) -> dict:
 def evaluate_gate_directory(spec: CorrectnessSpec, *, out_dir: Path | str,
                             fingerprint: str) -> dict:
     """从已落盘 cell 重算完整门禁；局部复测不得覆盖成“整体通过”。"""
-    from benchmark.readme_fp8.summary import load_cells
+    from benchmark.summary import load_cells
 
     persisted = load_cells(out_dir, phase=CORRECTNESS_PHASE)
     for cell in persisted:
@@ -575,7 +575,7 @@ def run_gate(spec: CorrectnessSpec, *, out_dir: Path | str, fingerprint: str,
 
 def subprocess_worker(payload: dict, *, workdir: Path | str) -> dict:
     """每臂一个刚启动的子进程：同进程串行建两个引擎会带进 allocator 与 autotune 状态。"""
-    from benchmark.readme_fp8.orchestrator import _swap_worker
+    from benchmark.orchestrator import _swap_worker
 
     case = payload["case"]
     try:

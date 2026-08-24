@@ -80,18 +80,18 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
             raise ValueError("--fp8-kv 仅支持 --mode qwen35")
         return LLM(path, enforce_eager=True, tensor_parallel_size=1)
 
+    # eager、GDN decode 前端融合、producer 量化融合、prefix cache 与 GDN checkpoint 的
+    # GPU/CPU 两层都由 Config 在 Qwen3.5 上按默认值解析；这里只定 KV dtype 绑定的一组
+    # 与 CLI 的批大小。
     return LLM(
         path,
         attention_backend="triton" if args.fp8_kv else "flash_attn",
         kvcache_dtype="fp8_per_token_head" if args.fp8_kv else "fp16",
-        enforce_eager=True,
-        enable_prefix_cache=False,
         kvcache_block_size=16 if args.fp8_kv else 256,
         max_num_batched_tokens=1024,
         max_num_seqs=2,
         gpu_memory_utilization=0.9,
         operator_backend="cutlass",
-        w8a8_producer_fusion=not "W8A8" in path,
     )
 
 

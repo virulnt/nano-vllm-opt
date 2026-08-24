@@ -15,9 +15,6 @@ class SequenceStatus(Enum):
     SWAPPING_OUT = auto()
     SWAPPED = auto()
     RESTORING = auto()
-    # 命中了 CPU 检查点、H2D 尚未落地。与 RESTORING（request swap）不同：那条路径
-    # 恢复的是一个被抢占的完整请求，这条恢复的只是一段共享前缀的 GDN state。
-    PREFIX_RESTORING = auto()
     FINISHED = auto()
 
 

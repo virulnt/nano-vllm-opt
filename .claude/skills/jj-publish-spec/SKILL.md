@@ -1,11 +1,11 @@
 ---
 name: jj-publish-spec
-description: 把已确认 `.superpowers/specs/` 实施计划的成果发布到 Git main——保留 jj 分层 change，另建一条平行单提交并推送。当用户说发布、上主干、推 main、把这个 spec 的实现提交上去，或要求准备 Git-facing 提交时使用。日常 commit、describe、查看状态不要调用，那些看 `rules/version-control.md`。
+description: 把已确认实施计划（本地 `.superpowers/plans/`）的成果发布到 Git main——保留 jj 分层 change，另建一条平行单提交并推送。当用户说发布、上主干、推 main、把这个 spec 的实现提交上去，或要求准备 Git-facing 提交时使用。日常 commit、describe、查看状态不要调用，那些看 `rules/version-control.md`。
 ---
 
 # 向 Git main 发布 spec 实施结果
 
-对已确认 `.superpowers/specs/` 的实施计划，默认保留计划内的 jj 分层 change，并只准备一条
+对已确认的实施计划（本地 `.superpowers/plans/`），默认保留计划内的 jj 分层 change，并只准备一条
 Git-facing 单提交；用户明确要求不同提交边界时才例外。
 
 核心约束是**不对原栈执行 `jj squash`**：squash 会移动变更并废弃原 source change，等于毁掉

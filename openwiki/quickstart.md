@@ -6,14 +6,14 @@ tags: [overview, navigation, qwen3, qwen35]
 openwiki:
   roles: [repository, architecture]
   change_kinds: [inference, quantization, kv-contract, performance]
-  source_paths: [myvllm/config.py, myvllm/engine/llm_engine.py, myvllm/engine/kv_layout.py, myvllm/engine/eviction.py, docs/optimization-report.md]
-  symbols: [Config, LLMEngine, KVQuantMode, PagedEvictionRunner]
+  source_paths: [myvllm/config.py, myvllm/engine/llm_engine.py, myvllm/engine/kv_layout.py, myvllm/engine/eviction.py, tests/benchmarks/protocol.py]
+  symbols: [Config, LLMEngine, KVQuantMode, PagedEvictionRunner, RunManifest]
   validation_commands: [uv run pytest tests -q -m "not gpu"]
 ---
 
 # nano-vllm-opt：单卡量化推理技术文档
 
-本项目以 Qwen3-4B 在单张 RTX 4070 SUPER 12 GB 上的推理优化为主要目标，围绕 **W8A8 权重**、**scale-only 量化分页 KV Cache**、融合 attention、缓存管理和评测建立完整链路；当前还接入受限的 Qwen3.5 text-only 混合 attention/GDN 路径。本文档解释实现、契约、验证和历史实测的适用边界；性能或质量数字只能在 `docs/optimization-report.md` 明示的实验条件下引用，当前工作树没有 `results/` 目录可作为新的实测依据。
+本项目以 Qwen3-4B 在单张 RTX 4070 SUPER 12 GB 上的推理优化为主要目标，围绕 **W8A8 权重**、**scale-only 量化分页 KV Cache**、融合 attention、缓存管理和评测建立完整链路；当前还接入受限的 Qwen3.5 text-only 混合 attention/GDN 路径。本文档解释实现、契约、验证和证据边界。当前工作树没有 `results/` 目录；因此没有可归档、可用于发布性能或质量结论的实测证据。`docs/optimization-report.md` 只能作为历史工程材料和实验条件参考，不能替代 `results/`。
 
 ## 问题
 
@@ -41,11 +41,11 @@ flowchart LR
 
 `LLMEngine.step()` 先让 `Scheduler.schedule()` 分配 prefill/decode 与物理块，再由 `ModelRunner` 构造 device metadata 并执行模型；`postprocess` 提交真实 token、缓存进度与资源释放，之后才可驱逐。量化分页 prefill/decode 直接读取 payload、FP32 scale 页与 block table，不物化 dense KV；fresh prefill 读取本轮原精度 K/V。这条职责链由[引擎执行](architecture/engine.md)、[KV 生命周期](architecture/kv-cache.md)和[算子接线](operators/overview.md)共同定义。
 
-## 结果
+## 证据与结果边界
 
-`docs/optimization-report.md` 记录了 Qwen3-4B、RTX 4070 SUPER 12 GB 上的历史 serving、融合 decode、驱逐与质量测量。其可支持的总体结论是：W8A8 与 8-bit KV 分别降低权重和 KV 的预算；融合 decode 消除了“完整反量化后再 attention”的局部代价；PagedEviction 在固定池实验中通过缩短单序列的稳态块表提高可容纳并发。
+当前可读工作树没有 `results/`，所以 W8A8、量化 KV、融合 attention、驱逐和投机解码均**未覆盖**可发布的性能或精度结果。现有代码和测试可证明配置分派、张量契约、生命周期及部分算子/引擎正确性；例如 CUDA 量化分页 KV 还具备 standalone kernel 的 CUDA graph capture/replay 证据。但这些都不是 TTFT、TPOT、吞吐、峰值显存或任务质量的端到端结论。
 
-这些结论**只在报告注明的模型、硬件、后端、shape、并发、预热和采样条件下成立**。报告同时显示量化 KV 不在所有负载下更快，驱逐带来的吞吐提升来自 batch 容量而非单 token 必然更便宜；不得将微基准或容量公式改写成通用端到端收益。性能归因方法见[三层性能分析](profiling/benchmarks.md)。
+`docs/optimization-report.md` 可用于追溯历史实验的命令、环境和假设，不能作为当前 `results/` 证据的替身。若要提出性能主张，必须按[三层性能分析](profiling/benchmarks.md)完成“算子测量 → 引擎归因 → 端到端确认”，并为同一候选配置补齐[质量门禁](profiling/evaluation.md)和 `results/` 中的可复核产物；微基准、容量公式或正确性测试不得外推收益。
 
 ## 正确性与硬约束
 
@@ -77,7 +77,7 @@ flowchart LR
 | 模型层或新 architecture | [模型与层](model/layers.md) | `myvllm/engine/model_runner.py`、`myvllm/models/`、`myvllm/layers/` | `MODEL_REGISTRY`、`get_model_class`、`packed_modules_mapping` | `tests/engine/test_model_runner_spec.py` | `uv run pytest tests/engine/test_model_runner_spec.py -q` |
 | Qwen3.5 GDN、前缀 checkpoint 或抢占恢复 | [Qwen3.5 混合状态](engine/hybrid-qwen35.md) | `myvllm/engine/hybrid_state.py`、`hybrid_prefix.py`、`hybrid_swap.py` | `HybridStatePool`、`HybridStateIndex`、`HybridSwapManager` | `test_hybrid_state_index.py`、`test_hybrid_prefix_two_tier.py` | `uv run pytest tests/engine/kv_cache/test_hybrid_state_index.py tests/engine/kv_cache/test_hybrid_prefix_two_tier.py -q` |
 | N-gram、EAGLE-3 或 PD | [投机解码](engine/speculative.md)、[PD 原型](engine/pd.md) | `myvllm/engine/speculative.py` | `Eagle3Proposer`、`rejection_verify`、`ModelRunner.run_speculative` | `test_rejection_verify.py`、`test_eagle3_proposer.py`、`test_scheduler_spec.py` | `uv run pytest tests/speculative/test_rejection_verify.py tests/speculative/test_eagle3_proposer.py tests/engine/test_scheduler_spec.py -q` |
-| 性能或质量结论 | [性能分析](profiling/benchmarks.md)、[质量门禁](profiling/evaluation.md) | `docs/optimization-report.md`、`tests/benchmarks/` | `run_with_latency`、`write_result_document` | 无独立 benchmark 测试资产 | `uv run pytest tests -q`；性能结论再按页面条件运行旗舰入口 |
+| 性能或质量结论 | [性能分析](profiling/benchmarks.md)、[质量门禁](profiling/evaluation.md) | `tests/benchmarks/bench_serving.py`、`protocol.py`、`quality_eval.py` | `run_with_latency`、`write_result_document`、`RunManifest` | `test_bench_serving.py`、`test_quality_eval.py` | `uv run pytest tests/benchmarks/test_bench_serving.py tests/benchmarks/test_quality_eval.py -q`；发布主张再按页面运行条件性实验并归档 `results/` |
 
 ## 常用验证
 
@@ -90,6 +90,6 @@ uv run pytest tests -q
 
 ## Backlog
 
-- PPL、逐 logits fidelity 与 lm-eval adapter 没有独立执行器；`tests/benchmarks/quality_eval.py` 只覆盖 GSM8K/C-Eval 生成式任务质量，不能替代这些门禁。`docs/optimization-report.md` 保留历史质量结论及其边界；详见[质量门禁](profiling/evaluation.md)。
+- PPL、逐 logits fidelity 与 lm-eval adapter 没有独立执行器；`tests/benchmarks/quality_eval.py` 只覆盖 GSM8K/C-Eval 生成式任务质量，不能替代这些门禁。当前也没有 `results/` 产物可支撑质量结论；详见[质量门禁](profiling/evaluation.md)。
 - EAGLE-3 已完成接线和生命周期验证，但接受长度、TTFT/TPOT、吞吐及其与 W8A8/INT8 KV 组合的端到端测量未覆盖；详见[投机解码](engine/speculative.md)。
 - `AsyncLLMEngine` 的当前测试树没有可定位的专用测试文件；取消、线程故障、关闭和块回收应补充聚焦回归后再把该页的验证命令写入路由。源锚点：`myvllm/engine/` 与[异步引擎](engine/async.md)。

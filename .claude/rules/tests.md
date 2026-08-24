@@ -23,9 +23,11 @@ uv run pytest tests -q
 
 ## 目录归类
 
-测试按主要被测对象分类：`basic_correctness/`、`engine/`、`engine/kv_cache/`、`kernels/`、
-`quantization/`、`speculative/`、`distributed/`、`entrypoints/`。`tests/helpers/` 是可 import
-的共享纯函数包，不是收集目标。
+`tests/` 整体由 `.gitignore` 排除，只在本机保留；改动不会进入 `jj status`，但 `benchmark/`
+与 CI 之外的全部验证都依赖它。测试按主要被测对象分类：`basic_correctness/`、`engine/`、
+`engine/kv_cache/`、`kernels/`、`quantization/`、`speculative/`、`distributed/`、
+`entrypoints/`、`benchmarks/`（测量 harness、worker 与它们的测试，规则见
+`rules/benchmarks.md`）。`tests/helpers/` 是可 import 的共享纯函数包，不是收集目标。
 
 ## 编写要求
 

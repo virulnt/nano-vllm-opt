@@ -2,55 +2,70 @@
 
 ## 1. 定位与事实源
 
-本项目在 RTX 4070 SUPER 12 GB 上实现 Qwen3-4B 的 compressed-tensors W8A8、
-scale-only INT8/FP8 分页 KV Cache、融合 attention 与缓存管理。
+基于 nano-vLLM，在 RTX 4070 SUPER 12 GB 单卡上做 Qwen3.5-4B text-only 推理优化，三条主线：
 
-冲突时按此顺序裁决：用户当前任务 → 已确认 feature spec（`.superpowers/specs/`）→ 当前代码、
-测试与配置 → [`docs/optimization-report.md`](docs/optimization-report.md) 的实测摘要 → README、
-`openwiki/` 与外部文档。历史 spec 是设计记录，不替代当前实现；报告中的数字只代表其声明的
-硬件、版本与 workload，不外推为当前性能。`openwiki/` 为保留的只读生成资料，不手改页面；它是
-按需查阅的补充索引，不是启动必读，其中的 unknowns 与 review 项不自动构成需求。
+- **量化与 CUDA 融合**：compressed-tensors FP8 W8A8 权重、运行时 FP8 KV、GDN decode
+  前端融合与 producer 量化融合；
+- **混合前缀复用**：ARC 管理的 KV 前缀块 + GPU/CPU 两层 GDN state checkpoint；
+- **混合状态抢占恢复**：KV 与 GDN state 作为同一 checkpoint 异步换出/换回（`hybrid_swap`）。
+
+Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保留能力，仍受同一套
+不变式与测试约束，但不是 README 展示的主线。
+
+冲突时按此顺序裁决：用户当前任务 → 当前代码、测试与 `Config` → README「实测结果」
+（来自冻结批次）→ 本地 `docs/optimization-report.md` → `openwiki/` 与外部文档。历史计划
+（本地 `.superpowers/plans/`）是设计记录，不替代当前实现；报告与 README 的数字只代表其声明的
+硬件、版本与 workload，不外推为当前性能。`openwiki/` 是 OpenWiki 生成的只读资料，不手改。
 
 ## 2. 核心不变式
 
-- 真实 W8A8 引擎路径只接受 compressed-tensors 产物；`myvllm/quant/` 的 RTN/
-  SmoothQuant 只作数学 oracle 与对拍。
-- INT8/FP8 KV 采用在线 per-token-per-KV-head、scale-only 存储：payload 分别为
+- 真实引擎只接受 compressed-tensors 产物：`w8a8_int8`（int-quantized）与 `w8a8_fp8`
+  （float-quantized）。`myvllm/quant/` 的 RTN / SmoothQuant 只作数学 oracle 与对拍。
+- INT8/FP8 KV 采用在线 per-token-per-KV-head、scale-only 存储：payload 为
   `torch.int8` / `torch.float8_e4m3fn`，每个 payload 对应一个 FP32 scale，无零点；
   payload 与 scale 的分配、共享、复用和回收生命周期一致。
-- 新鲜 prefill 使用原精度 KV；INT8/FP8 回读只覆盖 decode、prefix hit 与 chunked prefill。
-- `kvcache_block_size` 默认 16，必须为不小于 16 的 2 次幂。
+- 新鲜 prefill 使用原精度 KV；8-bit 回读只覆盖 decode、prefix hit 与 chunked prefill。
+- `kvcache_block_size` 默认 16，必须为不小于 16 的 2 次幂。Qwen3.5 的能力矩阵再把
+  KV dtype、attention backend 与 block size 绑成一组：原精度 KV 配 `flash_attn` 且 block 为
+  256 的倍数，FP8 KV 配 `triton` 且 block 16；CPU checkpoint 层与 `hybrid_swap` 都要求
+  `enforce_eager=True`。
 - 不允许 silent fallback：目标 kernel、量化格式或执行路径不可用时必须显式报错，
   或由 `Config` 字段明确选择。
 
-`myvllm/config.py` 的 `Config` 字段和 `__post_init__` 断言是执行路径的事实源。新增开关
-必须在那里同步定义和校验。
+`Config` 字段定义在 `myvllm/config.py`，校验与断言在 `myvllm/preflight.py`；两者是执行路径
+的事实源。新增开关必须在这里同步定义和校验。
 
 ## 3. 仓库地图
 
 | 路径 | 职责 |
 | --- | --- |
-| `myvllm/engine/` | 调度、block manager、KV backend/layout、驱逐、投机 |
-| `operators/` | attention、量化、GEMM、KV cache 算子实现与独立 oracle |
-| `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN/SmoothQuant oracle |
-| `myvllm/layers/` | linear、attention、量化层、sampler 等模型组件 |
-| `tests/` | 单元、边界、回归与集成验证 |
-| `docs/optimization-report.md` | 项目实测摘要、结论边界与证据说明 |
+| `main.py` | Qwen3.5-4B 单卡 CLI 入口 |
+| `myvllm/config.py`、`myvllm/preflight.py` | `Config` 字段与执行路径校验 |
+| `myvllm/engine/` | 调度、block manager、KV backend/layout/quant、前缀缓存与 ARC、hybrid state / prefix / swap、驱逐、投机 |
+| `myvllm/layers/`、`myvllm/models/` | 模型组件与 Qwen3 / Qwen3.5 / Llama / EAGLE-3 定义 |
+| `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle |
+| `operators/` | attention、GDN、GEMM、FP8 量化、融合量化、KV cache 算子（cuda / cutlass / triton / pytorch oracle） |
+| `benchmark/` | README 四张表的编排入口 `experiments.py`、最小复现配置 `workload.json`，以及冻结、编排、门禁、证据与汇总模块 |
 | `docs/*.excalidraw` | 架构与关键优化链路图 |
-| `openwiki/` | 保留的生成文档，只读 |
-| `.superpowers/specs/` | 已确认 feature spec 与历史设计记录 |
-| `data/`、`logs/` | 本地生成物，不入库 |
+| `openwiki/` | 生成的只读资料 |
+| `third_party/cutlass` | git submodule |
+
+**本地保留、不入库**：`tests/`（全部单元 / 边界 / 回归测试与 benchmark harness，`benchmark/`
+依赖它）、`docs/optimization-report.md`、`data/`、`logs/`、`.superpowers/`、`.pi/`、`AGENTS.md`。
+改这些文件不会出现在 `jj status` 里，但本地照常生效。
 
 ## 4. 环境与验证
 
 ```bash
 uv sync --extra dev
-uv run python -m compileall -q myvllm operators
+uv run python -m compileall -q myvllm operators benchmark
 uv run pytest tests -q -m "not gpu"
 uv run pytest tests -q
 ```
 
-`tests/conftest.py` 强制 `TORCH_COMPILE_DISABLE=1`；其 eager 舍入不等于生产路径。
+README 表格的最小复现与正式流程见 README「复现」；`benchmark/experiments.py` 的
+`render` 只读落盘结果，不加载模型。`tests/conftest.py` 强制 `TORCH_COMPILE_DISABLE=1`；其
+eager 舍入不等于生产路径。
 
 ## 5. 任务分级
 
@@ -58,7 +73,7 @@ uv run pytest tests -q
 | --- | --- | --- |
 | S | 注释、文档、局部 bug、低风险配置 | 读目标与测试 → 最小改动 → 最小验证 |
 | M | 单模块功能或跨 2–4 文件改动 | 扫调用链 → 简短计划与验收条件 → 实现与验证 |
-| L | KV 布局、scheduler/sequence、CUDA graph、量化格式、缓存生命周期、公共接口或有明确依赖链的大改动 | 见 `.claude/skills/ai-infra-workflow/` |
+| L | KV 布局、scheduler/sequence、CUDA graph、量化格式、checkpoint / swap 生命周期、公共接口或有明确依赖链的大改动 | 见 `.claude/skills/ai-infra-workflow/` |
 
 ## 6. 默认工作流
 
@@ -68,8 +83,8 @@ uv run pytest tests -q
 
 ## 7. 停止条件
 
-需求与已确认 spec 冲突、需要改变核心不变式或公共格式、连续三次验证失败、或范围扩展到
-未计划的 scheduler/CUDA graph/block table/兼容性改造时，先报告而不是继续扩大改动。
+需求与当前不变式冲突、需要改变公共格式或 `Config` 语义、连续三次验证失败、或范围扩展到
+未计划的 scheduler / CUDA graph / block table / 兼容性改造时，先报告而不是继续扩大改动。
 
 ## 8. 汇报
 
@@ -82,9 +97,10 @@ uv run pytest tests -q
 | --- | --- |
 | `rules/comments.md` | 写代码前 |
 | `rules/cpp-cuda-comments.md` | 改 C++/CUDA |
-| `rules/kernels.md` | 改 Triton kernel、量化层或数值测试 |
-| `rules/kv-cache.md` | 改 KV 布局、block manager、驱逐、scheduler/sequence |
+| `rules/kernels.md` | 改 Triton / CUDA kernel、量化层或数值测试 |
+| `rules/kv-cache.md` | 改 KV 布局、block manager、驱逐、hybrid state / swap、scheduler / sequence |
 | `rules/quantization.md` | 改量化产物、加载或 dispatch |
+| `rules/benchmarks.md` | 改 `benchmark/` 或 `tests/benchmarks/`，或给出任何性能数字 |
 | `rules/tests.md` | 改 `tests/**` |
 | `rules/version-control.md` | 任何 VCS 操作前 |
 | `rules/tools.md` | 选择 MCP 或外部工具前 |

@@ -4,22 +4,22 @@
 
 ```bash
 # 探索：结果写本地 data/，不入库，不参与最终统计
-uv run python -m benchmark.readme_fp8_experiments pilot \
+uv run python -m benchmark.experiments pilot \
   --config data/readme-fp8/pilot-20260910/pilot.json \
   --out data/readme-fp8/pilot-20260910
 
 # 正式：同一份 frozen.json 跑完整矩阵，结果写入库目录
-uv run python -m benchmark.readme_fp8_experiments confirmation \
+uv run python -m benchmark.experiments confirmation \
   --config benchmark/results/readme-fp8/<batch-id>/frozen.json \
   --out benchmark/results/readme-fp8/<batch-id>
 
 # 门禁：正式测量之前先验证四档融合、host 恢复与 swap 确实接对（不产生 headline 数字）
-uv run python -m benchmark.readme_fp8_experiments correctness \
+uv run python -m benchmark.experiments correctness \
   --config data/readme-fp8/pilot-20260910/correctness.json \
   --out data/readme-fp8/pilot-20260910
 
 # 纯 CPU：从已落盘结果重新生成表格，不加载模型、不建引擎
-uv run python -m benchmark.readme_fp8_experiments render \
+uv run python -m benchmark.experiments render \
   --batch benchmark/results/readme-fp8/<batch-id>
 ```
 
@@ -40,9 +40,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from benchmark.readme_fp8 import correctness as rfcorrect  # noqa: E402
-from benchmark.readme_fp8 import orchestrator as rforch  # noqa: E402
-from benchmark.readme_fp8 import summary as rfsummary  # noqa: E402
+from benchmark import correctness as rfcorrect  # noqa: E402
+from benchmark import orchestrator as rforch  # noqa: E402
+from benchmark import summary as rfsummary  # noqa: E402
 
 
 # 生产路径开着 torch.compile（activation / layernorm / rope / sampler 四处）。这个入口
@@ -185,17 +185,22 @@ def _validate(args) -> int:
 
 
 def _render(args) -> int:
-    from benchmark.readme_fp8.evidence import ensure_evidence_index
+    from benchmark.evidence import ensure_evidence_index
 
     batch = Path(args.batch)
     tables = tuple(t.strip() for t in args.tables.split(",")) if args.tables else None
+    # 只有 confirmation 走 frozen/source/correctness 身份复验和样本量门槛；pilot 没有
+    # frozen.json，样本不足只提示，用于快速复现，不作为发布证据。
+    strict = args.phase == "confirmation"
     # 派生物不能在 strict 门禁前以 headline 形态存在。索引只在首次 render 封存，
     # 后续 render 必须验证旧 seal，不能用被修改后的 raw 悄悄重建索引。
     (batch / "summary.json").unlink(missing_ok=True)
     (batch / "readme-tables.md").unlink(missing_ok=True)
-    ensure_evidence_index(batch)
+    if strict:
+        ensure_evidence_index(batch)
     result = rfsummary.summarize(
-        batch, tables=tables, phase=args.phase, strict_evidence=True
+        batch, tables=tables, phase=args.phase, strict_evidence=strict,
+        enforce_sample_gates=strict,
     )
     (batch / "summary.json").write_text(
         json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8")
@@ -207,10 +212,15 @@ def _render(args) -> int:
         return 1
     text = rfsummary.render_tables(result)
     (batch / "readme-tables.md").write_text(text, encoding="utf-8")
-    from benchmark.readme_fp8.evidence import validate_delivery_size
+    if strict:
+        from benchmark.evidence import validate_delivery_size
 
-    validate_delivery_size(batch)
+        validate_delivery_size(batch)
     print(text)
+    if result["warnings"]:
+        print("样本不足，以下数字只用于快速核对，不能替代 README 的正式协议：", flush=True)
+        for warning in result["warnings"]:
+            print(f"  - {warning}", flush=True)
     return 0
 
 

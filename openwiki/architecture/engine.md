@@ -36,7 +36,7 @@ sequenceDiagram
 
 `Scheduler.schedule()` 先从 `running` FIFO 取 decode：对每条成功序列设 `is_prefill=False`，提案后设 `num_scheduled_tokens=1+len(draft_tokens)`，并以 `may_append()` 补页；随后以剩余 budget 接纳 waiting prefill，设 `num_scheduled_tokens=min(尚未缓存 token,remaining)`。完整 prefill 转为 `RUNNING`，只有当批内已有 prefill 时才禁止第二条被切块。返回值 `is_prefill` 表示本批是否含 prefill。
 
-`LLMEngine.step()` 必须在 postprocess 清零 `num_scheduled_tokens` 前记账：decode token 数是 `not seq.is_prefill` 的序列数；prefill token 数是所有 scheduled token 减 draft 数及 decode token 数。普通批调用 `ModelRunner.run(seqs,is_prefill)` 后 `Scheduler.postprocess(...)`；投机批先无条件 `drain_dead_seq_ids()`，再调用 `run_speculative(seqs,dead_seq_ids)` 与 `postprocess_speculative(...)`。dead id 的 drain 即使当前不是 EAGLE-3 也不能省，否则 finish/abort/preempt 登记会无限累积；EAGLE-3 worker 用它显式回收 draft KV，详见[投机解码](../engine/speculative.md)。
+`LLMEngine.step()` 必须在 postprocess 清零 `num_scheduled_tokens` 前记账：decode token 数是 `not seq.is_prefill` 的序列数；prefill token 数是所有 scheduled token 减 draft 数及 decode token 数。普通批调用 `ModelRunner.run(seqs,is_prefill)` 后 `Scheduler.postprocess(...)`；投机批先无条件 `drain_dead_seq_ids()`，并以 `ModelRunner.release_sequence_states(dead_seq_ids)` 释放 worker 侧状态，之后调用 `run_speculative(seqs, None)` 与 `postprocess_speculative(...)`。提交后再 drain 一次并释放本步结束的序列。dead id 的 drain 即使当前不是 EAGLE-3 也不能省，否则 finish/abort/preempt 登记会无限累积；EAGLE-3 worker 通过这条显式 release 链回收 draft KV，详见[投机解码](../engine/speculative.md)。
 
 输出基线取每条序列**暂存 draft 之前**的 completion 长度：`num_completion_tokens-len(draft_tokens)`。提交后以该基线切 `completion_token_ids`，故一次投机接受的变长 token 仍只输出真实增量。结束理由中 EOS 优先：`ignore_eos=False` 且最后 token 为 EOS 时是 `stop`，即使同时到达 `max_tokens`；否则已完成是 `length`。
 

@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Iterable, Sequence
 
-from benchmark.readme_fp8.config import TABLES, TableSpec
+from benchmark.config import TABLES, TableSpec
 
 CELL_SCHEMA = "readme-fp8-cell/1"
 
@@ -453,7 +453,9 @@ def _base_entry(cells: list[dict], table: str, blockers: list[str]) -> tuple[dic
     return entry, rows
 
 
-def _summarize_decode_table(cells: list[dict], table: str, blockers: list[str]) -> dict:
+def _summarize_decode_table(cells: list[dict], table: str, blockers: list[str],
+                            sample_gate: list[str] | None = None) -> dict:
+    gate = blockers if sample_gate is None else sample_gate
     spec = TABLES[table]
     entry, rows = _base_entry(cells, table, blockers)
     concurrencies = sorted({int(row.get("concurrency", 0)) for row in rows})
@@ -483,7 +485,7 @@ def _summarize_decode_table(cells: list[dict], table: str, blockers: list[str]) 
                                   selected, table=table, baseline_arm=spec.baseline_arm, arm=arm))
                     result["paired"] = paired
                     if paired["n_pairs"] < spec.min_pairs:
-                        blockers.append(
+                        gate.append(
                             f"{table}/{arm}/C={concurrency} 样本不足："
                             f"{paired['n_pairs']} 对，门槛 {spec.min_pairs}"
                         )
@@ -510,8 +512,11 @@ def _table2_request_slo(request: dict, workload: dict) -> bool:
         and tpot * 1000 <= float(workload["slo_tpot_ms"])
 
 
-def _summarize_table2(cells: list[dict], blockers: list[str]) -> dict:
+def _summarize_table2(cells: list[dict], blockers: list[str],
+                      sample_gate: list[str] | None = None) -> dict:
     from tests.benchmarks.serving_metrics import quantile, wilson_interval
+
+    gate = blockers if sample_gate is None else sample_gate
 
     table = "table2"
     spec = TABLES[table]
@@ -522,6 +527,8 @@ def _summarize_table2(cells: list[dict], blockers: list[str]) -> dict:
         if len(seeds) != len(set(seeds)):
             blockers.append(f"table2/{arm} 出现重复 seed：{seeds}")
         requests = []
+        # 只累计真正进入 cohort 的 seed 的测量时长，作为达标吞吐的分母。
+        measurement_s = 0.0
         for row in arm_rows:
             observation = row.get("observation", {})
             cohort = observation.get("cohort")
@@ -532,8 +539,9 @@ def _summarize_table2(cells: list[dict], blockers: list[str]) -> dict:
                     f"期望 {expected}，实际 {None if not isinstance(cohort, list) else len(cohort)}"
                 )
                 continue
+            measurement_s += float(row.get("workload", {}).get("measurement_duration_s", 0.0))
             if len(cohort) < 100:
-                blockers.append(f"table2/{arm}/seed={row.get('seed')} 仅 {len(cohort)} 请求，门槛 100")
+                gate.append(f"table2/{arm}/seed={row.get('seed')} 仅 {len(cohort)} 请求，门槛 100")
             request_ids = [request.get("request_id") for request in cohort]
             if len(request_ids) != len(set(request_ids)) or any(value is None for value in request_ids):
                 blockers.append(f"table2/{arm}/seed={row.get('seed')} 的 request_id 缺失或重复")
@@ -564,9 +572,9 @@ def _summarize_table2(cells: list[dict], blockers: list[str]) -> dict:
             if observation.get("prefill_accounting_mismatches") != 0:
                 blockers.append(f"table2/{arm}/seed={row.get('seed')} 的 prefill 总账不一致")
         if len(arm_rows) < spec.min_pairs:
-            blockers.append(f"table2/{arm} 仅 {len(arm_rows)} seeds，门槛 {spec.min_pairs}")
+            gate.append(f"table2/{arm} 仅 {len(arm_rows)} seeds，门槛 {spec.min_pairs}")
         if len(requests) < 1000:
-            blockers.append(f"table2/{arm} 聚合仅 {len(requests)} 请求，门槛 1000")
+            gate.append(f"table2/{arm} 聚合仅 {len(requests)} 请求，门槛 1000")
         if not requests:
             continue
         prefill = [request.get("executed_prefill_tokens") for request in requests]
@@ -583,8 +591,17 @@ def _summarize_table2(cells: list[dict], blockers: list[str]) -> dict:
                 and math.isfinite(float(request["request_tpot_s"]))]
         slo_ok = sum(request.get("slo_ok") is True for request in requests)
         ci_low, ci_high = wilson_interval(slo_ok, len(requests))
+        timed_out = sum(request.get("timed_out") is True for request in requests)
+        incomplete = sum(request.get("completed") is not True for request in requests)
+        # 达标吞吐 = 达标请求数 / 各 seed 测量时长之和；cohort 已含 timeout 与未完成请求，
+        # 它们计为未达标留在分母，因此这里不需要再单独剔除。
+        if measurement_s <= 0:
+            blockers.append(f"table2/{arm} 缺少 measurement_duration_s，无法计算达标吞吐")
         entry["arms"][arm] = {
             "seeds": seeds, "requests": len(requests),
+            "timed_out": timed_out, "incomplete": incomplete,
+            "measurement_duration_s": measurement_s,
+            "goodput_req_s": slo_ok / measurement_s if measurement_s > 0 else None,
             "prefill_tokens_per_request": sum(prefill) / len(requests),
             "ttft_p50_s": quantile(ttft, 50), "ttft_p99_s": quantile(ttft, 99),
             "request_tpot_p50_s": quantile(tpot, 50),
@@ -596,7 +613,9 @@ def _summarize_table2(cells: list[dict], blockers: list[str]) -> dict:
     return entry
 
 
-def _summarize_table3(cells: list[dict], blockers: list[str]) -> dict:
+def _summarize_table3(cells: list[dict], blockers: list[str],
+                      sample_gate: list[str] | None = None) -> dict:
+    gate = blockers if sample_gate is None else sample_gate
     table = "table3"
     spec = TABLES[table]
     entry, rows = _base_entry(cells, table, blockers)
@@ -625,12 +644,14 @@ def _summarize_table3(cells: list[dict], blockers: list[str]) -> dict:
                                          baseline_arm=spec.baseline_arm, arm=arm)
             arm_entry["paired"] = paired
             if paired["n_pairs"] < spec.min_pairs:
-                blockers.append(f"table3/{arm} 仅 {paired['n_pairs']} 对，门槛 {spec.min_pairs}")
+                gate.append(f"table3/{arm} 仅 {paired['n_pairs']} 对，门槛 {spec.min_pairs}")
         entry["arms"][arm] = arm_entry
     return entry
 
 
-def _summarize_table_a_absolute(cells: list[dict], table: str, blockers: list[str]) -> dict:
+def _summarize_table_a_absolute(cells: list[dict], table: str, blockers: list[str],
+                                sample_gate: list[str] | None = None) -> dict:
+    gate = blockers if sample_gate is None else sample_gate
     spec = TABLES[table]
     entry, rows = _base_entry(cells, table, blockers)
     baseline_median = None
@@ -640,7 +661,7 @@ def _summarize_table_a_absolute(cells: list[dict], table: str, blockers: list[st
         values = [_measurement(row, key) for row in arm_rows]
         stats = _absolute_stats(values)
         if len(values) < spec.min_pairs:
-            blockers.append(f"{table}/{arm} 仅 {len(values)} 个样本，门槛 {spec.min_pairs}")
+            gate.append(f"{table}/{arm} 仅 {len(values)} 个样本，门槛 {spec.min_pairs}")
         if arm == spec.baseline_arm:
             baseline_median = stats["median"]
         entry["arms"][arm] = {"absolute": stats}
@@ -792,8 +813,8 @@ def _validate_correctness_evidence(batch_dir: Path, frozen: dict) -> list[str]:
     errors = []
     metadata = frozen.get("metadata", {})
     try:
-        from benchmark.readme_fp8 import correctness as rfcorrect
-        from benchmark.readme_fp8.orchestrator import FrozenBatch, verify_frozen_correctness
+        from benchmark import correctness as rfcorrect
+        from benchmark.orchestrator import FrozenBatch, verify_frozen_correctness
 
         verify_frozen_correctness(
             FrozenBatch(
@@ -828,7 +849,7 @@ def _validate_correctness_evidence(batch_dir: Path, frozen: dict) -> list[str]:
 
 
 def _validate_expected_cells(frozen: dict, cells: list[dict]) -> list[str]:
-    from benchmark.readme_fp8.orchestrator import (
+    from benchmark.orchestrator import (
         GROUP_TABLES, FrozenBatch, build_cell_requests, build_table3_groups,
     )
 
@@ -937,14 +958,14 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
     """复验 frozen/source/correctness/raw/log 身份；最终 render 才启用。"""
     errors = _validate_expected_cells(frozen, cells)
     try:
-        from benchmark.readme_fp8.evidence import validate_evidence_index
+        from benchmark.evidence import validate_evidence_index
 
         validate_evidence_index(batch_dir)
     except (OSError, ValueError, RuntimeError) as exc:
         errors.append(f"evidence index 校验失败：{exc}")
 
     try:
-        from benchmark.readme_fp8.orchestrator import (
+        from benchmark.orchestrator import (
             FrozenBatch, validate_confirmation_frozen, verify_frozen_assets,
             verify_frozen_sources,
         )
@@ -975,7 +996,7 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
 
     expected_compile = str(metadata.get("torch_compile_disable"))
     try:
-        from benchmark.readme_fp8.orchestrator import (
+        from benchmark.orchestrator import (
             FrozenBatch, build_cell_requests,
         )
 
@@ -1041,8 +1062,8 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
                 errors.append(f"{label} 缺 lossless raw split 或仍保留超限 result.json")
             else:
                 try:
-                    from benchmark.readme_fp8.evidence import reconstruct_split
-                    from benchmark.readme_fp8.orchestrator import (
+                    from benchmark.evidence import reconstruct_split
+                    from benchmark.orchestrator import (
                         _table2_observation, _table2_resolved_config, _table2_worker_request,
                     )
 
@@ -1073,7 +1094,7 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
     # Table 3 最终门禁从两次 worker 的 raw result 重跑 validator，不信 compact
     # observation 中历史写入的 trace_validated 布尔值。
     try:
-        from benchmark.readme_fp8.orchestrator import (
+        from benchmark.orchestrator import (
             FrozenBatch, _output_fingerprints, _table3_observation,
             _validate_table3_harness_group, build_table3_groups,
         )
@@ -1115,23 +1136,30 @@ def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
 
 
 def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
-              phase: str = "confirmation", strict_evidence: bool = False) -> dict:
-    """先校验身份与完整性，再按各表自己的统计协议汇总。"""
+              phase: str = "confirmation", strict_evidence: bool = False,
+              enforce_sample_gates: bool = True) -> dict:
+    """先校验身份与完整性，再按各表自己的统计协议汇总。
+
+    `enforce_sample_gates=False` 只把组数/seed/请求数门槛降为 warnings，用于快速复现；
+    身份、完整性与配对失败仍是 blockers。
+    """
     batch_dir = Path(batch_dir)
     cells = load_cells(batch_dir, phase=phase)
     tables = tuple(tables) if tables is not None else tuple(TABLES)
     blockers: list[str] = []
+    warnings: list[str] = []
+    sample_gate = None if enforce_sample_gates else warnings
     out_tables: dict[str, dict] = {}
     for table in tables:
         try:
             if table in ("table1", "tableA_tpot"):
-                entry = _summarize_decode_table(cells, table, blockers)
+                entry = _summarize_decode_table(cells, table, blockers, sample_gate=sample_gate)
             elif table == "table2":
-                entry = _summarize_table2(cells, blockers)
+                entry = _summarize_table2(cells, blockers, sample_gate=sample_gate)
             elif table == "table3":
-                entry = _summarize_table3(cells, blockers)
+                entry = _summarize_table3(cells, blockers, sample_gate=sample_gate)
             elif table in ("tableA_capacity", "tableA_ppl"):
-                entry = _summarize_table_a_absolute(cells, table, blockers)
+                entry = _summarize_table_a_absolute(cells, table, blockers, sample_gate=sample_gate)
             else:
                 raise SummaryError(f"未知表 {table!r}")
             out_tables[table] = entry
@@ -1140,6 +1168,9 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
 
     batch_id = cells[0].get("batch_id") if cells else None
     frozen_path = batch_dir / "frozen.json"
+    if not strict_evidence and not frozen_path.is_file():
+        # pilot 没有 frozen.json，Table 0 的工作点改读运行时落盘的那份配置副本。
+        frozen_path = batch_dir / f"{phase}-config.json"
     frozen_raw = frozen_path.read_bytes() if frozen_path.is_file() else b"{}"
     frozen = json.loads(frozen_raw)
     if strict_evidence:
@@ -1155,7 +1186,8 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
     return {
         "schema": "readme-fp8-summary/2", "batch_id": batch_id, "phase": phase,
         "batch_dir": str(batch_dir), "setup": setup,
-        "tables": out_tables, "blockers": blockers, "headline_allowed": not blockers,
+        "tables": out_tables, "blockers": blockers, "warnings": warnings,
+        "headline_allowed": not blockers,
     }
 
 
@@ -1195,39 +1227,42 @@ def render_tables(summary: dict) -> str:
 
     if "table1" in tables:
         entry, spec = tables["table1"], TABLES["table1"]
-        lines += ["### Table 1 — CUDA Fusion Ablation", "",
-                  "| GDN frontend | Producer | TPOT C=1 (ms) | TPOT C=8 (ms) | C=8 paired reduction |",
+        lines += ["### 表 1：CUDA 融合消融", "",
+                  "| GDN 前端融合 | producer 融合 | 稳态 TPOT，并发 1（ms/token） | 稳态 TPOT，并发 8（ms/token） | 并发 8 成对降幅 |",
                   "| --- | --- | --- | --- | --- |"]
         for arm in spec.arms:
             c1 = entry["concurrency"]["1"]["arms"][arm]
             c8 = entry["concurrency"]["8"]["arms"][arm]
             reduction = "—" if arm == spec.baseline_arm else f"{c8['paired']['reduction_pct']:.2f}%"
-            frontend = "On" if arm in ("gdn_only", "both_on") else "Off"
-            producer = "On" if arm in ("producer_only", "both_on") else "Off"
+            frontend = "✅" if arm in ("gdn_only", "both_on") else "❌"
+            producer = "✅" if arm in ("producer_only", "both_on") else "❌"
             lines.append(f"| {frontend} | {producer} | {_fmt_range(c1['absolute'], scale=1000)} | "
                          f"{_fmt_range(c8['absolute'], scale=1000)} | {reduction} |")
         lines.append("")
 
     if "table2" in tables:
         entry, spec = tables["table2"], TABLES["table2"]
-        lines += ["### Table 2 — Hybrid Prefix Reuse", "",
-                  "| Arm | Prefill tokens/request | TTFT p50 / p99 (ms) | Request TPOT p50 / p99 (ms) | Joint SLO [95% CI] |",
-                  "| --- | --- | --- | --- | --- |"]
+        lines += ["### 表 2：混合前缀复用", "",
+                  "| 配置 | 实际预填充 token/请求 | TTFT p50 / p99（ms） | 请求级 TPOT p50 / p99（ms/token） "
+                  "| SLO 达标 / 总请求 [95% 区间] | 超时 / 未完成 | 达标吞吐（请求/秒） |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]
         for arm in spec.arms:
             stat = entry["arms"][arm]
+            goodput = "—" if stat.get("goodput_req_s") is None else f"{stat['goodput_req_s']:.3f}"
             lines.append(
                 f"| {arm} | {stat['prefill_tokens_per_request']:.1f} | "
                 f"{stat['ttft_p50_s'] * 1000:.1f} / {stat['ttft_p99_s'] * 1000:.1f} | "
                 f"{stat['request_tpot_p50_s'] * 1000:.2f} / {stat['request_tpot_p99_s'] * 1000:.2f} | "
-                f"{stat['slo_ok']}/{stat['slo_total']} "
-                f"[{stat['slo_ci_low'] * 100:.1f}%, {stat['slo_ci_high'] * 100:.1f}%] |"
+                f"{stat['slo_ok']} / {stat['slo_total']} "
+                f"[{stat['slo_ci_low'] * 100:.1f}%, {stat['slo_ci_high'] * 100:.1f}%] | "
+                f"{stat['timed_out']} / {stat['incomplete']} | {goodput} |"
             )
         lines.append("")
 
     if "table3" in tables:
         entry, spec = tables["table3"], TABLES["table3"]
-        lines += ["### Table 3 — Hybrid State Preemption", "",
-                  "| Recovery | Decode preempt→next token (s) | Trace recompute tokens | Trace wall (s) |",
+        lines += ["### 表 3：混合状态抢占恢复", "",
+                  "| 恢复策略 | 抢占恢复停顿（秒） | 额外重算 token | trace 总耗时（秒） |",
                   "| --- | --- | --- | --- |"]
         for arm in spec.arms:
             stat = entry["arms"][arm]
@@ -1235,17 +1270,18 @@ def render_tables(summary: dict) -> str:
             recompute = _fmt_range(stat["recomputed_prefill_tokens"], digits=0)
             lines.append(f"| {arm} | {stall} | {recompute} | {_fmt_range(stat['wall_s'], digits=3)} |")
         speedup = entry["arms"]["hybrid_swap"]["paired"]
-        lines += ["", f"> Headline: `median_i(stall_recompute_i / stall_swap_i)` = "
-                  f"{speedup['speedup']:.2f}×（n={speedup['n_pairs']}）。"
-                  " 所有有效样本均与同组 no-preempt 逐 token 一致。", ""]
+        lines += ["", f"> 主结论：逐组比值 `recompute 停顿 / hybrid_swap 停顿` 的中位数为 "
+                  f"{speedup['speedup']:.2f}×（{speedup['n_pairs']} 组）。"
+                  "所有有效样本均与同组 no_preempt 逐 token 一致。", ""]
 
     required_a = {"tableA_tpot", "tableA_capacity", "tableA_ppl"}
     if required_a <= set(tables):
         tpot, capacity, ppl = (tables["tableA_tpot"], tables["tableA_capacity"],
                                tables["tableA_ppl"])
         spec = TABLES["tableA_tpot"]
-        lines += ["### Table A — Quantization Trade-off", "",
-                  "| Precision path | Model GiB | KV token slots | TPOT C=1 | TPOT C=8 | Cache-aware PPL |",
+        lines += ["### 表 A：量化取舍", "",
+                  "| 精度路径 | 权重显存（GiB） | KV 容量（token） | 稳态 TPOT，并发 1（ms/token） "
+                  "| 稳态 TPOT，并发 8（ms/token） | WikiText-2 困惑度（经运行时 KV 路径） |",
                   "| --- | --- | --- | --- | --- | --- |"]
         for arm in spec.arms:
             cap = capacity["arms"][arm]
@@ -1258,8 +1294,8 @@ def render_tables(summary: dict) -> str:
                 f"| {arm} | {cap['weight_gib']['median']:.2f} "
                 f"({cap['weight_gib']['median'] / capacity['arms'][spec.baseline_arm]['weight_gib']['median']:.2f}×) | "
                 f"{cap['absolute']['median']:.0f} ({cap['ratio_vs_bf16']:.2f}×) | "
-                f"{c1['absolute']['median'] * 1000:.3f} ms ({c1_ratio:.2f}×) | "
-                f"{c8['absolute']['median'] * 1000:.3f} ms ({c8_ratio:.2f}×) | "
+                f"{c1['absolute']['median'] * 1000:.3f} ({c1_ratio:.2f}×) | "
+                f"{c8['absolute']['median'] * 1000:.3f} ({c8_ratio:.2f}×) | "
                 f"{pp['absolute']['median']:.4f} ({pp['ratio_vs_bf16']:.2f}×) |"
             )
         lines.append("")

@@ -3,6 +3,7 @@ paths:
   - "myvllm/quant/**/*.py"
   - "myvllm/utils/loader.py"
   - "myvllm/config.py"
+  - "myvllm/preflight.py"
   - "tests/quantization/**/*.py"
   - "tests/distributed/test_tp_quant_equivalence.py"
 ---
@@ -17,7 +18,7 @@ paths:
 | 真实引擎 W8A8-FP8 | compressed-tensors `float-quantized` | `w8a8_fp8` | 运行路径 |
 | nano-native | `myvllm/quant/rtn.py`、`smoothquant.py`、`quantization="int8"` | `int8` | 数学 oracle 与对拍 |
 
-`Config.__post_init__` 从 `config.json.quantization_config.format` 经
+`myvllm/preflight.py`（由 `Config.__post_init__` 调用）从 `config.json.quantization_config.format` 经
 `FORMAT_TO_EXECUTION_PLAN` 判定唯一合法的执行模式；显式传入不匹配的模式必须报错。
 INT8 与 FP8 是不同产物，任何比较不得用一条血缘代替另一条。
 
