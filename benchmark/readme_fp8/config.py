@@ -1,0 +1,269 @@
+"""五张表的冻结定义：路径、臂、配对键、允许差异字段与样本门槛。
+
+这里是「表结构」的唯一事实源。允许差异字段是刻意逐表写死的白名单而不是黑名单：
+新加一个引擎旋钮时，默认行为是「两臂之间它必须相同」，需要它变化的人得显式登记，
+否则一次无意的配置漂移会被当成融合收益记进 README。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+# README 最终呈现的五张表；tableA 在落盘层拆成三个子协议（TPOT / 容量 / PPL），
+# 因为它们的预算、样本单位和失败语义都不同，混在一个 cell 集合里无法各自校验。
+README_TABLES = ("table0", "table1", "table2", "table3", "tableA")
+
+_HOME_MODELS = Path.home() / "huggingface"
+DEFAULT_FP8_MODEL = str(_HOME_MODELS / "Qwen3.5-4B-W8A8-FP8")
+DEFAULT_BF16_MODEL = str(_HOME_MODELS / "Qwen3.5-4B")
+
+# 量化路径。KV dtype、attention backend 与 block size 在 `myvllm/config.py` 的 Qwen3.5
+# 能力矩阵里是绑死的一组（原精度 KV 必须配 flash_attn 且 block 是 256 的倍数，FP8 KV
+# 必须配 triton），所以「只换 KV dtype」在本引擎上无法发生，路径整体才是可比单位。
+#
+# 三条路径都钉死 `enforce_eager=True`。这不是保守取值，而是两条已知事实的结果：
+# Table 2 的 host 检查点层与 Table 3 的 hybrid_swap 都被 Config 要求 eager（能力矩阵），
+# 因此五张表想跑在同一条 stack 上就只有 eager 一种选择；而 graph 档本身在
+# `docs/optimization-report.md` §4.7 已记录一个未修复的缺陷——Qwen3.5 回放 hybrid decode
+# 的 CUDA graph 会触发非法访存。本轮 T3 门禁在 W8A8-FP8 权重上复现了它，并且发现
+# `w8a8_fp8_gemm_backend="triton_epilogue"` 下它表现为**静默错误输出**（decode 从第 4 个
+# token 起全是 id 0）而不是崩溃。不显式钉死这一项，Table 1/A 会默认落进那条路径。
+PATHS: dict[str, dict] = {
+    "bf16_fp16kv": {
+        "model_key": "bf16_model",
+        "kwargs": {"kvcache_dtype": "fp16", "attention_backend": "flash_attn",
+                   "kvcache_block_size": 256, "operator_backend": "cutlass",
+                   "enforce_eager": True},
+    },
+    "w8a8_fp16kv": {
+        "model_key": "fp8_model",
+        "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp16",
+                   "attention_backend": "flash_attn", "kvcache_block_size": 256,
+                   "operator_backend": "cutlass", "enforce_eager": True,
+                   "w8a8_fp8_producer_backend": "cuda",
+                   "w8a8_fp8_gemm_backend": "cutlass"},
+    },
+    "w8a8_fp8kv": {
+        "model_key": "fp8_model",
+        "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp8_per_token_head",
+                   "attention_backend": "triton", "kvcache_block_size": 16,
+                   "operator_backend": "cutlass", "enforce_eager": True,
+                   "w8a8_fp8_producer_backend": "cuda",
+                   "w8a8_fp8_gemm_backend": "cutlass"},
+    },
+}
+
+# Table 1 与 Table A 都不研究 prefix reuse，必须显式关闭；依赖 Config 默认值会让两表
+# 静默跑在 `enable_prefix_cache=True`，与冻结协议不符。Table 2 在自己的臂定义里重新开启。
+_FUSION_OFF = {"gdn_decode_frontend_backend": "unfused", "w8a8_producer_fusion": False,
+               "enable_prefix_cache": False}
+_FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "w8a8_producer_fusion": True,
+              "w8a8_fp8_producer_backend": "cuda", "enable_prefix_cache": False}
+
+# Table 1 的融合 2×2，全部固定在 w8a8_fp8kv 路径上。
+FUSION_ARMS: dict[str, dict] = {
+    "both_off": {"path": "w8a8_fp8kv", **_FUSION_OFF},
+    "gdn_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
+                 "w8a8_producer_fusion": False, "enable_prefix_cache": False},
+    "producer_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "unfused",
+                      "w8a8_producer_fusion": True, "w8a8_fp8_producer_backend": "cuda",
+                      "enable_prefix_cache": False},
+    "both_on": {"path": "w8a8_fp8kv", **_FUSION_ON},
+}
+
+# Table A 的量化链：三档都关融合，量的是量化路径本身而不是融合。
+# BF16 档不写 `w8a8_producer_fusion`——没有 W8A8 时显式传 False 会被 Config 拒绝。
+QUANT_ARMS: dict[str, dict] = {
+    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "unfused",
+                     "enable_prefix_cache": False},
+    "w8a8_fp16kv": {"path": "w8a8_fp16kv", **_FUSION_OFF},
+    "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_OFF},
+}
+
+# Tables 1/2/3 共用的最终 FP8 stack（融合全开）；Table 2/3 在它之上只改自己的目标轴。
+FINAL_FP8_STACK = {"path": "w8a8_fp8kv", **_FUSION_ON}
+
+# 每格结果里必须回填的真实 Config 字段。少一个都会让「这格到底跑的什么」答不上来。
+RESOLVED_CONFIG_FIELDS = (
+    "model", "quantization", "kvcache_dtype", "attention_backend", "operator_backend",
+    "kvcache_block_size", "gdn_decode_frontend_backend", "w8a8_producer_fusion",
+    "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "enforce_eager",
+    "enable_prefix_cache", "max_model_len", "max_num_batched_tokens", "max_num_seqs",
+    "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery",
+)
+
+_FUSION_FIELDS = frozenset({
+    "gdn_decode_frontend_backend", "w8a8_producer_fusion", "w8a8_fp8_producer_backend",
+})
+# 换量化路径必然一起变的字段。它们同时变化是能力矩阵的结果，不是实验设计的选择，
+# 因此 Table A 的结论只能落在整条路径上。
+_PATH_FIELDS = frozenset({
+    "model", "quantization", "kvcache_dtype", "attention_backend", "kvcache_block_size",
+    "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "w8a8_producer_fusion",
+    "num_kvcache_blocks",
+})
+_HOST_CHECKPOINT_FIELDS = frozenset({
+    "hybrid_state_host_bytes", "hybrid_state_host_sync_restore",
+    "hybrid_state_host_lookup", "hybrid_state_host_staging_slots",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class TableSpec:
+    """一张表（或一个子协议）的统计契约。
+
+    `statistic` 决定 headline 怎么算：`reduction` 是逐对降幅的中位数，`ratio` 是逐对
+    比值的中位数，`absolute` 只汇总绝对量。三者都先配对再取中位数——先各取中位数再
+    相除会丢掉组内配对关系，在组间波动大时给出完全不同的答案。
+    """
+
+    name: str
+    arms: tuple[str, ...]
+    baseline_arm: str
+    pair_keys: tuple[str, ...]
+    value_key: str
+    statistic: str
+    allowed_diff_fields: frozenset[str]
+    min_pairs: int
+    # 该表的正确性门禁字段：为 False 时禁止发布 headline（None 表示本表无门禁）。
+    correctness_key: str | None = None
+    # 必须拿到相同实际 KV 容量的臂组。用于 `num_kvcache_blocks` 允许跨方案不同、
+    # 但同一方案内部不许有人偷偷多拿预算的情况（Table 2 的 sync/async 就是这样：
+    # 它们与 gpu_only 的容量差是方案的真实成本，彼此之间的差则是不公平对照）。
+    capacity_equal_arms: tuple[tuple[str, ...], ...] = ()
+    # 出现在表里、但不参与配对 headline 统计的参考行。Table 3 的 No preemption 就是
+    # 这样一行：它没有抢占事件，因此没有"抢占→下一 token"这个量，强行给它算一个
+    # 配对比值等于凭空发明一个不存在的观测。它仍是逐 token 一致性的比较基准。
+    reference_arms: tuple[str, ...] = ()
+
+
+TABLES: dict[str, TableSpec] = {
+    "table1": TableSpec(
+        name="table1",
+        arms=("both_off", "gdn_only", "producer_only", "both_on"),
+        baseline_arm="both_off",
+        pair_keys=("group", "concurrency"),
+        value_key="tpot_s",
+        statistic="reduction",
+        allowed_diff_fields=_FUSION_FIELDS,
+        min_pairs=5,
+    ),
+    "table2": TableSpec(
+        name="table2",
+        arms=("gpu_only", "host_sync", "host_async"),
+        baseline_arm="gpu_only",
+        pair_keys=("seed",),
+        value_key="prefill_tokens_executed",
+        statistic="absolute",
+        # host 层会从 KV 预算里扣 staging，这是方案的真实成本，必须允许 gpu_only 与
+        # host 档的实际容量不同，并逐臂披露；但 sync/async 之间必须完全一致。
+        allowed_diff_fields=_HOST_CHECKPOINT_FIELDS | {"num_kvcache_blocks"},
+        min_pairs=3,
+        capacity_equal_arms=(("host_sync", "host_async"),),
+    ),
+    "table3": TableSpec(
+        name="table3",
+        # 三行：No preemption / Recompute / Hybrid swap。同步（blocking）swap 只进
+        # diagnostics，不作主表行——主表要回答的是「已经发生抢占后，生产异步 swap
+        # 比 recompute 少等多久」，多一行 blocking 会让这个问题变成两个。
+        arms=("no_preempt", "recompute", "hybrid_swap"),
+        baseline_arm="recompute",
+        pair_keys=("group",),
+        value_key="stall_s",
+        statistic="ratio",
+        allowed_diff_fields=frozenset({"preemption_recovery", "hybrid_swap_host_bytes",
+                                       "hybrid_swap_max_checkpoints"}),
+        min_pairs=5,
+        correctness_key="token_identical",
+        reference_arms=("no_preempt",),
+    ),
+    "tableA_tpot": TableSpec(
+        name="tableA_tpot",
+        arms=("bf16_fp16kv", "w8a8_fp16kv", "w8a8_fp8kv"),
+        baseline_arm="bf16_fp16kv",
+        pair_keys=("group", "concurrency"),
+        value_key="tpot_s",
+        statistic="ratio",
+        allowed_diff_fields=_PATH_FIELDS,
+        min_pairs=5,
+    ),
+    "tableA_capacity": TableSpec(
+        name="tableA_capacity",
+        arms=("bf16_fp16kv", "w8a8_fp16kv", "w8a8_fp8kv"),
+        baseline_arm="bf16_fp16kv",
+        pair_keys=("group",),
+        value_key="kv_tokens_capacity",
+        statistic="ratio",
+        allowed_diff_fields=_PATH_FIELDS,
+        min_pairs=3,
+    ),
+    "tableA_ppl": TableSpec(
+        name="tableA_ppl",
+        arms=("bf16_fp16kv", "w8a8_fp16kv", "w8a8_fp8kv"),
+        baseline_arm="bf16_fp16kv",
+        pair_keys=("group",),
+        value_key="ppl",
+        statistic="ratio",
+        allowed_diff_fields=_PATH_FIELDS,
+        min_pairs=1,
+    ),
+}
+
+
+# Table 2 的三档：只改 GDN 检查点的 capture/restore 机制，不改 workload、KV 池或执行后端。
+# host 层的字节预算由冻结配置给出（`engine_overrides`），不写死在臂里；但 `gpu_only`
+# 的 0 必须由臂自己声明，否则表级默认会把这一档也开成 host 层。
+PREFIX_ARMS: dict[str, dict] = {
+    "gpu_only": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": True,
+                 "hybrid_state_host_bytes": 0},
+    "host_sync": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": True,
+                  "hybrid_state_host_sync_restore": True},
+    "host_async": {**FINAL_FP8_STACK, "enable_prefix_cache": True, "enforce_eager": True,
+                   "hybrid_state_host_sync_restore": False},
+}
+
+# Table 3 的两档。Qwen3.5 的 hybrid_swap 要求 prefix cache 关闭且 eager，两档都显式写出，
+# 否则「另一档用的是 Config 默认」会让对照多出一个未声明的变量。
+PREEMPTION_ARMS: dict[str, dict] = {
+    # no_preempt 与 recompute 共用同一份引擎配置：两者的差别在 trace（是否注入抢占），
+    # 不在配置。它同时是逐 token 一致性的比较基准。
+    "no_preempt": {**FINAL_FP8_STACK, "enable_prefix_cache": False, "enforce_eager": True,
+                   "preemption_recovery": "recompute"},
+    "recompute": {**FINAL_FP8_STACK, "enable_prefix_cache": False, "enforce_eager": True,
+                  "preemption_recovery": "recompute"},
+    "hybrid_swap": {**FINAL_FP8_STACK, "enable_prefix_cache": False, "enforce_eager": True,
+                    "preemption_recovery": "hybrid_swap"},
+}
+
+# 表 → 臂定义。汇总侧的 TABLES 决定怎么算，这里决定怎么跑，两者的臂名必须一致。
+ARM_TABLES: dict[str, dict[str, dict]] = {
+    "table1": FUSION_ARMS,
+    "table2": PREFIX_ARMS,
+    "table3": PREEMPTION_ARMS,
+    "tableA_tpot": QUANT_ARMS,
+    "tableA_capacity": QUANT_ARMS,
+    "tableA_ppl": QUANT_ARMS,
+}
+
+
+# 稳态 decode 用的合成 prompt。放在这里而不是 worker 里，是因为编排侧要在不启动引擎的
+# 前提下算出这批数据的指纹——`protocol` 把 dataset_fingerprint 列为正式结果的必需项，
+# 合成 token 同样是「实际喂进模型的样本」，没有指纹的运行只能算探索性结果。
+SYNTHETIC_VOCAB_MODULUS = 30000
+
+
+def synthetic_prompt_tokens(concurrency: int, prompt_len: int) -> list[list[int]]:
+    """确定性合成 prompt：第 i 条第 step 位为 (i*131 + step) % 30000。
+
+    131 与 30000 互质，保证同一条序列内不出现短周期重复；条间偏移不同，避免各条
+    prompt 完全相同而让前缀复用或 kernel cache 意外生效。
+    """
+    return [
+        [(index * 131 + step) % SYNTHETIC_VOCAB_MODULUS for step in range(prompt_len)]
+        for index in range(concurrency)
+    ]
+
+
+# 用合成 prompt 的表；其它表的数据指纹由各自的 worker 在读完真实语料后给出。
+SYNTHETIC_PROMPT_TABLES = ("table1", "tableA_tpot")
