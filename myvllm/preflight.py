@@ -101,6 +101,8 @@ _OPERATOR_BACKEND_ALIASES = {"cuda": "cutlass"}
 # ``hybrid_state_host_bytes=None`` 在默认 Qwen3.5 路径上解析成的 pinned-host 预算。
 # 取 README 表 2 的实测值：2 GiB 约容纳 41 份 Qwen3.5-4B 检查点（每份 49.5 MiB）。
 HYBRID_STATE_HOST_BYTES_AUTO = 2 * 2**30
+# ``hybrid_swap_host_bytes=None`` 在 hybrid_swap 生效时解析成的 pinned-host 预算（README 表 3）。
+HYBRID_SWAP_HOST_BYTES_AUTO = 2 * 2**30
 
 
 def _auto_hybrid_state_host_error(config: "Config") -> str | None:
@@ -116,8 +118,16 @@ def _auto_hybrid_state_host_error(config: "Config") -> str | None:
         return "GDN checkpoint CPU 层要求 enforce_eager=True"
     if not config.enable_prefix_cache:
         return "GDN checkpoint CPU 层要求 enable_prefix_cache=True"
-    if config.preemption_recovery != "recompute":
-        return "GDN checkpoint CPU 层要求 preemption_recovery='recompute'"
+    return None
+
+
+def _auto_hybrid_swap_error(config: "Config") -> str | None:
+    """返回默认路径不能用 hybrid_swap 恢复抢占的原因；None 表示可以。"""
+    architectures = getattr(config.hf_config, "architectures", None) or []
+    if "Qwen3_5ForCausalLM" not in architectures:
+        return "hybrid_swap 仅支持 Qwen3.5 text-only"
+    if not config.enforce_eager:
+        return "hybrid_swap 要求 enforce_eager=True"
     return None
 
 
@@ -252,8 +262,8 @@ def run_preflight(
             "prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'，"
             f"实际 {config.prefix_cache_eviction_policy!r}"
         )
-    if config.preemption_recovery not in ("recompute", "hybrid_swap"):
-        raise ValueError("preemption_recovery 必须是 'recompute' 或 'hybrid_swap'")
+    if config.preemption_recovery not in ("auto", "recompute", "hybrid_swap"):
+        raise ValueError("preemption_recovery 必须是 'auto'、'recompute' 或 'hybrid_swap'")
     if config.hybrid_swap_max_checkpoints < 1:
         raise ValueError("hybrid_swap_max_checkpoints 必须 >= 1")
     if config.hybrid_swap_overflow not in ("recompute", "reject"):
@@ -289,8 +299,6 @@ def run_preflight(
             raise TypeError("hybrid_swap_host_bytes 必须为正整数或 None")
         if config.hybrid_swap_host_bytes < 1:
             raise ValueError("hybrid_swap_host_bytes 必须为正整数或 None")
-    if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_host_bytes is None:
-        raise ValueError("preemption_recovery='hybrid_swap' 必须显式设置正数 hybrid_swap_host_bytes")
     assert config.speculative_method in ("ngram", "eagle3")
     assert config.num_speculative_tokens >= 1
     assert config.ngram_max >= config.ngram_min >= 1
@@ -380,6 +388,17 @@ def run_preflight(
             config.hybrid_state_host_bytes,
             f"（{host_error}）" if host_error else "",
         )
+    if config.preemption_recovery == "auto":
+        swap_error = _auto_hybrid_swap_error(config)
+        config.preemption_recovery = "recompute" if swap_error else "hybrid_swap"
+        logger.info(
+            "preemption_recovery='auto' 解析为 %r%s",
+            config.preemption_recovery,
+            f"（{swap_error}）" if swap_error else "",
+        )
+    if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_host_bytes is None:
+        config.hybrid_swap_host_bytes = HYBRID_SWAP_HOST_BYTES_AUTO
+        logger.info("hybrid_swap_host_bytes=None 解析为 %d", config.hybrid_swap_host_bytes)
     if is_qwen35:
         unsupported = []
         if config.tensor_parallel_size != 1:
@@ -400,20 +419,15 @@ def run_preflight(
             unsupported.append("暂不支持 KV eviction")
         if config.speculative:
             unsupported.append("暂不支持 speculative decoding")
-        if config.preemption_recovery == "hybrid_swap":
-            if not config.enforce_eager:
-                unsupported.append("hybrid_swap 要求 enforce_eager=True")
-            if config.enable_prefix_cache:
-                unsupported.append("hybrid_swap 要求 enable_prefix_cache=False")
+        if config.preemption_recovery == "hybrid_swap" and not config.enforce_eager:
+            unsupported.append("hybrid_swap 要求 enforce_eager=True")
         if config.hybrid_state_host_bytes:
-            # host 检查点层是 prefix 复用的扩展，与 swap 的请求冻结语义互斥；
-            # 首版也不开放 CUDA graph（异步传输要在 capture 之外排队）。
+            # host 检查点层是 prefix 复用的扩展；与 hybrid_swap 的请求快照正交，两者可共存。
+            # 首版不开放 CUDA graph（异步传输要在 capture 之外排队）。
             if not config.enforce_eager:
                 unsupported.append("hybrid_state_host_bytes 要求 enforce_eager=True")
             if not config.enable_prefix_cache:
                 unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
-            if config.preemption_recovery != "recompute":
-                unsupported.append("hybrid_state_host_bytes 要求 preemption_recovery='recompute'")
         if unsupported:
             raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
     elif config.preemption_recovery == "hybrid_swap":

@@ -25,7 +25,7 @@ DEFAULT_BF16_MODEL = str(_HOME_MODELS / "Qwen3.5-4B")
 # 三条路径都钉死 `enforce_eager=True`。这不是保守取值，而是两条已知事实的结果：
 # Table 2 的 host 检查点层与 Table 3 的 hybrid_swap 都被 Config 要求 eager（能力矩阵），
 # 因此五张表想跑在同一条 stack 上就只有 eager 一种选择；而 graph 档本身在
-# `docs/optimization-report.md` §4.7 已记录一个未修复的缺陷——Qwen3.5 回放 hybrid decode
+# `benchmark/results/optimization-report.md` §4.7 已记录一个未修复的缺陷——Qwen3.5 回放 hybrid decode
 # 的 CUDA graph 会触发非法访存。本轮 T3 门禁在 W8A8-FP8 权重上复现了它，并且发现
 # `w8a8_fp8_gemm_backend="triton_epilogue"` 下它表现为**静默错误输出**（decode 从第 4 个
 # token 起全是 id 0）而不是崩溃。不显式钉死这一项，Table 1/A 会默认落进那条路径。

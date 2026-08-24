@@ -30,6 +30,10 @@ class EvictionStats:
     swap_event_wait_ms: float = 0.0
     swap_overflow_recompute: int = 0
     swapped_requests_peak: int = 0
+    # 换回时复用仍驻留 prefix cache 的块数 / 从 checkpoint scatter 回 KV 的 miss 块数。
+    # 实际 host→GPU 字节数按 chunk 计入 swap_in_bytes（部分命中 chunk 仍整段搬运）。
+    swap_restore_reused_blocks: int = 0
+    swap_restore_h2d_blocks: int = 0
     swap_failures: int = 0
 
 

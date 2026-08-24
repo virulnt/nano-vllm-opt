@@ -6,6 +6,157 @@
 - **混合前缀复用**：ARC 管理可回收的 KV 前缀块，配合 GPU/CPU 两层 GDN state checkpoint，减少共享前缀的实际预填充。
 - **混合状态抢占恢复**：KV 与 GDN state 作为同一 checkpoint 异步换出/换回，避免抢占后的重算。
 
+```mermaid
+flowchart TD
+    REQ["请求进入"] --> EXEC
+
+    subgraph L0["第 1 层：量化与 CUDA 计算优化"]
+        direction TB
+
+        EXEC["模型执行"]
+
+        W8A8["W8A8 量化<br/>FP8 权重 + 动态 FP8 激活"]
+        KVFP8["FP8 KV Cache<br/>按 token / KV head 保存缩放因子"]
+        FUSION["CUDA 算子融合<br/>GDN 前端融合<br/>量化生成融合"]
+
+        EXEC --> W8A8
+        EXEC --> KVFP8
+        W8A8 --> FUSION
+        KVFP8 --> FUSION
+
+        COMPUTE_RESULT["减少权重和 KV 显存占用<br/>提高可容纳的上下文和并发<br/>降低 Decode 延迟"]
+
+        FUSION --> COMPUTE_RESULT
+    end
+
+    COMPUTE_RESULT --> PREFIX_LOOKUP
+
+    subgraph L1["第 2 层：前缀缓存复用"]
+        direction TB
+
+        PREFIX_LOOKUP["查找可复用前缀"]
+
+        KV_LOOKUP["Attention KV Cache<br/>按前缀哈希查找<br/>ARC 管理可回收缓存"]
+        GDN_LOOKUP["GDN 状态<br/>查找可恢复的检查点"]
+
+        PREFIX_LOOKUP --> KV_LOOKUP
+        PREFIX_LOOKUP --> GDN_LOOKUP
+
+        GPU_CP["GPU GDN 检查点"]
+        CPU_CP["CPU Pinned Memory<br/>GDN 检查点"]
+
+        GDN_LOOKUP --> GPU_CP
+        GPU_CP -->|"GPU 中没有"| CPU_CP
+
+        BOUNDARY["确定真正可以复用的位置<br/>KV 和 GDN 状态都必须存在"]
+
+        KV_LOOKUP --> BOUNDARY
+        GPU_CP --> BOUNDARY
+        CPU_CP --> BOUNDARY
+
+        REUSE["直接复用已有前缀<br/>减少重复 Prefill"]
+
+        BOUNDARY --> REUSE
+    end
+
+    REUSE --> RUNNING["请求正常运行"]
+
+    RUNNING -->|"GPU 显存不足"| PREEMPT
+
+    subgraph L2["第 3 层：显存压力下的请求抢占"]
+        direction TB
+
+        PREEMPT["选择一个请求暂时让出 GPU"]
+        FREEZE["记录当前 token 位置的完整状态"]
+
+        KV_STATE["Attention 状态<br/>FP8 KV + 缩放因子"]
+        GDN_STATE["GDN 状态<br/>卷积状态 + 循环状态"]
+
+        SWAP_OUT["异步拷贝到 CPU"]
+        SWAPPED["请求暂存在<br/>CPU Pinned Memory"]
+
+        PREEMPT --> FREEZE
+        FREEZE --> KV_STATE
+        FREEZE --> GDN_STATE
+
+        KV_STATE --> SWAP_OUT
+        GDN_STATE --> SWAP_OUT
+
+        SWAP_OUT --> SWAPPED
+    end
+
+    SWAPPED -->|"GPU 有空间后"| RESTORE_PLAN
+
+    subgraph L3["第 4 层：恢复被抢占的请求"]
+        direction TB
+
+        RESTORE_PLAN["检查原来的 KV 块<br/>哪些还留在 GPU"]
+
+        KV_HIT{"这个 KV 块<br/>还在 GPU 吗？"}
+
+        REUSE_GPU["还在<br/>直接重新引用<br/>不需要 CPU → GPU 拷贝"]
+        COPY_BACK["已经被覆盖<br/>重新申请 KV 块<br/>从 CPU 拷回"]
+
+        GDN_RESTORE["从 CPU 恢复<br/>对应位置的 GDN 状态"]
+
+        READY["KV 和 GDN 状态<br/>全部恢复完成"]
+
+        CUDA_EVENT["CUDA Event 确认<br/>异步拷贝完成"]
+
+        RESTORE_PLAN --> KV_HIT
+
+        KV_HIT -->|"是"| REUSE_GPU
+        KV_HIT -->|"否"| COPY_BACK
+
+        RESTORE_PLAN --> GDN_RESTORE
+
+        REUSE_GPU --> READY
+        COPY_BACK --> READY
+        GDN_RESTORE --> READY
+
+        READY --> CUDA_EVENT
+    end
+
+    CUDA_EVENT --> RUNNING2["请求继续运行"]
+
+    %% ===== 节点配色 =====
+
+    classDef entry fill:#1f2937,stroke:#111827,color:#ffffff,stroke-width:2px;
+    classDef compute fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px;
+    classDef prefix fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px;
+    classDef preempt fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px;
+    classDef restore fill:#ede9fe,stroke:#8b5cf6,color:#4c1d95,stroke-width:1.5px;
+    classDef cpu fill:#f1f5f9,stroke:#64748b,color:#334155,stroke-width:1.5px;
+    classDef decision fill:#fff7ed,stroke:#ea580c,color:#7c2d12,stroke-width:2px;
+    classDef success fill:#ccfbf1,stroke:#14b8a6,color:#134e4a,stroke-width:2px;
+    classDef danger fill:#fee2e2,stroke:#ef4444,color:#7f1d1d,stroke-width:1.5px;
+
+    class REQ,RUNNING,RUNNING2 entry;
+
+    class EXEC,W8A8,KVFP8,FUSION,COMPUTE_RESULT compute;
+
+    class PREFIX_LOOKUP,KV_LOOKUP,GDN_LOOKUP,GPU_CP,BOUNDARY,REUSE prefix;
+    class CPU_CP cpu;
+
+    class PREEMPT,FREEZE,KV_STATE,GDN_STATE,SWAP_OUT preempt;
+    class SWAPPED cpu;
+
+    class RESTORE_PLAN,REUSE_GPU,GDN_RESTORE,READY,CUDA_EVENT restore;
+    class KV_HIT decision;
+    class COPY_BACK danger;
+
+    %% ===== 子图配色 =====
+
+    style L0 fill:#eff6ff,stroke:#93c5fd,stroke-width:2px
+    style L1 fill:#f0fdf4,stroke:#86efac,stroke-width:2px
+    style L2 fill:#fffbeb,stroke:#fcd34d,stroke-width:2px
+    style L3 fill:#f5f3ff,stroke:#c4b5fd,stroke-width:2px
+
+    %% ===== 连线重点 =====
+
+    linkStyle default stroke:#64748b,stroke-width:1.5px
+```
+
 ## 环境与运行
 
 ```bash
@@ -25,8 +176,8 @@ uv run python main.py --model "$HOME/huggingface/Qwen3.5-4B" --no-fp8-kv  # BF16
 | GDN decode 前端融合 | `gdn_decode_frontend_backend`，默认 `"auto"`：Qwen3.5 text-only、TP=1、BF16 且几何匹配时解析为 `"cuda"`，否则 `"unfused"` | 显式 `"cuda"` 不满足条件时报错；要求 sm_89；与 unfused 路径逐位一致 |
 | producer 量化融合 | `w8a8_producer_fusion=True`（默认）与 `operator_backend="cutlass"`（默认，FP8 producer 解析为 `"cuda"`） | 需要 `quantization="w8a8_fp8"` 产物；GDN 归一化门控与 attention 输出门控直接产出 FP8 per-token 量化，跳过中间 BF16 |
 | 混合前缀复用 | `enable_prefix_cache=True`（默认）；GPU 层 `hybrid_state_cache_slots` / `hybrid_state_cache_interval` | KV 前缀命中被夹紧到已有 GDN checkpoint 的边界；命中边界没有 checkpoint 时先在该处播种，下一次同前缀请求才命中 |
-| GDN checkpoint 的 CPU 层 | `hybrid_state_host_bytes`，默认 `None`：Qwen3.5 且 `enforce_eager=True`、`enable_prefix_cache=True`、`preemption_recovery="recompute"` 同时成立时解析为 2 GiB，否则 0 | 显式正数不满足前置条件时报错；与 `hybrid_swap` 互斥 |
-| 混合状态抢占恢复 | `preemption_recovery="hybrid_swap"`、`hybrid_swap_host_bytes>0`（默认关闭） | `enable_prefix_cache=False`、`enforce_eager=True`；与 prefix cache 互斥，故默认路径仍为 `recompute` |
+| GDN checkpoint 的 CPU 层 | `hybrid_state_host_bytes`，默认 `None`：Qwen3.5 且 `enforce_eager=True`、`enable_prefix_cache=True` 同时成立时解析为 2 GiB，否则 0 | 显式正数不满足前置条件时报错；按内容哈希寻址，与 `hybrid_swap` 的请求快照池互不借用 |
+| 混合状态抢占恢复 | `preemption_recovery`，默认 `"auto"`：Qwen3.5 且 `enforce_eager=True` 时解析为 `"hybrid_swap"`（`hybrid_swap_host_bytes` 默认 2 GiB），否则 `"recompute"` | 只在抢占发生时动作；与 prefix cache 正交：换出保留内容哈希、共享块照拷；换回复用仍驻留的同内容块，整段命中的 chunk 跳过 H2D，部分命中 chunk 仍搬到 staging、只 scatter 被覆盖的块；GDN state 从快照精确恢复 |
 
 ## 实测结果
 
@@ -69,7 +220,7 @@ CPU 检查点把实际预填充从 2304 降到 256 token/请求，达标吞吐�
 
 ### 表 3：混合状态抢占恢复
 
-固定 FP8 栈、`max_num_batched_tokens=4096`、GPU 显存利用率 0.85、2 GiB 换出主机预算。`no_preempt` 为不注入抢占的参照；`recompute` 抢占后释放状态、重新预填充；`hybrid_swap` 把 KV 与 GDN 状态作为同一检查点换出到主机、恢复时换回。抢占恢复停顿指从指定的解码期抢占触发到恢复后吐出下一个 token 的时间；重算量和总耗时覆盖整条 trace（预填充期和解码期各一次抢占）。所有有效样本都与同组 `no_preempt` 逐 token 一致。
+固定 FP8 栈、`max_num_batched_tokens=4096`、GPU 显存利用率 0.85、2 GiB 换出主机预算；该批次冻结时 `hybrid_swap` 尚与前缀缓存互斥，三档均关闭前缀缓存，尚未覆盖现已默认的「换回复用驻留块」路径。`no_preempt` 为不注入抢占的参照；`recompute` 抢占后释放状态、重新预填充；`hybrid_swap` 把 KV 与 GDN 状态作为同一检查点换出到主机、恢复时换回。抢占恢复停顿指从指定的解码期抢占触发到恢复后吐出下一个 token 的时间；重算量和总耗时覆盖整条 trace（预填充期和解码期各一次抢占）。所有有效样本都与同组 `no_preempt` 逐 token 一致。
 
 | 恢复策略 | 抢占恢复停顿（秒）↓ | 额外重算 token ↓ | trace 总耗时（秒）↓ |
 | --- | ---: | ---: | ---: |

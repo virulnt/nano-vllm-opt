@@ -389,7 +389,20 @@ class ModelRunner:
             self.world_size,
             enable_eviction_score,
         )
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        max_blocks_per_checkpoint = (config.max_model_len + self.block_size - 1) // self.block_size
+        swap_staging_reserve = 0
+        if config.preemption_recovery == "hybrid_swap":
+            # swap 的 GPU staging（一个 KV chunk、一份 GDN state、index 表）与前向同时常驻，
+            # 必须在推导 KV block 数之前从预算里扣掉；KV 池分完再分配等于默默超出
+            # gpu_memory_utilization。chunk 至多一个满长度 checkpoint，按上界预留。
+            swap_staging_reserve = (
+                min(config.hybrid_swap_chunk_bytes, max_blocks_per_checkpoint * block_bytes)
+                + hybrid_state_bytes(hf_config, 1, self.world_size)
+                + config.hybrid_swap_max_checkpoints * max_blocks_per_checkpoint * torch.int64.itemsize
+            )
+        config.num_kvcache_blocks = (
+            int(total * config.gpu_memory_utilization - used - peak + current) - swap_staging_reserve
+        ) // block_bytes
         assert config.num_kvcache_blocks > 0
         payload, scale_cache, score_sum = build_kv_cache(
             hf_config,
@@ -409,7 +422,6 @@ class ModelRunner:
         if config.preemption_recovery == "hybrid_swap":
             if self.hybrid_state_pool is None:
                 raise RuntimeError("hybrid_swap 需要 Qwen3.5 GDN state pool")
-            max_blocks_per_checkpoint = (config.max_model_len + self.block_size - 1) // self.block_size
             chunk_blocks = chunk_blocks_for_budget(
                 payload, scale_cache, config.hybrid_swap_chunk_bytes, max_blocks_per_checkpoint
             )
@@ -1018,10 +1030,13 @@ class ModelRunner:
             raise RuntimeError("hybrid swap manager 未初始化")
         self.hybrid_swap_manager.release_source(seq_id, generation)
 
-    def start_hybrid_restore(self, seq_id: int, generation: int, block_ids: list[int]) -> None:
+    def start_hybrid_restore(
+        self, seq_id: int, generation: int, block_ids: list[int], h2d_blocks: list[bool] | None = None
+    ) -> int:
         if self.hybrid_swap_manager is None:
             raise RuntimeError("hybrid swap manager 未初始化")
-        self.hybrid_swap_manager.start_restore(seq_id, generation, block_ids)
+        record = self.hybrid_swap_manager.start_restore(seq_id, generation, block_ids, h2d_blocks)
+        return record.restore_h2d_bytes
 
     def poll_hybrid_restore(self, seq_id: int, generation: int) -> bool:
         if self.hybrid_swap_manager is None:

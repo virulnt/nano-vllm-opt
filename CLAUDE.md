@@ -13,7 +13,7 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 不变式与测试约束，但不是 README 展示的主线。
 
 冲突时按此顺序裁决：用户当前任务 → 当前代码、测试与 `Config` → README「实测结果」
-（来自冻结批次）→ 本地 `docs/optimization-report.md` → `openwiki/` 与外部文档。历史计划
+（来自冻结批次）→ 本地 `benchmark/results/optimization-report.md` → `openwiki/` 与外部文档。历史计划
 （本地 `.superpowers/plans/`）是设计记录，不替代当前实现；报告与 README 的数字只代表其声明的
 硬件、版本与 workload，不外推为当前性能。`openwiki/` 是 OpenWiki 生成的只读资料，不手改。
 
@@ -51,7 +51,7 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 | `third_party/cutlass` | git submodule |
 
 **本地保留、不入库**：`tests/`（全部单元 / 边界 / 回归测试与 benchmark harness，`benchmark/`
-依赖它）、`docs/optimization-report.md`、`data/`、`logs/`、`.superpowers/`、`.pi/`、`AGENTS.md`。
+依赖它）、`benchmark/results/optimization-report.md`、`data/`、`logs/`、`.superpowers/`、`.pi/`、`AGENTS.md`。
 改这些文件不会出现在 `jj status` 里，但本地照常生效。
 
 ## 4. 环境与验证

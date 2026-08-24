@@ -1,3 +1,3 @@
 # 文件
 
-- [OpenAI 风格 HTTP 服务与流式协议](server.md) - 说明 myvllm.server 的启动入口、completion/chat 请求映射、SSE、参数边界和健康检查。
+- [已移除的 HTTP 服务原型](server.md) - 当前仓库没有 OpenAI 风格 HTTP 服务或流式协议的可读实现证据；此页面不记录该原型行为。
