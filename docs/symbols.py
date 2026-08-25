@@ -35,13 +35,13 @@ TABLE = {
     "C": ("conv_dim", "GDN conv 通道数 2H_kD_k+H_vD_v", "8192"),
     "w": ("conv_kernel_size", "GDN 卷积窗口宽度", "4"),
     "M / N_in / N_out": ("GEMM 行数 / input_size / output_size", "Linear 的行数 / 输入宽度 / 输出宽度", None),
+    "M / N / K": ("a.shape[0] / b.shape[0] / a.shape[1]", "GEMM 行数 / 输出宽度 / 归约维度", None),
+    "BM / BN / BK": ("cfg.bm / cfg.bn / cfg.bk", "GEMM CTA tile 的行 / 列 / K 维大小", None),
     "A_q / s_A": ("x_q / x_scale", "W8A8 量化激活 / per-token scale", None),
     "W_q / s_W": ("weight / weight_scale", "W8A8 量化权重 / per-channel scale", None),
     "K_q / V_q": ("k_cache / v_cache", "8-bit KV payload", None),
     "s_K / s_V": ("k_scales / v_scales", "KV per-token-per-head scale", None),
     "s_min": ("KV_SCALE_MIN", "KV scale 下限", "1e-6"),
-    "U": ("num_splits", "decode 沿 context 的 split 数", None),
-    "L_max": ("max_context_len", "本批最长 context", None),
     "N_SM": ("sm_count", "SM 数", None),
     "gate_out": ("attention 的 gate（q_proj 后半）", "attention 输出门", None),
     "β": ("beta", "GDN 写入步长 σ(b)", None),
@@ -59,7 +59,7 @@ TABLE = {
     "c": ("ARC 容量（capacity）", "ARC 容量", None),
 }
 
-# 图编号: (本图用到的简写, 附注行)；未列出的图（12、13）不使用简写。
+# 图编号: (本图用到的简写, 附注行)。
 FIGURES = {
     "01": (
         ["T", "d", "R", "P", "H_q", "H_kv", "D", "H_k", "H_v", "D_k", "D_v", "C", "w", "A_q / s_A", "W_q / s_W"],
@@ -94,9 +94,6 @@ FIGURES = {
             "K_q / V_q",
             "s_K / s_V",
             "s_min",
-            "U",
-            "L_max",
-            "N_SM",
             "gate_out",
             "A_q / s_A",
         ],
@@ -122,9 +119,15 @@ FIGURES = {
         ["R"],
         None,
     ),
+    "12": (["R"], None),
+    "13": (["B"], "GDN 微基准的 B 为请求 batch，24 层为独立状态池数量，不是模型级 TPOT"),
     "14": (
         ["T1 / T2", "B1 / B2", "T1_active / T2_active", "pending_T1 / T2", "p", "c", "h_i"],
         "ARC 规则在 hybrid/cache_policy.py（adapt_target_t1 / prefers_t1_victim），KV 与 GDN 状态快照共用",
+    ),
+    "15": (
+        ["M / N / K", "BM / BN / BK", "A_q / s_A", "W_q / s_W", "N_SM"],
+        "cfg.stages 为流水级数；splits 为 GEMM split-K 段数；两者由 tile / 执行计划确定，不是模型维度",
     ),
 }
 

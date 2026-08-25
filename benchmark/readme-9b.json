@@ -1,8 +1,8 @@
 {
   "batch_id": "readme-9b-5090-template",
   "models": {
-    "bf16_model": "/root/autodl-tmp/models/Qwen3.5-9B",
-    "fp8_model": "/root/autodl-tmp/models/Qwen3.5-9B-W8A8-FP8"
+    "bf16_model": "~/huggingface/Qwen3.5-9B",
+    "fp8_model": "~/huggingface/Qwen3.5-9B-W8A8-FP8"
   },
   "workload": {
     "prompt_tokens": 1024,
@@ -88,10 +88,9 @@
       }
     },
     "table1": {
+      "baseline_arm": "core_only",
       "arms": [
-        "baseline",
         "core_only",
-        "producer_only",
         "core_producer"
       ],
       "groups": 1,
@@ -236,11 +235,11 @@
   "metadata": {
     "model_name": "Qwen3.5-9B",
     "target_gpu": "GeForce RTX 5090 32GB (sm_120)",
-    "note": "9B/5090 README 主表配置：量化（容量 / TPOT / PPL）、GDN 解码、混合前缀缓存、抢占恢复。抢占恢复（table3_pressure）已由单独批次跑完；重测其余表时用不含 table3_pressure 的冻结子集，不重跑抢占恢复。",
-    "calibration_note": "RTX 5090 GPU-24511e51-f231-22ab-b28a-a52d6795b1c5。表 2 拉伸 5 倍：300 s 窗口、不截断时 no_prefix 每请求预填充 9,262 token，拉伸 3 倍需 ~1.84 万 token/s，而实测服务能力 ~1.4 万 token/s，队列涨到 465、TTFT p50 203 s、88 条超时（data/readme-9b-table2-20261003-diverged-s3）；5 倍时负载约为容量的 80%。KV 用自然容量。表 1 钉 8,192 块（C=16 下限 1,344）。",
+    "note": "9B / RTX 5090 引擎基准矩阵：量化容量、TPOT、PPL、GDN producer 融合消融、混合前缀缓存与 ServeGen 压力回放。运行前用 prepare_9b 生成本机配置；这些协议不等同于 README 各结果表的原始批次。",
+    "calibration_note": "Mooncake 到达间隔拉伸 5 倍，输入不截断；table1 固定 8,192 块 KV，其余容量按对应表的预算确定。",
     "capacity_contract": "容量表使用 auto；表 1 三档并发共用钉值 8192 块；表 2 各臂取自然 KV 容量，快照池与 staging 的显存成本计入比较；抢占恢复表各臂自然容量。",
-    "checkpoint_budget_note": "README 前缀缓存表：Mooncake Tool&Agent 前 120 s（预热 24 s）、拉伸 5 倍、不截断、最大并发 128、自然 KV；GPU 快照池 8 槽（0.11 GiB）与 73 槽（1 GiB，Config 默认）两档，各对比仅 GPU 与 GPU + 32 GiB CPU 层，换出预算 8 GiB。已跑批次：data/readme-9b-l2-proof-20261003（8 槽）、data/readme-9b-l2-slots73-20261003（73 槽）、data/readme-9b-noprefix-w120-20261003（无前缀缓存，只在 slots73 场景跑一次）。README 表中 4 GiB（295 槽）两行来自 300 s 窗口的另一组负载，冻结配置见 data/readme-9b-table2-20261003/pilot-config.json，明细在 docs/benchmark-details.md 第 0 节。",
-    "ppl_note": "完整 WikiText-2 test；两臂 arm_set=production，显式 enforce_eager=true。只覆盖 teacher-forced cache-aware PPL，不代表 decode 路径或 8-bit 前缀快照质量。",
+    "checkpoint_budget_note": "Mooncake Tool&Agent 前 120 s，预热 24 s，拉伸 5 倍，最大并发 128，自然 KV 容量。GPU 快照池 8 槽与 73 槽，各对比仅 GPU 和 GPU + 32 GiB CPU 层；swap host 预算 8 GiB。",
+    "ppl_note": "完整 WikiText-2 test；三种路径均使用 arm_set=production，显式 enforce_eager=true。只覆盖 teacher-forced cache-aware PPL，不代表 decode 路径或 FP8 前缀快照质量。",
     "slo_note": "SLO 阈值仅为诊断参考，不是 9B 部署承诺，不用于挑选工作点。",
     "torch_compile_disable": "0",
     "tensor_parallel_size": 1,

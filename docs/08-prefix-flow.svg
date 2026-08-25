@@ -56,7 +56,7 @@
 <text x="820.00" y="606.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">copy stream：H2D → staging → active slot；可选 GPU 回填</text>
 <rect x="620.00" y="656.00" width="400.00" height="64.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
 <text x="820.00" y="685.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">compute stream wait_event</text>
-<text x="820.00" y="702.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">CPU 不等 DMA；恢复与本步前向由 CUDA event 排序</text>
+<text x="820.00" y="702.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">恢复与本步前向由 CUDA Event 排序；资源不足见上方</text>
 <polyline points="820.00,626.00 820.00,652.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round"/>
 <polyline points="816.00,643.00 820.00,652.00 824.00,643.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="960.00,370.00 1380.00,370.00 1380.00,420.00" fill="none" stroke="#69798b" stroke-width="1.5" stroke-linejoin="round"/>
@@ -78,8 +78,8 @@
 <text x="680.00" y="899.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">gdn.reserve：为本步写入点预留 GPU 槽</text>
 <text x="680.00" y="916.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">schedule 末尾、晚于全部 allocate；按「KV 分叉点 &gt; prompt 尾部 &gt; decode 边界 &gt; 间隔点」排队</text>
 <rect x="330.00" y="970.00" width="700.00" height="64.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
-<text x="680.00" y="999.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">前向：只 prefill 后缀 [τ*, prompt)（9B 默认 FP8 活动态，状态同格式恢复）</text>
-<text x="680.00" y="1016.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">in_kernel：FLA 分块算子在 64 token 块起点顺路导出快照</text>
+<text x="680.00" y="999.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">前向：只计算后缀 [τ*, prompt)，默认 FP8 活动态</text>
+<text x="680.00" y="1016.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">FlashInfer 分块导出 → CUDA 布局转换与快照量化</text>
 <rect x="330.00" y="1070.00" width="700.00" height="64.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="680.00" y="1099.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">postprocess：hash_blocks → settle</text>
 <text x="680.00" y="1116.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">canonical hash 与 preview 一致才发布；之后才推进 num_cached_tokens</text>
@@ -111,7 +111,7 @@
 <text x="1118.00" y="1088.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">细节去哪看</text>
 <text x="1118.00" y="1115.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">τ_KV 与 τ* 怎么对齐：图 09</text>
 <text x="1118.00" y="1139.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">两级快照的状态机与数据流：图 10</text>
-<text x="1118.00" y="1163.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">实测结果：图 13</text>
+<text x="1118.00" y="1163.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">基准与统计口径：图 13</text>
 <polyline points="48.00,1310.00 1592.00,1310.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1331.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="67.00" y="1340.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>

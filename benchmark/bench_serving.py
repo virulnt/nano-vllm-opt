@@ -142,7 +142,7 @@ def _rollout_plan(cfg: Mapping[str, Any]):
 
     缺省全部在 t=0 提交；给出 `rollout_group_interarrival_s` 时每题的 rollout 作为一组同刻提交，
     组间按 cell seed 错开（与编排侧算测量窗口用同一个 `group_arrivals`）。
-    本地 workload helper 延迟导入，不让可选数据准备依赖影响其它 serving 路径。
+    负载构造模块按需导入，数据准备依赖不进入其它 serving 路径。
     未知阶段、数据指纹或冻结长度不匹配时显式拒绝。
     """
     stage = cfg["rollout_stage"]
@@ -184,7 +184,8 @@ def _rollout_plan(cfg: Mapping[str, Any]):
         for index, (_prompt_index, token_ids) in enumerate(expanded)
     ]
     stats = {"algorithm": workload["algorithm"], "stage": stage,
-             "sequences": len(planned), "prompts": len(workload["prompts"])}
+             "sequences": len(planned), "prompts": len(workload["prompts"]),
+             "rollouts_per_prompt": per_group}
     if interarrival is not None:
         stats.update(group_interarrival_s=float(interarrival), group_arrivals_s=arrivals)
     return planned, stats

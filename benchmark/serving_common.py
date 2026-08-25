@@ -492,11 +492,9 @@ def _clear_prefix_cache_metadata(engine) -> None:
 def warmup_shapes(engine, sampling_params_factory, prompt_len: int, max_batch: int = 1) -> None:
     """按本格实际会出现的 M（每步参与计算的 token 行数）逐个预热。
 
-    以 M 为 autotune key 的 Triton kernel（FLA 的 GDN 分块 kernel、Triton backend 的
-    GEMM 与激活量化）每遇到一个没见过的 M 就做一次配置扫描：M 在预填充是本步的 token
-    数、在解码是本步的序列数。扫描整个落在某一个请求的时间窗口里，能把该格的延迟抬高
-    一个数量级，测到的是调优而不是推理。序列陆续结束会让解码的 M 从 batch 一路递减到
-    1，故 1..max_batch 每个都要预热。
+    将懒编译、首次初始化和形状相关路径移出计时窗口，避免把首次调用成本算成稳态推理。
+    M 在预填充是本步 token 数，在解码是序列数；序列陆续结束会让解码 M 从 batch
+    递减到 1，因此逐个覆盖 1..max_batch。
     """
     # 预填充侧：用与真实 prompt 等长的一条，覆盖 M = prompt_len；
     # max_tokens=2 顺带覆盖解码 M=1。

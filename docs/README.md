@@ -2,26 +2,27 @@
 
 这组图说明 Qwen3.5 的三条执行路径：量化解码、混合前缀缓存、抢占恢复。维度以 Qwen3.5-9B 为例，主配置为 FP8 W8A8 + FP8 KV、FP8 GDN 状态。性能结果见 [README](../README.md#性能)，实验条件见[实测明细](benchmark-details.md)。
 
-第一次读可以先看图 01，再按兴趣看图 03、08、11。后面的图展开对应实现；图 14 是可选的 ARC 缓存策略。MTP 不在图中，见[补充说明](#保留能力mtp-投机解码)。
+第一次读可以先看图 01，再看图 03、11；CuTe FP8 GEMM 细节见图 15。图 13 说明 benchmark 证据链，图 14 是可选的 ARC 缓存策略。MTP 不在图中，见[补充说明](#保留能力mtp-投机解码)。
 
 ![系统总览](01-overview.svg)
 
 | 图 | 内容 | 文件 |
 | --- | --- | --- |
 | 01 | 系统总览：调度、模型计算与状态存储 | [编辑](01-overview.excalidraw) · [SVG](01-overview.svg) |
-| 02 | 一步推理：连续批处理、分组与执行顺序 | [编辑](02-engine-step.excalidraw) · [SVG](02-engine-step.svg) |
+| 02 | 一步推理：调度、packed metadata 与 graph 边界 | [编辑](02-engine-step.excalidraw) · [SVG](02-engine-step.svg) |
 | 03 | 解码流程：GDN、注意力和 MLP | [编辑](03-decode-flow.excalidraw) · [SVG](03-decode-flow.svg) |
-| 04 | GDN 层：投影、卷积、递归与输出 | [编辑](04-gdn-layer.excalidraw) · [SVG](04-gdn-layer.svg) |
-| 05 | GDN 解码 kernel：状态更新、融合与线程分工 | [编辑](05-gdn-decode-kernel.excalidraw) · [SVG](05-gdn-decode-kernel.svg) |
-| 06 | 注意力：FP8 分页 KV、读取路径与 split-K（自研 decode 已删除，图为历史） | [编辑](06-attention-fp8-kv.excalidraw) · [SVG](06-attention-fp8-kv.svg) |
-| 07 | W8A8：激活量化融合与 GEMM | [编辑](07-w8a8-fusion.excalidraw) · [SVG](07-w8a8-fusion.svg) |
-| 08 | 前缀复用：匹配、恢复与后缀计算 | [编辑](08-prefix-flow.excalidraw) · [SVG](08-prefix-flow.svg) |
+| 04 | GDN 层：CUDA decode 与 FlashInfer prefill | [编辑](04-gdn-layer.excalidraw) · [SVG](04-gdn-layer.svg) |
+| 05 | GDN decode kernel：状态更新、融合与同步 | [编辑](05-gdn-decode-kernel.excalidraw) · [SVG](05-gdn-decode-kernel.svg) |
+| 06 | Attention：FlashInfer plan/run 与 FP8 KV 页 | [编辑](06-attention-fp8-kv.excalidraw) · [SVG](06-attention-fp8-kv.svg) |
+| 07 | FP8 W8A8：五个 producer 融合点与 CuTe GEMM | [编辑](07-w8a8-fusion.excalidraw) · [SVG](07-w8a8-fusion.svg) |
+| 08 | 前缀复用：匹配、恢复、FlashInfer 状态导出 | [编辑](08-prefix-flow.excalidraw) · [SVG](08-prefix-flow.svg) |
 | 09 | 可复用边界：KV 与 GDN 状态对齐 | [编辑](09-prefix-boundary.excalidraw) · [SVG](09-prefix-boundary.svg) |
 | 10 | 状态快照：GPU / CPU 两级缓存 | [编辑](10-checkpoint-lifecycle.excalidraw) · [SVG](10-checkpoint-lifecycle.svg) |
 | 11 | 抢占恢复：调度判断与传输顺序 | [编辑](11-preemption-flow.excalidraw) · [SVG](11-preemption-flow.svg) |
 | 12 | 换出换回：状态机、资源归属与水位 | [编辑](12-swap-state-machine.excalidraw) · [SVG](12-swap-state-machine.svg) |
-| 13 | 三条路径的实测结果 | [编辑](13-results.excalidraw) · [SVG](13-results.svg) |
+| 13 | 性能证据：benchmark 指标、配对与重测边界 | [编辑](13-results.excalidraw) · [SVG](13-results.svg) |
 | 14 | 附录：ARC 缓存替换策略 | [编辑](14-arc-appendix.excalidraw) · [SVG](14-arc-appendix.svg) |
+| 15 | CuTe FP8 GEMM：分档、TMA 流水、split-K 与 epilogue | [编辑](15-fp8-gemm.excalidraw) · [SVG](15-fp8-gemm.svg) |
 
 ## 读图约定
 
@@ -29,7 +30,7 @@
 - 实线箭头表示数据依赖或状态变化，虚线箭头表示条件、恢复或反馈；灰色无箭头虚线连接局部放大图。
 - 方格只示意布局，格数不代表元素数。`block_table`、slot 等取值是示例，不是固定配置。
 - 文档把 GDN checkpoint 称为“状态快照”，代码仍使用 `GDNCheckpointManager` 等名称。
-- 图 01 的容量曲线是按张量形状计算的；图 06 B 栏和图 13 是实测。不同实验的显存预算、负载和批次不能混用。
+- 图 01 的容量曲线按张量形状计算，不是延迟测量；性能数据以[实测明细](benchmark-details.md)为准。
 
 ## 维度与记号
 
@@ -58,13 +59,13 @@
 | `C` | GDN conv 通道数 2H_kD_k+H_vD_v | `conv_dim` | 8192 |
 | `w` | GDN 卷积窗口宽度 | `conv_kernel_size` | 4 |
 | `M / N_in / N_out` | Linear 的行数 / 输入宽度 / 输出宽度 | `GEMM 行数 / input_size / output_size` | — |
+| `M / N / K` | GEMM 行数 / 输出宽度 / 归约维度 | `a.shape[0] / b.shape[0] / a.shape[1]` | — |
+| `BM / BN / BK` | GEMM CTA tile 的行 / 列 / K 维大小 | `cfg.bm / cfg.bn / cfg.bk` | — |
 | `A_q / s_A` | W8A8 量化激活 / per-token scale | `x_q / x_scale` | — |
 | `W_q / s_W` | W8A8 量化权重 / per-channel scale | `weight / weight_scale` | — |
 | `K_q / V_q` | 8-bit KV payload | `k_cache / v_cache` | — |
 | `s_K / s_V` | KV per-token-per-head scale | `k_scales / v_scales` | — |
 | `s_min` | KV scale 下限 | `KV_SCALE_MIN` | 1e-6 |
-| `U` | decode 沿 context 的 split 数 | `num_splits` | — |
-| `L_max` | 本批最长 context | `max_context_len` | — |
 | `N_SM` | SM 数 | `sm_count` | — |
 | `gate_out` | attention 输出门 | `attention 的 gate（q_proj 后半）` | — |
 | `β` | GDN 写入步长 σ(b) | `beta` | — |
@@ -83,9 +84,9 @@
 
 三个容易混淆的名字：`S_t` 是 GDN 递归状态，`S_blk` 是 KV 页长；GDN 衰减门写作 `g`，注意力输出门写作 `gate_out`；MLP 的 gate / up 则是 `gate_up_proj` 输出的前后两半。
 
-## 各图补充说明
+## 执行路径说明
 
-源码路径相对仓库根目录。这里只补充图中需要说明的条件和取舍。
+源码路径相对仓库根目录。以下说明执行条件、状态布局与取舍。
 
 ### 背景
 
@@ -97,7 +98,7 @@ GDN 的状态大小与序列长度无关，注意力 KV 则随长度增长。W8A
 
 CUDA graph 默认开启。非投机模式只对纯 decode 批回放，GDN 要求 batch 大小与已捕获的 bucket 完全相同，不能补空行。
 
-#### 02 一步是怎么跑的
+#### 一步是怎么跑的
 
 `Scheduler.schedule` 先检查传输完成情况、尝试启动一条 FIFO 换回、按水位提前换出，再安排 decode 和 prefill，最后预留快照槽。
 
@@ -115,19 +116,17 @@ CUDA graph 默认开启。非投机模式只对纯 decode 批回放，GDN 要求
 
 A 栏是一步推理，B 栏是一层 decoder 的 GDN、注意力和 MLP。橙框标出激活量化融合位置。
 
-在 RTX 5090、CUDA W8A8 量化配置下，GDN 的卷积、递归、门控归一化和量化输出属于同一个 CUDA kernel，不是图中每个框各启动一次 kernel。其他配置见图 05。
+在 RTX 5090、CUDA W8A8 量化配置下，GDN 的卷积、递归、门控归一化和量化输出属于同一个 CUDA kernel，不是图中每个框各启动一次 kernel。其他配置见图 05 与下文 GDN 解码 kernel。
 
-#### 04 GDN 层
+#### GDN 层
 
 CUDA 单 token core 用于已有状态的纯 decode 批，没有其他 decode 实现，不支持的配置在 preflight 直接报错。prefill、分块 prefill 和混批的分块递归只走 FlashInfer `chunk_gated_delta_rule`（`gdn_prefill_core_backend="flashinfer"`），状态按行直接读写活动池与检查点池，8-bit 编解码与 `[V,K]` 转置由 `checkpoint_quant.cu` 的 gather / scatter kernel 完成；卷积默认自研 CUDA 变长 kernel（`gdn_prefill_conv_backend="cuda"`，`torch` 为逐位一致的参考路径）。
 
-FLA 已于 2026-11 移除。移除前在 RTX 4070 SUPER（sm_89）、量化 Qwen3.5-4B 上的对照：引擎 TTFT 在 L=512 / 2048 / 8192、前缀缓存开关两档共 6 组全部更快（4.3–5.0%）；分块递归全链路微基准 36 格中 32 格不慢，未过的 4 格都在 B=1 / L=512（慢 2–10%，瓶颈在 FlashInfer core 本体）；逐位置 KL 与 1-ulp 扰动噪声同量级（1.0–1.1 倍）。门槛按冒烟结果调整，详见 `data/gdn-prefill-kl-gate/frozen-compact-final/` 与 `data/gdn-prefill-ttft/p2-final/`。
-
 sm_90 及以上的单 token core 融合卷积；更早架构先运行独立 `causal_conv_update_packed`。MTP 逐位置验证也使用独立卷积。
 
-#### 05 GDN 解码 kernel
+#### GDN 解码 kernel
 
-CUDA core 直接按 slot 读写状态池（历史 FLA 基线需先收集本批状态、算完再写回）。投影与 core 是两段，不能把投影优化计入 core 的收益。
+CUDA core 直接按 slot 读写状态池，不需要逐层收集和回填本批状态。投影与 core 是两段，不能把投影优化计入 core 的收益。
 
 - `in_proj_qkvz` 和 `in_proj_ba` 共用一份量化激活，分别输出 `[q|k|v|z]` 和 `[b|a]`。W8A8 下是两个 GEMM；浮点投影按 `segmented` 执行。
 - 递归状态默认 FP8，可选 FP32。FP8 路径每步反量化、更新，再沿 K 维按列量化，保存 FP32 scale。
@@ -149,17 +148,17 @@ CUDA core 直接按 slot 读写状态池（历史 FLA 基线需先收集本批�
 
 输出保留原有舍入顺序：`readout -> BF16 -> RMSNorm -> BF16 -> 乘 norm 权重 -> BF16 -> 乘 SiLU(z) -> BF16`。`SiLU(z)` 自身保持 FP32。融合量化另有跨 CTA 的内存同步和计数；融合卷积另有 cluster 同步，不能把上述三处 barrier 当作全部同步。
 
-入口见 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core`；线程分工见 `operators/recurrent/gdn/cuda/gdn_decode_core.cu`。CUDA core 与 FLA 不保证逐位一致；[历史微基准](benchmark-details.md#为什么快算子层与寄存器历史-microbench未随本批次重跑)也不能代表当前版本的 kernel 耗时。
+入口见 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core`；线程分工见 `operators/recurrent/gdn/cuda/gdn_decode_core.cu`。递归 core 对照的测量口径见[实测明细](benchmark-details.md#gdn-decode-core-与-flashinfer)，不与模型级 TPOT 混用。
 
-#### 06 注意力与 FP8 分页 KV
+#### 注意力与 FP8 分页 KV
 
 新鲜 prefill 直接用本轮算出的原精度 K/V；decode、前缀命中和分块 prefill 需要读取缓存页。
 
-attention 全部由 FlashInfer（fa2）执行，flash-attn 与自研 FP8 分页 decode（含 split-K）均已删除；图 06 画的 split-K 读取路径是删除前的实现，仅作历史参考。新鲜 prefill 读本轮原精度 K/V；decode、前缀命中与分块 prefill 直接读 FP8 页及其 per-(token, head) FP32 scale，不先反量化成临时页。每步在 host 上规划一次，所有层共享规划结果；decode 的页索引由 persistent device 页表在 GPU 上展开。KV 写入仍是自研 CUDA kernel。
+attention 全部由 FlashInfer（fa2）执行。新鲜 prefill 读本轮原精度 K/V；decode、前缀命中与分块 prefill 直接读 FP8 页及其 per-(token, head) FP32 scale，不先反量化成临时页。每步在 host 上规划一次，所有层共享规划结果；decode 的页索引由 persistent device 页表在 GPU 上展开。KV 写入仍是自研 CUDA kernel。
 
 原精度 KV 与 FP8 KV 都只配 `flashinfer`，页长只要求是 ≥16 的 2 次幂。MTP 验证步同样经 FlashInfer 规划，验证 graph 每个 batch 一份 graph 模式规划、replay 前重新规划，因此与 eager 的 attention 舍入可差 1 个 BF16 ulp。`main.py` 默认选择 FP8 KV。
 
-#### 07 W8A8 与生产者融合
+#### W8A8 与生产者融合
 
 “生产者融合”指上游算子直接生成量化激活，省去独立的量化 kernel 和中间 BF16 激活读写。五个配置键是 `rmsnorm_qkv`、`gdn_norm_out_proj`、`o_proj`、`rmsnorm_gate_up`、`silu_mul_down`。
 
@@ -167,9 +166,21 @@ CUDA core 已包含 decode 的门控归一化，因此 `gdn_norm_out_proj` 的�
 
 权重、激活与 KV 的 8-bit 量化只有 FP8（E4M3，qmax 448）一种格式，所有量化与融合算子都只有 CUDA 实现。GDN 投影是否量化由 compressed-tensors 产物的 `ignore` 列表决定，`lm_head` 不量化。
 
+#### 15 CuTe FP8 GEMM
+
+![CuTe FP8 GEMM：分档、TMA 流水与 split-K](15-fp8-gemm.svg)
+
+`operators/gemm/fp8/cute/kernel.py` 先按 M/N/K 与设备选择 tile，确定 split-K 计划，再复用已编译 kernel。图中展开 RTX 5090 的 sm_120 路径，不表示其它设备也使用同一流水。
+
+- producer warp 通过 TMA 填充共享内存环；MMA warps 等 full 后用 `ldmatrix` 取数并做 FP32 累加。`consumer_release` 晚于最后一次读取，避免 stage 被提前覆盖。
+- split-K 部分和先写 FP32 workspace，最后到达的 CTA 按固定 split 顺序求和并复位计数器，再融合 per-token / per-channel scale。
+- epilogue 转换为 BF16 / FP16，经 `stmatrix` 写入 shared、完成代理可见性同步后由 warp 0 发出 TMA store。首次编译与计数器分配必须在 capture 外 warmup。
+
+这些是执行机制，不是性能承诺；对应微基准为 `benchmark.gemm_tensorwise_bench`。
+
 ### 主线 2 · 混合前缀缓存
 
-#### 08 混合前缀流程
+#### 混合前缀流程
 
 KV 命中不等于能直接继续计算：GDN 还需要同一位置的递归状态。流程是先匹配 KV 链式哈希，再退到最深可用快照，从 GPU 或 CPU 恢复后只计算剩余后缀。没有匹配快照就从头计算。
 
@@ -219,17 +230,11 @@ host 页和 GPU 中转缓冲按块主序排列，GPU 侧 gather / scatter 负责
 
 host 空间不足时，`hybrid_swap_overflow='recompute'` 默认退回重算；设为 `reject` 则报错。
 
-### 结果与附录
+### 基准与可选策略
 
-#### 13 三条主线实测结果
+#### 13 性能证据与复现口径
 
-同一指标的条形共用刻度，灰色为基线。三组结果来自不同负载，不能相加：
-
-- 量化容量与 GDN TPOT 使用不同的显存预算。GDN 复测与旧批次接近，不能据此宣称又有新提升。
-- 前缀缓存比较 8 槽 GPU 与 8 槽 GPU + 32 GiB CPU，使用 Mooncake 前 120 s；8 槽用于观察小缓存下的 CPU 补偿效果，不是默认配置。
-- 抢占恢复使用 ServeGen 参数合成的 0.65 档洪峰，GDN 活动态为 INT8、swap host 池为 8 GiB。水位开关两组来自不同批次，权重产物和诊断开关也不同，不能把差值视作稳定收益。约 0.58 s 的最大停顿 p95 包含公共长步及 GC，不是纯恢复耗时。
-
-数据与条件见[实测明细](benchmark-details.md)。[有限批次 rollout 回放](../README.md#抢占恢复)未并入图 13。
+图 13 区分 GEMM 算子、GDN 递归 core 和两类请求级 benchmark。`benchmark.resume render` 仅读取完整落盘结果，不加载模型、不重新测量 GPU。图中不预填当前性能值；记录批次的数字见[实测明细](benchmark-details.md)，当前版本的性能需由 RTX 5090 新批次确认。
 
 #### 14 附录：ARC 替换策略
 
@@ -257,8 +262,8 @@ B1 命中增大 T1 目标容量 `p`，B2 命中减小它。在用块计入容量
 
 ```bash
 python docs/symbols.py --check
-python docs/export_svg.py          # 全部图
-python docs/export_svg.py 05 13    # 指定图
+python docs/export_svg.py                         # 全部图
+python docs/export_svg.py 02 04 05 06 07 08 12 13 15  # 指定编号
 ```
 
 需要 PNG 时加 `--png`，依赖 `rsvg-convert` 和 Noto Sans CJK SC 字体。记号先改 `symbols.py`，再更新图中页脚。公式源代码在图片元素的 `customData.latex`，修改后需用 `latex + dvisvgm` 重新生成并替换内嵌图片。

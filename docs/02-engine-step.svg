@@ -1,267 +1,85 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1800" height="1866" viewBox="0 0 1800 1866">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1560" height="1269" viewBox="0 0 1560 1269">
 <title>02-engine-step</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 02  ·  背景 · 9B / RTX 5090</text>
-<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">一步是怎么跑的：从变长请求到一次前向</text>
-<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">连续批处理  /  decode 优先，只有本步首个 prefill 可按预算分块  /  packed metadata  /  一次前向内按 group 选 kernel  /  engine step 的固定顺序</text>
-<polyline points="48.00,143.00 1752.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<rect x="48.00" y="170.00" width="860.00" height="560.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">A  /  连续批处理  ·  示例：max_num_batched_tokens = 6（示意值，默认 16384）</text>
-<text x="340.00" y="226.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="middle">step n-1</text>
-<text x="560.00" y="226.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="middle">step n</text>
-<text x="742.00" y="226.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="middle">step n+1</text>
-<text x="70.00" y="285.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">C  decode</text>
-<text x="70.00" y="365.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">A  prompt 8</text>
-<text x="70.00" y="445.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">B  prompt 2</text>
-<text x="70.00" y="302.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">step n 前已缓存 20</text>
-<rect x="250.00" y="262.00" width="44.00" height="34.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="272.00" y="284.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">c₀</text>
-<rect x="250.00" y="342.00" width="30.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="265.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₀</text>
-<rect x="284.00" y="342.00" width="30.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="299.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₁</text>
-<rect x="318.00" y="342.00" width="30.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="333.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₂</text>
-<rect x="352.00" y="342.00" width="30.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="367.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₃</text>
-<rect x="386.00" y="342.00" width="30.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="401.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₄</text>
-<text x="250.00" y="441.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">等待</text>
-<text x="250.00" y="396.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="start">首个 prefill 分块：5 &lt; 8</text>
-<rect x="458.00" y="250.00" width="208.00" height="222.00" rx="10" fill="none" stroke="#b77836" stroke-width="1.4" stroke-dasharray="6 5"/>
-<rect x="470.00" y="262.00" width="44.00" height="34.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="492.00" y="284.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">c₁</text>
-<rect x="470.00" y="342.00" width="36.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="488.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₅</text>
-<rect x="510.00" y="342.00" width="36.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="528.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₆</text>
-<rect x="550.00" y="342.00" width="36.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="568.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₇</text>
-<rect x="470.00" y="422.00" width="36.00" height="34.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="488.00" y="444.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">b₀</text>
-<rect x="510.00" y="422.00" width="36.00" height="34.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="528.00" y="444.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">b₁</text>
-<text x="562.00" y="492.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">本例 packed batch（B 栏）</text>
-<rect x="720.00" y="262.00" width="44.00" height="34.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="742.00" y="284.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">c₂</text>
-<rect x="720.00" y="342.00" width="44.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="742.00" y="364.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₈</text>
-<rect x="720.00" y="422.00" width="44.00" height="34.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="742.00" y="444.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">b₂</text>
-<text x="742.00" y="492.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">纯 decode B=3</text>
-<text x="742.00" y="510.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">→ CUDA graph</text>
-<text x="70.00" y="553.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">① decode 优先：running 里的每条序列本步先拿 1 个 token。</text>
-<text x="70.00" y="581.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    can_append 不足 → KV 回收 → 在途 swap-out 够就让一步 → 否则抢占队尾（水位开时提前一步换出）。</text>
-<text x="70.00" y="609.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">② 剩余预算排 waiting：只有本步第一个 prefill 能按预算分块；它没算完就停止准入（停在 prompt 尾部的除外），</text>
-<text x="70.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    step n−1 里 B 因此不进批。后续 prefill 必须整段放下，避免碎片。</text>
-<text x="70.00" y="665.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">③ step n：A 剩 3 个完成 → 转入 running 队尾；B 是 fresh，2 个整段放下。</text>
-<text x="70.00" y="693.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">④ step n+1：三条都只有 1 个 query → is_prefill=False，B=3 命中 exact graph bucket。</text>
-<rect x="938.00" y="170.00" width="814.00" height="560.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
-<text x="956.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">B  /  step n 的 packed metadata（prepare_prefill，顺序 = 调度顺序）</text>
-<text x="960.00" y="244.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">input_ids</text>
-<rect x="1110.00" y="222.00" width="48.00" height="34.00" rx="6" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1134.00" y="244.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">c₁</text>
-<rect x="1164.00" y="222.00" width="48.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="1188.00" y="244.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₅</text>
-<rect x="1218.00" y="222.00" width="48.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="1242.00" y="244.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₆</text>
-<rect x="1272.00" y="222.00" width="48.00" height="34.00" rx="6" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="1296.00" y="244.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="middle">a₇</text>
-<rect x="1326.00" y="222.00" width="48.00" height="34.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="1350.00" y="244.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">b₀</text>
-<rect x="1380.00" y="222.00" width="48.00" height="34.00" rx="6" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="1404.00" y="244.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">b₁</text>
-<text x="1450.00" y="243.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">[T=6] int64</text>
-<polyline points="1110.00,261.00 1110.00,268.00 1158.00,268.00 1158.00,261.00" fill="none" stroke="#287e78" stroke-width="1.1" stroke-linejoin="round"/>
-<text x="1134.00" y="284.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">C</text>
-<polyline points="1164.00,261.00 1164.00,268.00 1320.00,268.00 1320.00,261.00" fill="none" stroke="#4566a9" stroke-width="1.1" stroke-linejoin="round"/>
-<text x="1242.00" y="284.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="middle">A</text>
-<polyline points="1326.00,261.00 1326.00,268.00 1428.00,268.00 1428.00,261.00" fill="none" stroke="#8062aa" stroke-width="1.1" stroke-linejoin="round"/>
-<text x="1377.00" y="284.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="middle">B</text>
-<text x="960.00" y="328.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">positions</text>
-<text x="1110.00" y="328.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">[ 20,  5, 6, 7,  0, 1 ]</text>
-<text x="1450.00" y="328.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">真实 token 序号 → RoPE</text>
-<text x="960.00" y="362.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">cu_seqlens_q</text>
-<text x="1110.00" y="362.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">[ 0, 1, 4, 6 ]</text>
-<text x="1450.00" y="362.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">[B+1] int32，每段 query 边界</text>
-<text x="960.00" y="396.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">cu_seqlens_k</text>
-<text x="1110.00" y="396.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">[ 0, 21, 29, 31 ]</text>
-<text x="1450.00" y="396.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">可见 KV 长度 = cached + 本轮</text>
-<text x="960.00" y="430.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">slot_mapping</text>
-<text x="1110.00" y="430.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">[ 196,  53, 54, 55,  144, 145 ]</text>
-<text x="1450.00" y="430.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">page·16 + offset，K/V 写到哪</text>
-<text x="960.00" y="464.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">block_tables</text>
-<text x="1110.00" y="464.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">C:[7,12]  A:[3]  B:[9]</text>
-<text x="1450.00" y="464.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">有 cached 行时才上传，-1 补齐</text>
-<text x="960.00" y="498.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">state_slots</text>
-<text x="1110.00" y="498.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">[ 2, 0, 5 ]</text>
-<text x="1450.00" y="498.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">[B] int64，GDN active pool 行号</text>
-<text x="960.00" y="532.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">query_lengths</text>
-<text x="1110.00" y="532.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">( 1, 3, 2 )</text>
-<text x="1450.00" y="532.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">GDN conv 按段切分</text>
-<polyline points="958.00,558.00 1734.00,558.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="960.00" y="582.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">prefill_groups：按 (fresh, cached∧q_i=1) 的连续 run 切 attention metadata</text>
-<text x="960.00" y="611.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">run0  C</text>
-<text x="1060.00" y="611.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">cached, q_i=1</text>
-<text x="1180.00" y="611.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">decode kernel，context_lens=[21]</text>
-<text x="960.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="start">run1  A</text>
-<text x="1060.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">cached, q_i=3</text>
-<text x="1180.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="start">flash-attn prefill（FP8 页先反量化；auto 条件满足时）</text>
-<text x="960.00" y="663.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">run2  B</text>
-<text x="1060.00" y="663.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">fresh</text>
-<text x="1180.00" y="663.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">varlen flash，读本轮原精度 K/V</text>
-<rect x="48.00" y="760.00" width="1704.00" height="400.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="791.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">C  /  执行：一次模型前向，内部按层、按 group 分派</text>
-<rect x="70.00" y="850.00" width="90.00" height="80.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<polyline points="70.00,863.33 160.00,863.33" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="70.00,876.67 160.00,876.67" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="70.00,890.00 160.00,890.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="70.00,903.33 160.00,903.33" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="70.00,916.67 160.00,916.67" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="88.00,850.00 88.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="106.00,850.00 106.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="124.00,850.00 124.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="142.00,850.00 142.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<text x="115.00" y="952.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">Embedding</text>
-<text x="115.00" y="970.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[6, 4096]</text>
-<rect x="210.00" y="840.00" width="300.00" height="100.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="360.00" y="885.69" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#8062aa" text-anchor="middle">32 层 hybrid decoder</text>
-<text x="360.00" y="909.23" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">24 × GDN + 8 × Gated GQA</text>
-<polyline points="162.00,890.00 206.00,890.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="197.00,894.00 206.00,890.00 197.00,886.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="210.00" y="970.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">GDN：is_prefill=True → FLA chunk / causal_conv1d，</text>
-<text x="210.00" y="988.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">C 这条 decode 行也走这条路径（CUDA core 只用于纯 decode）</text>
-<text x="210.00" y="1012.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">Attention：store 先全批写 6 行 K/V，再按 run0/1/2 分别调用 kernel</text>
-<text x="210.00" y="1036.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">GDN state：C 用自己的 slot 2；A 用 slot 0 续算；B 新 slot 5（命中快照时先整片载入）</text>
-<rect x="580.00" y="840.00" width="250.00" height="100.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="705.00" y="876.35" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">选 logits 行</text>
-<text x="705.00" y="899.57" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">prefill：cu_seqlens_q[1:]−1</text>
-<text x="705.00" y="917.51" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">= [0, 3, 5]</text>
-<polyline points="512.00,890.00 576.00,890.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="567.00,894.00 576.00,890.00 567.00,886.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="880.00" y="850.00" width="90.00" height="80.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<polyline points="880.00,876.67 970.00,876.67" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="880.00,903.33 970.00,903.33" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="895.00,850.00 895.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="910.00,850.00 910.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="925.00,850.00 925.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="940.00,850.00 940.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="955.00,850.00 955.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
-<polyline points="832.00,890.00 876.00,890.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="867.00,894.00 876.00,890.00 867.00,886.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="925.00" y="952.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">LM head</text>
-<text x="925.00" y="970.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[3, 248320]</text>
-<rect x="1020.00" y="840.00" width="200.00" height="100.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="1120.00" y="878.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#4566a9" text-anchor="middle">Sampler</text>
-<text x="1120.00" y="900.58" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">greedy 或 temperature + filter</text>
-<text x="1120.00" y="917.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">每序列 1 个 token</text>
-<polyline points="972.00,890.00 1016.00,890.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="1007.00,894.00 1016.00,890.00 1007.00,886.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="1290.00" y="840.00" width="430.00" height="100.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1505.00" y="876.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#287e78" text-anchor="middle">postprocess（CPU）</text>
-<text x="1505.00" y="900.26" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">hash_blocks → settle 快照 →</text>
-<text x="1505.00" y="918.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">num_cached_tokens += q_i → append / finish</text>
-<polyline points="1222.00,890.00 1286.00,890.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="1277.00,894.00 1286.00,890.00 1277.00,886.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1290.00" y="970.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">C：append 新 token。A：5+3=8 等于 prompt 长度，</text>
-<text x="1290.00" y="987.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">采样结果成为第一个输出 token；B 同理。</text>
-<text x="1290.00" y="1006.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">若 prefill 本步还没算完，这一行不算 logits，也不采样。</text>
-<text x="1290.00" y="1030.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">FINISHED（EOS / max_tokens）：立刻 deallocate KV，释放快照 pin</text>
-<text x="1289.45" y="1048.45" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">与未发布的预留（已发布的留作复用），worker 释放 active slot。</text>
-<text x="70.00" y="1086.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">为什么混批不用 CUDA graph</text>
-<text x="70.00" y="1111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">prefill / 混批的 T、cu_seqlens、group 划分每步都变 → eager（MTP 纯验证批另有 graph）。纯 decode 写入 persistent metadata 缓冲后 replay；hybrid 模型的 graph bucket = 1..32 全部 + 48, 64, …, max_num_seqs，</text>
-<text x="70.40" y="1136.47" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">只接受 exact B，不做 padding：GDN state 按 slot 原地更新，padding 行会写坏别人的 state；B 不在 bucket 里就走 eager。纯 attention 模型才向上补到最近的 bucket。</text>
-<rect x="48.00" y="1190.00" width="1704.00" height="540.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="1221.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">D  /  一个 engine step  ·  Scheduler.schedule → worker.execute → Scheduler.postprocess 的固定顺序</text>
-<rect x="70.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
-<text x="165.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">poll 传输</text>
-<text x="165.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">swap D2H/H2D</text>
-<text x="165.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">host capture/restore</text>
-<ellipse cx="74.00" cy="1260.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
-<text x="74.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">1</text>
-<polyline points="262.00,1308.00 280.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>
-<polyline points="271.00,1312.00 280.00,1308.00 271.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="282.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
-<text x="377.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">FIFO restore</text>
-<text x="377.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">只启动队首一条</text>
-<text x="377.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">预留增长余量</text>
-<ellipse cx="286.00" cy="1260.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
-<text x="286.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">2</text>
-<polyline points="474.00,1308.00 492.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>
-<polyline points="483.00,1312.00 492.00,1308.00 483.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="494.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="589.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">decode 优先</text>
-<text x="589.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">先按水位提前换出</text>
-<text x="589.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">不足：回收/让位/抢占</text>
-<ellipse cx="498.00" cy="1260.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
-<text x="498.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">3</text>
-<polyline points="686.00,1308.00 704.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>
-<polyline points="695.00,1312.00 704.00,1308.00 695.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="706.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="801.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">chunked prefill</text>
-<text x="801.00" y="1308.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">allocation_plan</text>
-<text x="801.00" y="1325.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">（含 clamp）→ 容量</text>
-<text x="801.00" y="1342.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ chunk_limit</text>
-<ellipse cx="710.00" cy="1260.00" rx="12.00" ry="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
-<text x="710.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">4</text>
-<polyline points="898.00,1308.00 916.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>
-<polyline points="907.00,1312.00 916.00,1308.00 907.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="918.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="1013.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">gdn.reserve</text>
-<text x="1013.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">晚于全部 allocate</text>
-<text x="1013.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">hash preview</text>
-<ellipse cx="922.00" cy="1260.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
-<text x="922.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">5</text>
-<polyline points="1110.00,1308.00 1128.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>
-<polyline points="1119.00,1312.00 1128.00,1308.00 1119.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="1130.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="1225.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">run</text>
-<text x="1225.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">load 快照 → forward</text>
-<text x="1225.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ save 快照 → sample</text>
-<ellipse cx="1134.00" cy="1260.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
-<text x="1134.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">6</text>
-<polyline points="1322.00,1308.00 1340.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>
-<polyline points="1331.00,1312.00 1340.00,1308.00 1331.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="1342.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1437.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#287e78" text-anchor="middle">postprocess</text>
-<text x="1437.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">hash_blocks → settle</text>
-<text x="1437.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ host capture</text>
-<ellipse cx="1346.00" cy="1260.00" rx="12.00" ry="12.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
-<text x="1346.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">7</text>
-<polyline points="1534.00,1308.00 1552.00,1308.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round"/>
-<polyline points="1543.00,1312.00 1552.00,1308.00 1543.00,1304.00" fill="none" stroke="#728192" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
-<rect x="1554.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1649.00" y="1295.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#287e78" text-anchor="middle">推进边界</text>
-<text x="1649.00" y="1317.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">num_cached_tokens</text>
-<text x="1649.00" y="1333.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ append / finish</text>
-<ellipse cx="1558.00" cy="1260.00" rx="12.00" ry="12.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
-<text x="1558.00" y="1265.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">8</text>
-<text x="70.00" y="1388.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="start">Scheduler.schedule</text>
-<text x="1130.00" y="1388.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">ModelRunner.run</text>
-<text x="1342.00" y="1388.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">Scheduler.postprocess</text>
-<text x="70.00" y="1424.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">reserve 必须晚于 allocate</text>
-<text x="320.00" y="1424.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">命中的 GPU 快照在 allocate 里被 pin，之后的淘汰不会选中本步要载入的那份；被淘汰的若是语义点或被复用过就降级到 host。全被 pin 时改从步末 state 直写 host。</text>
-<text x="70.00" y="1474.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">settle 在 hash_blocks 之后</text>
-<text x="320.00" y="1474.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">发布时用的必须是本步刚注册块的链式 hash，preview 和 canonical 对不上就 abort；settle 之后才推进 num_cached_tokens。</text>
-<text x="70.00" y="1524.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">hybrid_swap 的 FIFO 公平性</text>
-<text x="320.00" y="1524.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">swapped / restoring 非空时，waiting 里没有 block_table 的新请求不接纳；新请求与换回还要求 GDN active 持有者（含换出中 / 换回中）&lt; max_num_seqs。</text>
-<text x="70.00" y="1574.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">按预算分块</text>
-<text x="320.00" y="1574.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">按本步 token 预算切 prefill，未收尾的步长向下取到 64 的倍数；默认 in_kernel 在 FLA 64 token 块起点旁路导出快照，没有合法点才截断、走步末保存。</text>
-<text x="320.00" y="1592.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">间隔边界与 KV 分叉点结束本步 prefill 准入；prompt 尾部（最后一个可共享 KV 块的边界）不结束，该行留在 waiting 原位，下一步收尾。</text>
-<text x="70.00" y="1624.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">空步是合法结果</text>
-<text x="320.00" y="1624.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">开头的 poll 可能正好收完最后一笔传输；队首命中 host 快照但 staging 用尽时先等最老一趟恢复落地，active 持有者满了才推迟，不退回更浅的命中。</text>
-<text x="70.00" y="1674.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">release 顺序</text>
-<text x="320.00" y="1674.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">被抢占或已结束的请求，先在 worker 侧释放 GDN active slot，再准备下一批，免得同一个 seq_id 在同一步重新进来时用到旧 slot。</text>
-<polyline points="48.00,1744.00 1752.00,1744.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<rect x="48.00" y="1765.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
-<text x="67.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>
-<rect x="288.00" y="1765.00" width="11.00" height="11.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
-<text x="307.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">计算 / GDN</text>
-<rect x="528.00" y="1765.00" width="11.00" height="11.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
-<text x="547.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">持久状态</text>
-<rect x="768.00" y="1765.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
-<text x="787.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / 条件分支</text>
-<text x="48.00" y="1801.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/engine/{scheduler,model_runner,llm_engine,cudagraph}.py · myvllm/layers/embed_head.py · myvllm/engine/kv/backend.py</text>
-<text x="48.00" y="1821.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">budget、block_table、slot 都是示例值，按 block_size=16 取，彼此对得上</text>
-<text x="48.00" y="1847.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · T = cu_seqlens_q[-1] · q_i = seq.num_scheduled_tokens</text>
+<text x="48.00" y="38.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 02  ·  Qwen3.5-9B / RTX 5090</text>
+<text x="48.00" y="91.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="32" fill="#26364a" text-anchor="start">一步推理：调度、元数据与执行边界</text>
+<text x="48.00" y="130.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">非投机主路径 · 连续批处理把 token 打包，但 GDN 分支仍由整批是否含 prefill 决定</text>
+<polyline points="48.00,151.00 1512.00,151.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="174.00" width="1464.00" height="280.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="210.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#4566a9" text-anchor="start">A  /  LLMEngine.step 的提交顺序</text>
+<rect x="68.00" y="236.00" width="262.40" height="148.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="199.20" y="269.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">schedule</text>
+<text x="199.20" y="302.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">轮询传输、尝试换回</text>
+<text x="199.20" y="326.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">检查准入与增长需求</text>
+<text x="199.20" y="349.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">为计算及快照预留资源</text>
+<rect x="358.40" y="236.00" width="262.40" height="148.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="489.60" y="269.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">准备 metadata</text>
+<text x="489.60" y="302.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">先释放 dead IDs 的旧槽</text>
+<text x="489.60" y="326.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">prepare_prefill()</text>
+<text x="489.60" y="349.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">或 prepare_decode()</text>
+<text x="489.60" y="373.00" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">页表 / state_slots</text>
+<rect x="648.80" y="236.00" width="262.40" height="148.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="780.00" y="269.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">模型执行</text>
+<text x="780.00" y="302.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">host 准备 attention plan</text>
+<text x="780.00" y="326.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">forward 或 graph replay</text>
+<text x="780.00" y="349.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">本步所有层复用规划</text>
+<rect x="939.20" y="236.00" width="262.40" height="148.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1070.40" y="269.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">状态与采样</text>
+<text x="1070.40" y="302.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">写检查点 payload</text>
+<text x="1070.40" y="326.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">仅对可输出的行采样</text>
+<text x="1070.40" y="349.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">中间 prefill chunk 不采样</text>
+<rect x="1229.60" y="236.00" width="262.40" height="148.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1360.80" y="269.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">postprocess</text>
+<text x="1360.80" y="302.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">推进请求长度与 KV hash</text>
+<text x="1360.80" y="326.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">校验快照身份后发布</text>
+<text x="1360.80" y="349.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">结束请求回收引用和槽</text>
+<polyline points="334.40,310.00 354.40,310.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="345.40,314.00 354.40,310.00 345.40,306.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="624.80,310.00 644.80,310.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="635.80,314.00 644.80,310.00 635.80,306.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="915.20,310.00 935.20,310.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="926.20,314.00 935.20,310.00 926.20,306.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1205.60,310.00 1225.60,310.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="1216.60,314.00 1225.60,310.00 1216.60,306.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="68.00" y="426.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">checkpoint 的写入与发布是两个阶段：先完成前向数据写入，再在调度提交中核对 token 边界。</text>
+<rect x="48.00" y="478.00" width="1464.00" height="258.00" rx="10" fill="#f2eef8" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="514.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">B  /  packed token 与请求状态索引不是同一坐标系</text>
+<rect x="68.00" y="542.00" width="332.00" height="128.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="234.00" y="575.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#8062aa" text-anchor="middle">decode 行</text>
+<text x="234.00" y="608.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">q_i = 1</text>
+<text x="234.00" y="632.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">本步只新增一个 token</text>
+<rect x="432.00" y="542.00" width="332.00" height="128.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="598.00" y="575.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#8062aa" text-anchor="middle">prefill 行 1</text>
+<text x="598.00" y="608.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">q_i = 128</text>
+<text x="598.00" y="632.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">连续 token 区间</text>
+<rect x="796.00" y="542.00" width="332.00" height="128.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="962.00" y="575.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#8062aa" text-anchor="middle">prefill 行 2</text>
+<text x="962.00" y="608.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">q_i = 256</text>
+<text x="962.00" y="632.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">连续 token 区间</text>
+<rect x="1160.00" y="542.00" width="332.00" height="128.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="1326.00" y="575.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#8062aa" text-anchor="middle">本步示意</text>
+<text x="1326.00" y="608.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">T = 1 + 128 + 256 = 385</text>
+<text x="1326.00" y="632.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">cu_seqlens_q = [0,1,129,385]</text>
+<text x="1326.00" y="655.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">state_slots = [5,1,9]</text>
+<text x="68.00" y="706.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">仅示意 token 拼接，不表示请求先后执行；state_slots 是状态池槽，不是 token 行号或 batch 序号。</text>
+<rect x="48.00" y="760.00" width="716.00" height="262.00" rx="10" fill="#f2eef8" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="796.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">C  /  纯单 token decode</text>
+<text x="68.00" y="841.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">GDN：CUDA core 按 slot 原地更新状态。</text>
+<text x="68.00" y="865.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">B 精确命中捕获 bucket 才回放 CUDA Graph；</text>
+<text x="68.00" y="890.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">未命中则 eager，仍是同一 CUDA core。</text>
+<text x="68.00" y="915.60" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">Attention：FlashInfer paged decode。</text>
+<text x="68.00" y="974.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">前提：每请求一个 query，且 conv / recurrent 池已绑定。</text>
+<rect x="796.00" y="760.00" width="716.00" height="262.00" rx="10" fill="#eaf6f3" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="816.00" y="796.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#287e78" text-anchor="start">D  /  含 prefill 的批次（包括混批）</text>
+<text x="816.00" y="841.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">GDN：整批使用 FlashInfer chunk；</text>
+<text x="816.00" y="865.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">混批里的 decode 行也按长度 1 的序列处理。</text>
+<text x="816.00" y="890.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">Attention：按 fresh / paged 和 query 长度分组；</text>
+<text x="816.00" y="915.60" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#26364a" text-anchor="start">各组在 host prepare，层内只 run。</text>
+<text x="816.00" y="974.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">前缀命中或分块续算读取已有 KV 页；新鲜 prefill 读原精度 K/V。</text>
+<rect x="48.00" y="1046.00" width="1464.00" height="136.00" rx="10" fill="#fff4e7" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="1082.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#b77836" text-anchor="start">E  /  graph 与传输的边界</text>
+<text x="68.00" y="1118.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">FlashInfer plan() 在 capture 外、replay 前更新；CPU 恢复在独立流排队，compute stream 通过 CUDA Event 等待。</text>
+<text x="68.00" y="1141.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">图中框表示逻辑阶段，不代表每个框都单独启动一个 kernel。</text>
+<text x="48.00" y="1220.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：myvllm/engine/{llm_engine,model_runner,scheduler}.py · myvllm/engine/kv/flashinfer.py</text>
+<text x="48.00" y="1251.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · T = cu_seqlens_q[-1] · q_i = seq.num_scheduled_tokens</text>
 </svg>
