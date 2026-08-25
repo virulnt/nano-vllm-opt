@@ -17,7 +17,7 @@ _ACTIVATION_QUANT_BY_PLAN = {
     ExecutionPlan.W8A8_FP8: fp8_quant_per_token,
 }
 
-# 进程级量化开关，由 ModelRunner 在构造各层之前设置（与 myvllm/engine/kv_backend.py
+# 进程级量化开关，由 ModelRunner 在构造各层之前设置（与 myvllm/engine/kv/backend.py
 # 的模块级 backend 开关同一惯例）。
 _QUANT_MODE: str | None = None
 _W8A8_PRODUCER_FUSION = True

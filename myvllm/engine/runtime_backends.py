@@ -1,0 +1,156 @@
+"""Worker 进程的 backend 安装与模型 backend 绑定。
+
+这是 preflight 静态校验的运行时续篇：包含 CUDA capability 检查、extension 预编译和
+进程级 setter，因此必须在 worker 初始化期间执行；一个 worker 进程只安装一套配置。
+"""
+
+from __future__ import annotations
+
+import json
+
+import torch
+
+from myvllm.engine.kv.backend import build_kv_backend, set_kv_backend
+from myvllm.layers.linear import (
+    set_quant_mode,
+    set_w8a8_fp8_gemm_backend,
+    set_w8a8_fp8_producer_backend,
+    set_w8a8_int8_gemm_backend,
+    set_w8a8_int8_producer_backend,
+    set_w8a8_producer_fusion,
+)
+from myvllm.layers.quant import set_fp8_quant_backend, set_int8_quant_backend
+from myvllm.models.llama import LlamaForCausalLM
+from myvllm.models.qwen3 import Qwen3ForCausalLM, set_decode_qkv_preprocess_backend
+from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM
+from myvllm.utils.loader import load_model
+
+MODEL_REGISTRY = {
+    "Qwen3ForCausalLM": Qwen3ForCausalLM,
+    "Qwen3_5ForCausalLM": Qwen3_5ForCausalLM,
+    "LlamaForCausalLM": LlamaForCausalLM,
+}
+
+
+def get_model_class(hf_config):
+    """按 checkpoint architecture 返回已注册的模型实现。"""
+    for arch in getattr(hf_config, "architectures", None) or ():
+        if arch in MODEL_REGISTRY:
+            return MODEL_REGISTRY[arch]
+    raise ValueError(f"暂不支持的模型架构 {getattr(hf_config, 'architectures', None)}，已支持：{list(MODEL_REGISTRY)}")
+
+
+def build_and_load_model(config):
+    """在调用方已设置 CUDA default dtype/device 后构造并加载模型。"""
+    model = get_model_class(config.hf_config)(config.hf_config)
+    return model, load_model(model, config.model, metadata=config.quant_artifact_metadata)
+
+
+def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, fp8_backend: str) -> None:
+    """按执行方案预构建被显式选中的 native GEMM extension。
+
+    只构建本次真正会走到的那一个：INT8 与 FP8 是互斥的执行方案，`Config` 已保证
+    非默认后端只能与对应的 `quantization` 组合，这里不重复校验，也不预防性地把
+    两条都编译一遍。
+    """
+    if quantization == "w8a8_int8":
+        if int8_backend == "cuda":
+            from operators.gemm.cuda import load_extension
+        elif int8_backend == "cutlass":
+            from operators.gemm.cutlass import load_extension
+        else:
+            return
+        load_extension()
+    elif quantization == "w8a8_fp8":
+        if fp8_backend == "cuda":
+            from operators.quant_fp8.cuda import load_extension
+        elif fp8_backend == "cutlass":
+            from operators.quant_fp8.cutlass import load_extension
+        else:
+            return
+        load_extension()
+
+
+def install_process_backends(config, rank: int) -> None:
+    """安装当前 worker 的进程级 backend，并在首次 forward 前预编译 native extension。"""
+    set_decode_qkv_preprocess_backend(config.decode_qkv_preprocess_backend)
+    if config.decode_qkv_preprocess_backend == "cuda":
+        capability = torch.cuda.get_device_capability(rank)
+        if capability != (8, 9):
+            raise RuntimeError(f"CUDA decode QK preprocess v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
+        # 显式模式必须在模型 warmup 与 graph capture 前完成 extension 构建；import 本身不编译。
+        from operators.kv_cache.cuda import load_extension as load_kv_extension
+
+        load_kv_extension()
+    set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
+    set_quant_mode(config.quantization)
+    set_w8a8_int8_producer_backend(config.w8a8_int8_producer_backend)
+    # 未融合路径的激活量化与 producer 融合核共用同一个后端选择：两者是同一段
+    # per-token 量化数学，分开配置只会让“这次跑的到底是哪套 kernel”更难说清。
+    set_int8_quant_backend(config.w8a8_int8_producer_backend)
+    set_w8a8_fp8_producer_backend(config.w8a8_fp8_producer_backend)
+    set_fp8_quant_backend(config.w8a8_fp8_producer_backend)
+    set_w8a8_int8_gemm_backend(config.w8a8_int8_gemm_backend)
+    set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
+    set_w8a8_producer_fusion(config.w8a8_producer_fusion)
+    # 与 decode QK 前处理同理：显式选中的 native backend 在模型构造与 graph capture
+    # 前完成 extension 构建，避免首次 forward 把编译（CUTLASS 模板展开尤其慢）计入请求
+    # 延迟。构建失败在这里直接抛出，不留到首次 forward 才失败。
+    _preload_native_gemm_extension(
+        config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend
+    )
+
+
+def _warmup_gdn_decode_frontend(config, rank: int) -> None:
+    """在 graph capture 前以独立 scratch state 触发 native frontend 的首次开销。"""
+    from operators.gdn.cuda import causal_conv_update_qkv
+
+    hf_config = config.hf_config
+    key_heads = hf_config.linear_num_key_heads
+    head_dim = hf_config.linear_key_head_dim
+    conv_dim = 2 * key_heads * head_dim + hf_config.linear_num_value_heads * hf_config.linear_value_head_dim
+    width = hf_config.linear_conv_kernel_dim
+    device = torch.device("cuda", rank)
+    causal_conv_update_qkv(
+        torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
+        torch.zeros(1, conv_dim, width, dtype=torch.bfloat16, device=device),
+        torch.zeros(conv_dim, width, dtype=torch.bfloat16, device=device),
+        torch.zeros(1, dtype=torch.int64, device=device),
+        num_key_heads=key_heads,
+        head_dim=head_dim,
+    )
+    torch.cuda.synchronize()
+
+
+def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
+    """绑定 GDN frontend，并保留 extension 预热与 capability 日志的初始化顺序。"""
+    backend = config.gdn_decode_frontend_backend
+    binder = getattr(model, "set_gdn_decode_frontend_backend", None)
+    if binder is None:
+        if backend != "unfused":
+            raise RuntimeError(f"当前模型不支持 gdn_decode_frontend_backend={backend!r}")
+        return 0
+    if backend == "cuda":
+        capability = torch.cuda.get_device_capability(rank)
+        if capability != (8, 9):
+            raise RuntimeError(f"CUDA GDN decode frontend v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
+        from operators.gdn.cuda import load_extension as load_gdn_extension
+
+        load_gdn_extension()
+        _warmup_gdn_decode_frontend(config, rank)
+    layers = binder(backend)
+    if rank == 0:
+        print(
+            "GDN_DECODE_FRONTEND "
+            + json.dumps(
+                {
+                    "backend": backend,
+                    "layers": layers,
+                    "enforce_eager": enforce_eager,
+                    "graph_policy": "hybrid-exact-bucket-v1",
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+    return layers

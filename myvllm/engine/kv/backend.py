@@ -6,7 +6,7 @@ from typing import Protocol
 
 import torch
 
-from myvllm.engine.kv_quant import KVQuantMode, get_kv_quant_mode
+from myvllm.engine.kv.quant import KVQuantMode, get_kv_quant_mode
 from myvllm.utils.context import Context, PrefillGroup
 from operators.kv_cache.pytorch import (
     paged_attention_int8_reference,

@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from myvllm.engine.block_manager import Block
+    from myvllm.engine.kv.block_manager import Block
 
 
 class FreeBlockQueue(Protocol):

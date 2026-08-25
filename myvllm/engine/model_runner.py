@@ -1,63 +1,13 @@
-import json
-import os
-import pickle
-from multiprocessing.shared_memory import SharedMemory
-from multiprocessing.synchronize import Event
 from pathlib import Path
 
 import torch
-import torch.distributed as dist
 
 from myvllm.config import Config
-from myvllm.engine.hybrid_prefix import is_hybrid_model
-from myvllm.engine.hybrid_prefix_offload import (
-    HybridPrefixOffloadPool,
-    HybridPrefixStagingBusy,
-    HybridPrefixTransfer,
-)
-from myvllm.engine.hybrid_state import (
-    HybridStateCheckpointPool,
-    HybridStatePool,
-    bind_hybrid_state_to_modules,
-    host_checkpoint_capacity,
-    hybrid_state_bytes,
-)
-from myvllm.engine.hybrid_swap import HybridSwapManager, chunk_blocks_for_budget
-from myvllm.engine.kv_backend import (
-    build_kv_backend,
-    set_kv_backend,
-)
-from myvllm.engine.kv_layout import (
-    bind_kv_cache_to_modules,
-    build_kv_cache,
-    kv_block_bytes,
-)
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
-from myvllm.layers.linear import (
-    set_quant_mode,
-    set_w8a8_fp8_gemm_backend,
-    set_w8a8_fp8_producer_backend,
-    set_w8a8_int8_gemm_backend,
-    set_w8a8_int8_producer_backend,
-    set_w8a8_producer_fusion,
-)
-from myvllm.layers.quant import set_fp8_quant_backend, set_int8_quant_backend
 from myvllm.layers.sampler import Sampler
 from myvllm.models.eagle3 import load_eagle3_checkpoint
-from myvllm.models.llama import LlamaForCausalLM
-from myvllm.models.qwen3 import Qwen3ForCausalLM, set_decode_qkv_preprocess_backend
-from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM
-from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 from myvllm.utils.context import PrefillGroup, get_context, reset_context, set_context
-from myvllm.utils.loader import load_model
-
-# 按 hf_config.architectures 选择模型实现。新增模型只需在此注册。
-MODEL_REGISTRY = {
-    "Qwen3ForCausalLM": Qwen3ForCausalLM,
-    "Qwen3_5ForCausalLM": Qwen3_5ForCausalLM,
-    "LlamaForCausalLM": LlamaForCausalLM,
-}
 
 
 def _to_device(values, dtype: torch.dtype) -> torch.Tensor:
@@ -69,213 +19,51 @@ def _prepare_block_tables(block_tables: list[list[int]]) -> torch.Tensor:
     return _to_device([table + [-1] * (max_len - len(table)) for table in block_tables], torch.int32)
 
 
-def get_model_class(hf_config):
-    """按 checkpoint 声明的 architecture 选择本项目已注册的模型实现。"""
-    for arch in getattr(hf_config, "architectures", None) or []:
-        if arch in MODEL_REGISTRY:
-            return MODEL_REGISTRY[arch]
-    raise ValueError(f"暂不支持的模型架构 {getattr(hf_config, 'architectures', None)}，已支持：{list(MODEL_REGISTRY)}")
-
-
-def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, fp8_backend: str) -> None:
-    """按执行方案预构建被显式选中的 native GEMM extension。
-
-    只构建本次真正会走到的那一个：INT8 与 FP8 是互斥的执行方案，`Config` 已保证
-    非默认后端只能与对应的 `quantization` 组合，这里不重复校验，也不预防性地把
-    两条都编译一遍。
-    """
-    if quantization == "w8a8_int8":
-        if int8_backend == "cuda":
-            from operators.gemm.cuda import load_extension
-        elif int8_backend == "cutlass":
-            from operators.gemm.cutlass import load_extension
-        else:
-            return
-        load_extension()
-    elif quantization == "w8a8_fp8":
-        if fp8_backend == "cuda":
-            from operators.quant_fp8.cuda import load_extension
-        elif fp8_backend == "cutlass":
-            from operators.quant_fp8.cutlass import load_extension
-        else:
-            return
-        load_extension()
-
-
 class ModelRunner:
-    """一个 tensor-parallel rank 的模型、KV cache 与 CUDA graph 执行器。
+    """将 batch metadata 转为 device 输入，并执行 forward、sample 与 CUDA graph。
 
-    rank 0 既可被 ``LLMEngine`` 直接调用，也负责通过共享内存向其余 ranks 广播
-    同一方法调用。prepare 阶段把 ``Sequence`` 的主机状态转换为 device metadata；
-    layer 侧只通过全局 ``Context`` 读取本轮不可变视图。
+    prepare 阶段把 ``Sequence`` 的主机状态转换为 device metadata；layer 侧只通过
+    全局 ``Context`` 读取本轮不可变视图。设备、模型与资源生命周期由 ``GPUWorker`` 持有。
     """
 
-    def __init__(self, config: Config, rank: int, event: Event | list[Event]):
+    def __init__(self, config: Config, rank: int, model) -> None:
         self.config = config
-        hf_config = config.hf_config
+        self.model = model
         self.block_size = config.kvcache_block_size
-        Sequence.block_size = self.block_size
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
         self.rank = rank
-        self.event = event
-        self._init_distributed()
-        set_decode_qkv_preprocess_backend(config.decode_qkv_preprocess_backend)
-        if config.decode_qkv_preprocess_backend == "cuda":
-            capability = torch.cuda.get_device_capability(rank)
-            if capability != (8, 9):
-                raise RuntimeError(f"CUDA decode QK preprocess v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
-            # 显式模式在模型 warmup 与 graph capture 前完成 extension 构建；import 本身不编译。
-            from operators.kv_cache.cuda import load_extension as load_kv_extension
-
-            load_kv_extension()
-        set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
-        set_quant_mode(config.quantization)
-        set_w8a8_int8_producer_backend(config.w8a8_int8_producer_backend)
-        # 未融合路径的激活量化与 producer 融合核共用同一个后端选择：两者是同一段
-        # per-token 量化数学，分开配置只会让"这次跑的到底是哪套 kernel"更难说清。
-        set_int8_quant_backend(config.w8a8_int8_producer_backend)
-        set_w8a8_fp8_producer_backend(config.w8a8_fp8_producer_backend)
-        set_fp8_quant_backend(config.w8a8_fp8_producer_backend)
-        set_w8a8_int8_gemm_backend(config.w8a8_int8_gemm_backend)
-        set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
-        # 与 decode QK 前处理同理：显式选中的 native backend 在模型构造与 graph capture
-        # 前完成 extension 构建，避免首次 forward 把编译（CUTLASS 模板展开尤其慢）
-        # 计入请求延迟。构建失败在这里直接抛出，不留到首次 forward 才失败。
-        _preload_native_gemm_extension(config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend)
-        self.w8a8_producer_fusion = config.w8a8_producer_fusion
-        set_w8a8_producer_fusion(self.w8a8_producer_fusion)
-        default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
-        torch.set_default_device("cuda")
-        self.model = get_model_class(hf_config)(hf_config)
-        self.load_report = load_model(self.model, config.model, metadata=config.quant_artifact_metadata)
         self.eagle3_proposer = None
         if config.speculative and config.speculative_method == "eagle3":
-            # 与目标模型同一 torch.set_default_dtype/device 上下文内构造，权重加载
-            # 后即已在 cuda + hf_config.dtype 上，无需额外 .to()；embed_tokens 是
-            # 对目标模型词嵌入的引用，不是独立权重，见 load_eagle3_checkpoint 的
-            # docstring。tp>1 已在 Config.__post_init__ 显式拒绝（EAGLE-3 不支持 TP）。
-            eagle3_model = load_eagle3_checkpoint(config.eagle3_model, hf_config, self.model.model.embed_tokens).eval()
+            # `GPUWorker` 已在与目标模型相同的 dtype/device 上下文中加载权重；embed_tokens
+            # 是目标模型词嵌入的引用，不是独立权重，且 Config 已拒绝 EAGLE-3 的 tp>1。
+            eagle3_model = load_eagle3_checkpoint(
+                config.eagle3_model, config.hf_config, model.model.embed_tokens
+            ).eval()
             self.eagle3_proposer = Eagle3Proposer(
                 eagle3_model, config.num_speculative_tokens, config.eagle3_draft_kv_max_tokens
             )
         self.sampler = Sampler()
-        self._bind_gdn_decode_frontend()
-        # decode 实际走的是 eager 还是 graph；能力日志与 benchmark 记录它，而不是只记
-        # enforce_eager——hybrid 批次没有精确 bucket 时即便 enforce_eager=False 也是 eager。
-        # 一次运行里两种路径会混合出现（序列陆续结束会让 batch 落到非 bucket 值），
-        # 所以计数而不是只留最后一步。
         self.last_decode_execution: str | None = None
         self.decode_execution_counts: dict[str, int] = {"eager": 0, "graph": 0}
-        # KV/GDN state 在 allocate_kv_cache 才存在；warmup 不持久化 cache。
+        # Worker 在 warmup 后绑定资源；warmup 必须能经过空 block table 分支。
+        self.kv_cache = None
+        self.kv_scale_cache = None
         self.kv_score_sum = None
         self.hybrid_state_pool = None
         self.hybrid_state_checkpoints = None
         self.hybrid_swap_manager = None
         self.hybrid_prefix_offload = None
-        # 在飞传输；scheduler 只认槽位号，event 与 staging 归 runner。capture 按
-        # host_slot 索引（同一身份同时只会有一趟），restore 必须按 (seq_id, host_slot)
-        # 索引——一份 host 检查点可以被多个请求同时读，只按槽位号会互相覆盖。
-        self._prefix_captures: dict[int, HybridPrefixTransfer] = {}
-        self._prefix_restores: dict[tuple[int, int], HybridPrefixTransfer] = {}
-        self.warmup_model()
-        self.allocate_kv_cache()
-        if not self.enforce_eager:
-            self.capture_cudagraph()
-        if config.quantization in ("w8a8_int8", "w8a8_fp8") and rank == 0:
-            self._log_w8a8_runtime()
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
 
-        if self.world_size > 1:
-            if rank == 0:
-                self.shm = SharedMemory(name="myvllm", create=True, size=2**20)
-                dist.barrier()
-            else:
-                dist.barrier()
-                self.shm = SharedMemory(name="myvllm")
-                self.loop()
-
-    def _init_distributed(self):
-        # Benchmark worker 用独立 rendezvous，避免与另一个活跃的单卡 engine 争用默认
-        # 2333；未设置环境变量的生产/测试路径保持既有固定地址。
-        self.dist_url = getattr(self, "dist_url", os.environ.get("NANO_VLLM_DIST_URL", "tcp://localhost:2333"))
-        dist.init_process_group("nccl", self.dist_url, world_size=self.world_size, rank=self.rank)
-        torch.cuda.set_device(self.rank)
-
-    def exit(self):
-        if self.hybrid_prefix_offload is not None:
-            # 先结束在飞的 GDN 传输再拆环境：pinned host 与 staging 都会随进程销毁，
-            # 而一趟还没停的 DMA 写进已释放的显存是未定义行为。drain 内部允许同步。
-            self.hybrid_prefix_offload.drain()
-            self._prefix_captures.clear()
-            self._prefix_restores.clear()
-        if self.world_size > 1:
-            self.shm.close()
-            dist.barrier()
-            if self.rank == 0:
-                self.shm.unlink()
-        if not self.enforce_eager:
-            self.destroy_cudagraph()
-        torch.cuda.synchronize()
-        dist.destroy_process_group()
-
-    def _log_w8a8_runtime(self) -> None:
-        metadata = self.config.quant_artifact_metadata
-        manifest_path = Path(self.config.model) / ARTIFACT_MANIFEST_FILENAME
-        artifact_triple = None
-        if manifest_path.is_file():
-            artifact_triple = list(load_artifact_manifest(manifest_path).version_triple)
-        print(
-            "W8A8_RUNTIME "
-            + json.dumps(
-                {
-                    "artifact_path": metadata.path if metadata else self.config.model,
-                    "artifact_triple": artifact_triple,
-                    "producer_fusion_enabled": self.w8a8_producer_fusion,
-                    # 由模型报告实际接线的融合路径。开关为真不等于每条 producer 都
-                    # 融合（Qwen3.5 只融合 GDN 一段），把开关当能力会让 benchmark
-                    # 日志与报告引用到并不存在的融合。模型没实现该接口时报 null。
-                    "producer_fusion_capability": (
-                        capability() if (capability := getattr(self.model, "producer_fusion_capability", None)) else None
-                    ),
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
-            flush=True,
-        )
-
-    def loop(self):
-        while True:
-            method_name, args = self.read_shm()
-            self.call(method_name, *args)
-            if method_name == "exit":
-                break
-
-    def read_shm(self):
-        assert self.world_size > 1 and self.rank > 0
-        self.event.wait()
-        n = int.from_bytes(self.shm.buf[0:4], "little")
-        method_name, *args = pickle.loads(self.shm.buf[4 : n + 4])
-        self.event.clear()
-        return method_name, args
-
-    def write_shm(self, method_name, *args):
-        assert self.world_size > 1 and self.rank == 0
-        data = pickle.dumps([method_name, *args])
-        n = len(data)
-        self.shm.buf[0:4] = n.to_bytes(4, "little")
-        self.shm.buf[4 : n + 4] = data
-        for event in self.event:
-            event.set()
-
-    def call(self, method_name, *args):
-        if self.world_size > 1 and self.rank == 0:
-            self.write_shm(method_name, *args)
-        method = getattr(self, method_name, None)
-        return method(*args)
+    def bind_resources(self, resources) -> None:
+        """绑定 worker 已分配的 KV/GDN 资源，供后续 prepare/run 路径读取。"""
+        self.kv_cache = resources.kv_cache
+        self.kv_scale_cache = resources.kv_scale_cache
+        self.kv_score_sum = resources.kv_score_sum
+        self.hybrid_state_pool = resources.hybrid_state_pool
+        self.hybrid_state_checkpoints = resources.hybrid_state_checkpoints
+        self.hybrid_prefix_offload = resources.hybrid_prefix_offload
+        self.hybrid_swap_manager = resources.hybrid_swap_manager
 
     def warmup_model(self):
         torch.cuda.empty_cache()
@@ -306,208 +94,10 @@ class ModelRunner:
                 raise RuntimeError(f"W8A8 启动检查 logits 形状应为 {expected}，实际 {tuple(logits.shape)}")
             if not torch.isfinite(logits).all().item():
                 raise RuntimeError("W8A8 启动检查发现非有限 logits")
-            sampling = self.prepare_sample(seqs) if self.rank == 0 else None
-            if self.rank == 0:
-                temperatures, _ = sampling
-                self.sampler(logits, temperatures)
+            temperatures, _ = self.prepare_sample(seqs)
+            self.sampler(logits, temperatures)
         finally:
             reset_context()
-
-    def allocate_kv_cache(self):
-        config = self.config
-        hf_config = config.hf_config
-        if is_hybrid_model(hf_config):
-            # 检查点池与 active pool 同 geometry，一起从 cache budget 里扣：两者都是
-            # 前向必须常驻的显存，KV block 数只能用剩下的部分去除。
-            checkpoint_slots = config.hybrid_state_cache_slots if config.enable_prefix_cache else 0
-            # CPU 检查点层的 staging 同样是前向期间常驻的显存，必须在推导 KV block 数
-            # **之前**扣掉；等 KV 池吃满显存再补分配只会在第一次 capture 时 OOM。
-            host_capacity = host_checkpoint_capacity(hf_config, config.hybrid_state_host_bytes, self.world_size)
-            staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
-            required = hybrid_state_bytes(
-                hf_config, config.max_num_seqs + checkpoint_slots + staging_slots, self.world_size
-            )
-            free, total = torch.cuda.mem_get_info()
-            peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
-            current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-            available = int(total * config.gpu_memory_utilization) - (total - free) - max(0, peak - current)
-            if required >= available:
-                raise MemoryError(
-                    f"GDN state pool 需要 {required / 2**20:.1f} MiB（active {config.max_num_seqs} + "
-                    f"checkpoint {checkpoint_slots} 槽位），但当前 cache budget 仅剩 "
-                    f"{max(0, available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs}、"
-                    f"hybrid_state_cache_slots={config.hybrid_state_cache_slots} "
-                    f"或 hybrid_state_host_staging_slots={staging_slots}"
-                )
-            self.hybrid_state_pool = HybridStatePool(
-                hf_config,
-                config.max_num_seqs,
-                torch.device("cuda", self.rank),
-                self.world_size,
-            )
-            bind_hybrid_state_to_modules(self.model, self.hybrid_state_pool)
-            if checkpoint_slots:
-                self.hybrid_state_checkpoints = HybridStateCheckpointPool(
-                    hf_config,
-                    checkpoint_slots,
-                    torch.device("cuda", self.rank),
-                    self.world_size,
-                )
-            if host_capacity:
-                self.hybrid_prefix_offload = HybridPrefixOffloadPool(
-                    self.hybrid_state_pool,
-                    hf_config,
-                    host_capacity,
-                    staging_slots,
-                    self.world_size,
-                )
-                print(
-                    "HYBRID_PREFIX_HOST_POOL "
-                    + json.dumps(
-                        {
-                            "checkpoints": host_capacity,
-                            "host_bytes": self.hybrid_prefix_offload.host_bytes,
-                            "staging_slots": staging_slots,
-                            "staging_bytes": self.hybrid_prefix_offload.staging_bytes,
-                        },
-                        sort_keys=True,
-                    ),
-                    flush=True,
-                )
-
-        free, total = torch.cuda.mem_get_info()
-        used = total - free
-        peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
-        current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        # 只有 active KV eviction 消费旁挂 score；关闭时不分配，写入核随之走
-        # HAS_SCORE=False。预算除法与真实分配必须使用同一个开关。
-        enable_eviction_score = config.kv_eviction_min_retained_tokens is not None
-        block_bytes = kv_block_bytes(
-            hf_config,
-            self.block_size,
-            config.kvcache_dtype,
-            self.world_size,
-            enable_eviction_score,
-        )
-        max_blocks_per_checkpoint = (config.max_model_len + self.block_size - 1) // self.block_size
-        swap_staging_reserve = 0
-        if config.preemption_recovery == "hybrid_swap":
-            # swap 的 GPU staging（一个 KV chunk、一份 GDN state、index 表）与前向同时常驻，
-            # 必须在推导 KV block 数之前从预算里扣掉；KV 池分完再分配等于默默超出
-            # gpu_memory_utilization。chunk 至多一个满长度 checkpoint，按上界预留。
-            swap_staging_reserve = (
-                min(config.hybrid_swap_chunk_bytes, max_blocks_per_checkpoint * block_bytes)
-                + hybrid_state_bytes(hf_config, 1, self.world_size)
-                + config.hybrid_swap_max_checkpoints * max_blocks_per_checkpoint * torch.int64.itemsize
-            )
-        config.num_kvcache_blocks = (
-            int(total * config.gpu_memory_utilization - used - peak + current) - swap_staging_reserve
-        ) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        payload, scale_cache, score_sum = build_kv_cache(
-            hf_config,
-            config.num_kvcache_blocks,
-            self.block_size,
-            config.kvcache_dtype,
-            torch.device("cuda", self.rank),
-            self.world_size,
-            enable_eviction_score,
-        )
-        self.kv_cache = payload
-        self.kv_scale_cache = scale_cache
-        self.kv_score_sum = score_sum
-        bound_layers = bind_kv_cache_to_modules(self.model, payload, scale_cache, score_sum)
-        if bound_layers != payload.shape[1]:
-            raise RuntimeError(f"KV cache 绑定层数应为 {payload.shape[1]}，实际 {bound_layers}")
-        if config.preemption_recovery == "hybrid_swap":
-            if self.hybrid_state_pool is None:
-                raise RuntimeError("hybrid_swap 需要 Qwen3.5 GDN state pool")
-            chunk_blocks = chunk_blocks_for_budget(
-                payload, scale_cache, config.hybrid_swap_chunk_bytes, max_blocks_per_checkpoint
-            )
-            if config.hybrid_swap_host_bytes is None:
-                raise RuntimeError("hybrid_swap host 预算未通过 Config 校验")
-            self.hybrid_swap_manager = HybridSwapManager(
-                payload,
-                scale_cache,
-                self.hybrid_state_pool,
-                config.hybrid_swap_max_checkpoints,
-                max_blocks_per_checkpoint,
-                chunk_blocks,
-                config.hybrid_swap_host_bytes,
-            )
-            print(
-                "HYBRID_SWAP_HOST_POOL "
-                + json.dumps(self.hybrid_swap_manager.host_pool_stats(), sort_keys=True),
-                flush=True,
-            )
-
-    def _bind_gdn_decode_frontend(self) -> None:
-        """把 Config 选定的 GDN decode frontend 绑定到模型，并在此处完成 GPU 与 extension 检查。
-
-        Config 只裁决静态可判定的模型、几何与 dtype；GPU 架构和 extension 构建必须在真实
-        worker 上判定。extension 在 warmup 与 graph capture 之前构建，首次 forward 不承担
-        编译开销；构建失败在这里抛出，不改走 unfused。
-        """
-        backend = getattr(self.config, "gdn_decode_frontend_backend", "unfused")
-        binder = getattr(self.model, "set_gdn_decode_frontend_backend", None)
-        if binder is None:
-            if backend != "unfused":
-                raise RuntimeError(f"当前模型不支持 gdn_decode_frontend_backend={backend!r}")
-            return
-        if backend == "cuda":
-            capability = torch.cuda.get_device_capability(self.rank)
-            if capability != (8, 9):
-                raise RuntimeError(
-                    f"CUDA GDN decode frontend v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}"
-                )
-            from operators.gdn.cuda import load_extension as load_gdn_extension
-
-            load_gdn_extension()
-            self._warmup_gdn_decode_frontend()
-        self.gdn_decode_frontend_layers = binder(backend)
-        if self.rank == 0:
-            print(
-                "GDN_DECODE_FRONTEND "
-                + json.dumps(
-                    {
-                        "backend": backend,
-                        "layers": self.gdn_decode_frontend_layers,
-                        "enforce_eager": self.enforce_eager,
-                        # hybrid decode 只回放精确 bucket；没有精确 bucket 的 batch 即便
-                        # enforce_eager=False 也走 eager，所以配置意图不等于执行模式。
-                        "graph_policy": "hybrid-exact-bucket-v1",
-                    },
-                    sort_keys=True,
-                ),
-                flush=True,
-            )
-
-    def _warmup_gdn_decode_frontend(self) -> None:
-        """用一份**独立 scratch state** 触发 native 入口的首次开销。
-
-        kernel 首次调用要做一次性的 launch 配置检查并让 runtime 解析 function handle。
-        不做这一步，它就会落在 `capture_cudagraph` 的 warmup forward（那时用的是真实
-        pool 的 slot 0..bs-1）或第一个真实 decode 请求上。scratch 张量在这里分配、用完
-        即弃，不碰任何请求持有的 state。
-        """
-        from operators.gdn.cuda import causal_conv_update_qkv
-
-        hf_config = self.config.hf_config
-        key_heads = hf_config.linear_num_key_heads
-        head_dim = hf_config.linear_key_head_dim
-        conv_dim = 2 * key_heads * head_dim + hf_config.linear_num_value_heads * hf_config.linear_value_head_dim
-        width = hf_config.linear_conv_kernel_dim
-        device = torch.device("cuda", self.rank)
-        causal_conv_update_qkv(
-            torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
-            torch.zeros(1, conv_dim, width, dtype=torch.bfloat16, device=device),
-            torch.zeros(conv_dim, width, dtype=torch.bfloat16, device=device),
-            torch.zeros(1, dtype=torch.int64, device=device),
-            num_key_heads=key_heads,
-            head_dim=head_dim,
-        )
-        torch.cuda.synchronize()
 
     def _hybrid_state_slots(self, seqs: list[Sequence]) -> "torch.Tensor | None":
         """绑定本批的 GDN active slot，并把命中的前缀检查点载入新建的 slot。
@@ -792,37 +382,33 @@ class ModelRunner:
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        sampling = self.prepare_sample(seqs) if self.rank == 0 else None
+        temperatures, filters = self.prepare_sample(seqs)
         logits = self.run_model(input_ids, positions, is_prefill)
         self._save_hybrid_checkpoints(seqs)
-        if self.rank == 0:
-            temperatures, filters = sampling
-            logits = self.apply_presence_penalty(logits, seqs)
-            token_ids = (
-                self.sampler(logits, temperatures).tolist()
-                if filters is None
-                else self.sampler(logits, temperatures, *filters).tolist()
-            )
-        else:
-            token_ids = None
+        logits = self.apply_presence_penalty(logits, seqs)
+        token_ids = (
+            self.sampler(logits, temperatures).tolist()
+            if filters is None
+            else self.sampler(logits, temperatures, *filters).tolist()
+        )
         reset_context()
         return token_ids
 
     @torch.inference_mode()
-    def _prefill_logits(self, seq: Sequence) -> torch.Tensor:
+    def prefill_logits(self, seq: Sequence) -> torch.Tensor:
         """对单个已分配 block 的序列做一次 prefill，返回全位置 logits (len, vocab)。
         供 eval harness 的 PPL 用；复用 run_speculative 的 logits_indices 模式。
 
         注意：整段一次性 prefill 是 fresh 路径（block_tables=None），attention 读
         raw FP16 K/V，**不经过 INT8 KV cache 读取**。要度量 KV 量化质量须用
-        _prefill_logits_chunked。"""
+        `prefill_logits_chunked`。"""
         input_ids, positions = self.prepare_prefill([seq])
         get_context().logits_indices = torch.arange(len(seq), device=input_ids.device)
         logits = self.run_model(input_ids, positions, True)
         reset_context()
         return logits
 
-    def _prefill_logits_chunked(self, seq: Sequence, chunk_size: int) -> torch.Tensor:
+    def prefill_logits_chunked(self, seq: Sequence, chunk_size: int) -> torch.Tensor:
         """cache-aware 分块 teacher forcing：逐块 prefill，返回全位置 logits (len, vocab)。
 
         第 N 块（N>0）的 num_cached_tokens>0 触发 prepare_prefill 走 prefix 分支，
@@ -897,167 +483,33 @@ class ModelRunner:
             else:
                 logits = self.run_model(input_ids, positions, True)
             self._save_hybrid_checkpoints(seqs)
-            accepted_lists = None
-            if self.rank == 0:
-                chunks = torch.split(logits, kept, dim=0)
-                accepted_lists = [self.verify_seq(seq, chunk) for seq, chunk in zip(seqs, chunks)]
-                if is_eagle3:
-                    for seq, accepted, span in zip(seqs, accepted_lists, spans):
-                        if seq.speculation_disabled:
-                            continue
-                        span_offset, query_rows = span
-                        seq_fused = fused[span_offset : span_offset + query_rows]
-                        if seq.is_prefill:
-                            # prefill query 都是真实 token，与 verify 是否产出 next 无关。
-                            start = seq.num_cached_tokens
-                            tokens = seq.token_ids[start : start + query_rows]
-                            self.eagle3_proposer.advance(seq.seq_id, seq_fused, start, tokens)
-                        else:
-                            # EAGLE 状态只接收 rejection_verify 接受前缀；最终 stop
-                            # 截断仍由 scheduler 处理，不影响物理尾槽的幂等静态分数。
-                            n = len(accepted)
-                            tokens = [seq.last_committed_token()] + accepted[: n - 1]
-                            self.eagle3_proposer.advance(
-                                seq.seq_id,
-                                seq_fused[:n],
-                                seq.num_cached_tokens,
-                                tokens,
-                            )
+            chunks = torch.split(logits, kept, dim=0)
+            accepted_lists = [self.verify_seq(seq, chunk) for seq, chunk in zip(seqs, chunks)]
+            if is_eagle3:
+                for seq, accepted, span in zip(seqs, accepted_lists, spans):
+                    if seq.speculation_disabled:
+                        continue
+                    span_offset, query_rows = span
+                    seq_fused = fused[span_offset : span_offset + query_rows]
+                    if seq.is_prefill:
+                        # prefill query 都是真实 token，与 verify 是否产出 next 无关。
+                        start = seq.num_cached_tokens
+                        tokens = seq.token_ids[start : start + query_rows]
+                        self.eagle3_proposer.advance(seq.seq_id, seq_fused, start, tokens)
+                    else:
+                        # EAGLE 状态只接收 rejection_verify 接受前缀；最终 stop
+                        # 截断仍由 scheduler 处理，不影响物理尾槽的幂等静态分数。
+                        n = len(accepted)
+                        tokens = [seq.last_committed_token()] + accepted[: n - 1]
+                        self.eagle3_proposer.advance(
+                            seq.seq_id,
+                            seq_fused[:n],
+                            seq.num_cached_tokens,
+                            tokens,
+                        )
             return accepted_lists
         finally:
             reset_context()
-
-    def prefix_capture_available(self) -> bool:
-        """还有没有空闲 staging 可以再排一趟 D2H。
-
-        调用方据此在**动目录之前**决定放弃：`reserve_capture` 在池满时会淘汰一份
-        READY checkpoint，而那次写入根本不会发生。
-        """
-        if self.hybrid_prefix_offload is None:
-            return False
-        return self.hybrid_prefix_offload.free_staging() > 0
-
-    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
-        """由 scheduler 在 postprocess 发起 GDN 快照 + D2H；没有 staging 时返回 False。
-
-        返回 False 是「本次缓存写入跳过」这一条正常策略分支，不是错误：设备错误由
-        ``HybridPrefixOffloadPool`` 显式抛出，不会被折叠成容量语义。
-        """
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        try:
-            transfer = self.hybrid_prefix_offload.start_capture(host_slot, seq_id)
-        except HybridPrefixStagingBusy:
-            return False
-        self._prefix_captures[host_slot] = transfer
-        return True
-
-    def prefix_restore_available(self) -> bool:
-        """还有没有资源再接一趟 H2D：一份 staging 加一个空闲 active slot。"""
-        if self.hybrid_prefix_offload is None:
-            return False
-        return self.hybrid_prefix_offload.free_staging() > 0 and self.hybrid_state_pool.free_slots > 0
-
-    def start_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
-        """为请求预留 active slot 并排一趟 H2D；资源不足时完整回滚后返回 False。"""
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        if not self.prefix_restore_available():
-            return False
-        destination_slot = self.hybrid_state_pool.reserve_slot(seq_id)
-        try:
-            transfer = self.hybrid_prefix_offload.start_restore(host_slot, seq_id)
-        except HybridPrefixStagingBusy:
-            self.hybrid_state_pool.release_slot(seq_id, destination_slot)
-            return False
-        self._prefix_restores[seq_id, host_slot] = transfer
-        return True
-
-    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
-        """让 compute stream 排在 H2D 之后；不同步 CPU。入队已失败的传输在此抛错。"""
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        self.hybrid_prefix_offload.wait_on_compute(self._prefix_restores[seq_id, host_slot])
-
-    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        """DMA 已落地：交还 staging；active slot 归请求所有，随请求结束回收。"""
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        self.hybrid_prefix_offload.release(self._prefix_restores.pop((seq_id, host_slot)))
-
-    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
-        """放弃一趟在飞的 H2D：先确认拷贝停了，再回收 staging 与 active slot。
-
-        顺序不能反——目标 slot 还在被 DMA 写的时候把它还给别的请求，会让那个请求的
-        state 在前向中途被改写。
-        """
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        transfer = self._prefix_restores.pop((seq_id, host_slot), None)
-        if transfer is not None:
-            self.hybrid_prefix_offload.drain_transfer(transfer)
-        self.hybrid_state_pool.release_slot_if_owned(seq_id, transfer.state_slot if transfer else -1)
-
-    def poll_prefix_capture(self, host_slot: int) -> bool:
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        return self.hybrid_prefix_offload.poll(self._prefix_captures[host_slot])
-
-    def release_prefix_capture(self, host_slot: int) -> None:
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        self.hybrid_prefix_offload.release(self._prefix_captures.pop(host_slot))
-
-    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
-        if self.hybrid_prefix_offload is None:
-            raise RuntimeError("hybrid prefix offload pool 未初始化")
-        return self.hybrid_prefix_offload.poll(self._prefix_restores[seq_id, host_slot])
-
-    def start_hybrid_swap_out(self, seq_id: int, generation: int, block_ids: list[int]) -> dict[str, int]:
-        """由 scheduler 安全点发起 D2H；source KV/GDN 仍保持被请求拥有。"""
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        self.hybrid_swap_manager.start_swap_out(seq_id, generation, block_ids)
-        return self.hybrid_swap_manager.checkpoint_bytes(seq_id, generation)
-
-    def poll_hybrid_swap_out(self, seq_id: int, generation: int) -> bool:
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        return self.hybrid_swap_manager.poll_swap_out(seq_id, generation)
-
-    def release_hybrid_swap_source(self, seq_id: int, generation: int) -> None:
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        self.hybrid_swap_manager.release_source(seq_id, generation)
-
-    def start_hybrid_restore(
-        self, seq_id: int, generation: int, block_ids: list[int], h2d_blocks: list[bool] | None = None
-    ) -> int:
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        record = self.hybrid_swap_manager.start_restore(seq_id, generation, block_ids, h2d_blocks)
-        return record.restore_h2d_bytes
-
-    def poll_hybrid_restore(self, seq_id: int, generation: int) -> bool:
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        return self.hybrid_swap_manager.poll_restore(seq_id, generation)
-
-    def finish_hybrid_restore(self, seq_id: int, generation: int) -> None:
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        self.hybrid_swap_manager.wait_for_restore(seq_id, generation)
-        self.hybrid_swap_manager.complete_restore(seq_id, generation)
-
-    def discard_hybrid_checkpoint(self, seq_id: int, generation: int) -> None:
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        self.hybrid_swap_manager.discard_after_completion(seq_id, generation)
-
-    def discard_failed_hybrid_checkpoint(self, seq_id: int, generation: int) -> None:
-        if self.hybrid_swap_manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        self.hybrid_swap_manager.discard_failed_after_completion(seq_id, generation)
 
     def release_sequence_states(self, seq_ids: list[int]) -> None:
         """释放 finish/abort/preempt 序列拥有的 draft 与 GDN persistent state。"""
