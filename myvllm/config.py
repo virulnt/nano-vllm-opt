@@ -24,9 +24,9 @@ class Config:
     max_model_len: int = 4096  # 模型的上下文极限
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
-    # None 为 auto：Qwen3.5 text-only 解析为 True，其它模型为 False。Qwen3.5 hybrid decode
-    # 的 CUDA graph 回放有未修复缺陷（非法访存或静默错误输出，见 benchmark/config.py），
-    # 默认不能落进那条路径；显式 bool 优先，解析结果写回字段并记日志。
+    # None 为 auto：Qwen3.5 text-only 保守地解析为 True，其它模型为 False。host checkpoint
+    # 层与 hybrid_swap 在能力矩阵中要求 eager；FP8 KV graph 的端到端性能尚待验证。显式 bool
+    # 优先，解析结果写回字段并记日志。
     enforce_eager: bool | None = None
     hf_config: AutoConfig | None = None
     eos: int = -1  # 未设置；0 是合法 token id，不能作哨兵。

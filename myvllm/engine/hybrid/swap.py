@@ -1,15 +1,11 @@
-"""Qwen3.5 hybrid-state checkpoint transfer owned by the rank-0 ModelRunner.
+"""rank-0 ModelRunner 的 Qwen3.5 hybrid-state checkpoint 传输。
 
-A checkpoint is intentionally a raw-storage snapshot: paged KV payload/scale pages and
-GDN conv/recurrent state cross the host boundary without quantization or conversion.
-The scheduler owns request state transitions; this module owns CUDA streams, events and
-leases.  Neither side may publish a half-restored checkpoint.
+checkpoint 保持 raw storage：paged KV payload/scale 与 GDN conv/recurrent state 跨 host
+边界时均不量化、不转换。scheduler 负责请求状态机；本模块只负责 CUDA stream、event 与
+lease，且必须让两部分汇入同一个完成 event 后才可发布，避免可见半份 checkpoint。
 
-The two halves have different geometry but share one pinned host page pool.  Paged KV is
-divisible along the token axis and occupies one page per staging chunk.  GDN state is one
-logical byte stream spread over as many of the same pages as necessary.  Chunking changes
-only the *copy* granularity: both halves still join one completion event, so the checkpoint
-is still published atomically at one token boundary (H2/H3).
+KV 按 token axis 分 chunk，每个 chunk 占一个 pinned page；GDN 则作为逻辑字节流跨同一
+页池。chunking 只改变 copy 粒度，不改变 checkpoint 在 token boundary 原子发布的契约。
 """
 
 from __future__ import annotations
@@ -38,8 +34,7 @@ def kv_chunk_bytes(payload: torch.Tensor, scale_cache: torch.Tensor | None, chun
 
 @dataclass(frozen=True)
 class HybridSwapHostGeometry:
-    """统一 pinned 页池的分配几何；padding 计入分配但不计入传输字节。"""
-
+    """统一 pinned host 页池的布局参数；padding 计入分配但不计入传输字节。"""
     budget_bytes: int
     page_bytes: int
     payload_page_bytes: int
@@ -63,7 +58,12 @@ def host_pool_geometry(
     chunk_blocks: int,
     host_bytes: int,
 ) -> HybridSwapHostGeometry:
-    """计算统一 host 页池几何，并在任何 pinned allocation 前校验最小容量。"""
+    """计算统一 host 页池几何，不执行 pinned allocation。
+
+    Raises:
+        TypeError: ``host_bytes`` 不是整数。
+        ValueError: checkpoint/chunk 容量非法，或预算不足一个完整 checkpoint。
+    """
     if max_checkpoints < 1 or max_blocks_per_checkpoint < 1:
         raise ValueError("hybrid swap checkpoint 容量和 block 容量必须 >= 1")
     if chunk_blocks < 1:
@@ -131,19 +131,7 @@ def chunk_blocks_for_budget(
     max_blocks_per_checkpoint: int,
     expected_block_bytes: int | None = None,
 ) -> int:
-    """把 chunk 的字节预算换算成块数。
-
-    被约束的是 GPU staging 的字节数。单个 KV block 的字节数随 ``kvcache_block_size``
-    变化（Qwen3.5 的 fp16 KV 强制 256，是默认 16 的十六倍），所以直接用块数表达预算
-    会让同一个默认值在不同 block size 下相差同样的倍数。至多不超过一个满长度
-    checkpoint——再大的预算也没有东西可搬。
-
-    预算装不下一个 block 时**显式失败**。搬运的最小单位就是一个 block，向上取整到一块
-    会让实际 staging 超出用户给的字节数（block 8 MiB 时，4 MiB 的预算仍会分配 8 MiB），
-    「staging 受 chunk_bytes 严格约束」这个契约随之失效。host tier 那一侧
-    （``hybrid_swap_host_bytes``）预算不足时已经是硬失败，两侧必须一致，也符合 H10
-    对静默降级的禁止。
-    """
+    """根据 staging 字节预算计算每个 swap chunk 可容纳的 KV block 数。"""
     block_bytes = kv_chunk_bytes(payload, scale_cache, 1)
     if expected_block_bytes is not None:
         assert block_bytes == expected_block_bytes, (
@@ -174,7 +162,7 @@ class TransferPhase(Enum):
 
 @dataclass
 class HybridStateCheckpoint:
-    """One generation-bound raw checkpoint and its bounded pool lease."""
+    """与 ``(seq_id, generation)`` 绑定的 raw checkpoint 及其有界资源 lease。"""
 
     seq_id: int
     generation: int
@@ -196,19 +184,18 @@ class HybridStateCheckpoint:
     restore_started_at: float | None = None
     restore_ready_at: float | None = None
     cleanup_ready: bool = False
-    # prefix-aware restore：写入目的 KV 的 miss 块数、实际搬运的 chunk 数与字节数。
-    # 部分命中 chunk 仍整段 H2D 到 staging，只跳过对命中块的 scatter。
+    # prefix-aware restore 以 chunk 为 H2D 最小单位；部分命中也必须整段搬到 staging，
+    # 因而字节数按 chunk 而非 miss block 计，scatter 才跳过已命中的块。
     restore_h2d_blocks: int = 0
     restore_h2d_chunks: int = 0
     restore_h2d_bytes: int = 0
 
 
 class HybridSwapManager:
-    """Preallocated pinned/staging pools for Qwen3.5 request-state transfers.
+    """管理 Qwen3.5 请求状态换出的预分配 pinned/staging pool。
 
-    Every public operation verifies ``(seq_id, generation)`` before touching a lease.
-    This prevents an old CUDA event from releasing a slot reused by a later request with
-    the same sequence id.  The manager never synchronizes the CPU in normal operation.
+    所有公开操作均以 ``(seq_id, generation)`` 定位 lease，防止旧 CUDA event 释放同一
+    ``seq_id`` 后续请求复用的 slot。正常路径仅轮询 event，不在 CPU 上同步。
     """
 
     def __init__(
@@ -253,54 +240,55 @@ class HybridSwapManager:
         self._free_pages = list(range(geometry.page_count - 1, -1, -1))
         self._compute_events = [torch.cuda.Event() for _ in range(max_checkpoints)]
         self._transfer_events = [torch.cuda.Event() for _ in range(max_checkpoints)]
-        # 索引表按 lease 整条写入一次并随传输一起入队；它是唯一独立的 pinned
-        # allocation，且已从总预算中扣除。
+        # index 是唯一独立的 pinned allocation，按 lease 整行写入并随 copy 入队；其容量已
+        # 从 host 预算扣除，不能与 arena 页混用。
         self.index_staging = torch.empty(
             (max_checkpoints, max_blocks_per_checkpoint), dtype=torch.int64, device=payload.device
-        )
+        )  # (max_checkpoints, max_blocks_per_checkpoint)
         self.index_host = torch.empty(
             (max_checkpoints, max_blocks_per_checkpoint), dtype=torch.int64, device="cpu", pin_memory=True
-        )
+        )  # (max_checkpoints, max_blocks_per_checkpoint)
         self.host_arena = torch.empty(
             (geometry.page_count, geometry.page_bytes),
             dtype=torch.uint8,
             device="cpu",
             pin_memory=True,
-        )
+        )  # (page_count, page_bytes)
 
-        # GPU staging 是单个 chunk 大小的 gather/scatter 工作区，与 max_model_len 无关。
-        # typed host views 只解释 arena storage；每行的 stride 仍是完整页大小，所以
-        # payload 与 scale 虽共用一页却不会互相覆盖。
-        # payload      (2, num_layers, num_blocks,    block_size, num_kv_heads, head_dim)
-        # chunk_shape  (2, num_layers, chunk_blocks,  block_size, num_kv_heads, head_dim)
+        # typed host view 的 row stride 保持完整 page；payload 与 scale 共用页面但区间不重叠。
+        # staging 只容纳一个 chunk，故其分配不随 max_model_len 增长。
         chunk_shape = tuple(payload.shape[:2]) + (chunk_blocks,) + tuple(payload.shape[3:])
-        self.payload_staging = torch.empty(chunk_shape, dtype=payload.dtype, device=payload.device)
-        payload_bytes = self.host_arena[:, : geometry.payload_page_bytes]
+        self.payload_staging = torch.empty(
+            chunk_shape, dtype=payload.dtype, device=payload.device
+        )  # (2, num_layers, chunk_blocks, block_size, num_kv_heads, head_dim)
+        payload_bytes = self.host_arena[:, : geometry.payload_page_bytes]  # (page_count, payload_page_bytes)
         self.payload_host = payload_bytes.view(payload.dtype).view(
             geometry.page_count, *chunk_shape
-        )
+        )  # (page_count, 2, num_layers, chunk_blocks, block_size, num_kv_heads, head_dim)
         if scale_cache is None:
             self.scale_staging = self.scale_host = None
         else:
-            # scale_chunk_shape (2, num_layers, chunk_blocks, block_size, num_kv_heads)
             scale_chunk_shape = tuple(scale_cache.shape[:2]) + (chunk_blocks,) + tuple(scale_cache.shape[3:])
             self.scale_staging = torch.empty(
                 scale_chunk_shape, dtype=scale_cache.dtype, device=payload.device
-            )
+            )  # (2, num_layers, chunk_blocks, block_size, num_kv_heads)
             scale_start = geometry.payload_page_bytes
-            scale_bytes = self.host_arena[:, scale_start : scale_start + geometry.scale_page_bytes]
+            scale_bytes = self.host_arena[
+                :, scale_start : scale_start + geometry.scale_page_bytes
+            ]  # (page_count, scale_page_bytes)
             self.scale_host = scale_bytes.view(scale_cache.dtype).view(
                 geometry.page_count, *scale_chunk_shape
-            )
+            )  # (page_count, 2, num_layers, chunk_blocks, block_size, num_kv_heads)
 
-        # GDN 保持现有连续 GPU staging，但 host 侧按 [conv | recurrent] 逻辑字节流
-        # 跨任意物理页搬运；尾页 padding 留在 arena 内，不计入 checkpoint_bytes。
-        # conv_staging      (num_gdn_layers, conv_dim, kernel)
-        # recurrent_staging (num_gdn_layers, num_value_heads, key_dim, value_dim)
+        # GDN host 端按 [conv | recurrent] 逻辑字节流跨页；最后一页 padding 不属于 checkpoint。
         conv_shape = (*state_pool.conv_states.shape[:1], *state_pool.conv_states.shape[2:])
-        self.conv_staging = torch.empty(conv_shape, dtype=state_pool.conv_states.dtype, device=payload.device)
+        self.conv_staging = torch.empty(
+            conv_shape, dtype=state_pool.conv_states.dtype, device=payload.device
+        )  # (num_gdn_layers, conv_dim, kernel)
         recurrent_shape = (*state_pool.recurrent_states.shape[:1], *state_pool.recurrent_states.shape[2:])
-        self.recurrent_staging = torch.empty(recurrent_shape, dtype=torch.float32, device=payload.device)
+        self.recurrent_staging = torch.empty(
+            recurrent_shape, dtype=torch.float32, device=payload.device
+        )  # (num_gdn_layers, num_value_heads, key_dim, value_dim)
 
     @property
     def active_count(self) -> int:
@@ -456,7 +444,11 @@ class HybridSwapManager:
         return indexes
 
     def start_swap_out(self, seq_id: int, generation: int, block_ids: list[int]) -> HybridStateCheckpoint:
-        """Queue a whole-state D2H copy without releasing source resources."""
+        """排队完整 checkpoint 的 D2H copy，但不释放 source resource。
+
+        返回的记录在 ``poll_swap_out`` 确认完成前不可发布或清理；``block_ids`` 不能为空且
+        不得超过单 checkpoint 容量。
+        """
         if len(block_ids) > self.max_blocks_per_checkpoint:
             raise HybridSwapCapacityError(
                 f"seq {seq_id} 需要 {len(block_ids)} KV blocks，checkpoint 上限为 {self.max_blocks_per_checkpoint}"
@@ -543,7 +535,7 @@ class HybridSwapManager:
             raise RuntimeError(failure) from error
 
     def poll_swap_out(self, seq_id: int, generation: int) -> bool:
-        """Publish D2H readiness only when all KV and GDN copies share a completed event."""
+        """仅当同一 event 汇入的全部 KV 与 GDN D2H copy 完成时发布就绪状态。"""
         record = self._record(seq_id, generation)
         if record.phase not in (TransferPhase.FAILED, TransferPhase.SWAPPING_OUT):
             # 已发布的 checkpoint 仍算完成；RESTORING 是另一趟传输，不由这里回答。
@@ -556,7 +548,7 @@ class HybridSwapManager:
         return True
 
     def release_source(self, seq_id: int, generation: int) -> None:
-        """Release the old GDN slot after (and only after) D2H completion."""
+        """仅在 D2H 完成后释放旧 GDN slot。"""
         record = self._record(seq_id, generation)
         if record.phase is not TransferPhase.SWAPPED:
             raise RuntimeError("D2H 未完成时不能释放 hybrid swap source state")
@@ -572,14 +564,20 @@ class HybridSwapManager:
         block_ids: list[int],
         h2d_blocks: list[bool] | None = None,
     ) -> HybridStateCheckpoint:
-        """Reserve new resources and queue the H2D plus KV scatter.
+        """预留目的资源并排队 H2D 与 KV scatter。
 
         Args:
-            block_ids: 目的块表，与 checkpoint 等长。
-            h2d_blocks: 与 ``block_ids`` 等长的掩码；``False`` 的块仍驻留 GPU prefix cache，
-                其内容以 GPU 为准、不被 host 副本覆盖。``None`` 表示全部回传。host 页按
-                chunk 组织，H2D 仍以 chunk 为粒度，但没有任何 miss 的 chunk 整段跳过；
-                scatter 只写 miss 块。GDN state 与掩码无关，总是整份精确恢复。
+            seq_id: 请求标识，须与现有 checkpoint 一致。
+            generation: 请求代次，须与现有 checkpoint 一致。
+            block_ids: 目的 KV block table，长度须与 checkpoint 相同。
+            h2d_blocks: 与 ``block_ids`` 等长的掩码。``False`` 表示对应块仍在 GPU prefix
+                cache，必须保留 GPU 内容。H2D 仍以 chunk 为粒度：全命中 chunk 跳过，部分
+                命中 chunk 整段传至 staging 后只 scatter miss 块；GDN 不参与 prefix 复用，
+                始终精确恢复。
+
+        Raises:
+            RuntimeError: checkpoint 未处于 ``SWAPPED`` 状态。
+            ValueError: block table 或掩码长度不匹配。
         """
         record = self._record(seq_id, generation)
         if record.phase is not TransferPhase.SWAPPED:
@@ -625,8 +623,8 @@ class HybridSwapManager:
                     else:
                         scatter_indexes = chunk_indexes[misses]
                         staging_slice = torch.tensor(misses, dtype=torch.int64, device=self.payload.device)
-                    # CUDA has no float8 index_copy_ kernel.  Copy raw storage so FP8 remains
-                    # lossless and every payload dtype shares the checkpoint byte contract.
+                    # CUDA 没有 float8 ``index_copy_`` kernel；按 raw storage scatter 才能无损
+                    # 还原 FP8，并让所有 payload dtype 遵守同一 checkpoint 字节契约。
                     self.payload.view(torch.uint8).index_copy_(
                         2,
                         scatter_indexes,
@@ -652,7 +650,7 @@ class HybridSwapManager:
         return record
 
     def poll_restore(self, seq_id: int, generation: int) -> bool:
-        """Return ready only after KV and GDN H2D/scatter completion has joined."""
+        """仅当同一 event 汇入的 KV 与 GDN H2D/scatter 均完成时返回 ``True``。"""
         record = self._record(seq_id, generation)
         if record.phase not in (TransferPhase.FAILED, TransferPhase.RESTORING):
             return False
@@ -664,20 +662,21 @@ class HybridSwapManager:
         return True
 
     def wait_for_restore(self, seq_id: int, generation: int) -> None:
-        """Make the next compute step observe the complete restored checkpoint."""
+        """让下一次 compute 等待完整恢复的 checkpoint，不能替代 ``poll_restore``。"""
         record = self._record(seq_id, generation)
         if record.phase is not TransferPhase.RESTORING or record.event is None:
             raise RuntimeError("没有待计算流等待的 hybrid restore event")
         torch.cuda.current_stream(self.payload.device).wait_event(record.event)
 
     def complete_restore(self, seq_id: int, generation: int) -> None:
+        """消费已由 ``poll_restore`` 确认的 checkpoint 并归还其 lease。"""
         record = self._record(seq_id, generation)
         if record.phase is not TransferPhase.RESTORING or record.restore_ready_at is None:
             raise RuntimeError("H2D 未完成时不能消费 hybrid checkpoint")
         self._release_lease(record)
 
     def discard_after_completion(self, seq_id: int, generation: int) -> None:
-        """Abort/error cleanup; callers must poll the in-flight event before invoking."""
+        """清理 abort/error 的 checkpoint；调用方须先确认在飞 event 已完成。"""
         record = self._record(seq_id, generation)
         if record.phase is TransferPhase.FAILED:
             self.discard_failed_after_completion(seq_id, generation)
@@ -693,13 +692,13 @@ class HybridSwapManager:
         elif record.phase is TransferPhase.SWAPPED:
             pass
         if record.phase is TransferPhase.SWAPPED and not record.source_released:
-            # Source can still be owned when an abort raced with D2H completion.
+            # abort 与 D2H 完成竞争时，source 仍可能未释放，故在归还 lease 前释放它。
             self.state_pool.release_slot(seq_id, record.source_slot)
             record.source_released = True
         self._release_lease(record)
 
     def discard_failed_after_completion(self, seq_id: int, generation: int) -> None:
-        """Fatal transfer/source-release cleanup，不释放身份已变化的 GDN slot。"""
+        """清理失败传输或 source-release 失败；不释放已变更归属的 GDN slot。"""
         record = self._record(seq_id, generation)
         if record.phase not in (TransferPhase.FAILED, TransferPhase.SWAPPED):
             raise RuntimeError(f"hybrid transfer phase={record.phase.name} 不能走失败清理")
@@ -723,6 +722,7 @@ class HybridSwapManager:
         return self._record(seq_id, generation)
 
     def checkpoint_bytes(self, seq_id: int, generation: int) -> dict[str, int]:
+        """返回 checkpoint 内容的分项字节数；不含内部 index staging。"""
         record = self._record(seq_id, generation)
         blocks = record.num_blocks
         result = {"kv_payload": self.payload[:, :, :blocks].numel() * self.payload.element_size(),

@@ -172,7 +172,7 @@ uv run python main.py --model "$HOME/huggingface/Qwen3.5-4B" --no-fp8-kv  # BF16
 
 | 优化 | 开关 | 前置条件 |
 | --- | --- | --- |
-| eager 执行 | `enforce_eager`，默认 `None`：Qwen3.5 解析为 `True`，其它模型为 `False` | Qwen3.5 hybrid decode 的 CUDA graph 回放存在未修复缺陷，显式 `False` 仍允许但只作 benchmark 对照 |
+| eager 执行 | `enforce_eager`，默认 `None`：Qwen3.5 解析为 `True`，其它模型为 `False` | 显式 `False` 时，Qwen3.5 hybrid decode 仅对已捕获的精确 batch bucket 回放 CUDA graph；其余 batch eager 执行以避免 padding 行改写 GDN state。CPU checkpoint 层与 `hybrid_swap` 仍要求 `True` |
 | GDN decode 前端融合 | `gdn_decode_frontend_backend`，默认 `"auto"`：Qwen3.5 text-only、TP=1、BF16 且几何匹配时解析为 `"cuda"`，否则 `"unfused"` | 显式 `"cuda"` 不满足条件时报错；要求 sm_89；与 unfused 路径逐位一致 |
 | producer 量化融合 | `w8a8_producer_fusion=True`（默认）与 `operator_backend="cutlass"`（默认，FP8 producer 解析为 `"cuda"`） | 需要 `quantization="w8a8_fp8"` 产物；GDN 归一化门控与 attention 输出门控直接产出 FP8 per-token 量化，跳过中间 BF16 |
 | 混合前缀复用 | `enable_prefix_cache=True`（默认）；GPU 层 `hybrid_state_cache_slots` / `hybrid_state_cache_interval` | KV 前缀命中被夹紧到已有 GDN checkpoint 的边界；命中边界没有 checkpoint 时先在该处播种，下一次同前缀请求才命中 |

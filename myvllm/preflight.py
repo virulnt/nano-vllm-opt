@@ -377,7 +377,9 @@ def run_preflight(
         logger.info(
             "enforce_eager=None 解析为 %r%s",
             config.enforce_eager,
-            "（Qwen3.5 hybrid decode 的 CUDA graph 回放存在未修复缺陷）" if is_qwen35 else "",
+            "（Qwen3.5 的 host checkpoint 层/hybrid_swap 要求 eager；FP8 KV graph 性能尚待验证）"
+            if is_qwen35
+            else "",
         )
     if config.hybrid_state_host_bytes is None:
         host_error = _auto_hybrid_state_host_error(config)
@@ -482,7 +484,7 @@ def run_preflight(
         if config.eagle3_draft_kv_max_tokens is None:
             config.eagle3_draft_kv_max_tokens = config.max_model_len
         assert config.eagle3_draft_kv_max_tokens >= 1
-    # 多进程 worker 与广播 RPC 已移除：tp>1 没有执行路径，必须在配置期显式拒绝，
-    # 否则 NCCL 会等待永远不会出现的其他 rank。放在各特性自己的 tp 检查之后，
-    # 让更具体的拒绝原因先报出来；字段保留是为了 benchmark 的 resolved_config 格式不变。
+    # 多进程 worker 与广播 RPC 已移除：tp>1 没有执行路径，必须在配置期显式拒绝。
+    # 放在各特性自己的 tp 检查之后，让更具体的拒绝原因先报出来；字段保留是为了
+    # benchmark 的 resolved_config 格式不变。
     assert config.tensor_parallel_size == 1, "仅支持 tensor_parallel_size=1（tp=1）：多进程 worker 已移除"

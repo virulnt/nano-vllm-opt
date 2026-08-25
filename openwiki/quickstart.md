@@ -24,7 +24,7 @@ BF16 权重压缩 KV 预算；长上下文让历史 KV 页持续占用固定池�
 - **W8A8：** 正式引擎只加载 compressed-tensors 的 INT8/FP8 工件；`config_groups` 决定执行语义。在线 `int8`、`rtn.py`、`smoothquant.py` 仅为对照或数学 oracle，不能替代生产血缘。详见[正式 W8A8](quantization/w8a8.md)。
 - **量化分页 KV：** INT8 为 signed `torch.int8` payload，FP8 为 `torch.float8_e4m3fn` payload；每个 token、每个 KV head 绑定一个 FP32 scale，没有零点。payload、scale 和物理 block 同生共死。详见[分页 KV Cache](architecture/kv-cache.md)。
 - **融合算子：** [算子子系统](operators/overview.md)将 PyTorch、Triton、CUDA/CUTLASS 实现分开；生产路径由 Config 显式选定，目标实现不可用必须报错，不允许 silent fallback。
-- **PagedEviction：** `Scheduler` 在 running decode 追加页失败、且压力状态已进入 CRITICAL 时，委托 `PagedEvictionRunner` 以 sidecar 分数从 active 序列回收一个合格的完整独占物理页；引用归零才真正回收池容量。它建立在 nano-vLLM 已有的前缀哈希、引用计数和空闲队列之上，并非对这些基础机制的原创。
+- **前缀缓存与 PagedEviction：** 引用归零但保留完整链式 hash 的物理页进入空闲前缀缓存；默认 ARC 以 T1/T2 与 ghost 历史在近期性和频率间调整，只管理空闲可复用页。与之独立地，`Scheduler` 在 running decode 追加页失败、且压力状态已进入 CRITICAL 时，委托 `PagedEvictionRunner` 以 sidecar 分数从 active 序列回收一个合格的完整独占物理页；引用归零才真正回收池容量。两者的边界见[ARC 前缀缓存](architecture/prefix-cache.md)和[分页 KV Cache](architecture/kv-cache.md)。
 
 ## 执行链路
 
@@ -63,7 +63,7 @@ README 的冻结批次提供带配置边界的性能/质量结果，详见[性�
 ## 章节地图
 
 - [架构总览](architecture/overview.md)：能力边界、主线关系与系统归属。
-- [引擎执行](architecture/engine.md)与[分页 KV Cache](architecture/kv-cache.md)：调度、块表、布局、前缀复用和驱逐。
+- [引擎执行](architecture/engine.md)、[运行时所有权](architecture/runtime-ownership.md)、[分页 KV Cache](architecture/kv-cache.md)与[ARC 前缀缓存](architecture/prefix-cache.md)：调度提交、GPUWorker/传输边界、内存预算、块表、量化布局、前缀复用和两类回收。
 - [正式 W8A8](quantization/w8a8.md)与[其他量化路径](quantization/other-paths.md)：生产工件、后端与 oracle 边界。
 - [模型与层](model/layers.md)：模型注册、Linear、attention 和 sampler。
 - [算子](operators/overview.md)：契约、后端和具体 kernel 的分层。
@@ -75,7 +75,9 @@ README 的冻结批次提供带配置边界的性能/质量结果，详见[性�
 | 变更领域或意图 | 相关页面 | 精确入口 | 重要符号或类型 | 聚焦测试 | 最小验证 |
 |---|---|---|---|---|---|
 | 调度、混合批或抢占 | [引擎执行](architecture/engine.md) | `myvllm/engine/scheduler.py` | `Scheduler.schedule`、`postprocess` | `tests/engine/test_scheduler.py`、`test_mixed_prefill.py` | `uv run pytest tests/engine/test_scheduler.py tests/engine/test_mixed_prefill.py -q` |
-| KV layout、写读或驱逐 | [分页 KV Cache](architecture/kv-cache.md) | `myvllm/engine/kv_layout.py`、`eviction.py` | `KVQuantMode`、`build_kv_cache`、`PagedEvictionRunner` | `test_kv_layout.py`、`test_kv_backend.py`、`test_eviction_policy.py` | `uv run pytest tests/engine/kv_cache/test_kv_layout.py tests/engine/kv_cache/test_kv_backend.py tests/engine/kv_cache/test_eviction_policy.py -q` |
+| KV layout、写读或 active 驱逐 | [分页 KV Cache](architecture/kv-cache.md) | `myvllm/engine/kv/layout.py`、`eviction.py` | `KVQuantMode`、`build_kv_cache`、`PagedEvictionRunner` | `test_kv_layout.py`、`test_kv_backend.py`、`test_eviction_policy.py` | `uv run pytest tests/engine/kv_cache/test_kv_layout.py tests/engine/kv_cache/test_kv_backend.py tests/engine/kv_cache/test_eviction_policy.py -q` |
+| 前缀命中、空闲块复用或 ARC 替换 | [ARC 前缀缓存](architecture/prefix-cache.md) | `myvllm/engine/kv/prefix_cache.py`、`block_manager.py` | `ArcFreeBlockQueue`、`make_free_block_queue`、`BlockManager.hash_blocks` | `test_prefix_arc.py`、`test_prefix_evictor.py`、`test_block_manager_prefix.py` | `uv run pytest tests/engine/kv_cache/test_prefix_arc.py tests/engine/kv_cache/test_prefix_evictor.py tests/engine/kv_cache/test_block_manager_prefix.py -q` |
+| GPUWorker、传输 hook 或 KV 容量规划 | [运行时所有权](architecture/runtime-ownership.md) | `myvllm/engine/worker.py`、`runtime_client.py`、`runtime_memory.py` | `GPUWorker`、`RuntimeClient`、`plan_runtime_memory` | `test_runtime_client.py`、`test_runtime_memory.py` | `uv run pytest tests/engine/test_runtime_client.py tests/engine/test_runtime_memory.py -q` |
 | compressed-tensors W8A8 或 Linear | [正式 W8A8](quantization/w8a8.md) | `myvllm/quant/compressed_tensors.py`、`layers/linear.py` | `inspect_quant_artifact`、`resolve_linear_backend`、`LinearBase` | `test_w8a8_loader.py`、`test_compressed_tensors_fp8.py` | `uv run pytest tests/quantization/test_w8a8_loader.py tests/quantization/test_compressed_tensors_fp8.py tests/quantization/test_quant_scheme.py -q` |
 | attention、融合量化、GEMM 或 W4A16 | [算子](operators/overview.md) | `operators/`、`myvllm/config.py`、`myvllm/layers/linear.py` | `Config._resolve_operator_backend`、`paged_prefill_quantized_cuda`、W4A16 的 Triton hard import | 各族 `operators/*/test.py`；W4A16 聚焦测试未由当前可读树证实 | `uv run python operators/mini_flash_attention/test.py --backends pytorch,triton`；W4A16 改动按其实际测试入口运行 |
 | 模型层或新 architecture | [模型与层](model/layers.md) | `myvllm/engine/model_runner.py`、`myvllm/models/`、`myvllm/layers/` | `MODEL_REGISTRY`、`get_model_class`、`packed_modules_mapping` | `tests/engine/test_model_runner_spec.py` | `uv run pytest tests/engine/test_model_runner_spec.py -q` |

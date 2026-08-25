@@ -1,5 +1,4 @@
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
@@ -110,16 +109,16 @@ def set_w8a8_fp8_gemm_backend(mode: str) -> None:
 
 
 def divide(numerator, denominator):
-    """执行要求整除的维度划分，避免 TP shard 被静默截断。"""
+    """执行要求整除的维度划分，避免形状被静默截断。"""
     assert numerator % denominator == 0
     return numerator // denominator
 
 
 class LinearBase(nn.Module):
-    """FP、W8A8 与在线 INT8 线性层的公共存储和执行入口。
+    """单卡 FP、W8A8 与在线 INT8 线性层的公共存储和执行入口。
 
-    权重遵循 ``[out_features, in_features]``；具体子类决定 TP 分片维与 collective。
-    ``forward_quantized`` 只接受上游已经生成的 per-token A8，不允许再次动态量化。
+    权重遵循 ``[out_features, in_features]``；``forward_quantized`` 只接受上游已经
+    生成的 per-token A8，不允许再次动态量化。
     """
 
     quantizable = False
@@ -135,8 +134,8 @@ class LinearBase(nn.Module):
     ):
         super().__init__()
         self.tp_dim = tp_dim
-        self.tp_rank = dist.get_rank()
-        self.tp_size = dist.get_world_size()
+        self.tp_rank = 0
+        self.tp_size = 1
         # 预量化输入不再携带原始 FP 激活，输出 dtype 必须在模型构造期固定。
         self.output_dtype = torch.get_default_dtype()
         self.quant_mode = _QUANT_MODE if self.quantizable and quantize else None
@@ -185,7 +184,7 @@ class LinearBase(nn.Module):
         output_offset: int | None = None,
         output_size: int | None = None,
     ) -> None:
-        """复制已完成 TP 切分的权重；packed offset 始终沿输出维。"""
+        """复制加载权重；packed offset 始终沿输出维。"""
         target = param.data if output_offset is None else param.data.narrow(0, output_offset, output_size)
         if not self.quantized or loaded_weight.dtype == self.weight.dtype:
             target.copy_(loaded_weight)
@@ -227,7 +226,7 @@ class LinearBase(nn.Module):
         *,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """四类量化 Linear 共用的 GEMM、bias 与 Row-TP 收敛路径。
+        """四类量化 Linear 共用的 GEMM 与 bias 路径。
 
         GEMM 后端由 ``self.execution_plan`` 在构造期解析（见 __init__），本方法
         不关心具体是 INT8 还是 FP8 kernel——两条方案共用同一调用约定
@@ -244,10 +243,8 @@ class LinearBase(nn.Module):
                 self.weight_scale,
                 out_dtype=out_dtype,
             )
-        if self.bias is not None and (self.tp_dim != 1 or self.tp_rank == 0):
+        if self.bias is not None:
             y = y + self.bias
-        if self.tp_dim == 1 and self.tp_size > 1:
-            dist.all_reduce(y)
         return y
 
     def forward_quantized(self, x_q: torch.Tensor, x_scale: torch.Tensor) -> torch.Tensor:
@@ -256,7 +253,7 @@ class LinearBase(nn.Module):
 
 
 class ColumnParallelLinear(LinearBase):
-    """沿输出维切分权重；每个 rank 返回自己的输出 shard。"""
+    """完整输出维的线性投影。"""
 
     quantizable = True
 
@@ -268,7 +265,7 @@ class ColumnParallelLinear(LinearBase):
         *,
         quantize: bool = True,
     ):
-        tp_size = dist.get_world_size()
+        tp_size = 1
         super().__init__(input_size, divide(output_size, tp_size), bias, 0, quantize=quantize)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
@@ -312,7 +309,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
 
 
 class QKVParallelLinear(ColumnParallelLinear):
-    """按本 rank 的 query heads 与 KV heads 打包 Q/K/V 投影。"""
+    """打包 Q/K/V 的单卡线性投影。"""
 
     def __init__(
         self,
@@ -324,7 +321,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         *,
         quantize: bool = True,
     ):
-        tp_size = dist.get_world_size()
+        tp_size = 1
         total_num_kv_heads = total_num_kv_heads or total_num_heads
         self.head_size = head_size
         self.num_heads = divide(total_num_heads, tp_size)
@@ -351,7 +348,7 @@ class QKVParallelLinear(ColumnParallelLinear):
 
 
 class RowParallelLinear(LinearBase):
-    """沿输入维切分权重，并用 all-reduce 汇总各 rank 的部分输出。"""
+    """完整输入维的线性投影。"""
 
     quantizable = True
 
@@ -363,7 +360,7 @@ class RowParallelLinear(LinearBase):
         *,
         quantize: bool = True,
     ):
-        tp_size = dist.get_world_size()
+        tp_size = 1
         super().__init__(divide(input_size, tp_size), output_size, bias, 1, quantize=quantize)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
@@ -383,7 +380,5 @@ class RowParallelLinear(LinearBase):
             x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
             return self._forward_w8a8(x_q, x_scale, out_dtype=x.dtype)
         else:
-            y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
-        if self.tp_size > 1:
-            dist.all_reduce(y)
+            y = F.linear(x, self.weight, self.bias)
         return y

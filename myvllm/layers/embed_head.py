@@ -1,5 +1,4 @@
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
@@ -7,11 +6,7 @@ from myvllm.utils.context import get_context
 
 
 class VocabParallelEmbedding(nn.Module):
-    """沿词表维切分的 embedding。
-
-    每个 TP rank 只保存自己的连续词表区间；越界 token 在本地置零，随后通过
-    all-reduce 合成完整 embedding。
-    """
+    """单卡完整词表 embedding。"""
 
     def __init__(
         self,
@@ -19,8 +14,8 @@ class VocabParallelEmbedding(nn.Module):
         embedding_dim: int,
     ):
         super().__init__()
-        self.tp_rank = dist.get_rank()
-        self.tp_size = dist.get_world_size()
+        self.tp_rank = 0
+        self.tp_size = 1
         assert num_embeddings % self.tp_size == 0
         self.num_embeddings = num_embeddings
         self.num_embeddings_per_partition = self.num_embeddings // self.tp_size
@@ -37,18 +32,11 @@ class VocabParallelEmbedding(nn.Module):
         param_data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor):
-        if self.tp_size > 1:
-            mask = (x >= self.vocab_start_idx) & (x < self.vocab_end_idx)
-            x = mask * (x - self.vocab_start_idx)
-        y = F.embedding(x, self.weight)
-        if self.tp_size > 1:
-            y = mask.unsqueeze(1) * y
-            dist.all_reduce(y)
-        return y
+        return F.embedding(x, self.weight)
 
 
 class ParallelLMHead(VocabParallelEmbedding):
-    """复用词表分片权重计算 logits；TP>1 时仅 rank 0 收集完整词表维。"""
+    """复用完整词表 embedding 权重计算 logits。"""
 
     def __init__(
         self,
@@ -67,9 +55,4 @@ class ParallelLMHead(VocabParallelEmbedding):
         elif context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = F.linear(x, self.weight)
-        if self.tp_size > 1:
-            all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
-            dist.gather(logits, all_logits, 0)
-            logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None
-        return logits
+        return F.linear(x, self.weight)
