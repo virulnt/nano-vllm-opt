@@ -98,7 +98,18 @@ def plan_runtime_memory(config, before_gdn: MemoryProfile, world_size: int, afte
         )
     profile = after_gdn or before_gdn
     budget = int(profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - profile.peak + profile.current)
-    num_blocks = (budget - swap_reserve) // block_bytes
+    auto_num_blocks = (budget - swap_reserve) // block_bytes
+    if config.num_kvcache_blocks == -1:
+        num_blocks = auto_num_blocks
+    elif config.num_kvcache_blocks <= 0:
+        raise ValueError("num_kvcache_blocks 必须为 -1（auto）或正数")
+    elif config.num_kvcache_blocks > auto_num_blocks:
+        raise MemoryError(
+            "请求的 KV blocks 超过当前安全显存上限："
+            f"requested={config.num_kvcache_blocks}，auto={auto_num_blocks}"
+        )
+    else:
+        num_blocks = config.num_kvcache_blocks
     assert num_blocks > 0
     return RuntimeMemoryPlan(
         active_slots, checkpoint_slots, staging_slots, resident, host_capacity, swap_reserve,

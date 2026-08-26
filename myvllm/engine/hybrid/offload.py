@@ -169,6 +169,13 @@ class HybridPrefixOffloadPool:
     def in_flight(self) -> int:
         return len(self._in_flight)
 
+    @staticmethod
+    def _assert_outside_graph_capture() -> None:
+        # graph capture 无法表达跨 stream 的异步传输，而入口随后会领 staging lease：
+        # 必须在任何 lease 副作用之前拒绝。replay 前后在 compute stream 上正常发起不受限。
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("CUDA graph capture 期间禁止发起 GDN 检查点 capture/restore")
+
     def _check_host_slot(self, host_slot: int) -> None:
         if not 0 <= host_slot < self.capacity:
             raise IndexError(f"host 检查点槽位 {host_slot} 越界，容量 {self.capacity}")
@@ -239,6 +246,7 @@ class HybridPrefixOffloadPool:
 
     def start_capture(self, host_slot: int, sequence_id: int) -> HybridPrefixTransfer:
         """把请求当前的 active state 快照下来并异步搬到 host。"""
+        self._assert_outside_graph_capture()
         transfer = self._begin(TransferKind.CAPTURE, host_slot, sequence_id)
         staging = transfer.staging
         source_slot = transfer.state_slot
@@ -266,6 +274,7 @@ class HybridPrefixOffloadPool:
         目标槽位在 ``reserve_slot`` 时刚被 compute stream 清零，所以 copy stream
         必须先等那次清零落地，否则 H2D 写进去的内容会被清零覆盖。
         """
+        self._assert_outside_graph_capture()
         transfer = self._begin(TransferKind.RESTORE, host_slot, sequence_id)
         staging = transfer.staging
         destination_slot = transfer.state_slot

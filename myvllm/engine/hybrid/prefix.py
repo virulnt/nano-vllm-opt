@@ -60,7 +60,7 @@ class HybridStateIndex:
         self._hash_to_slot: dict[int, int] = {}
         self._slot_hash: list[int] = [-1] * capacity
         self._free: deque[int] = deque(range(capacity))
-        # 仅收录 published 槽位；最左端最旧。
+        # 仅收录 published 槽位；lru算法, 最左端最旧。
         self._lru: OrderedDict[int, None] = OrderedDict()
         self._pins: dict[int, int] = {}
 
@@ -68,7 +68,7 @@ class HybridStateIndex:
         return len(self._hash_to_slot)
 
     def lookup(self, content_hash: int) -> int:
-        """查询已发布槽位；无副作用，供可重试的 admission 路径使用。"""
+        """查询已发布槽位；供可重试的 admission 路径使用。"""
         return self._hash_to_slot.get(content_hash, -1)
 
     def longest_checkpointed_prefix(self, block_hashes: list[int]) -> int:

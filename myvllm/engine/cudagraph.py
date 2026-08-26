@@ -116,6 +116,12 @@ class CUDAGraphManager:
         self.signature = self.current_signature()
 
     def replay(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """回放已捕获 batch 的 decode graph。
+
+        外部 runtime dependency（hybrid prefix/swap restore 的 copy stream event）必须由
+        调用方在当前 compute stream 上于本次 replay 之前排好；ordering 由 stream 保证，
+        与 engine step 边界无关。manager 不认识 seq_id、host_slot 或 swap generation。
+        """
         bs = input_ids.size(0)
         context = get_context()
         graph_bs = bs if self._hybrid else next(size for size in self.graph_bs if size >= bs)

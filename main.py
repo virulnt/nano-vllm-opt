@@ -78,7 +78,7 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
     if args.mode == "llm":
         if args.fp8_kv:
             raise ValueError("--fp8-kv 仅支持 --mode qwen35")
-        return LLM(path, enforce_eager=True, tensor_parallel_size=1)
+        return LLM(path, tensor_parallel_size=1)
 
     # eager、GDN decode 前端融合、producer 量化融合、prefix cache、GDN checkpoint 的
     # GPU/CPU 两层与 hybrid_swap 抢占恢复都由 Config 在 Qwen3.5 上按默认值解析；这里只定
