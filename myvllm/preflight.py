@@ -400,8 +400,10 @@ def run_preflight(
             if config.kvcache_block_size % 256 != 0:
                 unsupported.append("flash-attn paged decode 要求 kvcache_block_size 是 256 的倍数")
         elif config.kvcache_dtype == "fp8_per_token_head":
-            if config.attention_backend != "triton":
-                unsupported.append("FP8 KV 要求 attention_backend='triton'")
+            # 两个量化 KV 消费端都覆盖 head_dim=256：CUDA 是性能预设的默认路径；原生
+            # CuTe prefill 与融合 decode 各自按 256 档实例化，由 kernel 入口显式校验。
+            if config.attention_backend not in ("triton", "cuda"):
+                unsupported.append("FP8 KV 要求 attention_backend='triton' 或 'cuda'")
         else:
             unsupported.append("kvcache_dtype 仅支持 'fp16' 或 'fp8_e4m3fn'")
         if config.quantization not in (None, "w8a8_int8", "w8a8_fp8"):

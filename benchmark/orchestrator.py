@@ -87,6 +87,8 @@ class CellRequest:
     seed: int
     model_path: str
     engine_kwargs: dict[str, Any]
+    # Table 2 的场景轴；其它表保持空串，避免为无关表引入另一套 request 类型。
+    scenario: str = ""
     workload: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -101,7 +103,8 @@ class CellRequest:
         return {
             "batch_id": self.batch_id, "table": self.table, "arm": self.arm,
             "group": self.group, "concurrency": self.concurrency, "seed": self.seed,
-            "model_path": self.model_path, "engine_kwargs": dict(self.engine_kwargs),
+            "scenario": self.scenario, "model_path": self.model_path,
+            "engine_kwargs": dict(self.engine_kwargs),
             "workload": dict(self.workload),
         }
 
@@ -133,23 +136,39 @@ def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = No
         # 每张表可以覆盖 workload：容量与 PPL 的预算本来就与 TPOT 不同，
         # 强行共用一份 workload 会让某个子协议悄悄跑在别人的预算上。
         workload = {**frozen.workload, **matrix.get("workload", {})}
+        scenarios = matrix.get("scenarios")
+        if scenarios is None:
+            scenario_workloads: list[tuple[str, dict[str, Any]]] = [("", {})]
+        elif isinstance(scenarios, dict) and scenarios:
+            scenario_workloads = []
+            for scenario, overrides_for_scenario in scenarios.items():
+                if not isinstance(scenario, str) or not scenario:
+                    raise OrchestratorError(f"{table}.scenarios 含非法场景名 {scenario!r}")
+                if not isinstance(overrides_for_scenario, dict):
+                    raise OrchestratorError(f"{table}.scenarios[{scenario!r}] 必须是 workload 对象")
+                scenario_workloads.append((scenario, overrides_for_scenario))
+        else:
+            raise OrchestratorError(f"{table}.scenarios 必须是非空对象")
         concurrencies = [int(c) for c in matrix.get("concurrency", [1])]
         seeds = [int(s) for s in matrix.get("seeds", [0])]
         groups = int(matrix.get("groups", len(seeds)))
         for group in range(groups):
             arms = _arm_order_for_group(matrix, spec.arms, group)
             seed = seeds[group % len(seeds)]
-            for arm in arms:
-                model_path, kwargs = arm_engine_kwargs(
-                    table, arm, models=frozen.models,
-                    overrides={**overrides, **by_arm.get(arm, {})},
-                )
-                for concurrency in concurrencies:
-                    requests.append(CellRequest(
-                        batch_id=frozen.batch_id, table=table, arm=arm, group=group,
-                        concurrency=concurrency, seed=seed, model_path=model_path,
-                        engine_kwargs=kwargs, workload=dict(workload),
-                    ))
+            for scenario, scenario_overrides in scenario_workloads:
+                scenario_workload = {**workload, **scenario_overrides}
+                for arm in arms:
+                    model_path, kwargs = arm_engine_kwargs(
+                        table, arm, models=frozen.models,
+                        overrides={**overrides, **by_arm.get(arm, {})},
+                    )
+                    for concurrency in concurrencies:
+                        requests.append(CellRequest(
+                            batch_id=frozen.batch_id, table=table, arm=arm, group=group,
+                            concurrency=concurrency, seed=seed, model_path=model_path,
+                            scenario=scenario, engine_kwargs=kwargs,
+                            workload=dict(scenario_workload),
+                        ))
     return requests
 
 
@@ -176,7 +195,8 @@ def check_resolved(label: str, requested: dict, resolved: dict) -> None:
 
 
 def _check_resolved(request: CellRequest, resolved: dict) -> None:
-    check_resolved(f"{request.table}/{request.arm} g{request.group}",
+    scenario = f" scenario={request.scenario}" if request.scenario else ""
+    check_resolved(f"{request.table}/{request.arm} g{request.group}{scenario}",
                    request.engine_kwargs, resolved)
 
 
@@ -219,6 +239,7 @@ def run_cell(request: CellRequest, *, batch_dir: Path | str, phase: str,
         "group": request.group,
         "concurrency": request.concurrency,
         "seed": request.seed,
+        "scenario": request.scenario,
         "dataset_seed": _dataset_seed(request),
         "status": status,
         "observation": dict(result.get("observation", {})),
@@ -519,8 +540,9 @@ def verify_frozen_assets(frozen: FrozenBatch, *, repo_root: Path | str) -> None:
         raise OrchestratorError(f"冻结 asset 发生漂移：{drift[:20]}")
 
 
-def verify_frozen_correctness(frozen: FrozenBatch, *, repo_root: Path | str) -> None:
-    """从 correctness 原始 cells 重算门禁，并核对它执行时绑定的源码/模型身份。"""
+def verify_frozen_correctness(frozen: FrozenBatch, *, repo_root: Path | str,
+                              verify_sources: bool = True) -> None:
+    """从 correctness 原始 cells 重算门禁，并可选核对它执行时的源码身份。"""
     import json
     from hashlib import sha256
 
@@ -541,9 +563,10 @@ def verify_frozen_correctness(frozen: FrozenBatch, *, repo_root: Path | str) -> 
         "manifest_sha256": metadata.get("source_manifest_sha256"),
     }:
         raise OrchestratorError("correctness 执行时 source identity 与 frozen 不一致")
-    verify_source_snapshot(
-        source_identity.get("manifest"), source_identity.get("manifest_sha256"), repo_root=root,
-    )
+    if verify_sources:
+        verify_source_snapshot(
+            source_identity.get("manifest"), source_identity.get("manifest_sha256"), repo_root=root,
+        )
     spec, config_fingerprint = rfcorrect.load_config(config_path)
     if spec.models != frozen.models:
         raise OrchestratorError("correctness 模型路径与 frozen 不一致")
@@ -619,7 +642,38 @@ def validate_confirmation_frozen(frozen: FrozenBatch) -> None:
         raise OrchestratorError("table2 至少需要 3 个互异的非 pilot seed")
     if int(table2.get("groups", 0)) != len(seeds):
         raise OrchestratorError("table2 groups 必须与 seeds 一一对应")
+    scenarios = table2.get("scenarios")
+    if not isinstance(scenarios, dict) or not scenarios:
+        raise OrchestratorError("table2 必须冻结至少一个 scenario workload")
+    for name, scenario in scenarios.items():
+        if not isinstance(name, str) or not name or not isinstance(scenario, dict) \
+                or set(scenario) != {"revisit_docs"} \
+                or not isinstance(scenario["revisit_docs"], int) \
+                or scenario["revisit_docs"] < 1:
+            raise OrchestratorError(
+                "table2.scenarios 只允许以非空名称声明正整数 revisit_docs："
+                f"{name!r}={scenario!r}"
+            )
+    pinned_blocks = table2.get("engine_overrides", {}).get("num_kvcache_blocks")
+    if not isinstance(pinned_blocks, int) or isinstance(pinned_blocks, bool) or pinned_blocks <= 0:
+        raise OrchestratorError(
+            "table2 必须在 engine_overrides 显式钉正数 num_kvcache_blocks；"
+            "confirmation 会再逐 cell 核验 resolved 实际值"
+        )
     workload = {**frozen.workload, **table2.get("workload", {})}
+    if workload.get("revisit_pattern") != "random":
+        raise OrchestratorError("table2 confirmation 的主模式必须冻结为 revisit_pattern='random'")
+    interval = table2.get("engine_overrides", {}).get("hybrid_state_cache_interval")
+    if not isinstance(interval, int) or interval <= 0:
+        raise OrchestratorError("table2 必须冻结正数 hybrid_state_cache_interval")
+    prompt_tokens = int(workload.get("prompt_tokens", 0))
+    output_tokens = int(workload.get("output_tokens", 0))
+    if prompt_tokens <= 0 or output_tokens <= 0 \
+            or (prompt_tokens + output_tokens) // interval != prompt_tokens // interval:
+        raise OrchestratorError(
+            "table2 的 prompt/output 不得在 decode 收尾跨 checkpoint interval 边界；"
+            "否则 unique-tail 发布会污染 measurement"
+        )
     measurement_s = float(workload.get("measurement_duration_s", 0))
     if measurement_s < 120:
         raise OrchestratorError("table2 每 seed 的 measurement_duration_s 必须至少 120")
@@ -727,6 +781,7 @@ def _table2_worker_request(payload: dict):
         "gpu_memory_utilization": gpu_utilization,
         "enforce_eager": enforce_eager,
         "traffic_pattern": "revisit",
+        "revisit_pattern": str(workload.get("revisit_pattern", "round_robin")),
         "revisit_docs": int(workload["revisit_docs"]),
         "revisit_prefix_tokens": int(workload["revisit_prefix_tokens"]),
         "warmup_duration_s": float(workload["warmup_duration_s"]),
@@ -758,11 +813,22 @@ def _table2_observation(cell: dict, workload: dict) -> dict:
         "max_step_s": max((row["max_step_s"] for row in measurement
                            if row.get("max_step_s") is not None), default=None),
         "preemptions": _span(measurement, "preemptions_cumulative"),
+        "swap_preemptions": _span(measurement, "swap_preemptions_cumulative"),
         "recomputed_prefill_tokens": _span(
             measurement, "recomputed_prefill_tokens_cumulative"),
+        # 目录计数器严格区分 seed、三段 traffic 窗口与整段 delta；后者不能作为
+        # measurement 命中率的分子。窗口内 published 包含 miss 补种，不可单独表述为
+        # decode 收尾的“污染发布”。
+        "gpu_checkpoint_seed_delta": cell.get("revisit_seed_gpu"),
+        "host_checkpoint_seed_delta": cell.get("revisit_seed"),
+        "gpu_checkpoint_windows": cell.get("revisit_window_gpu_delta"),
+        "host_checkpoint_windows": cell.get("revisit_window_host_delta"),
+        "gpu_checkpoint_traffic_total": cell.get("revisit_traffic_gpu_delta"),
+        "host_checkpoint_traffic_total": cell.get("revisit_traffic_host_delta"),
         "cohort_requests": cell["cohort_requests"],
         "executed_prefill_tokens_total": cell["executed_prefill_tokens"],
-        "ttft_p50_s": cell["ttft_p50_s"], "ttft_p99_s": cell["ttft_p99_s"],
+        "ttft_p50_s": cell["ttft_p50_s"], "ttft_p95_s": cell["ttft_p95_s"],
+        "ttft_p99_s": cell["ttft_p99_s"],
         "request_tpot_p50_s": cell["request_tpot_p50_s"],
         "request_tpot_p99_s": cell["request_tpot_p99_s"],
         "slo_attainment": cell["slo_attainment"],

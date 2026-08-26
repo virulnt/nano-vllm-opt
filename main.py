@@ -85,7 +85,7 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
     # KV dtype 绑定的一组与 CLI 的批大小。
     return LLM(
         path,
-        attention_backend="triton" if args.fp8_kv else "flash_attn",
+        attention_backend="cuda" if args.fp8_kv else "flash_attn",
         kvcache_dtype="fp8_per_token_head" if args.fp8_kv else "fp16",
         kvcache_block_size=16 if args.fp8_kv else 256,
         max_num_batched_tokens=1024,
