@@ -1,0 +1,7 @@
+{
+  "checkpoint-frontier": "C^{*}=\\max\\!\\left\\{c\\leq C_{\\mathrm{KV}}:\\ \\mathrm{checkpoint}(c)\\ \\mathrm{exists}\\right\\}",
+  "kv-payload-shape": "\\mathrm{payload}\\ [2,L_A,P,S,H_{\\mathrm{kv}},D]",
+  "kv-scale-shape": "\\mathrm{scale}\\ [2,L_A,P,S,H_{\\mathrm{kv}}]\\ \\mathrm{FP32}",
+  "conv-state-shape": "\\mathrm{conv}\\ [L_G,R,C,w]",
+  "recurrent-state-shape": "\\mathrm{recurrent\\ FP32}\\ [L_G,R,H_v,D_k,D_v]"
+}

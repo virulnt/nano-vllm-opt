@@ -77,7 +77,7 @@ flowchart TD
 
 `GPUWorker` 在模型加载、backend binding 和 warmup 后分配资源；若 `enforce_eager=False`，它只在资源绑定后 capture CUDA graph。Qwen3.5 默认 eager 的原因及其受限路径在[Qwen3.5 混合状态](../engine/hybrid-qwen35.md)中说明。引擎关闭时，`LLMEngine.exit()` 先调用 `worker.exit()`，再断开 scheduler 到 client 的反向引用并删除持有者，允许显式调用和 `atexit` 重复调用。
 
-`GPUWorker.exit()` 若存在 host prefix offload，先 drain 在飞传输，再销毁 CUDA graph、同步 CUDA 并销毁 NCCL process group。这个顺序防止 DMA 写入已销毁的 staging 或 pinned 存储；不可将它替换为单纯删除 Python 引用。worker 当前的 `rank/world_size` 仍用于 NCCL 初始化和几何函数，即使单 rank 路径也会初始化 process group，因为层构造读取 distributed rank/world size。
+`GPUWorker.exit()` 若存在 host prefix offload，先 drain in-flight 传输，再销毁 CUDA graph、同步 CUDA 并销毁 NCCL process group。这个顺序防止 DMA 写入已销毁的 staging 或 pinned 存储；不可将它替换为单纯删除 Python 引用。worker 当前的 `rank/world_size` 仍用于 NCCL 初始化和几何函数，即使单 rank 路径也会初始化 process group，因为层构造读取 distributed rank/world size。
 
 ## 修改入口与最小验证
 

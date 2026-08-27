@@ -1,0 +1,6 @@
+{
+  "broadcast-scale": "s_A[M]\\times s_W[N]\\ \\longrightarrow\\ \\mathrm{broadcast\\ scale}",
+  "linear": "Y=(A_q @ W_q^T)\\cdot s_A\\cdot s_W",
+  "activation": "A_q",
+  "weight": "W_q^T"
+}

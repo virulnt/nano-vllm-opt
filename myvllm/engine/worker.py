@@ -70,14 +70,14 @@ class GPUWorker:
 
         当前唯一的 capture 时机是 init（scheduler 尚不存在），这些检查恒真；它为未来
         recapture 预留。``active_count`` 把已完成的 SWAPPED checkpoint 也算在内，口径比
-        「在飞 DMA」严格：recapture 前必须先 drain/discard，而不是带着驻留 checkpoint 放行。
+        「in-flight DMA」严格：recapture 前必须先 drain/discard，而不是带着驻留 checkpoint 放行。
         GDN active slot 的空闲检查由 ``CUDAGraphManager.capture`` 自己负责，这里只补它
         不知道的 transfer resource。
         """
         offload = self.resources.hybrid_prefix_offload
         if offload is not None and offload.in_flight() != 0:
             raise RuntimeError(
-                f"GDN 检查点仍有 {offload.in_flight()} 趟传输在飞，不能 capture CUDA graph"
+                f"GDN 检查点仍有 {offload.in_flight()} 趟 in-flight 传输，不能 capture CUDA graph"
             )
         swap = self.resources.hybrid_swap_manager
         if swap is not None and swap.active_count != 0:
@@ -224,7 +224,7 @@ class GPUWorker:
     def exit(self) -> None:
         """结束 DMA 并释放 CUDA graph 持有的 stable inputs。"""
         if self.resources.hybrid_prefix_offload is not None:
-            # 先结束在飞的 GDN 传输再拆环境：pinned host 与 staging 都会随进程销毁，
+            # 先结束 in-flight 的 GDN 传输再拆环境：pinned host 与 staging 都会随进程销毁，
             # 而一趟还没停的 DMA 写进已释放的显存是未定义行为。drain 内部允许同步。
             self.resources.hybrid_prefix_offload.drain()
         if not self.config.enforce_eager:

@@ -71,7 +71,7 @@ stateDiagram-v2
 
 这使 swap 和 prefix cache 是正交的 **CURRENT** 路径，而不是互斥特性：换出时共享块仅减本请求引用并保留 hash；换回时可跳过仍驻留块的 host 传输。host prefix checkpoint 与 request swap 仍是预算和生命周期不同、不可借用的两个池：前者按内容 hash/LRU 可被任意请求命中，后者是 `(seq_id,generation)` lease，恢复或清理后释放。
 
-`hybrid_swap_host_bytes` 生效时必须为正；预算或 staging 装不下一块时失败，而非向上取整或静默扩大。`hybrid_swap_overflow` 明确选择 `recompute` 或 `reject`：仅 `HybridSwapCapacityError` 可走前者，内部启动错误不得伪装成容量不足。abort 在 D2H/H2D 飞行期间只标记该 generation，完成轮询后才暴露资源；已确认停止的传输错误会清理该 generation 并结束请求，无法确认 copy stream 停止会 quarantine scheduler，使后续 `schedule()` 显式失败而不复用可能仍被 DMA 访问的资源。
+`hybrid_swap_host_bytes` 生效时必须为正；预算或 staging 装不下一块时失败，而非向上取整或静默扩大。`hybrid_swap_overflow` 明确选择 `recompute` 或 `reject`：仅 `HybridSwapCapacityError` 可走前者，内部启动错误不得伪装成容量不足。abort 在 D2H/H2D in-flight 期间只标记该 generation，完成轮询后才暴露资源；已确认停止的传输错误会清理该 generation 并结束请求，无法确认 copy stream 停止会 quarantine scheduler，使后续 `schedule()` 显式失败而不复用可能仍被 DMA 访问的资源。
 
 此模式仅支持 Qwen3.5 text-only、TP=1 和 `enforce_eager=True`。与 prefix cache 共存时，`schedule()` 在有 swap restore 等待时不会让尚无 block table 的新请求抢走恢复所需容量；这保持 FIFO restore 可达，但不阻塞已经持有 block table 的 chunked prefill。
 

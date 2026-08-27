@@ -64,7 +64,7 @@ _RELEASED = -1
 
 @dataclass
 class HybridPrefixTransfer:
-    """一次在飞的 GDN 检查点传输及其 staging lease。"""
+    """一次 in-flight 的 GDN 检查点传输及其 staging lease。"""
 
     kind: TransferKind
     host_slot: int
@@ -85,7 +85,7 @@ class HybridPrefixOffloadPool:
 
     ``capacity`` 份 host 检查点由调用方按槽位号寻址（槽位分配属于
     ``HostCheckpointIndex``），``staging_slots`` 份 GPU staging 决定同时能有几趟
-    传输在飞。两者的字节数都在构造期定死，热路径不再分配任何大张量。
+    in-flight 传输。两者的字节数都在构造期定死，热路径不再分配任何大张量。
     """
 
     def __init__(
@@ -186,7 +186,7 @@ class HybridPrefixOffloadPool:
         return self._free_staging.popleft()
 
     def _begin(self, kind: TransferKind, host_slot: int, sequence_id: int) -> HybridPrefixTransfer:
-        """登记一趟在飞传输并领取 staging。
+        """登记一趟 in-flight 传输并领取 staging。
 
         无副作用的校验全部排在领取 staging 之前：越界或没有 active slot 是调用方的
         bug，不能留下半份 lease，也不能被 ``HybridPrefixStagingBusy`` 的容量语义吞掉。
@@ -362,7 +362,7 @@ class HybridPrefixOffloadPool:
         self.release(transfer)
 
     def drain(self) -> None:
-        """结束所有在飞传输并收回 staging；用于 cache reset、abort 与 engine exit。
+        """结束所有 in-flight 传输并收回 staging；用于 cache reset、abort 与 engine exit。
 
         这里允许同步——正常路径不会走到，而不同步就无法证明 DMA 已经停止。无法确认
         停止的 staging 保留到 teardown，不放回空闲池。

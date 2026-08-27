@@ -351,7 +351,7 @@ class HybridSwapManager:
     def _release_lease(self, record: HybridStateCheckpoint) -> None:
         self._records.pop((record.seq_id, record.generation), None)
         self._free_leases.append(record.lease)
-        # 页与 lease 同生命周期：只在 completion event 之后归还，飞行中的 copy
+        # 页与 lease 同生命周期：只在 completion event 之后归还，in-flight 的 copy
         # 不会读到已被另一个 checkpoint 重新解释为 KV 或 GDN 的同一页。
         self._free_pages.extend(record.host_chunks)
         self._free_pages.extend(record.gdn_pages)
@@ -685,17 +685,17 @@ class HybridSwapManager:
         self._release_lease(record)
 
     def discard_after_completion(self, seq_id: int, generation: int) -> None:
-        """清理 abort/error 的 checkpoint；调用方须先确认在飞 event 已完成。"""
+        """清理 abort/error 的 checkpoint；调用方须先确认 in-flight event 已完成。"""
         record = self._record(seq_id, generation)
         if record.phase is TransferPhase.FAILED:
             self.discard_failed_after_completion(seq_id, generation)
             return
         if record.phase is TransferPhase.SWAPPING_OUT:
             if not self.poll_swap_out(seq_id, generation):
-                raise RuntimeError("D2H 尚在飞行，不能丢弃 source resource")
+                raise RuntimeError("D2H 仍 in-flight，不能丢弃 source resource")
         elif record.phase is TransferPhase.RESTORING:
             if not self.poll_restore(seq_id, generation):
-                raise RuntimeError("H2D 尚在飞行，不能丢弃 destination resource")
+                raise RuntimeError("H2D 仍 in-flight，不能丢弃 destination resource")
             assert record.destination_slot is not None
             self.state_pool.release_slot(seq_id, record.destination_slot)
         elif record.phase is TransferPhase.SWAPPED:
@@ -712,7 +712,7 @@ class HybridSwapManager:
         if record.phase not in (TransferPhase.FAILED, TransferPhase.SWAPPED):
             raise RuntimeError(f"hybrid transfer phase={record.phase.name} 不能走失败清理")
         if not self._failed_copy_ready(record):
-            raise RuntimeError("失败的 hybrid transfer 尚在飞行，不能回收资源")
+            raise RuntimeError("失败的 hybrid transfer 仍 in-flight，不能回收资源")
         if record.destination_slot is not None:
             self.state_pool.release_slot_if_owned(seq_id, record.destination_slot)
         elif not record.source_released:
@@ -721,7 +721,7 @@ class HybridSwapManager:
         self._release_lease(record)
 
     def checkpoint_record(self, seq_id: int, generation: int) -> HybridStateCheckpoint:
-        """返回在飞 checkpoint 的记录对象本身，供观测方读取传输里程碑时间戳。
+        """返回 in-flight checkpoint 的记录对象本身，供观测方读取传输里程碑时间戳。
 
         只读用途。``_release_lease`` 归还 lease 时会把记录从表中移除，但不清空
         ``*_started_at`` / ``*_ready_at``；观测方必须在 D2H 发起后立刻取得引用并一直读

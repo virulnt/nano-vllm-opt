@@ -1,4 +1,4 @@
-"""协调 hybrid prefix 的在飞传输与 GDN active-state slot 生命周期。"""
+"""协调 hybrid prefix 的 in-flight 传输与 GDN active-state slot 生命周期。"""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ class HybridPrefixTransferManager:
         self.offload.release(self._prefix_restores.pop((seq_id, host_slot)))
 
     def cancel_restore(self, seq_id: int, host_slot: int) -> None:
-        """放弃一趟在飞的 H2D：先确认拷贝停了，再回收 staging 与 active slot。
+        """放弃一趟 in-flight 的 H2D：先确认拷贝停了，再回收 staging 与 active slot。
 
         顺序不能反——目标 slot 还在被 DMA 写的时候把它还给别的请求，会让那个请求的
         state 在前向中途被改写。

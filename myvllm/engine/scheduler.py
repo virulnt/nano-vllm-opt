@@ -250,13 +250,13 @@ class Scheduler:
     def _holds_resources_outside_run_queues(self) -> bool:
         """是否还有持有资源、却不在 waiting/running 里的请求。
 
-        在飞的 capture 与恢复 lease 都要算：请求走完不等于后台传输走完。提前宣告
+        in-flight 的 capture 与恢复 lease 都要算：请求走完不等于后台传输走完。提前宣告
         空闲，那份已经付过的 DMA 就再也没人 poll——capture 的 host 槽位永远停在
         CAPTURING，恢复的 staging 与 host pin 永远不归还。多转几步等它落地是有界的
         （一份 49.5 MiB 的传输）。
 
         ``swapping_out``/``restoring``/``prefix_restore_leases``/``_host_captures`` 是
-        真正在飞的传输；``swapped`` 不是——它是 D2H 已落地、稳定停靠在 host 的请求，
+        真正 in-flight 的传输；``swapped`` 不是——它是 D2H 已落地、稳定停靠在 host 的请求，
         没有 DMA 在跑，但同样持有 host 检查点资源、既不在 waiting 也不在 running。
         """
         return bool(
@@ -451,7 +451,7 @@ class Scheduler:
         self._update_pressure_state()
         if not scheduled_seqs and (
             # 没有任何**可调度**工作时，空步永远是正确结果。本步开头的 poll 恰好完成
-            # 最后一笔在飞传输就会走到这里：引擎的循环条件是 is_finished()，而它在
+            # 最后一笔 in-flight 传输就会走到这里：引擎的循环条件是 is_finished()，而它在
             # poll 之前为 False，所以这条路径必然由真实调度入口走到，不是理论情形。
             not (self.waiting or self.running)
             or self._holds_resources_outside_run_queues
@@ -674,7 +674,7 @@ class Scheduler:
         self.prefix_restore_leases = pending
 
     def _cancel_prefix_restore(self, seq: Sequence) -> None:
-        """放弃一次在飞的 H2D：归还 host pin 与 runner 侧的 active slot/staging。"""
+        """放弃一次 in-flight 的 H2D：归还 host pin 与 runner 侧的 active slot/staging。"""
         handle = seq.gdn.handle
         if handle is None:
             return
