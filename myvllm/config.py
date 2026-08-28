@@ -47,6 +47,12 @@ class Config:
     # "auto" 与 decode_qkv_preprocess_backend 同一策略：只按静态能力矩阵解析成 "cuda"
     # 或 "unfused"，解析结果写回字段并记日志；显式 "cuda" 不支持时直接报错。
     gdn_decode_frontend_backend: str = "auto"
+    # Qwen3.5 GDN decode core（recurrent state 原地更新、Q/K norm、gate、grouped 寻址）。
+    # "fla"  ：pool gather → FLA fused_recurrent → scatter，作 reference。
+    # "cuda" ：按 state_slots 直接读写 pool 的 CUDA core，要求 frontend 也是 "cuda"。
+    # "auto" 与 frontend 同一策略：只按静态能力矩阵解析成 "cuda" 或 "fla"，写回字段并记日志；
+    # 显式 "cuda" 不支持时直接报错。
+    gdn_decode_core_backend: str = "auto"
     # Active KV 有损驱逐的上下文保留下限；None 表示关闭。
     kv_eviction_min_retained_tokens: int | None = None
     kv_eviction_high_watermark: float = 0.95

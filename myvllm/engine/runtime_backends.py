@@ -122,13 +122,39 @@ def _warmup_gdn_decode_frontend(config, rank: int) -> None:
     torch.cuda.synchronize()
 
 
+def _warmup_gdn_decode_core(config, rank: int) -> None:
+    """在 graph capture 前以独立 scratch pool 触发 native decode core 的首次开销。"""
+    from operators.gdn.cuda import gdn_decode_core
+
+    hf_config = config.hf_config
+    key_heads = hf_config.linear_num_key_heads
+    value_heads = hf_config.linear_num_value_heads
+    head_dim = hf_config.linear_key_head_dim
+    conv_dim = 2 * key_heads * head_dim + value_heads * hf_config.linear_value_head_dim
+    device = torch.device("cuda", rank)
+    gdn_decode_core(
+        torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
+        torch.zeros(1, value_heads, dtype=torch.bfloat16, device=device),
+        torch.zeros(1, value_heads, dtype=torch.bfloat16, device=device),
+        torch.zeros(value_heads, dtype=torch.float32, device=device),
+        torch.zeros(value_heads, dtype=torch.bfloat16, device=device),
+        torch.zeros(1, value_heads, head_dim, hf_config.linear_value_head_dim, dtype=torch.float32, device=device),
+        torch.zeros(1, dtype=torch.int64, device=device),
+        num_key_heads=key_heads,
+        head_dim=head_dim,
+    )
+    torch.cuda.synchronize()
+
+
 def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
-    """绑定 GDN frontend，并保留 extension 预热与 capability 日志的初始化顺序。"""
+    """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
     backend = config.gdn_decode_frontend_backend
     binder = getattr(model, "set_gdn_decode_frontend_backend", None)
     if binder is None:
         if backend != "unfused":
             raise RuntimeError(f"当前模型不支持 gdn_decode_frontend_backend={backend!r}")
+        if config.gdn_decode_core_backend != "fla":
+            raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={config.gdn_decode_core_backend!r}")
         return 0
     if backend == "cuda":
         capability = torch.cuda.get_device_capability(rank)
@@ -139,12 +165,23 @@ def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
         load_gdn_extension()
         _warmup_gdn_decode_frontend(config, rank)
     layers = binder(backend)
+    core = config.gdn_decode_core_backend
+    core_binder = getattr(model, "set_gdn_decode_core_backend", None)
+    if core_binder is None:
+        if core != "fla":
+            raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={core!r}")
+    else:
+        if core == "cuda":
+            # preflight 已保证 frontend 为 cuda，extension 已在上面构建；重复 load 是 no-op。
+            _warmup_gdn_decode_core(config, rank)
+        core_binder(core)
     if rank == 0:
         print(
             "GDN_DECODE_FRONTEND "
             + json.dumps(
                 {
                     "backend": backend,
+                    "core": core,
                     "layers": layers,
                     "enforce_eager": enforce_eager,
                     "graph_policy": "hybrid-exact-bucket-v1",

@@ -199,6 +199,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # decode frontend 的执行路径在构造期定死，forward 不读进程级临时状态。
         # ModelRunner 在 warmup 前用 set_gdn_decode_frontend_backend 显式改写。
         self.decode_frontend_backend = "unfused"
+        # decode core 同理：构造期定死为 FLA 参考路径，set_gdn_decode_core_backend 改写。
+        self.decode_core_backend = "fla"
 
     def _causal_conv(self, mixed_qkv: torch.Tensor) -> torch.Tensor:
         context = get_context()
@@ -258,6 +260,47 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             head_dim=self.key_head_dim,
         )
 
+    def _cuda_decode_core(self, projected_qkv: torch.Tensor, hidden_states: torch.Tensor, context) -> torch.Tensor:
+        """decode 专用 CUDA core：packed conv 原地更新 → 直接寻址 pool 的 recurrence → 既有 producer。
+
+        校验与 `_cuda_decode_frontend` 相同；recurrent cache 未绑定同样显式报错——core 直接写 pool，
+        没有 batch-local state 可以临时替代。
+        """
+        from operators.gdn.cuda import causal_conv_update_packed, gdn_decode_core
+
+        # preflight 已拒绝 frontend≠cuda 的组合；这里再守一次，绕过 Config 的 harness 不会静默换 conv 路径。
+        if self.decode_frontend_backend != "cuda":
+            raise RuntimeError(
+                f"decode_core_backend='cuda' 要求 decode_frontend_backend='cuda'，实际 {self.decode_frontend_backend!r}"
+            )
+        if self.conv_state_cache.numel() == 0 or self.recurrent_state_cache.numel() == 0:
+            raise RuntimeError("gdn_decode_core_backend='cuda' 需要已绑定的 GDN conv/recurrent state cache")
+        lengths = context.query_lengths
+        if lengths is None or any(length != 1 for length in lengths):
+            raise RuntimeError(f"CUDA GDN decode core 要求每条序列恰好 1 个 query token，实际 {lengths}")
+        if len(lengths) != projected_qkv.shape[0]:
+            raise RuntimeError(
+                f"GDN query_lengths 覆盖 {len(lengths)} 条序列，projected token 数为 {projected_qkv.shape[0]}"
+            )
+        if context.state_slots is None or context.state_slots.numel() != len(lengths):
+            raise RuntimeError("GDN state cache 已绑定，但 Context.state_slots 与序列数不一致")
+        mixed_qkv = causal_conv_update_packed(
+            projected_qkv, self.conv_state_cache, self.conv1d.weight.squeeze(1), context.state_slots
+        )
+        z = self.in_proj_z(hidden_states).view(-1, self.value_head_dim)
+        core_out = gdn_decode_core(
+            mixed_qkv,
+            self.in_proj_a(hidden_states),
+            self.in_proj_b(hidden_states),
+            self.A_log,
+            self.dt_bias,
+            self.recurrent_state_cache,
+            context.state_slots,
+            num_key_heads=self.num_key_heads,
+            head_dim=self.key_head_dim,
+        )
+        return self._project_output(core_out, z)
+
     def _unfused_frontend(self, projected_qkv: torch.Tensor) -> tuple:
         """既有 PyTorch frontend：逐序列 conv/SiLU，再把 Q/K 显式复制到 value head 数。"""
         mixed_qkv = self._causal_conv(projected_qkv)
@@ -285,6 +328,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("Qwen3.5 GDN 需要 packed sequence cu_seqlens_q")
 
         projected_qkv = self.in_proj_qkv(hidden_states)
+        if self.decode_core_backend == "cuda" and not context.is_prefill:
+            # core 隐含 cuda frontend（preflight 已拒绝其它组合）；prefill / 混批仍走下面的既有路径。
+            return self._cuda_decode_core(projected_qkv, hidden_states, context)
         # prefill、chunked prefill、prefix hit 与混批的 is_prefill=True 一律走既有路径；
         # CUDA frontend 只覆盖每序列恰好 1 个 query token 的 cached decode。
         if self.decode_frontend_backend == "cuda" and not context.is_prefill:
@@ -417,6 +463,24 @@ class Qwen3_5ForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.decode_frontend_backend = backend
+                layers += 1
+        return layers
+
+    def set_gdn_decode_core_backend(self, backend: str) -> int:
+        """把 decode core backend 绑定到本模型的每个 GDN module，返回绑定层数。
+
+        Args:
+            backend: ``"fla"`` 或 ``"cuda"``。
+
+        Raises:
+            ValueError: backend 取值未知。
+        """
+        if backend not in ("fla", "cuda"):
+            raise ValueError(f"未知 GDN decode core backend {backend!r}")
+        layers = 0
+        for module in self.modules():
+            if isinstance(module, Qwen3_5GatedDeltaNet):
+                module.decode_core_backend = backend
                 layers += 1
         return layers
 

@@ -15,7 +15,7 @@
     "table1": {
       "groups": 1,
       "seeds": [20260911],
-      "concurrency": [1, 8],
+      "concurrency": [1, 8, 16],
       "engine_overrides": {"gpu_memory_utilization": 0.90}
     },
     "table2": {

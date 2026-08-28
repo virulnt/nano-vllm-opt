@@ -55,18 +55,25 @@ PATHS: dict[str, dict] = {
 # 静默跑在 `enable_prefix_cache=True`，与冻结协议不符。Table 2 在自己的臂定义里重新开启。
 _FUSION_OFF = {"gdn_decode_frontend_backend": "unfused", "w8a8_producer_fusion": False,
                "enable_prefix_cache": False}
-_FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "w8a8_producer_fusion": True,
-              "w8a8_fp8_producer_backend": "cuda", "enable_prefix_cache": False}
+# 最终 FP8 stack 融合全开，含 decode core（2026-09-15 切默认）。README 表 2/3/A 的历史批次是
+# core=fla 时冻结的，须按「复现」段重 freeze 后才能与当前 stack 并列（spec §7.1）。
+_FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "gdn_decode_core_backend": "cuda",
+              "w8a8_producer_fusion": True, "w8a8_fp8_producer_backend": "cuda",
+              "enable_prefix_cache": False}
 
-# Table 1 的融合 2×2，全部固定在 w8a8_fp8kv 路径上。
+# Table 1 的融合 2×2：decode core × producer，frontend 固定 cuda（阶段 1 已是逐位等价替换，
+# 不再作为消融轴），全部固定在 w8a8_fp8kv 路径上。
 FUSION_ARMS: dict[str, dict] = {
-    "both_off": {"path": "w8a8_fp8kv", **_FUSION_OFF},
-    "gdn_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
-                 "w8a8_producer_fusion": False, "enable_prefix_cache": False},
-    "producer_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "unfused",
-                      "w8a8_producer_fusion": True, "w8a8_fp8_producer_backend": "cuda",
-                      "enable_prefix_cache": False},
-    "both_on": {"path": "w8a8_fp8kv", **_FUSION_ON},
+    "baseline": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
+                 "gdn_decode_core_backend": "fla", "w8a8_producer_fusion": False,
+                 "enable_prefix_cache": False},
+    "core_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
+                  "gdn_decode_core_backend": "cuda", "w8a8_producer_fusion": False,
+                  "enable_prefix_cache": False},
+    "producer_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
+                      "gdn_decode_core_backend": "fla", "w8a8_producer_fusion": True,
+                      "w8a8_fp8_producer_backend": "cuda", "enable_prefix_cache": False},
+    "core_producer": {"path": "w8a8_fp8kv", **_FUSION_ON},
 }
 
 # 容量与 PPL 保留历史的无融合协议；它们的既有结果不因 TPOT 重测而改写。
@@ -93,14 +100,16 @@ FINAL_FP8_STACK = {"path": "w8a8_fp8kv", **_FUSION_ON}
 # 每格结果里必须回填的真实 Config 字段。少一个都会让「这格到底跑的什么」答不上来。
 RESOLVED_CONFIG_FIELDS = (
     "model", "quantization", "kvcache_dtype", "attention_backend", "operator_backend",
-    "kvcache_block_size", "gdn_decode_frontend_backend", "w8a8_producer_fusion",
+    "kvcache_block_size", "gdn_decode_frontend_backend", "gdn_decode_core_backend",
+    "w8a8_producer_fusion",
     "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "enforce_eager",
     "enable_prefix_cache", "max_model_len", "max_num_batched_tokens", "max_num_seqs",
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery",
 )
 
 _FUSION_FIELDS = frozenset({
-    "gdn_decode_frontend_backend", "w8a8_producer_fusion", "w8a8_fp8_producer_backend",
+    "gdn_decode_frontend_backend", "gdn_decode_core_backend", "w8a8_producer_fusion",
+    "w8a8_fp8_producer_backend",
 })
 # 换量化路径必然一起变的字段。它们同时变化是能力矩阵的结果，不是实验设计的选择，
 # 因此 Table A 的结论只能落在整条路径上。
@@ -142,18 +151,23 @@ class TableSpec:
     # 这样一行：它没有抢占事件，因此没有"抢占→下一 token"这个量，强行给它算一个
     # 配对比值等于凭空发明一个不存在的观测。它仍是逐 token 一致性的比较基准。
     reference_arms: tuple[str, ...] = ()
+    # decode 表（table1 / tableA_tpot）要求出现的并发档；summary 用它校验并渲染列。
+    concurrencies: tuple[int, ...] = (1, 8)
 
 
 TABLES: dict[str, TableSpec] = {
     "table1": TableSpec(
         name="table1",
-        arms=("both_off", "gdn_only", "producer_only", "both_on"),
-        baseline_arm="both_off",
+        arms=("baseline", "core_only", "producer_only", "core_producer"),
+        baseline_arm="baseline",
         pair_keys=("group", "concurrency"),
         value_key="tpot_s",
         statistic="reduction",
         allowed_diff_fields=_FUSION_FIELDS,
         min_pairs=5,
+        # 并发 16 是 core 的主要收益区（T0b：B≥16 起 gather/scatter 各 100–300 µs/层），
+        # 1/8 保留作不回归对照。
+        concurrencies=(1, 8, 16),
     ),
     "table2": TableSpec(
         name="table2",
