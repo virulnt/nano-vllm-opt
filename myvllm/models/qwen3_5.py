@@ -138,6 +138,28 @@ class Qwen3_5Attention(nn.Module):
         return self.o_proj(output)
 
 
+def _resolve_in_proj_merge_mode(quantize: bool) -> str:
+    """按执行方案决定 GDN 输入投影是一次 GEMM 还是分段 GEMM（`MergedColumnParallelLinear.merge_mode`）。
+
+    逻辑 packing 与物理融合分开：模块永远输出完整的 ``[q|k|v|z]`` / ``[b|a]``，这里只决定 backend。
+
+    - ``W8A8_FP8``：CUTLASS 逐列独立，合并 GEMM 与独立 GEMM 逐位一致（qkvz pilot 实测）→ merged。
+    - ``W8A8_INT8``（在线 int8 对照）：triton / cuda / cutlass 三个 INT8 backend 的合并与分段结果在
+      M∈[1, 2048] 逐位一致（2026-09-16 oracle，tests 常驻）→ merged。
+    - 浮点（RedHatAI INT8 产物的 BF16 GDN 投影、纯 BF16）：cuBLAS 对 N=12288 / N=64 与独立 N 在部分
+      M 下选不同 kernel，约一半元素差 1 ULP，经 512 步 recurrence 放大到 NLL +1.2% → segmented。
+
+    按 ``quantized`` bool 猜会把在线 int8 一并纳入未验证的语义，因此显式按 plan 枚举；
+    未列出的方案直接报错，不做 fallback。
+    """
+    plan = get_execution_plan() if quantize else None
+    if plan is None:
+        return "segmented"
+    if plan in (ExecutionPlan.W8A8_FP8, ExecutionPlan.W8A8_INT8):
+        return "merged"
+    raise NotImplementedError(f"GDN 输入投影没有为执行方案 {plan} 定义 merge_mode")
+
+
 class Qwen3_5GatedDeltaNet(nn.Module):
     """FLA Gated DeltaNet over packed token-major sequences.
 
@@ -159,21 +181,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # RedHatAI INT8 工件把全部 linear-attention projections 留为 BF16；Shashwat42
         # FP8_DYNAMIC 工件则量化这五类 Linear。构造布局必须逐产物血缘匹配，不能把
-        # FP8 的 in_proj_a/b（合并为 in_proj_ba）当成普通浮点权重加载。
+        # FP8 的 in_proj 权重当成普通浮点权重加载。
         quantize_gdn_projections = get_quant_mode() != "w8a8_int8"
-        self.in_proj_qkv = ColumnParallelLinear(
-            config.hidden_size, self.conv_dim, bias=False, quantize=quantize_gdn_projections
+        # 输入投影收口为两个 logical packed projection（与 vLLM 的 in_proj_qkvz / in_proj_ba 同构）：
+        # 输出列固定为 ``[q | k | v | z]`` 与 ``[b | a]``；checkpoint 里仍是四份独立权重，由
+        # packed_modules_mapping 拼接。物理上是一次还是多次 GEMM 由 merge_mode 按执行方案决定，
+        # 见 _resolve_in_proj_merge_mode。
+        in_proj_merge_mode = _resolve_in_proj_merge_mode(quantize_gdn_projections)
+        self.in_proj_qkvz = MergedColumnParallelLinear(
+            config.hidden_size,
+            [self.conv_dim, self.value_dim],
+            bias=False,
+            quantize=quantize_gdn_projections,
+            merge_mode=in_proj_merge_mode,
         )
-        self.in_proj_z = ColumnParallelLinear(
-            config.hidden_size, self.value_dim, bias=False, quantize=quantize_gdn_projections
-        )
-        # b / a 两个 [HV] 投影合并为一次 GEMM：输出列固定为 ``[b | a]``（与 vLLM 的 in_proj_ba
-        # 一致），checkpoint 里仍是独立的 in_proj_b / in_proj_a，由 packed_modules_mapping 拼接。
         self.in_proj_ba = MergedColumnParallelLinear(
             config.hidden_size,
             [self.num_value_heads, self.num_value_heads],
             bias=False,
             quantize=quantize_gdn_projections,
+            merge_mode=in_proj_merge_mode,
         )
         self.conv1d = nn.Conv1d(
             self.conv_dim,
@@ -204,27 +231,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.decode_frontend_backend = "unfused"
         # decode core 同理：构造期定死为 FLA 参考路径，set_gdn_decode_core_backend 改写。
         self.decode_core_backend = "fla"
-        # CUDA decode 的三个输入投影是否共享一次 per-token FP8 量化（G0）：只由构造期的执行方案
+        # CUDA decode 的两个输入投影是否共享一次 per-token FP8 量化（G0）：只由构造期的执行方案
         # 决定，forward 不再读进程级 quant mode（ModelRunner 在构造后会把它重置）。
         self.decode_shared_fp8_quant = self._resolve_decode_shared_fp8_quant()
 
     @property
     def _decode_input_projection_modules(self) -> tuple[tuple[str, ColumnParallelLinear], ...]:
         return (
-            ("in_proj_qkv", self.in_proj_qkv),
-            ("in_proj_z", self.in_proj_z),
+            ("in_proj_qkvz", self.in_proj_qkvz),
             ("in_proj_ba", self.in_proj_ba),
         )
 
     def _resolve_decode_shared_fp8_quant(self) -> bool:
-        """判定 CUDA decode 能否让全部输入投影共享一份 FP8 A8。
+        """判定 CUDA decode 能否让两个输入投影共享一份 FP8 A8。
 
-        条件：三个投影同为 W8A8_FP8、同一 output dtype。全部浮点（RedHatAI INT8 产物的 GDN 投影）
+        条件：两个投影同为 W8A8_FP8、同一 output dtype。全部浮点（RedHatAI INT8 产物的 GDN 投影）
         或全部 INT8（在线 int8 对照）走原路径、逐 Linear 自行量化；部分量化的混合状态既不是任何
         产物血缘，也无法用一份 A8 喂给所有 GEMM，直接报错而不是静默退回原路径。
 
         Raises:
-            RuntimeError: 三个投影的执行方案或 output dtype 不一致。
+            RuntimeError: 两个投影的执行方案或 output dtype 不一致。
         """
         modules = self._decode_input_projection_modules
         plans = {name: module.execution_plan for name, module in modules}
@@ -238,51 +264,37 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError(f"GDN 输入投影 output dtype 不一致: {output_dtypes}")
         return True
 
-    def _floating_ba(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """浮点 `in_proj_ba` 按 ``[b | a]`` 行段各做一次 GEMM。
+    def _decode_input_projections(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """CUDA decode 的两个输入投影 ``(qkvz, ba)``。
 
-        存储合并、GEMM 不合并：cuBLAS 对 N=64 与 N=32 在 M>=16 时选不同 kernel / 归约顺序，约一半
-        元素差 1 BF16 ULP，经 512 步 recurrence 放大后 INT8 血缘的逐窗口 decode-NLL 相对差达 1.2%，
-        超过 0.5% 门禁（2026-09-16 实测，data/gdn-projections-metadata/quality-w8a8_int8-*.json）。
-        行段 GEMM 与独立 in_proj_b / in_proj_a 逐位一致；FP8 CUTLASS 的合并 GEMM 则逐位一致，
-        只有它走一次 GEMM。
-        """
-        if self.in_proj_ba.quantized:
-            raise RuntimeError("_floating_ba 只用于浮点 GDN 投影；FP8 血缘走合并 GEMM")
-        weight = self.in_proj_ba.weight
-        return (
-            F.linear(hidden_states, weight[: self.num_value_heads]),
-            F.linear(hidden_states, weight[self.num_value_heads :]),
-        )
-
-    def _decode_input_projections(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """CUDA decode 的三个输入投影 ``(qkv, z, ba)``。
-
-        FP8 分支只量化一次 `hidden_states`，再经 `forward_quantized` 喂给三个 GEMM——与逐 Linear
+        FP8 分支只量化一次 `hidden_states`，再经 `forward_quantized` 喂给两个 GEMM——与逐 Linear
         `forward(x)` 走的是同一量化 kernel、同一 GEMM、同一 out dtype，输出逐位相同。
         `forward_quantized` 按构造期 `output_dtype` 出结果，而 `forward(x)` 按 `x.dtype`；两者只有
         在 hidden dtype 等于构造期 dtype 时才是同一函数，这里显式核对而不是假定。
+        浮点与在线 INT8 走各自 Linear 的 forward（segmented / merged 由构造期 merge_mode 决定）。
         """
         if not self.decode_shared_fp8_quant:
-            # 浮点：行段两次 GEMM 后拼成 packed ba；量化但未共享（harness 的 ba-only 对照臂）：合并 GEMM 自行量化。
-            if self.in_proj_ba.quantized:
-                ba = self.in_proj_ba(hidden_states)
-            else:
-                ba = torch.cat(self._floating_ba(hidden_states), dim=-1)
-            return self.in_proj_qkv(hidden_states), self.in_proj_z(hidden_states), ba
-        output_dtype = self.in_proj_qkv.output_dtype
+            return self.in_proj_qkvz(hidden_states), self.in_proj_ba(hidden_states)
+        output_dtype = self.in_proj_qkvz.output_dtype
         if hidden_states.dtype != output_dtype:
             raise RuntimeError(
                 f"GDN 共享 FP8 量化要求 hidden dtype 等于投影 output dtype {output_dtype}，实际 {hidden_states.dtype}"
             )
         x_q, x_scale = fp8_quant_per_token(hidden_states)
         return (
-            self.in_proj_qkv.forward_quantized(x_q, x_scale),
-            self.in_proj_z.forward_quantized(x_q, x_scale),
+            self.in_proj_qkvz.forward_quantized(x_q, x_scale),
             self.in_proj_ba.forward_quantized(x_q, x_scale),
         )
+
+    def _split_qkvz(self, qkvz: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """把 ``[T, C + value_dim]`` 拆成 ``(qkv [T, C], z [T, HV, V])``，都是行步长为 C + value_dim 的视图。
+
+        不做 contiguous：conv / decode core 入口接受行步长，`gated_rmsnorm_quant` 只要求最后维连续。
+        z 直接 view 成 ``[T, HV, V]``——strided 二维切片不能 view 成 ``[-1, V]``，而 norm 的 gate 本来
+        就按 3D 消费。
+        """
+        projected_qkv, z = qkvz.split((self.conv_dim, self.value_dim), dim=-1)
+        return projected_qkv, z.view(-1, self.num_value_heads, self.value_head_dim)
 
     def _causal_conv(self, mixed_qkv: torch.Tensor) -> torch.Tensor:
         context = get_context()
@@ -367,11 +379,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         if context.state_slots is None or context.state_slots.numel() != len(lengths):
             raise RuntimeError("GDN state cache 已绑定，但 Context.state_slots 与序列数不一致")
-        projected_qkv, z, ba = self._decode_input_projections(hidden_states)
+        qkvz, ba = self._decode_input_projections(hidden_states)
+        projected_qkv, z = self._split_qkvz(qkvz)
+        # 原地 conv：strided 视图时 SiLU 结果写回 qkvz 的前 C 列，core 再按同一行步长读。
         mixed_qkv = causal_conv_update_packed(
             projected_qkv, self.conv_state_cache, self.conv1d.weight.squeeze(1), context.state_slots
         )
-        z = z.view(-1, self.value_head_dim)
         core_out = gdn_decode_core_packed(
             mixed_qkv,
             ba,
@@ -411,23 +424,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("Qwen3.5 GDN 需要 packed sequence cu_seqlens_q")
 
         if self.decode_core_backend == "cuda" and not context.is_prefill:
-            # core 隐含 cuda frontend（preflight 已拒绝其它组合）；分支在 qkv 投影之前，三个输入投影
+            # core 隐含 cuda frontend（preflight 已拒绝其它组合）；分支在 qkvz 投影之前，两个输入投影
             # 才能共享一份 FP8 A8。prefill / 混批仍走下面的既有路径。
             return self._cuda_decode_core(hidden_states, context)
-        projected_qkv = self.in_proj_qkv(hidden_states)
+        projected_qkv, z = self._split_qkvz(self.in_proj_qkvz(hidden_states))
         # prefill、chunked prefill、prefix hit 与混批的 is_prefill=True 一律走既有路径；
         # CUDA frontend 只覆盖每序列恰好 1 个 query token 的 cached decode。
         if self.decode_frontend_backend == "cuda" and not context.is_prefill:
             query, key, value = self._cuda_decode_frontend(projected_qkv, context)
         else:
             query, key, value = self._unfused_frontend(projected_qkv)
-        z = self.in_proj_z(hidden_states).view(-1, self.value_head_dim)
-        # FP8：合并 GEMM 的 [b | a] 按列切开（CUTLASS 逐列独立，与独立 GEMM 逐位一致）；浮点：见
-        # `_floating_ba`。sigmoid / softplus 的 dtype 与舍入顺序与独立投影时相同。
-        if self.in_proj_ba.quantized:
-            b, a = self.in_proj_ba(hidden_states).split(self.num_value_heads, dim=-1)
-        else:
-            b, a = self._floating_ba(hidden_states)
+        # [b | a] 按列切开：FP8 CUTLASS 逐列独立、浮点 segmented 与独立 GEMM 逐位一致，
+        # sigmoid / softplus 的 dtype 与舍入顺序与独立投影时相同。
+        b, a = self.in_proj_ba(hidden_states).split(self.num_value_heads, dim=-1)
         beta = b.sigmoid().view(1, -1, self.num_value_heads)
         gate = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         gate = gate.view(1, -1, self.num_value_heads)
@@ -511,7 +520,10 @@ class Qwen3_5ForCausalLM(nn.Module):
     packed_modules_mapping: ClassVar[dict[str, tuple[str, int]]] = {
         "gate_proj": ("gate_up_proj", 0),
         "up_proj": ("gate_up_proj", 1),
-        # GDN 的 b / a 投影拼成一次 GEMM，输出列序固定 [b | a]（core kernel 按此偏移读 gate）。
+        # GDN 输入投影收口为 [q | k | v | z] 与 [b | a] 两个 packed module；列序固定，conv / core
+        # kernel 按此偏移读 Q/K/V 与 gate。
+        "in_proj_qkv": ("in_proj_qkvz", 0),
+        "in_proj_z": ("in_proj_qkvz", 1),
         "in_proj_b": ("in_proj_ba", 0),
         "in_proj_a": ("in_proj_ba", 1),
     }
