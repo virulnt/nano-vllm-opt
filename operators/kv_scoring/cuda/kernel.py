@@ -1,5 +1,5 @@
 """驱逐分数页的 CUDA 入口：原精度 K/V 的分数由本包独立 extension 归约；INT8 / FP8 / fused QK 的分数由
-``operators.kv.cuda`` 与 ``operators.attention.preprocess.cuda`` 的 store kernel 内融合分支产出，本模块只校验分数页并
+``operators.kv.cuda`` 与 ``operators.attention.cuda.qk_norm_rope_store`` 的 store kernel 内融合分支产出，本模块只校验分数页并
 把它交给同一个 extension ABI。缺 CUDA 或构建失败显式报错而不回退。"""
 
 from __future__ import annotations
@@ -160,8 +160,8 @@ def fused_qk_norm_rope_quant_store_with_score(
     *,
     layer_id: int,
 ) -> torch.Tensor:
-    """``operators.attention.preprocess.cuda.fused_qk_norm_rope_quant_store`` 的带分数页变体：同一个 kernel。"""
-    from operators.attention.preprocess.cuda import load_extension as load_preprocess_extension
+    """``operators.attention.cuda.fused_qk_norm_rope_quant_store`` 的带分数页变体：同一个 kernel。"""
+    from operators.attention.cuda.qk_norm_rope_store import load_extension as load_qk_extension
 
     if k_cache.dtype == torch.int8 and v_cache.dtype == torch.int8:
         mode = KVQuantMode.INT8_PER_TOKEN_HEAD
@@ -173,7 +173,7 @@ def fused_qk_norm_rope_quant_store_with_score(
         raise TypeError("fused QK preprocess 要求 float32 缩放页")
     validate_score_sum(score_sum, k_cache=k_cache, device=qkv.device, layer_id=layer_id)
     qmin, qmax = quant_bounds(mode)
-    return load_preprocess_extension().fused_qk_norm_rope_quant_store(
+    return load_qk_extension().fused_qk_norm_rope_quant_store(
         qkv, positions, q_norm_weight, k_norm_weight, float(eps), cos_sin_cache, slot_mapping,
         k_cache, v_cache, k_scales, v_scales, score_sum, qmin, qmax, KV_SCALE_MIN, SCORE_EPS, layer_id == 0,
     )

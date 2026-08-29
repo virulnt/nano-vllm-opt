@@ -1047,10 +1047,14 @@ def _validate_table3_harness_group(group: GroupRequest, harness_cells: dict[str,
                     or request.get("output_sha256") != output_fingerprint(token_ids):
                 raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: 请求长度/hash/顺序不符")
             outputs.append((index, token_ids))
-        if baseline_outputs is None:
+        if arm == "A":
             baseline_outputs = outputs
-        elif outputs != baseline_outputs:
+        elif arm in "CD" and outputs != baseline_outputs:
             raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: output mismatch")
+        # arm B (recompute) 不参与逐 token 相等性检查：重新 prefill 走 chunk kernel，
+        # 且另一条请求被抢占后本请求的 decode 批结构随之改变（split-K 按 batch 路由），
+        # 与 no_preempt 逐位等价从不是它的设计保证——`benchmark/correctness.py` 的
+        # swap 门禁（6ebfb56c）已把这条比较改成只记录不否决，这里补齐同一政策。
 
         stats = cell.get("stats", {})
         if stats.get("swap_failures") or stats.get("swap_overflow_recompute"):

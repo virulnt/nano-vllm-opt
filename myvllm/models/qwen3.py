@@ -13,21 +13,6 @@ from myvllm.utils.context import get_context
 _DECODE_QKV_PREPROCESS_BACKEND = "unfused"
 
 
-def fused_qk_norm_rope_quant_store(*args, score_sum=None, layer_id=-1):
-    """延迟导入 native wrapper，避免 operator → myvllm → model 的初始化环。
-
-    分数页存在时改走 ``operators.kv_scoring`` 的带分数入口（同一个 kernel，打开融合分数分支）；
-    主线入口不接受 ``score_sum``。
-    """
-    if score_sum is None:
-        from operators.attention.preprocess.cuda import fused_qk_norm_rope_quant_store as impl
-
-        return impl(*args)
-    from operators.kv_scoring.cuda import fused_qk_norm_rope_quant_store_with_score as impl
-
-    return impl(*args, score_sum, layer_id=layer_id)
-
-
 def set_decode_qkv_preprocess_backend(backend: str) -> None:
     """设置后续构造 Qwen3Attention 时捕获的 decode 前处理 backend。"""
     if backend not in ("unfused", "cuda"):
@@ -126,23 +111,13 @@ class Qwen3Attention(nn.Module):
     def _forward_qkv(self, positions: torch.Tensor, qkv: torch.Tensor) -> torch.Tensor:
         context = get_context()
         if getattr(self, "decode_qkv_preprocess_backend", "unfused") == "cuda" and not context.is_prefill:
-            storage = self.attn._storage()
-            if storage.k_scale_cache is None or storage.v_scale_cache is None:
-                raise RuntimeError("CUDA decode QK preprocess 要求量化 KV scale cache")
-            q = fused_qk_norm_rope_quant_store(
+            q = self.attn.preprocess_and_store(
                 qkv,
                 positions,
                 self.q_norm.weight,
                 self.k_norm.weight,
                 self.q_norm.eps,
                 self.rotary_emb.cos_sin_cache,
-                context.slot_mapping,
-                storage.k_cache,
-                storage.v_cache,
-                storage.k_scale_cache,
-                storage.v_scale_cache,
-                score_sum=storage.score_sum,
-                layer_id=storage.layer_id,
             )
             o = self.attn.decode_cached(q)
             return self.o_proj(o.flatten(1, -1))

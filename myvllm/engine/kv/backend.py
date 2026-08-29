@@ -282,6 +282,20 @@ class KVCacheBackend(Protocol):
         """只消费已经写入的 paged cache，不触发 K/V store。"""
         ...
 
+    def preprocess_and_store(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        cos_sin_cache: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+    ) -> torch.Tensor:
+        """执行 Qwen3 decode 的融合 Q/K 前处理并写入 KV。"""
+        ...
+
 
 def _import_flash_attn():
     """延迟导入可选的 flash-attn 对照后端。"""
@@ -322,6 +336,19 @@ class Fp16KVBackend:
         self._store_impl = store_impl
         self._score_impl = score_impl
         self.attention_backend = attention_backend
+
+    def preprocess_and_store(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        cos_sin_cache: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+    ) -> torch.Tensor:
+        raise RuntimeError("融合 Qwen3 decode 前处理只支持量化 KV backend")
 
     def _store(
         self,
@@ -441,6 +468,19 @@ class TorchReferenceKVBackend:
                 accumulate_scores(
                     k, v, metadata.slot_mapping, storage.k_cache, storage.score_sum, layer_id=storage.layer_id
                 )
+
+    def preprocess_and_store(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        cos_sin_cache: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+    ) -> torch.Tensor:
+        raise RuntimeError("融合 Qwen3 decode 前处理只支持原生量化 KV backend")
 
     def prefill(
         self,
@@ -583,6 +623,54 @@ class QuantizedKVBackend:
         self.mode = mode
         self.attention_backend = attention_backend
         self.payload_dtype = self._PAYLOAD_DTYPE[mode]
+
+    def preprocess_and_store(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        cos_sin_cache: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+    ) -> torch.Tensor:
+        _require_decode_metadata(metadata)
+        _require_int8_storage(storage, self.payload_dtype)
+        if storage.score_sum is None:
+            from operators.attention.cuda import fused_qk_norm_rope_quant_store
+
+            return fused_qk_norm_rope_quant_store(
+                qkv,
+                positions,
+                q_norm_weight,
+                k_norm_weight,
+                eps,
+                cos_sin_cache,
+                metadata.slot_mapping,
+                storage.k_cache,
+                storage.v_cache,
+                storage.k_scale_cache,
+                storage.v_scale_cache,
+            )
+
+        from operators.kv_scoring.cuda import fused_qk_norm_rope_quant_store_with_score
+
+        return fused_qk_norm_rope_quant_store_with_score(
+            qkv,
+            positions,
+            q_norm_weight,
+            k_norm_weight,
+            eps,
+            cos_sin_cache,
+            metadata.slot_mapping,
+            storage.k_cache,
+            storage.v_cache,
+            storage.k_scale_cache,
+            storage.v_scale_cache,
+            storage.score_sum,
+            layer_id=storage.layer_id,
+        )
 
     def _store(
         self,
