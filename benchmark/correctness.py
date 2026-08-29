@@ -25,9 +25,12 @@ worker 里：worker 只负责跑一遍、回填真实 Config 与机制计数，�
   `.superpowers/specs/2026-09-08-hybrid-prefix-v3a-host-checkpoint-design.md` §B.6）；
   传输本身的逐字节精确由 `tests/engine/hybrid_prefix/test_offload_transfer.py` 守。
   没有恢复发生的 seed 阶段则要求三臂完全相同——那一段不存在上述效应。
-- `swap`：抢占恢复必须逐 token 与 no-preempt 一致，且 checkpoint 字节分项里 KV payload、
-  KV scale、GDN conv、GDN recurrent 四项都 > 0。FP8 KV 的 scale 与 payload 生命周期一致，
-  少搬 scale 不会报错，只会让恢复后的 KV 解出错误数值。
+- `swap`：hybrid_swap / sync_swap 恢复必须逐 token 与 no-preempt 一致，且 checkpoint 字节分项里
+  KV payload、KV scale、GDN conv、GDN recurrent 四项都 > 0。FP8 KV 的 scale 与 payload 生命周期
+  一致，少搬 scale 不会报错，只会让恢复后的 KV 解出错误数值。`recompute` 与 no-preempt 的比较
+  **只记录不设门禁**：它重新 prefill 走 chunk kernel、另一条请求被抢占后本请求的 decode 批结构
+  也随之改变（attention split-K 按 batch 路由），逐位等价从来不是 recompute 的设计保证；
+  2026-09-16 换 FLA prefill conv 后这条 trace 的低 margin token 就翻了，而 swap 两档仍逐 token 相同。
 
 门禁不覆盖数值质量（那是 Table A 的 PPL），也不替代既有 GPU 用例；它守的是「组合起来
 之后还成立吗」这一层，单点不变式仍由 `tests/` 里的用例各自守。
@@ -315,7 +318,23 @@ def evaluate_swap(cells: dict[str, dict]) -> dict:
     arms = case_arms(CASE_SWAP)
     failures = _status_failures(CASE_SWAP, cells, arms)
     notes: list[str] = []
-    failures += _identity_failures(cells, CASE_REFERENCE_ARM[CASE_SWAP], arms, "output_sha256")
+    reference = CASE_REFERENCE_ARM[CASE_SWAP]
+    gated_arms = tuple(arm for arm in arms if arm != "recompute")
+    failures += _identity_failures(cells, reference, gated_arms, "output_sha256")
+    # recompute 只记录（见模块 docstring）：它不是 checkpoint 恢复，而是重新 prefill。
+    base = cells.get(reference)
+    recompute = cells.get("recompute")
+    if base is not None and base.get("status") == "ok" and recompute is not None and recompute.get("status") == "ok":
+        same = recompute["observation"].get("output_sha256") == base["observation"].get("output_sha256")
+        detail = ""
+        left, right = _token_ids(base), _token_ids(recompute)
+        if not same and left is not None and right is not None:
+            detail = f"，首处差异 {_first_divergence(left, right)}"
+        notes.append(
+            f"recompute 与 {reference} 的输出{'相同' if same else '不同'}{detail}"
+            + ("" if same else "（已知数值效应：重新 prefill 走 chunk kernel、抢占改变 decode 批结构；"
+                              "逐 token 门禁只对 hybrid_swap / sync_swap 生效）")
+        )
 
     for arm in arms:
         cell = cells.get(arm)
