@@ -2,6 +2,7 @@ import torch
 
 from myvllm.config import Config
 from myvllm.engine.cudagraph import CUDAGraphManager
+from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.sampler import Sampler
@@ -49,11 +50,31 @@ class ModelRunner:
         # Worker 在 warmup 后绑定 GDN state；warmup 必须能经过空 block table 分支。
         self.hybrid_state_pool = None
         self.hybrid_state_checkpoints = None
+        # decode metadata 的 persistent device 缓冲在 bind_state_resources 时按是否 hybrid 建好；
+        # 当前 decode 视图由 runner 持有，prefill 时丢弃。
+        self.decode_metadata: DecodeMetadataBuffers | None = None
+        self._decode_view: DecodeMetadataView | None = None
 
     def bind_state_resources(self, state_pool, checkpoints) -> None:
-        """绑定 runner 直接访问的 GDN active/checkpoint state。"""
+        """绑定 runner 直接访问的 GDN active/checkpoint state，并建 decode metadata 缓冲。"""
         self.hybrid_state_pool = state_pool
         self.hybrid_state_checkpoints = checkpoints
+        self.decode_metadata = DecodeMetadataBuffers(
+            self.config.max_num_seqs,
+            (self.config.max_model_len + self.block_size - 1) // self.block_size,
+            torch.device("cuda", torch.cuda.current_device()),
+            with_state_slots=state_pool is not None,
+        )
+        self.cudagraphs.bind_buffers(self.decode_metadata)
+
+    def close(self) -> None:
+        """释放 decode metadata 缓冲；worker exit 必须先销毁 graph 再调用它。"""
+        if self.cudagraphs.graphs:
+            raise RuntimeError("CUDA graph 仍引用 decode metadata 缓冲，close 前必须先 destroy")
+        self._decode_view = None
+        if self.decode_metadata is not None:
+            self.decode_metadata.close()
+            self.decode_metadata = None
 
     def warmup_model(self):
         torch.cuda.empty_cache()
@@ -89,10 +110,10 @@ class ModelRunner:
         finally:
             reset_context()
 
-    def _hybrid_state_slots(self, seqs: list[Sequence]) -> "torch.Tensor | None":
-        """绑定本批的 GDN active slot，并把命中的前缀检查点载入新建的 slot。
+    def _hybrid_state_slot_ids(self, seqs: list[Sequence]) -> "list[int] | None":
+        """绑定本批的 GDN active slot（host 编号），并把命中的前缀检查点载入新建的 slot。
 
-        载入必须发生在本次前向之前，且只对本次新建（``slots_for_with_new`` 已清零）
+        载入必须发生在本次前向之前，且只对本次新建（``slot_ids_for_with_new`` 已清零）
         的 slot 生效：已在跑的请求 slot 里是它自己一路算过来的历史，覆盖它等于把
         序列的状态回拨到别的前缀。
         """
@@ -105,7 +126,7 @@ class ModelRunner:
         # 每层再用 GPU 检测就要付出 `.item()` 同步。
         if len(set(sequence_ids)) != len(sequence_ids):
             raise RuntimeError(f"同一批次出现重复请求 id：{sequence_ids}")
-        slots, newly_allocated = pool.slots_for_with_new(sequence_ids)
+        slots, newly_allocated = pool.slot_ids_for_with_new(sequence_ids)
         for seq, is_new in zip(seqs, newly_allocated, strict=True):
             checkpoint_slot = seq.gdn.load_slot
             if checkpoint_slot == -1:
@@ -116,6 +137,11 @@ class ModelRunner:
                 raise RuntimeError(f"seq {seq.seq_id} 已持有 GDN state slot，不能再载入前缀检查点")
             self.hybrid_state_checkpoints.load_into(pool, seq.seq_id, checkpoint_slot)
         return slots
+
+    def _hybrid_state_slots(self, seqs: list[Sequence]) -> "torch.Tensor | None":
+        """`_hybrid_state_slot_ids` 的 device 物化：prefill 的变长 metadata 仍按批临时上传。"""
+        slots = self._hybrid_state_slot_ids(seqs)
+        return None if slots is None else _to_device(slots, torch.int64)
 
     def _save_hybrid_checkpoints(self, seqs: list[Sequence]) -> None:
         """把本步末尾正好落在检查点边界的请求状态写回预留槽位。
@@ -227,6 +253,8 @@ class ModelRunner:
             prefill_groups = tuple(groups)
 
         state_slots = self._hybrid_state_slots(seqs)
+        # prefill 用独立的变长 metadata；上一步 decode 的 persistent 视图到此失效。
+        self._decode_view = None
         set_context(
             True,
             cu_seqlens_q,
@@ -242,43 +270,36 @@ class ModelRunner:
         )
         return input_ids, positions
 
+    def _decode_replays_graph(self, batch: int) -> bool:
+        return not self.enforce_eager and self.cudagraphs.can_replay(batch)
+
     def prepare_decode(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens = []
-        block_table_rows = []
-        for seq in seqs:
-            input_ids.append(seq.last_token)
-            # RoPE 位置按真实 token 序号增长；物理寻址（槽位、上下文长度）
-            # 一律由保留长度驱动——绝对位置与保留长度分离（stage4 设计 3.6）。
-            positions.append(len(seq) - 1)
-            context_lens.append(seq.retained_tokens)
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
-            block_table_rows.append(seq.block_table)
-        input_ids = _to_device(input_ids, torch.int64)
-        positions = _to_device(positions, torch.int64)
-        # 主机侧列表求最大值，再转张量——`max()` 作用于 CUDA 张量会逐元素
-        # 触发设备到主机同步（每个 decode step 同步 batch 次）。与 prepare_prefill
-        # 的 max_seqlen_k 算法一致。
-        max_seqlen_k = max(context_lens) if context_lens else 0
-        slot_mapping = _to_device(slot_mapping, torch.int32)
-        context_lens = _to_device(context_lens, torch.int32)
-        block_tables = _prepare_block_tables(block_table_rows)
-        cu_seqlens_q = torch.arange(len(seqs) + 1, dtype=torch.int32, device=input_ids.device)
-        state_slots = self._hybrid_state_slots(seqs)
+        """把本批 decode metadata 写进 persistent device 缓冲，并按视图设置 Context。
+
+        RoPE 位置按真实 token 序号增长；物理寻址（槽位、上下文长度）一律由保留长度驱动——绝对
+        位置与保留长度分离（stage4 设计 3.6）。`max_seqlen_k` 仍在主机列表上求：`max()` 作用于 CUDA
+        张量会逐元素触发设备到主机同步。
+        """
+        if self.decode_metadata is None:
+            raise RuntimeError("decode metadata 缓冲尚未建立；bind_state_resources 必须先于 decode")
+        batch = len(seqs)
+        state_slots = self._hybrid_state_slot_ids(seqs)
+        # graph replay 用 bucket 行数（非 hybrid 会 padding）；eager 只写实际 batch。
+        padded_batch = self.cudagraphs.padded_batch_for(batch) if self._decode_replays_graph(batch) else batch
+        view = self.decode_metadata.write(seqs, self.block_size, state_slots, padded_batch=padded_batch)
+        self._decode_view = view
         set_context(
             False,
-            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_q=view.cu_seqlens_q,
             max_seqlen_q=1,
-            max_seqlen_k=max_seqlen_k,
-            slot_mapping=slot_mapping,
-            context_lens=context_lens,
-            block_tables=block_tables,
-            query_lengths=(1,) * len(seqs),
-            state_slots=state_slots,
+            max_seqlen_k=max(seq.retained_tokens for seq in seqs),
+            slot_mapping=view.slot_mapping,
+            context_lens=view.context_lens,
+            block_tables=view.block_tables,
+            query_lengths=(1,) * padded_batch,
+            state_slots=view.state_slots,
         )
-        return input_ids, positions
+        return view.input_ids, view.positions
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = _to_device([seq.temperature for seq in seqs], torch.float32)
@@ -317,11 +338,7 @@ class ModelRunner:
         is_prefill: bool,
         return_eagle_features: bool = False,
     ):
-        if (
-            is_prefill
-            or self.enforce_eager
-            or not self.cudagraphs.can_replay(input_ids.size(0))
-        ):
+        if is_prefill or not self._decode_replays_graph(input_ids.size(0)):
             if not is_prefill:
                 self._record_decode_execution("eager")
             if return_eagle_features:
@@ -333,7 +350,10 @@ class ModelRunner:
                 "EAGLE-3 特征暴露只支持 eager/prefill 路径；CUDA graph 与 W8A8 融合"
                 "路径下取到的中间态不是训练时的浮点特征分布（见 Qwen3Model.forward）"
             )
-            outputs = self.cudagraphs.replay(input_ids, positions)
+            view = self._decode_view
+            if view is None or view.padded_batch != input_ids.size(0):
+                raise RuntimeError("CUDA graph replay 需要 prepare_decode 刚写入的 decode metadata 视图")
+            outputs = self.cudagraphs.replay(view)
             self._record_decode_execution("graph")
             return self.model.compute_logits(outputs)
 

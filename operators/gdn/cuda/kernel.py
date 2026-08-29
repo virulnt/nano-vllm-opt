@@ -8,7 +8,8 @@
 - `causal_conv_update_qkv`：decode frontend，按 slot 原地更新 conv state 并直接产出连续
   grouped Q/K/V，工作点冻结为 BF16、conv kernel 宽度 4。
 - `causal_conv_update_packed`：同一 frontend 的原地 packed 变体，输出留在 ``projected_qkv``。
-- `gdn_decode_core`：单 token decode 的 recurrent core，按 slot 直接原地读写 recurrent pool。
+- `gdn_decode_core_packed`：单 token decode 的 recurrent core，按 slot 直接原地读写 recurrent pool，
+  gate 以 ``[b | a]`` packed 布局传入（`in_proj_ba` 的输出）。
 
 不支持的布局、dtype 或宽度显式报错，不转交 PyTorch 或 Triton。
 """
@@ -24,7 +25,7 @@ __all__ = [
     "causal_conv_update_packed",
     "causal_conv_update_qkv",
     "gated_rmsnorm_quantized_fp8",
-    "gdn_decode_core",
+    "gdn_decode_core_packed",
     "load_extension",
 ]
 
@@ -152,16 +153,15 @@ def causal_conv_update_packed(
     """`causal_conv_update_qkv` 的原地变体：SiLU 结果写回 ``projected_qkv`` 自身并返回它。
 
     数值、conv state 更新与 slot 契约与 `causal_conv_update_qkv` 逐位一致（共用同一 device
-    helper）；区别只是输出保持 packed ``[B, C]`` 布局，供 `gdn_decode_core` 按 stride 直接寻址，
+    helper）；区别只是输出保持 packed ``[B, C]`` 布局，供 `gdn_decode_core_packed` 按 stride 直接寻址，
     不再物化三块 Q/K/V。``B=0`` 时不 launch、不写 state。
     """
     return load_extension().causal_conv_update_packed(projected_qkv, conv_state, weight, state_slots)
 
 
-def gdn_decode_core(
+def gdn_decode_core_packed(
     mixed_qkv: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
+    ba: torch.Tensor,
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     recurrent_state: torch.Tensor,
@@ -172,16 +172,18 @@ def gdn_decode_core(
     scale: float | None = None,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """按 ``state_slots`` 原地更新 GDN recurrent pool 并返回 ``[B, HV, V]`` BF16 输出（计划 §4.4）。
+    """按 ``state_slots`` 原地更新 GDN recurrent pool 并返回 ``[B, HV, V]`` BF16 输出。
 
     Args:
         mixed_qkv: ``[B, C]`` BF16 contiguous，`causal_conv_update_packed` 的原地输出。
-        a, b: ``[B, HV]`` BF16，`in_proj_a` / `in_proj_b` 的输出。
+        ba: ``[B, 2*HV]`` BF16 contiguous，前 HV 列是 b、后 HV 列是 a（`in_proj_ba` 的输出）。
         A_log: ``[HV]`` FP32。
         dt_bias: ``[HV]``，BF16 或 FP32（按参数实际 dtype）。
         recurrent_state: ``[capacity, HV, K, V]`` FP32，**原地**改写 ``state_slots`` 指向的行。
         state_slots: ``[B]`` int64，互异且落在 ``[0, capacity)``；越界由 device assert 拦截。
         scale: ``None`` 表示 ``head_dim ** -0.5``。
+
+    ``B=0`` 在解析 packed 指针偏移之前返回空结果、不写 state。
 
     Raises:
         RuntimeError: dtype / layout / 几何不满足 v1 冻结契约（K = V = 128）。
@@ -189,7 +191,7 @@ def gdn_decode_core(
     """
     if scale is not None and not scale > 0:
         raise ValueError(f"scale 必须为正，得到 {scale!r}；None 表示 head_dim ** -0.5")
-    return load_extension().gdn_decode_core(
-        mixed_qkv, a, b, A_log, dt_bias, recurrent_state, state_slots,
+    return load_extension().gdn_decode_core_packed(
+        mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots,
         int(num_key_heads), int(head_dim), -1.0 if scale is None else float(scale), float(eps),
     )
