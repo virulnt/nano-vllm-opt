@@ -51,14 +51,14 @@ def resolve_linear_backend(
         if int8_gemm_backend not in _INT8_GEMM_BACKENDS:
             raise ValueError(f"w8a8_int8_gemm_backend 必须是 {_INT8_GEMM_BACKENDS} 之一，实际 {int8_gemm_backend!r}")
         if int8_gemm_backend == "cuda":
-            from operators.gemm.cuda import int8_gemm
+            from operators.gemm.int8.cuda import int8_gemm
 
             return int8_gemm
         if int8_gemm_backend == "cutlass":
-            from operators.gemm.cutlass import int8_gemm
+            from operators.gemm.int8.cutlass import int8_gemm
 
             return int8_gemm
-        from operators.gemm.triton import int8_gemm
+        from operators.gemm.int8.triton import int8_gemm
 
         return int8_gemm
     if plan is ExecutionPlan.W8A8_FP8:
@@ -81,25 +81,25 @@ def resolve_linear_backend(
 
 
 def _scaled_mm_backend() -> Callable[..., torch.Tensor]:
-    from operators.quant_fp8.pytorch import fp8_gemm_scaled_mm
+    from operators.gemm.fp8.pytorch import fp8_gemm_scaled_mm
 
     return fp8_gemm_scaled_mm
 
 
 def _triton_epilogue_backend() -> Callable[..., torch.Tensor]:
-    from operators.quant_fp8.triton import fp8_gemm_triton_epilogue
+    from operators.gemm.fp8.triton import fp8_gemm_triton_epilogue
 
     return fp8_gemm_triton_epilogue
 
 
 def _fp8_cutlass_backend() -> Callable[..., torch.Tensor]:
-    from operators.quant_fp8.cutlass import fp8_gemm
+    from operators.gemm.fp8.cutlass import fp8_gemm
 
     return fp8_gemm
 
 
 def _fp8_cuda_backend() -> Callable[..., torch.Tensor]:
-    from operators.quant_fp8.cuda import fp8_gemm
+    from operators.gemm.fp8.cuda import fp8_gemm
 
     return fp8_gemm
 
@@ -282,13 +282,13 @@ def _time_gemm_ms(
 
 
 def _measure_and_pick(n: int, k: int, output_dtype: torch.dtype) -> dict[int, str]:
-    from operators.quant_fp8.pytorch import fp8_gemm_scaled_mm
-    from operators.quant_fp8.triton import fp8_gemm_triton_epilogue
+    from operators.gemm.fp8.pytorch import fp8_gemm_scaled_mm
+    from operators.gemm.fp8.triton import fp8_gemm_triton_epilogue
 
     device = torch.device("cuda")
     w = torch.randn(n, k, device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
     w_scale = torch.full((n,), 1e-2, device=device, dtype=torch.float32)
-    # scaled_mm 只验证过 bf16 输出（见 operators/quant_fp8/pytorch/baseline.py）；
+    # scaled_mm 只验证过 bf16 输出（见 operators/gemm/fp8/pytorch/baseline.py）；
     # 模型跑在 fp16 时 auto_probe 直接不测它，全走 triton_epilogue。cuBLASLt 还
     # 要求 K、N 都整除 16，不满足时 scaled_mm 会直接抛错（同一文件记录），
     # auto_probe 必须提前判掉，不能让测量本身崩溃。
@@ -322,8 +322,8 @@ def _bucket_for_m(m: int) -> int:
 
 
 def _auto_probe_backend(n: int, k: int, output_dtype: torch.dtype) -> Callable[..., torch.Tensor]:
-    from operators.quant_fp8.pytorch import fp8_gemm_scaled_mm
-    from operators.quant_fp8.triton import fp8_gemm_triton_epilogue
+    from operators.gemm.fp8.pytorch import fp8_gemm_scaled_mm
+    from operators.gemm.fp8.triton import fp8_gemm_triton_epilogue
 
     key = (n, k, str(output_dtype))
     with _auto_probe_lock:

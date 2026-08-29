@@ -47,7 +47,7 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 | `myvllm/engine/` | 调度、单卡 worker、runtime_memory / runtime_client、`kv/`（block manager、backend/layout/quant、前缀缓存与 ARC、驱逐）、`hybrid/`（state / prefix / offload / swap / transfer）、投机 |
 | `myvllm/layers/`、`myvllm/models/` | 模型组件与 Qwen3 / Qwen3.5 / Llama / EAGLE-3 定义 |
 | `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle |
-| `operators/` | attention、GDN、GEMM、FP8 量化、融合量化、KV cache 算子（cuda / cutlass / triton / pytorch oracle） |
+| `operators/` | 算子族 `attention`（含 `preprocess` 融合与 `decode_tuning`）、`kv`、`kv_scoring`（可选驱逐分数，默认不启用）、`quant`、`gemm/{int8,fp8}`、`recurrent/gdn`；每族含 cuda / cutlass / triton / pytorch oracle，只放数学语义、layout 契约与 kernel；backend 选择、运行时状态与生命周期在 `myvllm/` |
 | `benchmark/` | README 四张表的编排入口 `experiments.py`、最小复现配置 `workload.json`，以及冻结、编排、门禁、证据与汇总模块 |
 | `docs/*.excalidraw` | 架构与关键优化链路图 |
 | `openwiki/` | 生成的只读资料 |

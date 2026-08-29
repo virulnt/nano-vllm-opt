@@ -81,9 +81,9 @@ class Qwen3_5RMSNorm(nn.Module):
                 f"Qwen3_5RMSNorm.forward_quantized 只支持 W8A8_FP8，构造期执行方案为 {self.execution_plan!r}"
             )
         if self.fp8_producer_backend == "cuda":
-            from operators.fused_quant.cuda import rmsnorm_quantized_fp8
+            from operators.quant.cuda import rmsnorm_quantized_fp8
         elif self.fp8_producer_backend == "triton":
-            from operators.fused_quant.triton import rmsnorm_quantized_fp8
+            from operators.quant.triton import rmsnorm_quantized_fp8
         else:
             raise ValueError(f"未知 fused RMSNorm producer backend: {self.fp8_producer_backend!r}")
         return rmsnorm_quantized_fp8(x, self.weight, self.eps, residual, weight_offset=1.0)
@@ -116,7 +116,7 @@ class Qwen3_5RMSNormGated(nn.Module):
         assert self.fp8_quantized_output, (
             "Qwen3.5 GDN forward_quantized 仅支持构造期选择 W8A8_FP8 CUDA producer backend"
         )
-        from operators.gdn.cuda import gated_rmsnorm_quantized_fp8
+        from operators.recurrent.gdn.cuda import gated_rmsnorm_quantized_fp8
 
         return gated_rmsnorm_quantized_fp8(x, gate, self.weight, self.eps)
 
@@ -194,7 +194,7 @@ class Qwen3_5Attention(nn.Module):
     def _project_output(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """消费 attention readout，融合时保留 gate 的 Q/G split stride，避免展平拷贝。"""
         if self.attention_fp8_fused:
-            from operators.fused_quant.cuda import attention_gate_quantized_fp8
+            from operators.quant.cuda import attention_gate_quantized_fp8
 
             output_q, output_scale = attention_gate_quantized_fp8(output, gate)
             return self.o_proj.forward_quantized(output_q.flatten(1), output_scale)
@@ -438,7 +438,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         只在合法的 cached decode 上调用。缺 cache 或 metadata 不一致时显式报错——临时分配一份
         零 history 会让这一步算出与真实历史无关的 QKV，并把它写进 pool，比直接失败更难发现。
         """
-        from operators.gdn.cuda import causal_conv_update_qkv
+        from operators.recurrent.gdn.cuda import causal_conv_update_qkv
 
         if self.conv_state_cache.numel() == 0:
             raise RuntimeError("gdn_decode_frontend_backend='cuda' 需要已绑定的 GDN conv state cache")
@@ -468,7 +468,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         `_cuda_decode_frontend` 相同；recurrent cache 未绑定同样显式报错——core 直接写 pool，没有
         batch-local state 可以临时替代。
         """
-        from operators.gdn.cuda import causal_conv_update_packed, gdn_decode_core_packed
+        from operators.recurrent.gdn.cuda import causal_conv_update_packed, gdn_decode_core_packed
 
         # preflight 已拒绝 frontend≠cuda 的组合；这里再守一次，绕过 Config 的 harness 不会静默换 conv 路径。
         if self.decode_frontend_backend != "cuda":

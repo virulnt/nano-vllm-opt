@@ -55,17 +55,17 @@ def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, 
     """
     if quantization == "w8a8_int8":
         if int8_backend == "cuda":
-            from operators.gemm.cuda import load_extension
+            from operators.gemm.int8.cuda import load_extension
         elif int8_backend == "cutlass":
-            from operators.gemm.cutlass import load_extension
+            from operators.gemm.int8.cutlass import load_extension
         else:
             return
         load_extension()
     elif quantization == "w8a8_fp8":
         if fp8_backend == "cuda":
-            from operators.quant_fp8.cuda import load_extension
+            from operators.gemm.fp8.cuda import load_extension
         elif fp8_backend == "cutlass":
-            from operators.quant_fp8.cutlass import load_extension
+            from operators.gemm.fp8.cutlass import load_extension
         else:
             return
         load_extension()
@@ -79,7 +79,7 @@ def install_process_backends(config, rank: int) -> None:
         if capability != (8, 9):
             raise RuntimeError(f"CUDA decode QK preprocess v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
         # 显式模式必须在模型 warmup 与 graph capture 前完成 extension 构建；import 本身不编译。
-        from operators.kv_cache.cuda import load_extension as load_kv_extension
+        from operators.kv.cuda import load_extension as load_kv_extension
 
         load_kv_extension()
     set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
@@ -103,7 +103,7 @@ def install_process_backends(config, rank: int) -> None:
 
 def _warmup_gdn_decode_frontend(config, rank: int) -> None:
     """在 graph capture 前以独立 scratch state 触发 native frontend 的首次开销。"""
-    from operators.gdn.cuda import causal_conv_update_qkv
+    from operators.recurrent.gdn.cuda import causal_conv_update_qkv
 
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
@@ -124,7 +124,7 @@ def _warmup_gdn_decode_frontend(config, rank: int) -> None:
 
 def _warmup_gdn_decode_core(config, rank: int) -> None:
     """在 graph capture 前以独立 scratch pool 触发 native decode core 的首次开销。"""
-    from operators.gdn.cuda import gdn_decode_core_packed
+    from operators.recurrent.gdn.cuda import gdn_decode_core_packed
 
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
@@ -159,7 +159,7 @@ def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
         capability = torch.cuda.get_device_capability(rank)
         if capability != (8, 9):
             raise RuntimeError(f"CUDA GDN decode frontend v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
-        from operators.gdn.cuda import load_extension as load_gdn_extension
+        from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
 
         load_gdn_extension()
         _warmup_gdn_decode_frontend(config, rank)

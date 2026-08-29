@@ -68,7 +68,8 @@ def build_kv_cache(
     """构造 payload、可选缩放页与可选驱逐分数张量。
 
     原精度与 8-bit KV 共用独立的 ``score_sum`` 生命周期；只有 scale 页随量化
-    payload 缺席。`enable_eviction_score=False` 时分数表为 None，写入核据此跳过
+    payload 缺席。`enable_eviction_score=False` 时分数表为 None，KV backend 据此只调
+    主线 store 入口而不进入 ``operators.kv_scoring``，跳过
     每个 (token, kv_head) 的范数归约与写回。
     """
     num_layers, num_kv_heads, head_dim = _kv_dims(hf_config, world_size)
