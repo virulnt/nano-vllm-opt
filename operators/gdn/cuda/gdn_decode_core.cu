@@ -16,7 +16,9 @@
 // 4 KB smem。不用 cp.async 分块流水——那是 vLLM 为 MTP 复用 state 才需要的。
 //
 // V0 只写 __launch_bounds__(256)、不写 minBlocks：任何 spill 都把「读一次写一次」变回寄存器与 local
-// memory 的多次往返；先看 ptxas -v，零 spill 是硬门禁（spec §4.1）。
+// memory 的多次往返；零 spill 是硬门禁（spec §4.1），由首次调用时的 cudaFuncGetAttributes 检查
+// localSizeBytes == 0 落实——functional test 看不出 spill 带来的性能退化，只能在这里守。
+// `gdn_decode_core_kernel_attributes` 把同一组属性暴露给 Python，benchmark / 测试据此记录寄存器数。
 //
 // 与 FLA 的已知非 bit-exact 来源：K 向归约顺序（warp 交错行 + 跨 warp 求和 vs tl.sum）、sqrt 后除 vs
 // rsqrt 乘、exp 实现。只影响 §3.3 的冻结容差，不改语义。
@@ -35,9 +37,12 @@
 #include <torch/extension.h>
 #include <torch/types.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <string>
 
 namespace nano_gdn {
 
@@ -205,6 +210,50 @@ __global__ void __launch_bounds__(kThreads) gdn_decode_core_kernel(
 
 namespace {
 
+// 两个模板实例共享同一份寄存器/local 预算判定：取两者中更差的一侧上报。
+cudaFuncAttributes worst_of(const cudaFuncAttributes &lhs, const cudaFuncAttributes &rhs) {
+    cudaFuncAttributes worst = lhs;
+    worst.numRegs = std::max(lhs.numRegs, rhs.numRegs);
+    worst.localSizeBytes = std::max(lhs.localSizeBytes, rhs.localSizeBytes);
+    worst.sharedSizeBytes = std::max(lhs.sharedSizeBytes, rhs.sharedSizeBytes);
+    worst.maxThreadsPerBlock = std::min(lhs.maxThreadsPerBlock, rhs.maxThreadsPerBlock);
+    return worst;
+}
+
+void check_kernel_attributes(const std::map<std::string, int64_t> &attributes) {
+    TORCH_CHECK(attributes.at("max_threads_per_block") >= kThreads, "gdn_decode_core 的 CTA 需要 ", kThreads,
+                " 线程，但本设备上该 kernel 只允许 ", attributes.at("max_threads_per_block"));
+    // 零 spill 门禁：localSizeBytes 覆盖 ptxas 的 spill store/load 与任何 local 数组。state 一旦落到
+    // local memory，「读一次写一次」的设计前提就没了，性能会静默退化，必须在这里显式失败。
+    TORCH_CHECK(attributes.at("local_size_bytes") == 0, "gdn_decode_core kernel 使用了 ",
+                attributes.at("local_size_bytes"), " 字节 local memory（寄存器 spill 或 local 数组）；",
+                "零 spill 是该 kernel 的性能不变式，请检查 ptxas -v 与寄存器预算（当前 numRegs=",
+                attributes.at("num_regs"), "）");
+}
+
+}  // namespace
+
+/// \brief 读取 decode core kernel 的资源属性（两个 dt_bias dtype 实例取更差一侧）。
+/// \return threads_per_block / num_regs / local_size_bytes / shared_size_bytes / max_threads_per_block。
+///
+/// 供 benchmark 与测试记录寄存器预算并断言零 spill；生产 launch 首次调用时用同一组属性做门禁。
+std::map<std::string, int64_t> gdn_decode_core_kernel_attributes() {
+    cudaFuncAttributes with_bias{};
+    cudaFuncAttributes without_bias{};
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&with_bias, gdn_decode_core_kernel<true>));
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&without_bias, gdn_decode_core_kernel<false>));
+    const cudaFuncAttributes worst = worst_of(with_bias, without_bias);
+    return {
+        {"threads_per_block", kThreads},
+        {"num_regs", worst.numRegs},
+        {"local_size_bytes", static_cast<int64_t>(worst.localSizeBytes)},
+        {"shared_size_bytes", static_cast<int64_t>(worst.sharedSizeBytes)},
+        {"max_threads_per_block", worst.maxThreadsPerBlock},
+    };
+}
+
+namespace {
+
 // 校验与 launch：a / b 指针已按 packed 布局解析，gate_stride 为它们的行步长（元素）。
 at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor &gate_owner,
                                   const __nv_bfloat16 *a, const __nv_bfloat16 *b, int64_t gate_stride,
@@ -259,15 +308,10 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
                 "recurrent_state must be 16-byte aligned for float4 access");
 
     const at::cuda::CUDAGuard guard(mixed_qkv.device());
-    // 与 causal_conv_update_qkv 同一理由：首次调用核对 maxThreadsPerBlock 并解析 function handle。
+    // 与 causal_conv_update_qkv 同一理由：首次调用核对 launch 配置并解析 function handle；这里还多守
+    // 一条零 spill 门禁（见文件头）。
     static const bool launch_config_checked = [] {
-        cudaFuncAttributes attributes{};
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attributes, gdn_decode_core_kernel<true>));
-        TORCH_CHECK(attributes.maxThreadsPerBlock >= kThreads, "gdn_decode_core 的 CTA 需要 ", kThreads,
-                    " 线程，但本设备上该 kernel 只允许 ", attributes.maxThreadsPerBlock);
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attributes, gdn_decode_core_kernel<false>));
-        TORCH_CHECK(attributes.maxThreadsPerBlock >= kThreads, "gdn_decode_core 的 CTA 需要 ", kThreads,
-                    " 线程，但本设备上该 kernel 只允许 ", attributes.maxThreadsPerBlock);
+        check_kernel_attributes(gdn_decode_core_kernel_attributes());
         return true;
     }();
     (void)launch_config_checked;

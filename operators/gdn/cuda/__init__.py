@@ -4,6 +4,7 @@ from .kernel import (
     causal_conv_update_packed,
     causal_conv_update_qkv,
     gated_rmsnorm_quantized_fp8,
+    gdn_decode_core_kernel_attributes,
     gdn_decode_core_packed,
     load_extension,
 )
@@ -12,6 +13,7 @@ __all__ = [
     "causal_conv_update_packed",
     "causal_conv_update_qkv",
     "gated_rmsnorm_quantized_fp8",
+    "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
     "load_extension",
 ]

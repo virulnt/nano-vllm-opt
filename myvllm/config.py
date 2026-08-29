@@ -53,6 +53,12 @@ class Config:
     # "auto" 与 frontend 同一策略：只按静态能力矩阵解析成 "cuda" 或 "fla"，写回字段并记日志；
     # 显式 "cuda" 不支持时直接报错。
     gdn_decode_core_backend: str = "auto"
+    # Qwen3.5 GDN prefill / chunked prefill / 混批的 causal conv + SiLU 前端。
+    # "fla"   ：FLA `causal_conv1d`（Triton，packed cu_seqlens，initial/final state 一次进出），
+    #           FP32 累加后只舍一次 BF16，对 FP64 oracle ≤ 1 BF16 步；
+    # "torch" ：逐序列 gather → cat → F.conv1d → SiLU → stack 的既有路径，只作对照。
+    # 两者的 conv state 逐位一致；输出因 torch 路径多一次 BF16 中间舍入而最多差 3 步。
+    gdn_prefill_conv_backend: str = "fla"
     # Active KV 有损驱逐的上下文保留下限；None 表示关闭。
     kv_eviction_min_retained_tokens: int | None = None
     kv_eviction_high_watermark: float = 0.95

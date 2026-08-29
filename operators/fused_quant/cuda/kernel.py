@@ -144,6 +144,8 @@ def rmsnorm_quantized_fp8(
     weight: torch.Tensor,
     eps: float,
     residual: torch.Tensor | None = None,
+    *,
+    weight_offset: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """融合 RMSNorm、可选 residual add 与 per-token FP8 E4M3 A8。
 
@@ -156,12 +158,13 @@ def rmsnorm_quantized_fp8(
         weight: ``[K]``，与 ``x`` 同 dtype/device。
         eps: RMSNorm 方差 epsilon。
         residual: 与 ``x`` 同形；给出时先做 residual add 并额外返回相加结果。
+        weight_offset: 在 FP32 里加到每个 weight 上；Qwen3.5 的 1-centered RMSNorm 传 1.0。
 
     Returns:
         ``(q, scale)``，或给了 ``residual`` 时的 ``(q, scale, residual_out)``。
         ``q`` 为 ``float8_e4m3fn`` 与 ``x`` 同形；``scale`` float32，形状 ``x.shape[:-1]``。
     """
-    return tuple(load_extension().rmsnorm_quantized_fp8(x, weight, float(eps), residual))
+    return tuple(load_extension().rmsnorm_quantized_fp8(x, weight, float(eps), residual, float(weight_offset)))
 
 
 def silu_and_mul_quantized_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

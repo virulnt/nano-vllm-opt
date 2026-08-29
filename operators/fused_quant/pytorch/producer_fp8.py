@@ -47,6 +47,8 @@ def rmsnorm_quantized_fp8_ref(
     weight: torch.Tensor,
     eps: float,
     residual: torch.Tensor | None = None,
+    *,
+    weight_offset: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """RMSNorm(+residual) + per-token FP8 A8 的参考实现。
 
@@ -55,6 +57,7 @@ def rmsnorm_quantized_fp8_ref(
         weight: ``[K]``，与 ``x`` 同 dtype。
         eps: RMSNorm 的方差 epsilon。
         residual: 与 ``x`` 同形；给出时先做 residual add，并额外返回相加结果。
+        weight_offset: 在 FP32 里加到每个 weight 上（1-centered RMSNorm 传 1.0）。
 
     Returns:
         ``(q, scale)``，或给了 ``residual`` 时的 ``(q, scale, residual_out)``。
@@ -71,7 +74,7 @@ def rmsnorm_quantized_fp8_ref(
 
     variance = (x_2d * x_2d).sum(dim=-1, keepdim=True) / k
     normalized = x_2d * torch.rsqrt(variance + eps)
-    y = (normalized * weight.float()).to(x.dtype)
+    y = (normalized * (weight.float() + weight_offset)).to(x.dtype)
 
     q, scale = quantize_per_token_fp8_ref(y)
     q = q.reshape(x.shape)

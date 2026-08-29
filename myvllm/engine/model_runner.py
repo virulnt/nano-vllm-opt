@@ -2,7 +2,7 @@ import torch
 
 from myvllm.config import Config
 from myvllm.engine.cudagraph import CUDAGraphManager
-from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView
+from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.sampler import Sampler
@@ -54,6 +54,11 @@ class ModelRunner:
         # 当前 decode 视图由 runner 持有，prefill 时丢弃。
         self.decode_metadata: DecodeMetadataBuffers | None = None
         self._decode_view: DecodeMetadataView | None = None
+        # sampling 参数与 decode metadata 不同：prefill / decode 每步都要，且 warmup 早于
+        # bind_state_resources，所以在构造期就按 max_num_seqs 建好（worker 已 set_device）。
+        self.sampling_metadata = SamplingMetadataBuffers(
+            config.max_num_seqs, torch.device("cuda", torch.cuda.current_device())
+        )
 
     def bind_state_resources(self, state_pool, checkpoints) -> None:
         """绑定 runner 直接访问的 GDN active/checkpoint state，并建 decode metadata 缓冲。"""
@@ -75,6 +80,7 @@ class ModelRunner:
         if self.decode_metadata is not None:
             self.decode_metadata.close()
             self.decode_metadata = None
+        self.sampling_metadata.close()
 
     def warmup_model(self):
         torch.cuda.empty_cache()
@@ -302,15 +308,8 @@ class ModelRunner:
         return view.input_ids, view.positions
 
     def prepare_sample(self, seqs: list[Sequence]):
-        temperatures = _to_device([seq.temperature for seq in seqs], torch.float32)
-        if not any(seq.top_p < 1 or seq.top_k > 0 or seq.min_p > 0 for seq in seqs):
-            return temperatures, None
-        filters = (
-            _to_device([seq.top_p for seq in seqs], torch.float32),
-            _to_device([seq.top_k for seq in seqs], torch.int64),
-            _to_device([seq.min_p for seq in seqs], torch.float32),
-        )
-        return temperatures, filters
+        """本批 sampling 参数的 device 视图；缓冲每步整段复用，见 `SamplingMetadataBuffers`。"""
+        return self.sampling_metadata.write(seqs)
 
     @staticmethod
     def apply_presence_penalty(logits: torch.Tensor, seqs: list[Sequence]) -> torch.Tensor:

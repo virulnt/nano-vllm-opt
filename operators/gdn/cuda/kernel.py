@@ -200,3 +200,14 @@ def gdn_decode_core_packed(
         mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots,
         int(num_key_heads), int(head_dim), -1.0 if scale is None else float(scale), float(eps),
     )
+
+
+def gdn_decode_core_kernel_attributes() -> dict[str, int]:
+    """decode core kernel 的资源属性：``threads_per_block`` / ``num_regs`` / ``local_size_bytes`` /
+    ``shared_size_bytes`` / ``max_threads_per_block``（两个 dt_bias dtype 实例取更差一侧）。
+
+    ``local_size_bytes == 0`` 是该 kernel 的零 spill 性能不变式：生产 launch 首次调用时用同一组属性
+    做门禁，这里把它暴露给 benchmark / 测试记录寄存器预算。
+    """
+    torch.cuda.init()
+    return dict(load_extension().gdn_decode_core_kernel_attributes())

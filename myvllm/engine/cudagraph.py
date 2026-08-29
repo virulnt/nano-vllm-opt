@@ -22,6 +22,10 @@ def tensor_identity(tensor: torch.Tensor) -> tuple:
     )
 
 
+# hybrid exact-bucket 逐 batch 捕获的上限；见 ``CUDAGraphManager.bucket_sizes``。
+HYBRID_DENSE_BUCKET_LIMIT = 32
+
+
 class CUDAGraphManager:
     """管理一个模型实例的 CUDA graph 生命周期。
 
@@ -39,7 +43,9 @@ class CUDAGraphManager:
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.graph_bs: list[int] = []
         self.graph_pool = None
-        self.outputs: torch.Tensor | None = None
+        # 每个 bucket 的模型输出 Tensor：graph 私有 pool 里 capture 时分配的那块，持有它就固定了地址，
+        # replay 后直接读，不再在图里多拷一次到共享缓冲。
+        self.outputs: dict[int, torch.Tensor] = {}
         # 每个 bucket 的 {字段: (强引用 Tensor, identity 元组)}；graph 销毁前必须一直持有。
         self.captured_refs: dict[int, dict[str, tuple[torch.Tensor, tuple]]] = {}
         self.signature: tuple[str, ...] | None = None
@@ -72,6 +78,22 @@ class CUDAGraphManager:
             "gdn-decode-core-v2-packed-ba",
             "decode-metadata-persistent-v1",
         )
+
+    @staticmethod
+    def bucket_sizes(max_bs: int, hybrid: bool) -> list[int]:
+        """本次 capture 的 batch bucket。
+
+        非 hybrid 允许向上 padding，稀疏桶（1/2/4/8 + 16 的倍数）够用。hybrid 只回放 exact bucket
+        （padding 行会用陈旧 slot 改写别的请求的 GDN state），落在桶外的 batch 每一步都退回 eager：
+        Qwen3.5-4B FP8 上 B=3 eager 17.5 ms vs graph 13.9 ms，B=5–7 同样差 15–20%。故 hybrid 在
+        ``HYBRID_DENSE_BUCKET_LIMIT`` 以内逐个 batch 捕获；每张图约 12 MiB driver 显存、45 ms
+        capture（4070 SUPER 实测），上限之上仍按 16 的倍数稀疏捕获，避免 max_num_seqs 很大时把
+        KV 之外的显存余量吃光。
+        """
+        sparse = {bs for bs in [1, 2, 4, 8] if bs <= max_bs} | set(range(16, max_bs + 1, 16)) | {max_bs}
+        if hybrid:
+            return sorted(set(range(1, min(max_bs, HYBRID_DENSE_BUCKET_LIMIT) + 1)) | sparse)
+        return sorted(sparse)
 
     def can_replay(self, batch_size: int) -> bool:
         """仅在已捕获且符合 hybrid exact-bucket 契约时允许 replay。
@@ -114,26 +136,27 @@ class CUDAGraphManager:
         current = torch.cuda.current_device()
         if buffers.device.type != "cuda" or (buffers.device.index or 0) != current:
             raise RuntimeError(f"DecodeMetadataBuffers 在 {buffers.device}，capture 在 cuda:{current}")
-        outputs = torch.zeros(max_bs, self.config.hf_config.hidden_size)  # (max_batch, hidden_size)
         self._hybrid = state_pool is not None
-        self.graph_bs = sorted({bs for bs in [1, 2, 4, 8] if bs <= max_bs} | set(range(16, max_bs + 1, 16)) | {max_bs})
+        self.graph_bs = self.bucket_sizes(max_bs, self._hybrid)
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
             view = buffers.write_capture(bs)
             refs = self._capture_refs(view)
             self._set_context_from_view(view)
             try:
-                outputs[:bs] = self.model(view.input_ids, view.positions)
+                self.model(view.input_ids, view.positions)
                 with torch.cuda.graph(graph, self.graph_pool):
-                    outputs[:bs] = self.model(view.input_ids, view.positions)
+                    outputs = self.model(view.input_ids, view.positions)
                 if self.graph_pool is None:
                     self.graph_pool = graph.pool()
                 self.graphs[bs] = graph
                 self.captured_refs[bs] = refs
+                # 共享 pool 下后续 capture 会复用本次 capture 里已释放的块；输出块被这里持有着就不会被
+                # 复用，replay 后按 bucket 直接读它。
+                self.outputs[bs] = outputs
                 torch.cuda.synchronize()
             finally:
                 reset_context()
-        self.outputs = outputs
         self.signature = self.current_signature()
 
     def _set_context_from_view(self, view: DecodeMetadataView) -> None:
@@ -202,7 +225,7 @@ class CUDAGraphManager:
         if self._hybrid and (view.state_slots is None or view.batch != view.padded_batch):
             raise RuntimeError("CUDA graph GDN decode 需要与 batch 一一对应的 state_slots，且只回放 exact bucket")
         self.graphs[graph_bs].replay()
-        return self.outputs[: view.batch]
+        return self.outputs[graph_bs][: view.batch]
 
     def destroy(self) -> None:
         """先让在途 replay 完成，再销毁图、pool、输出与 captured refs；缓冲本身由 runner 关闭。"""
@@ -211,7 +234,7 @@ class CUDAGraphManager:
         self.graphs.clear()
         self.graph_bs.clear()
         self.graph_pool = None
-        self.outputs = None
+        self.outputs.clear()
         self.captured_refs.clear()
         self.signature = None
         self._hybrid = False
