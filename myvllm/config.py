@@ -117,8 +117,8 @@ class Config:
     # W8A8 INT8 GEMM 后端；三者共享数学契约。Cutlass 要求 K 为 16 的倍数，
     # 不满足时显式报错，不回退。
     w8a8_int8_gemm_backend: str | None = None
-    # W8A8 FP8 GEMM 后端；"auto_probe" 只在 scaled_mm 与 Triton 间实测选路。
-    # Cutlass/CUDA 必须显式选择；显式后端不可用时直接报错。
+    # W8A8 FP8 GEMM 后端；"triton" 预设固定解析为 triton_epilogue，"cutlass" 预设
+    # 固定解析为 cutlass。scaled_mm/cuda 必须显式选择；显式后端不可用时直接报错。
     w8a8_fp8_gemm_backend: str | None = None
     # 投机解码。speculative=False 时行为与非投机完全一致。
     speculative: bool = False

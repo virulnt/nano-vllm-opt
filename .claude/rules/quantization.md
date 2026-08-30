@@ -28,8 +28,9 @@ INT8 与 FP8 是不同产物，任何比较不得用一条血缘代替另一条�
 - `lm_head` 不量化；改动会改变既有数值契约。
 - W4A16 只有 `myvllm/layers/w4a16_triton.py` 的固定 Triton 实现，没有 backend fallback。
 - `w8a8_dispatch_profile` / `w8a8_dispatch_strict` 只接受 `w8a8_int8`。
-- `w8a8_fp8_gemm_backend="auto_probe"` 的缓存只决定是否重测；签名不匹配或文件损坏必须
-  当作 cache miss，不能复用不匹配的结果。
+- `w8a8_fp8_gemm_backend` 只接受显式后端名（`scaled_mm`/`triton_epilogue`/`cutlass`/`cuda`），
+  运行时不做实测选路；`triton` 预设固定解析为 `triton_epilogue`，`cutlass` 预设固定解析为
+  `cutlass`，backend 之间的取舍由离线 `tests/benchmarks/gemm_backend.py` 决定。
 
 ## 结论边界
 

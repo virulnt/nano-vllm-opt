@@ -4382,7 +4382,7 @@ z
 </svg>
 
 
-<text x="50" y="1066.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">fresh prefill 读本轮原精度 K/V；缓存回读再使用 FP8 payload + scale。split 数由 host shape 路由，增加并行度，也增加 partial / merge 开销。</text>
+<text x="50" y="1066.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">fresh prefill 读本轮原精度 K/V；缓存回读再使用 FP8 payload + scale。split 数由 host shape 路由，增加并行度，也增加 partial / merge 开销。W8A8 FP8 下 q/k/v_proj 共用 input_layernorm producer 出的一份 A8。</text>
 <polyline points="48,1096 1752,1096" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48" y="1118" width="10" height="10" rx="0" fill="#4566a9" stroke="#4566a9" stroke-width="1.5"/>
 <text x="66" y="1124.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">token / control</text>

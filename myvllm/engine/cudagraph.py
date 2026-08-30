@@ -69,7 +69,7 @@ class CUDAGraphManager:
             getattr(self.config, "w8a8_int8_gemm_backend", "triton"),
             getattr(self.config, "w8a8_int8_producer_backend", "triton"),
             getattr(self.config, "w8a8_fp8_producer_backend", "triton"),
-            getattr(self.config, "w8a8_fp8_gemm_backend", "auto_probe"),
+            getattr(self.config, "w8a8_fp8_gemm_backend", "triton_epilogue"),
             "qwen3-decode-qkv-preprocess-v1",
             "hybrid-exact-bucket-v1",
             getattr(self.config, "gdn_decode_frontend_backend", "unfused"),
