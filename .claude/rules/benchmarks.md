@@ -16,15 +16,20 @@ uv run python -m benchmark.experiments render --batch data/readme-fp8/quick --ph
 uv run pytest tests/benchmarks -q
 ```
 
-- `benchmark/` 是入库的编排层：`experiments.py`（pilot / correctness / confirmation / render）、
-  `workload.json`（最小复现工作点）、`config.py`（五张表的臂、配对键、允许差异字段、样本门槛）、
-  `orchestrator.py`、`correctness.py`、`evidence.py`、`summary.py`。它不含测量逻辑，也不复制。
+- `benchmark/` 是入库的编排层：`experiments.py`（pilot / correctness / render）、
+  `workload.json`（最小复现工作点）、`config.py`（四张表的臂、配对键、允许差异字段、样本门槛）、
+  `orchestrator.py`、`correctness.py`、`evidence.py`（仅 Table 2 原始结果的 lossless
+  split）、`summary.py`。它不含测量逻辑，也不复制。
 - 测量实现与 worker 在本地保留的 `tests/benchmarks/`（`readme_fp8_worker.py`、
   `bench_serving.py`、`hybrid_swap_bench.py`、`ppl_eval.py`、`steploop.py`、`serving_metrics.py`
   等），`benchmark/` 通过 `WorkerRequest` 子进程调用它们。改 worker 输出字段时同步改
   `orchestrator.py` 的 observation 提取与 `summary.py` 的汇总。
-- `pilot` 不做 frozen / source / correctness 指纹复验，样本量门槛只降为 warnings；只有
-  `confirmation` + strict `render` 产出的表可以进 README。README 数字与本地
+- `pilot` + 非严格 `render` 是唯一的正式入口：样本量不足只降级为 warnings，不挡 headline。
+  历史上用于确认级发布的 `confirmation` 子命令、frozen/source snapshot 复验与
+  `render --strict`（evidence 封存、批次交付体量校验）已随「个人求职项目不需要论文级
+  发布协议」的决定一起下线；`benchmark/results/readme-fp8/<batch-id>/` 下的历史批次仍带
+  `frozen.json`，可用 `render --batch <dir> --phase confirmation`（非 strict）重新生成表格，
+  但不再有产出新 frozen 批次的写入路径。README 数字与本地
   `benchmark/results/optimization-report.md` 的历史数字都不是当前工作树可重跑结果。
 
 ## 测量纪律

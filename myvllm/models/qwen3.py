@@ -318,7 +318,7 @@ class Qwen3ForCausalLM(nn.Module):
     加载到融合层；``lm_head`` 保持非量化，以维持既有质量评测口径。
     """
 
-    packed_modules_mapping = {
+    packed_modules_mapping = {  # noqa: RUF012
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),

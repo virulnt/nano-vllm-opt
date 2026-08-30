@@ -25,7 +25,9 @@ class RuntimeClient:
         self.worker.release_hybrid_swap_source(seq.seq_id, seq.swap_generation)
 
     def start_hybrid_restore(self, seq: Sequence, h2d_blocks: list[bool]) -> None:
-        h2d_bytes = self.worker.start_hybrid_restore(seq.seq_id, seq.swap_generation, list(seq.block_table), list(h2d_blocks))
+        h2d_bytes = self.worker.start_hybrid_restore(
+            seq.seq_id, seq.swap_generation, list(seq.block_table), list(h2d_blocks)
+        )
         self.stats.swap_in_bytes += h2d_bytes
 
     def poll_hybrid_restore(self, seq: Sequence) -> bool:

@@ -1,25 +1,17 @@
-// Qwen3.5 GDN decode frontend: slot-aware causal conv state update + SiLU + 连续 grouped QKV。
+// Qwen3.5 GDN packed decode frontend：
 //
-// 替代「pool gather -> 逐序列 cat/conv1d/SiLU -> stack/scatter -> Q/K repeat_interleave」这条
-// 链：一个 kernel 直接按 slot 寻址 persistent conv state，原地完成 W=4 的移位与 depthwise
-// 卷积，并把结果按 channel 区间写进三块独立连续的 Q/K/V buffer，供 FLA 的 grouped-head
-// recurrence 直接消费。FLA recurrence、Q/K L2Norm、beta/decay 与 recurrent state 都不属于本
-// 算子；它只更新 conv state，绝不触碰 recurrent state。
-//
-// 阶段 2（decode core）追加 packed 变体：同一段 conv/移位/SiLU device helper，SiLU 结果原地覆盖
-// projected 本身而不拆成三块，供 gdn_decode_core 按 stride 直接寻址。两种变体的数值与 conv
-// state 更新逐位一致，由共用 helper 保证而不是两份手抄。
-//
-// 只接受 BF16 与 W=4：这是本条工作线冻结的工作点（计划 §0），其它 dtype/kernel 宽度显式
-// 报错，不降精度也不转交 PyTorch 或 Triton 实现。
-//
-// 数值口径（计划 §3.2），与独立 oracle 和现生产 conv1d 一致：
-//   u32    = s1*w0 + s2*w1 + s3*w2 + x*w3   （FP32，左到右）
-//   u_bf16 = BF16(u32)                       中间舍入必须保留
-//   y_bf16 = BF16(SiLU(float(u_bf16)))
-//   next   = [s1, s2, s3, x]                 纯移位，逐位一致
-// BF16 乘积在 FP32 内精确，因此这里的 fmaf 链与 oracle 的「先乘后加」只在单个乘积溢出
-// FP32（|x*w| > 3.4e38，超出 BF16 activation 的动态范围）时才会分歧。
+//   projected [q|k|v]
+//          |
+//          v
+//   state slot + W=4 conv
+//          |
+//      conv + SiLU
+//          |
+//          v
+//   原地写回 projected
+//          |
+//          v
+//      decode core
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -51,8 +43,6 @@ constexpr int kConvWidth = 4;
 struct alignas(8) BF16x4 {
     __nv_bfloat16 v[kConvWidth];
 };
-
-
 
 static_assert(sizeof(BF16x4) == 8, "BF16x4 必须正好覆盖一个 channel 的 W=4 history");
 
@@ -106,8 +96,7 @@ __global__ void causal_conv_update_qkv_kernel(
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
 
     // 阶段 1: helper 完成 history 读、卷积、移位写回与 SiLU。
-    BF16x4 *const state_row =
-        reinterpret_cast<BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel;
+    BF16x4 *const state_row = reinterpret_cast<BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel;
     const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
     const __nv_bfloat16 output =
         conv_update_channel(state_row, taps, projected[sequence * projected_row_stride + channel]);
@@ -126,10 +115,10 @@ __global__ void causal_conv_update_qkv_kernel(
 // packed 变体：SiLU 结果原地覆盖 projected 的同一元素。每线程先把 current 读进寄存器再写，
 // channel 间无依赖，原地安全；输出布局与输入相同 [B, C]，供 decode core 按 stride 直接寻址。
 __global__ void causal_conv_update_packed_kernel(
-    __nv_bfloat16 *__restrict__ projected,        // [B, C]，原地，行步长 projected_row_stride
-    __nv_bfloat16 *__restrict__ conv_state,       // [capacity, C, 4]，原地
-    const __nv_bfloat16 *__restrict__ weight,     // [C, 4]
-    const int64_t *__restrict__ state_slots,      // [B]
+    __nv_bfloat16 *__restrict__ projected,     // [B, C]，原地，行步长 projected_row_stride
+    __nv_bfloat16 *__restrict__ conv_state,    // [capacity, C, 4]，原地
+    const __nv_bfloat16 *__restrict__ weight,  // [C, 4]
+    const int64_t *__restrict__ state_slots,   // [B]
     int conv_dim, int64_t projected_row_stride, int capacity) {
     const int channel = blockIdx.x * kThreads + threadIdx.x;
     if (channel >= conv_dim) {
@@ -138,8 +127,7 @@ __global__ void causal_conv_update_packed_kernel(
     const int64_t sequence = blockIdx.y;
     const int64_t slot = state_slots[sequence];
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
-    BF16x4 *const state_row =
-        reinterpret_cast<BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel;
+    BF16x4 *const state_row = reinterpret_cast<BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel;
     const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
     __nv_bfloat16 *const element = projected + sequence * projected_row_stride + channel;
     *element = conv_update_channel(state_row, taps, *element);
@@ -173,8 +161,7 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
     TORCH_CHECK(projected_qkv.scalar_type() == at::kBFloat16 && conv_state.scalar_type() == at::kBFloat16 &&
                     weight.scalar_type() == at::kBFloat16,
                 name, " only supports bfloat16 activations and conv state, got ", projected_qkv.scalar_type());
-    TORCH_CHECK(state_slots.scalar_type() == at::kLong, "state_slots must be int64, got ",
-                state_slots.scalar_type());
+    TORCH_CHECK(state_slots.scalar_type() == at::kLong, "state_slots must be int64, got ", state_slots.scalar_type());
     TORCH_CHECK(projected_qkv.dim() == 2, "projected_qkv must have shape [B, C]");
     TORCH_CHECK(conv_state.dim() == 3, "conv_state must have shape [capacity, C, W]");
     TORCH_CHECK(weight.dim() == 2, "weight must have shape [C, W]");
@@ -186,8 +173,8 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
     const int64_t batch = projected_qkv.size(0);
     const int64_t conv_dim = projected_qkv.size(1);
     const int64_t capacity = conv_state.size(0);
-    TORCH_CHECK(state_slots.size(0) == batch, "state_slots must hold one slot per sequence, got ",
-                state_slots.size(0), " for batch ", batch);
+    TORCH_CHECK(state_slots.size(0) == batch, "state_slots must hold one slot per sequence, got ", state_slots.size(0),
+                " for batch ", batch);
     TORCH_CHECK(conv_state.size(1) == conv_dim && weight.size(0) == conv_dim,
                 "conv channel counts disagree: projected_qkv=", conv_dim, ", conv_state=", conv_state.size(1),
                 ", weight=", weight.size(0));
@@ -223,10 +210,9 @@ void check_conv_update_contract(const char *name, const at::Tensor &projected_qk
 /// 在调用方的当前 CUDA stream 上异步执行，无 host 同步，可被 CUDA graph 捕获。B=0 时不 launch、
 /// 不写 state，直接返回空张量。只接受 BF16 与 kernel 宽度 4；其它 dtype、宽度或不满足布局契约
 /// 的输入显式报错，不提供精度或 backend fallback。
-std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_qkv,
-                                                    const at::Tensor &conv_state, const at::Tensor &weight,
-                                                    const at::Tensor &state_slots, int64_t num_key_heads,
-                                                    int64_t head_dim) {
+std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
+                                                    const at::Tensor &weight, const at::Tensor &state_slots,
+                                                    int64_t num_key_heads, int64_t head_dim) {
     check_conv_update_contract("causal_conv_update_qkv", projected_qkv, conv_state, weight, state_slots);
     const int64_t batch = projected_qkv.size(0);
     const int64_t conv_dim = projected_qkv.size(1);
@@ -235,11 +221,10 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
 
     const int64_t key_dim = num_key_heads * head_dim;
     const int64_t value_dim = conv_dim - 2 * key_dim;
-    TORCH_CHECK(value_dim > 0 && value_dim % head_dim == 0,
-                "conv_dim ", conv_dim, " cannot be split into 2x", key_dim, " key channels plus whole value heads");
+    TORCH_CHECK(value_dim > 0 && value_dim % head_dim == 0, "conv_dim ", conv_dim, " cannot be split into 2x", key_dim,
+                " key channels plus whole value heads");
     // channel 区间边界必须落在 CTA 边界上，kernel 才不会在一个 CTA 里跨两块 buffer。
-    TORCH_CHECK(key_dim % kThreads == 0,
-                "key_dim ", key_dim, " must be a multiple of the channel tile ", kThreads);
+    TORCH_CHECK(key_dim % kThreads == 0, "key_dim ", key_dim, " must be a multiple of the channel tile ", kThreads);
 
     const at::cuda::CUDAGuard guard(projected_qkv.device());
 
@@ -253,9 +238,8 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
     static const bool launch_config_checked = [] {
         cudaFuncAttributes attributes{};
         C10_CUDA_CHECK(cudaFuncGetAttributes(&attributes, causal_conv_update_qkv_kernel));
-        TORCH_CHECK(attributes.maxThreadsPerBlock >= kThreads,
-                    "causal_conv_update_qkv 的 CTA 需要 ", kThreads, " 线程，但本设备上该 kernel 只允许 ",
-                    attributes.maxThreadsPerBlock);
+        TORCH_CHECK(attributes.maxThreadsPerBlock >= kThreads, "causal_conv_update_qkv 的 CTA 需要 ", kThreads,
+                    " 线程，但本设备上该 kernel 只允许 ", attributes.maxThreadsPerBlock);
         return true;
     }();
     (void)launch_config_checked;
@@ -268,14 +252,13 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
         return {query, key, value};
     }
 
-    const dim3 grid(static_cast<unsigned int>((conv_dim + kThreads - 1) / kThreads),
-                    static_cast<unsigned int>(batch));
+    const dim3 grid(static_cast<unsigned int>((conv_dim + kThreads - 1) / kThreads), static_cast<unsigned int>(batch));
     auto stream = at::cuda::getCurrentCUDAStream();
     causal_conv_update_qkv_kernel<<<grid, kThreads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(projected_qkv.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(conv_state.data_ptr<at::BFloat16>()),
-        reinterpret_cast<const __nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()),
-        state_slots.data_ptr<int64_t>(), reinterpret_cast<__nv_bfloat16 *>(query.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), state_slots.data_ptr<int64_t>(),
+        reinterpret_cast<__nv_bfloat16 *>(query.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(key.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(value.data_ptr<at::BFloat16>()), static_cast<int>(conv_dim),
         projected_row_stride("causal_conv_update_qkv", projected_qkv), static_cast<int>(key_dim),
@@ -304,9 +287,8 @@ at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const
     static const bool launch_config_checked = [] {
         cudaFuncAttributes attributes{};
         C10_CUDA_CHECK(cudaFuncGetAttributes(&attributes, causal_conv_update_packed_kernel));
-        TORCH_CHECK(attributes.maxThreadsPerBlock >= kThreads,
-                    "causal_conv_update_packed 的 CTA 需要 ", kThreads, " 线程，但本设备上该 kernel 只允许 ",
-                    attributes.maxThreadsPerBlock);
+        TORCH_CHECK(attributes.maxThreadsPerBlock >= kThreads, "causal_conv_update_packed 的 CTA 需要 ", kThreads,
+                    " 线程，但本设备上该 kernel 只允许 ", attributes.maxThreadsPerBlock);
         return true;
     }();
     (void)launch_config_checked;
@@ -314,8 +296,7 @@ at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const
     if (batch == 0) {
         return projected_qkv;
     }
-    const dim3 grid(static_cast<unsigned int>((conv_dim + kThreads - 1) / kThreads),
-                    static_cast<unsigned int>(batch));
+    const dim3 grid(static_cast<unsigned int>((conv_dim + kThreads - 1) / kThreads), static_cast<unsigned int>(batch));
     auto stream = at::cuda::getCurrentCUDAStream();
     causal_conv_update_packed_kernel<<<grid, kThreads, 0, stream>>>(
         reinterpret_cast<__nv_bfloat16 *>(projected_qkv.data_ptr<at::BFloat16>()),

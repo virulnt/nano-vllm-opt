@@ -884,388 +884,29 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
     return table_rows
 
 
-def _cell_label(cell: dict) -> str:
-    scenario = f" scenario={cell.get('scenario')}" if cell.get("scenario") else ""
-    return (f"{cell.get('table')}/{cell.get('arm')} group={cell.get('group')} "
-            f"concurrency={cell.get('concurrency')}{scenario}")
-
-
-def _worker_directory(batch_dir: Path, cell: dict) -> Path:
-    table = cell["table"]
-    root = batch_dir / "workdir" / cell["phase"] / table
-    if table == "table3":
-        harness = {"no_preempt": "A", "recompute": "B",
-                   "sync_swap": "C", "hybrid_swap": "D"}[cell["arm"]]
-        recovery = "recompute" if harness in "AB" else "hybrid_swap"
-        return root / f"g{cell['group']}" / recovery
-    parts = [cell["arm"]]
-    for key in TABLES[table].pair_keys:
-        parts.append(f"{key[0]}{cell[key]}")
-    return root / "-".join(parts)
-
-
-def _validate_correctness_evidence(batch_dir: Path, frozen: dict) -> list[str]:
-    errors = []
-    metadata = frozen.get("metadata", {})
-    try:
-        from benchmark import correctness as rfcorrect
-        from benchmark.orchestrator import FrozenBatch, verify_frozen_correctness
-
-        verify_frozen_correctness(
-            FrozenBatch(
-                batch_id=frozen["batch_id"], models=frozen["models"],
-                workload=frozen["workload"], matrix=frozen["matrix"],
-                metadata=metadata,
-            ),
-            repo_root=batch_dir.parents[3],
-        )
-        verdict_path = batch_dir.parents[3] / metadata["correctness_verdict"]
-        correctness_cells = load_cells(verdict_path.parent, phase=rfcorrect.CORRECTNESS_PHASE)
-        for cell in correctness_cells:
-            label = _cell_label(cell)
-            if cell.get("compile_mode", {}).get("torch_compile_disable") != "0":
-                errors.append(f"correctness {label} 未使用 frozen compile 模式")
-            worker_arm = cell["arm"]
-            if cell["table"] == rfcorrect.CASE_SWAP:
-                worker_arm = ("recompute" if cell["arm"] in ("no_preempt", "recompute")
-                              else "hybrid_swap")
-            workdir = verdict_path.parent / "workdir" / rfcorrect.CORRECTNESS_PHASE \
-                / cell["table"] / worker_arm
-            for stream in ("stdout", "stderr"):
-                try:
-                    if (workdir / f"{stream}.log").read_text(encoding="utf-8") \
-                            != cell.get(stream, ""):
-                        errors.append(f"correctness {label} 的 {stream}.log 不一致")
-                except OSError as exc:
-                    errors.append(f"correctness {label} 缺 {stream}.log：{exc}")
-    except (OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
-        errors.append(f"correctness evidence 校验失败：{exc}")
-    return errors
-
-
-def _validate_expected_cells(frozen: dict, cells: list[dict],
-                             tables: Sequence[str] | None = None) -> list[str]:
-    from benchmark.orchestrator import (
-        GROUP_TABLES, FrozenBatch, build_cell_requests, build_table3_groups,
-    )
-
-    frozen_batch = FrozenBatch(
-        batch_id=frozen["batch_id"], models=frozen["models"],
-        workload=frozen["workload"], matrix=frozen["matrix"],
-        metadata=frozen.get("metadata", {}),
-    )
-    selected_tables = set(tables) if tables is not None else set(frozen_batch.matrix)
-    unknown = selected_tables - set(frozen_batch.matrix)
-    if unknown:
-        return [f"strict render 请求的表不在 frozen matrix：{sorted(unknown)}"]
-    cell_tables = tuple(table for table in frozen_batch.matrix
-                        if table in selected_tables and table not in GROUP_TABLES)
-    expected = {
-        (request.table, request.arm, request.group, request.concurrency, request.seed,
-         request.scenario)
-        for request in build_cell_requests(frozen_batch, cell_tables)
-    }
-    if "table3" in selected_tables:
-        for group in build_table3_groups(frozen_batch):
-            expected.update({
-                ("table3", arm, group.group, 0, group.seed, "")
-                for arm in ("no_preempt", "recompute", "sync_swap", "hybrid_swap")
-            })
-    actual_list = [
-        (cell.get("table"), cell.get("arm"), cell.get("group"),
-         cell.get("concurrency"), cell.get("seed"), cell.get("scenario", ""))
-        for cell in cells
-    ]
-    actual = set(actual_list)
-    errors = []
-    if len(actual) != len(actual_list):
-        duplicates = sorted(identity for identity in actual if actual_list.count(identity) > 1)
-        errors.append(f"confirmation 含重复 cell identity：{duplicates}")
-    if actual != expected:
-        errors.append(
-            f"confirmation cell 集合不完整：missing={sorted(expected - actual)}，"
-            f"unexpected={sorted(actual - expected)}"
-        )
-    return errors
-
-
-def _validate_table2_session(raw_cell: dict, expected_request) -> None:
-    """从 frozen arrival plan 独立验证 raw records 的请求集合、窗口和 prefill 总账。"""
-    from tests.benchmarks.serving_runner import plan_open_loop_arrivals
-
-    workload = expected_request.workload
-    seed = expected_request.seed
-    warmup = float(workload["warmup_duration_s"])
-    measurement = float(workload["measurement_duration_s"])
-    arrivals = plan_open_loop_arrivals(
-        float(workload["offered_rate_req_s"]), warmup + measurement, seed,
-    )
-    exact_fields = {
-        "seed": seed,
-        "prompt_tokens": int(workload["prompt_tokens"]),
-        "output_tokens": int(workload["output_tokens"]),
-        "warmup_duration_s": warmup,
-        "measurement_duration_s": measurement,
-        "drain_timeout_s": float(workload["drain_timeout_s"]),
-        "measurement_start_s": warmup,
-        "measurement_end_s": warmup + measurement,
-        "num_planned_requests": len(arrivals),
-    }
-    drift = {name: {"expected": expected, "actual": raw_cell.get(name)}
-             for name, expected in exact_fields.items() if raw_cell.get(name) != expected}
-    if drift:
-        raise SummaryError(f"Table 2 raw session 配置漂移：{drift}")
-    records = raw_cell.get("records")
-    if not isinstance(records, list) or len(records) != len(arrivals):
-        raise SummaryError(
-            f"Table 2 raw 请求数不符：期望 {len(arrivals)}，实际 "
-            f"{len(records) if isinstance(records, list) else None}"
-        )
-    measurement_records = []
-    for request_id, (record, arrival) in enumerate(zip(records, arrivals)):
-        expected_phase = "warmup" if arrival < warmup else "measurement"
-        if record.get("request_id") != request_id \
-                or record.get("planned_arrival_s") != arrival \
-                or record.get("phase") != expected_phase:
-            raise SummaryError(
-                f"Table 2 raw arrival/phase 不符：request={request_id}，"
-                f"expected=({arrival}, {expected_phase})，"
-                f"actual=({record.get('planned_arrival_s')}, {record.get('phase')})"
-            )
-        output_tokens = record.get("num_output_tokens")
-        if not isinstance(output_tokens, int) or not 0 <= output_tokens <= workload["output_tokens"]:
-            raise SummaryError(f"Table 2 request={request_id} 输出 token 记账无效")
-        prefill = record.get("executed_prefill_tokens")
-        if not isinstance(prefill, int) or prefill < 0:
-            raise SummaryError(f"Table 2 request={request_id} prefill 记账无效")
-        if expected_phase == "measurement":
-            measurement_records.append(record)
-    session_prefill = sum(record["executed_prefill_tokens"] for record in records)
-    measurement_prefill = sum(
-        record["executed_prefill_tokens"] for record in measurement_records
-    )
-    accounting = {
-        "cohort_requests": len(measurement_records),
-        "session_prefill_tokens": session_prefill,
-        "executed_prefill_tokens": measurement_prefill,
-    }
-    mismatch = {name: {"expected": expected, "actual": raw_cell.get(name)}
-                for name, expected in accounting.items() if raw_cell.get(name) != expected}
-    if mismatch:
-        raise SummaryError(f"Table 2 raw cohort/prefill 总账不一致：{mismatch}")
-
-
-def _validate_batch_evidence(batch_dir: Path, frozen: dict, fingerprint: str,
-                             cells: list[dict], tables: Sequence[str] | None = None) -> list[str]:
-    """复验 frozen/source/correctness/raw/log 身份；可按本次 strict render 的表 scope 校验。"""
-    selected_tables = set(tables) if tables is not None else set(frozen.get("matrix", {}))
-    errors = _validate_expected_cells(frozen, cells, tables=tables)
-    try:
-        from benchmark.evidence import validate_evidence_index
-
-        validate_evidence_index(batch_dir)
-    except (OSError, ValueError, RuntimeError) as exc:
-        errors.append(f"evidence index 校验失败：{exc}")
-
-    try:
-        from benchmark.orchestrator import (
-            FrozenBatch, validate_confirmation_frozen, verify_frozen_assets,
-            verify_frozen_sources,
-        )
-
-        frozen_batch = FrozenBatch(
-            batch_id=frozen["batch_id"], models=frozen["models"],
-            workload=frozen["workload"], matrix=frozen["matrix"],
-            metadata=frozen.get("metadata", {}),
-        )
-        validate_confirmation_frozen(frozen_batch)
-        verify_frozen_sources(frozen_batch, repo_root=batch_dir.parents[3])
-        verify_frozen_assets(frozen_batch, repo_root=batch_dir.parents[3])
-    except (OSError, ValueError, RuntimeError) as exc:
-        errors.append(f"frozen source 校验失败：{exc}")
-
-    try:
-        manifest = json.loads((batch_dir / "frozen.manifest.json").read_text(encoding="utf-8"))
-        manifest_config = dict(manifest["benchmark_config"])
-        manifest_config.pop("seed", None)
-        if manifest_config != frozen or manifest.get("official") is not True \
-                or manifest.get("missing_for_official"):
-            errors.append("frozen manifest 与 frozen.json/official 状态不一致")
-    except (OSError, ValueError, KeyError) as exc:
-        errors.append(f"frozen manifest 校验失败：{exc}")
-
-    metadata = frozen.get("metadata", {})
-    errors.extend(_validate_correctness_evidence(batch_dir, frozen))
-
-    expected_compile = str(metadata.get("torch_compile_disable"))
-    try:
-        from benchmark.orchestrator import (
-            FrozenBatch, build_cell_requests,
-        )
-
-        frozen_batch = FrozenBatch(
-            batch_id=frozen["batch_id"], models=frozen["models"],
-            workload=frozen["workload"], matrix=frozen["matrix"], metadata=metadata,
-        )
-        expected_requests = {
-            (request.table, request.arm, request.group, request.concurrency, request.seed,
-             request.scenario): request
-            for request in build_cell_requests(frozen_batch, ("table2",))
-        }
-    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
-        errors.append(f"Table 2 frozen request 重建失败：{exc}")
-        expected_requests = {}
-    for cell in cells:
-        label = _cell_label(cell)
-        if cell.get("frozen_fingerprint") != fingerprint:
-            errors.append(f"{label} frozen fingerprint 与 frozen.json 不一致")
-        if cell.get("batch_id") != frozen.get("batch_id"):
-            errors.append(f"{label} batch_id 与 frozen.json 不一致")
-        if str(cell.get("compile_mode", {}).get("torch_compile_disable")) != expected_compile:
-            errors.append(f"{label} compile 模式与 frozen 不一致")
-        allocation = cell.get("observation", {}).get("hybrid_state_allocation")
-        allocation_keys = {"active_slots", "active_bytes", "checkpoint_slots",
-                           "checkpoint_bytes", "host_checkpoint_slots", "host_bytes",
-                           "staging_slots", "staging_bytes"}
-        if cell.get("status") == "ok" and (not isinstance(allocation, dict)
-                                            or set(allocation) != allocation_keys):
-            errors.append(f"{label} 缺完整实际 GDN state allocation")
-        table = cell.get("table")
-        if table == "table3" and cell.get("status") == "ok" \
-                and cell.get("observation", {}).get("trace_validated") is not True:
-            errors.append(f"{label} 未通过原始 trace validator")
-        workdir = _worker_directory(batch_dir, cell)
-        for stream in ("stdout", "stderr"):
-            try:
-                if (workdir / f"{stream}.log").read_text(encoding="utf-8") != cell.get(stream, ""):
-                    errors.append(f"{label} 的 {stream}.log 与 compact cell 不一致")
-            except OSError as exc:
-                errors.append(f"{label} 缺完整 {stream}.log：{exc}")
-        if table in ("table1", "tableA_capacity", "tableA_tpot", "tableA_ppl"):
-            try:
-                raw = json.loads((workdir / "result.json").read_text(encoding="utf-8"))
-                if table == "tableA_ppl":
-                    raw_cell = raw["cell"]
-                    raw_observation = {
-                        name: raw_cell[name] for name in (
-                            "ppl", "mean_nll", "num_scored_tokens", "num_windows",
-                            "actual_corpus_tokens", "hybrid_state_allocation",
-                        )
-                    }
-                else:
-                    raw_observation = raw["observation"]
-                if raw_observation != cell.get("observation") \
-                        or raw.get("resolved_config") != cell.get("resolved_config") \
-                        or raw.get("compile_mode") != cell.get("compile_mode"):
-                    errors.append(f"{label} 的 raw result 与 compact cell 不一致")
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                errors.append(f"{label} raw result 不能重建/对账：{exc}")
-        if table == "table2":
-            split_path = workdir / "result.split-manifest.json"
-            if not split_path.is_file() or (workdir / "result.json").exists():
-                errors.append(f"{label} 缺 lossless raw split 或仍保留超限 result.json")
-            else:
-                try:
-                    from benchmark.evidence import reconstruct_split
-                    from benchmark.orchestrator import (
-                        _table2_observation, _table2_resolved_config, _table2_worker_request,
-                    )
-
-                    raw_cell = reconstruct_split(split_path)["cell"]
-                    identity = (cell["table"], cell["arm"], cell["group"],
-                                cell["concurrency"], cell["seed"], cell.get("scenario", ""))
-                    expected_request = expected_requests[identity]
-                    _validate_table2_session(raw_cell, expected_request)
-                    raw_observation = _table2_observation(raw_cell, expected_request.workload)
-                    observation = cell.get("observation", {})
-                    if raw_observation != observation:
-                        errors.append(f"{label} 的 raw timeline/records 与 compact observation 不一致")
-                    request_document = json.loads(
-                        (workdir / "request.json").read_text(encoding="utf-8")
-                    )
-                    expected_worker_document = json.loads(
-                        _table2_worker_request(expected_request.to_payload()).to_json()
-                    )
-                    if request_document != expected_worker_document:
-                        errors.append(f"{label} 的 worker request 与 frozen 不一致")
-                    if raw_cell.get("compile_mode") != cell.get("compile_mode") \
-                            or _table2_resolved_config(expected_request.to_payload(), raw_cell) \
-                            != cell.get("resolved_config"):
-                        errors.append(f"{label} 的 raw config/compile 与 compact cell 不一致")
-                except (OSError, ValueError, KeyError, RuntimeError) as exc:
-                    errors.append(f"{label} raw split 不能重建/对账：{exc}")
-
-    # Table 3 最终门禁从两次 worker 的 raw result 重跑 validator，不信 compact
-    # observation 中历史写入的 trace_validated 布尔值。partial confirmation 未选择
-    # Table 3 时不要求它的原始结果已存在。
-    if "table3" in selected_tables:
-      try:
-        from benchmark.orchestrator import (
-            FrozenBatch, _output_fingerprints, _table3_observation,
-            _validate_table3_harness_group, build_table3_groups,
-        )
-
-        frozen_batch = FrozenBatch(
-            batch_id=frozen["batch_id"], models=frozen["models"],
-            workload=frozen["workload"], matrix=frozen["matrix"],
-            metadata=frozen.get("metadata", {}),
-        )
-        compact_by_arm_group = {
-            (cell["arm"], cell["group"]): cell for cell in cells
-            if cell.get("table") == "table3"
-        }
-        arm_names = {"A": "no_preempt", "B": "recompute",
-                     "C": "sync_swap", "D": "hybrid_swap"}
-        for group in build_table3_groups(frozen_batch):
-            raw_cells = {}
-            for recovery in group.recovery_order:
-                phase = cells[0]["phase"] if cells else "confirmation"
-                raw_path = batch_dir / "workdir" / phase / "table3" \
-                    / f"g{group.group}" / recovery / "result.json"
-                raw = json.loads(raw_path.read_text(encoding="utf-8"))
-                for harness_cell in raw["cells"]:
-                    if harness_cell["arm"] in raw_cells:
-                        raise SummaryError(f"Table 3 g{group.group} raw arm 重复")
-                    raw_cells[harness_cell["arm"]] = harness_cell
-            validation = _validate_table3_harness_group(group, raw_cells)
-            reference = _output_fingerprints(raw_cells["A"])
-            for harness_arm, arm in arm_names.items():
-                compact = compact_by_arm_group.get((arm, group.group))
-                if compact is None or compact.get("observation") != _table3_observation(
-                        raw_cells[harness_arm], reference, validation):
-                    errors.append(
-                        f"table3/{arm} group={group.group} 的 raw trace 与 compact observation 不一致"
-                    )
-      except (OSError, ValueError, KeyError, RuntimeError) as exc:
-        errors.append(f"Table 3 raw trace 最终复验失败：{exc}")
-    return errors
-
-
 def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
-              phase: str = "confirmation", strict_evidence: bool = False,
-              enforce_sample_gates: bool = True) -> dict:
-    """先校验身份与完整性，再按各表自己的统计协议汇总。
+              phase: str = "confirmation") -> dict:
+    """从落盘 cell 按各表自己的统计协议汇总；样本不足只降级为 warnings，不拒绝发布。
 
-    `enforce_sample_gates=False` 只把组数/seed/请求数门槛降为 warnings，用于快速复现；
-    身份、完整性与配对失败仍是 blockers。
+    个人复现项目不做 frozen/source/evidence 的批次级复验——那套协议曾用于确认
+    级发布前的证据封存，已随 `confirmation`/`--strict` 入口一起移除。
     """
     batch_dir = Path(batch_dir)
     cells = load_cells(batch_dir, phase=phase)
     tables = tuple(tables) if tables is not None else tuple(TABLES)
     blockers: list[str] = []
     warnings: list[str] = []
-    sample_gate = None if enforce_sample_gates else warnings
     out_tables: dict[str, dict] = {}
     for table in tables:
         try:
             if table in ("table1", "tableA_tpot"):
-                entry = _summarize_decode_table(cells, table, blockers, sample_gate=sample_gate)
+                entry = _summarize_decode_table(cells, table, blockers, sample_gate=warnings)
             elif table == "table2":
-                entry = _summarize_table2(cells, blockers, sample_gate=sample_gate)
+                entry = _summarize_table2(cells, blockers, sample_gate=warnings)
             elif table == "table3":
-                entry = _summarize_table3(cells, blockers, sample_gate=sample_gate)
+                entry = _summarize_table3(cells, blockers, sample_gate=warnings)
             elif table in ("tableA_capacity", "tableA_ppl"):
-                entry = _summarize_table_a_absolute(cells, table, blockers, sample_gate=sample_gate)
+                entry = _summarize_table_a_absolute(cells, table, blockers, sample_gate=warnings)
             else:
                 raise SummaryError(f"未知表 {table!r}")
             out_tables[table] = entry
@@ -1274,20 +915,11 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
 
     batch_id = cells[0].get("batch_id") if cells else None
     frozen_path = batch_dir / "frozen.json"
-    if not strict_evidence and not frozen_path.is_file():
+    if not frozen_path.is_file():
         # pilot 没有 frozen.json，Table 0 的工作点改读运行时落盘的那份配置副本。
         frozen_path = batch_dir / f"{phase}-config.json"
     frozen_raw = frozen_path.read_bytes() if frozen_path.is_file() else b"{}"
     frozen = json.loads(frozen_raw)
-    if strict_evidence:
-        diagnostic_cells = [
-            json.loads(path.read_text(encoding="utf-8"))
-            for path in sorted((batch_dir / "diagnostics").glob("**/result.json"))
-        ] if (batch_dir / "diagnostics").is_dir() else []
-        blockers.extend(_validate_batch_evidence(
-            batch_dir, frozen, sha256(frozen_raw).hexdigest(), cells + diagnostic_cells,
-            tables=tables,
-        ))
     setup = dict(frozen.get("metadata", {}))
     setup["table0_rows"] = _build_table0_rows(frozen, cells)
     return {

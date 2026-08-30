@@ -1,6 +1,5 @@
-// 融合 RMSNorm(+residual) 或 SiLU-and-Mul 的 per-token FP8 E4M3 量化。
-// 复用 reduce.cuh 的量化口径，不复用 Triton/PyTorch oracle 的执行实现。
-// 每个 block 处理一行并经 shared memory 周转；不支持的 dtype、布局或 shared-memory 容量显式报错。
+// RMSNorm(+residual) + per-token FP8 E4M3。
+// 返回 {q, scale}，有 residual 时额外返回 residual_out。
 
 #include "reduce.cuh"
 

@@ -1,23 +1,14 @@
-"""提供可由 CUDA graph 捕获的动态激活量化入口及显式后端选择。
-
-激活 scale 必须为运行时 FP32、权重 scale 为产物中的 FP16；所选后端不可用时应显式失败，不得切换后端。
-"""
+"""动态激活量化与后端选择。"""
 
 import torch
 
-# 算子实现的唯一事实源在 operators/；这里只做生产入口的选择与转发。
-# 对称 INT8 的正半幅同样只在那边定义一次，避免两处各写一个 127。
 from operators.quant import SYM_MAX as _SYM_MAX
 
-# INT8 激活量化后端。状态放在本模块而不是复用 linear.py 的 producer backend：
-# linear.py 已经 import 本模块，反向 import 会成环。由 ModelRunner 在模型构造与
-# graph capture 之前统一设置两者，取值域也保持一致（见 Config）。
-_INT8_QUANT_BACKEND = "triton"
-_FP8_QUANT_BACKEND = "triton"
+_INT8_QUANT_BACKEND: str | None = None
+_FP8_QUANT_BACKEND: str | None = None
 
 
 def set_int8_quant_backend(backend: str) -> None:
-    """设置 `quant_per_token` 的执行后端；必须在 graph capture 之前调用。"""
     global _INT8_QUANT_BACKEND
     if backend not in ("triton", "cuda"):
         raise ValueError("INT8 激活量化 backend 必须是 'triton' 或 'cuda'")
@@ -25,12 +16,12 @@ def set_int8_quant_backend(backend: str) -> None:
 
 
 def get_int8_quant_backend() -> str:
-    """返回当前 INT8 激活量化后端。"""
+    if _INT8_QUANT_BACKEND is None:
+        raise RuntimeError("INT8 激活量化 backend 未初始化，需先由 install_process_backends 调用 set_int8_quant_backend")
     return _INT8_QUANT_BACKEND
 
 
 def set_fp8_quant_backend(backend: str) -> None:
-    """设置 `fp8_quant_per_token` 的执行后端；必须在 graph capture 之前调用。"""
     global _FP8_QUANT_BACKEND
     if backend not in ("triton", "cuda"):
         raise ValueError("FP8 激活量化 backend 必须是 'triton' 或 'cuda'")
@@ -38,48 +29,31 @@ def set_fp8_quant_backend(backend: str) -> None:
 
 
 def get_fp8_quant_backend() -> str:
-    """返回当前 FP8 激活量化后端。"""
+    if _FP8_QUANT_BACKEND is None:
+        raise RuntimeError("FP8 激活量化 backend 未初始化，需先由 install_process_backends 调用 set_fp8_quant_backend")
     return _FP8_QUANT_BACKEND
 
 
 def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """激活 per-token(每行) 动态 INT8 量化 -> (int8[..., K], fp32 scale[...])。
-
-    热路径入口：走单 kernel，不再是 PyTorch 算子链。后端由
-    `Config.w8a8_int8_producer_backend` 选择——两个实现产出逐位相同的对称整数
-    payload 与 FP32 scale，不可用时各自显式报错，不互相回退。
-    """
-    if _INT8_QUANT_BACKEND == "cuda":
-        from operators.quant.cuda import quant_per_token as _cuda_impl
-
-        return _cuda_impl(x)
-    from operators.quant.triton import quant_per_token as _triton_impl
-
-    return _triton_impl(x)
+    """Per-token INT8 量化，返回 payload 与 FP32 scale。"""
+    if get_int8_quant_backend() == "cuda":
+        from operators.quant.cuda import quant_per_token as impl
+    else:
+        from operators.quant.triton import quant_per_token as impl
+    return impl(x)
 
 
 def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """激活 per-token(每行) 动态 FP8 E4M3 量化 -> (float8_e4m3fn[..., K], fp32 scale[...])。
-
-    数值契约见 `operators/quant/triton/per_token_fp8.py`（NaN/Inf/448 饱和边界）；
-    后端由 `Config.w8a8_fp8_producer_backend` 选择，两个实现各自对齐同一 oracle。
-    """
-    if _FP8_QUANT_BACKEND == "cuda":
-        from operators.quant.cuda import fp8_quant_per_token as _cuda_impl
-
-        return _cuda_impl(x)
-    from operators.quant.triton import fp8_quant_per_token as _triton_impl
-
-    return _triton_impl(x)
+    """Per-token FP8 E4M3 量化，返回 payload 与 FP32 scale。"""
+    if get_fp8_quant_backend() == "cuda":
+        from operators.quant.cuda import fp8_quant_per_token as impl
+    else:
+        from operators.quant.triton import fp8_quant_per_token as impl
+    return impl(x)
 
 
 def quant_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """权重 per-output-channel(每行) 量化 -> (int8[N,K], fp16 scale[N])。
-
-    权重量化只在加载/导出期做一次，不在热路径上，故保持 PyTorch 实现。scale 的下界取
-    FP16 的最小正规数：它落盘就是 FP16，任何更小的下界都会在转换时归零，守卫等于没写
-    （与 `myvllm/quant/rtn.py` 里 `_MIN_SCALE` 同源的教训）。
-    """
+    """Per-output-channel INT8 权重量化。"""
     absmax = w.abs().amax(dim=-1)
     scale = (absmax / _SYM_MAX).clamp(min=torch.finfo(torch.float16).tiny)
     w_q = (w / scale[:, None]).round().clamp(-_SYM_MAX, _SYM_MAX).to(torch.int8)
