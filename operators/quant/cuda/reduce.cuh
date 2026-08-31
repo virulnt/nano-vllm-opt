@@ -123,4 +123,24 @@ __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float y, float scale, floa
     return __nv_fp8_e4m3(fminf(fmaxf(quant_ratio(y, scale, inv_scale), -kFp8Max), kFp8Max));
 }
 
+// 把 payload 类型与量化尾段（scale / quantize）绑成一个类型标签，供
+// producer_kernels.cuh 的 rmsnorm_quant_kernel / silu_mul_quant_kernel 按 QuantPolicy
+// 模板参数分派——两条 backend 共用同一份线程映射与 shared memory 布局，互不作为
+// 对方的 fallback，只有这两个尾段函数不同。
+struct Int8Policy {
+    using payload_t = int8_t;
+    __device__ __forceinline__ static float scale(float absmax) { return symmetric_scale(absmax); }
+    __device__ __forceinline__ static payload_t quantize(float y, float s, float inv_s) {
+        return quantize_symmetric(y, s, inv_s);
+    }
+};
+
+struct Fp8Policy {
+    using payload_t = __nv_fp8_e4m3;
+    __device__ __forceinline__ static float scale(float absmax) { return fp8_scale(absmax); }
+    __device__ __forceinline__ static payload_t quantize(float y, float s, float inv_s) {
+        return quantize_fp8(y, s, inv_s);
+    }
+};
+
 }  // namespace nano_fused_quant
