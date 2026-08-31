@@ -234,9 +234,46 @@ __global__ void silu_mul_quant_kernel(const scalar_t *__restrict__ x, typename Q
     }
 }
 
-// 三个 producer 入口（INT8 RMSNorm/SiLU×Mul、FP8 两者）共用的动态 shared memory 容量
-// 检查：超过 sm_89 的 100KB 动态 smem 上限就报错，不能静默换成重读全局的慢路径，
-// 否则 benchmark 口径不可比。
+// Attention output * sigmoid(gate) 融合 per-token 量化：一个 CTA 负责一个 token 的
+// 所有 heads，共用一个 scale。线程线性遍历 [H,D]，以独立 token/head stride 读取 x 与
+// gate；sigmoid 与乘法各舍回 model dtype，等价于现有 eager 模型而非无限精度融合公式。
+// 量化尾段由 QuantPolicy 注入，INT8/FP8 共用同一份线程映射与 shared memory 布局。
+template <typename scalar_t, typename QuantPolicy>
+__global__ void attention_gate_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
+                                            typename QuantPolicy::payload_t *__restrict__ q, float *__restrict__ scale,
+                                            int width, int d, int64_t xt, int64_t xh, int64_t gt, int64_t gh) {
+    extern __shared__ __align__(16) unsigned char storage[];
+    scalar_t *row = reinterpret_cast<scalar_t *>(storage);  // [H*D], model dtype
+    float *scratch = reinterpret_cast<float *>(storage + ((width * sizeof(scalar_t) + 3) & ~size_t(3)));
+    const int64_t token = blockIdx.x;
+
+    // 阶段 1: FP32 sigmoid -> model dtype -> multiply -> model dtype，按 token 累积 absmax。
+    float amax = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const int head = i / d;
+        const int column = i % d;
+        const float g = static_cast<float>(gate[token * gt + head * gh + column]);
+        const scalar_t sigmoid = static_cast<scalar_t>(1.0f / (1.0f + expf(-g)));
+        const scalar_t y =
+            static_cast<scalar_t>(static_cast<float>(x[token * xt + head * xh + column]) * static_cast<float>(sigmoid));
+        row[i] = y;
+        amax = fmaxf(amax, fabsf(static_cast<float>(y)));
+    }
+
+    // 阶段 2: block_reduce 内的 barrier 发布 row 与各 warp 的 absmax，量化不能越过此依赖。
+    const float s = QuantPolicy::scale(block_reduce(amax, 0.0f, scratch, MaxOp{}));
+    if (threadIdx.x == 0) {
+        scale[token] = s;
+    }
+    const float inv_scale = 1.0f / s;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        q[token * width + i] = QuantPolicy::quantize(static_cast<float>(row[i]), s, inv_scale);
+    }
+}
+
+// 四个 producer 入口（INT8/FP8 的 RMSNorm/SiLU×Mul、attention gate）共用的动态 shared
+// memory 容量检查：超过 sm_89 的 100KB 动态 smem 上限就报错，不能静默换成重读全局的慢
+// 路径，否则 benchmark 口径不可比。
 inline void check_producer_smem(size_t smem, at::DeviceIndex device, const char *what, int k) {
     int max_smem = 0;
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));

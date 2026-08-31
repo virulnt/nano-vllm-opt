@@ -24,6 +24,7 @@ def _rmsnorm_quant_kernel(
     stride_rm: tl.constexpr,
     stride_rom: tl.constexpr,
     stride_qm: tl.constexpr,
+    weight_offset: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -44,7 +45,8 @@ def _rmsnorm_quant_kernel(
     normalized = x * tl.extra.cuda.libdevice.rsqrt(variance + eps)
     # torch.compile 会把 `to(orig_dtype).mul_(weight)` 融为 FP32 opmath，只在最终
     # store 时回到 BF16/FP16；这里遵循实际引擎路径，而不是禁用 compile 的 eager 细节。
-    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    # weight_offset：1-centered RMSNorm（Qwen3.5）的 (1 + w) 在 FP32 里算，与 CUDA 后端同口径。
+    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + weight_offset
     output = (normalized * weight).to(x_ptr.dtype.element_ty)
     output_f32 = output.to(tl.float32)
 
@@ -242,10 +244,12 @@ def rmsnorm_quantized(
     weight: torch.Tensor,
     eps: float,
     residual: torch.Tensor | None = None,
+    *,
+    weight_offset: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[
     torch.Tensor, torch.Tensor, torch.Tensor
 ]:
-    """融合 RMSNorm、可选 residual add 与 per-token A8。"""
+    """融合 RMSNorm、可选 residual add 与 per-token A8；``weight_offset`` 见 FP8 后端。"""
     _validate_fp_input(x, "x")
     k = x.shape[-1]
     _validate_rmsnorm_weight(weight, x, k)
@@ -280,6 +284,7 @@ def rmsnorm_quantized(
                 residual_out.stride(0) if residual_out is not None else x_2d.stride(0)
             ),
             stride_qm=q.stride(0),
+            weight_offset=float(weight_offset),
             HAS_RESIDUAL=residual is not None,
             BLOCK_K=block_k,
             num_warps=8,

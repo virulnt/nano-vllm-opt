@@ -4,6 +4,7 @@
 """
 
 from .kernel import (
+    attention_gate_quantized,
     attention_gate_quantized_fp8,
     fp8_quant_per_token,
     load_extension,
@@ -15,6 +16,7 @@ from .kernel import (
 )
 
 __all__ = [
+    "attention_gate_quantized",
     "attention_gate_quantized_fp8",
     "fp8_quant_per_token",
     "load_extension",

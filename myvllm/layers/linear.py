@@ -16,6 +16,7 @@ _ACTIVATION_QUANT_BY_PLAN = {
 }
 
 _QUANT_MODE: str | None = None
+_QUANTIZED_MODULE_NAMES: frozenset[str] = frozenset()
 _W8A8_PRODUCER_FUSION = True
 _W8A8_INT8_PRODUCER_BACKEND = "triton"
 _W8A8_FP8_PRODUCER_BACKEND = "triton"
@@ -43,6 +44,24 @@ def get_quant_mode() -> str | None:
 def get_execution_plan() -> ExecutionPlan | None:
     """返回当前量化模式对应的执行方案。"""
     return _EXECUTION_PLAN_BY_QUANT_MODE.get(_QUANT_MODE)
+
+
+def set_quantized_module_names(names) -> None:
+    """设置当前 artifact 里实际量化的 Linear checkpoint 全名集合。
+
+    与 `_QUANT_MODE` 分工不同：`_QUANT_MODE` 只回答"已量化模块按哪套执行方案跑"，
+    这个集合回答"某个具体 checkpoint 模块是否属于已量化集合"——由
+    `QuantArtifactMetadata.quantized_modules`（compressed-tensors `ignore` 逐模块
+    校验的结果）决定，不能从 `_QUANT_MODE` 反推：同为 `w8a8_int8` 的不同 artifact，
+    GDN 投影是否量化可能不同（见 rules/quantization.md 的血缘分离）。
+    """
+    global _QUANTIZED_MODULE_NAMES
+    _QUANTIZED_MODULE_NAMES = frozenset(names)
+
+
+def is_module_quantized(name: str) -> bool:
+    """按 checkpoint 全名查询该模块是否属于当前 artifact 的已量化集合。"""
+    return name in _QUANTIZED_MODULE_NAMES
 
 
 def set_w8a8_producer_fusion(enabled: bool) -> None:

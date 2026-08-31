@@ -152,7 +152,7 @@ std::vector<at::Tensor> quant_per_token_cuda(const at::Tensor &x) {
 namespace nano_fused_quant {
 
 std::vector<at::Tensor> rmsnorm_quantized_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,
-                                               const std::optional<at::Tensor> &residual);
+                                               const std::optional<at::Tensor> &residual, double weight_offset);
 
 std::vector<at::Tensor> silu_and_mul_quantized_cuda(const at::Tensor &x);
 
@@ -161,6 +161,7 @@ std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at
 
 std::vector<at::Tensor> silu_and_mul_quantized_fp8_cuda(const at::Tensor &x);
 std::vector<at::Tensor> attention_gate_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate);
+std::vector<at::Tensor> attention_gate_quantized_cuda(const at::Tensor &x, const at::Tensor &gate);
 
 }  // namespace nano_fused_quant
 
@@ -177,8 +178,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp8_quant_per_token", &nano_quant::fp8_quant_per_token_cuda, py::arg("x"));
     m.def("attention_gate_quantized_fp8", &nano_fused_quant::attention_gate_quantized_fp8_cuda,
           py::arg("x"), py::arg("gate"));
+    m.def("attention_gate_quantized", &nano_fused_quant::attention_gate_quantized_cuda,
+          py::arg("x"), py::arg("gate"));
     m.def("rmsnorm_quantized", &nano_fused_quant::rmsnorm_quantized_cuda, py::arg("x"), py::arg("weight"),
-          py::arg("eps"), py::arg("residual") = std::nullopt);
+          py::arg("eps"), py::arg("residual") = std::nullopt, py::arg("weight_offset") = 0.0);
     m.def("silu_and_mul_quantized", &nano_fused_quant::silu_and_mul_quantized_cuda, py::arg("x"));
     m.def("rmsnorm_quantized_fp8", &nano_fused_quant::rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("weight"),
           py::arg("eps"), py::arg("residual") = std::nullopt, py::arg("weight_offset") = 0.0);
