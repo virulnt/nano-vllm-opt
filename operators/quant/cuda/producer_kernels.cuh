@@ -1,8 +1,8 @@
 #pragma once
 
 // RMSNorm(+residual) 与 SiLU×Mul 融合 per-token 量化的共用 kernel 模板。
-// payload 类型与量化尾段由 QuantPolicy（reduce.cuh 的 Int8Policy / Fp8Policy）注入，
-// INT8（rmsnorm_quant.cu / silu_mul_quant.cu）与 FP8（producer_fp8.cu）两条 backend
+// payload 类型与量化尾段由 QuantPolicy（公共 Activation QuantPolicy 的 Int8Policy / Fp8Policy）注入，
+// INT8（producer_int8.cu）与 FP8（producer_fp8.cu）两条 backend
 // 共用同一份线程映射、shared memory 布局和向量化路径，互不作为对方的 fallback。
 // 非 CUDA FP16/BF16、非法布局或超出动态 shared-memory 限制由调用方的入口函数显式报错。
 
