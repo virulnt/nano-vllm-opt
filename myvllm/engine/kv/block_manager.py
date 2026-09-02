@@ -450,6 +450,41 @@ class BlockManager:
         )
         seq.block_table[index] = canonical_id
 
+    def preview_block_hash_at(
+        self,
+        seq: Sequence,
+        prefix_tokens: int,
+    ) -> int:
+        """预览本步将注册的 prefix hash，不写入 block 或 prefix-cache 元数据。
+
+        仅供 GDN ARC 在 reserve 时辨识 incoming checkpoint；正式身份仍须等待
+        ``hash_blocks`` 的 canonical 注册结果。
+        """
+        if (
+            seq.eviction_dirty
+            or prefix_tokens <= 0
+            or prefix_tokens % self.block_size
+            or prefix_tokens <= seq.num_cached_tokens
+            or prefix_tokens > seq.num_cached_tokens + seq.num_scheduled_tokens
+        ):
+            return -1
+
+        start = seq.num_cached_tokens // self.block_size
+        end = prefix_tokens // self.block_size
+        if start > end or end > len(seq.block_table):
+            return -1
+        h = -1
+        if start > 0:
+            h = self.blocks[seq.block_table[start - 1]].hash
+            if h == -1:
+                return -1
+        for index in range(start, end):
+            block = seq.block(index)
+            if len(block) != self.block_size:
+                return -1
+            h = self.compute_hash(block, h)
+        return h
+
     def block_hash_at(
         self,
         seq: Sequence,

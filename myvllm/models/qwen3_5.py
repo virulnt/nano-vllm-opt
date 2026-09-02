@@ -461,7 +461,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def _cuda_decode_core(self, qkvz: torch.Tensor, ba: torch.Tensor, context) -> torch.Tensor:
         from operators.recurrent.gdn.cuda import (
             causal_conv_update_packed,
-            gdn_decode_core_packed,
+            gdn_decode_core_gated_norm_packed,
         )
 
         if self.decode_frontend_backend != "cuda":
@@ -484,17 +484,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.conv1d.weight.squeeze(1),
             context.state_slots,
         )
-        core_out = gdn_decode_core_packed(
+        gated_output = gdn_decode_core_gated_norm_packed(
             mixed_qkv,
             ba,
+            z,
             self.A_log,
             self.dt_bias,
             self.recurrent_state_cache,
             context.state_slots,
+            self.norm.weight,
             num_key_heads=self.num_key_heads,
             head_dim=self.key_head_dim,
+            norm_eps=self.norm.eps,
         )
-        return self._project_output(core_out, z)
+        return self._project_gated_output(gated_output)
 
     def _unfused_frontend(self, projected_qkv: torch.Tensor) -> tuple:
         mixed_qkv = self._causal_conv(projected_qkv)
@@ -505,6 +508,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             key.view(1, -1, self.num_key_heads, self.key_head_dim).repeat_interleave(repeats, dim=2),
             value.view(1, -1, self.num_value_heads, self.value_head_dim),
         )
+
+    def _project_gated_output(self, output: torch.Tensor) -> torch.Tensor:
+        """消费 CUDA core 已完成 Gated RMSNorm 的 BF16 输出。
+
+        per-token scale 需要跨全部 value heads 归约，继续由现有 INT8/FP8 producer 负责；
+        这里不能再调用 ``self.norm.forward_quantized``，否则会重复执行 norm 与 gate。
+        """
+        flattened = output.flatten(1)
+        if self.gdn_quant_fused:
+            if self.out_proj.execution_plan is ExecutionPlan.W8A8_INT8:
+                output_q, output_scale = quant_per_token(flattened)
+            elif self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8:
+                output_q, output_scale = fp8_quant_per_token(flattened)
+            else:
+                raise RuntimeError(f"GDN quant producer 不支持 {self.out_proj.execution_plan!r}")
+            return self.out_proj.forward_quantized(output_q, output_scale)
+        return self.out_proj(flattened)
 
     def _project_output(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         output = output.view(-1, self.num_value_heads, self.value_head_dim)

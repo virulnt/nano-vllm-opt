@@ -36,26 +36,49 @@ class HybridStateIndexStats:
     evictions: int = 0
     reserve_failures: int = 0
     aborted: int = 0
+    arc_b1_ghost_hits: int = 0
+    arc_b2_ghost_hits: int = 0
+    pinned_victim_skips: int = 0
 
 
 class HybridStateIndex:
-    """固定容量的 GPU GDN 检查点目录，使用 LRU 淘汰。"""
+    """固定容量的 GPU GDN 检查点目录，支持 LRU 或 pin-aware ARC。
 
-    def __init__(self, capacity: int, interval: int, block_size: int) -> None:
+    ``reserve`` 先占用物理槽位，``publish`` 才赋予 canonical 内容身份。因此 ARC
+    将 pending save 单独记入 T1/T2 的逻辑容量，不能复用 KV block 的 active/free 队列。
+    """
+
+    def __init__(
+        self,
+        capacity: int,
+        interval: int,
+        block_size: int,
+        policy: str = "lru",
+    ) -> None:
         if capacity < 1:
             raise ValueError("HybridStateIndex capacity 必须 >= 1")
         if interval < block_size or interval % block_size != 0:
             raise ValueError(f"检查点间隔 {interval} 必须是 block size {block_size} 的正整数倍")
+        if policy not in ("lru", "arc"):
+            raise ValueError("hybrid_state_gpu_eviction_policy 必须是 'lru' 或 'arc'")
 
         self.capacity = capacity
         self.interval = interval
         self.block_size = block_size
+        self.policy = policy
         self.stats = HybridStateIndexStats()
         self._hash_to_slot: dict[int, int] = {}
         self._slot_hash: list[int] = [-1] * capacity
         self._free: deque[int] = deque(range(capacity))
-        # 仅 published slot 进入 LRU，最左端最旧；被 pin 的 slot 不可淘汰。
+        # LRU: slot -> None，左端最旧。ARC: hash -> slot，左端最旧。
         self._lru: OrderedDict[int, None] = OrderedDict()
+        self._t1: OrderedDict[int, int] = OrderedDict()
+        self._t2: OrderedDict[int, int] = OrderedDict()
+        self._b1: OrderedDict[int, None] = OrderedDict()
+        self._b2: OrderedDict[int, None] = OrderedDict()
+        self._pending_t1: dict[int, int] = {}
+        self._pending_t2: dict[int, int] = {}
+        self.target_t1 = 0
         self._pins: dict[int, int] = {}
 
     def __len__(self) -> int:
@@ -86,13 +109,32 @@ class HybridStateIndex:
         """统计已无对应 KV 哈希的已发布槽位。"""
         return sum(1 for content_hash in self._hash_to_slot if content_hash not in live_block_hashes)
 
+    def policy_stats(self) -> dict[str, int | str]:
+        """返回 replacement policy 的瞬时分区快照。"""
+        return {
+            "policy": self.policy,
+            "target_t1": self.target_t1 if self.policy == "arc" else 0,
+            "t1_size": len(self._t1),
+            "t2_size": len(self._t2),
+            "pending_t1_size": len(self._pending_t1),
+            "pending_t2_size": len(self._pending_t2),
+            "b1_size": len(self._b1),
+            "b2_size": len(self._b2),
+        }
+
     def acquire(self, content_hash: int) -> int:
         """命中并 pin 槽位；未命中返回 -1。"""
         slot = self._hash_to_slot.get(content_hash, -1)
         if slot == -1:
             return -1
         self._pins[slot] = self._pins.get(slot, 0) + 1
-        self._lru.move_to_end(slot)
+        if self.policy == "lru":
+            self._lru.move_to_end(slot)
+        elif content_hash in self._t1:
+            del self._t1[content_hash]
+            self._t2[content_hash] = slot
+        else:
+            self._t2.move_to_end(content_hash)
         return slot
 
     def release(self, slot: int) -> None:
@@ -105,20 +147,24 @@ class HybridStateIndex:
         else:
             self._pins[slot] = remaining
 
-    def reserve(self) -> int:
-        """预留 pending 槽位；无可用槽位时返回 -1。"""
-        if self._free:
-            slot = self._free.popleft()
-        else:
-            slot = self._evict_one()
-            if slot == -1:
-                self.stats.reserve_failures += 1
-                return -1
-        # pending slot 先 pin，publish / abort 后归还。
-        self._pins[slot] = self._pins.get(slot, 0) + 1
-        return slot
+    def reserve(self, hash_hint: int = -1) -> int:
+        """预留 pending 槽位；ARC 必须提供 reserve 前的内容哈希 hint。"""
+        if self.policy == "lru":
+            if self._free:
+                slot = self._free.popleft()
+            else:
+                slot = self._evict_lru_one()
+                if slot == -1:
+                    self.stats.reserve_failures += 1
+                    return -1
+            self._pins[slot] = self._pins.get(slot, 0) + 1
+            return slot
 
-    def _evict_one(self) -> int:
+        if hash_hint == -1:
+            raise ValueError("ARC reserve 必须提供 canonical hash preview")
+        return self._reserve_arc(hash_hint)
+
+    def _evict_lru_one(self) -> int:
         for slot in self._lru:
             if slot not in self._pins:
                 self._lru.pop(slot)
@@ -128,25 +174,136 @@ class HybridStateIndex:
                 return slot
         return -1
 
+    def _arc_partition_sizes(self) -> tuple[int, int]:
+        return (
+            len(self._t1) + len(self._pending_t1),
+            len(self._t2) + len(self._pending_t2),
+        )
+
+    def _arc_find_victim(self, partition: OrderedDict[int, int]) -> tuple[int, int] | None:
+        for content_hash, slot in partition.items():
+            if slot not in self._pins:
+                return content_hash, slot
+            self.stats.pinned_victim_skips += 1
+        return None
+
+    def _arc_replace(self, incoming_in_b2: bool) -> int:
+        n1, _ = self._arc_partition_sizes()
+        prefer_t1 = n1 > self.target_t1 or (incoming_in_b2 and n1 == self.target_t1)
+        first, second = (self._t1, self._t2) if prefer_t1 else (self._t2, self._t1)
+        victim = self._arc_find_victim(first) or self._arc_find_victim(second)
+        if victim is None:
+            return -1
+
+        content_hash, slot = victim
+        actual = self._t1 if content_hash in self._t1 else self._t2
+        del actual[content_hash]
+        del self._hash_to_slot[content_hash]
+        self._slot_hash[slot] = -1
+        ghost, other_ghost = (self._b1, self._b2) if actual is self._t1 else (self._b2, self._b1)
+        other_ghost.pop(content_hash, None)
+        ghost[content_hash] = None
+        self.stats.evictions += 1
+        return slot
+
+    def _arc_prune_ghosts(self) -> None:
+        n1, n2 = self._arc_partition_sizes()
+        while self._b1 and n1 + len(self._b1) > self.capacity:
+            self._b1.popitem(last=False)
+        while self._b2 and n2 + len(self._b2) > self.capacity:
+            self._b2.popitem(last=False)
+        while self._b2 and n1 + n2 + len(self._b1) + len(self._b2) > 2 * self.capacity:
+            self._b2.popitem(last=False)
+        while self._b1 and n1 + n2 + len(self._b1) + len(self._b2) > 2 * self.capacity:
+            self._b1.popitem(last=False)
+
+    def _reserve_arc(self, hash_hint: int) -> int:
+        in_b1 = hash_hint in self._b1
+        in_b2 = hash_hint in self._b2
+        if self._free:
+            slot = self._free.popleft()
+        else:
+            slot = self._arc_replace(in_b2)
+            if slot == -1:
+                self.stats.reserve_failures += 1
+                return -1
+
+        # 只在物理槽位已成功拿到后改变 ghost / target；失败 reserve 必须无副作用。
+        if in_b1:
+            self.target_t1 = min(
+                self.capacity,
+                self.target_t1 + max(1, len(self._b2) // max(1, len(self._b1))),
+            )
+            self._b1.pop(hash_hint)
+            self.stats.arc_b1_ghost_hits += 1
+            self._pending_t2[slot] = hash_hint
+        elif in_b2:
+            self.target_t1 = max(
+                0,
+                self.target_t1 - max(1, len(self._b1) // max(1, len(self._b2))),
+            )
+            self._b2.pop(hash_hint)
+            self.stats.arc_b2_ghost_hits += 1
+            self._pending_t2[slot] = hash_hint
+        else:
+            self._pending_t1[slot] = hash_hint
+        self._pins[slot] = self._pins.get(slot, 0) + 1
+        self._arc_prune_ghosts()
+        return slot
+
     def publish(self, slot: int, content_hash: int) -> None:
         """发布 pending 槽位；重复内容保留已有槽位。"""
+        if self.policy == "lru":
+            self.release(slot)
+            existing = self._hash_to_slot.get(content_hash, -1)
+            if existing != -1:
+                self._lru.move_to_end(existing)
+                self._slot_hash[slot] = -1
+                self._free.append(slot)
+                self.stats.duplicates_dropped += 1
+                return
+
+            self._hash_to_slot[content_hash] = slot
+            self._slot_hash[slot] = content_hash
+            self._lru[slot] = None
+            self._lru.move_to_end(slot)
+            self.stats.published += 1
+            return
+
+        pending = self._pending_t1.pop(slot, None)
+        destination = self._t1
+        if pending is None:
+            pending = self._pending_t2.pop(slot, None)
+            destination = self._t2
+        if pending is None:
+            raise RuntimeError(f"GDN 检查点槽位 {slot} 不处于 pending ARC 分区，拒绝发布")
         self.release(slot)
         existing = self._hash_to_slot.get(content_hash, -1)
         if existing != -1:
-            self._lru.move_to_end(existing)
+            if content_hash in self._t1:
+                del self._t1[content_hash]
+                self._t2[content_hash] = existing
+            else:
+                self._t2.move_to_end(content_hash)
             self._slot_hash[slot] = -1
             self._free.append(slot)
             self.stats.duplicates_dropped += 1
+            self._arc_prune_ghosts()
             return
 
         self._hash_to_slot[content_hash] = slot
         self._slot_hash[slot] = content_hash
-        self._lru[slot] = None
-        self._lru.move_to_end(slot)
+        destination[content_hash] = slot
         self.stats.published += 1
+        self._arc_prune_ghosts()
 
     def abort(self, slot: int) -> None:
         """放弃一个 pending 槽位。"""
+        if self.policy == "arc":
+            pending = self._pending_t1.pop(slot, None)
+            if pending is None and slot not in self._pending_t2:
+                raise RuntimeError(f"GDN 检查点槽位 {slot} 不处于 pending ARC 分区，拒绝放弃")
+            self._pending_t2.pop(slot, None)
         self.release(slot)
         self._slot_hash[slot] = -1
         self._free.append(slot)
@@ -159,6 +316,13 @@ class HybridStateIndex:
         self._hash_to_slot.clear()
         self._slot_hash = [-1] * self.capacity
         self._lru.clear()
+        self._t1.clear()
+        self._t2.clear()
+        self._b1.clear()
+        self._b2.clear()
+        self._pending_t1.clear()
+        self._pending_t2.clear()
+        self.target_t1 = 0
         self._free = deque(range(self.capacity))
 
 
@@ -206,6 +370,8 @@ class GDNPrefixState:
     # 前向前读取 / 前向后写回的 GPU checkpoint。
     load_slot: int = -1
     save_slot: int = -1
+    # reserve 前预览的链式哈希；只留在 scheduler 侧，不随 Sequence 过进 worker。
+    save_hash_hint: int = -1
     # 当前命中的检查点层级。
     tier: str = "none"
     # 已 pin 的 Host checkpoint。
@@ -514,17 +680,29 @@ class GDNCheckpointManager:
             return 0
         return boundary
 
-    def reserve(self, seq: "Sequence") -> None:
-        """在检查点边界预留写回槽位。"""
+    def reserve(
+        self,
+        seq: "Sequence",
+        preview_block_hash_at: "Callable[[Sequence, int], int]",
+    ) -> None:
+        """在检查点边界预留写回槽位，并冻结 ARC admission 使用的 hash hint.
+
+        canonical 身份仍由 postprocess 中 ``hash_blocks`` 后的查询决定；preview 只在
+        reserve 阶段为 replacement policy 提供 incoming key。
+        """
         boundary = self.boundary(seq)
         if boundary == 0:
             return
 
-        slot = self.gpu.reserve()
+        hash_hint = preview_block_hash_at(seq, boundary)
+        if hash_hint == -1:
+            raise RuntimeError(f"seq {seq.seq_id} 的 GDN 检查点边界 {boundary} 无法预览 canonical hash")
+        slot = self.gpu.reserve(hash_hint)
         if slot == -1:
             return
 
         seq.gdn.save_slot = slot
+        seq.gdn.save_hash_hint = hash_hint
         if boundary % self.gpu.interval:
             self.gpu.stats.kv_frontier_reserved += 1
 
@@ -544,10 +722,20 @@ class GDNCheckpointManager:
         boundary = self.boundary(seq)
         content_hash = block_hash_at(seq, boundary) if boundary else -1
         slot = seq.gdn.save_slot
+        hash_hint = seq.gdn.save_hash_hint
         if slot != -1:
             seq.gdn.save_slot = -1
-            if content_hash == -1:
+            seq.gdn.save_hash_hint = -1
+            if boundary == 0:
+                # 运行中发生 KV eviction 会使链式身份整体失效；沿用旧生命周期，丢弃
+                # 这次 best-effort checkpoint，而不是把正常请求离场变成异常。
                 self.gpu.abort(slot)
+            elif content_hash != hash_hint:
+                self.gpu.abort(slot)
+                raise RuntimeError(
+                    f"seq {seq.seq_id} 的 GDN 检查点边界 {boundary} hash preview {hash_hint} "
+                    f"与 canonical hash {content_hash} 不一致"
+                )
             else:
                 self.gpu.publish(slot, content_hash)
         return content_hash
@@ -560,5 +748,6 @@ class GDNCheckpointManager:
         if seq.gdn.save_slot != -1:
             self.gpu.abort(seq.gdn.save_slot)
             seq.gdn.save_slot = -1
+        seq.gdn.save_hash_hint = -1
         # 重新入场后由 clamp 重新计算 KV frontier。
         seq.gdn.kv_frontier_tokens = -1

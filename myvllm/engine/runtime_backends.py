@@ -127,8 +127,8 @@ def _warmup_gdn_decode_frontend(config, rank: int) -> None:
 
 
 def _warmup_gdn_decode_core(config, rank: int) -> None:
-    """在 graph capture 前以独立 scratch pool 触发 native decode core 的首次开销。"""
-    from operators.recurrent.gdn.cuda import gdn_decode_core_packed
+    """在 graph capture 前以独立 scratch pool 触发生产 GatedNorm core 的首次开销。"""
+    from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_packed
 
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
@@ -136,15 +136,18 @@ def _warmup_gdn_decode_core(config, rank: int) -> None:
     head_dim = hf_config.linear_key_head_dim
     conv_dim = 2 * key_heads * head_dim + value_heads * hf_config.linear_value_head_dim
     device = torch.device("cuda", rank)
-    gdn_decode_core_packed(
+    gdn_decode_core_gated_norm_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
+        torch.zeros(1, value_heads, hf_config.linear_value_head_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(value_heads, dtype=torch.float32, device=device),
         torch.zeros(value_heads, dtype=torch.bfloat16, device=device),
         torch.zeros(1, value_heads, head_dim, hf_config.linear_value_head_dim, dtype=torch.float32, device=device),
         torch.zeros(1, dtype=torch.int64, device=device),
+        torch.ones(hf_config.linear_value_head_dim, dtype=torch.bfloat16, device=device),
         num_key_heads=key_heads,
         head_dim=head_dim,
+        norm_eps=hf_config.rms_norm_eps,
     )
     torch.cuda.synchronize()
 

@@ -12,17 +12,13 @@
 //
 // 每个 CTA 处理一个 (batch, value head)，state 直接从 persistent pool 读写。
 //
-// kernel 按 GdnEpilogue 模板化出三个变体，共用同一份 recurrence、layout 与同步不变式：
-//   Raw                     = 现有生产 core，直接写 BF16 readout；
-//   GatedNorm               = V2 primitive，epilogue 复现 standalone gated_rmsnorm_quant 的
-//                             RMSNorm/SiLU-gate 数值边界（不接生产 dispatch）；
-//   GatedNormWithHeadAbsmax = V3 stage 1，在 GatedNorm 上追加 per-(sequence, value_head)
-//                             absmax，配合本文件的 gdn_quant_finalize_kernel 产出
-//                             token 级 INT8/FP8 payload + scale。
-// 三个 recurrent 变体各自有独立的零 spill 资源门禁，互不复用属性结果。
+// kernel 按 GdnEpilogue 模板化出两个变体，共用同一份 recurrence、layout 与同步不变式：
+//   Raw       = recurrent core 的独立基线，直接写 BF16 readout；
+//   GatedNorm = 生产 epilogue，复现 standalone Gated RMSNorm/SiLU-gate 的 BF16 数值边界。
+// 两个变体各自有独立的零 spill 资源门禁。per-token 量化需要跨 value head 归约，保持为下游
+// standalone producer，不把第二阶段伪装成 recurrent core 的一部分。
 
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <ATen/ATen.h>
@@ -38,9 +34,6 @@
 #include <map>
 #include <string>
 #include <utility>
-#include <vector>
-
-#include "quant_policy.cuh"
 
 namespace nano_gdn {
 
@@ -55,14 +48,10 @@ constexpr float kSoftplusThreshold = 20.0f;
 
 static_assert(kHeadDim == 32 * kColsPerLane, "一个 warp 的 32 个 lane 各持 4 列，正好覆盖 V=128");
 static_assert(kHeadDim % kWarps == 0, "K 行必须能均分到 8 个 warp");
-static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
-              "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 payload 会错位");
-
-// epilogue 变体：只改变收尾，recurrence / state layout / CTA 映射完全一致。
+// epilogue 变体只改变收尾，recurrence / state layout / CTA 映射完全一致。
 enum class GdnEpilogue {
-    Raw,                      // 现有生产 core：直接写 BF16 readout
-    GatedNorm,                // V2 primitive：epilogue 内做 Gated RMSNorm
-    GatedNormWithHeadAbsmax,  // V3 stage 1：GatedNorm + per-(sequence, value_head) absmax
+    Raw,
+    GatedNorm,
 };
 
 template <bool kDtBiasIsBF16>
@@ -82,21 +71,11 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
-// fmaxf 归约保持 nanmax 口径：NaN 不污染 max 结果。
-__device__ __forceinline__ float warp_max(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
-    }
-    return value;
-}
-
 // 单 token GDN recurrence，1 CTA = (sequence, value_head)，state 全程驻寄存器（映射见文件头）。
 // dt_bias 按参数实际 dtype 模板化载入后升 FP32，避免在 Python 侧物化一份 FP32 副本。
-// kEpilogue 只改变收尾：Raw 写 BF16 readout；GatedNorm 由 warp0 复现 standalone
-// gated_rmsnorm_quant kernel 的 RMSNorm/SiLU-gate 数值边界；GatedNormWithHeadAbsmax 在其上
-// 追加 per-(sequence, value_head) absmax。Raw 路径经 if constexpr 编译期裁掉全部
-// epilogue 代码，不引入 runtime branch。
+// kEpilogue 只改变收尾：Raw 写 BF16 readout；GatedNorm 由 warp0 复现模型
+// RMSNorm/SiLU-gate 的数值边界。Raw 路径经 if constexpr 编译期裁掉全部 epilogue 代码，
+// 不引入 runtime branch。
 template <bool kDtBiasIsBF16, GdnEpilogue kEpilogue>
 __global__ void __launch_bounds__(kThreads)
     gdn_decode_core_kernel(const __nv_bfloat16 *__restrict__ mixed_qkv,  // [B, C]:(qkv_stride, 1)，packed [Q | K | V]
@@ -109,7 +88,6 @@ __global__ void __launch_bounds__(kThreads)
                            __nv_bfloat16 *__restrict__ out,              // [B, HV, V]
                            const __nv_bfloat16 *__restrict__ output_gate,   // [B, HV, V]，Raw 为 nullptr
                            const __nv_bfloat16 *__restrict__ norm_weight,   // [V]，Raw 为 nullptr
-                           float *__restrict__ head_absmax,  // [B, HV]，仅 GatedNormWithHeadAbsmax
                            int num_key_heads, int num_value_heads, int64_t qkv_stride, int capacity, int gate_stride,
                            int64_t gate_token_stride, int64_t gate_head_stride, float scale, float recurrence_eps,
                            float norm_eps) {
@@ -280,7 +258,6 @@ __global__ void __launch_bounds__(kThreads)
             const float inv_rms = __shfl_sync(
                 0xffffffffu, lane == 0 ? rsqrtf(sumsq / static_cast<float>(kHeadDim) + norm_eps) : 0.0f, 0);
             const __nv_bfloat16 *gate_head = output_gate + sequence * gate_token_stride + hv * gate_head_stride;
-            [[maybe_unused]] float local_absmax = 0.0f;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int dim = lane + i * 32;
@@ -293,71 +270,8 @@ __global__ void __launch_bounds__(kThreads)
                 const float silu = gate_value / (1.0f + expf(-gate_value));
                 const __nv_bfloat16 output = __float2bfloat16(__bfloat162float(weighted) * silu);
                 out[(sequence * num_value_heads + hv) * kHeadDim + dim] = output;
-                if constexpr (kEpilogue == GdnEpilogue::GatedNormWithHeadAbsmax) {
-                    // absmax 基于 BF16 round 后的最终输出（不是 rounding 前的 FP32）；
-                    // fmaxf 的 nanmax 口径与 standalone producer 一致：NaN 不污染 scale，
-                    // payload 自身保留 NaN。
-                    local_absmax = fmaxf(local_absmax, fabsf(__bfloat162float(output)));
-                }
-            }
-            if constexpr (kEpilogue == GdnEpilogue::GatedNormWithHeadAbsmax) {
-                const float max_value = warp_max(local_absmax);
-                if (lane == 0) {
-                    head_absmax[sequence * num_value_heads + hv] = max_value;
-                }
             }
         }
-    }
-}
-
-// token 级量化收尾：Stage 1（gdn_decode_core_kernel<GatedNormWithHeadAbsmax>）的
-// 1 CTA = (sequence, value_head) 算不出 token-wide scale（CTA 之间没有同步），因此这里
-// 1 CTA = 1 token，先跨全部 value head 归约 per-head absmax 得 token scale，再把
-// [HV, 128] BF16 payload 量化写出。量化尾段由 QuantPolicy 注入（quant_policy.cuh），
-// 与 standalone gated_rmsnorm_quant_kernel 同口径；不假设 HV == 32。
-template <typename QuantPolicy>
-__global__ void __launch_bounds__(kThreads)
-    gdn_quant_finalize_kernel(const __nv_bfloat16 *__restrict__ normed,  // [B, HV, 128] contiguous
-                              const float *__restrict__ head_absmax,     // [B, HV]
-                              typename QuantPolicy::payload_t *__restrict__ q,  // [B, HV, 128] contiguous
-                              float *__restrict__ scale,                        // [B]
-                              int num_value_heads) {
-    __shared__ float s_warp[kWarps];
-    const int64_t sequence = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int warp = tid / 32;
-    const int lane = tid % 32;
-
-    // 阶段 1: token absmax = 全部 value head 的 per-head absmax 的 max（一般 block reduction）。
-    float local_max = 0.0f;
-    for (int h = tid; h < num_value_heads; h += kThreads) {
-        local_max = fmaxf(local_max, head_absmax[sequence * num_value_heads + h]);
-    }
-    local_max = warp_max(local_max);
-    if (lane == 0) {
-        s_warp[warp] = local_max;
-    }
-    __syncthreads();  // 各 warp 的部分 max 对 warp0 可见
-    if (warp == 0) {
-        local_max = lane < kWarps ? s_warp[lane] : 0.0f;
-        local_max = warp_max(local_max);
-        if (lane == 0) {
-            s_warp[0] = local_max;
-        }
-    }
-    __syncthreads();  // token absmax 对全 CTA 可见后再定 scale 并量化
-    const float token_scale = QuantPolicy::scale(s_warp[0]);
-    if (tid == 0) {
-        scale[sequence] = token_scale;
-    }
-
-    // 阶段 2: 量化整行 [HV, 128]——只做 payload 转换，不重算 norm / gate / absmax。
-    const float inv_scale = 1.0f / token_scale;
-    const int64_t total = static_cast<int64_t>(num_value_heads) * kHeadDim;
-    const __nv_bfloat16 *src = normed + sequence * total;
-    typename QuantPolicy::payload_t *dst = q + sequence * total;
-    for (int64_t index = tid; index < total; index += kThreads) {
-        dst[index] = QuantPolicy::quantize(__bfloat162float(src[index]), token_scale, inv_scale);
     }
 }
 
@@ -387,7 +301,7 @@ void check_kernel_attributes(const char *kernel_name, const std::map<std::string
 }
 
 // 同一 epilogue 下两个 dt_bias dtype 实例取更差一侧；不同 epilogue 的资源占用各自独立上报，
-// 不让 GatedNorm / QuantPrep 的寄存器增长污染 Raw 的门禁。
+// 不让 GatedNorm 的寄存器增长污染 Raw 的门禁。
 template <GdnEpilogue kEpilogue>
 std::map<std::string, int64_t> decode_core_attributes() {
     cudaFuncAttributes with_bias{};
@@ -409,21 +323,16 @@ std::map<std::string, int64_t> decode_core_attributes() {
 /// \brief 读取 Raw decode core kernel 的资源属性（两个 dt_bias dtype 实例取更差一侧）。
 /// \return threads_per_block / num_regs / local_size_bytes / shared_size_bytes / max_threads_per_block。
 ///
-/// 只覆盖 GdnEpilogue::Raw（现有生产 core）；GatedNorm / QuantPrep 变体各自有独立的
-/// attributes 入口。供 benchmark 与测试记录寄存器预算并断言零 spill；生产 launch 首次调用时
+/// 只覆盖 GdnEpilogue::Raw；GatedNorm 有独立的 attributes 入口。供 benchmark 与测试记录
+/// 寄存器预算并断言零 spill；生产 launch 首次调用时
 /// 用同一组属性做门禁。
 std::map<std::string, int64_t> gdn_decode_core_kernel_attributes() {
     return decode_core_attributes<GdnEpilogue::Raw>();
 }
 
-/// \brief 读取 GatedNorm（V2）epilogue 变体的资源属性，口径同 gdn_decode_core_kernel_attributes。
+/// \brief 读取 GatedNorm epilogue 变体的资源属性，口径同 gdn_decode_core_kernel_attributes。
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_kernel_attributes() {
     return decode_core_attributes<GdnEpilogue::GatedNorm>();
-}
-
-/// \brief 读取 GatedNormWithHeadAbsmax（V3 stage 1）变体的资源属性，口径同上。
-std::map<std::string, int64_t> gdn_decode_core_quant_prep_kernel_attributes() {
-    return decode_core_attributes<GdnEpilogue::GatedNormWithHeadAbsmax>();
 }
 
 namespace {
@@ -472,8 +381,7 @@ void check_output_gate_and_weight(const at::Tensor &output_gate, const at::Tenso
 }
 
 // 校验与 launch：a / b 指针已按 packed 布局解析，gate_stride 为它们的行步长（元素）。
-// output_gate / norm_weight / head_absmax 仅在 epilogue 变体下非空；Raw 调用全部传空，
-// 编译期裁掉相关路径。
+// output_gate / norm_weight 仅在 GatedNorm 下非空；Raw 调用传空并在编译期裁掉相关路径。
 template <GdnEpilogue kEpilogue>
 at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor &gate_owner, const __nv_bfloat16 *a,
                                   const __nv_bfloat16 *b, int64_t gate_stride, const at::Tensor &A_log,
@@ -481,8 +389,7 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
                                   const at::Tensor &state_slots, int64_t num_key_heads, int64_t head_dim, double scale,
                                   double recurrence_eps, const __nv_bfloat16 *output_gate = nullptr,
                                   int64_t gate_token_stride = 0, int64_t gate_head_stride = 0,
-                                  const __nv_bfloat16 *norm_weight = nullptr, float *head_absmax = nullptr,
-                                  double norm_eps = 0.0) {
+                                  const __nv_bfloat16 *norm_weight = nullptr, double norm_eps = 0.0) {
     for (const auto *tensor : {&mixed_qkv, &gate_owner, &A_log, &dt_bias, &recurrent_state, &state_slots}) {
         TORCH_CHECK(tensor->is_cuda() && tensor->device() == mixed_qkv.device(),
                     "gdn_decode_core requires all tensors on the same CUDA device");
@@ -532,23 +439,17 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
 
     const at::cuda::CUDAGuard guard(mixed_qkv.device());
     // 与 causal_conv_update_qkv 同一理由：首次调用核对 launch 配置并解析 function handle；这里还多守
-    // 一条零 spill 门禁（见文件头）。三个 epilogue 变体各自持有独立的 static 门禁，互不复用
-    // 属性结果：V2/V3 的寄存器增长不会让 Raw 路径失效，反之亦然。
+    // 一条零 spill 门禁（见文件头）。两个 epilogue 变体各自持有独立门禁，GatedNorm 的寄存器增长
+    // 不会让 Raw 路径失效，反之亦然。
     if constexpr (kEpilogue == GdnEpilogue::Raw) {
         static const bool launch_config_checked = [] {
             check_kernel_attributes("gdn_decode_core_raw", gdn_decode_core_kernel_attributes());
             return true;
         }();
         (void)launch_config_checked;
-    } else if constexpr (kEpilogue == GdnEpilogue::GatedNorm) {
-        static const bool launch_config_checked = [] {
-            check_kernel_attributes("gdn_decode_core_gated_norm", gdn_decode_core_gated_norm_kernel_attributes());
-            return true;
-        }();
-        (void)launch_config_checked;
     } else {
         static const bool launch_config_checked = [] {
-            check_kernel_attributes("gdn_decode_core_quant_prep", gdn_decode_core_quant_prep_kernel_attributes());
+            check_kernel_attributes("gdn_decode_core_gated_norm", gdn_decode_core_gated_norm_kernel_attributes());
             return true;
         }();
         (void)launch_config_checked;
@@ -565,7 +466,7 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
         kernel<<<grid, kThreads, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16 *>(mixed_qkv.data_ptr<at::BFloat16>()), a, b, A_log.data_ptr<float>(),
             dt_bias.data_ptr(), recurrent_state.data_ptr<float>(), state_slots.data_ptr<int64_t>(),
-            reinterpret_cast<__nv_bfloat16 *>(out.data_ptr<at::BFloat16>()), output_gate, norm_weight, head_absmax,
+            reinterpret_cast<__nv_bfloat16 *>(out.data_ptr<at::BFloat16>()), output_gate, norm_weight,
             static_cast<int>(num_key_heads), static_cast<int>(num_value_heads), qkv_stride, static_cast<int>(capacity),
             static_cast<int>(gate_stride), gate_token_stride, gate_head_stride, resolved_scale,
             static_cast<float>(recurrence_eps), static_cast<float>(norm_eps));
@@ -577,50 +478,6 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
-}
-
-// V3 两个 public 入口的公共实现：stage 1（recurrent + GatedNorm + per-head absmax）写
-// BF16 normed scratch，随后同 stream 上 launch token 级 finalize kernel 产 A8 + scale。
-// 全程无 host 同步、无额外 event，保持与 Raw 入口相同的 async / graph-capturable 结构。
-template <typename QuantPolicy>
-std::vector<at::Tensor> gdn_decode_core_quantized_packed_impl(const at::Tensor &mixed_qkv, const at::Tensor &ba,
-                                                              const at::Tensor &output_gate, const at::Tensor &A_log,
-                                                              const at::Tensor &dt_bias,
-                                                              const at::Tensor &recurrent_state,
-                                                              const at::Tensor &state_slots,
-                                                              const at::Tensor &norm_weight, int64_t num_key_heads,
-                                                              int64_t head_dim, double scale, double recurrence_eps,
-                                                              double norm_eps, at::ScalarType q_dtype) {
-    const int64_t num_value_heads = recurrent_state.dim() == 4 ? recurrent_state.size(1) : -1;
-    const auto [a, b] = resolve_packed_ba(mixed_qkv, ba, num_value_heads);
-    check_output_gate_and_weight(output_gate, norm_weight, mixed_qkv, num_value_heads);
-    const int64_t batch = mixed_qkv.size(0);
-    const at::cuda::CUDAGuard guard(mixed_qkv.device());
-    auto q = at::empty({batch, num_value_heads, head_dim}, mixed_qkv.options().dtype(q_dtype));
-    auto token_scale = at::empty({batch}, mixed_qkv.options().dtype(at::kFloat));
-    if (batch == 0) {
-        return {q, token_scale};
-    }
-    auto head_absmax = at::empty({batch, num_value_heads}, mixed_qkv.options().dtype(at::kFloat));
-    // stage 1 的输出只作为 finalize 的输入，不对外暴露。
-    at::Tensor normed = launch_gdn_decode_core<GdnEpilogue::GatedNormWithHeadAbsmax>(
-        mixed_qkv, ba, a, b, 2 * num_value_heads, A_log, dt_bias, recurrent_state, state_slots, num_key_heads,
-        head_dim, scale, recurrence_eps,
-        reinterpret_cast<const __nv_bfloat16 *>(output_gate.data_ptr<at::BFloat16>()), output_gate.stride(0),
-        output_gate.stride(1), reinterpret_cast<const __nv_bfloat16 *>(norm_weight.data_ptr<at::BFloat16>()),
-        head_absmax.data_ptr<float>(), norm_eps);
-    typename QuantPolicy::payload_t *q_ptr;
-    if (q_dtype == at::kChar) {
-        q_ptr = reinterpret_cast<typename QuantPolicy::payload_t *>(q.data_ptr<int8_t>());
-    } else {
-        q_ptr = reinterpret_cast<typename QuantPolicy::payload_t *>(q.data_ptr<c10::Float8_e4m3fn>());
-    }
-    auto stream = at::cuda::getCurrentCUDAStream();
-    gdn_quant_finalize_kernel<QuantPolicy><<<static_cast<unsigned int>(batch), kThreads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16 *>(normed.data_ptr<at::BFloat16>()), head_absmax.data_ptr<float>(),
-        q_ptr, token_scale.data_ptr<float>(), static_cast<int>(num_value_heads));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {q, token_scale};
 }
 
 }  // namespace
@@ -649,7 +506,7 @@ at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Te
                                                     eps);
 }
 
-/// \brief V2 primitive：decode core + Gated RMSNorm epilogue，返回 BF16 gated 输出。未接生产 dispatch。
+/// \brief 生产 decode core + Gated RMSNorm epilogue，返回 BF16 gated 输出。
 /// \param mixed_qkv / ba / A_log / dt_bias / recurrent_state / state_slots / scale 同 gdn_decode_core_packed_cuda。
 /// \param output_gate [B, HV, V] BF16，qkvz split 后 z 的 view：stride(2)==1、stride(1)==V，
 ///        stride(0) 允许大于 HV·V；不要求 contiguous。
@@ -659,8 +516,8 @@ at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Te
 /// \return [B, HV, V] BF16，新分配；数值边界与「gdn_decode_core_packed → standalone
 ///         gated_rmsnorm_quant 的 norm/gate 段」一致。
 ///
-/// 当前 stream 上异步执行，可被 CUDA graph 捕获。该路径尚未完成 oracle / tolerance 验证，
-/// 生产路径仍使用 gdn_decode_core_packed_cuda。
+/// 当前 stream 上异步执行，可被 CUDA graph 捕获。token-wide INT8/FP8 量化由调用方在该输出上
+/// 使用现有 per-token producer 完成。
 at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba,
                                                   const at::Tensor &output_gate, const at::Tensor &A_log,
                                                   const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
@@ -679,46 +536,7 @@ at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, c
         output_gate.stride(0), output_gate.stride(1),
         mixed_qkv.size(0) == 0 ? nullptr
                                : reinterpret_cast<const __nv_bfloat16 *>(norm_weight.data_ptr<at::BFloat16>()),
-        nullptr, norm_eps);
-}
-
-/// \brief V3 primitive（INT8）：decode core + Gated RMSNorm + per-token 对称 INT8 量化。
-/// \return {q, scale}：q 为 [B, HV, V] int8，scale 为 [B] FP32 per-token scale；
-///         q.flatten(1) 直接符合 LinearBase.forward_quantized 的 ABI。
-///
-/// 内部两段 launch：stage 1（recurrent + GatedNorm + per-head absmax，1 CTA = (seq, head)）
-/// 与 finalize（token absmax + 量化，1 CTA = token），同一 stream、无 host 同步、可被
-/// CUDA graph 捕获。量化尾段口径与 standalone gated_rmsnorm_quantized 一致。
-/// 该路径尚未完成 oracle / tolerance 验证，未接生产 dispatch。
-std::vector<at::Tensor> gdn_decode_core_quantized_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba,
-                                                              const at::Tensor &output_gate, const at::Tensor &A_log,
-                                                              const at::Tensor &dt_bias,
-                                                              const at::Tensor &recurrent_state,
-                                                              const at::Tensor &state_slots,
-                                                              const at::Tensor &norm_weight, int64_t num_key_heads,
-                                                              int64_t head_dim, double scale, double recurrence_eps,
-                                                              double norm_eps) {
-    return gdn_decode_core_quantized_packed_impl<detail::Int8Policy>(
-        mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_slots, norm_weight, num_key_heads,
-        head_dim, scale, recurrence_eps, norm_eps, at::kChar);
-}
-
-/// \brief V3 primitive（FP8 E4M3）：与 INT8 版共用 stage 1 与 finalize 结构，只有量化尾段不同。
-/// \return {q, scale}：q 为 [B, HV, V] float8_e4m3fn，scale 为 [B] FP32。
-///
-/// 该路径尚未完成 oracle / tolerance 验证，未接生产 dispatch。
-std::vector<at::Tensor> gdn_decode_core_quantized_fp8_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba,
-                                                                  const at::Tensor &output_gate,
-                                                                  const at::Tensor &A_log, const at::Tensor &dt_bias,
-                                                                  const at::Tensor &recurrent_state,
-                                                                  const at::Tensor &state_slots,
-                                                                  const at::Tensor &norm_weight,
-                                                                  int64_t num_key_heads, int64_t head_dim,
-                                                                  double scale, double recurrence_eps,
-                                                                  double norm_eps) {
-    return gdn_decode_core_quantized_packed_impl<detail::Fp8Policy>(
-        mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_slots, norm_weight, num_key_heads,
-        head_dim, scale, recurrence_eps, norm_eps, at::kFloat8_e4m3fn);
+        norm_eps);
 }
 
 }  // namespace nano_gdn

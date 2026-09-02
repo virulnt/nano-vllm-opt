@@ -23,7 +23,7 @@
 
 ## 1. GDN Decode Hot Path
 
-Qwen3.5 同时包含 Attention 和 Gated DeltaNet（GDN）层。Decode 阶段 batch 较小时，大量 projection、state update、recurrent 和 quantization kernel 的固定开销会直接影响 TPOT。
+Qwen3.5 同时包含 Attention 和 Gated DeltaNet（GDN）层。Decode 阶段 batch 较小时，projection、causal conv state update、recurrent state update、Gated RMSNorm 与 producer quantization 等小 kernel 的固定开销会直接影响 TPOT。
 
 历史 recurrent 路径：
 
@@ -38,11 +38,13 @@ state pool
 当前 CUDA 路径：
 
 ```text
-state_slots
+qkvz / ba
    ↓
-gdn_decode_core_packed
+causal_conv_update_packed（原地更新 conv state）
    ↓
-in-place recurrent state update
+gdn_decode_core_gated_norm_packed（原地更新 recurrent state）
+   ↓
+BF16 gated output → W8A8 时 per-token producer → A8 + scale → out_proj.forward_quantized()
 ```
 
 主要改动：
@@ -51,7 +53,7 @@ in-place recurrent state update
 - 共享一次 FP8 activation quantization，避免多个 GEMM 重复量化输入。
 - decode conv 直接按 `state_slots` 原地更新 conv state。
 - 自定义 CUDA recurrent core 直接寻址 state pool，移除 gather / scatter。
-- GDN gated RMSNorm 直接输出 FP8 activation + scale，送入 `out_proj.forward_quantized()`。
+- `gdn_decode_core_gated_norm_packed` 在 recurrent core epilogue 完成 Gated RMSNorm 与 `SiLU(z)` gate，返回 BF16 gated output；producer 再跨全部 value heads 归约 per-token scale，生成 `out_proj.forward_quantized()` 消费的 A8。
 - CUDA Graph 对 hybrid decode 使用精确 batch bucket，避免 padding row 修改可变 GDN state。
 
 ### 1.1 逐层性能归因
@@ -104,10 +106,10 @@ GDN checkpoint exists
 ```text
 GPU
 ├── KV Prefix Cache       ← ARC
-└── GDN Checkpoint Pool   ← 快、小
+└── GDN Checkpoint Pool   ← ARC（可回退 LRU）、快、小
 
 CPU pinned memory
-└── GDN Checkpoint Pool   ← 慢、大
+└── GDN Checkpoint Pool   ← LRU、慢、大
 ```
 
 GPU checkpoint 被淘汰后，如果 KV prefix 仍存在，可以从 host 恢复对应 GDN state，而不是重新执行整个 prefix。

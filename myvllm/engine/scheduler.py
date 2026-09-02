@@ -106,6 +106,7 @@ class Scheduler:
                 config.hybrid_state_cache_slots,
                 config.hybrid_state_cache_interval,
                 config.kvcache_block_size,
+                config.hybrid_state_gpu_eviction_policy,
             )
             if enable_prefix_cache and is_hybrid_model(config.hf_config)
             else None
@@ -442,7 +443,7 @@ class Scheduler:
         # 挑中本步正要载入的那一份。预留失败只是这一步没缓存成，不改变调度结果。
         if self.gdn is not None:
             for seq in scheduled_seqs:
-                self.gdn.reserve(seq)
+                self.gdn.reserve(seq, self.block_manager.preview_block_hash_at)
 
         self._update_pressure_state()
         if not scheduled_seqs and (

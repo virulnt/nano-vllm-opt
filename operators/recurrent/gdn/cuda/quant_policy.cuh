@@ -2,9 +2,8 @@
 //
 // 数值口径与 operators/quant/cuda/reduce.cuh 的同名 Policy 完全一致（对称、无零点、
 // scale-only），但本 extension 与 operators/quant/cuda 不共享 include path，因此口径
-// 以本 header 为准独立维护一份；gated_rmsnorm_quant.cu（standalone producer）与
-// gdn_decode_core.cu（V3 fused recurrent producer）都必须使用这里同一份实现，
-// 不允许再出现第三份复制。
+// 以本 header 为准独立维护一份；当前只由 gated_rmsnorm_quant.cu 的 standalone producer
+// 使用。保留公共 Policy 边界，避免 INT8/FP8 的线程映射与 scale 口径重新分叉。
 
 #pragma once
 

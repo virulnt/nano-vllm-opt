@@ -9,9 +9,6 @@ from .kernel import (
     gdn_decode_core_gated_norm_packed,
     gdn_decode_core_kernel_attributes,
     gdn_decode_core_packed,
-    gdn_decode_core_quant_prep_kernel_attributes,
-    gdn_decode_core_quantized_fp8_packed,
-    gdn_decode_core_quantized_packed,
     load_extension,
 )
 
@@ -24,8 +21,5 @@ __all__ = [
     "gdn_decode_core_gated_norm_packed",
     "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
-    "gdn_decode_core_quant_prep_kernel_attributes",
-    "gdn_decode_core_quantized_fp8_packed",
-    "gdn_decode_core_quantized_packed",
     "load_extension",
 ]
