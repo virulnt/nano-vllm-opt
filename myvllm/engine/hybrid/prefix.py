@@ -77,6 +77,8 @@ class HybridStateIndex:
         self._replacement: ReplacementPolicy = make_replacement_policy(policy, capacity)
         # 物理 pending 是 owner 的生命周期事实；ARC 的逻辑 admission 由 policy 单独维护。
         self._pending_slots: dict[int, int] = {}
+        # hint 反向索引，reserve 去重不再线性扫描 pending。
+        self._pending_hashes: set[int] = set()
         self._pins: dict[int, int] = {}
 
     def __len__(self) -> int:
@@ -141,38 +143,42 @@ class HybridStateIndex:
 
         if hash_hint != -1:
             existing = self._hash_to_slot.get(hash_hint, -1)
-            if existing != -1 or hash_hint in self._pending_slots.values():
+            if existing != -1 or hash_hint in self._pending_hashes:
                 if existing != -1:
                     # 与 publish 去重一致：重算出已有内容视为一次访问。
                     self._replacement.on_hit(hash_hint, existing)
                 self.stats.duplicate_reserves_skipped += 1
                 return -1
 
-        if self._free:
+        decision = self._replacement.plan_admission(
+            hash_hint,
+            lambda candidate: candidate not in self._pins,
+            need_victim=not self._free,
+        )
+        self.stats.pinned_victim_skips += decision.pinned_skips
+        if not decision.feasible:
+            self.stats.reserve_failures += 1
+            return -1
+
+        if decision.victim_slot == -1:
             slot = self._free.popleft()
         else:
-            victim = self._replacement.choose_victim(hash_hint, lambda candidate: candidate not in self._pins)
-            if victim is None or victim.slot == -1:
-                if victim is not None:
-                    self.stats.pinned_victim_skips += victim.pinned_skips
-                self.stats.reserve_failures += 1
-                return -1
-            self.stats.pinned_victim_skips += victim.pinned_skips
-            content_hash = self._slot_hash[victim.slot]
+            slot = decision.victim_slot
+            content_hash = self._slot_hash[slot]
             if content_hash == -1:
-                raise RuntimeError(f"GDN 检查点槽位 {victim.slot} 缺少 published identity")
-            self._replacement.on_evict(content_hash, victim.slot)
+                raise RuntimeError(f"GDN 检查点槽位 {slot} 缺少 published identity")
             del self._hash_to_slot[content_hash]
-            self._slot_hash[victim.slot] = -1
+            self._slot_hash[slot] = -1
             self.stats.evictions += 1
-            slot = victim.slot
 
-        ghost_hit = self._replacement.admit(hash_hint, slot)
-        if ghost_hit == "b1":
+        self._replacement.apply_admission(decision, slot)
+        if decision.ghost == "b1":
             self.stats.arc_b1_ghost_hits += 1
-        elif ghost_hit == "b2":
+        elif decision.ghost == "b2":
             self.stats.arc_b2_ghost_hits += 1
         self._pending_slots[slot] = hash_hint
+        if hash_hint != -1:
+            self._pending_hashes.add(hash_hint)
         self._pins[slot] = self._pins.get(slot, 0) + 1
         return slot
 
@@ -180,7 +186,7 @@ class HybridStateIndex:
         """发布 pending 槽位；重复内容保留已有槽位。"""
         if slot not in self._pending_slots:
             raise RuntimeError(f"GDN 检查点槽位 {slot} 不处于 pending 状态，拒绝发布")
-        self._pending_slots.pop(slot)
+        self._pending_hashes.discard(self._pending_slots.pop(slot))
         self.release(slot)
         existing = self._hash_to_slot.get(content_hash, -1)
         if existing != -1:
@@ -200,7 +206,7 @@ class HybridStateIndex:
         """放弃一个 pending 槽位。"""
         if slot not in self._pending_slots:
             raise RuntimeError(f"GDN 检查点槽位 {slot} 不处于 pending 状态，拒绝放弃")
-        self._pending_slots.pop(slot)
+        self._pending_hashes.discard(self._pending_slots.pop(slot))
         self._replacement.cancel(slot)
         self.release(slot)
         self._slot_hash[slot] = -1
@@ -214,6 +220,7 @@ class HybridStateIndex:
         self._hash_to_slot.clear()
         self._slot_hash = [-1] * self.capacity
         self._pending_slots.clear()
+        self._pending_hashes.clear()
         self._replacement.reset()
         self._free = deque(range(self.capacity))
 
