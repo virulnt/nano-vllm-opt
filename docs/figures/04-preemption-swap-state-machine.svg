@@ -51,7 +51,7 @@
 <polyline points="515.00,298.00 515.00,250.00 175.00,250.00 175.00,296.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="171.00,287.00 175.00,296.00 179.00,287.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="345.00" y="210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">recompute：释放 KV + GDN，回 waiting 队首重跑前缀</text>
-<text x="345.00" y="235.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">swap 容量不足且 overflow=recompute 也走这条</text>
+<text x="345.00" y="235.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">swap 容量不足且 hybrid_swap_overflow=recompute 也走这条</text>
 <polyline points="905.00,378.00 905.00,520.00 632.00,575.00" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="640.03,569.30 632.00,575.00 641.61,577.14" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="915.00" y="405.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">传输失败（已确认停止）</text>
@@ -86,7 +86,8 @@
 <text x="66.00" y="1051.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">C  /  HOST PAGE ARENA · 一块 pinned uint8 arena，KV 与 GDN 共用同一种页</text>
 <rect x="80.00" y="1070.00" width="220.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="190.00" y="1100.64" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">index_host</text>
-<text x="190.00" y="1122.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[max_ckpt, max_blocks] int64</text>
+<text x="190.00" y="1116.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[max_checkpoints,</text>
+<text x="190.00" y="1133.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">max_blocks_per_checkpoint] int64</text>
 <rect x="340.00" y="1070.00" width="59.04" height="70.00" fill="#eaf6f3" stroke="#287e78" stroke-width="1.2"/>
 <rect x="399.04" y="1070.00" width="22.96" height="70.00" fill="#fcf3e6" stroke="#b77836" stroke-width="1.2"/>
 <text x="369.52" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">KV 0</text>
@@ -119,7 +120,8 @@
 <text x="1261.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">free pages · 其它 checkpoint</text>
 <text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">每页 = chunk_blocks ×（KV payload + scale）/ block；chunk_blocks = min(hybrid_swap_chunk_bytes ÷ block_bytes, max_blocks)。</text>
 <text x="80.00" y="1234.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">一个 checkpoint = 1 个 lease + KV 页 + ⌈gdn_bytes / page_bytes⌉ 个 GDN 页；预算必须至少容纳一份满长度 checkpoint，否则启动即报错。</text>
-<text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB，chunk 16 MiB，max_checkpoints=1，overflow=recompute；scale 页偏移按 FP32 对齐校验。</text>
+<text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB，hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=1，hybrid_swap_overflow=recompute；</text>
+<text x="80.00" y="1278.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">scale 页偏移按 FP32 对齐校验。</text>
 <rect x="48.00" y="1330.00" width="1544.00" height="220.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="1361.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">D  /  COPY STREAM DATA PATH · 一个 completion event 同时覆盖 KV 与 GDN</text>
 <text x="70.00" y="1411.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">swap out</text>

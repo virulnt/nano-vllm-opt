@@ -181,6 +181,82 @@ __device__ __forceinline__ void accumulate_quantized_page(
     m = new_m;
 }
 
+// 单核 decode 与 split-K 第一阶段共用的 CTA 内 kTokensPerBlock 路 LSE 归并，原地把本线程的
+// (m, l, acc) 换成整个 CTA 的结果；返回 true 的线程（warp 0 的前 kLanesPerToken 个 lane，
+// 每个持有自己 dim_slot 那几段）负责写回。数学与 paged_decode_quantized_merge.py 一致：
+// m=max m_i；r_i=exp(m_i-m)；l=Σ l_i r_i；acc=Σ acc_i r_i。
+//
+// 内含 __syncthreads：CTA 全部线程必须无分支地调用，调用之前不得提前返回。
+template <typename HD>
+__device__ __forceinline__ bool merge_cta_lse(float &m, float &l, float (&acc)[HD::kElemsPerThread], int dim_slot) {
+    constexpr int kElemsPerThread = HD::kElemsPerThread;
+    const int warp_id = static_cast<int>(threadIdx.x) / kThreadsPerWarp;
+    const int lane_id = static_cast<int>(threadIdx.x) % kThreadsPerWarp;
+
+    // 阶段 1: warp 内把 4 个 token 组 butterfly 成一路——XOR offset 只翻 lane 的高位，dim_slot
+    // 不变，所以每个 lane 始终在合并自己那一段 head_dim，不需要 shared memory。
+#pragma unroll
+    for (int offset = kLanesPerToken; offset < kThreadsPerWarp; offset <<= 1) {
+        const float other_m = __shfl_xor_sync(0xffffffffu, m, offset);
+        const float other_l = __shfl_xor_sync(0xffffffffu, l, offset);
+        const float merged_m = fmaxf(m, other_m);
+        const float r_self = __expf(m - merged_m);
+        const float r_other = __expf(other_m - merged_m);
+        l = l * r_self + other_l * r_other;
+#pragma unroll
+        for (int i = 0; i < kElemsPerThread; ++i) {
+            const float other_acc = __shfl_xor_sync(0xffffffffu, acc[i], offset);
+            acc[i] = acc[i] * r_self + other_acc * r_other;
+        }
+        m = merged_m;
+    }
+
+    // 阶段 2: kNumWarps 路经 shared memory 合成。butterfly 之后 warp 内 4 个 token 组持有同一份
+    // 状态，只让第一组写出，避免四重冗余写；smem_acc 按真实 head_dim 下标存放。
+    __shared__ float smem_m[kNumWarps];
+    __shared__ float smem_l[kNumWarps];
+    __shared__ float smem_acc[kNumWarps][HD::kHeadDim];
+
+    if (lane_id == 0) {
+        smem_m[warp_id] = m;
+        smem_l[warp_id] = l;
+    }
+    if (lane_id < kLanesPerToken) {
+#pragma unroll
+        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
+#pragma unroll
+            for (int i = 0; i < kPayloadVecElems; ++i)
+                smem_acc[warp_id][HD::lane_dim_offset(vec, dim_slot) + i] = acc[vec * kPayloadVecElems + i];
+        }
+    }
+    __syncthreads();  // 各 warp 的 (m, l, acc) 对 warp 0 可见。
+
+    if (warp_id != 0 || lane_id >= kLanesPerToken)
+        return false;
+
+    m = -1e38f;
+#pragma unroll
+    for (int w = 0; w < kNumWarps; ++w)
+        m = fmaxf(m, smem_m[w]);
+
+    l = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kElemsPerThread; ++i)
+        acc[i] = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kNumWarps; ++w) {
+        const float r = __expf(smem_m[w] - m);
+        l += smem_l[w] * r;
+#pragma unroll
+        for (int vec = 0; vec < HD::kVecsPerThread; ++vec) {
+#pragma unroll
+            for (int i = 0; i < kPayloadVecElems; ++i)
+                acc[vec * kPayloadVecElems + i] += smem_acc[w][HD::lane_dim_offset(vec, dim_slot) + i] * r;
+        }
+    }
+    return true;
+}
+
 struct PagedDecodeQuantizedParams {
     using index_t = int64_t;
 

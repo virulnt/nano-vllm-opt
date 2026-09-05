@@ -18,6 +18,8 @@
 // 两个变体各自有独立的零 spill 资源门禁。per-token 量化需要跨 value head 归约，保持为下游
 // standalone producer，不把第二阶段伪装成 recurrent core 的一部分。
 
+#include "../../../common/cuda/block_reduce.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -65,12 +67,9 @@ __device__ __forceinline__ float load_dt_bias(const void *dt_bias, int hv) {
     }
 }
 
+// 满 warp XOR 归约，结果广播给全部 lane；与 standalone gated_rmsnorm_quant 共用同一 helper。
 __device__ __forceinline__ float warp_sum(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
-    return value;
+    return nano_reduce::warp_reduce(value, nano_reduce::SumOp{});
 }
 
 // 单 token GDN recurrence，1 CTA = (sequence, value_head)，state 全程驻寄存器（映射见文件头）。

@@ -5,67 +5,39 @@
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 import torch
 
+from operators.common.jit import LazyCudaExtension, cutlass_include_dir
+
 __all__ = ["int8_gemm", "select_tile", "load_extension"]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
-_CUTLASS_INCLUDE = Path(__file__).resolve().parents[4] / "third_party" / "cutlass" / "include"
 _EXTENSION_NAME = "nano_operators_gemm_int8_cutlass"
 
-_ext_lock = threading.Lock()
-_ext = None
+
+_EXTENSION = LazyCudaExtension(
+    name=_EXTENSION_NAME,
+    owner="operators.gemm.int8.cutlass",
+    sources=[_NATIVE_DIR / "int8_gemm_cutlass.cu"],
+    include_dirs=lambda: [cutlass_include_dir()],
+    extra_cuda_cflags=[
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+        "--use_fast_math",
+        # CUTLASS 大量使用 __CUDA_ARCH__ 分支模板，-Xptxas 关掉过度的
+        # 寄存器溢出告警噪声；数值行为不受影响，仍由 correctness 矩阵把关。
+        "-Xptxas=-w",
+    ],
+    min_capability=(8, 0),
+    capability_reason="requires CUTLASS Sm80 s8 IMMA tensor ops (sm_80+)",
+)
 
 
 def load_extension(verbose: bool = False):
     """编译（或复用缓存）并返回 CUTLASS extension 模块。"""
-    global _ext
-    if _ext is not None:
-        return _ext
-    with _ext_lock:
-        if _ext is not None:
-            return _ext
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("operators.gemm.int8.cutlass requires a CUDA device")
-
-        major, minor = torch.cuda.get_device_capability()
-        if major < 8:
-            raise RuntimeError(
-                "operators.gemm.int8.cutlass 用 CUTLASS Sm80 tensor op (s8 IMMA)，需要 sm_80+，"
-                f"当前设备是 sm_{major}{minor}"
-            )
-        if not _CUTLASS_INCLUDE.is_dir():
-            raise RuntimeError(
-                f"未找到 CUTLASS 头文件：{_CUTLASS_INCLUDE}。先执行 "
-                "`git submodule update --init third_party/cutlass`"
-            )
-        arch = f"{major}{minor}"
-
-        from torch.utils.cpp_extension import load
-
-        _ext = load(
-            name=_EXTENSION_NAME,
-            sources=[str(_NATIVE_DIR / "int8_gemm_cutlass.cu")],
-            extra_include_paths=[str(_CUTLASS_INCLUDE)],
-            extra_cflags=["-O3", "-std=c++17"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++17",
-                f"-gencode=arch=compute_{arch},code=sm_{arch}",
-                "--expt-relaxed-constexpr",
-                "--expt-extended-lambda",
-                "--use_fast_math",
-                # CUTLASS 大量使用 __CUDA_ARCH__ 分支模板，-Xptxas 关掉过度的
-                # 寄存器溢出告警噪声；数值行为不受影响，仍由 correctness 矩阵把关。
-                "-Xptxas=-w",
-            ],
-            verbose=verbose,
-        )
-        return _ext
+    return _EXTENSION.load(verbose)
 
 
 def int8_gemm(

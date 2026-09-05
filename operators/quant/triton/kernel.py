@@ -1,4 +1,11 @@
-"""producer fusion：RMSNorm / SiluAndMul 直接产生动态 per-token INT8。"""
+"""producer fusion：RMSNorm / SiluAndMul 直接产生动态 per-token INT8 或 FP8 E4M3。
+
+INT8 与 FP8 共用 producer 主体与 absmax/scale/reciprocal 口径，只有量化尾段由 ``QUANT_FP8``
+constexpr 选择，两者各自编译，互不作为对方的 fallback：
+
+- INT8：round-half-to-even 后限制到 [-127, 127]。
+- FP8：scale 忽略 NaN；NaN 保留、±Inf 饱和到 ±448，其余值 cast 前限制到 [-448, 448]。
+"""
 
 from __future__ import annotations
 
@@ -8,6 +15,45 @@ import triton.language as tl
 
 _SYM_MAX = 127.0
 _SYM_MAX_TL = tl.constexpr(_SYM_MAX)
+# torch.finfo(torch.float8_e4m3fn).max，与 per_token.py 的 _FP8_MAX 同值。
+_FP8_MAX = 448.0
+_FP8_MAX_TL = tl.constexpr(_FP8_MAX)
+
+
+@triton.jit
+def _store_quantized_row(output_f32, q_ptrs, scale_ptr, row, mask, QUANT_FP8: tl.constexpr):
+    """把一行已舍回模型 dtype 的 FP32 输出量化写入 ``q_ptrs``，并写该行 scale。"""
+    # tl.max 天然忽略 NaN（等价 nanmax）、正确传播 Inf；全零行 scale 取 1.0。
+    absmax = tl.max(tl.abs(output_f32), axis=0)
+    if QUANT_FP8:
+        scale = tl.where(absmax == 0.0, 1.0, absmax / _FP8_MAX_TL)
+    else:
+        scale = tl.where(absmax == 0.0, 1.0, absmax / _SYM_MAX_TL)
+    tl.store(scale_ptr + row, scale)
+
+    inv_scale = 1.0 / scale
+    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
+    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成下界。条件是逐行标量，分支对整个
+    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    if inv_scale < float("inf"):
+        ratio = output_f32 * inv_scale
+    else:
+        ratio = output_f32 / scale
+
+    if QUANT_FP8:
+        # ±Inf：inv_scale 可能已是 0，vals*0 会产生伪 NaN（IEEE inf*0=nan）；显式饱和到
+        # ±448（FP8 E4M3 没有 inf 编码），不依赖乘法自然产生的值。
+        ratio = tl.where(output_f32 == float("inf"), _FP8_MAX_TL, ratio)
+        ratio = tl.where(output_f32 == float("-inf"), -_FP8_MAX_TL, ratio)
+        # NaN 必须在 clamp 前绕开：tl.clamp(nan, lo, hi) 会把 NaN 错误折成下界 lo。
+        is_nan = output_f32 != output_f32
+        clamped = tl.clamp(ratio, -_FP8_MAX_TL, _FP8_MAX_TL)
+        q = tl.where(is_nan, output_f32, clamped)
+        tl.store(q_ptrs, q.to(tl.float8e4nv), mask=mask)
+    else:
+        quantized = tl.extra.cuda.libdevice.rint(ratio)
+        quantized = tl.clamp(quantized, -_SYM_MAX_TL, _SYM_MAX_TL)
+        tl.store(q_ptrs, quantized.to(tl.int8), mask=mask)
 
 
 @triton.jit
@@ -26,6 +72,7 @@ def _rmsnorm_quant_kernel(
     stride_qm: tl.constexpr,
     weight_offset: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
+    QUANT_FP8: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -47,26 +94,10 @@ def _rmsnorm_quant_kernel(
     # store 时回到 BF16/FP16；这里遵循实际引擎路径，而不是禁用 compile 的 eager 细节。
     # weight_offset：1-centered RMSNorm（Qwen3.5）的 (1 + w) 在 FP32 里算，与 CUDA 后端同口径。
     weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + weight_offset
+    # 先舍回模型 dtype 再参与量化——这次舍入属于生产 opmath 契约。
     output = (normalized * weight).to(x_ptr.dtype.element_ty)
-    output_f32 = output.to(tl.float32)
-
-    absmax = tl.max(tl.abs(output_f32), axis=0)
-    scale = tl.where(absmax == 0.0, 1.0, absmax / _SYM_MAX_TL)
-    tl.store(scale_ptr + row, scale)
-    inv_scale = 1.0 / scale
-    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
-    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -127。条件是逐行标量，分支对整个
-    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
-    if inv_scale < float("inf"):
-        ratio = output_f32 * inv_scale
-    else:
-        ratio = output_f32 / scale
-    quantized = tl.extra.cuda.libdevice.rint(ratio)
-    quantized = tl.clamp(quantized, -_SYM_MAX_TL, _SYM_MAX_TL)
-    tl.store(
-        q_ptr + row * stride_qm + offsets,
-        quantized.to(tl.int8),
-        mask=mask,
+    _store_quantized_row(
+        output.to(tl.float32), q_ptr + row * stride_qm + offsets, scale_ptr, row, mask, QUANT_FP8
     )
 
 
@@ -78,6 +109,7 @@ def _silu_and_mul_quant_kernel(
     k: tl.constexpr,
     stride_xm: tl.constexpr,
     stride_qm: tl.constexpr,
+    QUANT_FP8: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -92,25 +124,8 @@ def _silu_and_mul_quant_kernel(
     output = (
         gate / (1.0 + tl.extra.cuda.libdevice.exp(-gate)) * up_f32
     ).to(x_ptr.dtype.element_ty)
-    output_f32 = output.to(tl.float32)
-
-    absmax = tl.max(tl.abs(output_f32), axis=0)
-    scale = tl.where(absmax == 0.0, 1.0, absmax / _SYM_MAX_TL)
-    tl.store(scale_ptr + row, scale)
-    inv_scale = 1.0 / scale
-    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
-    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成 -127。条件是逐行标量，分支对整个
-    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
-    if inv_scale < float("inf"):
-        ratio = output_f32 * inv_scale
-    else:
-        ratio = output_f32 / scale
-    quantized = tl.extra.cuda.libdevice.rint(ratio)
-    quantized = tl.clamp(quantized, -_SYM_MAX_TL, _SYM_MAX_TL)
-    tl.store(
-        q_ptr + row * stride_qm + offsets,
-        quantized.to(tl.int8),
-        mask=mask,
+    _store_quantized_row(
+        output.to(tl.float32), q_ptr + row * stride_qm + offsets, scale_ptr, row, mask, QUANT_FP8
     )
 
 
@@ -239,17 +254,15 @@ def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
     return out.reshape(*x.shape[:-1], k)
 
 
-def rmsnorm_quantized(
+def _rmsnorm_quantized(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    residual: torch.Tensor | None = None,
-    *,
-    weight_offset: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor] | tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor
-]:
-    """融合 RMSNorm、可选 residual add 与 per-token A8；``weight_offset`` 见 FP8 后端。"""
+    residual: torch.Tensor | None,
+    weight_offset: float,
+    payload_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """INT8/FP8 RMSNorm 量化入口共用的校验、展平与 launch；``payload_dtype`` 决定量化尾段。"""
     _validate_fp_input(x, "x")
     k = x.shape[-1]
     _validate_rmsnorm_weight(weight, x, k)
@@ -261,11 +274,11 @@ def rmsnorm_quantized(
     ):
         raise ValueError("residual 必须与 x 的 device/dtype/shape 一致且最后一维连续")
 
-    x_2d = x.reshape(-1, k)
+    x_2d = x.reshape(-1, k)                                                   # (M, K)
     m = x_2d.shape[0]
-    q = torch.empty_like(x_2d, dtype=torch.int8)
-    scale = torch.empty(m, device=x.device, dtype=torch.float32)
-    residual_out = torch.empty_like(x_2d) if residual is not None else None
+    q = torch.empty_like(x_2d, dtype=payload_dtype)                           # (M, K)
+    scale = torch.empty(m, device=x.device, dtype=torch.float32)              # (M,)
+    residual_out = torch.empty_like(x_2d) if residual is not None else None   # (M, K)
     if m:
         block_k = triton.next_power_of_2(k)
         residual_2d = residual.reshape(-1, k) if residual is not None else x_2d
@@ -286,6 +299,7 @@ def rmsnorm_quantized(
             stride_qm=q.stride(0),
             weight_offset=float(weight_offset),
             HAS_RESIDUAL=residual is not None,
+            QUANT_FP8=payload_dtype == torch.float8_e4m3fn,
             BLOCK_K=block_k,
             num_warps=8,
         )
@@ -296,18 +310,16 @@ def rmsnorm_quantized(
     return q, scale, residual_out.reshape(x.shape)
 
 
-def silu_and_mul_quantized(
-    x: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """融合 SiluAndMul 与 per-token A8，不写 FP 激活中间张量。"""
+def _silu_and_mul_quantized(x: torch.Tensor, payload_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """INT8/FP8 SiluAndMul 量化入口共用的校验、展平与 launch；``payload_dtype`` 决定量化尾段。"""
     _validate_fp_input(x, "x")
     if x.shape[-1] % 2:
         raise ValueError("SiluAndMul 输入最后一维必须是偶数")
     k = x.shape[-1] // 2
-    x_2d = x.reshape(-1, 2 * k)
+    x_2d = x.reshape(-1, 2 * k)                                               # (M, 2K)
     m = x_2d.shape[0]
-    q = torch.empty((m, k), device=x.device, dtype=torch.int8)
-    scale = torch.empty(m, device=x.device, dtype=torch.float32)
+    q = torch.empty((m, k), device=x.device, dtype=payload_dtype)             # (M, K)
+    scale = torch.empty(m, device=x.device, dtype=torch.float32)              # (M,)
     if m:
         _silu_and_mul_quant_kernel[(m,)](
             x_2d,
@@ -316,7 +328,42 @@ def silu_and_mul_quantized(
             k=k,
             stride_xm=x_2d.stride(0),
             stride_qm=q.stride(0),
+            QUANT_FP8=payload_dtype == torch.float8_e4m3fn,
             BLOCK_K=triton.next_power_of_2(k),
             num_warps=8,
         )
     return q.reshape(*x.shape[:-1], k), scale.reshape(x.shape[:-1])
+
+
+def rmsnorm_quantized(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+    *,
+    weight_offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """融合 RMSNorm、可选 residual add 与 per-token INT8 A8；``weight_offset`` 见 CUDA 后端。"""
+    return _rmsnorm_quantized(x, weight, eps, residual, weight_offset, torch.int8)
+
+
+def rmsnorm_quantized_fp8(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+    *,
+    weight_offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """融合 RMSNorm、可选 residual add 与 per-token FP8 E4M3 A8；``weight_offset`` 见 CUDA 后端。"""
+    return _rmsnorm_quantized(x, weight, eps, residual, weight_offset, torch.float8_e4m3fn)
+
+
+def silu_and_mul_quantized(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """融合 SiluAndMul 与 per-token INT8 A8，不写 FP 激活中间张量。"""
+    return _silu_and_mul_quantized(x, torch.int8)
+
+
+def silu_and_mul_quantized_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """融合 SiluAndMul 与 per-token FP8 E4M3 A8，不写 FP 激活中间张量。"""
+    return _silu_and_mul_quantized(x, torch.float8_e4m3fn)

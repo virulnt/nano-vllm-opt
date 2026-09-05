@@ -4,11 +4,11 @@
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 import torch
 
+from operators.common.jit import LazyCudaExtension
 from operators.kv.contracts import KV_SCALE_MIN, KVQuantMode, quant_bounds
 
 __all__ = ["fused_qk_norm_rope_quant_store", "load_extension"]
@@ -18,8 +18,13 @@ _NATIVE_DIR = Path(__file__).resolve().parent
 _KV_NATIVE_DIR = _NATIVE_DIR.parents[1] / "kv" / "cuda"
 _EXTENSION_NAME = "nano_operators_attention_preprocess_cuda"
 
-_ext_lock = threading.Lock()
-_ext = None
+
+_EXTENSION = LazyCudaExtension(
+    name=_EXTENSION_NAME,
+    owner="operators.attention.cuda.qk_norm_rope_store",
+    sources=[_NATIVE_DIR / "qk_norm_rope_store.cu"],
+    include_dirs=[_NATIVE_DIR, _KV_NATIVE_DIR],
+)
 
 
 def load_extension(verbose: bool = False):
@@ -29,32 +34,7 @@ def load_extension(verbose: bool = False):
         RuntimeError: 没有 CUDA 设备。
         RuntimeError: PyTorch extension 编译或加载失败。
     """
-    global _ext
-    if _ext is not None:
-        return _ext
-    with _ext_lock:
-        if _ext is not None:
-            return _ext
-        if not torch.cuda.is_available():
-            raise RuntimeError("operators.attention.cuda.qk_norm_rope_store requires a CUDA device")
-
-        from torch.utils.cpp_extension import load
-
-        major, minor = torch.cuda.get_device_capability()
-        arch = f"{major}{minor}"
-        _ext = load(
-            name=_EXTENSION_NAME,
-            sources=[str(_NATIVE_DIR / "qk_norm_rope_store.cu")],
-            extra_include_paths=[str(_NATIVE_DIR), str(_KV_NATIVE_DIR)],
-            extra_cflags=["-O3", "-std=c++17"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++17",
-                f"-gencode=arch=compute_{arch},code=sm_{arch}",
-            ],
-            verbose=verbose,
-        )
-        return _ext
+    return _EXTENSION.load(verbose)
 
 
 def fused_qk_norm_rope_quant_store(

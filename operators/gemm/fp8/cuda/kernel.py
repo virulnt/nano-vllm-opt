@@ -5,52 +5,30 @@ Extension 或 CUDA FP8 支持不可用时显式报错，绝不回退到 Triton �
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 import torch
+
+from operators.common.jit import LazyCudaExtension
 
 __all__ = ["fp8_gemm", "load_extension"]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_gemm_fp8_cuda"
 
-_ext_lock = threading.Lock()
-_ext = None
+
+_EXTENSION = LazyCudaExtension(
+    name=_EXTENSION_NAME,
+    owner="operators.gemm.fp8.cuda",
+    sources=[_NATIVE_DIR / "fp8_gemm.cu"],
+    min_capability=(8, 9),
+    capability_reason="requires native E4M3 tensor support on sm_89+",
+)
 
 
 def load_extension(verbose: bool = False):
     """编译（或复用缓存）并返回 CUDA extension 模块。"""
-    global _ext
-    if _ext is not None:
-        return _ext
-    with _ext_lock:
-        if _ext is not None:
-            return _ext
-        if not torch.cuda.is_available():
-            raise RuntimeError("operators.gemm.fp8.cuda requires a CUDA device")
-
-        from torch.utils.cpp_extension import load
-
-        major, minor = torch.cuda.get_device_capability()
-        if (major, minor) < (8, 9):
-            raise RuntimeError(
-                "operators.gemm.fp8.cuda requires native E4M3 tensor support on sm_89+; "
-                f"current device is sm_{major}{minor}"
-            )
-        arch = f"{major}{minor}"
-        _ext = load(
-            name=_EXTENSION_NAME,
-            sources=[str(_NATIVE_DIR / "fp8_gemm.cu")],
-            extra_cflags=["-O3", "-std=c++17"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++17",
-                f"-gencode=arch=compute_{arch},code=sm_{arch}",
-            ],
-            verbose=verbose,
-        )
-        return _ext
+    return _EXTENSION.load(verbose)
 
 
 def fp8_gemm(

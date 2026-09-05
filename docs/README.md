@@ -6,14 +6,14 @@
 
 | 图 | 可编辑 Excalidraw | 矢量 SVG | PNG |
 | --- | --- | --- | --- |
-| 01 · 系统总览、residual block 与三条主线 | [编辑](01-system-overview.excalidraw) | [查看](figures/01-system-overview.svg) | [PNG](figures/01-system-overview.png) |
-| 02 · 连续批处理、packed inputs 与一个 engine step 的顺序 | [编辑](02-request-lifecycle.excalidraw) | [查看](figures/02-request-lifecycle.svg) | [PNG](figures/02-request-lifecycle.png) |
+| 01 · 系统总览、每请求状态随长度增长、Qwen3.5-4B 维度与三条主线 | [编辑](01-system-overview.excalidraw) | [查看](figures/01-system-overview.svg) | [PNG](figures/01-system-overview.png) |
+| 02 · 连续批处理（decode 优先 / 首个 prefill 分块）、step n 的完整 packed metadata 与 prefill_groups、一个 engine step 的顺序 | [编辑](02-request-lifecycle.excalidraw) | [查看](figures/02-request-lifecycle.svg) | [PNG](figures/02-request-lifecycle.png) |
 | 03 · KV / GDN 共同前缀、两层 checkpoint 与命中准入 | [编辑](03-hybrid-kv-gdn-state.excalidraw) | [查看](figures/03-hybrid-kv-gdn-state.svg) | [PNG](figures/03-hybrid-kv-gdn-state.png) |
 | 04 · 抢占回环、资源所有权、host page arena 与传输数据路径 | [编辑](04-preemption-swap-state-machine.excalidraw) | [查看](figures/04-preemption-swap-state-machine.svg) | [PNG](figures/04-preemption-swap-state-machine.png) |
-| 05 · GDN recurrence 与 W8A8 Linear | [编辑](05-core-algorithms-and-tensor-shapes.excalidraw) | [查看](figures/05-core-algorithms-and-tensor-shapes.svg) | [PNG](figures/05-core-algorithms-and-tensor-shapes.png) |
-| 06 · Gated GQA、paged KV 与 split-K | [编辑](06-gated-attention-and-paged-kv.excalidraw) | [查看](figures/06-gated-attention-and-paged-kv.svg) | [PNG](figures/06-gated-attention-and-paged-kv.png) |
+| 05 · GDN 前向张量形状、delta rule、prefill/decode 执行路径、CUDA core CTA 映射与 W8A8 Linear | [编辑](05-core-algorithms-and-tensor-shapes.excalidraw) | [查看](figures/05-core-algorithms-and-tensor-shapes.svg) | [PNG](figures/05-core-algorithms-and-tensor-shapes.png) |
+| 06 · Gated GQA、FP8 paged KV 布局与字节数、按 group 的读取语义、decode CTA 映射与 split-K 路由 | [编辑](06-gated-attention-and-paged-kv.excalidraw) | [查看](figures/06-gated-attention-and-paged-kv.svg) | [PNG](figures/06-gated-attention-and-paged-kv.png) |
 | 07 · ARC 分区、ghost 反馈、active 生命周期与 GDN 复用 | [编辑](07-arc-prefix-cache.excalidraw) | [查看](figures/07-arc-prefix-cache.svg) | [PNG](figures/07-arc-prefix-cache.png) |
-| 08 · GDN decode GatedNorm epilogue 与原地 state 更新 | [编辑](08-gdn-decode-operator-fusion.excalidraw) | [查看](figures/08-gdn-decode-operator-fusion.svg) | [PNG](figures/08-gdn-decode-operator-fusion.png) |
+| 08 · GDN decode GatedNorm epilogue、原地 state 更新与 conv update kernel | [编辑](08-gdn-decode-operator-fusion.excalidraw) | [查看](figures/08-gdn-decode-operator-fusion.svg) | [PNG](figures/08-gdn-decode-operator-fusion.png) |
 | 09 · GDN checkpoint 生命周期：GPU ARC、host 状态机与 stream 顺序 | [编辑](09-gdn-checkpoint-lifecycle.excalidraw) | [查看](figures/09-gdn-checkpoint-lifecycle.svg) | [PNG](figures/09-gdn-checkpoint-lifecycle.png) |
 | 10 · W8A8 producer fusion 全景、量化协议与 backend preset | [编辑](10-w8a8-producer-fusion.excalidraw) | [查看](figures/10-w8a8-producer-fusion.svg) | [PNG](figures/10-w8a8-producer-fusion.png) |
 | 11 · 三条主线：问题 → 机制 → 证据（README 冻结批次） | [编辑](11-three-mainlines-evidence.excalidraw) | [查看](figures/11-three-mainlines-evidence.svg) | [PNG](figures/11-three-mainlines-evidence.png) |
@@ -26,29 +26,63 @@ Excalidraw 中的节点与张量均为原生元素，节点已分组，主要数
 
 ![GDN 计算图](figures/05-core-algorithms-and-tensor-shapes.svg)
 
-## 统一维度
+## 统一维度与记号
 
-| 符号 | 含义 |
-| --- | --- |
-| `B` / `T` | 本步序列数 / packed query token 总数；纯单 token decode 时 `T=B` |
-| `q_i` / `d` | 第 i 条序列本轮 query 数 / 模型 hidden_size |
-| `P` / `S` / `J` | KV 物理块总数 / 每块 token 数 / batch 内最长 block table 的块数 |
-| `L_A` / `L_G` | full-attention 层数 / GDN 层数 |
-| `R` | 一个 GDN pool 的 slot 容量；不同 pool 的容量分别计算 |
-| `H_q` / `H_kv` / `D` | full attention 的 query heads / KV heads / head_dim |
-| `H_k` / `H_v` | GDN key heads / value heads |
-| `D_k` / `D_v` | GDN key / value head_dim |
-| `C` / `w` | GDN conv channels `2H_kD_k+H_vD_v` / 卷积窗口宽度 |
-| `M` / `K` / `N` | 当前 Linear 的行数 / 输入宽度 / 输出宽度 |
-| `U` | attention 沿 context 划分的 split 数 |
+规则：图里的维度与公式量一律用下表简写；函数、kernel、类、Config 字段、存储张量等没有简写的对象照写代码全名。一个简写只对应一个代码名，不复用；表与每张图底部的「符号 ↔ 代码」行都由 [`figures/symbols.py`](figures/symbols.py) 生成（`python docs/figures/symbols.py` 输出本表，加图编号输出该图页脚，`--check` 校验引用），只列该图用到的简写；改记号只改那里。代码不因文档改名。
 
-GDN 公式中 `qn/kn` 表示 L2-normalized query/key，`S_decay` 表示衰减后的 recurrent state；`^T` 表示转置。该局部状态符号与 KV block size `S` 分属不同上下文。
+| 简写 | 含义 | 代码名 | Qwen3.5-4B |
+| --- | --- | --- | --- |
+| `B` | 本步序列数 | `len(seqs)` | — |
+| `T` | packed query token 总数；纯单 token decode 时 T=B | `cu_seqlens_q[-1]` | — |
+| `q_i` | 第 i 条序列本轮 query 数 | `seq.num_scheduled_tokens` | — |
+| `d` | hidden size | `hidden_size` | 2560 |
+| `I` | MLP 中间维度 | `intermediate_size` | 9216 |
+| `P` | KV 物理块总数 | `num_blocks` | — |
+| `S_blk` | 每块 token 数（KV 页长） | `block_size` | 16 |
+| `J` | batch 内最长 block table 的块数 | `block_tables.shape[1]` | — |
+| `L_A` | full-attention 层数 | `full_attention 层数` | 8 |
+| `L_G` | GDN 层数 | `linear_attention 层数` | 24 |
+| `R` | 一个 GDN pool 的 slot 容量（各 pool 分别计算） | `HybridStatePool.capacity` | — |
+| `H_q` | attention query heads | `num_heads` | 16 |
+| `H_kv` | attention KV heads | `num_kv_heads` | 4 |
+| `D` | attention head_dim | `head_dim` | 256 |
+| `H_k` | GDN key heads | `num_key_heads` | 16 |
+| `H_v` | GDN value heads | `num_value_heads` | 32 |
+| `D_k` | GDN key head_dim | `key_head_dim` | 128 |
+| `D_v` | GDN value head_dim | `value_head_dim` | 128 |
+| `C` | GDN conv 通道数 2H_kD_k+H_vD_v | `conv_dim` | 8192 |
+| `w` | GDN 卷积窗口宽度 | `conv_kernel_size` | 4 |
+| `M / N_in / N_out` | Linear 的行数 / 输入宽度 / 输出宽度 | `GEMM 行数 / input_size / output_size` | — |
+| `A_q / s_A` | W8A8 量化激活 / per-token scale | `x_q / x_scale` | — |
+| `W_q / s_W` | W8A8 量化权重 / per-channel scale | `weight / weight_scale` | — |
+| `K_q / V_q` | 8-bit KV payload | `k_cache / v_cache` | — |
+| `s_K / s_V` | KV per-token-per-head scale | `k_scales / v_scales` | — |
+| `s_min` | KV scale 下限 | `KV_SCALE_MIN` | 1e-6 |
+| `U` | decode 沿 context 的 split 数 | `num_splits` | — |
+| `L_max` | 本批最长 context | `max_context_len` | — |
+| `N_SM` | SM 数 | `sm_count` | — |
+| `gate_out` | attention 输出门 | `attention 的 gate（q_proj 后半）` | — |
+| `β` | GDN 写入步长 σ(b) | `beta` | — |
+| `g` | GDN 衰减门（log 域，≤0） | `gate（GDN 衰减门）` | — |
+| `S_t` | 一个请求一层的 GDN recurrent state | `recurrent_state_cache[state_slots[b]]` | — |
+| `q_hat / k_hat` | GDN 中 L2 归一化的 q / k | `L2 归一化后的 query / key` | — |
+| `h_i` | 第 i 块的链式 block hash | `hash_blocks 注册的链式 hash` | — |
+| `τ_KV` | KV 连续命中的 token 边界 | `KV 连续命中的 token 边界` | — |
+| `τ*` | 夹紧到最深 GDN checkpoint 后的可恢复边界 | `GDNCheckpointManager.clamp 的返回值` | — |
+| `T1 / T2` | ARC 驻留分区（recent / reused） | `_t1 / _t2` | — |
+| `B1 / B2` | ARC ghost（只存 hash） | `_b1 / _b2` | — |
+| `T1_active / T2_active` | 在用块的待兑现归属 | `_t1_active / _t2_active` | — |
+| `pending_T1 / T2` | GDN checkpoint 已预留未发布的归属 | `_pending_t1 / _pending_t2` | — |
+| `p` | ARC 的 T1 目标大小 | `target_t1` | — |
+| `c` | ARC 容量 | `ARC 容量（capacity）` | — |
+
+易混处：`S_t` 是 GDN recurrent state，`S_blk` 是 KV 页长；代码里 GDN 的 `g` 与 attention 的输出门都叫 `gate`，文档分别写 `g` 与 `gate_out`；MLP 的 `SiLU(gate)·up` 中 gate / up 是 `gate_up_proj` 输出的两半，与两者都无关。ARC 记号沿用论文写法，对应 `ArcFreeBlockQueue`（KV）与 `ARCPolicy`（GDN checkpoint）的同名私有字段。
 
 ## 事实源与边界
 
 图中源码路径相对于仓库根目录。模型结构与 GDN 调用以 `myvllm/models/qwen3_5.py` 为准；KV / GDN 几何以 `myvllm/engine/kv/layout.py` 与 `myvllm/engine/hybrid/state.py` 为准；输入打包以 `myvllm/engine/model_runner.py` 为准；迁移条件以 scheduler、prefix、offload 和 swap 实现为准。
 
-公式用于解释算法和布局，不替代算子的舍入、非有限值、mask 与 backend 契约。W8A8 activation 的 per-token scale 与 KV 的 per-token-per-head scale 是两种不同协议。fresh prefill 仍消费本轮原精度 K/V；GDN CUDA frontend 只覆盖合法的 cached 单 query decode，prefill / 混批的 conv 按 `gdn_prefill_conv_backend`（默认 `fla`）执行，decode core 默认解析为 `cuda`。W8A8 INT8 / FP8 下 `input_layernorm` producer 出的一份 A8 同时喂 GDN 两个输入投影与 attention q/k/v 投影；对应 GEMM 与 producer backend 由 `Config` 固定，图中不画运行时探测。除图 11 外，图中不包含性能实测结论；图 11 的数字全部取自根目录 README「实测结果」冻结批次，只代表其声明的硬件、版本与 workload。总览的 3×GDN + 1×full attention 重复 8 次对应 Qwen3.5-4B 示例；其他模型按实际 text config.layer_types 读取。
+公式用于解释算法和布局，不替代算子的舍入、非有限值、mask 与 backend 契约。W8A8 activation 的 per-token scale 与 KV 的 per-token-per-head scale 是两种不同协议。fresh prefill 仍消费本轮原精度 K/V；GDN CUDA frontend 只覆盖合法的 cached 单 query decode，prefill / 混批的 conv 按 `gdn_prefill_conv_backend`（默认 `fla`）执行，decode core 默认解析为 `cuda`。W8A8 INT8 / FP8 下 `input_layernorm` producer 出的一份 A8 同时喂 GDN 两个输入投影与 attention q/k/v 投影；对应 GEMM 与 producer backend 由 `Config` 固定，图中不画运行时探测。除图 01 底部、图 06 B 栏的 KV 容量与图 11 外，图中不包含性能实测结论；这些数字全部取自根目录 README「实测结果」冻结批次，只代表其声明的硬件、版本与 workload。总览的 3×GDN + 1×full attention 重复 8 次对应 Qwen3.5-4B 示例；其他模型按实际 text config.layer_types 读取。
 
 ## ARC 前缀缓存
 
@@ -67,6 +101,7 @@ GDN 公式中 `qn/kn` 表示 L2-normalized query/key，`S_decay` 表示衰减后
 [PNG 版本](figures/08-gdn-decode-operator-fusion.png)。图 08 单独展开图 05 的 cached decode 路径：上方对照 FLA core 的 state gather / scatter，中部展示 W8A8 INT8 / FP8 下的生产接线，下方展开带 GatedNorm epilogue 的 CUDA core CTA 与寄存器映射。当前 FLA / CUDA 分支共享输入投影；投影合并不属于 core 替换本身。
 
 - `in_proj_qkvz` / `in_proj_ba` 消费同一份 A8；输出分别为 `[q|k|v|z]` / `[b|a]`。W8A8 下是两个 GEMM，浮点 GDN 投影仍按 `segmented` 执行。
+- E 栏展开 `operators/recurrent/gdn/cuda/causal_conv_update_qkv.cu`：一线程一个 (序列, channel)，`grid=(⌈C/128⌉, B)`；8 字节读入 4 个 BF16 history，FP32 FMA 后先舍回 BF16 再 SiLU，窗口左移写回同一行。两个入口共用同一 device helper、逐位一致：`causal_conv_update_packed`（core=cuda）原地写回，`causal_conv_update_qkv`（frontend=cuda 且 core=fla）写出三块连续 Q/K/V 交给 FLA。
 - `causal_conv_update_packed` 原地改写 qkvz 前 C 列；`gdn_decode_core_gated_norm_packed` 按 stride 读取，直接更新 `state_slots` 指定的 FP32 recurrent pool，并在同一 kernel 的 epilogue 中完成 per-head RMSNorm 与 `SiLU(z)` gate。conv 与 core 仍是两个独立 kernel。
 - `z` 保持 strided view 并直接交给 core。core 返回 BF16 gated output；W8A8 路径再由 `quant_per_token` / `fp8_quant_per_token` 跨全部 value heads 归约 per-token scale，生成 out_proj 消费的 A8。
 

@@ -5,10 +5,11 @@
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 import torch
+
+from operators.common.jit import LazyCudaExtension
 
 __all__ = [
     "attention_gate_quantized",
@@ -25,48 +26,28 @@ __all__ = [
 _NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_quant_cuda"
 
-_ext_lock = threading.Lock()
-_ext = None
+
+_EXTENSION = LazyCudaExtension(
+    name=_EXTENSION_NAME,
+    owner="operators.quant.cuda",
+    sources=[
+        _NATIVE_DIR / "per_token_quant.cu",
+        _NATIVE_DIR / "producer_int8.cu",
+        _NATIVE_DIR / "producer_fp8.cu",
+    ],
+    include_dirs=[_NATIVE_DIR],
+    extra_cuda_cflags=[
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+        # 刻意不开 --use_fast_math：它会把 expf 换成 __expf，SiLU 的精度随之下降，
+        # 而这个 backend 的存在意义就是和 Triton / PyTorch 逐位对齐地比较量化结果。
+    ],
+)
 
 
 def load_extension(verbose: bool = False):
     """编译（或复用缓存）并返回 CUDA extension 模块。"""
-    global _ext
-    if _ext is not None:
-        return _ext
-    with _ext_lock:
-        if _ext is not None:
-            return _ext
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("operators.quant.cuda requires a CUDA device")
-
-        from torch.utils.cpp_extension import load
-
-        major, minor = torch.cuda.get_device_capability()
-        arch = f"{major}{minor}"
-
-        _ext = load(
-            name=_EXTENSION_NAME,
-            sources=[
-                str(_NATIVE_DIR / "per_token_quant.cu"),
-                str(_NATIVE_DIR / "producer_int8.cu"),
-                str(_NATIVE_DIR / "producer_fp8.cu"),
-            ],
-            extra_include_paths=[str(_NATIVE_DIR)],
-            extra_cflags=["-O3", "-std=c++17"],
-            extra_cuda_cflags=[
-                "-O3",
-                "-std=c++17",
-                f"-gencode=arch=compute_{arch},code=sm_{arch}",
-                "--expt-relaxed-constexpr",
-                "--expt-extended-lambda",
-                # 刻意不开 --use_fast_math：它会把 expf 换成 __expf，SiLU 的精度随之下降，
-                # 而这个 backend 的存在意义就是和 Triton / PyTorch 逐位对齐地比较量化结果。
-            ],
-            verbose=verbose,
-        )
-        return _ext
+    return _EXTENSION.load(verbose)
 
 
 def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -78,7 +59,7 @@ def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """量化已物化的 FP16/BF16 激活为 per-token 对称 FP8 E4M3。
 
     非有限输入的口径与 Triton backend 一致：+-Inf 饱和到 +-448，NaN 原样透传且不
-    污染同行 scale。完整依据见 `operators/quant/triton/per_token_fp8.py`。
+    污染同行 scale。完整依据见 `operators/quant/triton/per_token.py`。
     """
     return tuple(load_extension().fp8_quant_per_token(x))
 
@@ -170,7 +151,7 @@ def rmsnorm_quantized_fp8(
     """融合 RMSNorm、可选 residual add 与 per-token FP8 E4M3 A8。
 
     与 `rmsnorm_quantized` 的唯一差异是量化网格与非有限值口径（见
-    `operators/quant/triton/per_token_fp8.py`）；`(normalized * weight)` 先舍回
+    `operators/quant/triton/per_token.py`）；`(normalized * weight)` 先舍回
     模型 dtype 再决定 absmax 这一顺序两者相同，不可省。
 
     Args:
