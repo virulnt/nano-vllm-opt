@@ -277,7 +277,17 @@ class BlockManager:
         seq.block_table.extend(block_id for block_id, _ in reversed(released))
 
     def _swap_chain_hashes(self, seq: Sequence) -> list[int]:
-        """返回 swap checkpoint 中可注册块的链式哈希。"""
+        """返回 swap checkpoint 中可注册块的链式哈希。
+
+        结果按 generation 缓存在 ``seq.swap_chain_hashes``：换出期间 token_ids、
+        num_cached_tokens 与 eviction_dirty 都不再变化（swapped 请求不参与调度与驱逐），
+        prefix cache 开关是静态配置。缓存的只是身份，GPU 是否仍驻留由调用方每次重查。
+        """
+        if seq.swap_chain_hashes is None:
+            seq.swap_chain_hashes = self._compute_swap_chain_hashes(seq)
+        return seq.swap_chain_hashes
+
+    def _compute_swap_chain_hashes(self, seq: Sequence) -> list[int]:
         hashes = [-1] * seq.swap_num_blocks
         if not self.enable_prefix_cache or seq.eviction_dirty:
             return hashes
@@ -353,6 +363,7 @@ class BlockManager:
             if h == -1 or self.blocks[seq.block_table[i]].hash != -1:
                 continue
             self._register_block(seq, i, h)
+        seq.swap_chain_hashes = None
 
     def _register_block(
         self,
@@ -402,10 +413,21 @@ class BlockManager:
     def _blocks_for(self, num_tokens: int) -> int:
         return (num_tokens + self.block_size - 1) // self.block_size
 
-    def can_append(self, seq: Sequence) -> bool:
+    def append_demand(self, seq: Sequence) -> int:
         # 驱逐后按 retained_tokens 计算真实 block 需求。
-        need = self._blocks_for(seq.retained_tokens) - len(seq.block_table)
-        return len(self.free_block_ids) >= max(0, need)
+        return max(0, self._blocks_for(seq.retained_tokens) - len(seq.block_table))
+
+    def can_append(self, seq: Sequence) -> bool:
+        return len(self.free_block_ids) >= self.append_demand(seq)
+
+    def swap_release_estimate(self, seq: Sequence) -> int:
+        """估计在途 swap-out 完成后 ``release_for_swap`` 会真正归还的块数。
+
+        只计本请求独占的块；共享前缀块只减引用、不回空闲池。这是调度提示而非
+        承诺：完成前若有新请求命中其中某块，实际归还数会变少，调度器下一步按
+        真实空闲数重新判断。
+        """
+        return sum(1 for block_id in seq.block_table if self.blocks[block_id].ref_count == 1)
 
     def may_append(self, seq: Sequence):
         # decode 新块内容尚未封闭，走 hashless 分配。

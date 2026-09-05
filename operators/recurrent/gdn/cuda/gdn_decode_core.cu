@@ -45,9 +45,11 @@ constexpr int kHeadDim = 128;
 constexpr int kRowsPerWarp = kHeadDim / kWarps;  // 16
 constexpr int kColsPerLane = 4;
 constexpr float kSoftplusThreshold = 20.0f;
+constexpr int kGateThread = 32;  // warp1 lane0
 
 static_assert(kHeadDim == 32 * kColsPerLane, "一个 warp 的 32 个 lane 各持 4 列，正好覆盖 V=128");
 static_assert(kHeadDim % kWarps == 0, "K 行必须能均分到 8 个 warp");
+static_assert(kGateThread / 32 != 0 && kGateThread < kThreads, "gate 线程必须落在 warp0 之外");
 // epilogue 变体只改变收尾，recurrence / state layout / CTA 映射完全一致。
 enum class GdnEpilogue {
     Raw,
@@ -111,7 +113,7 @@ __global__ void __launch_bounds__(kThreads)
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
 
     // 阶段 1: prologue——warp0 独占 Q/K 全部 128 维做 L2 norm，其余 warp 并行写 s_v，
-    // thread 0 算 decay 与 beta。4 个 32 维 chunk 的部分和仍按 (sum0+sum1)+(sum2+sum3)
+    // warp1 的 lane 0 算 decay 与 beta。4 个 32 维 chunk 的部分和仍按 (sum0+sum1)+(sum2+sum3)
     // 分组（chunk i 的 lane 分布与历史上 warp i 的完全一致，部分和逐位相同），单 warp
     // ownership 省掉原来 s_sq 就绪所需的一次 CTA barrier。
     const __nv_bfloat16 *token = mixed_qkv + sequence * qkv_stride;
@@ -158,7 +160,8 @@ __global__ void __launch_bounds__(kThreads)
     if (tid < kHeadDim) {
         s_v[tid] = __bfloat162float(token[2 * num_key_heads * kHeadDim + hv * kHeadDim + tid]);
     }
-    if (tid == 0) {
+    // gate 不依赖 Q/K norm：放在 warp1 而不是 thread 0，避免排在 warp0 的 Q/K 归约之后串行执行。
+    if (tid == kGateThread) {
         const int64_t gate_index = sequence * static_cast<int64_t>(gate_stride) + hv;
         const float x = __bfloat162float(a[gate_index]) + load_dt_bias<kDtBiasIsBF16>(dt_bias, hv);
         const float softplus = x > kSoftplusThreshold ? x : log1pf(expf(x));

@@ -85,7 +85,7 @@ GDN decode frontend 固定使用 CUDA 路径，只比较 recurrent decode core �
 
 C=1 下，decode core only / producer only / 全融合分别降低 TPOT **3.73% / 5.84% / 9.65%**。
 
-高并发下主要收益来自直接寻址 recurrent state pool 的 decode core；producer fusion 进一步减少 BF16 中间张量与独立 quantization kernel，但两项收益存在重叠，因此不能简单相加。
+高并发下主要收益来自直接寻址 recurrent state pool 的 decode core。两项收益存在重叠，不能简单相加：decode core 开启后，GDN decode 的 Gated RMSNorm 已在 core epilogue 内完成，其后无论 producer 开关如何都是「独立 per-token 量化 + 同一 W8A8 GEMM」。因此第二行到第四行的稳态 TPOT 增量不能归因到 GDN decode 输出侧融合；该开关同时切换 attention / MLP 侧的 producer（`rmsnorm_qkv`、`o_proj`、`rmsnorm_gate_up`、`silu_mul_down`），各位置的贡献需要逐位置消融确认，本表未拆分。
 
 ---
 
@@ -325,6 +325,9 @@ tableA_ppl
 - preemption / swap state machine
 - GDN recurrence 与 FP8 Linear
 - paged KV / gated attention
+- GDN checkpoint 生命周期（GPU ARC + host LRU）
+- W8A8 producer fusion 全景
+- 三条主线：问题 → 机制 → 证据
 
 ---
 

@@ -24,6 +24,21 @@ def kv_chunk_bytes(
     return per_block * chunk_blocks
 
 
+def _true_runs(mask: list[bool]) -> list[tuple[int, int]]:
+    """返回 mask 中连续 True 区间的半开 `(start, end)`。"""
+    runs: list[tuple[int, int]] = []
+    run_start = -1
+    for i, flag in enumerate(mask):
+        if flag and run_start < 0:
+            run_start = i
+        elif not flag and run_start >= 0:
+            runs.append((run_start, i))
+            run_start = -1
+    if run_start >= 0:
+        runs.append((run_start, len(mask)))
+    return runs
+
+
 @dataclass(frozen=True)
 class HybridSwapHostGeometry:
     """Hybrid swap Host 页池几何。"""
@@ -658,55 +673,56 @@ class HybridSwapManager:
 
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(compute_done)
-                indexes = self._fill_indexes(record.lease, block_ids)
+                # index 只装 miss 目标块，按 chunk 顺序紧排：每个 chunk 的 scatter
+                # index 是其中连续一段，不必再在 device 上按 miss 位置 gather。
+                miss_block_ids = [block_id for block_id, h2d in zip(block_ids, h2d_blocks) if h2d]
+                indexes = self._fill_indexes(record.lease, miss_block_ids)
+                index_offset = 0
 
                 for chunk_id, start, count in self._chunk_spans(record):
-                    misses = [i for i in range(count) if h2d_blocks[start + i]]
-                    if not misses:
+                    miss_runs = _true_runs(h2d_blocks[start : start + count])
+                    if not miss_runs:
                         continue
 
+                    # 只把连续 miss 区间 H2D 到 staging 前部，staging[:num_misses] 与
+                    # scatter index 一一对应；命中块的 Host 字节不再搬运。代价是稀疏
+                    # miss 会拆成多段小拷贝，典型的前缀命中只剩尾部一段。
+                    num_misses = 0
+                    for run_start, run_end in miss_runs:
+                        run_len = run_end - run_start
+                        self.payload_staging[:, :, num_misses : num_misses + run_len].copy_(
+                            self.payload_host[chunk_id, :, :, run_start:run_end],
+                            non_blocking=True,
+                        )
+                        if self.scale_cache is not None:
+                            assert self.scale_staging is not None and self.scale_host is not None
+                            self.scale_staging[:, :, num_misses : num_misses + run_len].copy_(
+                                self.scale_host[chunk_id, :, :, run_start:run_end],
+                                non_blocking=True,
+                            )
+                        num_misses += run_len
+
                     record.restore_h2d_chunks += 1
-                    record.restore_h2d_blocks += len(misses)
-                    # Partial hit 仍整 chunk H2D，scatter 只写 miss block。
+                    record.restore_h2d_blocks += num_misses
                     record.restore_h2d_bytes += kv_chunk_bytes(
                         self.payload,
                         self.scale_cache,
-                        count,
+                        num_misses,
                     )
-                    chunk_indexes = indexes[start : start + count]
-                    self.payload_staging[:, :, :count].copy_(
-                        self.payload_host[chunk_id, :, :, :count],
-                        non_blocking=True,
-                    )
-
-                    if len(misses) == count:
-                        scatter_indexes = chunk_indexes
-                        staging_slice = slice(0, count)
-                    else:
-                        scatter_indexes = chunk_indexes[misses]
-                        staging_slice = torch.tensor(
-                            misses,
-                            dtype=torch.int64,
-                            device=self.payload.device,
-                        )
+                    scatter_indexes = indexes[index_offset : index_offset + num_misses]
+                    index_offset += num_misses
 
                     # FP8 payload 按 raw bytes scatter，避免 dtype kernel 限制。
                     self.payload.view(torch.uint8).index_copy_(
                         2,
                         scatter_indexes,
-                        self.payload_staging[:, :, staging_slice].view(torch.uint8),
+                        self.payload_staging[:, :, :num_misses].view(torch.uint8),
                     )
-
                     if self.scale_cache is not None:
-                        assert self.scale_staging is not None and self.scale_host is not None
-                        self.scale_staging[:, :, :count].copy_(
-                            self.scale_host[chunk_id, :, :, :count],
-                            non_blocking=True,
-                        )
                         self.scale_cache.index_copy_(
                             2,
                             scatter_indexes,
-                            self.scale_staging[:, :, staging_slice],
+                            self.scale_staging[:, :, :num_misses],
                         )
 
                 self._copy_gdn_from_host(record)

@@ -1,84 +1,184 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="1100" viewBox="0 0 1640 1100">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1640" viewBox="0 0 1640 1640">
 <title>04-preemption-swap-state-machine</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48" y="40.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">FIG. 04  /  NANO–VLLM OPT</text>
-<text x="48" y="88.86" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="31" fill="#26364a">抢占不会结束请求，完成事件才交还资源</text>
-<text x="48" y="121.96000000000001" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#69798b">状态回环 + 所有权时间轴    /    hybrid_swap 恢复精确快照，recompute 重跑前缀</text>
-<polyline points="48,143 1592,143" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<rect x="87" y="298" width="184" height="76" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="131.0546875" y="344.51" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="23" fill="#4566a9">WAITING</text>
-<rect x="427" y="298" width="183" height="76" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="465.6796875" y="344.51" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="23" fill="#8062aa">RUNNING</text>
-<rect x="785" y="298" width="225" height="76" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
-<text x="815.921875" y="343.77" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="21" fill="#b77836">SWAPPING_OUT</text>
-<rect x="1300" y="298" width="206" height="76" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1348.8125" y="344.51" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="23" fill="#287e78">SWAPPED</text>
-<rect x="1070" y="545" width="221" height="76" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
-<text x="1116.8046875" y="591.51" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="23" fill="#b77836">RESTORING</text>
-<rect x="401" y="545" width="233" height="76" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
-<text x="465.1875" y="591.51" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="23" fill="#728192">FINISHED</text>
-<polyline points="276,336.0 422,336.0" fill="none" stroke="#4566a9" stroke-width="2" stroke-linejoin="round"/>
-<polyline points="413.0,332.0 422,336.0 413.0,340.0" fill="none" stroke="#4566a9" stroke-width="2"/>
-<text x="288" y="280.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">最后一块 prefill</text>
-<polyline points="615,336.0 780,336.0" fill="none" stroke="#b77836" stroke-width="2" stroke-linejoin="round"/>
-<polyline points="771.0,332.0 780,336.0 771.0,340.0" fill="none" stroke="#b77836" stroke-width="2"/>
-<text x="633" y="251.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b77836">can_append = false</text>
-<text x="653" y="278.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b77836">freeze → D2H</text>
-<polyline points="1015,336.0 1295,336.0" fill="none" stroke="#287e78" stroke-width="2" stroke-linejoin="round"/>
-<polyline points="1286.0,332.0 1295,336.0 1286.0,340.0" fill="none" stroke="#287e78" stroke-width="2"/>
-<text x="1070" y="250.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#287e78">poll: D2H done</text>
-<text x="1080" y="278.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#287e78">release source</text>
-<polyline points="1403.0,379 1403.0,583 1296.0,583.0" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<polyline points="1305.0,587.0 1296.0,583.0 1305.0,579.0" fill="none" stroke="#b77836" stroke-width="1.7"/>
-<text x="1274.40625" y="450.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b77836">FIFO + headroom</text>
-<text x="1263.125" y="482.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b77836">reserve → H2D</text>
-<polyline points="1180,540 1180,470 580,470 580,379" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="576.0,388.0 580,379 584.0,388.0" fill="none" stroke="#287e78" stroke-width="1.7"/>
-<text x="712" y="449.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#287e78">poll → publish → prompt 完整</text>
-<polyline points="1180.5,626 1180.0,676 63.0,676 63.0,336 82.0,336.0" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<polyline points="73.0,332.0 82.0,336.0 73.0,340.0" fill="none" stroke="#4566a9" stroke-width="1.7"/>
-<text x="725" y="657.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">prompt 未完成 → 继续 chunked prefill</text>
-<polyline points="518.5,379 517.5,540" fill="none" stroke="#728192" stroke-width="1.7" stroke-linejoin="round"/>
-<polyline points="521.5558223875763,531.025017840662 517.5,540 513.5559766981456,530.9753293581189" fill="none" stroke="#728192" stroke-width="1.7"/>
-<text x="310.453125" y="452.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">EOS / limit</text>
-<polyline points="518.5,293 518.0,197 179.0,197 179.0,293" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<polyline points="183.0,284.0 179.0,293 175.0,284.0" fill="none" stroke="#4566a9" stroke-width="1.7"/>
-<text x="202" y="179.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#4566a9">recompute：释放 → 重算</text>
-<text x="93" y="581.02" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#b65869">abort in-flight 传输：</text>
-<text x="93" y="604.48" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="17" fill="#b65869">先标记，完成后回收</text>
-<text x="748.0" y="585.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b65869">失败且确认停止</text>
-<text x="748.0" y="606.6" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b65869">→ 清理并抛错</text>
-<text x="1422.546875" y="589.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b65869">未确认停止</text>
-<text x="1422.546875" y="610.6" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b65869">→ quarantine</text>
-<text x="1422.546875" y="631.3" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#b65869">→ fail-stop</text>
-<polyline points="48,724 1592,724" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="48" y="759.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#69798b">RESOURCE OWNERSHIP</text>
-<text x="382.4453125" y="801.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">RUNNING</text>
-<text x="656.1171875" y="801.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">D2H IN FLIGHT</text>
-<text x="962.625" y="801.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">SWAPPED</text>
-<text x="1241.1171875" y="801.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#69798b">H2D IN FLIGHT</text>
-<polyline points="575,818 575,1000" fill="none" stroke="#b9c4d1" stroke-width="1" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<polyline points="866,818 866,1000" fill="none" stroke="#b9c4d1" stroke-width="1" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<polyline points="1160,818 1160,1000" fill="none" stroke="#b9c4d1" stroke-width="1" stroke-linejoin="round" stroke-dasharray="6 5"/>
-<text x="62" y="853.08" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="18" fill="#26364a">GPU source</text>
-<text x="62" y="912.08" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="18" fill="#26364a">Host snapshot</text>
-<text x="62" y="971.08" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="18" fill="#26364a">GPU target</text>
-<rect x="285" y="829" width="576" height="30" rx="0" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="388" y="848.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#8062aa">保留 KV 引用 + GDN slot</text>
-<rect x="575" y="888" width="977" height="30" rx="0" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
-<text x="875" y="907.96" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="16" fill="#b77836">host 快照持续有效</text>
-<rect x="1160" y="947" width="392" height="30" rx="0" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1184" y="965.9" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="15" fill="#287e78">预留 miss 页 + state slot</text>
-<text x="883" y="845.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#8062aa">释放点</text>
-<text x="1194" y="999.84" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="14" fill="#287e78">H2D 完成后 publish / 合并 canonical 页</text>
-<polyline points="48,1026 1592,1026" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<rect x="48" y="1048" width="10" height="10" rx="0" fill="#4566a9" stroke="#4566a9" stroke-width="1.5"/>
-<text x="66" y="1054.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">token / control</text>
-<rect x="290" y="1048" width="10" height="10" rx="0" fill="#8062aa" stroke="#8062aa" stroke-width="1.5"/>
-<text x="308" y="1054.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">compute</text>
-<rect x="510" y="1048" width="10" height="10" rx="0" fill="#287e78" stroke="#287e78" stroke-width="1.5"/>
-<text x="528" y="1054.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">persistent state</text>
-<rect x="790" y="1048" width="10" height="10" rx="0" fill="#b77836" stroke="#b77836" stroke-width="1.5"/>
-<text x="808" y="1054.78" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="13" fill="#69798b">transfer / conditional</text>
-<text x="48" y="1082.72" font-family="Noto Sans CJK SC,Arial,sans-serif" font-size="12" fill="#69798b">SOURCE  engine/scheduler.py · engine/hybrid/swap.py · engine/kv/block_manager.py  |  部分命中 chunk 整段 H2D，仅 scatter miss 页</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 04  /  NANO–VLLM OPT</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">抢占不结束请求，完成事件才交还资源</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">KV 与 GDN state 绑在同一 token 边界整体换出    /    hybrid_swap 恢复精确快照，recompute 重跑整段前缀</text>
+<polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<text x="48.00" y="173.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">A  /  SEQUENCE STATUS · scheduler 在每步开头 poll 传输，只在边界提交</text>
+<rect x="80.00" y="300.00" width="190.00" height="76.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="175.00" y="346.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#4566a9" text-anchor="middle">WAITING</text>
+<rect x="420.00" y="300.00" width="190.00" height="76.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="515.00" y="346.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#8062aa" text-anchor="middle">RUNNING</text>
+<rect x="790.00" y="300.00" width="230.00" height="76.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="905.00" y="345.77" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="21" fill="#b77836" text-anchor="middle">SWAPPING_OUT</text>
+<rect x="1330.00" y="300.00" width="210.00" height="76.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="1435.00" y="346.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#287e78" text-anchor="middle">SWAPPED</text>
+<rect x="1080.00" y="545.00" width="230.00" height="76.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="1195.00" y="591.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#b77836" text-anchor="middle">RESTORING</text>
+<rect x="400.00" y="545.00" width="230.00" height="76.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
+<text x="515.00" y="591.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="22" fill="#728192" text-anchor="middle">FINISHED</text>
+<polyline points="272.00,338.00 416.00,338.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="407.00,342.00 416.00,338.00 407.00,334.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="344.00" y="326.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">最后一块 prefill</text>
+<polyline points="612.00,338.00 786.00,338.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="777.00,342.00 786.00,338.00 777.00,334.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="699.00" y="276.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">can_append=false</text>
+<text x="699.00" y="299.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">抢占 running 队尾</text>
+<text x="699.00" y="363.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">lease + host pages</text>
+<text x="745.00" y="398.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">在途 swap-out 的独占块够用 → 本序列让位一步</text>
+<text x="745.00" y="416.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">不再抢占下一个受害者</text>
+<polyline points="1022.00,338.00 1326.00,338.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="1317.00,342.00 1326.00,338.00 1317.00,334.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1174.00" y="276.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">poll：D2H event 完成</text>
+<text x="1174.00" y="299.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">release_for_swap + 释放 GDN slot</text>
+<polyline points="1435.00,378.00 1435.00,583.00 1314.00,583.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="1323.00,579.00 1314.00,583.00 1323.00,587.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1425.00" y="406.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="end">FIFO 队首</text>
+<text x="1425.00" y="429.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">free ≥ 需求 + headroom</text>
+<text x="1425.00" y="453.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">链式 hash 按 generation 缓存</text>
+<text x="1425.00" y="507.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">plan：驻留同内容块直接复用</text>
+<text x="1425.00" y="529.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">只对 miss 块做 H2D</text>
+<polyline points="1195.00,543.00 1195.00,470.00 580.00,470.00 580.00,380.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="584.00,389.00 580.00,380.00 576.00,389.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="880.00" y="458.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">poll H2D → wait_event → publish_swap_restore（注册链式 hash）</text>
+<polyline points="1195.00,623.00 1195.00,680.00 60.00,680.00 60.00,338.00 76.00,338.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="67.00,342.00 76.00,338.00 67.00,334.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="640.00" y="700.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">prompt 尚未缓存完 → 回 waiting 队首，继续 chunked prefill</text>
+<polyline points="515.00,378.00 515.00,541.00" fill="none" stroke="#728192" stroke-width="1.7" stroke-linejoin="round"/>
+<polyline points="511.00,532.00 515.00,541.00 519.00,532.00" fill="none" stroke="#728192" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="505.00" y="514.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#728192" text-anchor="end">EOS / 长度上限</text>
+<polyline points="515.00,298.00 515.00,250.00 175.00,250.00 175.00,296.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="171.00,287.00 175.00,296.00 179.00,287.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="345.00" y="210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">recompute：释放 KV + GDN，回 waiting 队首重跑前缀</text>
+<text x="345.00" y="235.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">swap 容量不足且 overflow=recompute 也走这条</text>
+<polyline points="905.00,378.00 905.00,520.00 632.00,575.00" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="640.03,569.30 632.00,575.00 641.61,577.14" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="915.00" y="405.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">传输失败（已确认停止）</text>
+<text x="915.00" y="425.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">回收该 generation 后抛错</text>
+<text x="80.00" y="594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">准入门禁</text>
+<text x="80.00" y="617.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">swapped / restoring 非空时</text>
+<text x="80.00" y="635.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">不接纳新请求，避免抢走</text>
+<text x="80.00" y="653.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">刚释放的 KV / GDN 容量</text>
+<text x="1215.00" y="647.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">abort 在途：只标记 (seq, generation)，落地后回收</text>
+<text x="1215.00" y="667.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">无法确认 stream 停止：quarantine，schedule fail-stop</text>
+<polyline points="48.00,716.00 1592.00,716.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<text x="48.00" y="751.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">B  /  RESOURCE OWNERSHIP · 源资源在 D2H 完成前不交还，目标资源在 H2D 完成前不发布</text>
+<text x="430.00" y="790.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">RUNNING</text>
+<text x="730.00" y="790.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">D2H IN FLIGHT</text>
+<text x="1030.00" y="790.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">SWAPPED</text>
+<text x="1330.00" y="790.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">H2D IN FLIGHT</text>
+<polyline points="590.00,800.00 590.00,990.00" fill="none" stroke="#b9c4d1" stroke-width="1" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="890.00,800.00 890.00,990.00" fill="none" stroke="#b9c4d1" stroke-width="1" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="1190.00,800.00 1190.00,990.00" fill="none" stroke="#b9c4d1" stroke-width="1" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<text x="64.00" y="846.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">GPU source</text>
+<text x="64.00" y="906.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">Host checkpoint</text>
+<text x="64.00" y="966.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">GPU target</text>
+<rect x="290.00" y="818.00" width="600.00" height="30.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="590.00" y="837.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">保留 KV block 引用 + GDN active slot</text>
+<text x="900.00" y="835.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">释放点</text>
+<rect x="590.00" y="878.00" width="1000.00" height="30.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="1090.00" y="897.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="middle">lease + host pages 持续有效（index / KV chunks / GDN byte stream）</text>
+<rect x="1190.00" y="938.00" width="400.00" height="30.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="1390.00" y="957.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">预留 miss 页 + reserve_slot</text>
+<text x="1200.00" y="989.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">complete_restore 后才归还 lease</text>
+<rect x="48.00" y="1020.00" width="1544.00" height="280.00" rx="10" fill="#fcf3e6" stroke="#d6e0e9" stroke-width="1"/>
+<text x="66.00" y="1051.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">C  /  HOST PAGE ARENA · 一块 pinned uint8 arena，KV 与 GDN 共用同一种页</text>
+<rect x="80.00" y="1070.00" width="220.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="190.00" y="1100.64" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">index_host</text>
+<text x="190.00" y="1122.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[max_ckpt, max_blocks] int64</text>
+<rect x="340.00" y="1070.00" width="59.04" height="70.00" fill="#eaf6f3" stroke="#287e78" stroke-width="1.2"/>
+<rect x="399.04" y="1070.00" width="22.96" height="70.00" fill="#fcf3e6" stroke="#b77836" stroke-width="1.2"/>
+<text x="369.52" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">KV 0</text>
+<rect x="428.00" y="1070.00" width="59.04" height="70.00" fill="#eaf6f3" stroke="#287e78" stroke-width="1.2"/>
+<rect x="487.04" y="1070.00" width="22.96" height="70.00" fill="#fcf3e6" stroke="#b77836" stroke-width="1.2"/>
+<text x="457.52" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">KV 1</text>
+<rect x="516.00" y="1070.00" width="59.04" height="70.00" fill="#eaf6f3" stroke="#287e78" stroke-width="1.2"/>
+<rect x="575.04" y="1070.00" width="22.96" height="70.00" fill="#fcf3e6" stroke="#b77836" stroke-width="1.2"/>
+<text x="545.52" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">KV 2</text>
+<rect x="604.00" y="1070.00" width="82.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
+<text x="645.00" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN</text>
+<rect x="692.00" y="1070.00" width="82.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
+<text x="733.00" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN</text>
+<rect x="780.00" y="1070.00" width="82.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
+<text x="821.00" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN</text>
+<rect x="868.00" y="1070.00" width="82.00" height="70.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
+<text x="909.00" y="1107.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN…</text>
+<rect x="956.00" y="1070.00" width="82.00" height="70.00" fill="#f1f4f7" stroke="#728192" stroke-width="1" stroke-dasharray="6 5"/>
+<rect x="1044.00" y="1070.00" width="82.00" height="70.00" fill="#f1f4f7" stroke="#728192" stroke-width="1" stroke-dasharray="6 5"/>
+<rect x="1132.00" y="1070.00" width="82.00" height="70.00" fill="#f1f4f7" stroke="#728192" stroke-width="1" stroke-dasharray="6 5"/>
+<rect x="1220.00" y="1070.00" width="82.00" height="70.00" fill="#f1f4f7" stroke="#728192" stroke-width="1" stroke-dasharray="6 5"/>
+<rect x="1308.00" y="1070.00" width="82.00" height="70.00" fill="#f1f4f7" stroke="#728192" stroke-width="1" stroke-dasharray="6 5"/>
+<rect x="1396.00" y="1070.00" width="82.00" height="70.00" fill="#f1f4f7" stroke="#728192" stroke-width="1" stroke-dasharray="6 5"/>
+<rect x="1484.00" y="1070.00" width="82.00" height="70.00" fill="#f1f4f7" stroke="#728192" stroke-width="1" stroke-dasharray="6 5"/>
+<polyline points="340.00,1143.00 340.00,1150.00 598.00,1150.00 598.00,1143.00" fill="none" stroke="#287e78" stroke-width="1.1" stroke-linejoin="round"/>
+<text x="469.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">⌈num_blocks / chunk_blocks⌉ 个 KV 页</text>
+<polyline points="604.00,1143.00 604.00,1150.00 950.00,1150.00 950.00,1143.00" fill="none" stroke="#8062aa" stroke-width="1.1" stroke-linejoin="round"/>
+<text x="777.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN [conv | recurrent] 字节流跨页</text>
+<polyline points="956.00,1143.00 956.00,1150.00 1566.00,1150.00 1566.00,1143.00" fill="none" stroke="#728192" stroke-width="1.1" stroke-linejoin="round"/>
+<text x="1261.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">free pages · 其它 checkpoint</text>
+<text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">每页 = chunk_blocks ×（KV payload + scale）/ block；chunk_blocks = min(hybrid_swap_chunk_bytes ÷ block_bytes, max_blocks)。</text>
+<text x="80.00" y="1234.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">一个 checkpoint = 1 个 lease + KV 页 + ⌈gdn_bytes / page_bytes⌉ 个 GDN 页；预算必须至少容纳一份满长度 checkpoint，否则启动即报错。</text>
+<text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB，chunk 16 MiB，max_checkpoints=1，overflow=recompute；scale 页偏移按 FP32 对齐校验。</text>
+<rect x="48.00" y="1330.00" width="1544.00" height="220.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
+<text x="66.00" y="1361.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">D  /  COPY STREAM DATA PATH · 一个 completion event 同时覆盖 KV 与 GDN</text>
+<text x="70.00" y="1411.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">swap out</text>
+<rect x="190.00" y="1384.00" width="130.00" height="44.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="255.00" y="1410.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="middle">compute_done</text>
+<rect x="346.00" y="1384.00" width="220.00" height="44.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="456.00" y="1410.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">index_select 块 → staging</text>
+<polyline points="324.00,1406.00 342.00,1406.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="333.00,1410.00 342.00,1406.00 333.00,1402.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="592.00" y="1384.00" width="150.00" height="44.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="667.00" y="1410.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">D2H → KV 页</text>
+<polyline points="570.00,1406.00 588.00,1406.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="579.00,1410.00 588.00,1406.00 579.00,1402.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="768.00" y="1384.00" width="180.00" height="44.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="858.00" y="1410.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN slot → staging</text>
+<polyline points="746.00,1406.00 764.00,1406.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="755.00,1410.00 764.00,1406.00 755.00,1402.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="974.00" y="1384.00" width="170.00" height="44.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="1059.00" y="1410.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">字节段 → GDN 页</text>
+<polyline points="952.00,1406.00 970.00,1406.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="961.00,1410.00 970.00,1406.00 961.00,1402.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1170.00" y="1384.00" width="130.00" height="44.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1235.00" y="1410.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="middle">record event</text>
+<polyline points="1148.00,1406.00 1166.00,1406.00" fill="none" stroke="#4566a9" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="1157.00,1410.00 1166.00,1406.00 1157.00,1402.00" fill="none" stroke="#4566a9" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="70.00" y="1493.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">restore</text>
+<rect x="190.00" y="1466.00" width="130.00" height="44.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="255.00" y="1492.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="middle">compute_done</text>
+<rect x="346.00" y="1466.00" width="250.00" height="44.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="471.00" y="1492.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">H2D 连续 miss 区间 → staging 前部</text>
+<polyline points="324.00,1488.00 342.00,1488.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="333.00,1492.00 342.00,1488.00 333.00,1484.00" fill="none" stroke="#b77836" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="622.00" y="1466.00" width="240.00" height="44.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="742.00" y="1492.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">index_copy_ miss 块（uint8 视图）</text>
+<polyline points="600.00,1488.00 618.00,1488.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="609.00,1492.00 618.00,1488.00 609.00,1484.00" fill="none" stroke="#287e78" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="888.00" y="1466.00" width="160.00" height="44.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="968.00" y="1492.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN 页 → 目标 slot</text>
+<polyline points="866.00,1488.00 884.00,1488.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="875.00,1492.00 884.00,1488.00 875.00,1484.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1074.00" y="1466.00" width="120.00" height="44.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1134.00" y="1492.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="middle">record event</text>
+<polyline points="1052.00,1488.00 1070.00,1488.00" fill="none" stroke="#4566a9" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="1061.00,1492.00 1070.00,1488.00 1061.00,1484.00" fill="none" stroke="#4566a9" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1220.00" y="1466.00" width="160.00" height="44.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="1300.00" y="1492.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">compute wait_event</text>
+<polyline points="1198.00,1488.00 1216.00,1488.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round"/>
+<polyline points="1207.00,1492.00 1216.00,1488.00 1207.00,1484.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1190.00" y="1446.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">FP8 payload 按 raw bytes scatter，避开 dtype 限制；全命中 chunk 跳过</text>
+<polyline points="48.00,1564.00 1592.00,1564.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="1585.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
+<text x="67.00" y="1594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / control</text>
+<rect x="288.00" y="1585.00" width="11.00" height="11.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="307.00" y="1594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">compute / GDN</text>
+<rect x="528.00" y="1585.00" width="11.00" height="11.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
+<text x="547.00" y="1594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">KV / resident</text>
+<rect x="768.00" y="1585.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="787.00" y="1594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">transfer / host</text>
+<rect x="1008.00" y="1585.00" width="11.00" height="11.00" fill="#b65869" stroke="#b65869" stroke-width="1"/>
+<text x="1027.00" y="1594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">failure</text>
+<text x="48.00" y="1621.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SOURCE engine/scheduler.py · engine/hybrid/swap.py · engine/kv/block_manager.py | 部分命中 chunk 只搬连续 miss 区间，命中块的 host 字节不再 H2D</text>
 </svg>

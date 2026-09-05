@@ -514,6 +514,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         per-token scale 需要跨全部 value heads 归约，继续由现有 INT8/FP8 producer 负责；
         这里不能再调用 ``self.norm.forward_quantized``，否则会重复执行 norm 与 gate。
+        ``gdn_quant_fused`` 两个分支调用同一组 per-token 量化与 W8A8 GEMM，只是量化调用位置
+        不同；能力上报据此把这一段记为 ``gdn_decode_norm_in_core``，而非 producer 融合。
         """
         flattened = output.flatten(1)
         if self.gdn_quant_fused:
@@ -763,7 +765,15 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.lm_head(hidden_states)
 
     def producer_fusion_capability(self) -> dict[str, bool]:
-        """返回实际启用的 producer fusion。"""
+        """返回实际启用的 producer fusion。
+
+        GDN 输出侧按 decode core backend 分成两段口径：
+        `gdn_norm_out_proj` 只描述 standalone Gated RMSNorm→A8 producer，它覆盖 prefill，
+        以及 core=fla 时的 decode；`gdn_decode_norm_in_core` 为真时，decode 的 Gated RMSNorm
+        已在 CUDA core epilogue 内完成，其后的 per-token 量化与 producer 开关无关——开与关都是
+        「独立量化 + 同一 W8A8 GEMM」，不能把 decode 期差异归因到 `gdn_norm_out_proj`。
+        该键由各层 ``decode_core_backend`` 推出，描述接线配置，不证明 GatedNorm 变体 kernel 已执行。
+        """
         layers = list(self.model.layers)
         gdn = [layer.linear_attn for layer in layers if layer.layer_type == "linear_attention"]
         attention = [layer.self_attn for layer in layers if layer.layer_type == "full_attention"]
@@ -771,6 +781,9 @@ class Qwen3_5ForCausalLM(nn.Module):
 
         return {
             "gdn_norm_out_proj": (all(module.gdn_quant_fused for module in gdn) if gdn else False),
+            "gdn_decode_norm_in_core": (
+                all(module.decode_core_backend == "cuda" for module in gdn) if gdn else False
+            ),
             "rmsnorm_qkv": (all(layer.input_norm_fused for layer in layers) if layers else False),
             "rmsnorm_gate_up": post_fused,
             "silu_mul_down": post_fused,

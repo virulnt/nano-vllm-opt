@@ -35,6 +35,8 @@ class HybridStateIndexStats:
     # KV 已命中但缺少 GDN 检查点的块数。
     clamped_blocks: int = 0
     duplicates_dropped: int = 0
+    # reserve 时已发布或正在保存同一内容，未占用槽位。
+    duplicate_reserves_skipped: int = 0
     evictions: int = 0
     reserve_failures: int = 0
     aborted: int = 0
@@ -129,9 +131,22 @@ class HybridStateIndex:
             self._pins[slot] = remaining
 
     def reserve(self, hash_hint: int = -1) -> int:
-        """预留 pending 槽位；ARC 必须提供 reserve 前的内容哈希 hint。"""
+        """预留 pending 槽位；ARC 必须提供 reserve 前的内容哈希 hint。
+
+        hint 已发布或已有 pending save 时返回 -1：池满时先淘汰再在 publish 丢弃重复副本，
+        会白丢一份无关检查点。publish 的去重仍保留，覆盖无 hint 的 LRU 预留。
+        """
         if self.policy == "arc" and hash_hint == -1:
             raise ValueError("ARC reserve 必须提供 canonical hash preview")
+
+        if hash_hint != -1:
+            existing = self._hash_to_slot.get(hash_hint, -1)
+            if existing != -1 or hash_hint in self._pending_slots.values():
+                if existing != -1:
+                    # 与 publish 去重一致：重算出已有内容视为一次访问。
+                    self._replacement.on_hit(hash_hint, existing)
+                self.stats.duplicate_reserves_skipped += 1
+                return -1
 
         if self._free:
             slot = self._free.popleft()

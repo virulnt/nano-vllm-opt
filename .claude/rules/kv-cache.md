@@ -37,7 +37,7 @@ paths:
   默认开启 graph，非精确 bucket 仍必须 eager。
 - `hybrid_swap` 与 prefix cache 正交：换出对共享块只减本请求引用并保留 hash；换回按链式
   hash 复用仍驻留且 `token_ids` 一致的块（`plan_swap_restore`）。全命中 chunk 跳过 H2D；部分
-  命中 chunk 仍整段搬到 staging、只将 miss scatter 回 KV，落地后以冻结的链式 hash 重新注册
+  命中 chunk 只把连续 miss 区间搬到 staging 前部再 scatter 回 KV，落地后以冻结的链式 hash 重新注册
   （已有 canonical 则合并）；GDN state 一律从 swap 快照精确恢复，
   不走 prefix 检查点。`swapping_out` / `restoring` 队列计入 GDN active slot 持有者。
 - 新鲜 prefill 使用原精度 KV；8-bit 回读只覆盖 decode、prefix hit 和 chunked prefill。

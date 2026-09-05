@@ -23,14 +23,18 @@ namespace {
 
 constexpr int kMaxThreads = 256;
 constexpr int kVec = 8;  // 16-byte input vector access 的 16-bit 元素数。
+// vectorized 路径每线程缓存前 kCachedVec 个 uint4（最多 64 B），第二遍直接复用。K=4096、256 线程
+// 时每线程只有 2 个向量，整行都不回读；更宽的行超出部分仍按原遍历回读 global。
+constexpr int kCachedVec = 4;
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 reinterpret_cast 会错位");
 
 // per-token quant 的 execution skeleton。
 // 它替代两份只在 payload conversion 上不同的 kernel；一个 block 处理一行，vectorized
-// 变体仍使用 uint4/uint2 的既有布局，scalar 变体处理 tail 或未对齐行。所有线程都到达
-// block reduction，尾部由 grid-stride 条件屏蔽，数值 policy 不得改变此映射或同步边界。
+// 变体仍使用 uint4/uint2 的既有布局，并把前 kCachedVec 轮输入留在寄存器里供第二遍复用；
+// scalar 变体处理 tail 或未对齐行。所有线程都到达 block reduction，尾部由 grid-stride
+// 条件屏蔽，数值 policy 不得改变此映射或同步边界。
 template <typename scalar_t, bool Vectorized, typename QuantPolicy>
 __global__ void per_token_quant_kernel(const scalar_t *__restrict__ x,
                                        typename QuantPolicy::payload_t *__restrict__ q, float *__restrict__ scale,
@@ -42,17 +46,31 @@ __global__ void per_token_quant_kernel(const scalar_t *__restrict__ x,
     typename QuantPolicy::payload_t *q_row = q + row * stride_q;
 
     // 阶段 1: 按原 vectorized/scalar 遍历求整行 absmax；fmaxf 跳过 NaN、传播 Inf。
+    // 缓存与回读只改变数据来源，每个元素参与 absmax 与量化的值不变；fmaxf 与顺序无关。
     float absmax = 0.0f;
+    [[maybe_unused]] uint4 cached[kCachedVec];
     if constexpr (Vectorized) {
         const int num_vec = k / kVec;
         const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
-        for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
-            const uint4 packed = x_vec[i];
+        auto accumulate = [&](const uint4 &packed) {
             const scalar_t *values = reinterpret_cast<const scalar_t *>(&packed);
 #pragma unroll
             for (int j = 0; j < kVec; ++j) {
                 absmax = fmaxf(absmax, fabsf(static_cast<float>(values[j])));
             }
+        };
+        // cached 只用编译期下标访问，便于编译器分配到寄存器；不排除 spill，以 ptxas -v 的
+        // local memory 报告为准。
+#pragma unroll
+        for (int c = 0; c < kCachedVec; ++c) {
+            const int i = threadIdx.x + c * blockDim.x;
+            if (i < num_vec) {
+                cached[c] = x_vec[i];
+                accumulate(cached[c]);
+            }
+        }
+        for (int i = threadIdx.x + kCachedVec * blockDim.x; i < num_vec; i += blockDim.x) {
+            accumulate(x_vec[i]);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
@@ -67,14 +85,13 @@ __global__ void per_token_quant_kernel(const scalar_t *__restrict__ x,
         scale[row] = row_scale;
     }
 
-    // 阶段 3: 原有 second pass 保持乘 reciprocal；subnormal overflow 时 policy 内部退回除法。
+    // 阶段 3: second pass 保持乘 reciprocal；subnormal overflow 时 policy 内部退回除法。
     const float inv_scale = 1.0f / row_scale;
     if constexpr (Vectorized) {
         const int num_vec = k / kVec;
         const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_row);
         uint2 *q_vec = reinterpret_cast<uint2 *>(q_row);
-        for (int i = threadIdx.x; i < num_vec; i += blockDim.x) {
-            const uint4 packed = x_vec[i];
+        auto store = [&](int i, const uint4 &packed) {
             const scalar_t *values = reinterpret_cast<const scalar_t *>(&packed);
             __align__(8) typename QuantPolicy::payload_t out[kVec];
 #pragma unroll
@@ -82,6 +99,16 @@ __global__ void per_token_quant_kernel(const scalar_t *__restrict__ x,
                 out[j] = QuantPolicy::quantize(static_cast<float>(values[j]), row_scale, inv_scale);
             }
             q_vec[i] = *reinterpret_cast<const uint2 *>(out);
+        };
+#pragma unroll
+        for (int c = 0; c < kCachedVec; ++c) {
+            const int i = threadIdx.x + c * blockDim.x;
+            if (i < num_vec) {
+                store(i, cached[c]);
+            }
+        }
+        for (int i = threadIdx.x + kCachedVec * blockDim.x; i < num_vec; i += blockDim.x) {
+            store(i, x_vec[i]);
         }
     } else {
         for (int i = threadIdx.x; i < k; i += blockDim.x) {
