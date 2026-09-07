@@ -23,6 +23,10 @@ paths:
 - 参数、局部张量 / 指针在定义附近标注布局。常用记号为 `[M, K]`、`[N, K]`、
   `[num_blocks, block_size, kv_heads, head_dim]`；若需要连续或对齐，写出 stride、字节数和
   对齐条件，而不是只写“contiguous”。
+- warp/block 归约与 activation 量化数值契约放在 `operators/common/cuda/`（`block_reduce.cuh`、
+  `activation_quant_policy.cuh`），各族不复制同类 helper。KV 量化的舍入、最小 scale 与
+  非有限值口径是独立契约（`KVInt8Policy` / `KVFp8Policy`），不得改用 activation policy。
+  INT8/FP8 共用 kernel 模板时差异只落在 Policy 类型上，互不作为对方的 fallback。
 - 公共入口先检查 device、dtype、rank、shape、stride、同卡关系和合法配置；不支持的格式或
   backend 显式 `TORCH_CHECK` / 报错，不能悄悄换到 PyTorch 或另一个 kernel。
 

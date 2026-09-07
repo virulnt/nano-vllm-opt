@@ -36,6 +36,7 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda_impl(const at::Tensor &x, const a
     TORCH_CHECK(x.stride(-1) == 1, "x must have a contiguous last dimension");
 
     const int k = static_cast<int>(x.size(-1));
+    TORCH_CHECK(weight.device() == x.device(), "weight must be on the same device as x");
     TORCH_CHECK(weight.sizes() == at::IntArrayRef({k}), "weight must have shape [K]");
     TORCH_CHECK(weight.scalar_type() == x.scalar_type(), "weight dtype must match x");
     TORCH_CHECK(weight.is_contiguous(), "weight must be contiguous");
@@ -46,6 +47,7 @@ std::vector<at::Tensor> rmsnorm_quantized_cuda_impl(const at::Tensor &x, const a
     const bool has_residual = residual.has_value();
     if (has_residual) {
         const auto &res = residual.value();
+        TORCH_CHECK(res.device() == x.device(), "residual must be on the same device as x");
         TORCH_CHECK(res.sizes() == x.sizes(), "residual must have the same shape as x");
         TORCH_CHECK(res.scalar_type() == x.scalar_type(), "residual dtype must match x");
         TORCH_CHECK(res.stride(-1) == 1, "residual must have a contiguous last dimension");

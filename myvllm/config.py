@@ -55,7 +55,7 @@ class Config:
 
     # Hybrid prefix：GPU / Host GDN checkpoints。
     hybrid_state_cache_slots: int = 8
-    hybrid_state_cache_interval: int = 4096
+    hybrid_state_cache_interval: int = 512
     hybrid_state_gpu_eviction_policy: str = "arc"
     hybrid_state_host_bytes: int | None = None
     hybrid_state_host_staging_slots: int = 2

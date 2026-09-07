@@ -1,3 +1,5 @@
+from itertools import accumulate
+
 import torch
 
 from myvllm.config import Config
@@ -356,18 +358,54 @@ class ModelRunner:
             self._record_decode_execution("graph")
             return self.model.compute_logits(outputs)
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    @torch.inference_mode()
+    def _run_prefill_backbone(self, input_ids: torch.Tensor, positions: torch.Tensor) -> None:
+        self.model(input_ids, positions)
+
+    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int | None]:
+        """执行一步并返回逐序列 token；未完成 prefill 的序列本步不产出 token，对应位置为 None。"""
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures, filters = self.prepare_sample(seqs)
+        sample_rows = list(range(len(seqs)))
+        if is_prefill:
+            # 与 Scheduler.postprocess 同一判据。中间 chunk 的末位 logits 没有消费者，而 lm_head
+            # 是整张词表的 GEMV（4070 SUPER 上 M=1 约 2.7 ms），按 checkpoint interval 切段时每段都要付一次。
+            sample_rows = [
+                row
+                for row, seq in enumerate(seqs)
+                if seq.num_cached_tokens + seq.num_scheduled_tokens >= seq.num_tokens
+            ]
+            if not sample_rows:
+                self._run_prefill_backbone(input_ids, positions)
+                self._save_hybrid_checkpoints(seqs)
+                # 原先由采样结果的 tolist() 提供每步一次的同步；这里显式保留，不改变
+                # 「上一步完成后才准备下一步」的执行模型。
+                torch.cuda.current_stream().synchronize()
+                reset_context()
+                return [None] * len(seqs)
+            if len(sample_rows) < len(seqs):
+                query_ends = list(accumulate(seq.num_scheduled_tokens for seq in seqs))
+                get_context().logits_indices = _to_device([query_ends[row] - 1 for row in sample_rows], torch.int64)
+
+        sampled_seqs = [seqs[row] for row in sample_rows]
         logits = self.run_model(input_ids, positions, is_prefill)
         self._save_hybrid_checkpoints(seqs)
-        logits = self.apply_presence_penalty(logits, seqs)
-        token_ids = (
-            self.sampler(logits, temperatures).tolist()
-            if filters is None
-            else self.sampler(logits, temperatures, *filters).tolist()
-        )
+        logits = self.apply_presence_penalty(logits, sampled_seqs)
+        if all(seq.temperature == 0 for seq in sampled_seqs):
+            # 与 Sampler 中 temperature==0 分支取值相同，省掉整词表 softmax 与随机采样。
+            sampled = logits.argmax(dim=-1).tolist()
+        else:
+            temperatures, filters = self.prepare_sample(sampled_seqs)
+            sampled = (
+                self.sampler(logits, temperatures).tolist()
+                if filters is None
+                else self.sampler(logits, temperatures, *filters).tolist()
+            )
         reset_context()
+        if len(sample_rows) == len(seqs):
+            return sampled
+        token_ids: list[int | None] = [None] * len(seqs)
+        for row, token_id in zip(sample_rows, sampled):
+            token_ids[row] = token_id
         return token_ids
 
     @torch.inference_mode()
