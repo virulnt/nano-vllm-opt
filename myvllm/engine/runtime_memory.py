@@ -15,6 +15,7 @@ from myvllm.engine.hybrid.state import (
     bind_hybrid_checkpoints_to_modules,
     bind_hybrid_state_to_modules,
     host_checkpoint_capacity,
+    hybrid_checkpoint_bytes,
     hybrid_state_bytes,
 )
 from myvllm.engine.hybrid.swap import HybridSwapManager, chunk_blocks_for_budget, kv_block_transfer_bytes
@@ -74,20 +75,25 @@ def plan_runtime_memory(
     必须在推导 KV block 数之前扣除；等 KV 池吃满预算后才在首次 capture 分配会 OOM。
     """
     hf_config = config.hf_config
-    # 检查点池与 active pool 同 geometry，两者都是前向必须常驻的显存。
+    # 检查点池与 staging 按检查点格式计字节，active pool 恒为 FP32 活动态；三者都是前向必须常驻的显存。
     checkpoint_slots = (
         config.hybrid_state_cache_slots if is_hybrid_model(hf_config) and config.enable_prefix_cache else 0
     )
     # CPU 检查点层的 staging 也在前向期间常驻，不能留到 KV 池分配之后。
     host_capacity = (
-        host_checkpoint_capacity(hf_config, config.hybrid_state_host_bytes, world_size)
+        host_checkpoint_capacity(
+            hf_config, config.hybrid_state_host_bytes, world_size, config.hybrid_state_checkpoint_dtype
+        )
         if is_hybrid_model(hf_config)
         else 0
     )
     staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
     active_slots = config.max_num_seqs if is_hybrid_model(hf_config) else 0
     resident = (
-        hybrid_state_bytes(hf_config, active_slots + checkpoint_slots + staging_slots, world_size)
+        hybrid_state_bytes(hf_config, active_slots, world_size)
+        + hybrid_checkpoint_bytes(
+            hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype, world_size
+        )
         if active_slots
         else 0
     )
@@ -158,7 +164,9 @@ def allocate_hybrid_state_resources(
     state_pool = HybridStatePool(config.hf_config, plan.gdn_active_slots, device, world_size)
     bind_hybrid_state_to_modules(model, state_pool)
     checkpoints = (
-        HybridStateCheckpointPool(config.hf_config, plan.gdn_checkpoint_slots, device, world_size)
+        HybridStateCheckpointPool(
+            config.hf_config, plan.gdn_checkpoint_slots, device, world_size, config.hybrid_state_checkpoint_dtype
+        )
         if plan.gdn_checkpoint_slots
         else None
     )
@@ -172,6 +180,7 @@ def allocate_hybrid_state_resources(
             plan.gdn_staging_slots,
             world_size,
             checkpoints,
+            config.hybrid_state_checkpoint_dtype,
         )
         if plan.prefix_host_capacity
         else None
@@ -248,5 +257,13 @@ def allocate_runtime_resources(
             plan.swap_chunk_blocks,
             config.hybrid_swap_host_bytes,
         )
+        # preflight 按纯几何推导 auto 份数；这里核对它用的页大小与 GDN 字节就是实际分配的，
+        # 否则「lease 不先于页耗尽」的推导前提不成立。
+        expected = (plan.swap_chunk_blocks * plan.kv_transfer_block_bytes, hybrid_state_bytes(config.hf_config, 1, world_size))
+        if (swap.host_page_bytes, swap.gdn_checkpoint_bytes) != expected:
+            raise RuntimeError(
+                "hybrid swap host 页几何与 preflight 推导不一致："
+                f"(page, gdn) plan={expected}，allocated={(swap.host_page_bytes, swap.gdn_checkpoint_bytes)}"
+            )
         print("HYBRID_SWAP_HOST_POOL " + json.dumps(swap.host_pool_stats(), sort_keys=True), flush=True)
     return RuntimeResources(payload, scale_cache, score_sum, state_pool, checkpoints, offload, swap)

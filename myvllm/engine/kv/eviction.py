@@ -29,7 +29,13 @@ class EvictionStats:
     swap_restore_ready_ms: float = 0.0
     swap_event_wait_ms: float = 0.0
     swap_overflow_recompute: int = 0
+    swap_overflow_lease: int = 0
+    swap_overflow_pages: int = 0
     swap_release_waits: int = 0
+    # 抢占水位：低水位提前发起的换出、因高水位推迟的准入/换回、同一请求被再次抢占的次数。
+    proactive_swap_preemptions: int = 0
+    headroom_deferrals: int = 0
+    repeat_preemptions: int = 0
     swapped_requests_peak: int = 0
     swap_restore_reused_blocks: int = 0
     swap_restore_h2d_blocks: int = 0

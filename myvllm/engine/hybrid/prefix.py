@@ -767,9 +767,18 @@ class GDNCheckpointManager:
         ``(p - s) % 64 == 0``（FLA 以本次调用的起点 ``s`` 重新分块，块起点才有状态），且
         ``s < p < 步末``。每个候选向下取最近的合法点；取不到时本步截断到该候选，走步末保存，
         更深的候选留给下一步。候选按位置升序处理，截断后的候选自然不再考虑。
+
+        非收尾步先把本步 token 数向下取整到 64 的倍数（阶段 5）：decode 行挤占预算后步长不再
+        是 64 的倍数，会让下一步起点偏离导出网格（块 16 时起点模 64 须为 16 的倍数才有合法点），
+        取整保持起点对齐，候选因此几乎总能导出而不再截断。收尾步不取整；取整后不足一个分块时
+        保留原步长，按原有候选逻辑处理。
         """
         seq.gdn.exports = []
         start = seq.num_cached_tokens
+        if start + num_tokens < seq.num_tokens:
+            rounded = num_tokens // GDN_CHUNK_SIZE * GDN_CHUNK_SIZE
+            if rounded >= GDN_CHUNK_SIZE:
+                num_tokens = rounded
         end = start + num_tokens
         interval = self.gpu.interval
         candidates = {self.prompt_tail(seq), seq.gdn.kv_frontier_tokens}

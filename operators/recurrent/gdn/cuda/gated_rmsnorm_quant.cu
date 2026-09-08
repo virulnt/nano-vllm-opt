@@ -244,6 +244,10 @@ at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, c
                                                   double recurrence_eps, double norm_eps);
 std::map<std::string, int64_t> gdn_decode_core_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_kernel_attributes();
+// 定义在 checkpoint_quant.cu。
+void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, const at::Tensor &scale, double qmax,
+                                    double scale_min);
+void checkpoint_dequantize_state_cuda(const at::Tensor &q, const at::Tensor &scale, const at::Tensor &dst);
 }  // namespace nano_gdn
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -266,4 +270,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"), py::arg("norm_eps"));
     m.def("gdn_decode_core_kernel_attributes", &nano_gdn::gdn_decode_core_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_kernel_attributes", &nano_gdn::gdn_decode_core_gated_norm_kernel_attributes);
+    m.def("checkpoint_quantize_state", &nano_gdn::checkpoint_quantize_state_cuda, py::arg("src"), py::arg("q"),
+          py::arg("scale"), py::arg("qmax"), py::arg("scale_min"));
+    m.def("checkpoint_dequantize_state", &nano_gdn::checkpoint_dequantize_state_cuda, py::arg("q"),
+          py::arg("scale"), py::arg("dst"));
 }

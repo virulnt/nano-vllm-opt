@@ -64,11 +64,22 @@ class Config:
     # 预填充中途检查点的取得方式。"step_end"：调度步停在检查点位置、取前向末态；
     # "in_kernel"：GDN 分块算子在块起点旁路写出 FP32 状态，合法点不再截断调度步（V4R 阶段 3）。
     hybrid_state_materialization: str = "step_end"
+    # GPU 检查点池与 host 层共用的递归状态格式。"int8"：每（层，头，v）一个 FP32 缩放因子，
+    # 每份约 13.9 MiB（FP32 为 49.5 MiB），8 槽 FP32 的显存约可放 28 槽 INT8；卷积状态与活动池不变。
+    # INT8 下前缀命中与不命中的输出可以不同；需要逐 token 一致时显式设 "fp32"。
+    # in_kernel 导出点由分块 kernel 旁路就地量化，与步末保存同一格式。
+    # None（auto）：Qwen3.5 且开启前缀缓存时解析为 "int8"，否则为 "fp32"。
+    hybrid_state_checkpoint_dtype: str | None = None
 
     # Preemption recovery / hybrid swap。
     preemption_recovery: str = "auto"
-    hybrid_swap_max_checkpoints: int = 1
+    # 同时持有的换出 checkpoint 份数上限。None（auto）：按 host 页池几何推导，使容量只由
+    # hybrid_swap_host_bytes 决定、lease 不会先于页耗尽；显式整数供对照与回归。
+    hybrid_swap_max_checkpoints: int | None = None
     hybrid_swap_overflow: str = "recompute"
+    # 抢占水位（两种恢复方式都生效）：准入与换回要给每个活动请求留出再长一块的余量（高水位），
+    # hybrid_swap 下按下一步的确定需求提前一步换出（低水位）。False 时与旧行为逐位一致，供对照。
+    preemption_watermark: bool = True
     hybrid_swap_chunk_bytes: int = 16 * 2**20
     hybrid_swap_host_bytes: int | None = None
 

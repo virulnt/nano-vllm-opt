@@ -498,6 +498,7 @@ def _table2_resolved_config(payload: dict, cell: dict) -> dict:
         "w8a8_fp8_producer_backend": cell.get("w8a8_fp8_producer_backend"),
         "w8a8_fp8_gemm_backend": cell.get("w8a8_fp8_gemm_backend"),
         "preemption_recovery": cell["preemption_recovery"],
+        "preemption_watermark": cell["preemption_watermark"],
         "enable_prefix_cache": cell["enable_prefix_cache"],
         **{key: cell[key] for key in cell
            if key.startswith("hybrid_state_") and key != "hybrid_state_allocation"},

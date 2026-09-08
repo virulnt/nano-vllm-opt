@@ -104,7 +104,7 @@ RESOLVED_CONFIG_FIELDS = (
     "w8a8_producer_fusion",
     "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "enforce_eager",
     "enable_prefix_cache", "max_model_len", "max_num_batched_tokens", "max_num_seqs",
-    "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery",
+    "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
 )
 
 _FUSION_FIELDS = frozenset({

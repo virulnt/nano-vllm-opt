@@ -239,6 +239,8 @@ RUNNING
 
 传输使用 pinned host memory、staging buffer 和 CUDA event，将 DMA 生命周期与 active state slot 生命周期分离。
 
+调度侧两条规则（`preemption_watermark`，默认开启）：decode 每写满一块才需要新块，块需求可以精确计算，因此换出按下一步的确定需求提前一步发起，块归还时正好赶上使用；准入与换回为每个活动请求预留再长一块的余量，使被换回的请求在再次成为受害者前至少前进一块。准入余量对 recompute 路径同样生效。host checkpoint 份数默认由 host 页池几何推导，容量只受 `hybrid_swap_host_bytes` 约束。这两条目前只有调度器级仿真测试，尚无 GPU 端性能测量；下表数据在它们引入之前冻结。
+
 测试使用两个 8192 input / 32 output token 请求，并在 prefill 与 decode 阶段分别注入一次固定抢占。三种配置保持相同 KV capacity，避免显存容量差异干扰结果。
 
 ### Preemption Recovery 结果

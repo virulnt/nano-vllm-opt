@@ -15,6 +15,7 @@ from myvllm.engine.kv.quant import (
     normalize_kvcache_dtype,
 )
 from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
+from operators.recurrent.gdn.checkpoint_contracts import CHECKPOINT_DTYPES
 
 if TYPE_CHECKING:
     from myvllm.config import Config
@@ -133,12 +134,13 @@ _QUANT_SCOPED_BACKEND_FIELDS = {
 }
 
 
-def _auto_hybrid_state_host_error(config: "Config") -> str | None:
+def _auto_gdn_checkpoint_error(config: "Config", feature: str) -> str | None:
+    """CPU 层与 INT8 检查点格式的 auto 解析共用同一组前提：Qwen3.5 且开启前缀缓存。"""
     architectures = getattr(config.hf_config, "architectures", None) or []
     if "Qwen3_5ForCausalLM" not in architectures:
-        return "GDN checkpoint CPU 层只支持 Qwen3.5 text-only"
+        return f"{feature}只支持 Qwen3.5 text-only"
     if not config.enable_prefix_cache:
-        return "GDN checkpoint CPU 层要求 enable_prefix_cache=True"
+        return f"{feature}要求 enable_prefix_cache=True"
     return None
 
 
@@ -253,8 +255,12 @@ def run_preflight(
         "hybrid_swap",
     ):
         raise ValueError("preemption_recovery 必须是 'auto'、'recompute' 或 'hybrid_swap'")
-    if config.hybrid_swap_max_checkpoints < 1:
-        raise ValueError("hybrid_swap_max_checkpoints 必须 >= 1")
+    if config.hybrid_swap_max_checkpoints is not None and (
+        type(config.hybrid_swap_max_checkpoints) is not int or config.hybrid_swap_max_checkpoints < 1
+    ):
+        raise ValueError("hybrid_swap_max_checkpoints 必须为 >= 1 的整数或 None")
+    if type(config.preemption_watermark) is not bool:
+        raise TypeError("preemption_watermark 必须是 bool")
     if config.hybrid_swap_overflow not in ("recompute", "reject"):
         raise ValueError("hybrid_swap_overflow 必须是 'recompute' 或 'reject'")
     if config.hybrid_state_cache_slots < 1:
@@ -281,6 +287,8 @@ def run_preflight(
         raise TypeError("hybrid_state_host_sync_restore 必须是 bool")
     if config.hybrid_state_materialization not in ("step_end", "in_kernel"):
         raise ValueError("hybrid_state_materialization 必须是 'step_end' 或 'in_kernel'")
+    if config.hybrid_state_checkpoint_dtype is not None and config.hybrid_state_checkpoint_dtype not in CHECKPOINT_DTYPES:
+        raise ValueError(f"hybrid_state_checkpoint_dtype 必须是 {CHECKPOINT_DTYPES} 之一或 None")
 
     if config.hybrid_swap_chunk_bytes < 1:
         raise ValueError("hybrid_swap_chunk_bytes 必须 >= 1")
@@ -373,11 +381,20 @@ def run_preflight(
         logger.info("enforce_eager=None 解析为 False")
 
     if config.hybrid_state_host_bytes is None:
-        error = _auto_hybrid_state_host_error(config)
+        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint CPU 层")
         config.hybrid_state_host_bytes = 0 if error else HYBRID_STATE_HOST_BYTES_AUTO
         logger.info(
             "hybrid_state_host_bytes=None 解析为 %d%s",
             config.hybrid_state_host_bytes,
+            f"（{error}）" if error else "",
+        )
+
+    if config.hybrid_state_checkpoint_dtype is None:
+        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint INT8 格式")
+        config.hybrid_state_checkpoint_dtype = "fp32" if error else "int8"
+        logger.info(
+            "hybrid_state_checkpoint_dtype=None 解析为 %r%s",
+            config.hybrid_state_checkpoint_dtype,
             f"（{error}）" if error else "",
         )
 
@@ -432,6 +449,9 @@ def run_preflight(
             # 导出点落在 FLA 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
             if config.max_num_batched_tokens < 64:
                 unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
+        if config.hybrid_state_checkpoint_dtype != "fp32":
+            if not config.enable_prefix_cache:
+                unsupported.append("hybrid_state_checkpoint_dtype='int8' 要求 enable_prefix_cache=True")
 
         if unsupported:
             raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
@@ -442,6 +462,8 @@ def run_preflight(
         raise ValueError("hybrid_state_host_bytes 仅支持 Qwen3.5 text-only")
     elif config.hybrid_state_materialization != "step_end":
         raise ValueError("hybrid_state_materialization='in_kernel' 仅支持 Qwen3.5 text-only")
+    elif config.hybrid_state_checkpoint_dtype != "fp32":
+        raise ValueError("hybrid_state_checkpoint_dtype='int8' 仅支持 Qwen3.5 text-only")
 
     frontend_error = _cuda_gdn_decode_frontend_error(config)
     if config.gdn_decode_frontend_backend == "auto":
@@ -509,3 +531,26 @@ def run_preflight(
         assert config.eagle3_draft_kv_max_tokens >= 1
 
     assert config.tensor_parallel_size == 1, "仅支持 tensor_parallel_size=1（tp=1）"
+
+    if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
+        # 放在 max_model_len 截断之后：index 行宽随它变。几何与 HybridSwapManager 同源，
+        # runtime_memory 构造 manager 后会校验页大小与 GDN 字节一致。
+        from myvllm.engine.hybrid.state import hybrid_state_bytes
+        from myvllm.engine.hybrid.swap import auto_max_checkpoints, kv_block_transfer_bytes
+
+        max_blocks = -(-config.max_model_len // config.kvcache_block_size)
+        transfer_bytes = kv_block_transfer_bytes(config.hf_config, config.kvcache_block_size, config.kvcache_dtype)
+        chunk_blocks = min(config.hybrid_swap_chunk_bytes // transfer_bytes, max_blocks)
+        if chunk_blocks < 1:
+            raise ValueError(
+                f"hybrid_swap_chunk_bytes={config.hybrid_swap_chunk_bytes} 装不下一个 KV block"
+                f"（{transfer_bytes} 字节）；请调高预算或降低 kvcache_block_size"
+            )
+        config.hybrid_swap_max_checkpoints = auto_max_checkpoints(
+            config.hybrid_swap_host_bytes,
+            chunk_blocks * transfer_bytes,
+            hybrid_state_bytes(config.hf_config, 1),
+            max_blocks,
+            chunk_blocks,
+        )
+        logger.info("hybrid_swap_max_checkpoints=None 解析为 %d", config.hybrid_swap_max_checkpoints)

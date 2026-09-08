@@ -129,7 +129,7 @@ class Scheduler:
         host_bytes = config.hybrid_state_host_bytes
         host_index = (
             HostCheckpointIndex(
-                host_checkpoint_capacity(config.hf_config, host_bytes),
+                host_checkpoint_capacity(config.hf_config, host_bytes, dtype=config.hybrid_state_checkpoint_dtype),
                 config.hybrid_state_cache_interval,
                 config.kvcache_block_size,
             )
@@ -178,6 +178,7 @@ class Scheduler:
         self.running: deque[Sequence] = deque()
         self.preemption_recovery = config.preemption_recovery
         self.hybrid_swap_overflow = config.hybrid_swap_overflow
+        self.preemption_watermark = config.preemption_watermark
         self.swapping_out: deque[Sequence] = deque()
         self.swapped: deque[Sequence] = deque()
         self.restoring: deque[Sequence] = deque()
@@ -340,7 +341,9 @@ class Scheduler:
         """构造下一批序列，并返回批次中是否包含 prefill 工作。
 
         返回的序列已完成 block 分配及 ``num_scheduled_tokens`` 设置；若内存
-        不足，调度器会从队尾抢占较新的 running 序列以释放 blocks。
+        不足，调度器会从队尾抢占较新的 running 序列以释放 blocks。开启
+        ``preemption_watermark`` 时，hybrid_swap 按下一步的确定需求提前一步换出，
+        准入与换回为活动请求保留增长余量（见 ``_proactive_swap_out``、``_headroom``）。
         """
         self.step_id += 1
         if self._hybrid_swap_fatal_error is not None:
@@ -356,6 +359,7 @@ class Scheduler:
         self._restore_deferred = False
         self._start_one_hybrid_restore()
         self._update_pressure_state()
+        self._proactive_swap_out()
         scheduled_seqs = []
         num_batched_tokens = 0
         num_prefill_seqs = 0
@@ -381,9 +385,10 @@ class Scheduler:
                         self._update_pressure_state()
                         continue
                 # swap-out 只在 D2H 完成后的 poll 里归还块，本步 can_append 不会因此变真。
-                # 已在途的换出足够覆盖本序列时就让它等一步，而不是继续抢占下一个受害者
-                # （默认单 checkpoint 下第二次抢占只能退回 recompute）。只用在途换出单独
-                # 覆盖完整需求，不借当前空闲块：同一步的其他序列仍可能在本步把它们用掉。
+                # 已在途的换出足够覆盖本序列时就让它等一步，而不是再抢占一个受害者——释放
+                # 马上就到，多抢的那个只是白付一次换出往返。低水位预检正常时会提前一步发起
+                # 换出，这里是预测失准时的安全网。只用在途换出单独覆盖完整需求，不借当前
+                # 空闲块：同一步的其他序列仍可能在本步把它们用掉。
                 demand = self.block_manager.append_demand(seq)
                 if demand <= self._swap_out_release_estimate() - reserved_swap_release:
                     reserved_swap_release += demand
@@ -416,15 +421,18 @@ class Scheduler:
                 # FIFO restore 尚未取得/写完 destination 时不接纳新请求，否则它可抢走
                 # 刚释放的 KV/GDN capacity，使最老 checkpoint 永久无法恢复。已持有
                 # block_table 的 chunked prefill 是已接纳的在途工作，拦它并不腾出
-                # 容量，只会让异步恢复窗口没有任何可调度工作而空转；它的增量页由
-                # _start_one_hybrid_restore 的 required_free 一并预留。
+                # 容量，只会让异步恢复窗口没有任何可调度工作而空转；开启水位时它的增长
+                # 余量由 _start_one_hybrid_restore 里的 _headroom 一并预留。
                 break
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
                 break
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
+                reserve = self._headroom([seq])
+                num_cached_blocks = self.block_manager.can_allocate(seq, reserve)
                 if num_cached_blocks == -1:
+                    if reserve and self.block_manager.can_allocate(seq) != -1:
+                        self.stats.headroom_deferrals += 1
                     break
                 if seq.gdn.tier == "host" and num_cached_blocks > 0:
                     if not self._admit_prefix_restore(seq, num_cached_blocks):
@@ -835,16 +843,74 @@ class Scheduler:
         if self.gdn is not None:
             self.gdn.drop(seq)
 
+    def _headroom(self, candidates: list[Sequence]) -> int:
+        """高水位：准入或换回 ``candidates`` 后，让每个活动请求（含候选）都还能再长一块。
+
+        decode 每写满一块才要新块，所以「再长 block_size 个 token 的需求」是精确值。按此
+        预留后，任何一次准入 / 换回之后至少 block_size 个 token 内不会因它触发抢占：每个请求
+        下一次跨块都有预留，后续准入也受同一规则约束、挪不走别人的份。换出往返约 2 步，被
+        换回的请求再成为受害者前至少前进一块，换回必然是净收益。候选只计增长，它当前所需
+        的块由调用方的容量判断负责。
+
+        活动集合为空时返回 0：这是规则本身的活性豁免，否则池子只比 prompt 大一点时会死锁。
+        """
+        if not self.preemption_watermark:
+            return 0
+        active = [*self.running, *self.restoring, *(s for s in self.waiting if s.block_table)]
+        if not active:
+            return 0
+        bm = self.block_manager
+        return sum(bm.demand_after(s, self.block_size) for s in active) + sum(
+            bm.growth_after(s, self.block_size) for s in candidates
+        )
+
+    def _next_step_demand(self, seq: Sequence) -> int:
+        """本步加下一步的确定块需求；本步因 max_tokens 结束的请求没有下一步。"""
+        if seq.num_completion_tokens + 1 >= seq.max_tokens:
+            return self.block_manager.demand_after(seq, 0)
+        # 本步写当前 token + k 个 draft，下一步再写 1 + k 行：当前 token 之外至多 2k+1 行。
+        k = self.num_speculative_tokens if self.speculative else 0
+        return self.block_manager.demand_after(seq, 2 * k + 1)
+
+    def _proactive_swap_out(self) -> None:
+        """低水位：下一步的确定需求盖不住时，本步就从队尾发起换出。
+
+        换出的块要等下一步 poll 才归还；反应式抢占因此总让发起请求停一步。提前一步发起，
+        块恰好在需要时回池。预测成立时受害者本来也会在下一步被反应式抢占，只是提前一步；
+        下一步有请求 EOS 时预测会落空，多付的是一次换出往返。只对 hybrid_swap 生效：重算当步
+        释放，没有停顿可省，而同样的误判在重算下要付整段 prefill——所以换出容量不足时预检
+        直接放弃（不走 overflow），缺口留给反应式路径。本步需求仍不足时，decode 循环的反应式
+        路径照常兜底，这里只改时机不改正确性。
+        """
+        if not (self.preemption_watermark and self.preemption_recovery == "hybrid_swap"):
+            return
+        while len(self.running) > 1:
+            demand = sum(self._next_step_demand(seq) for seq in self.running)
+            if len(self.block_manager.free_block_ids) + self._swap_out_release_estimate() >= demand:
+                return
+            victim = self.running.pop()
+            if not self.preempt_hybrid_swap(victim, proactive=True):
+                self.running.append(victim)
+                return
+            self._count_preemption(victim)
+            self.stats.proactive_swap_preemptions += 1
+
     def _swap_out_release_estimate(self) -> int:
         """在途 swap-out 完成后预计回到空闲池的 KV 块数。"""
         return sum(self.block_manager.swap_release_estimate(seq) for seq in self.swapping_out)
 
     def preempt(self, seq: Sequence):
         """按显式配置走 recompute baseline 或完整 hybrid-state swap。"""
+        self._count_preemption(seq)
         if self.preemption_recovery == "hybrid_swap":
             self.preempt_hybrid_swap(seq)
         else:
             self.preempt_recompute(seq)
+
+    def _count_preemption(self, seq: Sequence) -> None:
+        seq.num_preemptions += 1
+        if seq.num_preemptions > 1:
+            self.stats.repeat_preemptions += 1
 
     def preempt_recompute(self, seq: Sequence) -> None:
         """释放 KV/GDN state 并把请求放回 waiting 队首重新 prefill。"""
@@ -861,10 +927,20 @@ class Scheduler:
         # 目标 KV 已作废、序列将重新 prefill，draft 侧的 KV 与位置一并失效。
         self.dead_seq_ids.append(seq.seq_id)
         seq.drop_drafts()
-        self.waiting.appendleft(seq)
+        # 排在已持有 block_table 的在途 prefill 之后：它们的 prompt 块已全部到手，下一步
+        # 必然能推进；受害者排在前面会因拿不到块先 break，把它们一起挡住，running 同时
+        # 为空时本步就没有任何可调度工作。
+        position = 0
+        while position < len(self.waiting) and self.waiting[position].block_table:
+            position += 1
+        self.waiting.insert(position, seq)
 
-    def preempt_hybrid_swap(self, seq: Sequence) -> None:
-        """冻结一个完整 KV+GDN checkpoint；D2H 前绝不归还 source resource。"""
+    def preempt_hybrid_swap(self, seq: Sequence, proactive: bool = False) -> bool:
+        """冻结一个完整 KV+GDN checkpoint；D2H 前绝不归还 source resource。
+
+        ``proactive=True``（低水位预检）时容量不足只返回 False、请求原样留给调用方：预检是
+        预测，不能为它付 overflow 的重算或让 ``reject`` 抛错，缺口交给下一步的反应式路径。
+        """
         if self._hybrid_swap_hooks is None:
             raise RuntimeError("hybrid_swap 已启用但没有 ModelRunner transfer hooks")
         if seq.draft_tokens:
@@ -874,11 +950,19 @@ class Scheduler:
         seq.begin_hybrid_swap()
         try:
             self._hybrid_swap_hooks.start_hybrid_swap_out(seq)
-        except HybridSwapCapacityError:
+        except HybridSwapCapacityError as error:
+            if error.reason == "lease":
+                self.stats.swap_overflow_lease += 1
+            elif error.reason == "pages":
+                self.stats.swap_overflow_pages += 1
+            if proactive:
+                # start 在领资源前失败，没有任何拷贝入队；新 generation 号只是作废不用。
+                seq.swap_num_blocks = 0
+                return False
             if self.hybrid_swap_overflow == "recompute":
                 self.stats.swap_overflow_recompute += 1
                 self.preempt_recompute(seq)
-                return
+                return True
             raise
         # D2H 读的是 live GDN slot，不是 prefix 检查点槽位，所以冻结请求此刻就该归还
         # 它 pin 住的检查点槽位与 KV frontier；换回时 GDN 从 swap checkpoint 精确恢复，
@@ -887,6 +971,7 @@ class Scheduler:
         seq.status = SequenceStatus.SWAPPING_OUT
         self.swapping_out.append(seq)
         self.stats.swap_preemptions += 1
+        return True
 
     def _fail_hybrid_transfer(self, seq: Sequence, queue: deque[Sequence]) -> None:
         """在失败 copy 已停止后回收该 generation 的全部 GPU/host ownership。"""
@@ -990,8 +1075,13 @@ class Scheduler:
         # 会吃光刚释放的 pool，让两个 boundary request 在 swap/restore 间永久乒乓。
         running_headroom = sum(max(0, running.num_blocks - len(running.block_table)) for running in self.running)
         restored_headroom = max(0, seq.num_blocks - seq.swap_num_blocks)
-        required_free = self.block_manager.swap_restore_free_demand(plan) + restored_headroom + running_headroom
-        if len(self.block_manager.free_block_ids) < required_free:
+        required_free = self.block_manager.swap_restore_free_demand(plan) + restored_headroom
+        free = len(self.block_manager.free_block_ids)
+        # 高水位覆盖 running_headroom（后者是各请求当前一步欠的尾块，H 的特例），关水位时照旧。
+        headroom = self._headroom([seq]) if self.preemption_watermark else running_headroom
+        if free < required_free + headroom:
+            if free >= required_free + running_headroom:
+                self.stats.headroom_deferrals += 1
             return
         h2d_blocks = self.block_manager.allocate_for_swap_restore(seq, plan)
         try:
