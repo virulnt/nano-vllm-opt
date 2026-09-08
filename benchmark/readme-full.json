@@ -52,7 +52,7 @@
         "trace_input_cap": 8192,
         "drain_timeout_s": 300.0,
         "max_model_len": 9216,
-        "max_num_batched_tokens": 4096,
+        "max_num_batched_tokens": 2048,
         "max_num_seqs": 16,
         "slo_tpot_ms": 30.0,
         "slo_ttft_ms": 500.0,

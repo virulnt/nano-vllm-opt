@@ -192,9 +192,9 @@
 <text x="1000.00" y="1124.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">②③ gated producer</text>
 <text x="1210.00" y="1124.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">CUDA 融合</text>
 <text x="1370.00" y="1124.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#728192" text-anchor="start">不融合，走 BF16 路径</text>
-<text x="1000.00" y="1163.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">显式子字段优先于 preset；量化字段只对对应 quantization 生效。</text>
-<text x="1000.00" y="1185.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">triton preset 下 gated producer 无实现：按 Config 走未融合路径，</text>
-<text x="1000.00" y="1205.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">不是运行时 fallback。</text>
+<text x="1000.00" y="1163.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">单独设置的子字段优先于 preset；量化字段只对相应的 quantization 生效。</text>
+<text x="1000.00" y="1185.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">triton preset 没有 gated producer 实现：按 Config 走未融合路径，</text>
+<text x="1000.00" y="1205.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">这是配置选的，不是 fallback。</text>
 <rect x="48.00" y="1260.00" width="1544.00" height="180.00" rx="10" fill="#f1f4f7" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="1291.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#728192" text-anchor="start">D  /  ARTIFACT 决定量化边界 · quantized_modules 由架构 + ignore 计算，不从 scale 张量反推</text>
 <rect x="80.00" y="1310.00" width="450.00" height="70.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
@@ -206,7 +206,7 @@
 <rect x="1040.00" y="1310.00" width="520.00" height="70.00" rx="10" fill="#fbeef0" stroke="#b65869" stroke-width="1.5"/>
 <text x="1300.00" y="1339.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b65869" text-anchor="middle">packed module 两个 source 必须同精度</text>
 <text x="1300.00" y="1361.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">in_proj_qkv / z、in_proj_b / a 不一致即报错</text>
-<text x="80.00" y="1414.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">真实引擎只加载 compressed-tensors 产物：w8a8_int8（int-quantized）与 w8a8_fp8（float-quantized）；RTN / SmoothQuant 只作数学 oracle。</text>
+<text x="80.00" y="1414.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">真实引擎只加载 compressed-tensors 产物：w8a8_int8（int-quantized）与 w8a8_fp8（float-quantized）；RTN / SmoothQuant 只用来对拍数学结果。</text>
 <polyline points="48.00,1454.00 1592.00,1454.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1475.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="67.00" y="1484.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / hidden</text>

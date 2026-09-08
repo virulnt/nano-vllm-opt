@@ -36,8 +36,8 @@
 <text x="1030.00" y="257.45" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">→ append / finish / release</text>
 <rect x="1240.00" y="196.00" width="500.00" height="70.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
 <text x="1490.00" y="218.36" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#728192" text-anchor="middle">Config → preflight</text>
-<text x="1490.00" y="240.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">backend / dtype / block size / GDN core 一次解析成显式执行路径</text>
-<text x="1490.00" y="256.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">不支持的组合启动即报错，没有 silent fallback</text>
+<text x="1490.00" y="240.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">启动时一次定好 backend / dtype / block size / GDN core</text>
+<text x="1490.00" y="256.76" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">不支持的组合直接报错，不会悄悄换一条路径</text>
 <polyline points="48.00,360.00 1752.00,360.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <text x="48.00" y="384.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">GPU  /  TOKEN FLOW</text>
 <rect x="66.00" y="480.00" width="60.00" height="80.00" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
@@ -163,7 +163,7 @@
 <polyline points="495.00,842.00 495.00,860.00 1315.00,860.00 1315.00,792.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="1319.00,801.00 1315.00,792.00 1311.00,801.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1080.00" y="752.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">D2H / H2D</text>
-<text x="900.00" y="878.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">CUDA event 排序：compute stream wait_event 后才读恢复的 state；CPU 只 poll，不同步等待</text>
+<text x="900.00" y="878.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">compute stream 先 wait_event，再读恢复出来的 state；CPU 只轮询，不阻塞等待</text>
 <text x="1510.00" y="716.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">GPU ckpt 层：</text>
 <text x="1510.00" y="734.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">HybridStateIndex</text>
 <text x="1510.00" y="752.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">pin-aware ARC，默认 8 slot</text>
@@ -197,7 +197,7 @@
 <polyline points="432.00,1105.00 466.00,1105.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="457.00,1109.00 466.00,1105.00 457.00,1101.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="449.00" y="1086.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">A8</text>
-<text x="70.00" y="1162.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">residual：norm(x + residual) 在 FP32 里相加再舍回，residual 显式传到下一层；</text>
+<text x="70.00" y="1162.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">residual：norm(x + residual) 在 FP32 里相加后再舍回，residual 直接传给下一层；</text>
 <text x="70.00" y="1180.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">producer 键：rmsnorm_qkv · o_proj · gdn_norm_out_proj · rmsnorm_gate_up · silu_mul_down（图 10）</text>
 <text x="70.00" y="1198.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">每个 Linear 都是 W8A8 GEMM：per-token s_A × per-channel s_W 在 epilogue 里反量化（图 05 E）</text>
 <text x="730.00" y="935.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">每个请求要保留多少状态（Qwen3.5-4B，按几何推算）</text>
@@ -241,15 +241,15 @@
 <text x="1290.00" y="1212.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">exact B：GDN state 按 slot 原地更新，</text>
 <text x="1290.00" y="1230.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">padding 行会写到别人的 slot，所以不补齐。</text>
 <polyline points="48.00,1314.00 1752.00,1314.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
-<text x="48.00" y="1345.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">三条主线（数字来自 README 冻结批次：RTX 4070 SUPER 12 GB，只代表声明的 workload）</text>
+<text x="48.00" y="1345.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">三条主线（数字取自根目录 README 的表格：RTX 4070 SUPER 12 GB，只对其中写明的 workload 成立）</text>
 <rect x="48.00" y="1364.00" width="552.00" height="196.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <ellipse cx="74.00" cy="1390.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
 <text x="74.00" y="1395.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">1</text>
 <text x="96.00" y="1396.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="start">量化与 decode 计算路径</text>
 <text x="70.00" y="1427.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">W8A8（compressed-tensors）权重 7.83 → 4.51 GiB</text>
-<text x="70.00" y="1453.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FP8 KV：同为 W8A8 权重时 KV 容量 150,528 → 296,464 token（1.97×）</text>
+<text x="70.00" y="1453.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FP8 KV：同为 W8A8 权重时 KV 容量 167,680 → 330,496 token（1.97×）</text>
 <text x="70.00" y="1479.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">GDN decode core 原地更新 state + GatedNorm epilogue + producer 融合</text>
-<text x="70.00" y="1505.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">C=16 稳态 TPOT 24.46 → 16.67 ms（C=1：13.70 → 12.38 ms）</text>
+<text x="70.00" y="1505.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">C=16 稳态 TPOT 24.53 → 16.67 ms（C=1：13.73 → 12.32 ms）</text>
 <text x="70.00" y="1531.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="start">图 05 · 06 · 08 · 10</text>
 <rect x="624.00" y="1364.00" width="552.00" height="196.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <ellipse cx="650.00" cy="1390.00" rx="12.00" ry="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
@@ -257,8 +257,8 @@
 <text x="672.00" y="1396.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="start">混合前缀复用</text>
 <text x="646.00" y="1427.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">KV 页与 GDN checkpoint 按同一条链式 block hash 对齐 token 进度</text>
 <text x="646.00" y="1453.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">命中深度 clamp 到最深可用 checkpoint；GPU ARC 8 slot + host LRU 2 GiB</text>
-<text x="646.00" y="1479.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">exceeds_gpu：实际 prefill 1535.5 → 256 token / 请求</text>
-<text x="646.00" y="1505.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">TTFT p95 438.5 → 65.7 ms</text>
+<text x="646.00" y="1479.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">Mooncake 回放：实际 prefill 5,719 → 2,769 token / 请求</text>
+<text x="646.00" y="1505.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">TTFT p50 4,561 → 2,294 ms</text>
 <text x="646.00" y="1531.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">图 03 · 07 · 09</text>
 <rect x="1200.00" y="1364.00" width="552.00" height="196.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <ellipse cx="1226.00" cy="1390.00" rx="12.00" ry="12.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
@@ -266,7 +266,7 @@
 <text x="1248.00" y="1396.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#287e78" text-anchor="start">混合状态抢占恢复</text>
 <text x="1222.00" y="1427.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">抢占时 KV + GDN state 作为同一份 checkpoint 异步换出到 pinned host</text>
 <text x="1222.00" y="1453.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">copy stream + CUDA event 排序；恢复时复用仍驻留的同内容块</text>
-<text x="1222.00" y="1479.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">恢复停顿 850.5 → 55.8 ms（对比 recompute 重放历史）</text>
+<text x="1222.00" y="1479.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">恢复停顿 853.2 → 55.7 ms（对比 recompute 重放历史）</text>
 <text x="1222.00" y="1505.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FIFO 恢复：swap 未清空前不接纳新请求</text>
 <text x="1222.00" y="1531.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">图 04</text>
 <polyline points="48.00,1574.00 1752.00,1574.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>

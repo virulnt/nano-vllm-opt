@@ -165,12 +165,12 @@
 <polyline points="1277.00,894.00 1286.00,890.00 1277.00,886.00" fill="none" stroke="#287e78" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1290.00" y="970.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">C：append 新 token。A：5+3=8 等于 prompt 长度，</text>
 <text x="1290.00" y="987.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="start">采样结果成为第一个输出 token；B 同理。</text>
-<text x="1290.00" y="1006.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">若 prefill 本步仍未写完，采样结果直接丢弃。</text>
+<text x="1290.00" y="1006.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">若 prefill 本步还没算完，这一行不算 logits，也不采样。</text>
 <text x="1290.00" y="1030.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">FINISHED（EOS / max_tokens）立刻 deallocate KV、</text>
-<text x="1290.00" y="1048.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">drop GDN checkpoint，worker 释放 active slot。</text>
+<text x="1290.00" y="1048.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">丢掉 GDN checkpoint，worker 释放 active slot。</text>
 <text x="70.00" y="1086.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">为什么混批不用 CUDA graph</text>
 <text x="70.00" y="1111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">prefill / 混批的 T、cu_seqlens、group 划分每步都变 → eager。纯 decode 写入 persistent metadata 缓冲后 replay；hybrid 模型的 graph bucket = 1..32 全部 + 48, 64, …, max_num_seqs，</text>
-<text x="70.00" y="1135.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">只接受 exact B，不 padding——GDN state 按 slot 原地更新，padding 行会写坏别人的 state；B 不在 bucket 里就 eager。纯 attention 模型才向上 padding 到最近 bucket。</text>
+<text x="70.00" y="1135.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">只接受 exact B，不做 padding：GDN state 按 slot 原地更新，padding 行会写坏别人的 state；B 不在 bucket 里就走 eager。纯 attention 模型才向上补到最近的 bucket。</text>
 <rect x="48.00" y="1190.00" width="1704.00" height="540.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="1221.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">D  /  ONE ENGINE STEP  ·  Scheduler.schedule → worker.execute → Scheduler.postprocess 的固定顺序</text>
 <rect x="70.00" y="1260.00" width="190.00" height="96.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
@@ -241,15 +241,16 @@
 <text x="70.00" y="1424.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">reserve 必须晚于 allocate</text>
 <text x="320.00" y="1424.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">命中的 GPU checkpoint 在 allocate 里被 pin；之后再淘汰才不会选中本步正要载入的那一份。reserve 失败只是本步不写 checkpoint，不改变调度结果。</text>
 <text x="70.00" y="1474.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">settle 在 hash_blocks 之后</text>
-<text x="320.00" y="1474.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">发布的身份必须是本步刚注册块的链式 hash，preview 与 canonical 不一致即 abort；num_cached_tokens 在 settle 之后才推进。</text>
+<text x="320.00" y="1474.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">发布时用的必须是本步刚注册块的链式 hash，preview 和 canonical 对不上就 abort；settle 之后才推进 num_cached_tokens。</text>
 <text x="70.00" y="1524.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">hybrid_swap 的 FIFO 公平性</text>
 <text x="320.00" y="1524.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">swapped / restoring 非空时，waiting 里没有 block_table 的新请求不接纳，防止新请求抢走刚释放的 KV/GDN 容量，让最老的换出永远恢复不了。</text>
-<text x="70.00" y="1574.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">检查点对齐截断</text>
-<text x="320.00" y="1574.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">chunk_limit 把 prefill 截到下一个 GDN checkpoint 边界（hybrid_state_cache_interval），截断后显式 break，同一序列不会在一批里出现两次。</text>
-<text x="70.00" y="1624.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">空步是合法结果</text>
-<text x="320.00" y="1624.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">开头的 poll 可能刚好完成最后一笔传输；或队首请求命中 host checkpoint 但拿不到 staging，被有意推迟而不是降级成更浅的命中。</text>
+<text x="70.00" y="1574.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">按预算分块</text>
+<text x="320.00" y="1574.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">chunk_limit 先按本步 token 预算切 prefill，再把末端往回对齐到检查点间隔，中途跨过的边界不存；预算不够一个间隔就照常往前算，这一步不存。</text>
+<text x="320.00" y="1592.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">最后一步先停在 prompt 尾部的间隔边界，碰到 KV 分叉点也会停。没算完的请求当场 break，同一批里不会再排它一次。</text>
+<text x="70.00" y="1624.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">空步也正常</text>
+<text x="320.00" y="1624.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">开头的 poll 可能正好收完最后一笔传输；也可能队首请求命中了 host checkpoint 却拿不到 staging，这时宁可推迟，也不退回更浅的命中。</text>
 <text x="70.00" y="1674.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">release 顺序</text>
-<text x="320.00" y="1674.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">被抢占或结束的请求先在 worker 侧释放 draft 与 GDN active slot，再 prepare 下一批，避免同一 seq_id 在同一步重新入场时复用旧 slot。</text>
+<text x="320.00" y="1674.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">被抢占或已结束的请求，先在 worker 侧释放 draft 和 GDN active slot，再准备下一批，免得同一个 seq_id 在同一步重新进来时用到旧 slot。</text>
 <polyline points="48.00,1744.00 1752.00,1744.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1765.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="67.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / control</text>
@@ -260,6 +261,6 @@
 <rect x="768.00" y="1765.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
 <text x="787.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">transfer / conditional</text>
 <text x="48.00" y="1801.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SOURCE myvllm/engine/{scheduler,model_runner,llm_engine,cudagraph}.py · myvllm/layers/embed_head.py · myvllm/engine/kv/backend.py</text>
-<text x="48.00" y="1821.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">示例值（budget、block_table、slot）为说明用，按 block_size=16 自洽；不含 speculative draft</text>
+<text x="48.00" y="1821.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">budget、block_table、slot 都是示例值，按 block_size=16 取，彼此对得上；不含 speculative draft</text>
 <text x="48.00" y="1847.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · T = cu_seqlens_q[-1] · q_i = seq.num_scheduled_tokens</text>
 </svg>

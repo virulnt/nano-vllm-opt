@@ -436,7 +436,7 @@ class Scheduler:
                         num_cached_blocks,
                     )
             chunk = min(num_tokens, remaining)
-            # 截断到下一个 GDN 检查点停靠点；策略见 ``GDNCheckpointManager.chunk_limit``。
+            # 停在可存 GDN 检查点的位置；策略见 ``GDNCheckpointManager.chunk_limit``。
             seq.num_scheduled_tokens = chunk if self.gdn is None else self.gdn.chunk_limit(seq, chunk)
             num_batched_tokens += seq.num_scheduled_tokens
             completed = seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens
@@ -448,8 +448,9 @@ class Scheduler:
             num_prefill_seqs += 1
             if not completed:
                 # 本 seq 仍是 waiting 队首，继续循环会在同一批里把它排第二次。原先靠
-                # 「截断只发生在 remaining 耗尽时」隐式成立，检查点对齐会在预算充足时
-                # 也截断，因此必须显式收尾。代价是本步剩余 budget 空着，下一步补上。
+                # 「截断只发生在 remaining 耗尽时」隐式成立，而 prompt 尾部边界与 KV frontier
+                # 停靠会在预算充足时也截断，因此必须显式收尾。空出的预算至多是这条 prompt
+                # 的余数，下一步它收尾时再分给后面的请求。
                 break
 
         # 预留必须晚于全部 allocate：命中槽位在 allocate 里被钉住，之后淘汰才不会
@@ -536,6 +537,9 @@ class Scheduler:
             return
         if self._hybrid_prefix_hooks is None:
             raise RuntimeError("开启 CPU 检查点层必须先绑定 hybrid prefix transfer hooks")
+        if not self.gdn.host_admits(seq):
+            index.stats.skipped_not_admitted += 1
+            return
         if not self._hybrid_prefix_hooks.prefix_capture_available():
             # **必须早于 reserve_capture**：后者在池满时会淘汰一份 READY checkpoint，
             # 而这次写入根本不会发生。先淘汰再放弃等于白丢一份已有覆盖，比「少缓存

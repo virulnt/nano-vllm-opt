@@ -318,6 +318,8 @@ class HostCheckpointIndexStats:
     transfer_failures: int = 0
     # staging 不足且目录尚未改变时跳过。
     skipped_no_staging: int = 0
+    # 准入策略判定不写入 CPU 层的边界（见 GDNCheckpointManager.host_admits）。
+    skipped_not_admitted: int = 0
 
 
 _HOST_FREE = 0
@@ -556,16 +558,33 @@ class GDNCheckpointManager:
         return self.gpu.orphan_slots(live_block_hashes)
 
     def chunk_limit(self, seq: "Sequence", num_tokens: int) -> int:
-        """将 prefill 截断到下一个检查点边界。"""
+        """让本步 prefill 停在可存 checkpoint 的位置，一步可以跨过多个间隔边界。
+
+        检查点只能取前向末端的 state，所以停在哪里就决定存哪一份。仿 vLLM
+        ``mamba_cache_mode="align"``（commit 73a78e6f 的 ``_mamba_block_aligned_split``）：
+        未收尾时末端向下取整到间隔边界，跨过的中间边界不存；收尾那一步先停在 prompt 的
+        最后一个间隔边界，留下多轮续写的复用点；KV frontier 始终是强制停靠点。
+        若每步只推进到下一个边界，prefill 会被限在一个间隔一步，实际 chunk 大小就不再
+        由 token 预算决定。预算不足一个间隔时照常推进、本步不存，没有越过任何边界。
+        """
         if num_tokens <= 0:
             return num_tokens
 
-        boundary = (seq.num_cached_tokens // self.gpu.interval + 1) * self.gpu.interval
+        interval = self.gpu.interval
+        start = seq.num_cached_tokens
+        end = start + num_tokens
+        if end < seq.num_tokens:
+            aligned = end // interval * interval
+            if aligned > start:
+                end = aligned
+        else:
+            tail = seq.num_prompt_tokens // interval * interval
+            if start < tail < end:
+                end = tail
         frontier = seq.gdn.kv_frontier_tokens
-        # KV frontier 也可作为内容驱动的检查点位置。
-        if frontier > seq.num_cached_tokens:
-            boundary = min(boundary, frontier)
-        return min(num_tokens, boundary - seq.num_cached_tokens)
+        if start < frontier < end:
+            end = frontier
+        return end - start
 
     def boundary(self, seq: "Sequence") -> int:
         """返回本步结束时的检查点边界，否则返回 0。"""
@@ -578,6 +597,22 @@ class GDNCheckpointManager:
         if boundary % self.gpu.interval and boundary != seq.gdn.kv_frontier_tokens:
             return 0
         return boundary
+
+    def host_admits(self, seq: "Sequence") -> bool:
+        """本步边界是否写入 CPU 层；GPU 层的放置不受影响。
+
+        prefill 中途的固定间隔边界只在恰好从那里分叉时才有用；逐边界写穿时，Mooncake
+        Tool&Agent 回放里的 host 写入几乎从未被命中，还会把真正有用的冲出 LRU。
+        只收两类：KV frontier——已有第二条请求在此命中 KV，
+        共享已被证明；以及序列尾部——prompt 的最后一个间隔边界与 decode 阶段的边界，
+        它们是多轮对话下一轮的续写点。
+        """
+        boundary = self.boundary(seq)
+        return (
+            boundary == seq.gdn.kv_frontier_tokens
+            or boundary == seq.num_prompt_tokens // self.gpu.interval * self.gpu.interval
+            or boundary > seq.num_prompt_tokens
+        )
 
     def reserve(
         self,
