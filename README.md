@@ -127,8 +127,8 @@ GDN checkpoint exists
 
 ```text
 GPU
-├── KV Prefix Cache       ← ARC
-└── GDN Checkpoint Pool   ← ARC（可回退 LRU）、快、小
+├── KV Prefix Cache       ← LRU（ARC 可选）
+└── GDN Checkpoint Pool   ← LRU（ARC 可选）、快、小
 
 CPU pinned memory
 └── GDN Checkpoint Pool   ← LRU、慢、大
@@ -366,7 +366,7 @@ uv run python -m benchmark.experiments render --batch data/readme-run
 - preemption / swap state machine
 - GDN recurrence 与 FP8 Linear
 - paged KV / gated attention
-- GDN checkpoint 生命周期（GPU ARC + host LRU）
+- GDN checkpoint 生命周期（GPU + host 两层，默认均为 LRU）
 - W8A8 producer fusion 全景
 - 三条主线：问题 → 机制 → 证据
 

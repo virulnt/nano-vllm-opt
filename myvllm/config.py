@@ -49,18 +49,21 @@ class Config:
     kv_eviction_preemption_threshold: int = 2
     kv_eviction_recent_window: int = 32
 
-    # Prefix Cache。
-    prefix_cache_eviction_policy: str = "arc"
+    # Prefix Cache。默认 LRU；ARC 保留为显式可选策略。
+    prefix_cache_eviction_policy: str = "lru"
     enable_prefix_cache: bool = True
 
     # Hybrid prefix：GPU / Host GDN checkpoints。
     hybrid_state_cache_slots: int = 8
     hybrid_state_cache_interval: int = 512
-    hybrid_state_gpu_eviction_policy: str = "arc"
+    hybrid_state_gpu_eviction_policy: str = "lru"
     hybrid_state_host_bytes: int | None = None
     hybrid_state_host_staging_slots: int = 2
     hybrid_state_host_lookup: bool = True
     hybrid_state_host_sync_restore: bool = False
+    # 预填充中途检查点的取得方式。"step_end"：调度步停在检查点位置、取前向末态；
+    # "in_kernel"：GDN 分块算子在块起点旁路写出 FP32 状态，合法点不再截断调度步（V4R 阶段 3）。
+    hybrid_state_materialization: str = "step_end"
 
     # Preemption recovery / hybrid swap。
     preemption_recovery: str = "auto"

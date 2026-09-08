@@ -9,7 +9,7 @@ from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import Eagle3Proposer, rejection_verify
 from myvllm.layers.sampler import Sampler
 from myvllm.models.eagle3 import load_eagle3_checkpoint
-from myvllm.utils.context import PrefillGroup, get_context, reset_context, set_context
+from myvllm.utils.context import GDNExportMetadata, PrefillGroup, get_context, reset_context, set_context
 
 
 def _to_device(values, dtype: torch.dtype) -> torch.Tensor:
@@ -165,6 +165,47 @@ class ModelRunner:
             if checkpoint_slot != -1:
                 self.hybrid_state_checkpoints.save_from(self.hybrid_state_pool, seq.seq_id, checkpoint_slot)
 
+    def _gdn_export_metadata(
+        self, seqs: list[Sequence], cu_seqlens_q_host: list[int], query_lengths: list[int]
+    ) -> GDNExportMetadata | None:
+        """把调度器预留好的前向中途导出点编成设备元数据；本步没有导出点时返回 None。
+
+        FLA 对每条序列从本次切片起点重新按 64 分块，全局块号 = 前面各序列块数之和 + 本地块号。
+        导出点落在块起点，状态是「进入该块之前」的前缀状态，所以本地块号 = (落点 - 本步起点) / 64。
+        """
+        if not any(seq.gdn.exports for seq in seqs):
+            return None
+        if self.hybrid_state_checkpoints is None:
+            raise RuntimeError("本步有 GDN 导出点，但本 worker 没有检查点池")
+        from myvllm.engine.hybrid.prefix import GDN_CHUNK_SIZE
+        from operators.recurrent.gdn.triton.chunk_export import build_export_slot
+
+        kernel = self.config.hf_config.linear_conv_kernel_dim
+        pairs, slots, conv_rows = [], [], []
+        chunk_offset = 0
+        for row, (seq, length) in enumerate(zip(seqs, query_lengths, strict=True)):
+            for tokens, slot in seq.gdn.export_slots():
+                relative = tokens - seq.num_cached_tokens
+                if not seq.is_prefill or relative <= 0 or relative >= length or relative % GDN_CHUNK_SIZE:
+                    raise RuntimeError(
+                        f"seq {seq.seq_id} 的导出点 {tokens} 不是本步 prefill 切片 "
+                        f"[{seq.num_cached_tokens}, {seq.num_cached_tokens + length}) 内部的 64 块起点"
+                    )
+                pairs.append((chunk_offset + relative // GDN_CHUNK_SIZE, slot))
+                slots.append(slot)
+                # relative ≥ 64 > kernel：conv state 全部来自本步输入，不涉及旧 active conv state。
+                token_row = cu_seqlens_q_host[row] + relative
+                conv_rows.extend(range(token_row - kernel, token_row))
+            chunk_offset += (length + GDN_CHUNK_SIZE - 1) // GDN_CHUNK_SIZE
+        if not pairs:
+            return None
+        device = torch.device("cuda", torch.cuda.current_device())
+        return GDNExportMetadata(
+            export_slot=build_export_slot(chunk_offset, pairs, self.hybrid_state_checkpoints.capacity, device),
+            slots=_to_device(slots, torch.int64),
+            conv_rows=_to_device(conv_rows, torch.int64),
+        )
+
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
         positions = []
@@ -262,6 +303,7 @@ class ModelRunner:
             prefill_groups = tuple(groups)
 
         state_slots = self._hybrid_state_slots(seqs)
+        gdn_exports = self._gdn_export_metadata(seqs, cu_seqlens_q_host, query_lengths)
         # prefill 用独立的变长 metadata；上一步 decode 的 persistent 视图到此失效。
         self._decode_view = None
         set_context(
@@ -276,6 +318,7 @@ class ModelRunner:
             prefill_groups=prefill_groups,
             query_lengths=tuple(query_lengths),
             state_slots=state_slots,
+            gdn_exports=gdn_exports,
         )
         return input_ids, positions
 

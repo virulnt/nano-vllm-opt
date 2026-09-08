@@ -319,6 +319,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # warmup 后由 HybridStatePool 绑定。
         self.conv_state_cache = torch.tensor([])
         self.recurrent_state_cache = torch.tensor([])
+        # 本层在 GDN 检查点池里的视图，仅供 in_kernel 前向中途导出；由 HybridStateCheckpointPool 绑定。
+        self.checkpoint_conv_states = torch.tensor([])
+        self.checkpoint_recurrent_states = torch.tensor([])
 
         self.decode_frontend_backend = "unfused"
         self.decode_core_backend = "fla"
@@ -499,7 +502,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         return self._project_gated_output(gated_output)
 
+    def _export_conv_states(self, projected_qkv: torch.Tensor, exports) -> None:
+        """把各导出点之前 ``kernel`` 个 token 的卷积输入写进检查点池，即该点的 conv state。
+
+        conv state 是卷积 history 的最后 kernel 列、按时间升序排列，与步末保存的
+        ``history[:, -kernel:]`` 同一布局；落点距本步起点至少 64 > kernel，全部取自本步输入。
+        """
+        if self.checkpoint_conv_states.numel() == 0:
+            raise RuntimeError("GDN 导出点需要已绑定检查点池")
+        if projected_qkv.dtype != self.checkpoint_conv_states.dtype:
+            raise RuntimeError(
+                f"GDN conv 输入 dtype {projected_qkv.dtype} 与检查点池 {self.checkpoint_conv_states.dtype} 不一致"
+            )
+        rows = projected_qkv.index_select(0, exports.conv_rows)  # (M * kernel, conv_dim)
+        states = rows.view(-1, self.conv_kernel_size, self.conv_dim).transpose(1, 2)  # (M, conv_dim, kernel)
+        self.checkpoint_conv_states.index_copy_(0, exports.slots, states)
+
     def _unfused_frontend(self, projected_qkv: torch.Tensor) -> tuple:
+        exports = get_context().gdn_exports
+        if exports is not None:
+            self._export_conv_states(projected_qkv, exports)
         mixed_qkv = self._causal_conv(projected_qkv)
         query, key, value = mixed_qkv.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
         repeats = self.num_value_heads // self.num_key_heads
@@ -570,22 +592,49 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         has_cache = self.recurrent_state_cache.numel() > 0
         initial_state = self.recurrent_state_cache.index_select(0, context.state_slots) if has_cache else None
 
-        output, final_state = _fla_gated_delta_rule(
-            not context.is_prefill,
-            query,
-            key,
-            value,
-            g=gate,
-            beta=beta,
-            initial_state=initial_state,
-            output_final_state=has_cache,
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=context.cu_seqlens_q,
-        )
+        if context.gdn_exports is not None:
+            output, final_state = self._chunk_with_exports(query, key, value, gate, beta, initial_state, context)
+        else:
+            output, final_state = _fla_gated_delta_rule(
+                not context.is_prefill,
+                query,
+                key,
+                value,
+                g=gate,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=has_cache,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=context.cu_seqlens_q,
+            )
 
         if has_cache:
             self.recurrent_state_cache.index_copy_(0, context.state_slots, final_state.float())
         return self._project_output(output, z)
+
+
+    def _chunk_with_exports(self, query, key, value, gate, beta, initial_state, context):
+        """与 FLA 公共入口逐位相同的分块前向，另把导出点的块起点 FP32 状态写进检查点池本层。"""
+        from operators.recurrent.gdn.triton.chunk_export import chunk_gated_delta_rule_export_into
+
+        if not context.is_prefill or initial_state is None:
+            raise RuntimeError("GDN 前向中途导出只发生在已绑定 state 的 prefill")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("GDN 前向中途导出不能进入 CUDA graph capture")
+        if self.checkpoint_recurrent_states.numel() == 0:
+            raise RuntimeError("GDN 导出点需要已绑定检查点池")
+        return chunk_gated_delta_rule_export_into(
+            query,
+            key,
+            value,
+            gate,
+            beta,
+            initial_state,
+            context.cu_seqlens_q,
+            context.gdn_exports.export_slot,
+            self.checkpoint_recurrent_states,
+            use_qk_l2norm_in_kernel=True,
+        )
 
 
 class Qwen3_5MLP(nn.Module):

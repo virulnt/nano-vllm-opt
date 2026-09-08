@@ -152,6 +152,42 @@ def _warmup_gdn_decode_core(config, rank: int) -> None:
     torch.cuda.synchronize()
 
 
+def _warmup_gdn_chunk_export(config, rank: int) -> None:
+    """确认 FLA 派发路径与旁路导出 kernel 复刻的一致，并在服务前完成它的 autotune。
+
+    旁路 kernel 与 FLA 原 kernel 各自 autotune（key 相同）；不预热时第一次导出会在请求里
+    跑完 8 个 config。输入长度取模型 warmup 的 prefill 长度，与 FLA 自己的调优输入同尺寸。
+    """
+    from operators.recurrent.gdn.triton.chunk_export import (
+        build_export_slot,
+        chunk_gated_delta_rule_export_into,
+        require_fla_reference_path,
+    )
+
+    require_fla_reference_path()
+    hf_config = config.hf_config
+    # 模型把 q/k repeat_interleave 到 value head 数后再进 FLA（见 Qwen3_5GatedDeltaNet._unfused_frontend）。
+    heads = hf_config.linear_num_value_heads
+    head_k, head_v = hf_config.linear_key_head_dim, hf_config.linear_value_head_dim
+    tokens = max(64, min(config.max_num_batched_tokens, config.max_model_len))
+    device = torch.device("cuda", rank)
+    qk = torch.randn(1, tokens, heads, head_k, dtype=torch.bfloat16, device=device)
+    states = torch.zeros(1, heads, head_k, head_v, dtype=torch.float32, device=device)
+    chunk_gated_delta_rule_export_into(
+        qk,
+        qk,
+        torch.randn(1, tokens, heads, head_v, dtype=torch.bfloat16, device=device),
+        -torch.ones(1, tokens, heads, dtype=torch.float32, device=device),
+        torch.full((1, tokens, heads), 0.5, dtype=torch.bfloat16, device=device),
+        states.clone(),
+        torch.tensor([0, tokens], dtype=torch.long, device=device),
+        build_export_slot((tokens + 63) // 64, [(0, 0)], 1, device),
+        states,
+        use_qk_l2norm_in_kernel=True,
+    )
+    torch.cuda.synchronize()
+
+
 def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
     """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
     backend = config.gdn_decode_frontend_backend
@@ -174,6 +210,8 @@ def bind_model_backends(model, config, rank: int, enforce_eager: bool) -> int:
     # 有 decode frontend setter 的模型（Qwen3.5）同样持有 prefill conv setter；两者一起绑定。
     prefill_conv = config.gdn_prefill_conv_backend
     model.set_gdn_prefill_conv_backend(prefill_conv)
+    if config.hybrid_state_materialization == "in_kernel":
+        _warmup_gdn_chunk_export(config, rank)
     core = config.gdn_decode_core_backend
     core_binder = getattr(model, "set_gdn_decode_core_backend", None)
     if core_binder is None:
