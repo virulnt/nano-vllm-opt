@@ -204,7 +204,6 @@ class BlockManager:
             block_id = self.hash_to_block_id[h]
             block = self.blocks[block_id]
 
-            # 同一内容的访问时间只能向前推进。
             block.last_accessed = max(block.last_accessed, seq.cache_access_time)
             if block_id in self.used_block_ids:
                 block.ref_count += 1
@@ -429,7 +428,6 @@ class BlockManager:
         return (num_tokens + self.block_size - 1) // self.block_size
 
     def append_demand(self, seq: Sequence) -> int:
-        # 驱逐后按 retained_tokens 计算真实 block 需求。
         return self.demand_after(seq, 0)
 
     def demand_after(self, seq: Sequence, extra_tokens: int) -> int:

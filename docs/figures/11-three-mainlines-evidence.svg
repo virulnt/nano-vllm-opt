@@ -1,16 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1260" viewBox="0 0 1640 1260">
 <title>11-three-mainlines-evidence</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FIG. 11  /  NANO–VLLM OPT</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 11  /  nano-vllm-opt</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">三条主线：问题 → 机制 → 证据</text>
-<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">RTX 4070 SUPER 12 GB · Qwen3.5-4B · 数字取自根目录 README 表 1 / 2 / 3 / A（readme-full 批次，2026-09-27），只对其中写明的 workload 成立</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">RTX 4070 SUPER 12 GB · Qwen3.5-4B · 数字取自 README「性能」与 docs/benchmark-details.md（readme-full 批次，2026-09-27），只对其中写明的 workload 成立</text>
 <polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="176.00" width="1544.00" height="316.00" rx="10" fill="#fcf3e6" stroke="#d6e0e9" stroke-width="1"/>
 <text x="72.00" y="215.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#b77836" text-anchor="start">①  量化与 decode 计算路径</text>
 <text x="72.00" y="249.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">问题</text>
-<text x="72.00" y="272.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">Decode batch 小时，GDN 的 projection / conv /</text>
-<text x="72.00" y="292.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">recurrent / norm / quant 小 kernel 与</text>
-<text x="72.00" y="311.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">state gather/scatter 直接拉高 TPOT。</text>
+<text x="72.00" y="272.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">decode 时 FLA 路径每层要把 state</text>
+<text x="72.00" y="292.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">从池里 gather、算完再 scatter，外加</text>
+<text x="72.00" y="311.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">norm / 量化小 kernel；B 越大越贵。</text>
 <text x="430.00" y="249.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">机制</text>
 <text x="430.00" y="272.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">W8A8 compressed-tensors + FP8 KV</text>
 <text x="430.00" y="292.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">packed projection 共享一份 A8</text>
@@ -19,23 +19,23 @@
 <text x="430.00" y="385.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="start">图 05 · 06 · 08 · 10</text>
 <polyline points="400.00,236.00 400.00,468.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
 <polyline points="790.00,236.00 790.00,468.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
-<text x="820.00" y="249.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">证据（README）</text>
+<text x="820.00" y="249.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">证据</text>
 <text x="820.00" y="278.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">稳态 TPOT，C=16 ↓</text>
-<text x="820.00" y="306.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">baseline</text>
+<text x="820.00" y="306.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">基线</text>
 <rect x="896.00" y="292.00" width="180.00" height="20.00" rx="6" fill="#b9c4d1" stroke="#b9c4d1" stroke-width="0"/>
 <text x="1084.00" y="306.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">24.302 ms</text>
-<text x="820.00" y="336.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">optimized</text>
+<text x="820.00" y="336.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">优化后</text>
 <rect x="896.00" y="322.00" width="121.90" height="20.00" rx="6" fill="#b77836" stroke="#b77836" stroke-width="0"/>
 <text x="1025.90" y="336.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">16.458 ms</text>
-<text x="820.00" y="368.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">−32.3%，完整优化 vs Baseline（表 1）</text>
+<text x="820.00" y="368.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">−32.3%，两项都开 vs FLA 基线</text>
 <text x="1210.00" y="278.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">权重显存 ↓</text>
-<text x="1210.00" y="306.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">baseline</text>
+<text x="1210.00" y="306.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">基线</text>
 <rect x="1286.00" y="292.00" width="170.00" height="20.00" rx="6" fill="#b9c4d1" stroke="#b9c4d1" stroke-width="0"/>
 <text x="1464.00" y="306.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">7.83 GiB</text>
-<text x="1210.00" y="336.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">optimized</text>
+<text x="1210.00" y="336.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">优化后</text>
 <rect x="1286.00" y="322.00" width="97.92" height="20.00" rx="6" fill="#b77836" stroke="#b77836" stroke-width="0"/>
 <text x="1391.92" y="336.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">4.51 GiB</text>
-<text x="1210.00" y="368.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">BF16 → FP8 W8A8（表 A）</text>
+<text x="1210.00" y="368.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">BF16 → FP8 W8A8</text>
 <text x="820.00" y="403.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">KV 容量：41,728（BF16）→ 149,248（W8A8，原精度 KV）→ 294,032 token（+FP8 KV）</text>
 <text x="820.00" y="425.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">同为 W8A8 时 FP8 KV 带来 1.97×；相对 BF16 为 7.05×。WikiText-2 PPL 8.5072 → 8.5595。</text>
 <text x="820.00" y="447.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">消融（C=16）：只开 GDN core + GatedNorm −29.82%，只开 producer 融合 −3.20%；两者有重叠，不能相加。</text>
@@ -54,25 +54,25 @@
 <text x="430.00" y="721.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">图 03 · 07 · 09</text>
 <polyline points="400.00,572.00 400.00,804.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
 <polyline points="790.00,572.00 790.00,804.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
-<text x="820.00" y="585.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">证据（README）</text>
+<text x="820.00" y="585.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">证据</text>
 <text x="820.00" y="614.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">实际 prefill / 请求 ↓</text>
-<text x="820.00" y="642.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">baseline</text>
+<text x="820.00" y="642.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">基线</text>
 <rect x="896.00" y="628.00" width="180.00" height="20.00" rx="6" fill="#b9c4d1" stroke="#b9c4d1" stroke-width="0"/>
 <text x="1084.00" y="642.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">5,719.2 token</text>
-<text x="820.00" y="672.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">optimized</text>
+<text x="820.00" y="672.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">优化后</text>
 <rect x="896.00" y="658.00" width="87.16" height="20.00" rx="6" fill="#8062aa" stroke="#8062aa" stroke-width="0"/>
 <text x="991.16" y="672.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">2,769.4 token</text>
-<text x="820.00" y="704.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">无 prefix cache → GPU + host（8 槽），−51.6%</text>
+<text x="820.00" y="704.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">无前缀缓存 → GPU + host（8 槽），−51.6%</text>
 <text x="1210.00" y="614.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">TTFT p50 ↓</text>
-<text x="1210.00" y="642.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">baseline</text>
+<text x="1210.00" y="642.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">基线</text>
 <rect x="1286.00" y="628.00" width="170.00" height="20.00" rx="6" fill="#b9c4d1" stroke="#b9c4d1" stroke-width="0"/>
 <text x="1464.00" y="642.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">4,551 ms</text>
-<text x="1210.00" y="672.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">optimized</text>
+<text x="1210.00" y="672.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">优化后</text>
 <rect x="1286.00" y="658.00" width="82.52" height="20.00" rx="6" fill="#8062aa" stroke="#8062aa" stroke-width="0"/>
 <text x="1376.52" y="672.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">2,209 ms</text>
 <text x="1210.00" y="704.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">同上，成对 −51.5%</text>
-<text x="820.00" y="739.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">Mooncake Tool&amp;Agent trace 单卡缩比回放：313 条请求、到达放慢 6 倍、每步预算 2,048。</text>
-<text x="820.00" y="761.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">GPU-only 捕获率 8 槽 56.6% / 6 槽 45.3%；加 host 层都回到 97.8%，TTFT p95 再降 17.2% / 22.0%。</text>
+<text x="820.00" y="739.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">Mooncake Tool&amp;Agent trace 回放：窗口 313 条请求（前 10 s 预热）、到达间隔拉长 6 倍、每步预算 2,048。</text>
+<text x="820.00" y="761.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">仅 GPU 的捕获率 8 槽 56.6% / 6 槽 45.3%；加 host 层都升到 97.8%，TTFT p95 再降 17.2% / 22.0%。</text>
 <text x="820.00" y="783.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">6 槽 + host 与 8 槽 + host 结果相同；捕获率偏乐观（trace 分叉点恰好落在 512 边界）。</text>
 <rect x="48.00" y="848.00" width="1544.00" height="316.00" rx="10" fill="#eaf6f3" stroke="#d6e0e9" stroke-width="1"/>
 <text x="72.00" y="887.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="start">③  混合状态抢占恢复</text>
@@ -89,26 +89,26 @@
 <text x="430.00" y="1057.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">图 04</text>
 <polyline points="400.00,908.00 400.00,1140.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
 <polyline points="790.00,908.00 790.00,1140.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
-<text x="820.00" y="921.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">证据（README）</text>
+<text x="820.00" y="921.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">证据</text>
 <text x="820.00" y="950.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">输出间隔 p99 ↓（高压力）</text>
-<text x="820.00" y="978.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">baseline</text>
+<text x="820.00" y="978.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">基线</text>
 <rect x="896.00" y="964.00" width="180.00" height="20.00" rx="6" fill="#b9c4d1" stroke="#b9c4d1" stroke-width="0"/>
 <text x="1084.00" y="978.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">99.3 ms</text>
-<text x="820.00" y="1008.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">optimized</text>
+<text x="820.00" y="1008.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">优化后</text>
 <rect x="896.00" y="994.00" width="29.37" height="20.00" rx="6" fill="#287e78" stroke="#287e78" stroke-width="0"/>
 <text x="933.37" y="1008.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">16.2 ms</text>
-<text x="820.00" y="1040.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">Recompute → Hybrid swap + 水位</text>
+<text x="820.00" y="1040.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">重算 → 换出 + 水位</text>
 <text x="1210.00" y="950.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">请求完成时延 p95 ↓（高压力）</text>
-<text x="1210.00" y="978.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">baseline</text>
+<text x="1210.00" y="978.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">基线</text>
 <rect x="1286.00" y="964.00" width="170.00" height="20.00" rx="6" fill="#b9c4d1" stroke="#b9c4d1" stroke-width="0"/>
 <text x="1464.00" y="978.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">32.92 s</text>
-<text x="1210.00" y="1008.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">optimized</text>
+<text x="1210.00" y="1008.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">优化后</text>
 <rect x="1286.00" y="994.00" width="146.45" height="20.00" rx="6" fill="#287e78" stroke="#287e78" stroke-width="0"/>
 <text x="1440.45" y="1008.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">28.36 s</text>
 <text x="1210.00" y="1040.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">同上，成对 −13.9%</text>
 <text x="820.00" y="1075.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">0.55 req/s、KV 1,024 块：重算 token 24.7 万 → 0；水位把抢占 311 → 211 次、D2H 20.8 → 14.2 GiB。</text>
-<text x="820.00" y="1097.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">固定抢占机制实验（表 3b）：单次恢复停顿 850.6 → 45.4 ms（18.7×），与 no_preempt 逐 token 一致。</text>
+<text x="820.00" y="1097.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">固定抢占实验：单次恢复停顿 850.6 → 45.4 ms（18.7×），与不抢占的输出逐 token 一致。</text>
 <text x="820.00" y="1119.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">输出吞吐基本不变（两档都未饱和）：收益在尾延迟与重算量，不是正常 decode 速度。</text>
-<text x="48.00" y="1209.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">条形在同一指标内共用刻度，baseline 为灰色。TTFT、稳态 TPOT、请求级 TPOT、成对降幅的定义见 README「Environment」。</text>
-<text x="48.00" y="1231.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">SOURCE README.md 表 1 / 2 / 3 / 3b / A · benchmark/experiments.py render（readme-full，配置指纹 8f204d06）| 数字不外推到其他硬件、版本或 workload</text>
+<text x="48.00" y="1209.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">条形在同一指标内共用刻度，基线为灰色。TTFT、稳态 TPOT、输出间隔、成对降幅的定义见 docs/benchmark-details.md「指标口径」。</text>
+<text x="48.00" y="1231.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">来源  README「性能」· docs/benchmark-details.md · benchmark/experiments.py render（readme-full，配置指纹 8f204d06）| 数字不外推到其他硬件、版本或 workload</text>
 </svg>

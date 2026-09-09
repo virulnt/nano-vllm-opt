@@ -150,20 +150,9 @@ def auto_max_checkpoints(host_bytes: int, page_bytes: int, gdn_bytes: int, max_b
     return checkpoints
 
 
-def kv_block_transfer_bytes(
-    hf_config,
-    block_size: int,
-    kvcache_dtype: str,
-    world_size: int = 1,
-) -> int:
-    """返回一个 KV block 的 swap 字节数。"""
-    return kv_block_bytes(
-        hf_config,
-        block_size,
-        kvcache_dtype,
-        world_size,
-        enable_eviction_score=False,
-    )
+def kv_block_transfer_bytes(hf_config, block_size: int, kvcache_dtype: str) -> int:
+    """返回一个 KV block 的 swap 字节数（不含驱逐分数页）。"""
+    return kv_block_bytes(hf_config, block_size, kvcache_dtype, enable_eviction_score=False)
 
 
 @dataclass(frozen=True)
@@ -179,7 +168,7 @@ class SwapHostGeometry:
 def planned_swap_geometry(
     hf_config, block_size: int, kvcache_dtype: str, max_model_len: int, chunk_bytes: int
 ) -> SwapHostGeometry:
-    """preflight 推导 ``hybrid_swap_max_checkpoints`` 所用的几何（仅 tp=1）。
+    """preflight 推导 ``hybrid_swap_max_checkpoints`` 所用的几何。
 
     Raises:
         ValueError: ``chunk_bytes`` 装不下一个 KV block。

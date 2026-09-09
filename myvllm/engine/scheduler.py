@@ -37,7 +37,7 @@ class PreemptionEvent:
 
 
 class HybridSwapHooks(Protocol):
-    """Scheduler 与 rank-0 CUDA transfer owner 之间的窄接口。"""
+    """Scheduler 与持有 CUDA 传输资源的 runtime 之间的窄接口。"""
 
     def start_hybrid_swap_out(self, seq: Sequence) -> None: ...
     def poll_hybrid_swap_out(self, seq: Sequence) -> bool: ...
@@ -50,7 +50,7 @@ class HybridSwapHooks(Protocol):
 
 
 class HybridPrefixHooks(Protocol):
-    """Scheduler 与 rank-0 CUDA transfer owner 之间的窄接口（GDN 检查点 CPU 层）。
+    """Scheduler 与持有 CUDA 传输资源的 runtime 之间的窄接口（GDN 检查点 CPU 层）。
 
     与 ``HybridSwapHooks`` 分开是因为两者搬的不是同一种东西：swap 绑定一个被冻结的
     请求，这里搬的是内容寻址、可被任意请求命中的前缀检查点。scheduler 只认 host
@@ -125,7 +125,6 @@ class Scheduler:
             if enable_prefix_cache and is_hybrid_model(config.hf_config)
             else None
         )
-        # host 内存容量
         host_bytes = config.hybrid_state_host_bytes
         host_index = (
             HostCheckpointIndex(
@@ -271,7 +270,7 @@ class Scheduler:
         in-flight 的 capture 与恢复 lease 都要算：请求走完不等于后台传输走完。提前宣告
         空闲，那份已经付过的 DMA 就再也没人 poll——capture 的 host 槽位永远停在
         CAPTURING，恢复的 staging 与 host pin 永远不归还。多转几步等它落地是有界的
-        （一份 49.5 MiB 的传输）。
+        （一份检查点的传输）。
 
         ``swapping_out``/``restoring``/``prefix_restore_leases``/``_host_captures`` 是
         真正 in-flight 的传输；``swapped`` 不是——它是 D2H 已落地、稳定停靠在 host 的请求，
@@ -302,7 +301,7 @@ class Scheduler:
         self._hybrid_swap_hooks = hooks
 
     def set_hybrid_prefix_hooks(self, hooks: HybridPrefixHooks) -> None:
-        """绑定 GDN 检查点 CPU 层的传输执行者；只有 rank 0 拥有 pinned 存储。"""
+        """绑定 GDN 检查点 CPU 层的传输执行者；pinned 存储归 worker 所有。"""
         self._hybrid_prefix_hooks = hooks
 
     def add(self, seq: Sequence):
@@ -325,8 +324,7 @@ class Scheduler:
         for q in (self.swapping_out, self.restoring):
             for seq in q:
                 if seq.seq_id == seq_id:
-                    # In-flight CUDA copy still reads/writes this lease.  Completion polling
-                    # performs the actual release, so abort cannot expose it for reuse early.
+                    # 在途 CUDA 拷贝仍在读写这份 lease；真正的回收由完成轮询执行，abort 不能提前暴露它。
                     seq.status = SequenceStatus.FINISHED
                     self._swap_aborted.add((seq.seq_id, seq.swap_generation))
                     return True
@@ -433,8 +431,9 @@ class Scheduler:
                 # 容量，只会让异步恢复窗口没有任何可调度工作而空转；开启水位时它的增长
                 # 余量由 _start_one_hybrid_restore 里的 _headroom 一并预留。
                 break
+            # decode 段按 1 + draft 数整行计入，投机时可越过预算，余量可能为负。
             remaining = self.max_num_batched_tokens - num_batched_tokens
-            if remaining == 0:
+            if remaining <= 0:
                 break
             if not seq.block_table:
                 reserve = self._headroom([seq])
@@ -476,8 +475,7 @@ class Scheduler:
                 state_holders += 1
                 if self.speculative and self.speculative_method == "eagle3" and num_cached_blocks > 0:
                     # 被前缀缓存命中的位置不会进入本次前向，它们的融合特征因此
-                    # 不存在，draft KV 会缺一段历史。按 Stage B 设计 §4.5 取
-                    # "显式禁用该序列的投机"，不拿残缺历史继续投机。
+                    # 不存在，draft KV 会缺一段历史；显式禁用该序列的投机，不拿残缺历史继续投机。
                     seq.speculation_disabled = True
                     logger.info(
                         "seq %d 命中 %d 个前缀 block，本序列禁用 EAGLE-3 投机",
@@ -558,7 +556,7 @@ class Scheduler:
             if not draft:
                 return
             seq.stage_drafts(draft)
-        if not self.block_manager.can_append(seq):  # draft 需要的块不够
+        if not self.block_manager.can_append(seq):
             seq.drop_drafts()
 
     def _settle_hybrid_checkpoint(self, seq: Sequence) -> None:
@@ -623,7 +621,7 @@ class Scheduler:
         接纳成功即提交 ``num_cached_tokens``，请求留在 waiting 原位，**本步**就按普通
         prefill 排进 batch。H2D 与前向的先后由 CUDA event 在 GPU 侧表达
         （``order_prefix_restore_before_compute``），CPU 不等它落地：等到下一步再放行
-        会把一趟 3–4 ms 的 DMA 量化成整整一个 engine step 的可见延迟。
+        会把一趟 DMA 量化成整整一个 engine step 的可见延迟。
 
         调用方已确认 GDN active pool 还有空位（``schedule`` 的准入循环统一把关）。
         """
@@ -1083,7 +1081,7 @@ class Scheduler:
         return True
 
     def poll_hybrid_transfers(self) -> None:
-        """Commit transfer completion at scheduler boundaries, never in a CUDA callback."""
+        """在调度边界提交传输完成，不在 CUDA 回调里提交。"""
         if self.preemption_recovery != "hybrid_swap":
             return
         hooks = self._hybrid_swap_hooks
@@ -1112,8 +1110,7 @@ class Scheduler:
             self.restoring.remove(seq)
             if self._consume_swap_abort(seq, deallocate=True):
                 continue
-            # An explicit wait_event retains the stream dependency even if a future
-            # implementation polls readiness from a different host thread.
+            # 显式 wait_event 保留 stream 依赖：即使日后改为在别的 host 线程轮询就绪，顺序仍成立。
             hooks.finish_hybrid_restore(seq)
             # 回传块此刻才有内容，按链式 hash 注册回 prefix cache；必须早于请求重新排队，
             # 否则 hash_blocks 会以未注册块为链头给后续块算出错误身份。
@@ -1204,7 +1201,7 @@ class Scheduler:
                 accepted = self._truncate_on_stop(seq, accepted)
                 seq.commit_verified(accepted)
                 if self.corpus is not None:  # eagle3 模式没有共享语料
-                    self.corpus.record(seq.token_ids)  # 喂给共享语料，供其它序列复用
+                    self.corpus.record(seq.token_ids)
                 if seq.is_finished:
                     seq.num_scheduled_tokens = 0
                 else:

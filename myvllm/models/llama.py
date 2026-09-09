@@ -11,7 +11,7 @@ from myvllm.layers.rotary_embedding import get_rope
 
 
 class LlamaAttention(nn.Module):
-    """单卡 Llama GQA block over flattened token-major activations.
+    """单卡 Llama GQA 块，输入为按 token 展平的激活。
 
     Q/K/V 应用 RoPE；Llama 路径不包含 Q/K RMSNorm。
     """
@@ -29,13 +29,10 @@ class LlamaAttention(nn.Module):
         rope_scaling: dict | None = None,
     ) -> None:
         super().__init__()
-        tp_size = 1
         self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
+        self.num_heads = num_heads
         self.total_num_kv_heads = num_kv_heads
-        assert self.total_num_kv_heads % tp_size == 0
-        self.num_kv_heads = self.total_num_kv_heads // tp_size
+        self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim or hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim

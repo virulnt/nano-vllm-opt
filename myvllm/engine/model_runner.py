@@ -28,17 +28,15 @@ class ModelRunner:
     全局 ``Context`` 读取本轮不可变视图。设备、模型与资源生命周期由 ``GPUWorker`` 持有。
     """
 
-    def __init__(self, config: Config, rank: int, model) -> None:
+    def __init__(self, config: Config, model) -> None:
         self.config = config
         self.model = model
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        self.world_size = config.tensor_parallel_size
-        self.rank = rank
         self.eagle3_proposer = None
         if config.speculative and config.speculative_method == "eagle3":
             # `GPUWorker` 已在与目标模型相同的 dtype/device 上下文中加载权重；embed_tokens
-            # 是目标模型词嵌入的引用，不是独立权重，且 Config 已拒绝 EAGLE-3 的 tp>1。
+            # 是目标模型词嵌入的引用，不是独立权重。
             eagle3_model = load_eagle3_checkpoint(
                 config.eagle3_model, config.hf_config, model.model.embed_tokens
             ).eval()
@@ -125,7 +123,7 @@ class ModelRunner:
         自己一路算过来的历史，覆盖它等于把序列的状态回拨到别的前缀。命中请求的新 slot
         会被 ``load_into`` 整片覆盖，因此分配时跳过清零。
         """
-        pool = getattr(self, "hybrid_state_pool", None)
+        pool = self.hybrid_state_pool
         if pool is None:
             return None
         sequence_ids = [seq.seq_id for seq in seqs]
@@ -329,7 +327,7 @@ class ModelRunner:
         """把本批 decode metadata 写进 persistent device 缓冲，并按视图设置 Context。
 
         RoPE 位置按真实 token 序号增长；物理寻址（槽位、上下文长度）一律由保留长度驱动——绝对
-        位置与保留长度分离（stage4 设计 3.6）。`max_seqlen_k` 仍在主机列表上求：`max()` 作用于 CUDA
+        位置与保留长度分离。`max_seqlen_k` 仍在主机列表上求：`max()` 作用于 CUDA
         张量会逐元素触发设备到主机同步。
         """
         if self.decode_metadata is None:
@@ -411,7 +409,7 @@ class ModelRunner:
         sample_rows = list(range(len(seqs)))
         if is_prefill:
             # 与 Scheduler.postprocess 同一判据。中间 chunk 的末位 logits 没有消费者，而 lm_head
-            # 是整张词表的 GEMV（4070 SUPER 上 M=1 约 2.7 ms），按 checkpoint interval 切段时每段都要付一次。
+            # 是整张词表的 GEMV，按 checkpoint interval 切段时每段都要付一次。
             sample_rows = [
                 row
                 for row, seq in enumerate(seqs)
@@ -502,13 +500,14 @@ class ModelRunner:
         return rejection_verify(seq.draft_tokens, probs, self.sampler, temperature=seq.temperature)
 
     @torch.inference_mode()
-    def run_speculative(self, seqs: list[Sequence], dead_seq_ids: list[int] | None = None) -> list[list[int]] | None:
-        """执行一步投机验证；静态驱逐分数由每层 KV store 直接幂等写入。"""
+    def run_speculative(self, seqs: list[Sequence]) -> list[list[int]]:
+        """执行一步投机验证；静态驱逐分数由每层 KV store 直接幂等写入。
+
+        死亡序列的 draft 状态已由引擎在本步前经 ``release_sequence_states`` 回收。
+        """
         try:
             is_eagle3 = self.eagle3_proposer is not None
             if is_eagle3:
-                if dead_seq_ids:
-                    self.eagle3_proposer.release(dead_seq_ids)
                 for seq in seqs:
                     # k=0 的 closure step 没有占位，也不会调用 proposer。
                     if not seq.is_prefill and seq.draft_tokens:

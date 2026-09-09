@@ -44,9 +44,8 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(hidden_size))
         # 与 LinearBase.execution_plan 同一模式：构造期捕获一次，不在 forward_quantized
-        # 里重读进程级模块状态——调用方（如 ModelRunner）常在 set_quant_mode 的
-        # 上下文里构造完各层后就把开关重置回 None，构造之后再调用 forward_quantized
-        # 时如果去读实时全局状态会读到错误的（已重置的）模式。
+        # 里重读进程级模块状态——测试等调用方可能在构造完各层后把 set_quant_mode 重置回
+        # None，构造之后再调用 forward_quantized 时读实时全局状态会读到已重置的模式。
         self.execution_plan = get_execution_plan()
         self.int8_producer_backend = (
             get_w8a8_int8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_INT8 else None

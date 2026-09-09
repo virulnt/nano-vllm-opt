@@ -6,7 +6,6 @@ paths:
   - "operators/common/**/*.py"
   - "myvllm/layers/**/*.py"
   - "tests/kernels/**/*.py"
-  - "tests/quantization/test_w4a16_linear.py"
   - "tests/engine/kv_cache/test_dequant_kv.py"
 ---
 

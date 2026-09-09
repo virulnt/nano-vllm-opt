@@ -14,7 +14,7 @@ def adapt_target_t1(
     other_size: int,
     grow: bool,
 ) -> int:
-    """Apply the repository's integer ARC ghost-hit adaptation rule."""
+    """按 ghost 命中调整 ARC 的 T1 目标大小（整数版自适应规则）。"""
     delta = max(1, other_size // max(1, hit_size))
     if grow:
         return min(target_t1 + delta, capacity)
@@ -26,7 +26,7 @@ def prefers_t1_victim(
     target_t1: int,
     incoming_in_b2: bool,
 ) -> bool:
-    """Return whether ARC's replacement rule should scan T1 before T2."""
+    """ARC 替换规则是否应先在 T1 中找 victim。"""
     return t1_size > target_t1 or (incoming_in_b2 and t1_size == target_t1)
 
 
@@ -129,7 +129,7 @@ class LRUPolicy:
 
 
 class ARCPolicy:
-    """Pin-aware GDN ARC admission and replacement state machine."""
+    """感知 pin 的 GDN 检查点 ARC 准入与替换状态机。"""
 
     name = "arc"
 
@@ -139,8 +139,7 @@ class ARCPolicy:
         self._t2: OrderedDict[int, int] = OrderedDict()
         self._b1: OrderedDict[int, None] = OrderedDict()
         self._b2: OrderedDict[int, None] = OrderedDict()
-        # A reservation occupies logical ARC capacity before it has a canonical identity;
-        # the identity itself belongs to the owner, the policy only tracks the partition.
+        # 预留在拿到 canonical 身份之前就占用 ARC 逻辑容量；身份归 owner 管，策略只记分区。
         self._pending_t1: set[int] = set()
         self._pending_t2: set[int] = set()
         self.target_t1 = 0
@@ -154,7 +153,7 @@ class ARCPolicy:
         evictable: Callable[[int], bool],
         need_victim: bool,
     ) -> Admission:
-        """Adapt ``target_t1`` for a ghost hit first, then pick the victim under the new target."""
+        """先按 ghost 命中调整 ``target_t1``，再按新目标挑 victim。"""
         ghost = None
         target = self.target_t1
         if incoming_key in self._b1:
@@ -199,7 +198,7 @@ class ARCPolicy:
             self._b1.popitem(last=False)
 
     def apply_admission(self, decision: Admission, slot: int) -> None:
-        """Commit a feasible decision once the owner holds the physical slot."""
+        """owner 取得物理 slot 后提交一个可行的决策。"""
         if not decision.feasible:
             raise RuntimeError("ARC 不可行的 admission 决策不能提交")
         if decision.victim_slot != -1:
@@ -263,7 +262,7 @@ class ARCPolicy:
 
 
 def make_replacement_policy(policy: str, capacity: int) -> ReplacementPolicy:
-    """Create a GDN replacement policy for a fixed physical-slot capacity."""
+    """按固定物理槽位容量创建 GDN 检查点替换策略。"""
     if policy == "lru":
         return LRUPolicy()
     if policy == "arc":

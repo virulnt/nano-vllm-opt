@@ -53,7 +53,7 @@ def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def quant_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-output-channel INT8 权重量化。"""
+    """Per-output-channel INT8 RTN 权重量化；只供 SmoothQuant 等离线 oracle 使用，运行时不在线量化。"""
     absmax = w.abs().amax(dim=-1)
     scale = (absmax / _SYM_MAX).clamp(min=torch.finfo(torch.float16).tiny)
     w_q = (w / scale[:, None]).round().clamp(-_SYM_MAX, _SYM_MAX).to(torch.int8)

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from myvllm.engine.kv.quant import (
-    CANONICAL_KVCACHE_DTYPES,
     KVQuantMode,
     get_kv_quant_mode,
     normalize_kvcache_dtype,
@@ -31,8 +30,6 @@ def _cuda_gdn_decode_frontend_error(config: "Config") -> str | None:
     architectures = getattr(config.hf_config, "architectures", None) or []
     if "Qwen3_5ForCausalLM" not in architectures:
         return "CUDA GDN decode frontend 只支持 Qwen3.5 text-only"
-    if config.tensor_parallel_size != 1:
-        return "CUDA GDN decode frontend 只支持 tensor_parallel_size=1"
 
     geometry = (
         getattr(config.hf_config, "linear_num_key_heads", None),
@@ -74,8 +71,6 @@ def _cuda_decode_qkv_preprocess_error(config: "Config") -> str | None:
         KVQuantMode.FP8_PER_TOKEN_HEAD,
     ):
         return "CUDA decode QK preprocess 只支持 INT8/FP8 per-token-head KV"
-    if config.tensor_parallel_size != 1:
-        return "CUDA decode QK preprocess 只支持 tensor_parallel_size=1"
     if config.kvcache_block_size != 16:
         return "CUDA decode QK preprocess v1 要求 kvcache_block_size=16"
 
@@ -191,10 +186,17 @@ def run_preflight(
     auto_config_loader: Callable[[str], Any],
     artifact_inspector: Callable[..., Any],
 ) -> None:
-    """规范化 Config，并拒绝不支持的执行组合。"""
-    assert os.path.isdir(config.model)
-    assert config.kvcache_block_size >= 16
-    assert (config.kvcache_block_size & (config.kvcache_block_size - 1)) == 0
+    """规范化 Config，并拒绝不支持的执行组合。
+
+    用户可见的校验一律显式抛错而非 ``assert``：``python -O`` 会剥掉断言，非法配置会被静默放行。
+    """
+    if not os.path.isdir(config.model):
+        raise ValueError(f"model 目录不存在：{config.model!r}")
+    if config.tensor_parallel_size != 1:
+        raise ValueError("仅支持 tensor_parallel_size=1（tp=1）")
+    block_size = config.kvcache_block_size
+    if block_size < 16 or block_size & (block_size - 1):
+        raise ValueError(f"kvcache_block_size 必须是不小于 16 的 2 的幂，实际 {block_size}")
 
     canonical = normalize_kvcache_dtype(config.kvcache_dtype)
     if canonical != config.kvcache_dtype:
@@ -204,7 +206,6 @@ def run_preflight(
             canonical,
         )
         config.kvcache_dtype = canonical
-    assert config.kvcache_dtype in CANONICAL_KVCACHE_DTYPES
 
     if config.decode_qkv_preprocess_backend not in ("auto", "unfused", "cuda"):
         raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
@@ -218,17 +219,17 @@ def run_preflight(
     if config.quantization == "w8a8":
         logger.info("quantization 'w8a8' 规范化为 'w8a8_int8'")
         config.quantization = "w8a8_int8"
-    assert config.quantization in (
-        None,
-        "int8",
-        "w8a8_int8",
-        "w8a8_fp8",
-    )
+    if config.quantization not in (None, "w8a8_int8", "w8a8_fp8"):
+        raise ValueError(
+            f"quantization 必须是 None、'w8a8_int8' 或 'w8a8_fp8'（compressed-tensors 产物），实际 {config.quantization!r}"
+        )
 
     _resolve_operator_backend(config)
 
-    assert config.attention_backend in ("flash_attn", "triton", "cuda")
-    assert config.kv_eviction_recent_window >= 0
+    if config.attention_backend not in ("flash_attn", "triton", "cuda"):
+        raise ValueError(f"attention_backend 必须是 'flash_attn'、'triton' 或 'cuda'，实际 {config.attention_backend!r}")
+    if config.kv_eviction_recent_window < 0:
+        raise ValueError("kv_eviction_recent_window 必须 >= 0")
 
     if not (0.0 <= config.kv_eviction_low_watermark < config.kv_eviction_high_watermark <= 1.0):
         raise ValueError("KV eviction watermark 必须满足 0 <= low < high <= 1")
@@ -238,13 +239,10 @@ def run_preflight(
         raise ValueError("KV eviction preemption threshold 必须 >= 1")
 
     if config.kv_eviction_min_retained_tokens is not None:
-        assert config.tensor_parallel_size == 1, "KV 驱逐仅支持 tp=1"
-        assert config.kv_eviction_min_retained_tokens >= config.kvcache_block_size, (
-            "KV eviction retention floor 必须至少为一个 block size"
-        )
-        assert config.kv_eviction_min_retained_tokens % config.kvcache_block_size == 0, (
-            "KV eviction retention floor 必须对齐 block size"
-        )
+        if config.kv_eviction_min_retained_tokens < config.kvcache_block_size:
+            raise ValueError("KV eviction retention floor 必须至少为一个 block size")
+        if config.kv_eviction_min_retained_tokens % config.kvcache_block_size:
+            raise ValueError("KV eviction retention floor 必须对齐 block size")
 
     if config.prefix_cache_eviction_policy not in ("legacy", "lru", "arc"):
         raise ValueError("prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'")
@@ -298,10 +296,14 @@ def run_preflight(
         if config.hybrid_swap_host_bytes < 1:
             raise ValueError("hybrid_swap_host_bytes 必须为正整数或 None")
 
-    assert config.speculative_method in ("ngram", "eagle3")
-    assert config.num_speculative_tokens >= 1
-    assert config.ngram_max >= config.ngram_min >= 1
-    assert config.ngram_corpus_max_entries >= 1
+    if config.speculative_method not in ("ngram", "eagle3"):
+        raise ValueError(f"speculative_method 必须是 'ngram' 或 'eagle3'，实际 {config.speculative_method!r}")
+    if config.num_speculative_tokens < 1:
+        raise ValueError("num_speculative_tokens 必须 >= 1")
+    if not config.ngram_max >= config.ngram_min >= 1:
+        raise ValueError("ngram 窗口必须满足 ngram_max >= ngram_min >= 1")
+    if config.ngram_corpus_max_entries < 1:
+        raise ValueError("ngram_corpus_max_entries 必须 >= 1")
 
     if type(config.w8a8_producer_fusion) is not bool:
         raise TypeError("w8a8_producer_fusion 必须是 bool")
@@ -315,12 +317,8 @@ def run_preflight(
         raise ValueError("w8a8_int8_gemm_backend 必须是 'triton'、'cuda' 或 'cutlass'")
     if config.w8a8_fp8_producer_backend not in ("triton", "cuda"):
         raise ValueError("w8a8_fp8_producer_backend 必须是 'triton' 或 'cuda'")
-    assert config.w8a8_fp8_gemm_backend in (
-        "scaled_mm",
-        "triton_epilogue",
-        "cutlass",
-        "cuda",
-    )
+    if config.w8a8_fp8_gemm_backend not in ("scaled_mm", "triton_epilogue", "cutlass", "cuda"):
+        raise ValueError("w8a8_fp8_gemm_backend 必须是 'scaled_mm'、'triton_epilogue'、'cutlass' 或 'cuda'")
 
     # 先从 artifact 顶层格式推导量化执行方案。
     config_path = os.path.join(config.model, "config.json")
@@ -355,11 +353,12 @@ def run_preflight(
         raise ValueError("w8a8_fp8_producer_backend='cuda' 只能与 quantization='w8a8_fp8' 一起使用")
 
     if config.quantization in ("w8a8_int8", "w8a8_fp8"):
-        config.quant_artifact_metadata = artifact_inspector(
-            config.model,
-            tensor_parallel_size=config.tensor_parallel_size,
-        )
-        assert config.quant_artifact_metadata.execution_plan == config.quantization
+        config.quant_artifact_metadata = artifact_inspector(config.model)
+        if config.quant_artifact_metadata.execution_plan != config.quantization:
+            raise RuntimeError(
+                f"artifact 执行方案 {config.quant_artifact_metadata.execution_plan!r} "
+                f"与 quantization={config.quantization!r} 不一致"
+            )
     elif not config.w8a8_producer_fusion:
         raise ValueError("w8a8_producer_fusion 只能用于 W8A8 quantization")
 
@@ -427,9 +426,6 @@ def run_preflight(
 
     if is_qwen35:
         unsupported = []
-
-        if config.tensor_parallel_size != 1:
-            unsupported.append("tensor_parallel_size 必须为 1")
 
         if config.kvcache_dtype == "fp16":
             if config.attention_backend != "flash_attn":
@@ -515,10 +511,8 @@ def run_preflight(
     )
 
     if config.speculative_method == "eagle3":
-        assert config.eagle3_model is not None and os.path.isdir(config.eagle3_model), (
-            "speculative_method='eagle3' 需要有效 eagle3_model 目录"
-        )
-        assert config.tensor_parallel_size == 1, "EAGLE-3 不支持 tensor_parallel_size>1"
+        if config.eagle3_model is None or not os.path.isdir(config.eagle3_model):
+            raise ValueError("speculative_method='eagle3' 需要有效 eagle3_model 目录")
 
         config_path = os.path.join(
             config.eagle3_model,
@@ -535,13 +529,13 @@ def run_preflight(
         ):
             target = getattr(config.hf_config, key)
             draft = eagle_config.get(key)
-            assert draft == target, f"EAGLE-3 checkpoint {key}={draft!r} 与目标模型 {key}={target!r} 不一致"
+            if draft != target:
+                raise ValueError(f"EAGLE-3 checkpoint {key}={draft!r} 与目标模型 {key}={target!r} 不一致")
 
         if config.eagle3_draft_kv_max_tokens is None:
             config.eagle3_draft_kv_max_tokens = config.max_model_len
-        assert config.eagle3_draft_kv_max_tokens >= 1
-
-    assert config.tensor_parallel_size == 1, "仅支持 tensor_parallel_size=1（tp=1）"
+        if config.eagle3_draft_kv_max_tokens < 1:
+            raise ValueError("eagle3_draft_kv_max_tokens 必须 >= 1")
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
         # 放在 max_model_len 截断之后：index 行宽随它变。runtime_memory 构造 manager 后用同一个

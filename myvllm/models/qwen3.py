@@ -27,7 +27,7 @@ def get_decode_qkv_preprocess_backend() -> str:
 
 
 class Qwen3Attention(nn.Module):
-    """单卡 Qwen3 GQA block over flattened token-major activations.
+    """单卡 Qwen3 GQA 块，输入为按 token 展平的激活。
 
     无 QKV bias 的模型在 RoPE 前应用 Q/K RMSNorm；W8A8 路径可直接消费上游
     RMSNorm 产生的 A8。
@@ -46,13 +46,10 @@ class Qwen3Attention(nn.Module):
         rope_scaling: dict | None = None,
     ) -> None:
         super().__init__()
-        tp_size = 1
         self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
+        self.num_heads = num_heads
         self.total_num_kv_heads = num_kv_heads
-        assert self.total_num_kv_heads % tp_size == 0
-        self.num_kv_heads = self.total_num_kv_heads // tp_size
+        self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim or hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -110,7 +107,7 @@ class Qwen3Attention(nn.Module):
 
     def _forward_qkv(self, positions: torch.Tensor, qkv: torch.Tensor) -> torch.Tensor:
         context = get_context()
-        if getattr(self, "decode_qkv_preprocess_backend", "unfused") == "cuda" and not context.is_prefill:
+        if self.decode_qkv_preprocess_backend == "cuda" and not context.is_prefill:
             q = self.attn.preprocess_and_store(
                 qkv,
                 positions,

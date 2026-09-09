@@ -65,7 +65,7 @@ def varlen_prefill_triton(q, k, v, metadata, softmax_scale):
     )
 
 
-def _varlen_prefill_cuda(q, k, v, metadata, softmax_scale, block_table=None):
+def varlen_prefill_cuda(q, k, v, metadata, softmax_scale, block_table=None):
     from operators.attention.cuda import flash_attn_varlen_func_cuda as impl
 
     return impl(
@@ -82,11 +82,7 @@ def _varlen_prefill_cuda(q, k, v, metadata, softmax_scale, block_table=None):
     )
 
 
-def varlen_prefill_cuda(q, k, v, metadata, softmax_scale):
-    return _varlen_prefill_cuda(q, k, v, metadata, softmax_scale)
-
-
-def _varlen_prefill_flash(q, k, v, metadata, softmax_scale, block_table=None):
+def varlen_prefill_flash(q, k, v, metadata, softmax_scale, block_table=None):
     return _import_flash_attn().flash_attn_varlen_func(
         q,
         k,
@@ -99,10 +95,6 @@ def _varlen_prefill_flash(q, k, v, metadata, softmax_scale, block_table=None):
         causal=True,
         block_table=block_table,
     )
-
-
-def varlen_prefill_flash(q, k, v, metadata, softmax_scale):
-    return _varlen_prefill_flash(q, k, v, metadata, softmax_scale)
 
 
 def paged_prefill_triton(q, storage, metadata, softmax_scale):
@@ -121,7 +113,7 @@ def paged_prefill_triton(q, storage, metadata, softmax_scale):
 
 
 def paged_prefill_cuda(q, storage, metadata, softmax_scale):
-    return _varlen_prefill_cuda(
+    return varlen_prefill_cuda(
         q,
         storage.k_cache,
         storage.v_cache,
@@ -132,7 +124,7 @@ def paged_prefill_cuda(q, storage, metadata, softmax_scale):
 
 
 def paged_prefill_flash(q, storage, metadata, softmax_scale):
-    return _varlen_prefill_flash(
+    return varlen_prefill_flash(
         q,
         storage.k_cache,
         storage.v_cache,
@@ -341,7 +333,7 @@ def _import_flash_attn():
     try:
         import flash_attn
     except ImportError as error:
-        raise ImportError("attention_backend='flash_attn' 需要 flash-attn；默认 triton 后端无需安装") from error
+        raise ImportError("attention_backend='flash_attn' 需要安装 flash-attn") from error
     return flash_attn
 
 
@@ -514,7 +506,63 @@ def _require_int8_storage(
         raise TypeError("8-bit backend 要求 K/V 缩放页为 float32")
 
 
-class TorchReferenceKVBackend:
+class _GroupedPrefillBackend:
+    """8-bit KV backend 共用流程：先全批写 cache，再按 prefill 分组读取。
+
+    子类提供 ``_store``、``_prefill_attention`` 与 ``decode_cached``。
+    """
+
+    def prefill(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+        softmax_scale: float,
+    ) -> torch.Tensor:
+        groups = _validated_prefill_groups(metadata, q.size(0))
+        self._store(k, v, storage, metadata)
+
+        if groups is None:
+            return self._prefill_attention(
+                q,
+                k,
+                v,
+                storage,
+                metadata,
+                softmax_scale,
+            )
+
+        return torch.cat(
+            [
+                self._prefill_attention(
+                    q[group.query_start : group.query_end],
+                    k[group.query_start : group.query_end],
+                    v[group.query_start : group.query_end],
+                    storage,
+                    group,
+                    softmax_scale,
+                )
+                for group in groups
+            ],
+            dim=0,
+        )
+
+    def decode(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        storage: KVCacheStorage,
+        metadata: Context,
+        softmax_scale: float,
+    ) -> torch.Tensor:
+        self._store(k, v, storage, metadata)
+        return self.decode_cached(q, storage, metadata, softmax_scale)
+
+
+class TorchReferenceKVBackend(_GroupedPrefillBackend):
     """PyTorch INT8 correctness reference backend。"""
 
     @staticmethod
@@ -560,43 +608,6 @@ class TorchReferenceKVBackend:
     ) -> torch.Tensor:
         raise RuntimeError("融合 Qwen3 decode 前处理只支持原生量化 KV backend")
 
-    def prefill(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-        softmax_scale: float,
-    ) -> torch.Tensor:
-        groups = _validated_prefill_groups(metadata, q.size(0))
-        self._store(k, v, storage, metadata)
-
-        if groups is None:
-            return self._prefill_attention(
-                q,
-                k,
-                v,
-                storage,
-                metadata,
-                softmax_scale,
-            )
-
-        return torch.cat(
-            [
-                self._prefill_attention(
-                    q[group.query_start : group.query_end],
-                    k[group.query_start : group.query_end],
-                    v[group.query_start : group.query_end],
-                    storage,
-                    group,
-                    softmax_scale,
-                )
-                for group in groups
-            ],
-            dim=0,
-        )
-
     @staticmethod
     def _prefill_attention(
         q: torch.Tensor,
@@ -628,18 +639,6 @@ class TorchReferenceKVBackend:
             scale=softmax_scale,
         )
 
-    def decode(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-        softmax_scale: float,
-    ) -> torch.Tensor:
-        self._store(k, v, storage, metadata)
-        return self.decode_cached(q, storage, metadata, softmax_scale)
-
     def decode_cached(
         self,
         q: torch.Tensor,
@@ -661,7 +660,7 @@ class TorchReferenceKVBackend:
         )
 
 
-class QuantizedKVBackend:
+class QuantizedKVBackend(_GroupedPrefillBackend):
     """INT8/FP8 KV 写入与 attention backend 调度。"""
 
     _PAYLOAD_DTYPE = {
@@ -810,43 +809,6 @@ class QuantizedKVBackend:
                 layer_id=storage.layer_id,
             )
 
-    def prefill(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-        softmax_scale: float,
-    ) -> torch.Tensor:
-        groups = _validated_prefill_groups(metadata, q.size(0))
-        self._store(k, v, storage, metadata)
-
-        if groups is None:
-            return self._prefill_attention(
-                q,
-                k,
-                v,
-                storage,
-                metadata,
-                softmax_scale,
-            )
-
-        return torch.cat(
-            [
-                self._prefill_attention(
-                    q[group.query_start : group.query_end],
-                    k[group.query_start : group.query_end],
-                    v[group.query_start : group.query_end],
-                    storage,
-                    group,
-                    softmax_scale,
-                )
-                for group in groups
-            ],
-            dim=0,
-        )
-
     def _prefill_attention(
         self,
         q: torch.Tensor,
@@ -873,18 +835,6 @@ class QuantizedKVBackend:
 
         # Prefix/chunked prefill 从量化 paged cache 读取。
         return self._paged_prefill_impl(q, storage, metadata, softmax_scale)
-
-    def decode(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        storage: KVCacheStorage,
-        metadata: Context,
-        softmax_scale: float,
-    ) -> torch.Tensor:
-        self._store(k, v, storage, metadata)
-        return self.decode_cached(q, storage, metadata, softmax_scale)
 
     def decode_cached(
         self,
@@ -934,8 +884,11 @@ def set_kv_backend(backend: KVCacheBackend) -> None:
 
 
 def get_kv_backend() -> KVCacheBackend:
-    """返回当前进程共享的 KV backend。"""
-    global _KV_BACKEND
+    """返回当前进程共享的 KV backend。
+
+    Raises:
+        RuntimeError: 尚未由 ``install_process_backends`` 设置。
+    """
     if _KV_BACKEND is None:
-        _KV_BACKEND = build_kv_backend("fp16", "triton")
+        raise RuntimeError("KV backend 未初始化，需先由 install_process_backends 调用 set_kv_backend")
     return _KV_BACKEND

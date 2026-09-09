@@ -11,7 +11,7 @@ from myvllm.engine.hybrid.state import HybridStatePool
 
 
 class HybridPrefixTransferManager:
-    """管理 prefix capture/restore 及其资源回收。"""
+    """管理 prefix capture/restore 及其资源回收；直接实现 ``Scheduler`` 的 ``HybridPrefixHooks``。"""
 
     def __init__(
         self,
@@ -24,11 +24,11 @@ class HybridPrefixTransferManager:
         # 同一 host checkpoint 可被多个请求同时 restore。
         self._prefix_restores: dict[tuple[int, int], HybridPrefixTransfer] = {}
 
-    def capture_available(self) -> bool:
+    def prefix_capture_available(self) -> bool:
         """是否有 staging 可发起 capture。"""
         return self.offload.free_staging() > 0
 
-    def start_capture(self, seq_id: int, host_slot: int) -> bool:
+    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
         """发起 GDN capture；无 staging 时返回 False。"""
         try:
             transfer = self.offload.start_capture(host_slot, seq_id)
@@ -37,11 +37,11 @@ class HybridPrefixTransferManager:
         self._prefix_captures[host_slot] = transfer
         return True
 
-    def staging_free(self) -> int:
+    def prefix_staging_free(self) -> int:
         """空闲 staging 份数；降级要给同一次准入里的恢复留出一份时需要确切数量。"""
         return self.offload.free_staging()
 
-    def start_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
+    def start_prefix_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
         """发起 GPU 检查点降级；无 staging 时返回 False。与 capture 共用按 host 槽位的轮询与回收。"""
         try:
             transfer = self.offload.start_demotion(host_slot, checkpoint_slot)
@@ -50,13 +50,13 @@ class HybridPrefixTransferManager:
         self._prefix_captures[host_slot] = transfer
         return True
 
-    def restore_available(self) -> bool:
+    def prefix_restore_available(self) -> bool:
         """是否有 staging 和 active slot 可发起 restore。"""
         return self.offload.free_staging() > 0 and self.states.free_slots > 0
 
-    def start_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
+    def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
         """预留 active slot 并发起 restore；``backfill_slot`` 为 -1 时不回填 GPU 检查点。"""
-        if not self.restore_available():
+        if not self.prefix_restore_available():
             return False
 
         destination_slot = self.states.reserve_slot(seq_id)
@@ -69,15 +69,15 @@ class HybridPrefixTransferManager:
         self._prefix_restores[seq_id, host_slot] = transfer
         return True
 
-    def order_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
+    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
         """让 compute stream 等待 restore 完成。"""
         self.offload.wait_on_compute(self._prefix_restores[seq_id, host_slot])
 
-    def release_restore(self, seq_id: int, host_slot: int) -> None:
+    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None:
         """restore 完成后归还 staging。"""
         self.offload.release(self._prefix_restores.pop((seq_id, host_slot)))
 
-    def cancel_restore(self, seq_id: int, host_slot: int) -> None:
+    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
         """取消 restore，并安全回收 staging 与 active slot。"""
         transfer = self._prefix_restores.pop((seq_id, host_slot), None)
         if transfer is not None:
@@ -89,14 +89,14 @@ class HybridPrefixTransferManager:
             transfer.state_slot if transfer else -1,
         )
 
-    def poll_capture(self, host_slot: int) -> bool:
+    def poll_prefix_capture(self, host_slot: int) -> bool:
         """轮询 capture。"""
         return self.offload.poll(self._prefix_captures[host_slot])
 
-    def release_capture(self, host_slot: int) -> None:
+    def release_prefix_capture(self, host_slot: int) -> None:
         """归还已完成 capture 的 staging。"""
         self.offload.release(self._prefix_captures.pop(host_slot))
 
-    def poll_restore(self, seq_id: int, host_slot: int) -> bool:
+    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
         """轮询 restore。"""
         return self.offload.poll(self._prefix_restores[seq_id, host_slot])

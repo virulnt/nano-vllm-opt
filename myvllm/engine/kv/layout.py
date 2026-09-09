@@ -10,12 +10,9 @@ from myvllm.engine.kv.quant import (
 )
 
 
-def _kv_dims(
-    hf_config,
-    world_size: int,
-) -> tuple[int, int, int]:
-    """返回 KV layer 数、每卡 KV heads 和 head_dim。"""
-    num_kv_heads = hf_config.num_key_value_heads // world_size
+def _kv_dims(hf_config) -> tuple[int, int, int]:
+    """返回 KV layer 数、KV heads 和 head_dim。"""
+    num_kv_heads = hf_config.num_key_value_heads
     head_dim = getattr(
         hf_config,
         "head_dim",
@@ -35,11 +32,10 @@ def kv_block_bytes(
     hf_config,
     block_size: int,
     kvcache_dtype: str,
-    world_size: int = 1,
     enable_eviction_score: bool = True,
 ) -> int:
     """返回单个物理 KV block 的总字节数。"""
-    num_layers, num_kv_heads, head_dim = _kv_dims(hf_config, world_size)
+    num_layers, num_kv_heads, head_dim = _kv_dims(hf_config)
     # K/V 两路。
     slots = 2 * num_layers * block_size * num_kv_heads
     mode = get_kv_quant_mode(kvcache_dtype)
@@ -61,7 +57,6 @@ def build_kv_cache(
     block_size: int,
     kvcache_dtype: str,
     device,
-    world_size: int = 1,
     enable_eviction_score: bool = True,
 ) -> tuple[
     torch.Tensor,
@@ -69,7 +64,7 @@ def build_kv_cache(
     torch.Tensor | None,
 ]:
     """构造 KV payload、可选 scale cache 和 eviction score。"""
-    num_layers, num_kv_heads, head_dim = _kv_dims(hf_config, world_size)
+    num_layers, num_kv_heads, head_dim = _kv_dims(hf_config)
     payload_shape = (
         2,
         num_layers,

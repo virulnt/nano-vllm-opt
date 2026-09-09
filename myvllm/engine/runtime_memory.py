@@ -73,7 +73,7 @@ def sample_memory_profile() -> MemoryProfile:
 
 
 def plan_runtime_memory(
-    config, before_gdn: MemoryProfile, world_size: int, after_gdn: MemoryProfile | None = None
+    config, before_gdn: MemoryProfile, after_gdn: MemoryProfile | None = None
 ) -> RuntimeMemoryPlan:
     """计算 GDN/KV/swap 的固定资源几何。
 
@@ -85,10 +85,9 @@ def plan_runtime_memory(
     checkpoint_slots = (
         config.hybrid_state_cache_slots if is_hybrid_model(hf_config) and config.enable_prefix_cache else 0
     )
-    # CPU 检查点层的 staging 也在前向期间常驻，不能留到 KV 池分配之后。
     host_capacity = (
         host_checkpoint_capacity(
-            hf_config, config.hybrid_state_host_bytes, world_size, config.hybrid_state_checkpoint_dtype
+            hf_config, config.hybrid_state_host_bytes, config.hybrid_state_checkpoint_dtype
         )
         if is_hybrid_model(hf_config)
         else 0
@@ -96,10 +95,8 @@ def plan_runtime_memory(
     staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
     active_slots = config.max_num_seqs if is_hybrid_model(hf_config) else 0
     resident = (
-        hybrid_state_bytes(hf_config, active_slots, world_size)
-        + hybrid_checkpoint_bytes(
-            hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype, world_size
-        )
+        hybrid_state_bytes(hf_config, active_slots)
+        + hybrid_checkpoint_bytes(hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype)
         if active_slots
         else 0
     )
@@ -115,8 +112,8 @@ def plan_runtime_memory(
             f"hybrid_state_cache_slots={config.hybrid_state_cache_slots} 或 hybrid_state_host_staging_slots={staging_slots}"
         )
     enable_score = config.kv_eviction_min_retained_tokens is not None
-    block_bytes = kv_block_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype, world_size, enable_score)
-    transfer_bytes = kv_block_transfer_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype, world_size)
+    block_bytes = kv_block_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype, enable_score)
+    transfer_bytes = kv_block_transfer_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype)
     max_blocks = (config.max_model_len + config.kvcache_block_size - 1) // config.kvcache_block_size
     swap_reserve = 0
     if config.preemption_recovery == "hybrid_swap":
@@ -124,7 +121,7 @@ def plan_runtime_memory(
         # 满长度 checkpoint，按上界预留，避免 KV 池静默超出 gpu_memory_utilization。
         swap_reserve = (
             min(config.hybrid_swap_chunk_bytes, max_blocks * block_bytes)
-            + hybrid_state_bytes(hf_config, 1, world_size)
+            + hybrid_state_bytes(hf_config, 1)
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
     profile = after_gdn or before_gdn
@@ -162,16 +159,16 @@ def plan_runtime_memory(
 
 
 def allocate_hybrid_state_resources(
-    plan: RuntimeMemoryPlan, config, model, device, world_size: int
+    plan: RuntimeMemoryPlan, config, model, device
 ) -> tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]:
     """按规划分配 GDN 资源；KV 块数必须在随后第二次采样后推导。"""
     if not plan.gdn_active_slots:
         return None, None, None
-    state_pool = HybridStatePool(config.hf_config, plan.gdn_active_slots, device, world_size)
+    state_pool = HybridStatePool(config.hf_config, plan.gdn_active_slots, device)
     bind_hybrid_state_to_modules(model, state_pool)
     checkpoints = (
         HybridStateCheckpointPool(
-            config.hf_config, plan.gdn_checkpoint_slots, device, world_size, config.hybrid_state_checkpoint_dtype
+            config.hf_config, plan.gdn_checkpoint_slots, device, config.hybrid_state_checkpoint_dtype
         )
         if plan.gdn_checkpoint_slots
         else None
@@ -184,7 +181,6 @@ def allocate_hybrid_state_resources(
             config.hf_config,
             plan.prefix_host_capacity,
             plan.gdn_staging_slots,
-            world_size,
             checkpoints,
             config.hybrid_state_checkpoint_dtype,
         )
@@ -213,14 +209,12 @@ def allocate_runtime_resources(
     config,
     model,
     device,
-    world_size: int,
-    rank: int,
     state_resources: tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]
     | None = None,
 ) -> RuntimeResources:
     """分配 KV/swap 并将唯一 resolved block 数回写给 scheduler 和 benchmark。"""
     if state_resources is None:
-        state_resources = allocate_hybrid_state_resources(plan, config, model, device, world_size)
+        state_resources = allocate_hybrid_state_resources(plan, config, model, device)
     state_pool, checkpoints, offload = state_resources
     config.num_kvcache_blocks = plan.num_kv_blocks
     enable_score = config.kv_eviction_min_retained_tokens is not None
@@ -230,7 +224,6 @@ def allocate_runtime_resources(
         config.kvcache_block_size,
         config.kvcache_dtype,
         device,
-        world_size,
         enable_score,
     )
     bound_layers = bind_kv_cache_to_modules(model, payload, scale_cache, score_sum)

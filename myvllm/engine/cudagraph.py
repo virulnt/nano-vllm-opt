@@ -61,50 +61,23 @@ class CUDAGraphManager:
 
     def current_signature(self) -> tuple[str, ...]:
         """返回影响 graph kernel 拓扑的配置签名。"""
+        config = self.config
         return (
-            str(Path(self.config.model).resolve()),
-            getattr(self.config, "kvcache_dtype", "fp16"),
-            getattr(self.config, "attention_backend", "flash_attn"),
-            getattr(self.config, "quantization", None),
-            getattr(self.config, "w8a8_producer_fusion", True),
-            getattr(
-                self.config,
-                "decode_qkv_preprocess_backend",
-                "unfused",
-            ),
-            getattr(
-                self.config,
-                "w8a8_int8_gemm_backend",
-                "triton",
-            ),
-            getattr(
-                self.config,
-                "w8a8_int8_producer_backend",
-                "triton",
-            ),
-            getattr(
-                self.config,
-                "w8a8_fp8_producer_backend",
-                "triton",
-            ),
-            getattr(
-                self.config,
-                "w8a8_fp8_gemm_backend",
-                "triton_epilogue",
-            ),
+            str(Path(config.model).resolve()),
+            config.kvcache_dtype,
+            config.attention_backend,
+            config.quantization,
+            config.w8a8_producer_fusion,
+            config.decode_qkv_preprocess_backend,
+            config.w8a8_int8_gemm_backend,
+            config.w8a8_int8_producer_backend,
+            config.w8a8_fp8_producer_backend,
+            config.w8a8_fp8_gemm_backend,
             "qwen3-decode-qkv-preprocess-v1",
             "hybrid-exact-bucket-v1",
-            getattr(
-                self.config,
-                "gdn_decode_frontend_backend",
-                "unfused",
-            ),
+            config.gdn_decode_frontend_backend,
             "gdn-decode-frontend-v1",
-            getattr(
-                self.config,
-                "gdn_decode_core_backend",
-                "fla",
-            ),
+            config.gdn_decode_core_backend,
             "gdn-decode-core-v2-packed-ba",
             "decode-metadata-persistent-v1",
         )
