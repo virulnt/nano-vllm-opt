@@ -24,19 +24,27 @@
       "engine_overrides": {
         "gpu_memory_utilization": 0.9,
         "hybrid_state_cache_interval": 512,
-        "hybrid_state_cache_slots": 8,
         "hybrid_state_host_bytes": 2147483648,
         "hybrid_state_host_staging_slots": 2,
-        "num_kvcache_blocks": 13004,
-        "hybrid_state_checkpoint_dtype": "fp32"
+        "num_kvcache_blocks": 13004
       },
       "groups": 3,
       "scenarios": {
-        "high": {
-          "trace_time_stretch": 6.0
+        "ample": {
+          "trace_time_stretch": 6.0,
+          "engine_overrides": {
+            "hybrid_state_cache_slots": 8
+          }
         },
-        "low": {
-          "trace_time_stretch": 12.0
+        "tight": {
+          "trace_time_stretch": 6.0,
+          "engine_overrides": {
+            "hybrid_state_cache_slots": 6
+          },
+          "arms": [
+            "gpu_only",
+            "host_async"
+          ]
         }
       },
       "seeds": [
@@ -158,11 +166,55 @@
         20260954,
         20260955
       ]
+    },
+    "table3_pressure": {
+      "engine_overrides": {
+        "gpu_memory_utilization": 0.9,
+        "num_kvcache_blocks": 1024,
+        "enable_prefix_cache": false
+      },
+      "engine_overrides_by_arm": {
+        "hybrid_swap": {
+          "hybrid_swap_host_bytes": 2147483648
+        },
+        "hybrid_swap_watermark": {
+          "hybrid_swap_host_bytes": 2147483648
+        }
+      },
+      "groups": 3,
+      "seeds": [
+        20260981,
+        20260982,
+        20260983
+      ],
+      "scenarios": {
+        "medium": {
+          "offered_rate_req_s": 0.45
+        },
+        "high": {
+          "offered_rate_req_s": 0.55
+        }
+      },
+      "workload": {
+        "traffic_pattern": "unique",
+        "prompt_tokens": 1024,
+        "output_tokens": 1024,
+        "max_model_len": 2112,
+        "max_num_batched_tokens": 2048,
+        "max_num_seqs": 16,
+        "warmup_duration_s": 60.0,
+        "measurement_duration_s": 180.0,
+        "drain_timeout_s": 300.0,
+        "slo_ttft_ms": 2000.0,
+        "slo_tpot_ms": 50.0,
+        "timeline_bin_s": 1.0
+      }
     }
   },
   "metadata": {
-    "note": "README 全量重测：所有表使用固定矩阵，GPU GDN checkpoint pool 为 8 slots / 512 tokens。",
-    "torch_compile_disable": "0"
+    "note": "README 全量重测：表 2 以 ample(8 槽)/tight(6 槽) 两个 GPU checkpoint 预算合并，当前默认 checkpoint dtype/materialization；表 3 主表为自然压力下 recompute/hybrid_swap × 水位 2×2，固定抢占表降为机制实验。",
+    "torch_compile_disable": "0",
+    "table3_pressure_calibration": "压力档由 recompute+水位关闭单臂、单 seed(20260980)、120 s measurement 的标定扫描预先选定并冻结：0.25/0.35 req/s 无抢占；0.45 req/s 抢占 11 次/56 请求（中等）；0.55 req/s 抢占 27 次/68 请求、重复抢占 9 次，输出吞吐仍随负载上升、未饱和（高）。四臂共用这两个 rate，不按臂调整。"
   },
   "models": {
     "bf16_model": "/home/wangjinxi/huggingface/Qwen3.5-4B",

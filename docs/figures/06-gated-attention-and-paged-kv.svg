@@ -177,7 +177,7 @@
 <text x="80.00" y="1269.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">BF16：2·8·4·256·2 B = 32,768 B</text>
 <text x="80.00" y="1291.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">FP8 ：2·8·4·256·1 B + 2·8·4·4 B = 16,640 B  →  同显存下 1.97× token</text>
 <text x="520.00" y="1269.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">README §4 实测（W8A8 权重）：</text>
-<text x="520.00" y="1291.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">167,680 → 330,496 token</text>
+<text x="520.00" y="1291.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">149,248 → 294,032 token</text>
 <rect x="938.00" y="760.00" width="814.00" height="540.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
 <text x="956.00" y="791.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">C  /  一次 forward 内的读取语义：按 prefill_groups 分段</text>
 <text x="960.00" y="834.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">group 类型</text>

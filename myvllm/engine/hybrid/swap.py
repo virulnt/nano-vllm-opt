@@ -8,7 +8,7 @@ from time import monotonic
 
 import torch
 
-from myvllm.engine.hybrid.state import HybridStatePool
+from myvllm.engine.hybrid.state import HybridStatePool, hybrid_state_bytes
 from myvllm.engine.kv.layout import kv_block_bytes
 
 
@@ -166,6 +166,35 @@ def kv_block_transfer_bytes(
     )
 
 
+@dataclass(frozen=True)
+class SwapHostGeometry:
+    """只由配置决定的 swap host 页几何；auto 份数据此推导，分配后逐项核对。"""
+
+    page_bytes: int
+    gdn_bytes: int
+    max_blocks: int
+    chunk_blocks: int
+
+
+def planned_swap_geometry(
+    hf_config, block_size: int, kvcache_dtype: str, max_model_len: int, chunk_bytes: int
+) -> SwapHostGeometry:
+    """preflight 推导 ``hybrid_swap_max_checkpoints`` 所用的几何（仅 tp=1）。
+
+    Raises:
+        ValueError: ``chunk_bytes`` 装不下一个 KV block。
+    """
+    max_blocks = -(-max_model_len // block_size)
+    transfer_bytes = kv_block_transfer_bytes(hf_config, block_size, kvcache_dtype)
+    chunk_blocks = min(chunk_bytes // transfer_bytes, max_blocks)
+    if chunk_blocks < 1:
+        raise ValueError(
+            f"hybrid_swap_chunk_bytes={chunk_bytes} 装不下一个 KV block"
+            f"（{transfer_bytes} 字节）；请调高预算或降低 kvcache_block_size"
+        )
+    return SwapHostGeometry(chunk_blocks * transfer_bytes, hybrid_state_bytes(hf_config, 1), max_blocks, chunk_blocks)
+
+
 def chunk_blocks_for_budget(
     payload: torch.Tensor,
     scale_cache: torch.Tensor | None,
@@ -306,7 +335,11 @@ class HybridSwapManager:
             pin_memory=True,
         )
 
-        chunk_shape = tuple(payload.shape[:2]) + (chunk_blocks,) + tuple(payload.shape[3:])
+        # host 页与 staging 都按块主序 (chunk_blocks, *payload 其余维) 排：尾部不满的 chunk 与
+        # 只搬 miss 的区间都是 [a:b) 块，两侧因此都连续。沿 KV 原布局的块维切片不连续，copy_ 会
+        # 先落到临时 pageable 缓冲再搬，pageable D2H 还会阻塞调度线程。转置只发生在 GPU 侧的
+        # gather / scatter 里。
+        chunk_shape = (chunk_blocks, *payload.shape[:2], *payload.shape[3:])
         self.payload_staging = torch.empty(
             chunk_shape,
             dtype=payload.dtype,
@@ -318,7 +351,7 @@ class HybridSwapManager:
         if scale_cache is None:
             self.scale_staging = self.scale_host = None
         else:
-            scale_chunk_shape = tuple(scale_cache.shape[:2]) + (chunk_blocks,) + tuple(scale_cache.shape[3:])
+            scale_chunk_shape = (chunk_blocks, *scale_cache.shape[:2], *scale_cache.shape[3:])
             self.scale_staging = torch.empty(
                 scale_chunk_shape,
                 dtype=scale_cache.dtype,
@@ -581,14 +614,15 @@ class HybridSwapManager:
 
                 for chunk_id, start, count in self._chunk_spans(record):
                     chunk_indexes = indexes[start : start + count]
+                    # out 是块主序 staging 按 KV 布局看的视图：gather 直接写成块主序。
                     torch.index_select(
                         self.payload,
                         2,
                         chunk_indexes,
-                        out=self.payload_staging[:, :, :count],
+                        out=self.payload_staging[:count].movedim(0, 2),
                     )
-                    self.payload_host[chunk_id, :, :, :count].copy_(
-                        self.payload_staging[:, :, :count],
+                    self.payload_host[chunk_id, :count].copy_(
+                        self.payload_staging[:count],
                         non_blocking=True,
                     )
 
@@ -598,10 +632,10 @@ class HybridSwapManager:
                             self.scale_cache,
                             2,
                             chunk_indexes,
-                            out=self.scale_staging[:, :, :count],
+                            out=self.scale_staging[:count].movedim(0, 2),
                         )
-                        self.scale_host[chunk_id, :, :, :count].copy_(
-                            self.scale_staging[:, :, :count],
+                        self.scale_host[chunk_id, :count].copy_(
+                            self.scale_staging[:count],
                             non_blocking=True,
                         )
 
@@ -725,14 +759,14 @@ class HybridSwapManager:
                     num_misses = 0
                     for run_start, run_end in miss_runs:
                         run_len = run_end - run_start
-                        self.payload_staging[:, :, num_misses : num_misses + run_len].copy_(
-                            self.payload_host[chunk_id, :, :, run_start:run_end],
+                        self.payload_staging[num_misses : num_misses + run_len].copy_(
+                            self.payload_host[chunk_id, run_start:run_end],
                             non_blocking=True,
                         )
                         if self.scale_cache is not None:
                             assert self.scale_staging is not None and self.scale_host is not None
-                            self.scale_staging[:, :, num_misses : num_misses + run_len].copy_(
-                                self.scale_host[chunk_id, :, :, run_start:run_end],
+                            self.scale_staging[num_misses : num_misses + run_len].copy_(
+                                self.scale_host[chunk_id, run_start:run_end],
                                 non_blocking=True,
                             )
                         num_misses += run_len
@@ -747,17 +781,18 @@ class HybridSwapManager:
                     scatter_indexes = indexes[index_offset : index_offset + num_misses]
                     index_offset += num_misses
 
-                    # FP8 payload 按 raw bytes scatter，避免 dtype kernel 限制。
+                    # FP8 payload 按 raw bytes scatter，避免 dtype kernel 限制；块主序 staging
+                    # 换回 KV 布局的视图后按块维 scatter。
                     self.payload.view(torch.uint8).index_copy_(
                         2,
                         scatter_indexes,
-                        self.payload_staging[:, :, :num_misses].view(torch.uint8),
+                        self.payload_staging[:num_misses].view(torch.uint8).movedim(0, 2),
                     )
                     if self.scale_cache is not None:
                         self.scale_cache.index_copy_(
                             2,
                             scatter_indexes,
-                            self.scale_staging[:, :, :num_misses],
+                            self.scale_staging[:num_misses].movedim(0, 2),
                         )
 
                 self._copy_gdn_from_host(record)

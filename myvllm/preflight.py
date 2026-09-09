@@ -285,8 +285,8 @@ def run_preflight(
         raise TypeError("hybrid_state_host_lookup 必须是 bool")
     if type(config.hybrid_state_host_sync_restore) is not bool:
         raise TypeError("hybrid_state_host_sync_restore 必须是 bool")
-    if config.hybrid_state_materialization not in ("step_end", "in_kernel"):
-        raise ValueError("hybrid_state_materialization 必须是 'step_end' 或 'in_kernel'")
+    if config.hybrid_state_materialization not in (None, "step_end", "in_kernel"):
+        raise ValueError("hybrid_state_materialization 必须是 'step_end'、'in_kernel' 或 None")
     if config.hybrid_state_checkpoint_dtype is not None and config.hybrid_state_checkpoint_dtype not in CHECKPOINT_DTYPES:
         raise ValueError(f"hybrid_state_checkpoint_dtype 必须是 {CHECKPOINT_DTYPES} 之一或 None")
 
@@ -386,6 +386,17 @@ def run_preflight(
         logger.info(
             "hybrid_state_host_bytes=None 解析为 %d%s",
             config.hybrid_state_host_bytes,
+            f"（{error}）" if error else "",
+        )
+
+    if config.hybrid_state_materialization is None:
+        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint in_kernel 导出")
+        if error is None and config.max_num_batched_tokens < 64:
+            error = "GDN checkpoint in_kernel 导出要求 max_num_batched_tokens >= 64"
+        config.hybrid_state_materialization = "step_end" if error else "in_kernel"
+        logger.info(
+            "hybrid_state_materialization=None 解析为 %r%s",
+            config.hybrid_state_materialization,
             f"（{error}）" if error else "",
         )
 
@@ -533,24 +544,22 @@ def run_preflight(
     assert config.tensor_parallel_size == 1, "仅支持 tensor_parallel_size=1（tp=1）"
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
-        # 放在 max_model_len 截断之后：index 行宽随它变。几何与 HybridSwapManager 同源，
-        # runtime_memory 构造 manager 后会校验页大小与 GDN 字节一致。
-        from myvllm.engine.hybrid.state import hybrid_state_bytes
-        from myvllm.engine.hybrid.swap import auto_max_checkpoints, kv_block_transfer_bytes
+        # 放在 max_model_len 截断之后：index 行宽随它变。runtime_memory 构造 manager 后用同一个
+        # planned_swap_geometry 逐项核对实际分配，推导前提不成立时显式报错。
+        from myvllm.engine.hybrid.swap import auto_max_checkpoints, planned_swap_geometry
 
-        max_blocks = -(-config.max_model_len // config.kvcache_block_size)
-        transfer_bytes = kv_block_transfer_bytes(config.hf_config, config.kvcache_block_size, config.kvcache_dtype)
-        chunk_blocks = min(config.hybrid_swap_chunk_bytes // transfer_bytes, max_blocks)
-        if chunk_blocks < 1:
-            raise ValueError(
-                f"hybrid_swap_chunk_bytes={config.hybrid_swap_chunk_bytes} 装不下一个 KV block"
-                f"（{transfer_bytes} 字节）；请调高预算或降低 kvcache_block_size"
-            )
+        geometry = planned_swap_geometry(
+            config.hf_config,
+            config.kvcache_block_size,
+            config.kvcache_dtype,
+            config.max_model_len,
+            config.hybrid_swap_chunk_bytes,
+        )
         config.hybrid_swap_max_checkpoints = auto_max_checkpoints(
             config.hybrid_swap_host_bytes,
-            chunk_blocks * transfer_bytes,
-            hybrid_state_bytes(config.hf_config, 1),
-            max_blocks,
-            chunk_blocks,
+            geometry.page_bytes,
+            geometry.gdn_bytes,
+            geometry.max_blocks,
+            geometry.chunk_blocks,
         )
         logger.info("hybrid_swap_max_checkpoints=None 解析为 %d", config.hybrid_swap_max_checkpoints)

@@ -11,76 +11,35 @@ paths:
 
 # 代码注释规范
 
-全仓库通用纪律。`operators/` 下的 C++/CUDA 另有专属层（Doxygen 形式、布局标注排版、
-kernel 执行模型必写项、mfa 上游血缘边界），见 `cpp-cuda-comments.md`；Triton 侧的落法见
-`kernels.md`。
+注释写代码表达不了的原因、约束和边界，不追求覆盖率；能靠命名、类型、拆函数表达的先改代码。
+新增注释用中文，中文与代码标识符间留空格。
 
-注释为代码评审者和后续维护者服务，优先解释代码本身无法表达的**原因、约束和边界**，
-不追求注释覆盖率，不要求每个私有函数都有长 docstring。两条前置原则：
+## 必须说明
 
-- **默认读者熟悉领域与本仓库**：vLLM 的分页 KV、continuous batching、Triton 编程模型、
-  W8A8/W4A16 的基本定义都不解释，注释只写这份实现特有的取舍与边界。
-- **能改代码就不补注释**：靠命名、类型注解、拆函数能表达清楚的，先改代码。注释预算花在
-  改不掉的地方——外部约束、硬件行为、上游血缘、反直觉的必要操作。
+- 公共接口：职责、调用契约、副作用、异常与限制；Python 用 Google-style docstring，不写 Sphinx 字段；
+- tensor 的 shape、dtype、layout、stride、对齐和非整除边界：在定义行右侧用 `(batch, num_heads,
+  head_dim)` 标注并纵向对齐，样板见 `operators/kv/triton/store_per_token_head.py`；
+- KV block、scale 页、引用计数、CUDA stream/graph 的所有权与生命周期；
+- 看似多余但不能删的同步、拷贝、清零或数值转换；workaround 的原因与删除条件。
 
-## 阶段叙事
+复杂 kernel 与量化流水线用阶段叙事：入口前交代管线与不变量，非平凡阶段前写 `// 阶段 N: ...`
+（Python 用 `#`），阶段对应真实的数据或执行边界；同步、barrier、mask 旁写它保护的依赖。
 
-`operators/` 的复杂 kernel、wrapper 与量化流水线采用紧凑的**阶段叙事**，让读者沿数据
-生命周期理解实现：先在模块或入口前交代整体管线和不变量，再在每个非平凡阶段前用短标题或
-短段落说明“本阶段把什么状态变成什么状态、为何必须在此处完成、下一阶段依赖什么”。例如：
+## C++ / CUDA
 
-```text
-// 阶段 2: 归约每个 token/head 的 FP32 scale, 量化阶段复用该值.
-```
+- pybind 函数用 Doxygen `///` 写清 shape、dtype、layout、device、当前 stream、原地副作用、错误
+  条件与 CUDA graph 限制；binding 名、Python wrapper 与 C++ 签名一致。
+- 文件头写职责、上游实现的复用边界、支持与拒绝的路径；非平凡 `__global__` 上方写 3–8 行横幅
+  （它替换什么、线程映射、关键布局），相邻变体只补差异。
+- 公共入口用 `TORCH_CHECK` 校验 device、dtype、shape、stride 与配置，不悄悄换 kernel；launch
+  用调用方当前 stream。
+- 归约与 activation 量化契约放 `operators/common/cuda/`，各族不复制；KV 量化口径（`KVInt8Policy` /
+  `KVFp8Policy`）独立，INT8/FP8 共用模板时差异只落在 Policy 上。
 
-- 阶段应对应真实的数据或执行边界，如参数校验、索引/掩码构造、global-to-shared 搬运、归约、
-  累加、量化、写回或 dispatch；用 `// 阶段 N: ...` 标记，不按每一两行语句机械分段。文件头
-  不能替代这些关键位置的就地注释：读者应能在同步、布局转换、数值校正和最终写回旁立刻看到
-  其原因。
-- 在循环、双缓冲或 producer/consumer 路径中，标明稳态顺序及阶段交接条件；同步、barrier 或
-  mask 放在它所保护的阶段旁，并说明它保护的依赖。
-- 阶段标题服务于导航，正文服务于理由与约束。标题之后不重复代码可直接读出的赋值、循环或
-  函数调用；能由命名表达的动作仍应改名而非注释。
-- `operators/**/cuda/` 可采用 cookbook 风格，但必须精简：文件头只保留数学/布局、线程
-  映射和一个最关键的取舍；每个阶段一至两句。仅当同文件确实保留多个可运行实现时，才用
-  `V1 → Vn` 各用一句说明差异。通用硬件常识、性能数字和已删除的历史仍留在设计文档或
-  benchmark 报告中。
+## 禁止
 
-## 必须说明的内容
+- 复述代码动作；作者、修改记录、被注释掉的旧代码；
+- “临时优化”“更快”“最佳”等不可验证的描述，或把一次冒烟的性能数字写进注释；
+- 把上游机制写成本项目原创。
 
-- 公共 API、核心类和模块入口：职责、调用契约、副作用、异常与限制；
-- tensor 的 shape、dtype、layout、packing、stride、对齐和非整除边界；
-- KV block、缩放页、引用计数、CUDA stream/graph 等所有权与生命周期；
-- kernel dispatch、fallback 禁止条件、硬件架构和性能适用区间；
-- 看似多余但不能删除的同步、拷贝、清零、保留块或数值转换；
-- workaround 的原因、影响范围和可删除条件，有外部 issue 时附稳定链接；
-- TODO 必须自包含并指向可验收事项，推荐 `TODO(#issue): Remove ... after ...`，
-  没有 issue 时也要写清触发条件和删除标准。
-
-Python 公共接口采用 Google-style docstring（`Args:` / `Returns:` / `Raises:` 小节），
-**不写 Sphinx/reST 字段**（`:param:` / `:return:` / `:rtype:`）——与 vLLM 的约定一致，
-混用两种风格会让同一份代码库出现两种文档产物。类型注解和签名已经清楚时允许一句话；
-内部实现使用就地 `#` 注释。Triton/CUDA 热路径优先在模块、wrapper 或对应代码块前说明
-shape/layout/opmath，禁止为满足形式把大段 docstring 塞进 JIT kernel body。
-
-## 张量布局标注
-
-多张量代码在**每个张量的定义行右侧**标注形状，相关张量纵向对齐，让读者不必回溯就能比对
-维度。这是 CUTLASS/CuTe 的做法，`operators/kv/triton/store_per_token_head.py`
-是仓库内样板。
-
-- 记号：圆括号元组 `(batch, num_heads, head_dim)`，标量写 `()`，需要 stride 时写
-  `(B, H):(H, 1)`；不混用 `[...]`、`{...}`。写维度名而非数字，编译期常量除外。
-- 存量记号不统一（`[1]` 与 `(BLOCK_N,)` 并存）：改到那一行顺手统一，不发起纯格式提交。
-
-排版细则（对齐列、签名标注、放不下时怎么办）见 `kernels.md` 与 `cpp-cuda-comments.md`。
-
-## 禁止的注释
-
-- 复述代码已表达的动作，或用长注释掩盖糟糕命名/过长函数——解释不清时先重构；
-- 作者、修改记录等 Git 已能提供的信息，被注释掉的旧代码；
-- “临时优化”“后续处理”“这里很复杂”等不可验证的模糊描述；
-- 把上游机制表述为本项目原创（原创性边界见 `CLAUDE.md`「核心不变式」）。
-
-修改行为、shape、布局、配置或生命周期时同步检查邻近注释；发现注释与实现冲突，以
-事实源和实测修正，禁止为保留旧注释扭曲代码。
+改行为、shape、布局或生命周期时同步检查邻近注释。

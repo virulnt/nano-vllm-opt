@@ -12,9 +12,9 @@
 | 04 · 抢占与恢复、资源归属、host page arena 与传输路径 | [编辑](04-preemption-swap-state-machine.excalidraw) | [查看](figures/04-preemption-swap-state-machine.svg) | [PNG](figures/04-preemption-swap-state-machine.png) |
 | 05 · GDN 前向张量形状、delta rule、prefill/decode 执行路径、CUDA core CTA 映射与 W8A8 Linear | [编辑](05-core-algorithms-and-tensor-shapes.excalidraw) | [查看](figures/05-core-algorithms-and-tensor-shapes.svg) | [PNG](figures/05-core-algorithms-and-tensor-shapes.png) |
 | 06 · Gated GQA、FP8 paged KV 布局与字节数、按 group 的读取方式、decode CTA 映射与 split-K 路由 | [编辑](06-gated-attention-and-paged-kv.excalidraw) | [查看](figures/06-gated-attention-and-paged-kv.svg) | [PNG](figures/06-gated-attention-and-paged-kv.png) |
-| 07 · ARC 分区、ghost 反馈、active 块的生命周期与 GDN 复用 | [编辑](07-arc-prefix-cache.excalidraw) | [查看](figures/07-arc-prefix-cache.svg) | [PNG](figures/07-arc-prefix-cache.png) |
+| 07 · ARC 分区、ghost 反馈、active 块的生命周期与 GDN 复用（显式选 ARC 时；默认 LRU） | [编辑](07-arc-prefix-cache.excalidraw) | [查看](figures/07-arc-prefix-cache.svg) | [PNG](figures/07-arc-prefix-cache.png) |
 | 08 · GDN decode GatedNorm epilogue、原地 state 更新与 conv update kernel | [编辑](08-gdn-decode-operator-fusion.excalidraw) | [查看](figures/08-gdn-decode-operator-fusion.svg) | [PNG](figures/08-gdn-decode-operator-fusion.png) |
-| 09 · GDN checkpoint 生命周期：GPU ARC、host 状态机与 stream 顺序 | [编辑](09-gdn-checkpoint-lifecycle.excalidraw) | [查看](figures/09-gdn-checkpoint-lifecycle.svg) | [PNG](figures/09-gdn-checkpoint-lifecycle.png) |
+| 09 · GDN checkpoint 生命周期：GPU 层（默认 LRU，按 ARC 画）、host 状态机与 stream 顺序 | [编辑](09-gdn-checkpoint-lifecycle.excalidraw) | [查看](figures/09-gdn-checkpoint-lifecycle.svg) | [PNG](figures/09-gdn-checkpoint-lifecycle.png) |
 | 10 · W8A8 producer fusion 全景、量化协议与 backend preset | [编辑](10-w8a8-producer-fusion.excalidraw) | [查看](figures/10-w8a8-producer-fusion.svg) | [PNG](figures/10-w8a8-producer-fusion.png) |
 | 11 · 三条主线：问题 → 机制 → 证据 | [编辑](11-three-mainlines-evidence.excalidraw) | [查看](figures/11-three-mainlines-evidence.svg) | [PNG](figures/11-three-mainlines-evidence.png) |
 
@@ -90,7 +90,7 @@ Excalidraw 里的节点和张量都是原生元素，节点已经分好组，主
 - W8A8 INT8 / FP8 下，`input_layernorm` producer 产出的一份 A8 同时供 GDN 的两个输入投影和 attention 的 q/k/v 投影使用。GEMM 和 producer 用哪个 backend 由 `Config` 固定，运行时不做探测，所以图里也没有画。
 - 总览里「3 层 GDN + 1 层 full attention，重复 8 次」是 Qwen3.5-4B 的结构；换别的模型时按它 text config 里的 `layer_types` 来。
 
-除了图 01 底部、图 06 B 栏的 KV 容量和图 11，其他图都不含实测数字。这三处的数字取自根目录 README §1–§4 的表格，只对 README 写明的硬件、版本和 workload 成立。
+除了图 01 底部、图 06 B 栏的 KV 容量和图 11，其他图都不含实测数字。这三处的数字取自根目录 README 的表 1 / 2 / 3 / 3b / A（2026-09-27 `readme-full` 批次），只对 README 写明的硬件、版本和 workload 成立。
 
 ## ARC 前缀缓存
 
@@ -126,9 +126,13 @@ Excalidraw 里的节点和张量都是原生元素，节点已经分好组，主
 
 ![KV / GDN 共同前缀](figures/03-hybrid-kv-gdn-state.svg)
 
-图 03 里，KV 页和 GDN state 用同一条链式 block hash 来索引。KV 连续命中之后，`GDNCheckpointManager.clamp` 会把命中深度退到两层里最深的那份 checkpoint；深度相同时优先用 GPU 层。GPU 层（`HybridStateIndex`）是会跳过被 pin 的 slot 的 ARC，默认 8 个 slot；host 层（`HostCheckpointIndex`）是 pinned 内存上的 LRU，`hybrid_state_host_bytes=None` 时取 2 GiB。每份 checkpoint 的大小是按 Qwen3.5-4B 的结构算出来的（conv 约 1.5 MiB，recurrent 约 48 MiB），不是实测。命中 host 但拿不到 staging 或 active slot 时，请求会推迟到下一步，不会退回更浅的命中。
+图 03 里，KV 页和 GDN state 用同一条链式 block hash 来索引。KV 连续命中之后，`GDNCheckpointManager.clamp` 会把命中深度退到两层里最深的那份 checkpoint；深度相同时优先用 GPU 层。GPU 层（`HybridStateIndex`）默认 8 个 slot，淘汰默认 LRU（`hybrid_state_gpu_eviction_policy`，ARC 需显式选择），都跳过被 pin 的 slot；host 层（`HostCheckpointIndex`）是 pinned 内存上的 LRU，`hybrid_state_host_bytes=None` 时取 2 GiB。两层共用 `hybrid_state_checkpoint_dtype` 决定的格式：Qwen3.5 开启 prefix cache 时 auto 解析为 `int8`（recurrent state 每（层，头，v）一个 FP32 scale，conv 仍为 BF16），每份约 13.9 MiB，`fp32` 约 49.5 MiB。这两个大小按 Qwen3.5-4B 的结构计算；INT8 下前缀命中与不命中的输出可以不逐 token 一致。
 
-checkpoint 只能存在 prefill 停下的位置，所以 `chunk_limit` 决定了能存哪些。它先按本步 token 预算切 prefill，再把末端往回对齐到检查点间隔（默认 512 token），一步可以跨过好几个间隔，只在末端存一份；收尾那一步先停在 prompt 尾部的间隔边界，方便多轮对话续写时复用；碰到 KV 分叉点也会停下。host 层只收其中三类边界：KV 分叉点、prompt 尾部，以及 decode 阶段的边界；prefill 中途的边界只留在 GPU（`host_admits`，没收的记在 `skipped_not_admitted`）。
+命中 host 时，恢复会在同一步内 H2D 到 active slot，并顺带回填一个 GPU checkpoint 槽；H2D 与前向的先后由 CUDA event 表达，CPU 不等它落地。staging 用尽时准入循环最多忙等最老的一趟恢复落地；GDN active slot 的持有者（running、分块 prefill 中途、换出未落地、换回中）已满 `max_num_seqs` 时，请求推迟到下一步，不会退回更浅的命中。
+
+checkpoint 的取得方式由 `hybrid_state_materialization` 决定，Qwen3.5 开启 prefix cache 时默认解析为 `in_kernel`：GDN 分块算子在 64 token 块起点把状态旁路写进检查点池（INT8 池就地量化），合法导出点须同时对齐 KV 块与 64 token 网格，找不到时才截断调度步走步末保存。`step_end` 是另一种做法：`chunk_limit` 先按本步 token 预算切 prefill，再把末端往回对齐到检查点间隔（默认 512 token），只在末端存一份。两种做法的候选点都是间隔边界、prompt 尾部边界和 KV 分叉点，预留顺序为 fork > prompt 尾部 > decode > 间隔；只有间隔边界和 KV 分叉点结束本步 prefill 准入，prompt 尾部不结束（`ends_prefill_admission`）。
+
+host 层主要靠 GPU 淘汰降级填充：GPU 预留淘汰一个已发布 checkpoint 时，若它是语义点（KV 分叉点、prompt 尾部、decode 边界）或被复用过，且 KV 前缀仍可达，就经 staging 搬到 host（两层同格式，只搬字节）；缺 staging、host 已满或不值得保留的记在 `demote_skipped_*`。只有 GPU 预留因全部 slot 被 pin 而失败时，才从步末 active state 直写 host（`host_admits`），且不收间隔边界。
 
 ![GDN checkpoint 生命周期](figures/09-gdn-checkpoint-lifecycle.svg)
 
@@ -141,11 +145,13 @@ GPU 层分两步：
 
 host 层的状态是 FREE → CAPTURING → READY；generation 和 epoch 用来识别过期的 handle，遇到就直接报错。
 
-恢复时写入的目标 slot（从 GPU checkpoint 载入、从 host H2D、hybrid_swap 换回）都会被整片覆盖，所以分配时不清零，覆盖写入排在 compute stream 之后。C 栏只画了 compute stream、copy stream 和 CPU 轮询的先后顺序，不代表耗时。KV 和 GDN 共用 `cache_policy.py` 里的 ARC 规则，两者的差别见图 07 的 E 栏。
+恢复时写入的目标 slot（从 GPU checkpoint 载入、从 host H2D、hybrid_swap 换回）都会被整片覆盖，所以分配时不清零，覆盖写入排在 compute stream 之后。C 栏只画了 compute stream、copy stream 和 CPU 轮询的先后顺序，不代表耗时。KV 和 GDN 选 ARC 时共用 `cache_policy.py` 里的规则，两者的差别见图 07 的 E 栏；两者的默认淘汰都是 LRU。图 09 的 A 栏按 ARC 画出 T1 / T2 与 ghost，默认 LRU 下没有这两者；GPU 淘汰降级与 host 命中回填在 B、C 栏以文字标注，没有单独画成状态迁移。
 
 ## 抢占恢复：hybrid swap
 
-图 04 除了状态机和资源归属的时间轴，还画了 host page arena（KV 分块和 GDN 字节流用同一种页）和 copy stream 上的数据路径。恢复时，仍驻留在 GPU 上的同内容块直接复用；一个 chunk 全部命中就跳过 H2D，部分命中时只把连续的 miss 区间搬到 staging 前部再 scatter，命中块的 host 数据不再搬。链式 hash 按 generation 缓存，plan、allocate、publish 三处共用。decode 需要新块时，如果正在进行的 swap-out 马上会腾出足够多的块，这条序列就让一步，不再多抢占一个请求。接线见 `myvllm/engine/hybrid/swap.py`、`myvllm/engine/scheduler.py` 和 `myvllm/engine/kv/block_manager.py`。
+图 04 除了状态机和资源归属的时间轴，还画了 host page arena（KV 分块和 GDN 字节流用同一种页）和 copy stream 上的数据路径。恢复时，仍驻留在 GPU 上的同内容块直接复用；一个 chunk 全部命中就跳过 H2D，部分命中时只把连续的 miss 区间搬到 staging 前部再 scatter，命中块的 host 数据不再搬。链式 hash 按 generation 缓存，plan、allocate、publish 三处共用。host 页与 staging 按块主序排布，尾部不满的 chunk 和只搬 miss 的区间两侧都连续，转置只发生在 GPU 侧的 gather / scatter 里。
+
+调度侧由 `preemption_watermark`（默认开启）加两条规则。准入与换回为每个活动请求预留再长一块的余量（`_headroom`），这只是准入时刻的快照、不持续保留，所以只减少而不消除换回后很快又被抢占的乒乓；它对 recompute 同样生效。hybrid swap 下每步 decode 前从队尾提前换出（`_proactive_swap_out`，不抢最后一条 running）：本步需求对「空闲 + 在途换出归还」，本步加下一步需求另计本步因 `max_tokens` 结束的请求归还的块，两者分开核算。反应式抢占保留为安全网：decode 需要新块时，如果正在进行的 swap-out 马上会腾出足够多的块，这条序列就让一步，不再多抢占一个请求。新请求准入与 FIFO 换回都要求 GDN active slot 的持有者数（含 `swapping_out` 与 `restoring`）小于 `max_num_seqs`。接线见 `myvllm/engine/hybrid/swap.py`、`myvllm/engine/scheduler.py` 和 `myvllm/engine/kv/block_manager.py`。
 
 ## W8A8 producer fusion
 
@@ -159,7 +165,7 @@ INT8 和 FP8 用同一套接线，只是量化尾段的 policy 不同（qmax 分
 
 ![三条主线](figures/11-three-mainlines-evidence.svg)
 
-图 11 把三条主线各写成一行「问题 → 机制 → 证据」。同一个指标的条形共用刻度，baseline 用灰色。数字来源和适用范围见上面「以代码为准」一节的最后一段。
+图 11 把三条主线各写成一行「问题 → 机制 → 证据」。同一个指标的条形共用刻度，baseline 用灰色。抢占恢复一行的主证据是 README 表 3（自然内存压力下 Recompute 对 Hybrid swap + 水位），固定抢占的单次恢复停顿（表 3b）只作机制补充。数字来源和适用范围见上面「以代码为准」一节的最后一段。
 
 ### 修改公式
 

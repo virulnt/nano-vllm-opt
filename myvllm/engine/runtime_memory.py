@@ -18,7 +18,13 @@ from myvllm.engine.hybrid.state import (
     hybrid_checkpoint_bytes,
     hybrid_state_bytes,
 )
-from myvllm.engine.hybrid.swap import HybridSwapManager, chunk_blocks_for_budget, kv_block_transfer_bytes
+from myvllm.engine.hybrid.swap import (
+    HybridSwapManager,
+    SwapHostGeometry,
+    chunk_blocks_for_budget,
+    kv_block_transfer_bytes,
+    planned_swap_geometry,
+)
 from myvllm.engine.kv.layout import bind_kv_cache_to_modules, build_kv_cache, kv_block_bytes
 
 
@@ -257,13 +263,19 @@ def allocate_runtime_resources(
             plan.swap_chunk_blocks,
             config.hybrid_swap_host_bytes,
         )
-        # preflight 按纯几何推导 auto 份数；这里核对它用的页大小与 GDN 字节就是实际分配的，
-        # 否则「lease 不先于页耗尽」的推导前提不成立。
-        expected = (plan.swap_chunk_blocks * plan.kv_transfer_block_bytes, hybrid_state_bytes(config.hf_config, 1, world_size))
-        if (swap.host_page_bytes, swap.gdn_checkpoint_bytes) != expected:
-            raise RuntimeError(
-                "hybrid swap host 页几何与 preflight 推导不一致："
-                f"(page, gdn) plan={expected}，allocated={(swap.host_page_bytes, swap.gdn_checkpoint_bytes)}"
-            )
+        # preflight 按 planned_swap_geometry 推导 auto 份数；这里用同一函数重算并与实际分配逐项
+        # 核对，否则「lease 不先于页耗尽」的推导前提不成立。显式份数同样核对：几何是 manager 的输入。
+        planned = planned_swap_geometry(
+            config.hf_config,
+            config.kvcache_block_size,
+            config.kvcache_dtype,
+            config.max_model_len,
+            config.hybrid_swap_chunk_bytes,
+        )
+        allocated = SwapHostGeometry(
+            swap.host_page_bytes, swap.gdn_checkpoint_bytes, swap.max_blocks_per_checkpoint, swap.chunk_blocks
+        )
+        if allocated != planned:
+            raise RuntimeError(f"hybrid swap host 页几何与 preflight 推导不一致：planned={planned}，allocated={allocated}")
         print("HYBRID_SWAP_HOST_POOL " + json.dumps(swap.host_pool_stats(), sort_keys=True), flush=True)
     return RuntimeResources(payload, scale_cache, score_sum, state_pool, checkpoints, offload, swap)

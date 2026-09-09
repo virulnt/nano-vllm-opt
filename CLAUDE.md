@@ -2,20 +2,21 @@
 
 ## 1. 定位与事实源
 
-基于 nano-vLLM，在 RTX 4070 SUPER 12 GB 单卡上做 Qwen3.5-4B text-only 推理优化，三条主线：
+基于 nano-vLLM，在 RTX 4070 SUPER 12 GB 单卡上优化 Qwen3.5-4B text-only 推理，三条主线与
+README 一致：
 
-- **量化与 CUDA 融合**：compressed-tensors FP8 W8A8 权重、运行时 FP8 KV、GDN decode
-  前端融合与 producer 量化融合；
-- **混合前缀复用**：KV 前缀块 + GPU/CPU 两层 GDN state checkpoint（淘汰默认 LRU，ARC 为显式可选）；
-- **混合状态抢占恢复**：KV 与 GDN state 作为同一 checkpoint 异步换出/换回（`hybrid_swap`）。
+- **量化与解码优化**：compressed-tensors FP8 W8A8 权重、运行时 FP8 KV；GDN 解码 CUDA 核心
+  （原地更新递归状态、融合门控归一化）与激活量化融合；
+- **混合前缀缓存**：KV 前缀块 + GPU/CPU 两级 GDN 状态快照（淘汰默认 LRU，ARC 显式可选）；
+- **请求抢占与恢复**：KV 与 GDN 状态作为同一快照异步换出 / 换回（`hybrid_swap`）。
 
-Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保留能力，仍受同一套
-不变式与测试约束，但不是 README 展示的主线。
+文档中的「状态快照」对应代码里的 checkpoint。Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、
+ngram / EAGLE-3 投机是保留能力，仍受同一套不变式与测试约束，但不是 README 主线。
 
-冲突时按此顺序裁决：用户当前任务 → 当前代码、测试与 `Config` → README「实测结果」
-（来自冻结批次）→ 本地 `benchmark/results/optimization-report.md` → `openwiki/` 与外部文档。历史计划
-（本地 `.superpowers/plans/`）是设计记录，不替代当前实现；报告与 README 的数字只代表其声明的
-硬件、版本与 workload，不外推为当前性能。`openwiki/` 是 OpenWiki 生成的只读资料，不手改。
+冲突时按此顺序裁决：用户当前任务 → 当前代码、测试与 `Config` → README「性能」与
+`docs/benchmark-details.md`（来自冻结批次）→ 本地 `benchmark/results/optimization-report.md`
+→ `openwiki/` 与外部文档。历史计划（本地 `.superpowers/plans/`）是设计记录，不替代当前实现；
+报告与 README 的数字只代表其声明的硬件、版本与 workload，不外推为当前性能。`openwiki/` 是 OpenWiki 生成的只读资料，不手改。
 
 ## 2. 核心不变式
 
@@ -49,13 +50,14 @@ Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、ngram / EAGLE-3 投机是保�
 | `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle |
 | `operators/` | 算子族 `attention`（含 `preprocess` 融合与 `decode_tuning`）、`kv`、`kv_scoring`（可选驱逐分数，默认不启用）、`quant`、`gemm/{int8,fp8}`、`recurrent/gdn`；每族含 cuda / cutlass / triton / pytorch oracle，只放数学语义、layout 契约与 kernel；`common/` 放 CUDA extension JIT 加载器与共用归约 / activation 量化头；backend 选择、运行时状态与生命周期在 `myvllm/` |
 | `benchmark/` | README 表的两步入口 `experiments.py`、完整配置 `readme-full.json`，以及编排与汇总模块 |
-| `docs/*.excalidraw` | 架构与关键优化链路图 |
+| `docs/` | 架构图（`*.excalidraw`）与 README 实测明细（`benchmark-details.md`） |
 | `openwiki/` | 生成的只读资料 |
 | `third_party/cutlass` | git submodule |
 
 **本地保留、不入库**：`tests/`（全部单元 / 边界 / 回归测试与 benchmark harness，`benchmark/`
 依赖它）、`benchmark/results/optimization-report.md`、`data/`、`logs/`、`.superpowers/`、`.pi/`、`AGENTS.md`。
-改这些文件不会出现在 `jj status` 里，但本地照常生效。
+改这些文件不会出现在 `jj status` 里，但本地照常生效；`.claude/settings.local.json` 由
+`.git/info/exclude` 忽略。
 
 ## 4. 环境与验证
 
@@ -66,7 +68,7 @@ uv run pytest tests -q -m "not gpu"
 uv run pytest tests -q
 ```
 
-README 表格流程见 README「复现」：`pilot` 跑完整矩阵，`render` 只读落盘结果，不加载模型。
+README 表格流程见 README「复现性能数据」：`pilot` 跑完整矩阵，`render` 只读落盘结果，不加载模型。
 `tests/conftest.py` 强制 `TORCH_COMPILE_DISABLE=1`；其 eager 舍入不等于生产路径。
 
 ## 5. 任务分级
@@ -75,13 +77,14 @@ README 表格流程见 README「复现」：`pilot` 跑完整矩阵，`render` �
 | --- | --- | --- |
 | S | 注释、文档、局部 bug、低风险配置 | 读目标与测试 → 最小改动 → 最小验证 |
 | M | 单模块功能或跨 2–4 文件改动 | 扫调用链 → 简短计划与验收条件 → 实现与验证 |
-| L | KV 布局、scheduler/sequence、CUDA graph、量化格式、checkpoint / swap 生命周期、公共接口或有明确依赖链的大改动 | 见 `.claude/skills/ai-infra-workflow/` |
+| L | KV 布局、scheduler/sequence、CUDA graph、量化格式、checkpoint / swap 生命周期、公共接口或有明确依赖链的大改动 | 已有 `.superpowers/plans/` 就直接续做；否则先写契约（目标与非目标、不变式、调用链与生命周期、独立 oracle 与验证命令），再自底向上小步实现、逐步验证 |
 
 ## 6. 默认工作流
 
 先确认入口、调用链、shape/dtype/device、生命周期约束和相关测试；沿用既有抽象，
 不删断言、异常检查或数据完整性保护来换便利。按静态/导入、目标测试、子系统测试、
 端到端路径的风险顺序验证。完成后按 `.claude/agents/deep-reviewer.md` 反向自审。
+外部资料先搜本地代码；官方 API 用 context7，论文与上游实现用 exa / github，记下 URL 与版本。
 
 ## 7. 停止条件
 
@@ -97,19 +100,16 @@ README 表格流程见 README「复现」：`pilot` 跑完整矩阵，`render` �
 
 | 文件 | 何时读 |
 | --- | --- |
-| `rules/comments.md` | 写代码前 |
-| `rules/cpp-cuda-comments.md` | 改 C++/CUDA |
+| `rules/comments.md` | 写 Python / C++ / CUDA 代码前 |
 | `rules/kernels.md` | 改 Triton / CUDA kernel、量化层或数值测试 |
 | `rules/kv-cache.md` | 改 KV 布局、block manager、驱逐、hybrid state / swap、scheduler / sequence |
 | `rules/quantization.md` | 改量化产物、加载或 dispatch |
 | `rules/benchmarks.md` | 改 `benchmark/` 或 `tests/benchmarks/`，或给出任何性能数字 |
 | `rules/tests.md` | 改 `tests/**` |
 | `rules/version-control.md` | 任何 VCS 操作前 |
-| `rules/tools.md` | 选择 MCP 或外部工具前 |
 
-带 `paths:` 的规则由 Claude Code 在读写匹配文件时自动注入；`tools.md` 与
-`version-control.md` 无 `paths:`，常驻加载。pi 没有 rules 机制，需按 `AGENTS.md` 显式读取。
-`AGENTS.md` 是 pi / Codex 的入口，Claude Code 不会自动加载它；两者的共同事实源是本文件。
+带 `paths:` 的规则在读写匹配文件时自动注入，`version-control.md` 常驻加载。pi / Codex 从
+`AGENTS.md` 进入，按它显式读取规则；共同事实源是本文件。
 
 <!-- OPENWIKI:START -->
 
