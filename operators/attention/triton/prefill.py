@@ -1,5 +1,11 @@
 """连续、分页和量化分页 KV 的 varlen Triton prefill，共用以 ``PAGED``/``QUANT_KV`` 特化的 online-softmax kernel。
-Causal mask 右下对齐：query 局部位置 ``i`` 只可见 ``j <= seqlen_k - seqlen_q + i``。"""
+Causal mask 右下对齐：query 局部位置 ``i`` 只可见 ``j <= seqlen_k - seqlen_q + i``。
+
+Grid 为 ``(cdiv(max_seqlen_q, BM), num_seqs, num_q_heads)``，每个 program 处理一个 (Q 块, 序列, Q 头)。
+``PAGED`` 只改变 K/V 寻址：BN 整除 BLOCK_SIZE 且 start_n 按 BN 步进，每 tile 落在同一物理块，
+一次标量查表即可。``QUANT_KV`` 借鉴 QServe 的 consumer-fused read：tile 内按 ``x * scale`` 反量化
+到 model dtype 后立刻参与 QK/PV，不物化完整 FP16 KV；与 decode 不同，这里不做 scale folding——
+BM 行共享同一个 K/V tile，逐元素反量化的开销已被摊薄。"""
 import torch
 import triton
 import triton.language as tl
@@ -77,18 +83,6 @@ def _varlen_prefill_kernel(
     # payload dtype 由指针本身携带，INT8 与 FP8 走同一分支，不需要按档再分特化。
     QUANT_KV: tl.constexpr,
 ):
-    """
-    Grid: (cdiv(max_seqlen_q, BM), num_seqs, num_q_heads)
-    每个 program 处理一个 (Q 块, 序列, Q 头)。
-    PAGED 只改变 K/V 寻址：逻辑 key 位置经 block table 翻译到物理块；
-    BN 整除 BLOCK_SIZE 且 start_n 按 BN 步进 => 每 tile 落在同一物理块，
-    一次标量查表即可，加载仍是合并访存（与 _paged_decode_attn_kernel 同思路）。
-    QUANT_KV=True 时借鉴 QServe 的 consumer-fused read：直接读分页 int8 KV，
-    在 tile 内按 x * scale 反量化到 model dtype 后立刻参与 QK/PV，绝不物化完整
-    FP16 KV；缩放页每 tile 一次查表，softmax/累加仍走 FP32。
-    这里**不做 scale folding**：BM=128、BN=16、D=128 下折叠后的乘法数与 tile 内
-    反量化打平，折叠只在 BM=1 的 decode 上是净收益。
-    """
     block_m_idx = tl.program_id(0)
     seq_idx     = tl.program_id(1)
     q_head_idx  = tl.program_id(2)
@@ -323,15 +317,15 @@ def paged_prefill_quantized_triton(
     max_seqlen_q: int,
     scale: float | None = None,
 ) -> torch.Tensor:
-    """分页 int8 KV 的融合 prefill（consumer-fused read）。
+    """分页 INT8 / FP8 KV 的融合 prefill（consumer-fused read）。
 
-    借鉴 QServe：tile 内反量化 INT8 K/V 直接参与 QK/PV，不物化完整 FP16 KV。
+    借鉴 QServe：tile 内反量化 8-bit K/V 直接参与 QK/PV，不物化完整 FP16 KV。
     仅服务 prefix/chunked 命中（K/V 全量已量化写入分页 cache）；fresh prefill 由
     上层用 raw FP16 走 varlen_prefill_triton，无需本路径。
 
     Args:
         q:            (total_q, num_q_heads, head_dim)，fp16/bf16，仅新 token
-        k_cache/v_cache: (num_blocks, block_size, num_kv_heads, head_dim) int8
+        k_cache/v_cache: (num_blocks, block_size, num_kv_heads, head_dim) int8 或 float8_e4m3fn
         k_scales/v_scales: payload.shape[:-1] 的 float32 缩放页（scale-only 对称，无零点）
         block_tables: (num_seqs, max_blocks) int32，-1 padding
         cu_seqlens_q: (num_seqs+1,) int32，新 token 前缀和

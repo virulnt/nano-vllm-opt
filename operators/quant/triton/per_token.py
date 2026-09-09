@@ -1,6 +1,6 @@
 """单 Triton kernel 对最后一维执行动态 per-token 对称 INT8 / FP8 E4M3 量化，每个 program 产出一行 payload 与 FP32 scale。
 
-两遍分块先归约 absmax 再量化；INT8 与 FP8 共用 absmax、scale 与 reciprocal 口径，只有量化尾段由
+每个 program 处理一行（一个 token），K 维要求连续、只按元素序偏移。两遍分块先归约 absmax 再量化；INT8 与 FP8 共用 absmax、scale 与 reciprocal 口径，只有量化尾段由
 ``QUANT_FP8`` constexpr 选择，两者各自编译、各自 autotune，互不作为对方的 fallback。
 
 - INT8：round-half-to-even 后限制到 [-127, 127]，零行 scale 固定为 1.0。
@@ -43,7 +43,6 @@ def _per_token_quant_kernel(
     QUANT_FP8: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """每个 program 处理一行（一个 token）。K 维要求连续，故只按元素序偏移。"""
     row = tl.program_id(0)
     x_row = x_ptr + row * stride_xm
     q_row = q_ptr + row * stride_qm
@@ -63,8 +62,7 @@ def _per_token_quant_kernel(
         scale = tl.where(absmax == 0.0, 1.0, absmax / _SYM_MAX_TL)
     tl.store(scale_ptr + row, scale)
 
-    # 第二遍：乘以 scale 的倒数而不是逐元素除法——除法在 SM 上比乘法贵得多，
-    # 而这里一行只算一次倒数，引入的误差远小于 1 LSB。
+    # 第二遍：乘以 scale 的倒数（与 CUDA quant_ratio 同口径），一行只算一次倒数。
     # FP8 行的 absmax 为 Inf 时 scale=Inf、inv_scale=0，Inf 元素自身会在尾段被显式绕开。
     inv_scale = 1.0 / scale
     # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把

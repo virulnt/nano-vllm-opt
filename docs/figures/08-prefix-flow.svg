@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1446" viewBox="0 0 1640 1446">
+<title>08-prefix-flow</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 08  ·  主线 2 · 混合前缀缓存</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">混合前缀流程：一条请求怎样只算后缀</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">KV 前缀块与 GDN 状态快照用同一条链式 hash 对齐 · GPU / CPU 两级快照 · 命中后跳过前缀前向</text>
+<polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="170.00" width="1544.00" height="1110.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
+<text x="66.00" y="201.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">A  /  从到达到结束 · 一条请求在前缀缓存里的完整路径（自上而下即执行顺序）</text>
+<rect x="90.00" y="214.00" width="420.00" height="64.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="300.00" y="242.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">请求进入 waiting</text>
+<text x="300.00" y="259.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">prompt 按 S_blk 切块，算链式 hash h_i</text>
+<rect x="570.00" y="214.00" width="440.00" height="64.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
+<text x="790.00" y="242.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#287e78" text-anchor="middle">KV 链式匹配</text>
+<text x="790.00" y="259.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">最长连续命中块 → τ_KV（token_ids 逐块校验）</text>
+<rect x="1070.00" y="214.00" width="480.00" height="64.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="1310.00" y="242.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">clamp 到快照</text>
+<text x="1310.00" y="259.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">τ* = 两层中 ≤ τ_KV 的最深快照；每个深度先查 GPU 再查 CPU</text>
+<polyline points="512.00,246.00 566.00,246.00" fill="none" stroke="#4566a9" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="557.00,250.00 566.00,246.00 557.00,242.00" fill="none" stroke="#4566a9" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1012.00,246.00 1066.00,246.00" fill="none" stroke="#287e78" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="1057.00,250.00 1066.00,246.00 1057.00,242.00" fill="none" stroke="#287e78" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1310.00,280.00 1310.00,304.00 820.00,304.00 820.00,318.00" fill="none" stroke="#8062aa" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="816.00,309.00 820.00,318.00 824.00,309.00" fill="none" stroke="#8062aa" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="820.00,320.00 960.00,370.00 820.00,420.00 680.00,370.00" fill="#ffffff" stroke="#8062aa" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="820.00" y="375.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">τ* 落在哪一层？</text>
+<polyline points="680.00,370.00 330.00,370.00 330.00,420.00" fill="none" stroke="#8062aa" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="326.00,411.00 330.00,420.00 334.00,411.00" fill="none" stroke="#8062aa" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="520.00" y="363.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">GPU</text>
+<rect x="150.00" y="424.00" width="360.00" height="64.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="330.00" y="452.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">acquire + pin GPU 槽</text>
+<text x="330.00" y="469.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">allocate 时 pin，之后的淘汰不会选中它</text>
+<rect x="150.00" y="530.00" width="360.00" height="64.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="330.00" y="558.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">load_into：D2D 载入 active slot</text>
+<text x="330.00" y="575.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">目标 slot 整片覆盖，不清零</text>
+<polyline points="330.00,490.00 330.00,526.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="326.00,517.00 330.00,526.00 334.00,517.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="820.00,420.00 820.00,436.00" fill="none" stroke="#b77836" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="816.00,427.00 820.00,436.00 824.00,427.00" fill="none" stroke="#b77836" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="830.00" y="433.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="start">CPU</text>
+<polygon points="820.00,440.00 970.00,485.00 820.00,530.00 670.00,485.00" fill="#ffffff" stroke="#b77836" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="820.00" y="480.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">active 持有者 &lt; R</text>
+<text x="820.00" y="498.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">且传输资源可用？</text>
+<text x="806.00" y="547.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="end">staging 用尽时先等最老一趟恢复落地（每请求至多一次）</text>
+<polyline points="970.00,485.00 1006.00,485.00" fill="none" stroke="#b65869" stroke-width="1.4" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="997.00,489.00 1006.00,485.00 997.00,481.00" fill="none" stroke="#b65869" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="976.00" y="476.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b65869" text-anchor="start">否</text>
+<rect x="1010.00" y="456.00" width="190.00" height="60.00" rx="10" fill="#fbeef0" stroke="#b65869" stroke-width="1.5"/>
+<text x="1105.00" y="481.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="middle">推迟到下一步</text>
+<text x="1105.00" y="499.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">不退回更浅的 GPU 命中</text>
+<polyline points="820.00,530.00 820.00,556.00" fill="none" stroke="#b77836" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="816.00,547.00 820.00,556.00 824.00,547.00" fill="none" stroke="#b77836" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="830.00" y="544.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">是</text>
+<rect x="620.00" y="560.00" width="400.00" height="64.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="820.00" y="588.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">pin host 快照 + allocate KV</text>
+<text x="820.00" y="605.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">copy stream：H2D → staging → active slot，顺带回填 GPU 槽</text>
+<rect x="620.00" y="656.00" width="400.00" height="64.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
+<text x="820.00" y="684.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">compute stream wait_event</text>
+<text x="820.00" y="701.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">CPU 不等 DMA；恢复与本步前向由 CUDA event 排序</text>
+<polyline points="820.00,626.00 820.00,652.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="816.00,643.00 820.00,652.00 824.00,643.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="960.00,370.00 1380.00,370.00 1380.00,420.00" fill="none" stroke="#69798b" stroke-width="1.5" stroke-linejoin="round"/>
+<polyline points="1376.00,411.00 1380.00,420.00 1384.00,411.00" fill="none" stroke="#69798b" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1160.00" y="363.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">无</text>
+<rect x="1240.00" y="424.00" width="280.00" height="64.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
+<text x="1380.00" y="452.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#728192" text-anchor="middle">没有可用快照</text>
+<text x="1380.00" y="469.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">τ* = 0，从头 prefill</text>
+<rect x="330.00" y="760.00" width="980.00" height="70.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="820.00" y="791.55" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="middle">num_cached_tokens = τ*：KV [0, τ*) 直接复用，GDN 从 τ* 处的状态续算</text>
+<text x="820.00" y="808.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">τ* &lt; τ_KV 时 (τ*, τ_KV] 的 KV 虽已命中也要重算：GDN 状态没有更深的快照可接</text>
+<polyline points="330.00,596.00 330.00,740.00 600.00,740.00 600.00,756.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="596.00,747.00 600.00,756.00 604.00,747.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="820.00,722.00 820.00,756.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="816.00,747.00 820.00,756.00 824.00,747.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1380.00,490.00 1380.00,740.00 1040.00,740.00 1040.00,756.00" fill="none" stroke="#69798b" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="1036.00,747.00 1040.00,756.00 1044.00,747.00" fill="none" stroke="#69798b" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="330.00" y="870.00" width="700.00" height="64.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="680.00" y="898.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">gdn.reserve：为本步写入点预留 GPU 槽</text>
+<text x="680.00" y="915.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">schedule 末尾、晚于全部 allocate；按「KV 分叉点 &gt; prompt 尾部 &gt; decode 边界 &gt; 间隔点」排队</text>
+<rect x="330.00" y="970.00" width="700.00" height="64.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="680.00" y="998.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">前向：只 prefill 后缀 [τ*, prompt)</text>
+<text x="680.00" y="1015.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">in_kernel：FLA 分块算子在 64 token 块起点顺路导出快照</text>
+<rect x="330.00" y="1070.00" width="700.00" height="64.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="680.00" y="1098.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="middle">postprocess：hash_blocks → settle</text>
+<text x="680.00" y="1115.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">canonical hash 与 preview 一致才发布；之后才推进 num_cached_tokens</text>
+<rect x="330.00" y="1170.00" width="700.00" height="64.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="680.00" y="1198.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">decode → finish</text>
+<text x="680.00" y="1215.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">decode 边界也是写入点；结束时释放 pin，已发布的快照留给后来者</text>
+<polyline points="680.00,832.00 680.00,866.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="676.00,857.00 680.00,866.00 684.00,857.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="680.00,936.00 680.00,970.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="676.00,961.00 680.00,970.00 684.00,961.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="680.00,1036.00 680.00,1070.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="676.00,1061.00 680.00,1070.00 684.00,1061.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="680.00,1136.00 680.00,1170.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round"/>
+<polyline points="676.00,1161.00 680.00,1170.00 684.00,1161.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1032.00,902.00 1096.00,902.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="1087.00,906.00 1096.00,902.00 1087.00,898.00" fill="none" stroke="#b77836" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1040.00" y="892.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">满</text>
+<rect x="1100.00" y="862.00" width="450.00" height="80.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="1325.00" y="898.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">淘汰未 pin 的 LRU victim → 降级到 CPU 层</text>
+<text x="1325.00" y="915.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">仅当：语义点或复用过 · KV 链仍驻留 · staging 有空</text>
+<text x="1100.00" y="964.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">条件不满足就直接丢弃；GPU 槽全被 pin 时，</text>
+<text x="1100.00" y="982.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">语义点改从步末 active state 直写 CPU 层</text>
+<text x="1100.00" y="1012.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">两级快照之间的写入、降级、回填见图 10 D</text>
+<polyline points="328.00,1202.00 70.00,1202.00 70.00,246.00 86.00,246.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="77.00,250.00 86.00,246.00 77.00,242.00" fill="none" stroke="#8062aa" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="80.00" y="1162.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">下一条同前缀请求</text>
+<text x="80.00" y="1180.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#8062aa" text-anchor="start">在 clamp 处命中</text>
+<rect x="1100.00" y="1060.00" width="450.00" height="120.00" rx="10" fill="#ffffff" stroke="#d6e0e9" stroke-width="1"/>
+<text x="1118.00" y="1088.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">细节去哪看</text>
+<text x="1118.00" y="1115.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">τ_KV 与 τ* 怎么对齐：图 09</text>
+<text x="1118.00" y="1139.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">两级快照的状态机与数据流：图 10</text>
+<text x="1118.00" y="1163.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">实测结果：图 13</text>
+<polyline points="48.00,1310.00 1592.00,1310.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="1331.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
+<text x="67.00" y="1340.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>
+<rect x="288.00" y="1331.00" width="11.00" height="11.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="307.00" y="1340.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">GDN 状态 / GPU 层</text>
+<rect x="528.00" y="1331.00" width="11.00" height="11.00" fill="#287e78" stroke="#287e78" stroke-width="1"/>
+<text x="547.00" y="1340.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">KV 前缀</text>
+<rect x="768.00" y="1331.00" width="11.00" height="11.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="787.00" y="1340.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">CPU 层 / host 传输</text>
+<rect x="1008.00" y="1331.00" width="11.00" height="11.00" fill="#b65869" stroke="#b65869" stroke-width="1"/>
+<text x="1027.00" y="1340.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">推迟</text>
+<text x="48.00" y="1367.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/engine/scheduler.py · myvllm/engine/hybrid/{prefix,cache_policy,offload,transfer}.py · myvllm/engine/kv/block_manager.py</text>
+<text x="48.00" y="1403.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：h_i = hash_blocks 注册的链式 hash · τ_KV = KV 连续命中的 token 边界 · τ* = GDNCheckpointManager.clamp 的返回值 · S_blk = block_size</text>
+<text x="48.00" y="1423.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    R = HybridStatePool.capacity</text>
+</svg>

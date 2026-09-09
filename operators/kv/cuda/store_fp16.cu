@@ -1,7 +1,7 @@
 // 将原精度 FP16/BF16 K/V scatter 到分页 payload。
 // 每 CTA 写一个 token 的连续 [kv_heads, head_dim] 行，slot=-1 不写。
 // 仅接受同卡 FP16/BF16、连续 payload layout 与 INT32 slot mapping；不支持的输入显式拒绝。
-// 驱逐分数页由 operators/kv_scoring/cuda/store_fp16_score.cu 独立归约，本文件不再携带 score 参数。
+// 驱逐分数页由 operators/kv_scoring/cuda/store_fp16_score.cu 独立归约，本文件不接受 score 参数。
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

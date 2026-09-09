@@ -16,8 +16,8 @@ constexpr int kMaterializeThreads = 256;
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3), "E4M3FN ABI must be one byte");
 
-// V1: 每线程反量化一个分页 KV 元素, 用同一物理页读取 payload 与 scale.
-// 该基线不缓存 scale, 用于独立检查 block_table 回读语义.
+// 每线程反量化一个分页 KV 元素，用同一物理页读取 payload 与 scale。
+// 该基线不缓存 scale，用于独立检查 block_table 回读语义。
 template <typename payload_t, typename out_t>
 __global__ void materialize_kernel(const payload_t *__restrict__ k_src, const payload_t *__restrict__ v_src,
                                    const float *__restrict__ ks, const float *__restrict__ vs,

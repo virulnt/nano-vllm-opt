@@ -142,7 +142,7 @@ void launch(const at::Tensor &q, const at::Tensor &kc, const at::Tensor &vc, con
         // Q tile 一块 + K/V 各一块（本路径没有 cp.async 双缓冲，K/V 只需单份）。
         constexpr int smem_size = (kBlockM + 2 * kBlockN) * kHeadDim * sizeof(Element);
         if constexpr (smem_size > 48 * 1024) {
-            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
         }
 
         const dim3 grid(cute::ceil_div(max_q_bound, kBlockM), shape.q_heads, shape.num_seqs);

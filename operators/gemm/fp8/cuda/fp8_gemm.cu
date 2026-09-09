@@ -19,8 +19,8 @@ constexpr int kTileN = 16;
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "PyTorch and CUDA E4M3 payloads must both occupy one byte");
 
-// V1: 每线程完成一个 C[m,n], 隔离 FP8 payload 到 FP32 累加再反量化的基线语义.
-// 不做 tile 或 tensor core, 让 stride 和尾块行为可直接对拍.
+// 每线程完成一个 C[m,n]，隔离「FP8 payload → FP32 累加 → 反量化」的基线语义；
+// 不做 tile 或 tensor core，让 stride 和尾块行为可直接对拍。
 template <typename scalar_t>
 __global__ void fp8_gemm_kernel(const __nv_fp8_e4m3 *__restrict__ a,  // [M, K], stride_am elements
                                 const __nv_fp8_e4m3 *__restrict__ b,  // [N, K], stride_bn elements

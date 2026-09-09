@@ -5,24 +5,12 @@ import torch
 import triton
 import triton.language as tl
 
+from operators.common.triton_ops import div_rn_f32
 from operators.kv.contracts import KV_SCALE_MIN, KVQuantMode, quant_bounds
 
 # Triton 核内只能访问 constexpr 形式的 backend-neutral 全局量。
 _KV_SCALE_MIN = tl.constexpr(KV_SCALE_MIN)
 _FP32_MAX = tl.constexpr(torch.finfo(torch.float32).max)
-
-
-@triton.jit
-def _div_rn_f32(numerator, denominator):
-    # Triton 的普通除法允许近似倒数，恰好落在 n+0.5 时会改变量化结果。
-    return tl.inline_asm_elementwise(
-        asm="div.rn.f32 $0, $1, $2;",
-        constraints="=f,f,f",
-        args=[numerator, denominator],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
 
 
 @triton.jit
@@ -36,16 +24,16 @@ def _quantize_symmetric(
     # padding 位取 |0|，不影响 absmax 归约。非有限元素（NaN/Inf）显式转成 +inf 再
     # 参与归约：`tl.max` 对 NaN 是 ignore-NaN（minNum/maxNum）语义，把裸 NaN 混进
     # `tl.where` 会被静默丢弃而不会让 amax 变 non-finite——只有 +inf 才是 NaN 也
-    # 不会被吞掉的哨兵（与 store_quantized.cu 的同一缺陷、同一修法）。
+    # 不会被吞掉的哨兵（与 CUDA absmax_with_nonfinite 同口径）。
     abs_values = tl.abs(values)
     nonfinite = (values != values) | (abs_values == float("inf"))
     reduced = tl.where(nonfinite, float("inf"), abs_values)
     amax = tl.max(tl.where(mask, reduced, 0.0), axis=0)
-    scale = tl.maximum(_div_rn_f32(amax, QMAX), _KV_SCALE_MIN)
+    scale = tl.maximum(div_rn_f32(amax, QMAX), _KV_SCALE_MIN)
     # 非有限输入不得把 NaN scale 写进缩放页——那会污染该物理块之后的每一次回读。
     invalid = (amax != amax) | (amax == float("inf"))
     scale = tl.where(invalid, 1.0, scale)
-    normalized = _div_rn_f32(values, scale)
+    normalized = div_rn_f32(values, scale)
     if INTEGER_PAYLOAD:
         # INT8：round-half-up，而不是 `.to(tl.int8)` 的截断。
         normalized = tl.floor(normalized + 0.5)
@@ -114,15 +102,10 @@ def _quantize_and_scatter_per_token_head_kernel(
         value_divisor = tl.where((value_amax > 0.0) & score_valid, value_amax, 1.0)
         key_rms = tl.sqrt(tl.sum((key / key_divisor) * (key / key_divisor), axis=0))
         value_rms = tl.sqrt(tl.sum((value / value_divisor) * (value / value_divisor), axis=0))
-        # score = value_norm/(key_norm+eps)，norm=amax*rms。按 key_amax 单边
-        # 归一（(value_amax/key_amax)*rms 之比）在 key_amax 极小时会把
-        # value_amax/key_amax 和 eps/key_amax 本身推出 fp32 值域，把真实有限值
-        # 算成 inf（例如 key=1e-38, value=1.0，真值约 1.13e7，实测触发）。
-        # 改为按两个 amax 中较大者 m 归一：两个比值 amax/m 都落在 [0,1]，不会
-        # 反向放大。amax 双零时 m 钳到 1.0，score 恒为 0；key_amax==0 时
-        # m=value_amax、key_amax/m=0，与旧的零 key 分支代数等价，不再需要
-        # 单独分支。真值超出 FP32 值域时饱和到 finfo.max；score 页是持久
-        # 排序元数据，有限模型输入和跨层累加都不能留下 inf。
+        # score = value_norm/(key_norm+eps)，norm=amax*rms。按两个 amax 中较大者 m 归一，
+        # 两个比值 amax/m 都落在 [0,1]：只按 key_amax 归一时，key_amax 极小（如 1e-38）会把
+        # 有限真值推出 FP32 值域。amax 双零时 m 钳到 1.0、score 为 0；真值超出 FP32 值域时
+        # 饱和到 finfo.max——score 页是持久排序元数据，跨层累加也不能留下 inf。
         m = tl.maximum(key_amax, value_amax)
         m_safe = tl.where(m > 0.0, m, 1.0)
         key_ratio = key_amax / m_safe

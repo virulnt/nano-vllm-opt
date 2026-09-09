@@ -13,6 +13,7 @@
 #include <torch/types.h>
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <tuple>
 
@@ -51,6 +52,18 @@ void check_page_block_size(int page_block_size) {
     const int block_n = paged_block_n(page_block_size);
     TORCH_CHECK(page_block_size % block_n == 0, "internal: tile width ", block_n, " does not divide page_block_size ",
                 page_block_size);
+}
+
+void check_same_device(const torch::Tensor &q, std::initializer_list<const torch::Tensor *> tensors) {
+    for (const auto *tensor : tensors) {
+        TORCH_CHECK(tensor->device() == q.device(), "all attention inputs must be on the same CUDA device as q");
+    }
+}
+
+// kernel 只用行 stride（block_table_batch_stride）寻址 block table，列必须连续。
+void check_block_table_layout(const torch::Tensor &q, const torch::Tensor &block_table) {
+    TORCH_CHECK(block_table.stride(1) == 1, "block_table must be row-contiguous [batch, max_blocks_per_seq]");
+    check_same_device(q, {&block_table});
 }
 
 float resolve_softmax_scale(std::optional<double> softmax_scale, int head_dim) {
@@ -106,7 +119,7 @@ void init_common(ForwardParams &params, const torch::Tensor &q, const torch::Ten
     // 本 backend 只暴露 full / causal 两种掩码，不暴露上游的滑动窗口参数：nano-vLLM 的
     // 生产路径不使用它，暴露一个未被 correctness 矩阵覆盖的开关只会制造无证据的能力声明。
     params.is_causal = is_causal;
-    params.window_size_left = is_causal ? seqlen_k : seqlen_k;
+    params.window_size_left = seqlen_k;
     params.window_size_right = is_causal ? 0 : seqlen_k;
 
     params.softmax_scale = softmax_scale;
@@ -161,6 +174,7 @@ at::Tensor flash_attn_func_cuda(const torch::Tensor &q, const torch::Tensor &k, 
     CHECK_LAST_DIM_CONTIG(q);
     CHECK_LAST_DIM_CONTIG(k);
     CHECK_LAST_DIM_CONTIG(v);
+    check_same_device(q, {&k, &v});
     TORCH_CHECK(q.dim() == 4, "dense q must be [batch, seqlen_q, heads, head_dim]");
 
     const int batch = q.size(0);
@@ -207,6 +221,11 @@ at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor &q, const torch::Tens
     CHECK_LAST_DIM_CONTIG(v);
     TORCH_CHECK(cu_seqlens_q.scalar_type() == torch::kInt32, "cu_seqlens_q must be int32");
     TORCH_CHECK(cu_seqlens_k.scalar_type() == torch::kInt32, "cu_seqlens_k must be int32");
+    // kernel 按元素序读 cu_seqlens（不接受 stride），非连续视图会让序列边界整体错位。
+    TORCH_CHECK(cu_seqlens_q.dim() == 1 && cu_seqlens_q.is_contiguous() && cu_seqlens_k.dim() == 1 &&
+                    cu_seqlens_k.is_contiguous(),
+                "cu_seqlens_q/k must be contiguous 1-D tensors");
+    check_same_device(q, {&k, &v, &cu_seqlens_q, &cu_seqlens_k});
     TORCH_CHECK(q.dim() == 3, "varlen q must be [total_q, heads, head_dim]");
 
     const int total_q = q.size(0);
@@ -232,6 +251,7 @@ at::Tensor flash_attn_varlen_func_cuda(const torch::Tensor &q, const torch::Tens
         TORCH_CHECK(block_table.scalar_type() == torch::kInt32, "block_table must be int32");
         TORCH_CHECK(block_table.dim() == 2, "block_table must be [batch, max_blocks_per_seq]");
         TORCH_CHECK(block_table.size(0) == batch, "block_table batch must match cu_seqlens_q");
+        check_block_table_layout(q, block_table);
         TORCH_CHECK(k.dim() == 4, "paged k must be [num_blocks, page_block_size, kv_heads, head_dim]");
 
         const int num_blocks = k.size(0);
@@ -275,6 +295,7 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor &q, const torch::Ten
     CHECK_LAST_DIM_CONTIG(q);
     CHECK_LAST_DIM_CONTIG(k_cache);
     CHECK_LAST_DIM_CONTIG(v_cache);
+    check_same_device(q, {&k_cache, &v_cache});
     TORCH_CHECK(q.dim() == 4, "decode q must be [batch, 1, heads, head_dim]");
 
     const int batch = q.size(0);
@@ -296,6 +317,7 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor &q, const torch::Ten
         TORCH_CHECK(block_table.scalar_type() == torch::kInt32, "block_table must be int32");
         TORCH_CHECK(block_table.dim() == 2, "block_table must be [batch, max_blocks_per_seq]");
         TORCH_CHECK(block_table.size(0) == batch, "block_table batch must match q");
+        check_block_table_layout(q, block_table);
 
         const int num_blocks = k_cache.size(0);
         page_block_size = k_cache.size(1);
@@ -328,7 +350,9 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor &q, const torch::Ten
         const auto &seqlens_k = seqlens_k_.value();
         CHECK_DEVICE(seqlens_k);
         TORCH_CHECK(seqlens_k.scalar_type() == torch::kInt32, "seqlens_k must be int32");
-        TORCH_CHECK(seqlens_k.numel() == batch, "seqlens_k must have batch elements");
+        TORCH_CHECK(seqlens_k.dim() == 1 && seqlens_k.numel() == batch && seqlens_k.is_contiguous(),
+                    "seqlens_k must be contiguous [batch]");
+        check_same_device(q, {&seqlens_k});
         params.seqlens_k = seqlens_k.data_ptr<int>();
     }
 
@@ -582,7 +606,7 @@ std::tuple<at::Tensor, at::Tensor> paged_decode_quantized_splitk_cuda(
     return {partial_out, partial_lse};
 }
 
-/// \brief 在调用方当前 CUDA stream 上归并 split-K INT8 decode partial。
+/// \brief 在调用方当前 CUDA stream 上归并 split-K INT8/FP8 decode partial。
 /// \param partial_out 是连续的 [B,S,H,D] FP16/BF16，partial_lse 是连续的 [B,S,H] FP32 CUDA tensor。
 /// \return 新分配的 [B,H,D] tensor，不修改 partial 输入，可被 CUDA graph 捕获。
 /// \throws device、dtype、rank、shape 或 layout 不合法时由 TORCH_CHECK 报错。

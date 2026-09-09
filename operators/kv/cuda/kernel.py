@@ -54,7 +54,7 @@ def materialize_quantized(
     block_table: torch.Tensor,
     out_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """物化 block table 引用的量化 K/V，供乙档 benchmark 与 oracle 对照。
+    """物化 block table 引用的量化 K/V，供物化基线 benchmark 与 oracle 对照。
 
     返回紧凑的 FP16/BF16 K/V 和同形连续重映射 block table；此入口不接生产 attention。
     """
@@ -130,7 +130,7 @@ def store_int8(
 
     Kernel 内部按 (token, kv_head) 向量定义非有限输入：任一元素为 NaN/Inf 时该
     向量整体收敛到 ``scale=1, payload=0``，与 PyTorch oracle、Triton 写核同一
-    定义（不再由本 wrapper 主机同步拒绝，见模块 docstring）。
+    定义；wrapper 不做 launch 前的主机同步拒绝。
 
     Raises:
         TypeError: payload 或缩放页 dtype 不满足对称 INT8 契约。

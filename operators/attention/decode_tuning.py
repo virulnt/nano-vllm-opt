@@ -46,8 +46,8 @@ def auto_quantized_decode_num_splits(
     后者管高并发下单条 online softmax 依赖链太长——只看其中一个都会漏掉另一半，
     且两者的上限不同（见 ``MAX_SERIAL_SPLITS``）。
 
-    这是 INT8 与 FP8 两条 CUDA 路径以及 Triton 路径共用的唯一路由：三者共用同一套
-    kernel 与线程映射，没有理由用不同目标。CUDA graph 调用方传显式 split 数，或保留
+    这是 INT8 / FP8 的 CUDA 路径与 Triton 路径共用的唯一 split 路由（kernel 各自独立，
+    CUDA 侧另按 residency wave 微调）。CUDA graph 调用方传显式 split 数，或保留
     capture 时的路由；这里绝不对 ``context_lens`` 做 ``.item()`` 等 device-to-host 同步。
     """
     if max_context_len <= 0 or batch <= 0 or num_q_heads <= 0:

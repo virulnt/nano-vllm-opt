@@ -138,7 +138,7 @@ def materialize_paged_quantized_kv(
 def dequantized_bytes(
     num_rows: int, block_size: int, num_kv_heads: int, head_dim: int, itemsize: int
 ) -> int:
-    """乙档一次物化的显存流量（读 8-bit payload + FP32 缩放页，写 FP16 KV）。
+    """物化基线一次物化的显存流量（读 8-bit payload + FP32 缩放页，写 FP16 KV）。
 
     ``itemsize`` 只作用于写出的 FP16/BF16 KV；缩放页固定 4 B/(token, head, K或V)，
     与模型 dtype 无关。

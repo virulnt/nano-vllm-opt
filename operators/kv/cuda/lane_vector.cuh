@@ -32,7 +32,9 @@ inline int lane_vector_required_bytes(int count, int elem_bytes) {
 /// \brief 把 src 起的 count 个 T 元素搬进 dst，按固定级联取最宽粒度。
 /// \param dst 目标首地址；与 src 至少一侧是 lane 局部数组（alignas(16)，不构成约束）。
 /// \param src 源首地址。
-/// \param count 本次搬运的元素数，调用方须保证是 2 的幂，且两侧地址都已对齐到
+/// \param count 本次搬运的元素数，调用方须保证是 2 的幂且 count * sizeof(T) >= 2（级联最窄
+///        一级是 2 字节，1 字节元素 count=1 时不会搬运任何数据），两侧地址都已对齐到
+///        lane_vector_required_bytes(count, sizeof(T))。
 ///
 /// 各宽度分支搬运的字节完全相同，只是访问粒度不同，因此结果逐位相等；宽度级联不是
 /// "kernel 不可用时的 fallback"，不改变任何数值语义。

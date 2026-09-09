@@ -99,7 +99,7 @@ __global__ void paged_decode_quantized_kernel(
 
     // 阶段 4: 归一化并写回。
     // context_len==0（所有 token 组皆空）：l==0，用 1.0 钳位分母，
-    // 与 Triton 版本 "context_len=0 输出全零" 的既有行为一致，不产生 NaN。
+    // 与 Triton 版本 context_len=0 输出全零的口径一致，不产生 NaN。
     const float safe_l = l > 0.0f ? l : 1.0f;
     scalar_t *out_row =
         out + static_cast<int64_t>(batch_idx) * o_batch_stride + static_cast<int64_t>(q_head_idx) * o_head_stride;

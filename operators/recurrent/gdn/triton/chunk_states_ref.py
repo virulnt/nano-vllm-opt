@@ -1,7 +1,7 @@
 """GDN 分块预填充的参考实现：整份物化每个 64-token 块起点的 FP32 状态。
 
 用途只有对拍：它调用 FLA 原 recurrence kernel，与 ``chunk_export.py`` 复制的 kernel 相互独立，
-为紧凑旁路导出提供逐位 oracle。V4R §5.6 验收 0.5 实测它让 GDN 核心慢 43–46%，不进生产路径。
+为紧凑旁路导出提供逐位 oracle；整份物化 FP32 状态的额外带宽使它不进生产路径。
 
 血缘：逐步复刻 ``flash-linear-attention==0.5.2`` 的 ``chunk_gated_delta_rule`` →
 ``ChunkGatedDeltaRuleFunction.forward`` → ``chunk_gated_delta_rule_fwd``（``fla/ops/gated_delta_rule/chunk.py``），
@@ -19,12 +19,9 @@ TileLang、intra-card CP）时，本入口与公共入口不再是同一实现�
 
 from __future__ import annotations
 
-import importlib.metadata
-
 import torch
 import triton
 from fla.modules.l2norm import l2norm_fwd
-from fla.ops.backends import BackendRegistry
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from fla.ops.common.chunk_o import chunk_fwd_o
 from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
@@ -32,30 +29,10 @@ from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 
+# 版本与派发路径守卫只是前置检查，不参与数值，与被对拍的 chunk_export 共用一份。
+from operators.recurrent.gdn.triton.chunk_export import CHUNK_SIZE, require_fla_reference_path
+
 __all__ = ["CHUNK_SIZE", "chunk_gated_delta_rule_with_chunk_states"]
-
-CHUNK_SIZE = 64
-_FLA_VERSION = "0.5.2"
-_checked_dispatch = False
-
-
-def _require_triton_reference_path() -> None:
-    """确认公共入口在本环境走的就是本文件复刻的 Triton 路径。"""
-    global _checked_dispatch
-    if _checked_dispatch:
-        return
-    version = importlib.metadata.version("flash-linear-attention")
-    if version != _FLA_VERSION:
-        raise RuntimeError(f"chunk_states_ref 复刻自 FLA {_FLA_VERSION}，当前为 {version}；须重新核对调用顺序")
-    for operation in ("gated_delta_rule", "common"):
-        BackendRegistry.ensure_initialized(operation)
-        registry = BackendRegistry._registries.get(operation)
-        if registry is None:
-            continue
-        active = [be.backend_type for be in registry._get_sorted_backends() if be.is_available() and be.is_enabled()]
-        if active:
-            raise RuntimeError(f"FLA {operation} 启用了可选 backend {active}，公共入口不再是本入口复刻的 Triton 路径")
-    _checked_dispatch = True
 
 
 def chunk_gated_delta_rule_with_chunk_states(
@@ -89,7 +66,7 @@ def chunk_gated_delta_rule_with_chunk_states(
         RuntimeError: FLA 版本不符，或公共入口会被派发到非 Triton backend。
         ValueError: 输入形状违反上面的约束。
     """
-    _require_triton_reference_path()
+    require_fla_reference_path()
     if q.shape[0] != 1:
         raise ValueError(f"packed varlen 要求 batch 维为 1，实际 {q.shape[0]}")
     num_seqs = len(cu_seqlens) - 1

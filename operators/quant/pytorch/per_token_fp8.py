@@ -9,8 +9,8 @@ import torch
 
 __all__ = ["fp8_quant_per_token_reference"]
 
-# torch.finfo(torch.float8_e4m3fn).max；与 triton 版共享同一实测数值，
-# 但刻意不 import 该模块的常量——oracle 独立性要求这里自己写一份字面量。
+# torch.finfo(torch.float8_e4m3fn).max；刻意不 import kernel 模块的常量——oracle 独立性
+# 要求这里自己写一份字面量。
 _FP8_MAX = 448.0
 
 

@@ -50,64 +50,35 @@ TABLE = {
     "q_hat / k_hat": ("L2 归一化后的 query / key", "GDN 中 L2 归一化的 q / k", None),
     "h_i": ("hash_blocks 注册的链式 hash", "第 i 块的链式 block hash", None),
     "τ_KV": ("KV 连续命中的 token 边界", "KV 连续命中的 token 边界", None),
-    "τ*": ("GDNCheckpointManager.clamp 的返回值", "退到最深可用 GDN checkpoint 后的可恢复边界", None),
+    "τ*": ("GDNCheckpointManager.clamp 的返回值", "退到最深可用 GDN 状态快照后的可恢复边界", None),
     "T1 / T2": ("_t1 / _t2", "ARC 驻留分区（recent / reused）", None),
     "B1 / B2": ("_b1 / _b2", "ARC ghost（只存 hash）", None),
     "T1_active / T2_active": ("_t1_active / _t2_active", "在用块回池后要进入的分区", None),
-    "pending_T1 / T2": ("_pending_t1 / _pending_t2", "GDN checkpoint 已预留未发布的归属", None),
+    "pending_T1 / T2": ("_pending_t1 / _pending_t2", "GDN 状态快照已预留未发布的归属", None),
     "p": ("target_t1", "ARC 的 T1 目标大小", None),
     "c": ("ARC 容量（capacity）", "ARC 容量", None),
 }
 
-# 图编号: (本图用到的简写, 附注行)；图 04、11 不使用简写。
+# 图编号: (本图用到的简写, 附注行)；未列出的图（12、13）不使用简写。
 FIGURES = {
     "01": (
         ["T", "d", "R", "P", "H_q", "H_kv", "D", "H_k", "H_v", "D_k", "D_v", "C", "w", "A_q / s_A", "W_q / s_W"],
         "SiLU(gate)·up 中的 gate / up 是 gate_up_proj 输出的前后两半（MLP 专用），不是 attention 输出门或 GDN 衰减门",
     ),
-    "02": (["B", "T", "q_i"], None),
+    "02": (
+        ["B", "T", "q_i"],
+        None,
+    ),
     "03": (
-        [
-            "h_i",
-            "τ_KV",
-            "τ*",
-            "S_blk",
-            "L_A",
-            "P",
-            "H_kv",
-            "D",
-            "K_q / V_q",
-            "s_K / s_V",
-            "R",
-            "L_G",
-            "C",
-            "w",
-            "H_v",
-            "D_k",
-            "D_v",
-        ],
-        "τ_gpu = GPU 层可命中的最深边界；conv / recurrent 两行即 conv_states / recurrent_states 的一份 checkpoint",
+        ["B", "d", "I", "C", "w", "R", "H_v", "D_k", "D_v", "gate_out"],
+        None,
+    ),
+    "04": (
+        ["T", "B", "R", "d", "H_k", "H_v", "D_k", "D_v", "C", "w", "β", "g", "S_t", "q_hat / k_hat", "A_q / s_A"],
+        None,
     ),
     "05": (
-        [
-            "T",
-            "B",
-            "R",
-            "d",
-            "H_k",
-            "H_v",
-            "D_k",
-            "D_v",
-            "C",
-            "w",
-            "β",
-            "g",
-            "S_t",
-            "q_hat / k_hat",
-            "M / N_in / N_out",
-            "A_q / s_A",
-            "W_q / s_W",
-        ],
+        ["B", "d", "C", "w", "R", "H_k", "H_v", "D_k", "D_v", "β", "g", "S_t", "q_hat / k_hat"],
         None,
     ),
     "06": (
@@ -132,20 +103,28 @@ FIGURES = {
         None,
     ),
     "07": (
-        ["T1 / T2", "B1 / B2", "T1_active / T2_active", "pending_T1 / T2", "p", "c", "h_i"],
-        "ARC 规则在 hybrid/cache_policy.py（adapt_target_t1 / prefers_t1_victim），KV 与 GDN checkpoint 共用",
-    ),
-    "08": (["B", "d", "C", "w", "R", "H_k", "H_v", "D_k", "D_v", "β", "g", "S_t", "q_hat / k_hat"], None),
-    "09": (
-        ["T1 / T2", "B1 / B2", "pending_T1 / T2", "p"],
-        (
-            "GPU 层 FREE / PENDING / PUBLISHED 是概念状态（代码无同名枚举）；"
-            "host 层 FREE / CAPTURING / READY = _HOST_FREE / _HOST_CAPTURING / _HOST_READY"
-        ),
-    ),
-    "10": (
         ["T", "d", "I", "M / N_in / N_out", "A_q / s_A", "W_q / s_W", "gate_out", "L_A", "P", "S_blk", "H_kv"],
         "SiLU(gate)·up 中的 gate / up 是 gate_up_proj 输出的前后两半（MLP 专用），不是 gate_out 或 GDN 的 g",
+    ),
+    "08": (
+        ["h_i", "τ_KV", "τ*", "S_blk", "R"],
+        None,
+    ),
+    "09": (
+        ["h_i", "τ_KV", "τ*", "S_blk", "R", "L_G", "C", "w", "H_v", "D_k", "D_v"],
+        "τ_gpu = GPU 层可命中的最深边界；conv / recurrent 两行即 conv_states / recurrent_states 的一份快照",
+    ),
+    "10": (
+        ["T1 / T2", "B1 / B2", "pending_T1 / T2", "p", "R"],
+        "GPU 层 FREE / PENDING / PUBLISHED 是概念状态（代码无同名枚举）；host 层 FREE / CAPTURING / READY = _HOST_FREE / _HOST_CAPTURING / _HOST_READY",
+    ),
+    "11": (
+        ["R"],
+        None,
+    ),
+    "14": (
+        ["T1 / T2", "B1 / B2", "T1_active / T2_active", "pending_T1 / T2", "p", "c", "h_i"],
+        "ARC 规则在 hybrid/cache_policy.py（adapt_target_t1 / prefers_t1_victim），KV 与 GDN 状态快照共用",
     ),
 }
 

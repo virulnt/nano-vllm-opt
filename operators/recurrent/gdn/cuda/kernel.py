@@ -1,6 +1,6 @@
 """Qwen3.5 GDN CUDA backend 的加载与包装。
 
-包含八个入口，共用同一个 extension：
+计算入口共用同一个 extension（另有两个 kernel 资源属性查询入口）：
 
 - `gated_rmsnorm_quantized_fp8` / `gated_rmsnorm_quantized`：入口只接受
   ``x/gate: [M, H, K]`` FP16/BF16 CUDA layout；每个 head 独立 RMSNorm，同一 token 的
@@ -9,11 +9,11 @@
 - `causal_conv_update_qkv`：decode frontend，按 slot 原地更新 conv state 并直接产出连续
   grouped Q/K/V，工作点冻结为 BF16、conv kernel 宽度 4。
 - `causal_conv_update_packed`：同一 frontend 的原地 packed 变体，输出留在 ``projected_qkv``。
-- `gdn_decode_core_packed`：单 token decode 的 recurrent core（Raw epilogue），按 slot 直接
+- `gdn_decode_core_packed`：单 token decode 的 recurrent core（Raw epilogue，独立基线），按 slot 直接
   原地读写 recurrent pool，gate 以 ``[b | a]`` packed 布局传入（`in_proj_ba` 的输出）。
 - `gdn_decode_core_gated_norm_packed`：recurrent core + Gated RMSNorm epilogue，返回 BF16
-  gated 输出；量化仍交给现有 per-token producer，因为 scale 需要跨全部 value heads 归约。
-
+  gated 输出，是生产 decode 路径；量化仍交给 per-token producer，因为 scale 需要跨全部 value
+  heads 归约。
 - `checkpoint_quantize_state` / `checkpoint_dequantize_state`：前缀检查点递归状态的 INT8 编解码，
   每（层，头，v）列沿 K 一个 FP32 缩放因子，舍入沿用 KV 的 ``KVInt8Policy``。
 
@@ -155,11 +155,6 @@ def causal_conv_update_qkv(
 
     Raises:
         RuntimeError: CUDA 不可用，或输入不满足 dtype/宽度/layout/device 契约时。
-
-    Note:
-        计划 §3.1 的入口草案没有 head 几何参数；这里补上两个 keyword-only 参数并以冻结的
-        Qwen3.5-4B 值为默认，既保持调用点与草案一致，又让 head 几何是显式契约而不是
-        kernel 里的隐藏常量（小几何的 kernel 用例需要它）。
     """
     return tuple(
         load_extension().causal_conv_update_qkv(
@@ -214,7 +209,7 @@ def gdn_decode_core_packed(
     ``B=0`` 在解析 packed 指针偏移之前返回空结果、不写 state。
 
     Raises:
-        RuntimeError: dtype / layout / 几何不满足 v1 冻结契约（K = V = 128）。
+        RuntimeError: dtype / layout / 几何不满足冻结契约（K = V = 128）。
         ValueError: 显式传入非正 ``scale``（C++ 侧用非正值表示"取默认"，这里拦住避免静默改写）。
     """
     return load_extension().gdn_decode_core_packed(
@@ -224,7 +219,7 @@ def gdn_decode_core_packed(
 
 
 def gdn_decode_core_kernel_attributes() -> dict[str, int]:
-    """Raw decode core kernel（现有生产 core）的资源属性：``threads_per_block`` / ``num_regs`` /
+    """Raw epilogue decode core kernel（独立基线，生产走 GatedNorm）的资源属性：``threads_per_block`` / ``num_regs`` /
     ``local_size_bytes`` / ``shared_size_bytes`` / ``max_threads_per_block``（两个 dt_bias dtype
     实例取更差一侧）。
 

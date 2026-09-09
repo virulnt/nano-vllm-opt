@@ -1,5 +1,7 @@
 #pragma once
 
+#include <c10/cuda/CUDAException.h>
+
 #include "dispatch.h"
 #include "flash.h"
 #include "flash_dtype_entry.h"
@@ -26,10 +28,11 @@ static void run_mha_prefill(const ForwardParams &params, cudaStream_t stream) {
     // Q tile 一块 + K/V double buffer 两块。
     constexpr int smem_size = (kBlockM + 2 * kBlockN) * kHeadDim * sizeof(Element);
     if constexpr (smem_size > 48 * 1024) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     }
 
     kernel<<<grid, block, smem_size, stream>>>(params);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <typename Element>

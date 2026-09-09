@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from operators.kv.triton.store_per_token_head import _div_rn_f32
+from operators.common.triton_ops import div_rn_f32
 from operators.recurrent.gdn.checkpoint_contracts import GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN
 
 _QMAX = tl.constexpr(GDN_CKPT_QMAX)
@@ -41,14 +41,14 @@ def column_absmax(x, mask):
 def column_scale(amax):
     """列缩放因子与 invalid 标记：非有限列取 1.0，其余为 ``max(div_rn(amax, 127), 下限)``。"""
     invalid = amax == float("inf")
-    scale = tl.where(invalid, 1.0, tl.maximum(_div_rn_f32(amax, _QMAX), _SCALE_MIN))
+    scale = tl.where(invalid, 1.0, tl.maximum(div_rn_f32(amax, _QMAX), _SCALE_MIN))
     return scale, invalid
 
 
 @triton.jit
 def quantize_columns(x, scale, invalid):
     """round-half-up 量化 (行, BV) 块；非有限列负载写 0。"""
-    normalized = _div_rn_f32(x, tl.broadcast_to(scale[None, :], x.shape))
+    normalized = div_rn_f32(x, tl.broadcast_to(scale[None, :], x.shape))
     payload = tl.clamp(tl.floor(normalized + 0.5), -_QMAX, _QMAX)
     return tl.where(invalid[None, :], 0.0, payload).to(tl.int8)
 

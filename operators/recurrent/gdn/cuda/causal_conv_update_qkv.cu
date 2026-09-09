@@ -74,8 +74,8 @@ __device__ __forceinline__ __nv_bfloat16 conv_update_channel(BF16x4 *state_row, 
 // slot-aware conv/SiLU/QKV producer。
 // 线程映射：blockIdx.y = 序列，blockIdx.x * kThreads + threadIdx.x = channel；每线程独占一个
 // channel，因此不同 CTA 的写区间互不重叠，不需要 atomics 或跨 CTA 同步。channel 区间
-// [0, key_dim) / [key_dim, 2*key_dim) / [2*key_dim, C) 分别落到 Q/K/V；三个边界都是
-// kThreads 的整数倍（wrapper 已校验），所以同一个 CTA 只写一块 buffer，没有分支发散。
+// [0, key_dim) / [key_dim, 2*key_dim) / [2*key_dim, C) 分别落到 Q/K/V；key_dim 是 kThreads 的
+// 整数倍（wrapper 已校验），所以同一个 CTA 只写一块 buffer，没有分支发散。
 __global__ void causal_conv_update_qkv_kernel(
     const __nv_bfloat16 *__restrict__ projected,  // [B, C]，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,       // [capacity, C, 4]，原地更新
@@ -101,7 +101,7 @@ __global__ void causal_conv_update_qkv_kernel(
     const __nv_bfloat16 output =
         conv_update_channel(state_row, taps, projected[sequence * projected_row_stride + channel]);
 
-    // 阶段 2: 按 channel 区间落到三块独立连续 buffer，FLA 入口因此不再需要 contiguous copy。
+    // 阶段 2: 按 channel 区间落到三块独立连续 buffer，FLA 入口因此不需要 contiguous copy。
     if (channel < key_dim) {
         query[sequence * static_cast<int64_t>(key_dim) + channel] = output;
     } else if (channel < 2 * key_dim) {
@@ -134,7 +134,7 @@ __global__ void causal_conv_update_packed_kernel(
 }
 
 // projected_qkv 的行步长：最后维必须连续，行步长可以大于 C——它通常是 in_proj_qkvz 输出
-// [B, C + value_dim] 的前 C 列视图（qkvz 合并 GEMM 后不再为 conv 单独 contiguous）。B<=1 时
+// [B, C + value_dim] 的前 C 列视图（qkvz 合并 GEMM 的输出，不为 conv 单独 contiguous）。B<=1 时
 // stride(0) 不参与寻址，按 C 取。
 int64_t projected_row_stride(const char *name, const at::Tensor &projected_qkv) {
     const int64_t conv_dim = projected_qkv.size(1);

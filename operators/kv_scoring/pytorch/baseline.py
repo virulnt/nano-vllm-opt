@@ -41,16 +41,10 @@ def accumulate_scores(
 
     key_absmax, key_rms = absmax_rms(key_f)
     value_absmax, value_rms = absmax_rms(value_f)
-    # ratio = value_norm/(key_norm+eps)，norm = absmax*rms。按 key_absmax 单边
-    # 归一（(value_absmax/key_absmax)*rms 之比）在 key_absmax 极小时会把
-    # value_absmax/key_absmax 和 eps/key_absmax 本身推出 fp32 值域，把一个
-    # 真实有限值（如 key=1e-38, value=1.0，真值约 1.13e7）算成 inf——
-    # 这是比 bf16 极值 NaN 更隐蔽的回归，同一 head_dim=128 实测触发。
-    # 改为按两个 absmax 中较大者 m 归一：两个比值 absmax/m 都落在 [0,1]，
-    # 不会反向放大。key_absmax==0（key 恒零）时 m=value_absmax，
-    # key_absmax/m=0，与旧的 zero_key 分支代数等价，因此不再需要单独分支；
-    # 真值超出 FP32 值域时饱和到 finfo.max：score 页是持久排序元数据，
-    # 有限模型输入和跨层累加都不能把 inf 留给 eviction。
+    # ratio = value_norm/(key_norm+eps)，norm = absmax*rms。按两个 absmax 中较大者 m 归一，
+    # 两个比值 absmax/m 都落在 [0,1]：只按 key_absmax 归一时，key_absmax 极小（如 1e-38）
+    # 会把有限真值推出 FP32 值域。真值超出 FP32 值域时饱和到 finfo.max：score 页是持久
+    # 排序元数据，有限模型输入和跨层累加都不能把 inf 留给 eviction。
     m = torch.maximum(key_absmax, value_absmax)
     m_safe = torch.where(m > 0.0, m, torch.ones_like(m))
     key_ratio = key_absmax / m_safe
