@@ -95,7 +95,7 @@ def plan_runtime_memory(
     staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
     active_slots = config.max_num_seqs if is_hybrid_model(hf_config) else 0
     resident = (
-        hybrid_state_bytes(hf_config, active_slots)
+        hybrid_state_bytes(hf_config, active_slots, config.hybrid_state_active_dtype)
         + hybrid_checkpoint_bytes(hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype)
         if active_slots
         else 0
@@ -121,7 +121,7 @@ def plan_runtime_memory(
         # 满长度 checkpoint，按上界预留，避免 KV 池静默超出 gpu_memory_utilization。
         swap_reserve = (
             min(config.hybrid_swap_chunk_bytes, max_blocks * block_bytes)
-            + hybrid_state_bytes(hf_config, 1)
+            + hybrid_state_bytes(hf_config, 1, config.hybrid_state_active_dtype)
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
     profile = after_gdn or before_gdn
@@ -164,7 +164,7 @@ def allocate_hybrid_state_resources(
     """按规划分配 GDN 资源；KV 块数必须在随后第二次采样后推导。"""
     if not plan.gdn_active_slots:
         return None, None, None
-    state_pool = HybridStatePool(config.hf_config, plan.gdn_active_slots, device)
+    state_pool = HybridStatePool(config.hf_config, plan.gdn_active_slots, device, config.hybrid_state_active_dtype)
     bind_hybrid_state_to_modules(model, state_pool)
     checkpoints = (
         HybridStateCheckpointPool(
@@ -264,6 +264,7 @@ def allocate_runtime_resources(
             config.kvcache_dtype,
             config.max_model_len,
             config.hybrid_swap_chunk_bytes,
+            config.hybrid_state_active_dtype,
         )
         allocated = SwapHostGeometry(
             swap.host_page_bytes, swap.gdn_checkpoint_bytes, swap.max_blocks_per_checkpoint, swap.chunk_blocks

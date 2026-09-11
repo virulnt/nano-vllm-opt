@@ -22,6 +22,8 @@ from benchmark.config import (
     RESOLVED_CONFIG_FIELDS,
     SYNTHETIC_PROMPT_TABLES,
     TABLES,
+    arm_definitions,
+    table_spec,
     synthetic_prompt_tokens,
 )
 from benchmark.summary import CELL_SCHEMA, record_in_index
@@ -37,14 +39,18 @@ Worker = Callable[[dict], dict]
 
 
 def arm_engine_kwargs(table: str, arm: str, *, models: dict[str, str],
-                      overrides: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+                      overrides: dict[str, Any] | None = None,
+                      arm_set: str | None = None) -> tuple[str, dict[str, Any]]:
     """返回该臂的 (模型路径, engine kwargs)。
 
     合并顺序是「路径 → 表级 overrides → 臂字段」：表级 overrides 给的是本轮冻结的
     预算类参数（例如 host 层字节数），臂字段是消融轴本身，必须能压过表级默认，
     否则 `gpu_only` 这种「显式取 0」的档会被表级预算悄悄打开。
     """
-    arms = ARM_TABLES.get(table)
+    try:
+        arms = arm_definitions(table, arm_set)
+    except ValueError as exc:
+        raise OrchestratorError(str(exc)) from exc
     if arms is None:
         raise OrchestratorError(f"未知表 {table!r}；可用：{sorted(ARM_TABLES)}")
     if arm not in arms:
@@ -132,8 +138,8 @@ def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = No
     tables = tables or tuple(frozen.matrix)
     requests: list[CellRequest] = []
     for table in tables:
-        spec = TABLES[table]
         matrix = frozen.table_matrix(table)
+        spec = table_spec(table, matrix)
         overrides = matrix.get("engine_overrides", {})
         by_arm = matrix.get("engine_overrides_by_arm", {})
         # 每张表可以覆盖 workload：容量与 PPL 的预算本来就与 TPOT 不同，
@@ -178,6 +184,7 @@ def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = No
                     model_path, kwargs = arm_engine_kwargs(
                         table, arm, models=frozen.models,
                         overrides={**overrides, **scenario_engine, **by_arm.get(arm, {})},
+                        arm_set=matrix.get("arm_set"),
                     )
                     for concurrency in concurrencies:
                         requests.append(CellRequest(
@@ -514,6 +521,7 @@ def _table2_resolved_config(payload: dict, cell: dict) -> dict:
         "preemption_recovery": cell["preemption_recovery"],
         "preemption_watermark": cell["preemption_watermark"],
         "enable_prefix_cache": cell["enable_prefix_cache"],
+        "quantized_prefill_backend": cell["quantized_prefill_backend"],
         **{key: cell[key] for key in cell
            if key.startswith("hybrid_state_") and key != "hybrid_state_allocation"},
     }
@@ -1160,6 +1168,7 @@ def _swap_worker(payload: dict, workdir: Path | str) -> dict:
         "gpu_memory_utilization": engine_kwargs["gpu_memory_utilization"],
         "max_num_batched_tokens": int(workload["max_num_batched_tokens"]),
         "warmup_passes": int(workload.get("warmup_passes", 1)),
+        "trace_events": workload["trace_events"],
         "engine_kwargs": engine_kwargs,
     }
     request = WorkerRequest(

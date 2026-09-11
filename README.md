@@ -5,7 +5,7 @@
 ## 功能
 
 - FP8 W8A8 权重（compressed-tensors 格式）与 FP8 KV Cache（每 token、每 KV head 一个 scale）
-- GDN 解码 CUDA kernel：直接在状态池上原地更新递归状态，融合门控 RMSNorm
+- GDN 解码 CUDA kernel：直接在状态池上原地更新递归状态，融合门控 RMSNorm；活动递归状态以 INT8 存储（每列一个缩放因子），每步反量化、更新后重新量化
 - 激活量化融合：RMSNorm、SiLU 门控直接输出 FP8 激活，线性层前不再单独量化
 - 混合前缀缓存：KV 前缀块加对应位置的 GDN 状态快照，快照分 GPU / CPU 两级，递归状态以 INT8 存储
 - 抢占换出：KV 与 GDN 状态在同一 token 位置异步换出到 CPU，换回后继续解码，不重新预填充；按解码的块需求提前换出，减少反复抢占

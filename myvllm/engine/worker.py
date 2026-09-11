@@ -116,9 +116,6 @@ class GPUWorker:
     def execute(self, seqs, is_prefill):
         return self.runner.run(seqs, is_prefill)
 
-    def execute_speculative(self, seqs):
-        return self.runner.run_speculative(seqs)
-
     def release_sequence_states(self, seq_ids) -> None:
         self.runner.release_sequence_states(seq_ids)
 

@@ -34,6 +34,13 @@ class Config:
     # Operator backend。
     operator_backend: str = "cutlass"
     attention_backend: str | None = None
+    # 量化 KV（INT8/FP8）下 prefill 的 attention 消费端。"native"：与 attention_backend 同一套
+    # kernel。"flash_attn"：新鲜 prefill 把原精度 K/V 交给 flash-attn；prefix 命中 / 分块 prefill
+    # 先把引用到的 8-bit 页反量化成模型 dtype 的 256-token 临时页，再走 flash-attn 分页 prefill。
+    # KV 写入、decode 与 cache 布局不变，仅支持 attention_backend='cuda'。
+    # "auto"：量化 KV + attention_backend='cuda' + block 与 256 可对齐 + 已装 flash-attn 时解析为
+    # "flash_attn"，否则为 "native"（原精度 KV 恒为 native）。
+    quantized_prefill_backend: str = "auto"
     decode_qkv_preprocess_backend: str = "auto"
 
     # Qwen3.5 GDN backends。
@@ -72,6 +79,12 @@ class Config:
     # in_kernel 导出点由分块 kernel 旁路就地量化，与步末保存同一格式。
     # None（auto）：Qwen3.5 且开启前缀缓存时解析为 "int8"，否则为 "fp32"。
     hybrid_state_checkpoint_dtype: str | None = None
+    # GDN 活动递归状态（每条运行中序列一份，decode 每步整份读写）的存储格式。"fp32"：原样。
+    # "int8"：与 INT8 检查点同一字段表与量化公式（每（层，头，v）列沿 K 取 absmax），decode core
+    # 每步反量化 → 更新 → 重新量化写回，读写字节约为 FP32 的 1/4；卷积状态不变。与 INT8 检查点
+    # 同时使用时保存 / 恢复都是逐字段拷贝，前缀命中与不命中的状态逐位一致。"int8" 仅 Qwen3.5。
+    # None（auto）：Qwen3.5 解析为 "int8"，否则为 "fp32"。
+    hybrid_state_active_dtype: str | None = None
 
     # Preemption recovery / hybrid swap。
     preemption_recovery: str = "auto"
@@ -93,20 +106,6 @@ class Config:
     w8a8_fp8_producer_backend: str | None = None
     w8a8_int8_gemm_backend: str | None = None
     w8a8_fp8_gemm_backend: str | None = None
-
-    # Speculative decoding。
-    speculative: bool = False
-    speculative_method: str = "ngram"
-    eagle3_model: str | None = None
-    num_speculative_tokens: int = 4
-
-    # N-gram draft。
-    ngram_max: int = 3
-    ngram_min: int = 2
-    ngram_corpus_max_entries: int = 65536
-
-    # EAGLE-3 draft KV。
-    eagle3_draft_kv_max_tokens: int | None = None
 
     def __post_init__(self) -> None:
         run_preflight(

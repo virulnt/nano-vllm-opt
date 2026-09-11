@@ -839,7 +839,7 @@ class GDNCheckpointManager:
 
     def boundary(self, seq: "Sequence") -> int:
         """返回本步结束时的检查点边界，否则返回 0。"""
-        if seq.eviction_dirty or seq.draft_tokens:
+        if seq.eviction_dirty:
             return 0
 
         boundary = seq.num_cached_tokens + seq.num_scheduled_tokens

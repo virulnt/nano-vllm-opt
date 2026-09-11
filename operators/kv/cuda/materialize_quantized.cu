@@ -1,4 +1,4 @@
-// 将 scale-only 量化分页 KV 物化为连续 FP16/BF16 K/V，用于独立检查 block-table 回读。
+// 将 scale-only 量化分页 KV 物化为连续 FP16/BF16 K/V：flash-attn 分页 prefill 的输入，也用于独立检查 block-table 回读。
 // 一维 grid 每线程处理一个输出 [row, token, kv_head, head_dim] 元素；payload 与 FP32 scale 按同一物理页索引，-1 映射页 0。
 // 在寄存器以 FP32 反量化；仅接受同卡连续 INT8/E4M3FN payload、FP32 scale、INT32 table 与 FP16/BF16 输出，其余输入显式拒绝。
 

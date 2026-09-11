@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Iterable, Sequence
 
-from benchmark.config import TABLES, TableSpec
+from benchmark.config import TABLES, TableSpec, table_spec
 from benchmark.mooncake_trace import MOONCAKE_BLOCK_TOKENS
 
 CELL_SCHEMA = "readme-fp8-cell/1"
@@ -296,13 +296,13 @@ def table_a_tpot_ratios(rows, *, table: str = "tableA_tpot") -> dict[str, dict]:
 # --- 可比性 --------------------------------------------------------------------
 
 
-def check_comparability(cells, table: str) -> list[str]:
+def check_comparability(cells, table: str, spec: TableSpec | None = None) -> list[str]:
     """返回该表的非目标配置差异清单（空表示可比）。
 
     白名单之外的任何字段只要在臂之间不一致就是违规——包括 `num_kvcache_blocks`
     这种「观测到的」量：两臂拿到的实际 KV 容量不同，它们比的就不是同一件事。
     """
-    spec = TABLES[table]
+    spec = spec or TABLES[table]
     rows = _rows_for(cells, table, ok_only=False)
     if not rows:
         return []
@@ -389,8 +389,9 @@ def _absolute_stats(values: Sequence[float], *, allow_zero: bool = False) -> dic
     return {"median": median(checked), "min": min(checked), "max": max(checked), "n": len(checked)}
 
 
-def _base_entry(cells: list[dict], table: str, blockers: list[str]) -> tuple[dict, list[dict]]:
-    spec = TABLES[table]
+def _base_entry(cells: list[dict], table: str, blockers: list[str],
+                spec: TableSpec | None = None) -> tuple[dict, list[dict]]:
+    spec = spec or TABLES[table]
     rows = _rows_for(cells, table, ok_only=False)
     entry: dict[str, Any] = {"arms": {}, "n_cells": len(rows)}
     if not rows:
@@ -407,11 +408,14 @@ def _base_entry(cells: list[dict], table: str, blockers: list[str]) -> tuple[dic
         f"concurrency={row.get('concurrency')} 未成功（status={row.get('status')!r}）"
         for row in failed
     )
-    violations = check_comparability(cells, table)
+    violations = check_comparability(cells, table, spec)
     entry["comparability_violations"] = violations
     blockers.extend(violations)
     present = {row.get("arm") for row in rows}
     missing = [arm for arm in spec.arms if arm not in present]
+    unexpected = present - set(spec.arms)
+    if unexpected:
+        blockers.append(f"{table} 存在配置未声明的臂：{sorted(unexpected)}")
     entry["missing_arms"] = missing
     if missing:
         blockers.append(f"{table} 缺臂：{missing}")
@@ -419,10 +423,10 @@ def _base_entry(cells: list[dict], table: str, blockers: list[str]) -> tuple[dic
 
 
 def _summarize_decode_table(cells: list[dict], table: str, blockers: list[str],
-                            sample_gate: list[str] | None = None) -> dict:
+                            sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
     gate = blockers if sample_gate is None else sample_gate
-    spec = TABLES[table]
-    entry, rows = _base_entry(cells, table, blockers)
+    spec = spec or TABLES[table]
+    entry, rows = _base_entry(cells, table, blockers, spec)
     concurrencies = sorted({int(row.get("concurrency", 0)) for row in rows})
     expected = list(spec.concurrencies)
     if concurrencies != expected:
@@ -506,14 +510,14 @@ def _table2_arrival_bursts(rows: Sequence[dict]) -> dict | None:
 
 
 def _summarize_table2(cells: list[dict], blockers: list[str],
-                      sample_gate: list[str] | None = None) -> dict:
+                      sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
     """按 scenario × arm 合并 Table 2 的逐请求 cohort，绝不把 S1/S2 混入同一池。"""
     from tests.benchmarks.serving_metrics import quantile, wilson_interval
 
     gate = blockers if sample_gate is None else sample_gate
     table = "table2"
-    spec = TABLES[table]
-    entry, rows = _base_entry(cells, table, blockers)
+    spec = spec or TABLES[table]
+    entry, rows = _base_entry(cells, table, blockers, spec)
     entry["scenarios"] = {}
     scenarios = sorted({str(row.get("scenario", "")) for row in rows})
 
@@ -745,11 +749,11 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
 
 
 def _summarize_table3(cells: list[dict], blockers: list[str],
-                      sample_gate: list[str] | None = None) -> dict:
+                      sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
     gate = blockers if sample_gate is None else sample_gate
     table = "table3"
-    spec = TABLES[table]
-    entry, rows = _base_entry(cells, table, blockers)
+    spec = spec or TABLES[table]
+    entry, rows = _base_entry(cells, table, blockers, spec)
     # recompute 不参与逐 token 一致性门禁：它重新 prefill 走 chunk kernel，且另一条
     # 请求被抢占后本请求的 decode 批结构也随之改变，与 no_preempt 逐位等价从不是它的
     # 设计保证，因此该差异只记录、不否决。
@@ -794,7 +798,7 @@ _PRESSURE_SERVICE = ("output_throughput_tok_s", "e2e_p95_s", "itl_p99_s", "ttft_
 
 
 def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
-                               sample_gate: list[str] | None = None) -> dict:
+                               sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
     """自然压力主表：每场景 × 臂取 seed 间中位数 [min–max]，诊断计数取 seed 合计。
 
     超时 / 未完成请求不是 blocker（高压下它们本身就是结果），但必须逐臂报出；
@@ -802,8 +806,8 @@ def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
     """
     gate = blockers if sample_gate is None else sample_gate
     table = "table3_pressure"
-    spec = TABLES[table]
-    entry, rows = _base_entry(cells, table, blockers)
+    spec = spec or TABLES[table]
+    entry, rows = _base_entry(cells, table, blockers, spec)
     entry["scenarios"] = {}
     # 按 offered rate 从低到高排场景：压力轴要按强度读，不按场景名的字母序。
     def offered_rate(scenario: str) -> float:
@@ -859,10 +863,10 @@ def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
 
 
 def _summarize_table_a_absolute(cells: list[dict], table: str, blockers: list[str],
-                                sample_gate: list[str] | None = None) -> dict:
+                                sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
     gate = blockers if sample_gate is None else sample_gate
-    spec = TABLES[table]
-    entry, rows = _base_entry(cells, table, blockers)
+    spec = spec or TABLES[table]
+    entry, rows = _base_entry(cells, table, blockers, spec)
     baseline_median = None
     key = spec.value_key
     for arm in spec.arms:
@@ -874,6 +878,10 @@ def _summarize_table_a_absolute(cells: list[dict], table: str, blockers: list[st
         if arm == spec.baseline_arm:
             baseline_median = stats["median"]
         entry["arms"][arm] = {"absolute": stats}
+        if table == "tableA_ppl":
+            entry["arms"][arm]["num_scored_tokens"] = [
+                row["observation"].get("num_scored_tokens") for row in arm_rows
+            ]
         if table == "tableA_capacity":
             entry["arms"][arm]["weight_gib"] = _absolute_stats([
                 row["observation"]["weight_gib"] for row in arm_rows
@@ -892,6 +900,34 @@ def _range_text(values: Iterable[int]) -> str:
     if not unique:
         return "n/a"
     return f"{unique[0]:,}" if len(unique) == 1 else f"{unique[0]:,}–{unique[-1]:,}"
+
+
+def _values_text(values: Iterable[Any]) -> str:
+    unique = sorted({str(value) for value in values})
+    return "/".join(unique) if unique else "n/a"
+
+
+def _seed_count(matrix: dict) -> int:
+    return len(set(matrix.get("seeds", ()))) or int(matrix.get("groups", 0))
+
+
+def _seed_count_text(matrix: dict) -> str:
+    count = _seed_count(matrix)
+    return "1 seed（单 seed）" if count == 1 else f"{count} seeds"
+
+
+def _repeat_text(matrix: dict) -> str:
+    """区分「同一负载重复」与「多个独立 seed」：单 seed 的重复只反映运行波动。"""
+    groups = int(matrix.get("groups", 0))
+    order = matrix.get("arm_order_by_group")
+    if order:
+        letters = {arm: chr(ord("A") + index) for index, arm in enumerate(order[0])}
+        order_text = "/".join("".join(letters[arm] for arm in group) for group in order)
+    else:
+        order_text = "组间交替"
+    if _seed_count(matrix) == 1 and groups > 1:
+        return f"同负载 {groups} 次成对重复（{order_text}）"
+    return f"{groups} paired groups（arm order {order_text}）"
 
 
 def _mib(value: int) -> str:
@@ -947,8 +983,10 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
     capa = matrix.get("tableA_capacity", {})
     ppl = matrix.get("tableA_ppl", {})
     tpot = matrix.get("tableA_tpot", {})
+    max_corpus = ppl.get("workload", {}).get("max_corpus_tokens")
+    corpus_text = "完整语料" if max_corpus is None else f"固定前 {int(max_corpus):,} token 子集"
     common_stack = (
-        f"Qwen3.5-4B; {stack.get('quantization')}; KV={stack.get('kvcache_dtype')} / "
+        f"{metadata.get('model_name', 'Qwen3.5-4B')}; {stack.get('quantization')}; KV={stack.get('kvcache_dtype')} / "
         f"block {stack.get('kvcache_block_size')}; attention={stack.get('attention_backend')}; "
         f"GEMM={stack.get('w8a8_fp8_gemm_backend')}; producer={stack.get('w8a8_fp8_producer_backend')}; "
         f"TP={metadata.get('tensor_parallel_size')}"
@@ -962,7 +1000,7 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
             f"{t2w.get('trace_input_cap')} (512-aligned); original output lengths; stretch="
             + ", ".join(f"{name}: {spec.get('trace_time_stretch')}x"
                         for name, spec in t2.get("scenarios", {}).items())
-            + f"; {t2.get('groups')} seeds (synthetic token seed); max_len/batched/seqs="
+            + f"; {_seed_count_text(t2)} (synthetic token seed); max_len/batched/seqs="
             f"{t2w.get('max_model_len')}/{t2w.get('max_num_batched_tokens')}/{t2w.get('max_num_seqs')}; "
             f"cache interval={t2o.get('hybrid_state_cache_interval')}; GPU slots="
             + ", ".join(
@@ -999,8 +1037,7 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"synthetic identical-token prompts; {workload.get('prompt_tokens')} / "
          f"{workload.get('output_tokens')} tokens; "
          f"C={'/'.join(str(c) for c in t1.get('concurrency', TABLES['table1'].concurrencies))}; "
-         f"{t1.get('groups')} paired groups; "
-         f"randomized arm order; prefix cache off; "
+         f"{_repeat_text(t1)}; prefix cache off; "
          f"GPU util={t1.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
          f"KV blocks={blocks('table1')}"],
         ["Table 2 protocol", t2_protocol],
@@ -1018,7 +1055,7 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
                      for name, spec in t3p.get("scenarios", {}).items())
          + f"; warmup/measure/drain={int(t3p_w.get('warmup_duration_s', 0))}/"
          f"{int(t3p_w.get('measurement_duration_s', 0))}/{int(t3p_w.get('drain_timeout_s', 0))} s × "
-         f"{t3p.get('groups')} seeds; max_len/batched/seqs={t3p_w.get('max_model_len')}/"
+         f"{_seed_count_text(t3p)}; max_len/batched/seqs={t3p_w.get('max_model_len')}/"
          f"{t3p_w.get('max_num_batched_tokens')}/{t3p_w.get('max_num_seqs')}; prefix cache off; "
          f"KV blocks 钉死={t3p.get('engine_overrides', {}).get('num_kvcache_blocks')}; swap host="
          f"{t3p.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB"]
@@ -1028,12 +1065,16 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"max_len/batched/seqs={capa.get('engine_overrides', {}).get('max_model_len')}/"
          f"{capa.get('engine_overrides', {}).get('max_num_batched_tokens')}/"
          f"{capa.get('engine_overrides', {}).get('max_num_seqs')}, {capa.get('groups')} cold builds; "
-         f"TPOT: synthetic {workload.get('prompt_tokens')}/{workload.get('output_tokens')}, C=1/8, "
-         f"util={tpot.get('engine_overrides', {}).get('gpu_memory_utilization')}, "
-         f"{tpot.get('groups')} paired groups; PPL: WikiText-2 test, "
+         + (f"TPOT: synthetic {workload.get('prompt_tokens')}/{workload.get('output_tokens')}, "
+            f"C={'/'.join(str(c) for c in tpot.get('concurrency', ()))}, "
+            f"util={tpot.get('engine_overrides', {}).get('gpu_memory_utilization')}, "
+            f"{tpot.get('groups')} paired groups; " if tpot else "TPOT: 未安排; ")
+         + f"PPL: WikiText-2 test {corpus_text}, "
+         f"arms={'无融合 QUANT_ARMS' if ppl.get('arm_set') is None else ppl.get('arm_set') + ' 融合栈'}, "
          f"util={ppl.get('engine_overrides', {}).get('gpu_memory_utilization')}, prefix off, "
          f"ctx/stride/chunk={ppl.get('workload', {}).get('context_length')}/"
-         f"{ppl.get('workload', {}).get('stride')}/{ppl.get('workload', {}).get('cache_chunk_size')}"],
+         f"{ppl.get('workload', {}).get('stride')}/{ppl.get('workload', {}).get('cache_chunk_size')}; "
+         f"resolved enforce_eager={_values_text(cell['resolved_config'].get('enforce_eager') for cell in rows('tableA_ppl') if cell.get('status') == 'ok')}"],
     ]
     # 预算是请求值；以下逐臂行来自已构建引擎的 resolved config 和真实 tensor allocation。
     for table in ("table1", "table2", "table3_pressure", "table3", "tableA_capacity",
@@ -1062,42 +1103,78 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
     return table_rows
 
 
+def _check_planned_cells(cells: list[dict], spec: TableSpec, matrix: dict) -> list[str]:
+    """精简批次不能把整组成对结果丢失误报成主动减少重复次数。"""
+    if "arms" not in matrix:
+        return []
+    seeds = matrix.get("seeds", [0])
+    expected = set()
+    for group in range(matrix.get("groups", len(seeds))):
+        for scenario, settings in matrix.get("scenarios", {"": {}}).items():
+            for arm in settings.get("arms", spec.arms):
+                for concurrency in matrix.get("concurrency", [1]):
+                    values = {"group": group, "seed": seeds[group % len(seeds)],
+                              "scenario": scenario, "concurrency": concurrency}
+                    expected.add((arm, *(values[key] for key in spec.pair_keys)))
+    actual = [(row.get("arm"), *(row.get(key, "" if key == "scenario" else None)
+                                for key in spec.pair_keys)) for row in _rows_for(cells, spec.name, ok_only=False)]
+    errors = []
+    if expected - set(actual):
+        errors.append(f"{spec.name} 缺少计划格：{sorted(expected - set(actual))}")
+    if set(actual) - expected:
+        errors.append(f"{spec.name} 存在计划外格：{sorted(set(actual) - expected)}")
+    if len(actual) != len(set(actual)):
+        errors.append(f"{spec.name} 存在重复计划格")
+    return errors
+
+
 def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
               phase: str = "pilot") -> dict:
     """从落盘 cell 按各表自己的统计协议汇总；样本不足只降级为 warnings。"""
     batch_dir = Path(batch_dir)
     cells = load_cells(batch_dir, phase=phase)
-    tables = tuple(tables) if tables is not None else tuple(TABLES)
+    config_path = batch_dir / f"{phase}-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    matrix = config.get("matrix", {})
+    tables = tuple(tables) if tables is not None else tuple(matrix or TABLES)
     blockers: list[str] = []
     warnings: list[str] = []
+    if any("arms" in settings for settings in matrix.values()):
+        # 选择哪些臂属于测量身份，不能在出表时编辑快照删掉失败臂。
+        snapshot_fingerprint = file_sha256(config_path)
+        if any(row.get("frozen_fingerprint") != snapshot_fingerprint for row in cells):
+            blockers.append("配置快照指纹与原始结果不一致，拒绝按修改后的矩阵出表")
+        extra_tables = {row["table"] for row in cells} - set(matrix)
+        if extra_tables:
+            blockers.append(f"存在配置未声明的表：{sorted(extra_tables)}")
     out_tables: dict[str, dict] = {}
     for table in tables:
         try:
+            spec = table_spec(table, matrix.get(table))
+            blockers.extend(_check_planned_cells(cells, spec, matrix.get(table, {})))
             if table in ("table1", "tableA_tpot"):
-                entry = _summarize_decode_table(cells, table, blockers, sample_gate=warnings)
+                entry = _summarize_decode_table(cells, table, blockers, sample_gate=warnings, spec=spec)
             elif table == "table2":
-                entry = _summarize_table2(cells, blockers, sample_gate=warnings)
+                entry = _summarize_table2(cells, blockers, sample_gate=warnings, spec=spec)
             elif table == "table3":
-                entry = _summarize_table3(cells, blockers, sample_gate=warnings)
+                entry = _summarize_table3(cells, blockers, sample_gate=warnings, spec=spec)
             elif table == "table3_pressure":
-                entry = _summarize_table3_pressure(cells, blockers, sample_gate=warnings)
+                entry = _summarize_table3_pressure(cells, blockers, sample_gate=warnings, spec=spec)
             elif table in ("tableA_capacity", "tableA_ppl"):
-                entry = _summarize_table_a_absolute(cells, table, blockers, sample_gate=warnings)
+                entry = _summarize_table_a_absolute(cells, table, blockers, sample_gate=warnings, spec=spec)
             else:
                 raise SummaryError(f"未知表 {table!r}")
             out_tables[table] = entry
-        except (SummaryError, KeyError, TypeError) as exc:
+        except (SummaryError, KeyError, TypeError, ValueError) as exc:
             blockers.append(f"{table} 汇总失败：{exc}")
 
     batch_id = cells[0].get("batch_id") if cells else None
-    config_path = batch_dir / f"{phase}-config.json"
-    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
     setup = dict(config.get("metadata", {}))
     setup["table0_rows"] = _build_table0_rows(config, cells)
     return {
         "schema": "readme-fp8-summary/2", "batch_id": batch_id, "phase": phase,
         "batch_dir": str(batch_dir), "setup": setup,
-        "tables": out_tables, "blockers": blockers, "warnings": warnings,
+        "tables": out_tables, "matrix": matrix, "blockers": blockers, "warnings": warnings,
         "headline_allowed": not blockers,
     }
 
@@ -1154,7 +1231,7 @@ def render_tables(summary: dict) -> str:
                   f"| GPU | {hardware.get('gpu', '')}；driver {hardware.get('driver', '')} |",
                   f"| Runtime | PyTorch {software.get('torch', '')}；CUDA {software.get('cuda', '')}；"
                   f"Triton {software.get('triton', '')} |",
-                  "| Execution | `enforce_eager=False`（CUDA Graph 精确 batch bucket）；`TORCH_COMPILE_DISABLE=0` |"]
+                  "| Execution | 以各表 resolved 配置为准；decode 使用精确 batch CUDA Graph，PPL 配置单列 |"]
         lines += [f"| {name} | {value} |" for name, value in setup.get("table0_rows", ())]
         lines += [""]
 
@@ -1168,7 +1245,7 @@ def render_tables(summary: dict) -> str:
         return ["<details>", f"<summary>{summary_text}</summary>", "", *body, "</details>", ""]
 
     if "table1" in tables:
-        entry, spec = tables["table1"], TABLES["table1"]
+        entry, spec = tables["table1"], table_spec("table1", summary.get("matrix", {}).get("table1"))
         columns = [str(c) for c in spec.concurrencies]
         lines += ["### 表 1：GDN decode 执行路径（模型级 TPOT）", "",
                   "| 执行路径 | " + " | ".join(f"TPOT C={c} ↓" for c in columns) + " |",
@@ -1180,7 +1257,12 @@ def render_tables(summary: dict) -> str:
                 text_ = [f"**{value}**" for value in text_]
             lines.append(f"| {TABLE1_ROW_LABELS[arm]} | " + " | ".join(text_) + " |")
         lines.append("")
-        lines.append("成对降幅（相对 Baseline，逐组配对后取中位数；两轴有重叠，不可相加）：")
+        t1_matrix = summary.get("matrix", {}).get("table1", {})
+        if _seed_count(t1_matrix) == 1:
+            lines.append(f"成对降幅（相对 Baseline；{_repeat_text(t1_matrix)}，逐组配对后取中位数；"
+                         "重复只反映运行波动，不是多个独立负载）：")
+        else:
+            lines.append("成对降幅（相对 Baseline，逐组配对后取中位数；两轴有重叠，不可相加）：")
         lines.append("")
         lines += ["| 执行路径 | " + " | ".join(f"C={c}" for c in columns) + " |",
                   "| --- | " + " | ".join("---:" for _ in columns) + " |"]
@@ -1200,8 +1282,9 @@ def render_tables(summary: dict) -> str:
             ""])
 
     if "table2" in tables:
-        entry, spec = tables["table2"], TABLES["table2"]
+        entry, spec = tables["table2"], table_spec("table2", summary.get("matrix", {}).get("table2"))
         scenarios = entry.get("scenarios", {})
+        t2_seeds = _seed_count(summary.get("matrix", {}).get("table2", {})) or 3
 
         def budget_text(scenario: str, scenario_entry: dict) -> str:
             # 只写实测的槽位 / dtype / 字节：「充足」「紧张」是否成立取决于写入量，要由结果说话。
@@ -1233,7 +1316,8 @@ def render_tables(summary: dict) -> str:
                        for scenario_entry in scenarios.values()
                        for stat in scenario_entry["arms"].values() if stat.get("capture")), None)
         lines += ["", f"engine oracle（无限缓存可复用 token / 输入 token）：{pct(oracle)}。"
-                  "TTFT 为 3 个 seed 合并后的逐请求分位数。", ""]
+                  + (f"TTFT 为 {t2_seeds} 个 seed 合并后的逐请求分位数。" if t2_seeds != 1 else
+                     "TTFT 为单 seed 回放的逐请求分位数，只代表该固定负载。"), ""]
         for scenario, scenario_entry in scenarios.items():
             paired = scenario_entry.get("paired")
             if paired is not None:
@@ -1306,12 +1390,12 @@ def render_tables(summary: dict) -> str:
                     f"{window_total(per_seed, 'host_checkpoint_windows', 'backfill_published')} | "
                     f"{_mib(d2h)} / {_mib(h2d)} |"
                 )
-        diag += ["", "> 计数只取 measurement 窗口、3 个 seed 合计。前缀命中由 GPU 目录在每次真实分配时"
+        diag += ["", f"> 计数只取 measurement 窗口、{t2_seeds} 个 seed 合计。前缀命中由 GPU 目录在每次真实分配时"
                  "记账，命中落在哪一层都计入。", ""]
         lines += details("表 2 诊断：checkpoint 缺失、host 命中与搬运字节、尾延迟", diag)
 
     if "table3_pressure" in tables:
-        entry, spec = tables["table3_pressure"], TABLES["table3_pressure"]
+        entry, spec = tables["table3_pressure"], table_spec("table3_pressure", summary.get("matrix", {}).get("table3_pressure"))
         scenarios = entry.get("scenarios", {})
         lines += ["### 表 3：自然内存压力下的抢占恢复", "",
                   "| 压力场景 | 恢复策略 | 水位策略 | 输出吞吐 ↑ | 请求完成时延 p95 ↓ | 输出间隔 p99 ↓ |",
@@ -1332,7 +1416,10 @@ def render_tables(summary: dict) -> str:
                     f"{stat['e2e_p95_s']['median']:,.2f} s | "
                     f"{ms(stat['itl_p99_s'])} ms |"
                 )
-        lines += ["", "每格为 seed 间中位数。输出间隔 p99 取 measurement cohort 全部逐 token 间隔，"
+        single_seed = _seed_count(summary.get("matrix", {}).get("table3_pressure", {})) == 1
+        lines += ["", ("单 seed：每格是该固定负载下的一次观测，不是 seed 间中位数，尾延迟只代表该负载。"
+                       if single_seed else "每格为 seed 间中位数。")
+                  + "输出间隔 p99 取 measurement cohort 全部逐 token 间隔，"
                   "不是请求级平均 TPOT。", ""]
         unfinished = [(scenario, arm, stat) for scenario, scenario_entry in scenarios.items()
                       for arm, stat in scenario_entry["arms"].items()
@@ -1385,7 +1472,7 @@ def render_tables(summary: dict) -> str:
         lines += details("表 3 诊断：收益从哪里来", diag)
 
     if "table3" in tables:
-        entry, spec = tables["table3"], TABLES["table3"]
+        entry, spec = tables["table3"], table_spec("table3", summary.get("matrix", {}).get("table3"))
         body = ["| 恢复策略 | 抢占恢复停顿 | 额外重算 token | trace 总耗时 |",
                 "| --- | ---: | ---: | ---: |"]
         for arm in spec.arms:
@@ -1430,6 +1517,25 @@ def render_tables(summary: dict) -> str:
         body.append("")
         lines += details("表 A 明细：C=1 TPOT 与相对 BF16 的成对比值", body)
 
+    elif {"tableA_capacity", "tableA_ppl"} <= set(tables):
+        capacity, ppl = tables["tableA_capacity"], tables["tableA_ppl"]
+        spec = table_spec("tableA_ppl", summary.get("matrix", {}).get("tableA_ppl"))
+        base = ppl["arms"][spec.baseline_arm]["absolute"]["median"]
+        lines += ["### 表 A：权重显存、KV 容量与 PPL", "",
+                  "| 权重 / KV 配置 | 权重显存 | KV token 容量 | PPL | ΔPPL | 相对差 | 计分 token |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for arm in spec.arms:
+            cap, quality = capacity["arms"][arm], ppl["arms"][arm]
+            value = quality["absolute"]["median"]
+            tokens = quality.get("num_scored_tokens", [])
+            token_text = "/".join(f"{n:,}" if n is not None else "未记录" for n in tokens)
+            lines.append(f"| {TABLEA_ROW_LABELS[arm]} | {cap['weight_gib']['median']:.2f} GiB | "
+                         f"{cap['absolute']['median']:,.0f} | {value:.4f} | {value - base:+.4f} | "
+                         f"{(value / base - 1) * 100:+.2f}% | {token_text} |")
+        lines += ["", "PPL 只覆盖所列语料与配置；不覆盖前缀 INT8 状态快照的质量影响。", ""]
+
+    if summary.get("warnings"):
+        lines += ["### 样本量提示", "", *[f"- {w}" for w in summary["warnings"]], ""]
     text = "\n".join(lines)
     for placeholder in _PLACEHOLDERS:
         if placeholder in text:

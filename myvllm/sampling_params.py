@@ -20,7 +20,3 @@ class SamplingParams:
         assert self.top_k >= 0, "top_k must be >= 0 (0 = disabled)"
         assert 0 <= self.min_p <= 1, "min_p must be in [0, 1]"
         assert -2 <= self.presence_penalty <= 2, "presence_penalty must be in [-2, 2]"
-
-    @property
-    def uses_distribution_filters(self) -> bool:
-        return self.top_p < 1 or self.top_k > 0 or self.min_p > 0

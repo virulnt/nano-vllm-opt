@@ -31,8 +31,7 @@ CUDA graph 与异步传输约束同样适用，这里不重复。局部代码不
   必须收敛到有限 payload/scale，不能污染驱逐分数。
 - 所有分派经 `KVQuantMode`；`"int8"` 只是 `int8_per_token_head` 的输入别名，不散落字符串判断。
 - 驱逐分数页独立于 payload dtype，按 `(physical_slot, kv_head)` 幂等覆盖（layer 0 覆盖、后续层
-  累加）。驱逐只要求 `tp=1`，可与 ngram / EAGLE-3 组合，但须保持 block-boundary draft 限长；
-  含未提交 draft 的开放尾块在逻辑封闭前不得被 hash、共享或作为驱逐候选。
+  累加）。驱逐只要求 `tp=1`。
 - KV 前缀缓存与 GDN GPU 快照的淘汰默认 LRU，ARC 仅显式配置时启用。ARC（`kv/prefix_cache.py`）
   区分物理所有权事件与内容访问：取块做 admission，前缀命中（空闲或仍被持有）晋升 T2，
   duplicate merge 与 swap 回滚走 `claim`（只取回所有权、不改分区、不计访问）；`can_allocate`

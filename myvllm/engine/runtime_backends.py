@@ -83,7 +83,7 @@ def install_process_backends(config) -> None:
         from operators.kv.cuda import load_extension as load_kv_extension
 
         load_kv_extension()
-    set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend))
+    set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend, config.quantized_prefill_backend))
     set_quant_mode(config.quantization)
     # 逐模块是否量化由 artifact 的 `ignore` 决定，不能从 `config.quantization` 这个
     # dtype 反推——同为 w8a8_int8 的不同 compressed-tensors 产物，GDN 投影是否量化
@@ -136,15 +136,23 @@ def _warmup_gdn_decode_core(config) -> None:
     head_dim = hf_config.linear_key_head_dim
     conv_dim = 2 * key_heads * head_dim + value_heads * hf_config.linear_value_head_dim
     device = torch.device("cuda", torch.cuda.current_device())
+    value_dim = hf_config.linear_value_head_dim
+    # 按活动态格式预热对应模板实例：INT8 实例有独立的零 spill 门禁，也要在 capture 前触发。
+    int8_state = config.hybrid_state_active_dtype == "int8"
+    state = torch.zeros(
+        1, value_heads, head_dim, value_dim, dtype=torch.int8 if int8_state else torch.float32, device=device
+    )
     gdn_decode_core_gated_norm_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
-        torch.zeros(1, value_heads, hf_config.linear_value_head_dim, dtype=torch.bfloat16, device=device),
+        torch.zeros(1, value_heads, value_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(value_heads, dtype=torch.float32, device=device),
         torch.zeros(value_heads, dtype=torch.bfloat16, device=device),
-        torch.zeros(1, value_heads, head_dim, hf_config.linear_value_head_dim, dtype=torch.float32, device=device),
+        state,
         torch.zeros(1, dtype=torch.int64, device=device),
-        torch.ones(hf_config.linear_value_head_dim, dtype=torch.bfloat16, device=device),
+        torch.ones(value_dim, dtype=torch.bfloat16, device=device),
+        # 显式 FP32：模型构造期把进程默认 dtype 设成了 BF16。
+        state_scale=torch.zeros(1, value_heads, value_dim, dtype=torch.float32, device=device) if int8_state else None,
         num_key_heads=key_heads,
         head_dim=head_dim,
         norm_eps=hf_config.rms_norm_eps,
@@ -208,8 +216,8 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
         return 0
     if backend == "cuda":
         capability = torch.cuda.get_device_capability()
-        if capability != (8, 9):
-            raise RuntimeError(f"CUDA GDN decode frontend v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
+        if capability not in {(8, 9), (12, 0)}:
+            raise RuntimeError(f"CUDA GDN decode frontend v1 只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
         from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
 
         load_gdn_extension()

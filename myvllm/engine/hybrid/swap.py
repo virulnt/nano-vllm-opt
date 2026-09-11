@@ -88,9 +88,7 @@ def host_pool_geometry(
             f"KV payload 页偏移 {payload_page_bytes} 未按 scale dtype 的 {scale_cache.element_size()} 字节对齐"
         )
 
-    conv_bytes = state_pool.conv_states[:, 0].numel() * state_pool.conv_states.element_size()
-    recurrent_bytes = state_pool.recurrent_states[:, 0].numel() * state_pool.recurrent_states.element_size()
-    gdn_bytes = conv_bytes + recurrent_bytes
+    gdn_bytes = state_pool.layout.bytes_per_slot()
     gdn_pages = _gdn_pages(gdn_bytes, page_bytes)
     full_checkpoint_pages = -(-max_blocks_per_checkpoint // chunk_blocks) + gdn_pages
     index_bytes = max_checkpoints * max_blocks_per_checkpoint * torch.int64.itemsize
@@ -166,7 +164,7 @@ class SwapHostGeometry:
 
 
 def planned_swap_geometry(
-    hf_config, block_size: int, kvcache_dtype: str, max_model_len: int, chunk_bytes: int
+    hf_config, block_size: int, kvcache_dtype: str, max_model_len: int, chunk_bytes: int, state_dtype: str = "fp32"
 ) -> SwapHostGeometry:
     """preflight 推导 ``hybrid_swap_max_checkpoints`` 所用的几何。
 
@@ -181,7 +179,9 @@ def planned_swap_geometry(
             f"hybrid_swap_chunk_bytes={chunk_bytes} 装不下一个 KV block"
             f"（{transfer_bytes} 字节）；请调高预算或降低 kvcache_block_size"
         )
-    return SwapHostGeometry(chunk_blocks * transfer_bytes, hybrid_state_bytes(hf_config, 1), max_blocks, chunk_blocks)
+    return SwapHostGeometry(
+        chunk_blocks * transfer_bytes, hybrid_state_bytes(hf_config, 1, state_dtype), max_blocks, chunk_blocks
+    )
 
 
 def chunk_blocks_for_budget(
@@ -350,24 +350,10 @@ class HybridSwapManager:
             scale_bytes = self.host_arena[:, scale_start : scale_start + geometry.scale_page_bytes]
             self.scale_host = scale_bytes.view(scale_cache.dtype).view(geometry.page_count, *scale_chunk_shape)
 
-        # GDN 在 Host arena 中按 [conv | recurrent] 连续字节流跨页。
-        conv_shape = (
-            *state_pool.conv_states.shape[:1],
-            *state_pool.conv_states.shape[2:],
-        )
-        self.conv_staging = torch.empty(
-            conv_shape,
-            dtype=state_pool.conv_states.dtype,
-            device=payload.device,
-        )
-        recurrent_shape = (
-            *state_pool.recurrent_states.shape[:1],
-            *state_pool.recurrent_states.shape[2:],
-        )
-        self.recurrent_staging = torch.empty(
-            recurrent_shape,
-            dtype=torch.float32,
-            device=payload.device,
+        # GDN 在 Host arena 中按活动态字段表顺序（[conv | recurrent] 或 [conv | recurrent_q |
+        # recurrent_scale]）连续字节流跨页；staging 与活动态同格式，换出 / 换回都是逐字段拷贝。
+        self.gdn_staging = tuple(
+            torch.empty(shape, dtype=dtype, device=payload.device) for _, shape, dtype in state_pool.layout.fields
         )
 
     @property
@@ -470,37 +456,29 @@ class HybridSwapManager:
             )
             cursor += count
 
+    def _gdn_staging_bytes(self):
+        """按字段顺序返回 ``(逻辑起点, 字节视图)``；逻辑偏移即该字段在 host 字节流中的位置。"""
+        offset = 0
+        for field in self.gdn_staging:
+            flat = field.view(torch.uint8).view(-1)
+            yield offset, flat
+            offset += flat.numel()
+
     def _copy_gdn_to_host(self, record: HybridStateCheckpoint) -> None:
-        conv = self.conv_staging.view(torch.uint8).view(-1)
-        recurrent = self.recurrent_staging.view(torch.uint8).view(-1)
-
-        for page_id, page_offset, source_offset, count in self._gdn_spans(record, 0, conv.numel()):
-            self.host_arena[page_id, page_offset : page_offset + count].copy_(
-                conv[source_offset : source_offset + count],
-                non_blocking=True,
-            )
-
-        for page_id, page_offset, source_offset, count in self._gdn_spans(record, conv.numel(), recurrent.numel()):
-            self.host_arena[page_id, page_offset : page_offset + count].copy_(
-                recurrent[source_offset : source_offset + count],
-                non_blocking=True,
-            )
+        for start, flat in self._gdn_staging_bytes():
+            for page_id, page_offset, source_offset, count in self._gdn_spans(record, start, flat.numel()):
+                self.host_arena[page_id, page_offset : page_offset + count].copy_(
+                    flat[source_offset : source_offset + count],
+                    non_blocking=True,
+                )
 
     def _copy_gdn_from_host(self, record: HybridStateCheckpoint) -> None:
-        conv = self.conv_staging.view(torch.uint8).view(-1)
-        recurrent = self.recurrent_staging.view(torch.uint8).view(-1)
-
-        for page_id, page_offset, destination_offset, count in self._gdn_spans(record, 0, conv.numel()):
-            conv[destination_offset : destination_offset + count].copy_(
-                self.host_arena[page_id, page_offset : page_offset + count],
-                non_blocking=True,
-            )
-
-        for page_id, page_offset, destination_offset, count in self._gdn_spans(record, conv.numel(), recurrent.numel()):
-            recurrent[destination_offset : destination_offset + count].copy_(
-                self.host_arena[page_id, page_offset : page_offset + count],
-                non_blocking=True,
-            )
+        for start, flat in self._gdn_staging_bytes():
+            for page_id, page_offset, destination_offset, count in self._gdn_spans(record, start, flat.numel()):
+                flat[destination_offset : destination_offset + count].copy_(
+                    self.host_arena[page_id, page_offset : page_offset + count],
+                    non_blocking=True,
+                )
 
     def _mark_failed(
         self,
@@ -628,14 +606,8 @@ class HybridSwapManager:
                             non_blocking=True,
                         )
 
-                self.conv_staging.copy_(
-                    self.state_pool.conv_states[:, source_slot],
-                    non_blocking=True,
-                )
-                self.recurrent_staging.copy_(
-                    self.state_pool.recurrent_states[:, source_slot],
-                    non_blocking=True,
-                )
+                for staging, source in zip(self.gdn_staging, self.state_pool.slot_fields(source_slot), strict=True):
+                    staging.copy_(source, non_blocking=True)
                 self._copy_gdn_to_host(record)
 
                 # KV 与 GDN 共用一个 completion event。
@@ -785,14 +757,10 @@ class HybridSwapManager:
                         )
 
                 self._copy_gdn_from_host(record)
-                self.state_pool.conv_states[:, destination_slot].copy_(
-                    self.conv_staging,
-                    non_blocking=True,
-                )
-                self.state_pool.recurrent_states[:, destination_slot].copy_(
-                    self.recurrent_staging,
-                    non_blocking=True,
-                )
+                for destination, staging in zip(
+                    self.state_pool.slot_fields(destination_slot), self.gdn_staging, strict=True
+                ):
+                    destination.copy_(staging, non_blocking=True)
 
                 # KV 与 GDN 恢复完成后统一发布 event。
                 record.event = self._transfer_events[record.lease]
@@ -887,8 +855,9 @@ class HybridSwapManager:
         blocks = record.num_blocks
         result = {
             "kv_payload": (self.payload[:, :, :blocks].numel() * self.payload.element_size()),
-            "gdn_conv": (self.conv_staging.numel() * self.conv_staging.element_size()),
-            "gdn_recurrent": (self.recurrent_staging.numel() * self.recurrent_staging.element_size()),
+            "gdn_conv": self.gdn_staging[0].numel() * self.gdn_staging[0].element_size(),
+            # INT8 活动态时含负载与缩放因子两段。
+            "gdn_recurrent": sum(field.numel() * field.element_size() for field in self.gdn_staging[1:]),
             "kv_scale": (
                 0
                 if self.scale_cache is None

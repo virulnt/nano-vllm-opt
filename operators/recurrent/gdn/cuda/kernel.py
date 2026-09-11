@@ -189,6 +189,7 @@ def gdn_decode_core_packed(
     recurrent_state: torch.Tensor,
     state_slots: torch.Tensor,
     *,
+    state_scale: torch.Tensor | None = None,
     num_key_heads: int = 16,
     head_dim: int = 128,
     scale: float | None = None,
@@ -202,8 +203,11 @@ def gdn_decode_core_packed(
         ba: ``[B, 2*HV]`` BF16 contiguous，前 HV 列是 b、后 HV 列是 a（`in_proj_ba` 的输出）。
         A_log: ``[HV]`` FP32。
         dt_bias: ``[HV]``，BF16 或 FP32（按参数实际 dtype）。
-        recurrent_state: ``[capacity, HV, K, V]`` FP32，**原地**改写 ``state_slots`` 指向的行。
+        recurrent_state: ``[capacity, HV, K, V]``，**原地**改写 ``state_slots`` 指向的行。FP32 原样读写；
+            int8 为 GDN INT8 检查点同格式的负载，每步反量化 → 更新 → 按列 absmax 重新量化写回。
         state_slots: ``[B]`` int64，互异且落在 ``[0, capacity)``；越界由 device assert 拦截。
+        state_scale: int8 state 必传的 ``[capacity, HV, V]`` FP32 列缩放因子（与负载同步原地改写）；
+            FP32 state 必须为 ``None``。
         scale: ``None`` 表示 ``head_dim ** -0.5``。
 
     ``B=0`` 在解析 packed 指针偏移之前返回空结果、不写 state。
@@ -213,7 +217,7 @@ def gdn_decode_core_packed(
         ValueError: 显式传入非正 ``scale``（C++ 侧用非正值表示"取默认"，这里拦住避免静默改写）。
     """
     return load_extension().gdn_decode_core_packed(
-        mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots,
+        mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_scale, GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN, state_slots,
         int(num_key_heads), int(head_dim), _check_scale(scale), float(eps),
     )
 
@@ -240,6 +244,12 @@ def gdn_decode_core_gated_norm_kernel_attributes() -> dict[str, int]:
     return dict(load_extension().gdn_decode_core_gated_norm_kernel_attributes())
 
 
+def gdn_decode_core_gated_norm_int8_kernel_attributes() -> dict[str, int]:
+    """INT8 state 的 GatedNorm 变体（INT8 活动态的生产路径）资源属性，字段与口径同上。"""
+    torch.cuda.init()
+    return dict(load_extension().gdn_decode_core_gated_norm_int8_kernel_attributes())
+
+
 def _check_scale(scale: float | None) -> float:
     if scale is not None and not scale > 0:
         raise ValueError(f"scale 必须为正，得到 {scale!r}；None 表示 head_dim ** -0.5")
@@ -256,6 +266,7 @@ def gdn_decode_core_gated_norm_packed(
     state_slots: torch.Tensor,
     norm_weight: torch.Tensor,
     *,
+    state_scale: torch.Tensor | None = None,
     num_key_heads: int = 16,
     head_dim: int = 128,
     scale: float | None = None,
@@ -265,7 +276,7 @@ def gdn_decode_core_gated_norm_packed(
     """融合 recurrent core 与 Gated RMSNorm epilogue，返回 ``[B, HV, V]`` BF16 gated 输出。
 
     Args:
-        mixed_qkv / ba / A_log / dt_bias / recurrent_state / state_slots: 同 `gdn_decode_core_packed`。
+        mixed_qkv / ba / A_log / dt_bias / recurrent_state / state_slots / state_scale: 同 `gdn_decode_core_packed`。
         output_gate: ``[B, HV, V]`` BF16，``qkvz`` split 后 ``z`` 的 view；``stride(2)==1``、
             ``stride(1)==V``，``stride(0)`` 允许大于 ``HV*V``，不要求 contiguous。
         norm_weight: ``[V]`` BF16 contiguous，即 ``Qwen3_5RMSNormGated.weight``。
@@ -279,8 +290,9 @@ def gdn_decode_core_gated_norm_packed(
     producer 量化这个 BF16 gated 输出。token-wide scale 不属于 per-head recurrent CTA 的职责。
     """
     return load_extension().gdn_decode_core_gated_norm_packed(
-        mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_slots, norm_weight,
-        int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps), float(norm_eps),
+        mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_scale, GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN,
+        state_slots, norm_weight, int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps),
+        float(norm_eps),
     )
 
 

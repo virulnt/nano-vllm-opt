@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 # README 呈现的表；tableA 在落盘层拆成三个子协议（TPOT / 容量 / PPL），
@@ -108,6 +108,8 @@ RESOLVED_CONFIG_FIELDS = (
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
     # GDN 检查点的格式与取得方式都有 auto 默认（INT8、in_kernel），不回填就看不出这一格跑的是哪条。
     "hybrid_state_checkpoint_dtype", "hybrid_state_materialization",
+    # GDN 活动态格式（Qwen3.5 auto → INT8）与量化 KV 的 prefill 消费端（auto → flash_attn）同理。
+    "hybrid_state_active_dtype", "quantized_prefill_backend",
 )
 
 _FUSION_FIELDS = frozenset({
@@ -251,6 +253,27 @@ TABLES: dict[str, TableSpec] = {
 }
 
 
+def table_spec(table: str, matrix: dict | None = None) -> TableSpec:
+    """按冻结矩阵选择已有臂与并发档，保留原有比较契约和样本量提示门槛。"""
+    spec = TABLES[table]
+    matrix = matrix or {}
+    arms = matrix.get("arms", list(spec.arms))
+    if (not isinstance(arms, list) or not arms or any(not isinstance(a, str) for a in arms)
+            or len(set(arms)) != len(arms) or not set(arms) <= set(spec.arms)
+            or spec.baseline_arm not in arms or not set(spec.reference_arms) <= set(arms)):
+        raise ValueError(f"{table}.arms 必须是保留基线和参考臂的非空、无重复子集")
+    if table == "table3" and set(arms) != set(spec.arms):
+        raise ValueError("table3 必须保留完整的固定抢占正确性对照")
+    concurrency = matrix.get("concurrency", list(spec.concurrencies))
+    if (not isinstance(concurrency, list) or not concurrency
+            or any(type(c) is not int or c < 1 for c in concurrency)
+            or len(set(concurrency)) != len(concurrency)):
+        raise ValueError(f"{table}.concurrency 必须是无重复的正整数列表")
+    equal_arms = tuple(tuple(a for a in group if a in arms) for group in spec.capacity_equal_arms)
+    return replace(spec, arms=tuple(arms), concurrencies=tuple(sorted(concurrency)),
+                   capacity_equal_arms=tuple(group for group in equal_arms if len(group) > 1))
+
+
 # Table 2 的生产前缀复用对照。host 层字节预算由配置的 `engine_overrides` 给出；
 # gpu_only 的 0 必须由臂自己声明，否则表级默认会把这一档也开成 host 层。
 PREFIX_ARMS: dict[str, dict] = {
@@ -299,6 +322,22 @@ ARM_TABLES: dict[str, dict[str, dict]] = {
     "tableA_capacity": QUANT_ARMS,
     "tableA_ppl": QUANT_ARMS,
 }
+
+# 冻结矩阵用 `arm_set` 显式换用的另一套臂定义；未声明时沿用 ARM_TABLES，历史批次不受影响。
+# PPL 的 production 集与 Table A TPOT 同为生产融合栈，用于验证最终部署路径而非无融合路径。
+ARM_SETS: dict[str, dict[str, dict[str, dict]]] = {
+    "tableA_ppl": {"production": QUANT_TPOT_ARMS},
+}
+
+
+def arm_definitions(table: str, arm_set: str | None = None) -> dict[str, dict] | None:
+    """返回表的臂定义；`arm_set` 未登记时报错，不静默回落到默认集。"""
+    if arm_set is None:
+        return ARM_TABLES.get(table)
+    sets = ARM_SETS.get(table, {})
+    if arm_set not in sets:
+        raise ValueError(f"{table} 没有登记 arm_set={arm_set!r}；可用：{sorted(sets)}")
+    return sets[arm_set]
 
 
 # 稳态 decode 用的合成 prompt。放在这里而不是 worker 里，是因为编排侧要在不启动引擎的

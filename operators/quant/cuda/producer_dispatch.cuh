@@ -20,6 +20,12 @@
 namespace nano_fused_quant::detail {
 
 constexpr int kProducerThreads = 256;
+// SiLU×Mul 与 attention gate 只做行内 absmax 归约（与归约顺序无关），线程数不影响输出位，
+// 可以按 M 取值：一行一个 CTA，小 M 时每线程串行遍历整行是延迟瓶颈，加线程缩短循环；大 M
+// 时 1024 线程的 block 降低每 SM 驻留数，attention gate 在 M=2048 反而变慢，保持 256。阈值
+// 来自 RTX PRO 6000 上 27B 形状（K=17408、H*D=6144）的线程数扫描。RMSNorm 的平方和归约随
+// 线程数改变舍入，固定用 kProducerThreads。
+inline int max_reduce_producer_threads(int64_t m) { return m <= 512 ? 1024 : kProducerThreads; }
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 reinterpret_cast 会错位");
@@ -145,13 +151,13 @@ std::vector<at::Tensor> silu_and_mul_quantized_cuda_impl(const at::Tensor &x, at
                                    auto kernel = silu_mul_quant_kernel<scalar_t, true, QuantPolicy>;
                                    C10_CUDA_CHECK(cudaFuncSetAttribute(
                                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-                                   kernel<<<static_cast<int>(m), kProducerThreads, smem, stream>>>(
+                                   kernel<<<static_cast<int>(m), max_reduce_producer_threads(m), smem, stream>>>(
                                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
                                } else {
                                    auto kernel = silu_mul_quant_kernel<scalar_t, false, QuantPolicy>;
                                    C10_CUDA_CHECK(cudaFuncSetAttribute(
                                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-                                   kernel<<<static_cast<int>(m), kProducerThreads, smem, stream>>>(
+                                   kernel<<<static_cast<int>(m), max_reduce_producer_threads(m), smem, stream>>>(
                                        x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
                                }
                            }));
@@ -194,7 +200,7 @@ std::vector<at::Tensor> attention_gate_quantized_cuda_impl(const at::Tensor &x, 
                 auto kernel = attention_gate_quant_kernel<scalar_t, QuantPolicy>;
                 C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                     static_cast<int>(smem)));
-                kernel<<<static_cast<int>(m), kProducerThreads, smem, stream>>>(
+                kernel<<<static_cast<int>(m), max_reduce_producer_threads(m), smem, stream>>>(
                     x.data_ptr<scalar_t>(), gate.data_ptr<scalar_t>(),
                     reinterpret_cast<typename QuantPolicy::payload_t *>(q.data_ptr()), scale.data_ptr<float>(), width,
                     static_cast<int>(d), x.stride(0), x.stride(1), gate.stride(0), gate.stride(1));
