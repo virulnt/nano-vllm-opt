@@ -107,6 +107,15 @@ class Config:
     w8a8_int8_gemm_backend: str | None = None
     w8a8_fp8_gemm_backend: str | None = None
 
+    # 投机解码。当前只支持 Qwen3.5 自带的 MTP 层做 draft：``mtp_model`` 指向
+    # ``myvllm/quant/mtp_artifact.py`` 抽出的 BF16 ``mtp.*`` 产物目录。
+    speculative_method: str | None = None
+    num_speculative_tokens: int = 3
+    mtp_model: str | None = None
+    # draft 只在这个高频 token 子集上取 argmax（``myvllm/quant/mtp_draft_vocab.py`` 产出的 JSON）；
+    # 验证仍用整词表，只影响接受率。None 表示 draft 用整词表。
+    mtp_draft_vocab: str | None = None
+
     def __post_init__(self) -> None:
         run_preflight(
             self,

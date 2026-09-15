@@ -231,6 +231,9 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
                                                     int64_t num_key_heads, int64_t head_dim);
 at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                           const at::Tensor &weight, const at::Tensor &state_slots);
+at::Tensor causal_conv_update_packed_multi_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
+                                                const at::Tensor &weight, const at::Tensor &state_slots,
+                                                const at::Tensor &out_slots, const at::Tensor &verify_cu);
 // 定义在 gdn_decode_core.cu。
 at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &A_log,
                                        const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
@@ -248,6 +251,17 @@ at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, c
 std::map<std::string, int64_t> gdn_decode_core_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_kernel_attributes();
+at::Tensor gdn_decode_core_gated_norm_multi_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba,
+                                                        const at::Tensor &output_gate, const at::Tensor &A_log,
+                                                        const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
+                                                        const c10::optional<at::Tensor> &state_scale,
+                                                        double state_qmax, double state_scale_min,
+                                                        const at::Tensor &state_slots, const at::Tensor &out_slots,
+                                                        const at::Tensor &verify_cu, const at::Tensor &norm_weight,
+                                                        int64_t num_key_heads, int64_t head_dim, double scale,
+                                                        double recurrence_eps, double norm_eps);
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_kernel_attributes();
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_int8_kernel_attributes();
 // 定义在 checkpoint_quant.cu。
 void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, const at::Tensor &scale, double qmax,
                                     double scale_min);
@@ -274,6 +288,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("recurrent_state"), py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"),
           py::arg("state_slots"), py::arg("norm_weight"), py::arg("num_key_heads"), py::arg("head_dim"),
           py::arg("scale"), py::arg("recurrence_eps"), py::arg("norm_eps"));
+    m.def("causal_conv_update_packed_multi", &nano_gdn::causal_conv_update_packed_multi_cuda,
+          py::arg("projected_qkv"), py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"),
+          py::arg("out_slots"), py::arg("verify_cu"));
+    m.def("gdn_decode_core_gated_norm_multi_packed", &nano_gdn::gdn_decode_core_gated_norm_multi_packed_cuda,
+          py::arg("mixed_qkv"), py::arg("ba"), py::arg("output_gate"), py::arg("A_log"), py::arg("dt_bias"),
+          py::arg("recurrent_state"), py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"),
+          py::arg("state_slots"), py::arg("out_slots"), py::arg("verify_cu"), py::arg("norm_weight"),
+          py::arg("num_key_heads"), py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"),
+          py::arg("norm_eps"));
+    m.def("gdn_decode_core_gated_norm_multi_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_multi_kernel_attributes);
+    m.def("gdn_decode_core_gated_norm_multi_int8_kernel_attributes",
+          &nano_gdn::gdn_decode_core_gated_norm_multi_int8_kernel_attributes);
     m.def("gdn_decode_core_kernel_attributes", &nano_gdn::gdn_decode_core_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_kernel_attributes", &nano_gdn::gdn_decode_core_gated_norm_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_int8_kernel_attributes",

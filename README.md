@@ -12,7 +12,7 @@
 
 ## 性能
 
-环境：RTX 4070 SUPER 12 GB，CUDA 12.8，PyTorch 2.10，Qwen3.5-4B。除特别说明外均为 FP8 W8A8 + FP8 KV。所有数字来自 2026-09-27 的同一批次，配置见 [benchmark/readme-full.json](benchmark/readme-full.json)，组间范围和诊断计数见 [docs/benchmark-details.md](docs/benchmark-details.md)。
+环境：RTX 4070 SUPER 12 GB，CUDA 12.8，PyTorch 2.10，Qwen3.5-4B。除特别说明外均为 FP8 W8A8 + FP8 KV。所有数字来自 2026-09-27 的同一批次，配置见 [benchmark/readme-4b.json](benchmark/readme-4b.json)，组间范围和诊断计数见 [docs/benchmark-details.md](docs/benchmark-details.md)。
 
 ### 量化
 
@@ -75,7 +75,7 @@ uv run python main.py --model ~/huggingface/Qwen3.5-4B --no-fp8-kv
 
 ## 复现性能数据
 
-需要本地模型和未入库的 `tests/benchmarks/` 测量代码；先按本机路径修改 `benchmark/readme-full.json`。
+需要本地模型和未入库的 `tests/benchmarks/` 测量代码；默认使用 `benchmark/readme-4b.json`。RTX 5090 / 9B 的 `benchmark/readme-9b.json` 是待标定模板，含 `TBD`，不能直接运行；标定后用 `pilot --config <冻结配置>` 指定。
 
 ```bash
 mkdir -p data/mooncake && curl -L -o data/mooncake/toolagent_trace.jsonl \

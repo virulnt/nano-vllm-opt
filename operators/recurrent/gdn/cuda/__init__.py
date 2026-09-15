@@ -2,6 +2,7 @@
 
 from .kernel import (
     causal_conv_update_packed,
+    causal_conv_update_packed_multi,
     causal_conv_update_qkv,
     checkpoint_dequantize_state,
     checkpoint_quantize_state,
@@ -9,6 +10,9 @@ from .kernel import (
     gated_rmsnorm_quantized_fp8,
     gdn_decode_core_gated_norm_int8_kernel_attributes,
     gdn_decode_core_gated_norm_kernel_attributes,
+    gdn_decode_core_gated_norm_multi_int8_kernel_attributes,
+    gdn_decode_core_gated_norm_multi_kernel_attributes,
+    gdn_decode_core_gated_norm_multi_packed,
     gdn_decode_core_gated_norm_packed,
     gdn_decode_core_kernel_attributes,
     gdn_decode_core_packed,
@@ -17,6 +21,7 @@ from .kernel import (
 
 __all__ = [
     "causal_conv_update_packed",
+    "causal_conv_update_packed_multi",
     "causal_conv_update_qkv",
     "checkpoint_dequantize_state",
     "checkpoint_quantize_state",
@@ -24,6 +29,9 @@ __all__ = [
     "gated_rmsnorm_quantized_fp8",
     "gdn_decode_core_gated_norm_int8_kernel_attributes",
     "gdn_decode_core_gated_norm_kernel_attributes",
+    "gdn_decode_core_gated_norm_multi_int8_kernel_attributes",
+    "gdn_decode_core_gated_norm_multi_kernel_attributes",
+    "gdn_decode_core_gated_norm_multi_packed",
     "gdn_decode_core_gated_norm_packed",
     "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",

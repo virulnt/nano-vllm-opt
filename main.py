@@ -53,7 +53,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Qwen3.5 使用 FP8 per-token-head KV（默认启用）",
     )
+    parser.add_argument(
+        "--mtp",
+        default=None,
+        help="MTP draft 产物目录（python -m myvllm.quant.mtp_artifact 抽出的 mtp.*）；给出即开启 MTP 投机",
+    )
+    parser.add_argument("--spec-tokens", type=int, default=2, help="MTP 每步 draft 数 k（默认 2）")
     args = parser.parse_args(argv)
+    if args.mtp is not None and args.mode != "qwen35":
+        parser.error("--mtp 仅支持 --mode qwen35")
     if args.output_format != "text" and not args.print_mode:
         parser.error("--output-format 仅可与 -p/--print 一起使用")
     return args
@@ -83,8 +91,14 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
     # eager、GDN decode 前端融合、producer 量化融合、prefix cache、GDN checkpoint 的
     # GPU/CPU 两层与 hybrid_swap 抢占恢复都由 Config 在 Qwen3.5 上按默认值解析；这里只定
     # KV dtype 绑定的一组与 CLI 的批大小。
+    speculative = (
+        {"speculative_method": "mtp", "num_speculative_tokens": args.spec_tokens, "mtp_model": args.mtp}
+        if args.mtp is not None
+        else {}
+    )
     return LLM(
         path,
+        **speculative,
         attention_backend="cuda" if args.fp8_kv else "flash_attn",
         kvcache_dtype="fp8_per_token_head" if args.fp8_kv else "fp16",
         kvcache_block_size=16 if args.fp8_kv else 256,

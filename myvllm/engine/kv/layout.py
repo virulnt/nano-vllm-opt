@@ -25,6 +25,8 @@ def _kv_dims(hf_config) -> tuple[int, int, int]:
         if layer_types is not None
         else hf_config.num_hidden_layers
     )
+    # MTP draft 的注意力层排在主模型之后，由 preflight 按投机配置写入。
+    num_layers += getattr(hf_config, "mtp_kv_layers", 0)
     return num_layers, num_kv_heads, head_dim
 
 
@@ -120,9 +122,13 @@ def bind_kv_cache_to_modules(
     payload: torch.Tensor,
     scale_cache: torch.Tensor | None,
     score_sum: torch.Tensor | None = None,
+    start_layer: int = 0,
 ) -> int:
-    """按执行顺序将 KV cache 绑定到 attention modules。"""
-    layer_id = 0
+    """按执行顺序将 KV cache 绑定到 attention modules，返回绑定后的下一个层号。
+
+    MTP draft 是独立模块，在主模型之后以 ``start_layer`` 接续绑定。
+    """
+    layer_id = start_layer
 
     for module in model.modules():
         if not (hasattr(module, "k_cache") and hasattr(module, "v_cache")):

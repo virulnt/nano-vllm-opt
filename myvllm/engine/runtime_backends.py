@@ -47,6 +47,38 @@ def build_and_load_model(config):
     return model, load_model(model, config.model, metadata=config.quant_artifact_metadata)
 
 
+def build_and_load_mtp(config):
+    """投机方法为 MTP 时构造并加载 BF16 MTP draft 层，否则返回 None。
+
+    产物带 ``artifact_manifest.json`` 时逐文件校验 size/sha256；权重集合必须与模块参数
+    一一对应，缺失或多余都报错，不允许部分加载后继续。
+    """
+    if config.speculative_method != "mtp":
+        return None
+    from pathlib import Path
+
+    from myvllm.models.qwen3_5_mtp import Qwen3_5MTP
+    from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest, validate_artifact_files
+
+    root = Path(config.mtp_model)
+    manifest_path = root / ARTIFACT_MANIFEST_FILENAME
+    if manifest_path.is_file():
+        validate_artifact_files(root, load_artifact_manifest(manifest_path))
+    mtp = Qwen3_5MTP(config.hf_config)
+    report = load_model(mtp, root)
+    expected = set()
+    for name, _ in mtp.named_parameters():
+        sources = ("gate_proj", "up_proj") if ".gate_up_proj." in name else (None,)
+        expected.update("mtp." + (name.replace("gate_up_proj", src) if src else name) for src in sources)
+    loaded = set(report.loaded)
+    if loaded != expected or report.unexpected:
+        raise RuntimeError(
+            f"MTP 权重集合与模块不一致：missing={sorted(expected - loaded)[:4]}, "
+            f"extra={sorted(loaded - expected)[:4]}, unexpected={list(report.unexpected)[:4]}"
+        )
+    return mtp
+
+
 def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, fp8_backend: str) -> None:
     """按执行方案预构建被显式选中的 native GEMM extension。
 

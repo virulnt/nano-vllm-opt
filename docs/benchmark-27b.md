@@ -2,7 +2,7 @@
 
 配置：[benchmark/readme-27b.json](../benchmark/readme-27b.json)。目标是用有限付费机时覆盖简历的
 量化与解码、混合前缀缓存、请求抢占恢复三条贡献，不重跑全部消融和 microbench。
-旧 `readme-full.json` 与 4070S / 4B 结果保留，只有新数据完整、检查通过后才更新公开结果。
+旧 `readme-4b.json` 与 4070S / 4B 结果保留，只有新数据完整、检查通过后才更新公开结果。
 
 ## 已确定的矩阵
 
@@ -12,8 +12,8 @@
 | PPL | 上述两条路径，生产融合栈（`arm_set=production`）；完整 WikiText-2 **test**，ctx=2048、stride=512、cache chunk=256，prefix 关闭，显式 eager | 各一次 |
 | 解码 TPOT | FLA 基线 / 全部优化；1024 输入、256 输出，C=1（不回归对照）与 C=64，S固定64 | 同一 seed，每档 3 组成对重复，AB/BA/AB |
 | 前缀缓存 | 无缓存 / GPU / GPU+CPU；一个 GPU 快照预算 | 单 seed，各一次 |
-| 持续压力恢复 | 重算 / 换出 / 换出+水位；一个压力档，prefix关闭；headline 为换出+水位 vs 重算 | 单 seed，各一次 |
-| 固定抢占 | no_preempt / recompute / hybrid_swap；32768 输入、64 输出 | 一组，核对 swap 与 no_preempt 输出一致性 |
+| 服务压力恢复（B2） | 重算 / 换出 / 换出+水位；ServeGen deepseek-r1 推理负载（73 个 client，从 20:00 起 20 分钟，保留完整长尾），prefix 关闭，各臂自然容量，S 默认 128 | 单 seed，各一次；同一到达表 |
+| 固定抢占 | no_preempt / recompute / hybrid_swap；32768 输入、64 输出 | 一组；同步 swap 须与 no_preempt 逐 token 一致，异步 swap（主表行）只记录差异：它改变另一条请求的 decode 批结构，混批与纯 decode 的 GDN kernel 数值不同 |
 
 共 22 个普通 cell（表 1 占 12）+ 1 个固定抢占 group。group 内沿用原 harness 的两个 recovery worker，
 每个 worker 带自己的无抢占参考；不新增独立量化 TPOT 表、独立融合消融或 microbench。
@@ -47,13 +47,32 @@ kernel 或 INT8 前缀快照的质量。记录 corpus/tokenizer 指纹、实际 
    GPU 快照预算先定4 GiB：按40.875 MiB/份取100槽（约3.992 GiB），CPU16 GiB、2个GPU中转槽。
    复核实际快照分配与 pinned 内存。用 no_prefix 的短 pilot 选择能够及时 drain 的拉伸系数，
    不扫描预算寻找 CPU 层正收益；CPU无增量也是有效结果。
-4. **压力工作点**：固定长度16384输入/4096输出、S=64只是起点；换出CPU预算32 GiB。
-   使用 recompute+水位关闭的短 pilot，根据驻留请求数、KV占用、抢占和队列趋势确认压力。
-   选择1024或2048的步预算与一个到达率，必要时调整输入长度；不改变util来制造压力。
-   若修改输入，确保 `max_model_len` 覆盖完整输入输出，并重测受影响的容量。
-   不为追求正收益反复调参；两次有依据的候选尝试后仍不合适，停止并记录尚无有效工作点。
-5. **正式时长**：压力 warmup180s、measurement600s、drain上限900s。
-   不能为了时间预算提前截断仍未建立压力的测量。固定抢占是机制实验，不替代服务p95/p99。
+4. **服务压力工作点（B2）**：负载是 ServeGen（NSDI'26）公开的 deepseek-r1 client×时段参数
+   生成的推理负载，数据固定在上游 commit `d70c8b2`、目录指纹写在模板里，由
+   `benchmark/servegen_trace.py` 按上游数据语义生成：73 个 client 全集，每个 client 每个 600 s
+   窗口按自己的速率与 Gamma/Weibull 间隔形状到达，保留相对流量；输入/输出上限取数据最大值
+   57284/32768（即不截断长尾），`max_model_len` 相应为 90112。与上游生成器有一处有意差异：
+   上游把 ceil(λT) 个间隔缩放铺满窗口，末个到达落在终点被滤掉，每窗口系统性少 1 个请求、
+   λT<1 的低流量 client 恒为 0，缩到单卡流量时会扭曲相对流量；这里改为平稳更新过程
+   （间隔均值缩放到 1/λ、形状与 CV 不变、窗口前预热），期望请求数为 λT。时段从 20:00 起取
+   warmup+measurement 长度（当前 20 分钟），drain 不再产生新请求。它是「生产数据驱动的合成推理负载」，不是 Qwen3.5 的真实
+   业务流量；长度字段共用同一分位数是上游建模假设。每请求独立 prompt、prefix 关闭，不覆盖
+   共享前缀收益。
+   容量用各臂自然容量（`capacity_policy=natural`）：固定显存比例、S、最大长度与执行配置，
+   swap staging 等显存成本计入结果，结果是容量、恢复方式与水位策略的共同效果，不全归因于
+   「搬运比重算快」；机制对照由固定抢占表承担。
+   `02_calibrate.sh capacity` 对 S=128/256 各探一次自然容量；`02_calibrate.sh servegen <S>
+   <rate_scale...>` 跑 recompute 单臂的基线 pilot。选 `servegen_rate_scale` 只看服务是否可持续：
+   测量段完成率不低于实际到达率的 90%、系统内请求数（等待 + 运行）末段不明显高于首段、
+   无超时/未完成，并人工确认 TTFT/TPOT 可接受；`report` 只列出通过前三条的候选及其延迟，
+   不自动选点，也不给压力表钉值。**是否出现抢占不参与选择**，零抢占是有效结果
+   （`require_preemption=false`，汇总只提示不否决）。S 默认 128，只有同一负载下
+   128 的并发上限限制准入、而 256 改善排队或完成且 TPOT 可接受时才改 256。
+   选定后三臂统一 S、到达表与其余非目标配置。首轮固定长度方案（S=64/128、16k 输入、钉小
+   或满 KV）两次都没有得到有效工作点，保留在 `make-pressure` 里只作历史复现。
+5. **正式时长**：B2 warmup 300 s、measurement 900 s、drain 上限 2400 s（保留 32k 输出长尾，
+   最长请求需要十几分钟到数十分钟）；实际值以 pilot 为准写进冻结配置。不能为了时间预算
+   截断仍未完成的长尾请求，超时/未完成逐臂报告。固定抢占是机制实验，不替代服务 p95/p99。
 6. **冻结身份**：填写 `calibration_note`，记录自然容量、最终钉值、工作点选择理由、GPU UUID、
    源码与未入库 harness 内容指纹、模型/FP8产物/语料身份、PCIe与pinned传输实测。
    目前旧 manifest 的 GPU 名称不能替代 UUID，运行前后须核对并归档；换实例后不混用表内结果。
@@ -72,9 +91,10 @@ kernel 或 INT8 前缀快照的质量。记录 corpus/tokenizer 指纹、实际 
 | --- | --- | --- |
 | `00_sync.sh` | arch 本地 | tar over ssh 同步当前检出，外加不入库的 `tests/`、`third_party/cutlass` 与 Mooncake trace；检出不含 sm_120 放行 change 时拒绝 |
 | `01_env_check.sh` | AutoDL | GPU UUID/驱动/时钟/PCIe、capability=12.0、pinned H2D/D2H 带宽、`ulimit -l`、flash-attn BF16 prefill+paged decode 对拍、模型/trace/语料身份；10 个 CUDA extension JIT；BF16 与 FP8 各一次短 greedy 生成。不跑 GPU pytest |
-| `02_calibrate.sh capacity [步预算...]` | AutoDL | 各性能表各臂短运行读自然容量（压力表按每个候选步预算各探一次），输出共同钉值 |
+| `02_calibrate.sh capacity [步预算...]` | AutoDL | 各性能表各臂短运行读自然容量（ServeGen 压力表按 `PRESSURE_SEQS`，默认 S=128/256 各探一次），输出共同钉值 |
 | `02_calibrate.sh stretch [拉伸...]` | AutoDL | 表 2 no_prefix 拉伸 pilot，钉到表 2 共同容量；默认 6/9、窗口 60 s |
-| `02_calibrate.sh pressure <步预算> <到达率...>` | AutoDL | recompute、水位关闭单臂的压力 pilot，钉到该步预算的共同容量 |
+| `02_calibrate.sh pressure <步预算> <到达率...>` | AutoDL | 旧固定长度压力档的 pilot（钉共同容量），ServeGen 模板下拒绝 |
+| `02_calibrate.sh servegen <S> <rate_scale...>` | AutoDL | B2 基线 pilot：recompute 单臂、自然容量，按 rate_scale 各跑一次；`report` 给出队列稳定的候选 |
 | `02_calibrate.sh report` | AutoDL | 汇总各 TBD 建议值到 `suggested.json`；只给依据，不回填 |
 | `03_formal.sh` | AutoDL | 用 `benchmark/readme-27b-frozen.json` 跑正式批次 |
 | `04_render.sh [批次目录]` | 任意 | 纯 CPU 出表；有 blocker 时不出表 |
@@ -97,10 +117,12 @@ kernel 或 INT8 前缀快照的质量。记录 corpus/tokenizer 指纹、实际 
 
 - 解码两臂只支持组合收益，不能分别给 CUDA core 和 producer fusion 分配加速百分比；C=1 只作不回归对照。
 - 前缀缓存分别报告无缓存→GPU+CPU与GPU→GPU+CPU，不能把全部收益都归给CPU层。
-- 压力主表保留完成时延p95、TTFT p95、ITL p99、重算token、重复抢占、超时/未完成请求。
-  单seed的分位数就是本次请求集结果，不构成跨负载稳定性证据；headline「换出+水位 vs 重算」
-  只写成「该固定负载下」的一次观测。汇总在单 seed 下不再写「seed 间中位数」。以后补 seed 时另存
-  配置并换输出目录，不向本批次追加；不得把多seed结果悄悄套用另一种统计口径。
+- B2 压力表报告三臂在同一到达表下的完成时延 p95/p99、TTFT p95、ITL p99、每请求最大输出间隔
+  p99、被抢占请求数、重算 token、各臂 KV 容量、超时/未完成。零抢占时只报告「该负载下未发生
+  抢占」，不给恢复方式的收益结论。跨臂分析受影响请求时按同一 request_id 对齐（observation 的
+  `cohort_request_stats`），不各自挑被抢占请求比较；最大输出间隔含调度与批内干扰，不是纯
+  抢占损失。单 seed 的分位数只代表本次请求集。以后补 seed 时另存配置并换输出目录，不向本批次
+  追加；不得把多 seed 结果悄悄套用另一种统计口径。
 - 固定抢占停顿包含调度与下一token生成，不等于纯PCIe传输耗时。无需为本轮增加压力事件停顿字段。
 - 耗时是从 4B 批次每格耗时外推的估计，27B 尚无实测：正式批次约 2.5–4.5 小时（表 1 增加 C=1
   后约多 20 分钟），标定与准备约 1.5–2 小时，合计约 4.5–7 GPU 小时，按6.98元/小时约31–49元。

@@ -10,7 +10,12 @@ import torch
 from myvllm.engine import runtime_memory
 from myvllm.engine.hybrid.transfer import HybridPrefixTransferManager
 from myvllm.engine.model_runner import ModelRunner
-from myvllm.engine.runtime_backends import bind_model_backends, build_and_load_model, install_process_backends
+from myvllm.engine.runtime_backends import (
+    bind_model_backends,
+    build_and_load_model,
+    build_and_load_mtp,
+    install_process_backends,
+)
 from myvllm.engine.sequence import Sequence
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 
@@ -39,7 +44,9 @@ class GPUWorker:
             torch.set_default_dtype(config.hf_config.dtype)
             torch.set_default_device("cuda")
             self.model, self.load_report = build_and_load_model(config)
-            self.runner = ModelRunner(config, self.model)
+            # MTP draft 与主模型共用 embedding / lm_head，但有自己的一层 KV，随主模型一起绑定。
+            self.mtp = build_and_load_mtp(config)
+            self.runner = ModelRunner(config, self.model, self.mtp)
             self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, config.enforce_eager)
             self.runner.warmup_model()
             self.resources = self._allocate_runtime_resources()
@@ -51,7 +58,14 @@ class GPUWorker:
             )
             if not config.enforce_eager:
                 self._assert_cudagraph_capture_ready()
-                self.runner.cudagraphs.capture(self.resources.hybrid_state_pool)
+                if self.mtp is not None:
+                    # 投机模式下 decode 行一律走验证步，只需要验证批的 graph。
+                    from myvllm.engine.spec_graph import SpecVerifyGraphs
+
+                    self.runner.spec_graphs = SpecVerifyGraphs(config, self.model, config.kvcache_block_size, self.device)
+                    self.runner.spec_graphs.capture(self.resources.hybrid_state_pool)
+                else:
+                    self.runner.cudagraphs.capture(self.resources.hybrid_state_pool)
             if config.quantization in ("w8a8_int8", "w8a8_fp8"):
                 self._log_w8a8_runtime()
         finally:
@@ -82,7 +96,9 @@ class GPUWorker:
         state_resources = runtime_memory.allocate_hybrid_state_resources(gdn_plan, self.config, self.model, self.device)
         after_gdn = runtime_memory.sample_memory_profile()
         plan = runtime_memory.plan_runtime_memory(self.config, before_gdn, after_gdn)
-        return runtime_memory.allocate_runtime_resources(plan, self.config, self.model, self.device, state_resources)
+        return runtime_memory.allocate_runtime_resources(
+            plan, self.config, self.model, self.device, state_resources, extra_kv_modules=(self.mtp,) if self.mtp else ()
+        )
 
     def _log_w8a8_runtime(self) -> None:
         """记录已加载 artifact 与实际接线的 producer fusion 能力。"""
@@ -116,6 +132,12 @@ class GPUWorker:
     def execute(self, seqs, is_prefill):
         return self.runner.run(seqs, is_prefill)
 
+    def execute_speculative(self, seqs):
+        return self.runner.run_speculative(seqs)
+
+    def save_speculative_checkpoints(self, seqs) -> None:
+        """在 CUDA graph replay 之外保存本步接受区间内预留的 GDN checkpoint。"""
+        self.runner.save_speculative_checkpoints(seqs)
     def release_sequence_states(self, seq_ids) -> None:
         self.runner.release_sequence_states(seq_ids)
 
@@ -168,6 +190,8 @@ class GPUWorker:
             self.resources.hybrid_prefix_offload.drain()
         if not self.config.enforce_eager:
             self.runner.cudagraphs.destroy()
+            if self.runner.spec_graphs is not None:
+                self.runner.spec_graphs.destroy()
         # graph 销毁之后才能放掉它引用的 persistent metadata 缓冲。
         self.runner.close()
         torch.cuda.synchronize()

@@ -14,6 +14,9 @@
 - `gdn_decode_core_gated_norm_packed`：recurrent core + Gated RMSNorm epilogue，返回 BF16
   gated 输出，是生产 decode 路径；量化仍交给 per-token producer，因为 scale 需要跨全部 value
   heads 归约。
+- `causal_conv_update_packed_multi` / `gdn_decode_core_gated_norm_multi_packed`：投机验证用的逐位置
+  变体，每条序列 T 个 token 顺序推进，第 t 个 token 之后的 conv / recurrent 状态写进 ``out_slots[b, t]``，
+  与 T 次单 token 调用逐位一致。
 - `checkpoint_quantize_state` / `checkpoint_dequantize_state`：前缀检查点递归状态的 INT8 编解码，
   每（层，头，v）列沿 K 一个 FP32 缩放因子，舍入沿用 KV 的 ``KVInt8Policy``。
 
@@ -32,12 +35,16 @@ from operators.recurrent.gdn.checkpoint_contracts import GDN_CKPT_QMAX, GDN_CKPT
 
 __all__ = [
     "causal_conv_update_packed",
+    "causal_conv_update_packed_multi",
     "checkpoint_dequantize_state",
     "checkpoint_quantize_state",
     "causal_conv_update_qkv",
     "gated_rmsnorm_quantized",
     "gated_rmsnorm_quantized_fp8",
     "gdn_decode_core_gated_norm_kernel_attributes",
+    "gdn_decode_core_gated_norm_multi_int8_kernel_attributes",
+    "gdn_decode_core_gated_norm_multi_kernel_attributes",
+    "gdn_decode_core_gated_norm_multi_packed",
     "gdn_decode_core_gated_norm_packed",
     "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
@@ -294,6 +301,73 @@ def gdn_decode_core_gated_norm_packed(
         state_slots, norm_weight, int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps),
         float(norm_eps),
     )
+
+
+def causal_conv_update_packed_multi(
+    projected_qkv: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    state_slots: torch.Tensor,
+    out_slots: torch.Tensor,
+    verify_cu: torch.Tensor,
+) -> torch.Tensor:
+    """投机验证的逐位置 conv 更新，原地覆盖 ``projected_qkv`` 并返回它。
+
+    Args:
+        projected_qkv: ``[N, C]`` BF16，序列 b 占行 ``[verify_cu[b], verify_cu[b+1])``。
+        conv_state / weight: 同 `causal_conv_update_packed`。
+        state_slots: ``[B]`` int64，初始 history 所在槽，只读。
+        out_slots: ``[B, T_max]`` int64 contiguous，第 t 个 token 之后的 history 写到 ``out_slots[b, t]``。
+        verify_cu: ``[B+1]`` int64 device，各序列行区间的前缀和，``1 <= T_b <= T_max``。
+    """
+    return load_extension().causal_conv_update_packed_multi(
+        projected_qkv, conv_state, weight, state_slots, out_slots, verify_cu
+    )
+
+
+def gdn_decode_core_gated_norm_multi_packed(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    output_gate: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    out_slots: torch.Tensor,
+    verify_cu: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    state_scale: torch.Tensor | None = None,
+    num_key_heads: int = 16,
+    head_dim: int = 128,
+    scale: float | None = None,
+    recurrence_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+) -> torch.Tensor:
+    """投机验证的逐位置 decode core，返回 ``[B*T, HV, V]`` BF16 gated 输出。
+
+    布局与 `gdn_decode_core_gated_norm_packed` 相同，序列 b 占行 ``[verify_cu[b], verify_cu[b+1])``；
+    ``state_slots [B]`` 是初始状态槽（只读），第 t 个 token 之后的 recurrent state 写进 ``out_slots[b, t]``。
+
+    ``recurrent_state`` 为 int8 负载时必须带 ``state_scale [capacity, HV, V]``（同 `gdn_decode_core_packed`）：
+    每个位置各自按列 absmax 量化，负载与缩放因子都写进 ``out_slots[b, t]``；后一个 token 从量化后再反量化的
+    值起步，所以与逐 token 单次调用逐位一致。FP32 state 不传 ``state_scale``。
+    """
+    return load_extension().gdn_decode_core_gated_norm_multi_packed(
+        mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_scale, GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN,
+        state_slots, out_slots, verify_cu, norm_weight, int(num_key_heads), int(head_dim), _check_scale(scale),
+        float(recurrence_eps), float(norm_eps),
+    )
+
+
+def gdn_decode_core_gated_norm_multi_kernel_attributes() -> dict[str, int]:
+    """逐位置 GatedNorm 变体（FP32 state）的资源属性，口径同 `gdn_decode_core_gated_norm_kernel_attributes`。"""
+    return dict(load_extension().gdn_decode_core_gated_norm_multi_kernel_attributes())
+
+
+def gdn_decode_core_gated_norm_multi_int8_kernel_attributes() -> dict[str, int]:
+    """逐位置 GatedNorm 变体（INT8 state）的资源属性，口径同上。"""
+    return dict(load_extension().gdn_decode_core_gated_norm_multi_int8_kernel_attributes())
 
 
 def checkpoint_quantize_state(src: torch.Tensor, q: torch.Tensor, scale: torch.Tensor) -> None:

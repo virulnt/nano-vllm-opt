@@ -135,7 +135,8 @@ def _arm_order_for_group(matrix: dict[str, Any], arms: tuple[str, ...], group: i
 
 def build_cell_requests(frozen: FrozenBatch, tables: tuple[str, ...] | None = None) -> list[CellRequest]:
     """展开冻结矩阵。正式批次读取预存顺序，pilot 缺省时按组交替。"""
-    tables = tables or tuple(frozen.matrix)
+    # 空元组是「没有按格编排的表」（例如只含 table3 的批次），不能回退成全部表。
+    tables = tuple(frozen.matrix) if tables is None else tables
     requests: list[CellRequest] = []
     for table in tables:
         matrix = frozen.table_matrix(table)
@@ -550,6 +551,88 @@ def _table2_request_observations(cell: dict, workload: dict) -> list[dict]:
     } for record in cohort]
 
 
+def _servegen_config(workload: dict) -> dict:
+    """ServeGen 推理负载的 worker 配置：到达与长度由 client × 时段参数生成，强度只由 rate_scale 调。"""
+    from benchmark.servegen_trace import directory_sha256
+
+    directory = _REPO_ROOT / workload["servegen_dir"]
+    if not directory.is_dir():
+        raise OrchestratorError(f"缺少 ServeGen 数据目录 {directory}")
+    digest = directory_sha256(directory)
+    if digest != workload["servegen_sha256"]:
+        raise OrchestratorError(f"ServeGen 数据指纹不符：期望 {workload['servegen_sha256']}，实际 {digest}")
+    input_cap = workload.get("servegen_input_cap")
+    output_cap = workload.get("servegen_output_cap")
+    # 上限必须显式：要保留完整长尾就填数据最大值。否则超长请求会在引擎入口失败，
+    # 等于静默改变了负载。
+    if not isinstance(input_cap, int) or not isinstance(output_cap, int) \
+            or input_cap < 1 or output_cap < 1:
+        raise OrchestratorError("ServeGen 负载必须显式给出正整数 servegen_input_cap / servegen_output_cap")
+    if input_cap + output_cap > int(workload["max_model_len"]):
+        raise OrchestratorError(
+            f"servegen_input_cap + servegen_output_cap = {input_cap + output_cap} "
+            f"超过 max_model_len={workload['max_model_len']}")
+    # 分段速率（平稳 → 洪峰 → 回落）与单一 rate_scale 二选一。段首尾相接铺满整个会话，
+    # 所以总时长必须等于 warmup + measurement，否则有一段到达会落在会话之外或留出空白。
+    segments = workload.get("servegen_rate_segments")
+    if segments is not None:
+        if "servegen_rate_scale" in workload:
+            raise OrchestratorError("servegen_rate_segments 与 servegen_rate_scale 只能给一个")
+        if (not isinstance(segments, list) or not segments
+                or any(not isinstance(seg, list) or len(seg) != 2
+                       or any(not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0 for v in seg)
+                       for seg in segments)):
+            raise OrchestratorError("servegen_rate_segments 必须是非空的 [时长 s, rate_scale] 正数对列表")
+        total = sum(float(seg[0]) for seg in segments)
+        expected = float(workload["warmup_duration_s"]) + float(workload["measurement_duration_s"])
+        if abs(total - expected) > 1e-6:
+            raise OrchestratorError(
+                f"servegen_rate_segments 总时长 {total} s 必须等于 warmup + measurement = {expected} s")
+    return {
+        "traffic_pattern": "servegen",
+        "servegen_dir": str(directory),
+        "servegen_sha256": digest,
+        "servegen_start_s": float(workload["servegen_start_s"]),
+        "servegen_rate_scale": (None if segments is not None else float(workload["servegen_rate_scale"])),
+        "servegen_rate_segments": (None if segments is None else [[float(d), float(s)] for d, s in segments]),
+        "servegen_input_cap": int(input_cap),
+        "servegen_output_cap": int(output_cap),
+        # 只用于引擎预热的形状；实际长度逐请求来自生成器。
+        "prompt_tokens": int(input_cap),
+        "output_tokens": 0,
+        "offered_rate_req_s": 0.0,
+        "warmup_duration_s": float(workload["warmup_duration_s"]),
+        "measurement_duration_s": float(workload["measurement_duration_s"]),
+    }
+
+
+def _rollout_config(workload: dict) -> dict:
+    """DAPO rollout 的 worker 配置：全部序列一次性提交，natural 阶段自然结束，replay 阶段按冻结长度重放。"""
+    from benchmark.rollout_workload import file_sha256
+
+    stage = workload["rollout_stage"]
+    if stage not in ("natural", "replay"):
+        raise OrchestratorError(f"rollout_stage 只能是 natural 或 replay，实际 {stage!r}")
+    files = {"rollout_file": "rollout_sha256"}
+    if stage == "replay":
+        files["rollout_lengths_file"] = "rollout_lengths_sha256"
+    resolved_files = {}
+    for key, sha_key in files.items():
+        path = _REPO_ROOT / workload[key]
+        if not path.is_file():
+            raise OrchestratorError(f"缺少 rollout 文件 {path}")
+        if file_sha256(path) != workload[sha_key]:
+            raise OrchestratorError(f"{path} 指纹不符：期望 {workload[sha_key]}")
+        resolved_files[key] = str(path)
+        resolved_files[sha_key] = workload[sha_key]
+    return {
+        "traffic_pattern": "rollout", "rollout_stage": stage, **resolved_files,
+        "prompt_tokens": 512, "output_tokens": 0, "offered_rate_req_s": 0.0,
+        # 到达全部在 t=0，测量窗只需覆盖这一刻；整段运行指标另从 timeline 取。
+        "warmup_duration_s": 0.0, "measurement_duration_s": 1.0,
+    }
+
+
 def _table2_worker_request(payload: dict):
     from tests.benchmarks.subprocess_quant import WorkerRequest
 
@@ -579,6 +662,9 @@ def _table2_worker_request(payload: dict):
         "slo_ttft_ms": float(workload["slo_ttft_ms"]),
         "slo_tpot_ms": float(workload["slo_tpot_ms"]),
         "engine_kwargs": engine_kwargs,
+        # 长会话的观察与收尾：进度快照间隔与会话时长上限（probe 用）；缺省时行为不变。
+        "progress_interval_s": float(workload.get("progress_interval_s", 60.0)),
+        "session_time_limit_s": workload.get("session_time_limit_s"),
     }
     if "trace_path" in workload:
         # trace 回放：到达表由 trace 窗口 × 拉伸系数决定，warmup 段即 trace 开头的缓存预热。
@@ -588,7 +674,7 @@ def _table2_worker_request(payload: dict):
         trace_path = _REPO_ROOT / workload["trace_path"]
         # trace 不入库：文件缺失或内容与冻结的 sha256 不符时中止，不在另一份数据上出表。
         if not trace_path.is_file():
-            raise OrchestratorError(f"缺少 trace 文件 {trace_path}；下载地址见 readme-full.json 的 trace_url")
+            raise OrchestratorError(f"缺少 trace 文件 {trace_path}；下载地址见当前配置的 trace_url")
         digest = hashlib.sha256(trace_path.read_bytes()).hexdigest()
         if digest != workload["trace_sha256"]:
             raise OrchestratorError(f"trace sha256 不符：期望 {workload['trace_sha256']}，实际 {digest}")
@@ -603,6 +689,25 @@ def _table2_worker_request(payload: dict):
             "offered_rate_req_s": 0.0,
             "warmup_duration_s": warmup_trace_s * stretch,
             "measurement_duration_s": (window_s - warmup_trace_s) * stretch,
+        })
+    elif workload.get("traffic_pattern") == "servegen":
+        config.update(_servegen_config(workload))
+    elif workload.get("traffic_pattern") == "rollout":
+        config.update(_rollout_config(workload))
+    elif workload.get("traffic_pattern") == "burst":
+        # 背景 ServeGen + 定时注入的 DAPO rollout 突发：warmup 段是突发前的背景，
+        # measurement 段从注入时刻起，含突发与之后的背景到达。
+        burst_at_s = float(workload["burst_at_s"])
+        after_s = float(workload["burst_background_after_s"])
+        if burst_at_s <= 0 or after_s <= 0:
+            raise OrchestratorError("burst_at_s 与 burst_background_after_s 必须为正")
+        if workload.get("rollout_stage") != "replay":
+            raise OrchestratorError("burst 负载的 rollout 必须是 replay 阶段（按冻结长度重放）")
+        config.update({
+            **_servegen_config({**workload, "warmup_duration_s": burst_at_s, "measurement_duration_s": after_s}),
+            **_rollout_config(workload),
+            "traffic_pattern": "burst", "burst_at_s": burst_at_s,
+            "warmup_duration_s": burst_at_s, "measurement_duration_s": after_s,
         })
     elif workload.get("traffic_pattern") == "unique":
         # 自然压力：互不共享前缀的固定长度请求，泊松到达；压力只来自钉小的 KV 块数。
@@ -692,6 +797,118 @@ _PRESSURE_DELTAS = (
 )
 
 
+def _percentile(values: list[float], q: float) -> float | None:
+    """线性插值分位数（与 numpy 默认一致）；空列表返回 None。"""
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * q
+    low = math.floor(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _cohort_request_stats(cohort: list[dict]) -> list[dict]:
+    """逐请求明细：跨臂比较受影响请求时按同一 request_id 对齐，不各自挑被抢占的请求。
+
+    `max_itl_s` 是相邻两次 token 交付的最大间隔，包含调度与批内干扰，不等于纯抢占损失。
+    抢占次数覆盖请求整个生命周期（含 drain 段），不是 measurement 窗口增量。
+    """
+    stats = []
+    for record in cohort:
+        offsets = record.get("token_delivery_offsets_s") or []
+        completed, arrival = record.get("completed_at_s"), record.get("planned_arrival_s")
+        stats.append({
+            "request_id": record.get("request_id"),
+            "num_preemptions": record.get("num_preemptions"),
+            "e2e_s": None if completed is None or arrival is None else completed - arrival,
+            "max_itl_s": max((b - a for a, b in zip(offsets, offsets[1:])), default=None),
+            "num_output_tokens": record.get("num_output_tokens"),
+            "finish_reason": record.get("finish_reason"),
+        })
+    return stats
+
+
+def _whole_run_metrics(rows: list[dict], cohort: list[dict]) -> dict:
+    """整段运行（含 drain）的累计量：批处理负载的测量窗接近 0，窗口增量没有意义。"""
+    last = rows[-1] if rows else {}
+    completed = [r["completed_at_s"] for r in cohort if r.get("completed_at_s") is not None]
+    makespan = max(completed) if completed else None
+    output_tokens = sum(int(r.get("num_output_tokens") or 0) for r in cohort)
+    return {
+        "run_makespan_s": makespan,
+        "run_output_tokens": output_tokens,
+        "run_output_throughput_tok_s": (output_tokens / makespan) if makespan else None,
+        "run_kv_utilization_peak": max((row["kv_utilization_max"] for row in rows
+                                        if row.get("kv_utilization_max") is not None), default=None),
+        "run_running_requests_peak": max((row["running_requests_max"] for row in rows
+                                          if row.get("running_requests_max") is not None), default=None),
+        **{f"run_{name}": last.get(f"{name}_cumulative") for name in _PRESSURE_DELTAS},
+    }
+
+
+def _burst_metrics(cell: dict) -> dict:
+    """突发负载：突发批完成时间、突发期背景请求的时延、未恢复请求的停顿与抢占增量。
+
+    运行到全部完成为止，所以抢占后的恢复成本计入 makespan。停顿把「最后一次交付到收尾」
+    也算进去：只统计两次交付之间的间隔会漏掉一直没恢复的请求（幸存者偏差）。
+    """
+    trace_stats = cell.get("trace_stats") or {}
+    burst_ids = set(trace_stats.get("burst_request_ids") or ())
+    if not burst_ids:
+        return {}
+    burst_at = float(trace_stats["burst_at_s"])
+    end_s = cell.get("wall_s")
+    records = cell.get("records", ())
+    burst = [r for r in records if r.get("request_id") in burst_ids]
+    background = [r for r in records if r.get("request_id") not in burst_ids
+                  and (r.get("planned_arrival_s") or 0.0) >= burst_at]
+
+    def stall(record: dict) -> float | None:
+        offsets = record.get("token_delivery_offsets_s") or []
+        points = [record.get("planned_arrival_s") or 0.0, *offsets]
+        if record.get("completed_at_s") is None and end_s is not None:
+            points.append(end_s)  # 截尾：到收尾都没再交付的请求按未恢复计入
+        return max((b - a for a, b in zip(points, points[1:])), default=None)
+
+    def latency(record: dict, key: str) -> float | None:
+        value, arrival = record.get(key), record.get("planned_arrival_s")
+        return None if value is None or arrival is None else value - arrival
+
+    completed = [r["completed_at_s"] for r in burst if r.get("completed_at_s") is not None]
+    unfinished = len(burst) - len(completed)
+    stalls = [v for v in map(stall, burst) if v is not None]
+    rows = list(cell.get("timeline", ()))
+    before = [row for row in rows if row.get("phase") == "warmup"]
+    last = rows[-1] if rows else {}
+    prompt_tokens = cell["request_prompt_tokens"]  # 按 request_id 下标对齐
+    burst_tokens = sum(prompt_tokens[r["request_id"]] + int(r.get("num_output_tokens") or 0) for r in burst)
+    capacity = cell.get("kv_tokens_capacity")
+    return {
+        "burst_requests": len(burst),
+        "burst_unfinished": unfinished,
+        "burst_complete": unfinished == 0 and bool(burst),
+        "burst_makespan_s": (max(completed) - burst_at) if completed else None,
+        "burst_output_tokens": sum(int(r.get("num_output_tokens") or 0) for r in burst),
+        "burst_demand_ratio": (burst_tokens / capacity) if capacity else None,
+        "burst_stall_p50_s": _percentile(stalls, 0.5),
+        "burst_stall_p99_s": _percentile(stalls, 0.99),
+        "burst_stall_max_s": max(stalls, default=None),
+        "burst_preempted_requests": sum(1 for r in burst if (r.get("num_preemptions") or 0) > 0),
+        "background_requests": len(background),
+        "background_unfinished": sum(r.get("completed_at_s") is None for r in background),
+        "background_ttft_p99_s": _percentile([v for v in (latency(r, "first_token_at_s") for r in background)
+                                              if v is not None], 0.99),
+        "background_e2e_p99_s": _percentile([v for v in (latency(r, "completed_at_s") for r in background)
+                                             if v is not None], 0.99),
+        "background_stall_p99_s": _percentile([v for v in map(stall, background) if v is not None], 0.99),
+        # 增量以注入前（warmup 段末行）为起点，覆盖整个 drain，不像 measurement 窗口增量会漏掉尾段。
+        **{f"burst_{name}": (last.get(f"{name}_cumulative", 0)
+                             - (before[-1].get(f"{name}_cumulative", 0) if before else 0))
+           for name in _PRESSURE_DELTAS},
+    }
+
+
 def _pressure_observation(cell: dict, workload: dict) -> dict:
     """Table 3 主表一格：服务指标 + measurement 段的抢占诊断增量。
 
@@ -699,7 +916,37 @@ def _pressure_observation(cell: dict, workload: dict) -> dict:
     """
     rows = list(cell.get("timeline", ()))
     cohort = [record for record in cell.get("records", ()) if record.get("phase") == "measurement"]
+    per_request = _cohort_request_stats(cohort)
+    counted = [row["num_preemptions"] for row in per_request if row["num_preemptions"] is not None]
+    # 选工作点用：测量段首末四分之一的平均等待数与系统内请求数（等待 + 运行）。只看等待队列
+    # 不够：请求可能大量积在 running 里而等待队列不涨。
+    measurement = [row for row in rows if row.get("phase") == "measurement"
+                   and row.get("waiting_requests_mean") is not None
+                   and row.get("running_requests_mean") is not None]
+    waiting = [row["waiting_requests_mean"] for row in measurement]
+    in_system = [row["waiting_requests_mean"] + row["running_requests_mean"] for row in measurement]
+    quarter = max(1, len(measurement) // 4)
+    duration = cell.get("measurement_duration_s")
     return {
+        **_whole_run_metrics(rows, cohort),
+        **_burst_metrics(cell),
+        "waiting_first_quarter_mean": (sum(waiting[:quarter]) / quarter) if waiting else None,
+        "waiting_last_quarter_mean": (sum(waiting[-quarter:]) / quarter) if waiting else None,
+        "in_system_first_quarter_mean": (sum(in_system[:quarter]) / quarter) if in_system else None,
+        "in_system_last_quarter_mean": (sum(in_system[-quarter:]) / quarter) if in_system else None,
+        # 实际到达率：ServeGen 负载没有预设速率，与完成率对比判断服务是否跟得上。
+        "arrival_rate_req_s": (len(cohort) / duration) if duration else None,
+        "running_requests_peak": max(
+            (row["running_requests_max"] for row in rows
+             if row.get("phase") == "measurement" and row.get("running_requests_max") is not None),
+            default=None),
+        "e2e_p99_s": _percentile([row["e2e_s"] for row in per_request if row["e2e_s"] is not None], 0.99),
+        "max_itl_p99_s": _percentile(
+            [row["max_itl_s"] for row in per_request if row["max_itl_s"] is not None], 0.99),
+        # 旧 worker 没有逐请求抢占计数时为 None，不能当 0 读。
+        "cohort_preempted_requests": (sum(n > 0 for n in counted)
+                                      if len(counted) == len(per_request) else None),
+        "cohort_request_stats": per_request,
         "output_throughput_tok_s": cell["output_throughput_tok_s"],
         "completed_rate_req_s": cell["completed_rate_req_s"],
         "e2e_p50_s": cell["e2e_p50_s"], "e2e_p95_s": cell["e2e_p95_s"],
@@ -719,7 +966,11 @@ def _pressure_observation(cell: dict, workload: dict) -> dict:
         **{name: _window_delta(rows, f"{name}_cumulative") for name in _PRESSURE_DELTAS},
         "hybrid_state_allocation": cell.get("hybrid_state_allocation", {}),
         "measurement_duration_s": cell.get("measurement_duration_s"),
-        "offered_rate_req_s": float(workload["offered_rate_req_s"]),
+        # ServeGen 负载没有固定到达率，负载强度由 servegen_rate_scale 表达。
+        "offered_rate_req_s": (float(workload["offered_rate_req_s"])
+                               if "offered_rate_req_s" in workload else None),
+        "servegen_rate_scale": workload.get("servegen_rate_scale"),
+        "trace_stats": cell.get("trace_stats"),
     }
 
 
@@ -928,11 +1179,14 @@ def _validate_table3_harness_group(group: GroupRequest, harness_cells: dict[str,
             outputs.append((index, token_ids))
         if arm == "A":
             baseline_outputs = outputs
-        elif arm in "CD" and outputs != baseline_outputs:
+        elif arm == "C" and outputs != baseline_outputs:
             raise OrchestratorError(f"Table 3 g{group.group} arm {arm}: output mismatch")
-        # arm B (recompute) 不参与逐 token 相等性检查：重新 prefill 走 chunk kernel，
-        # 且另一条请求被抢占后本请求的 decode 批结构随之改变（split-K 按 batch 路由），
-        # 与 no_preempt 逐位等价从不是它的设计保证，因此只记录该差异，不否决该格。
+        # 只有 C（同步 swap）逐 token 否决：它在同一步边界换回，批结构与 A 相同，且与 D 走
+        # 同一套 gather / staging / scatter 与 GDN 字段拷贝，swap 数据的精确性由它承担。
+        # B（recompute）与 D（异步 swap）只记录差异：两者都改变另一条请求的 decode 批结构，
+        # 混批 decode 行走 FLA chunk、纯 decode 走 CUDA decode core，近平局 token 会翻。
+        # 2026-09-29 27B 诊断：不做 swap、只把请求 1 拿开 3 步即逐 token 复现 D 的输出。
+        # 代价是端到端不再覆盖「拷贝在途时计算流改写相关内存」的异步竞态。
 
         stats = cell.get("stats", {})
         if stats.get("swap_failures") or stats.get("swap_overflow_recompute"):
@@ -1114,6 +1368,11 @@ def run_table3_group(group: GroupRequest, *, batch_dir: Path | str, phase: str,
             )
         else:
             observation = _table3_observation(harness_cell, reference, validation)
+            if arm == "hybrid_swap":
+                # 主表行是异步 swap（D），其逐 token 结果受批结构影响；正确性门禁看同组 C。
+                observation["sync_swap_token_identical"] = (
+                    _output_fingerprints(harness_cells["C"]) == reference
+                )
             resolved = dict(resolved_by_recovery.get(recovery, {}))
             resolved["num_kvcache_blocks"] = harness_cell["kv_blocks"]
             cell = _table3_cell(

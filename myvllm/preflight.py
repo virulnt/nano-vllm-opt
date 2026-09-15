@@ -15,6 +15,7 @@ from myvllm.engine.kv.quant import (
     get_kv_quant_mode,
     normalize_kvcache_dtype,
 )
+from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
 from operators.recurrent.gdn.checkpoint_contracts import CHECKPOINT_DTYPES
 
@@ -221,6 +222,44 @@ def _resolve_operator_backend(config: "Config") -> None:
             resolved,
             config.quantization,
         )
+
+
+def _check_speculative(config: "Config", is_qwen35: bool) -> None:
+    """校验 MTP 投机配置，并把 MTP 注意力层计入 KV 布局（``hf_config.mtp_kv_layers``）。
+
+    MTP 层与主模型共用 block table，但有自己的一层 K/V；KV 字节数、swap 页几何都经
+    ``kv/layout.py`` 的 ``_kv_dims`` 读取这个层数，因此必须在 swap 几何推导之前写入。
+    """
+    config.hf_config.mtp_kv_layers = 0
+    if config.speculative_method is None:
+        if config.mtp_draft_vocab is not None:
+            raise ValueError("mtp_draft_vocab 只在 speculative_method='mtp' 时有效")
+        return
+    if config.speculative_method != "mtp":
+        raise ValueError(f"speculative_method 只支持 None 或 'mtp'，实际 {config.speculative_method!r}")
+    if type(config.num_speculative_tokens) is not int or config.num_speculative_tokens < 1:
+        raise ValueError("num_speculative_tokens 必须是 >= 1 的整数")
+    if not is_qwen35:
+        raise ValueError("speculative_method='mtp' 只支持 Qwen3.5 text-only")
+    if getattr(config.hf_config, "mtp_num_hidden_layers", 0) != 1:
+        raise ValueError(
+            f"speculative_method='mtp' 要求 mtp_num_hidden_layers=1，当前 {getattr(config.hf_config, 'mtp_num_hidden_layers', 0)}"
+        )
+    if config.mtp_model is None or not os.path.isfile(os.path.join(config.mtp_model, "mtp.safetensors")):
+        raise ValueError("speculative_method='mtp' 需要 mtp_model 指向含 mtp.safetensors 的目录")
+    if config.kvcache_dtype != "fp8_per_token_head":
+        raise ValueError(
+            f"speculative_method='mtp' 要求 kvcache_dtype='fp8_per_token_head'，当前 {config.kvcache_dtype!r}"
+        )
+    # 验证步把 decode 行当作 1+k 个 query 的变长批执行，GDN 走逐位置 CUDA kernel，没有 FLA 等价实现。
+    # enforce_eager=False 时只捕获纯验证批的 graph（见 engine/spec_graph.py）。
+    if config.gdn_decode_core_backend != "cuda":
+        raise ValueError(
+            f"speculative_method='mtp' 要求 gdn_decode_core_backend 解析为 'cuda'，当前 {config.gdn_decode_core_backend!r}"
+        )
+    if config.mtp_draft_vocab is not None:
+        load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size)
+    config.hf_config.mtp_kv_layers = 1
 
 
 def run_preflight(
@@ -552,6 +591,8 @@ def run_preflight(
         config.max_model_len,
         config.hf_config.max_position_embeddings,
     )
+
+    _check_speculative(config, is_qwen35)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
         # 放在 max_model_len 截断之后：index 行宽随它变。runtime_memory 构造 manager 后用同一个

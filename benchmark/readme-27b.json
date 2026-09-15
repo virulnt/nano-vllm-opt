@@ -149,8 +149,7 @@
         20260929
       ],
       "engine_overrides": {
-        "gpu_memory_utilization": 0.9,
-        "num_kvcache_blocks": "TBD_PRESSURE_COMMON_KV_BLOCKS"
+        "gpu_memory_utilization": 0.9
       },
       "engine_overrides_by_arm": {
         "hybrid_swap": {
@@ -161,24 +160,27 @@
         }
       },
       "scenarios": {
-        "pressure": {
-          "offered_rate_req_s": "TBD_PRESSURE_RATE"
-        }
+        "dapo_window": {}
       },
       "workload": {
-        "traffic_pattern": "unique",
-        "prompt_tokens": 16384,
-        "output_tokens": 4096,
-        "max_model_len": 27648,
-        "max_num_batched_tokens": "TBD_PRESSURE_BATCHED_TOKENS",
-        "max_num_seqs": 64,
-        "warmup_duration_s": 180.0,
-        "measurement_duration_s": 600.0,
-        "drain_timeout_s": 900.0,
+        "traffic_pattern": "rollout",
+        "rollout_stage": "replay",
+        "rollout_file": "data/dapo/rollout-16x16.json",
+        "rollout_sha256": "ff327e5ebb3bce5e7bd0d1569125fd235c7d4570ee5b32328bce498d0559c542",
+        "rollout_lengths_file": "data/dapo/rollout-16x16-lengths.json",
+        "rollout_lengths_sha256": "2a8ed90e208cc68940649cea2048a654ee0e278af817d5f123af6e4c8d1376ed",
+        "max_model_len": 16896,
+        "max_num_batched_tokens": 2048,
+        "max_num_seqs": 256,
+        "progress_interval_s": 10.0,
+        "session_time_limit_s": 2400.0,
+        "drain_timeout_s": 7200.0,
         "slo_ttft_ms": 2000.0,
         "slo_tpot_ms": 50.0,
         "timeline_bin_s": 1.0
-      }
+      },
+      "capacity_policy": "natural",
+      "require_preemption": true
     },
     "table3": {
       "arms": [
@@ -226,8 +228,8 @@
     "target_gpu": "RTX PRO 6000 96GB (sm_120)",
     "note": "27B 单种子精简协议；解码在 C=1/64 各做同负载三组成对重复（AB/BA/AB），服务各一条固定到达序列，容量各一次冷启动，PPL 使用完整 WikiText-2 test。仅支持本批次工作点结论；保留样本量提示；不混用 4B 历史数字。",
     "calibration_note": "TBD_RECORD_GPU_UUID_NATURAL_CAPACITIES_RATE_CHUNK_AND_STRETCH",
-    "capacity_contract": "各性能对照使用实际配置各臂 auto 容量最小值作为共同钉值；容量表本身使用 auto。",
-    "pressure_candidate_note": "16384 输入 / 4096 输出为固定长度候选，不是已验证压力点；只能在 pilot 后调整 workload 并冻结，不通过降低 util 或缩小 KV 制造压力。",
+    "capacity_contract": "各性能对照默认使用实际配置各臂 auto 容量最小值作为共同钉值；压力表（ServeGen B2）例外，用各臂自然容量（capacity_policy=natural），swap staging 等显存成本计入结果，回答同样资源预算下启用功能后的服务表现；容量表本身使用 auto。",
+    "pressure_candidate_note": "压力表当前没有有效口径，模板暂按 DAPO rollout 重放占位。2026-09-29 曾用「固定压力窗口」（从第一次抢占起交付 20 万有效输出 token）跑过一次三臂（256 序列、自然容量、16384 截尾重放）：三臂窗口耗时 137.0 / 138.3 / 138.1 s、吞吐无差别，原因是窗口内没有请求结束、KV 一直是满的，重算欠下的重新 prefill 与换出的恢复成本都落在窗口之外，该口径测不出恢复成本；配套的「每请求最大输出间隔」也只统计停顿后又交付过的请求，没恢复的请求被漏掉，三臂结论相反。该口径与实现已撤销，那次数字不作为 swap / 水位收益的证据。27B 恢复后按突发口径重新设计（ServeGen 背景 + 定时注入的 rollout，运行到全部完成），见 4B 本地实验。",
     "checkpoint_budget_bytes": 4294967296,
     "checkpoint_budget_note": "INT8 快照按当前 27B geometry 为 40.875 MiB，4 GiB 上限对应 100 槽；以目标引擎实际分配复核，不按捕获率挑槽位。",
     "ppl_note": "完整 WikiText-2 test，max_corpus_tokens=null；两臂用 arm_set=production（与表 A TPOT 相同的生产融合栈：BF16 臂开 GDN frontend，FP8 臂融合全开），显式 enforce_eager=true 的 teacher-forced cache-aware 评估。旧 4B 批次的 PPL 为无融合 QUANT_ARMS 且实际 enforce_eager=false，两者协议不同，不能并列。PPL 经 forward_logits_chunked 分块前向、不经 decode 步，因此不能代表 decode 融合 kernel 的数值；不覆盖 INT8 前缀快照质量。",
@@ -242,6 +244,7 @@
       "w8a8_fp8_gemm_backend": "cutlass",
       "w8a8_fp8_producer_backend": "cuda"
     },
-    "pressure_headline": "压力表 headline 为「换出 + 水位 vs 重算」（hybrid_swap_watermark 相对 recompute 的完成时延 p95 成对降幅）；单 seed，仅代表该固定负载下的一次观测。"
+    "pressure_headline": "表 3 待按突发口径重新设计，当前不出数字。",
+    "servegen_b2_result": "ServeGen deepseek-r1 在线推理负载（73 client，20:00 起 20 分钟，S=128，自然容量）基线 pilot：0.71 req/s 可持续，KV 峰值 7.2%、零抢占；S×平均驻留长度远小于 KV 容量，加速率只会排队不会抢占。该负载在本卡上不形成显存压力，作为负结果记录，不再做三臂对照。"
   }
 }

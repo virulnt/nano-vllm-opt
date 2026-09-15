@@ -22,7 +22,7 @@ from myvllm.layers.linear import (
 from myvllm.layers.quant import fp8_quant_per_token, quant_per_token
 from myvllm.layers.rotary_embedding import get_rope
 from myvllm.quant.scheme import ExecutionPlan
-from myvllm.utils.context import get_context
+from myvllm.utils.context import get_context, use_context
 
 
 def _fla_gated_delta_rule(decode: bool, *args, **kwargs):
@@ -578,8 +578,54 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.in_proj_ba.forward_quantized(x_q, x_scale),
         )
 
+    def _verify_forward(self, qkvz: torch.Tensor, ba: torch.Tensor, verify) -> torch.Tensor:
+        """MTP 验证步：批首验证行逐位置推进并写 k+1 个状态槽，批尾 prefill 行走原路径。"""
+        from operators.recurrent.gdn.cuda import (
+            causal_conv_update_packed_multi,
+            gdn_decode_core_gated_norm_multi_packed,
+        )
+
+        if self.decode_core_backend != "cuda":
+            raise RuntimeError("MTP 验证步要求 gdn_decode_core_backend='cuda'")
+        if self.conv_state_cache.numel() == 0 or self.recurrent_state_cache.numel() == 0:
+            raise RuntimeError("MTP 验证步需要已绑定 conv/recurrent state")
+        rows = verify.num_rows
+        projected_qkv, z = self._split_qkvz(qkvz[:rows])
+        mixed_qkv = causal_conv_update_packed_multi(
+            projected_qkv,
+            self.conv_state_cache,
+            self.conv1d.weight.squeeze(1),
+            verify.state_slots,
+            verify.out_slots,
+            verify.verify_cu,
+        )
+        gated_output = gdn_decode_core_gated_norm_multi_packed(
+            mixed_qkv,
+            ba[:rows],
+            z,
+            self.A_log,
+            self.dt_bias,
+            self.recurrent_state_cache,
+            verify.state_slots,
+            verify.out_slots,
+            verify.verify_cu,
+            self.norm.weight,
+            state_scale=self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None,
+            num_key_heads=self.num_key_heads,
+            head_dim=self.key_head_dim,
+            norm_eps=self.norm.eps,
+        )
+        verified = self._project_gated_output(gated_output)
+        if verify.rest is None:
+            return verified
+        with use_context(verify.rest):
+            rest = self._forward_projected(qkvz[rows:], ba[rows:])
+        return torch.cat((verified, rest))
+
     def _forward_projected(self, qkvz: torch.Tensor, ba: torch.Tensor) -> torch.Tensor:
         context = get_context()
+        if context.gdn_verify is not None:
+            return self._verify_forward(qkvz, ba, context.gdn_verify)
         if context.cu_seqlens_q is None:
             raise RuntimeError("Qwen3.5 GDN 需要 packed cu_seqlens_q")
 

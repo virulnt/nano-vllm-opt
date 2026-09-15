@@ -1,7 +1,7 @@
 """README 全量 benchmark 的两步入口。
 
 ```bash
-# 跑全部 README 表；默认使用 benchmark/readme-full.json。
+# 跑全部 README 表；默认使用 benchmark/readme-4b.json。
 uv run python -m benchmark.experiments pilot --out data/readme-run
 
 # 纯 CPU 汇总为可复制到 README 的 Markdown。
@@ -28,7 +28,7 @@ from benchmark import orchestrator as rforch  # noqa: E402
 from benchmark import summary as rfsummary  # noqa: E402
 
 
-FULL_CONFIG = _REPO_ROOT / "benchmark" / "readme-full.json"
+FULL_CONFIG = _REPO_ROOT / "benchmark" / "readme-4b.json"
 
 
 def completed_cell(out: Path, request, fingerprint: str) -> bool:

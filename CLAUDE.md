@@ -10,8 +10,8 @@ README 一致：
 - **混合前缀缓存**：KV 前缀块 + GPU/CPU 两级 GDN 状态快照（淘汰默认 LRU，ARC 显式可选）；
 - **请求抢占与恢复**：KV 与 GDN 状态作为同一快照异步换出 / 换回（`hybrid_swap`）。
 
-文档中的「状态快照」对应代码里的 checkpoint。Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐
-是保留能力，仍受同一套不变式与测试约束，但不是 README 主线。
+文档中的「状态快照」对应代码里的 checkpoint。Qwen3 / Llama、INT8 W8A8、INT8 KV、KV 驱逐、
+MTP 投机解码（`speculative_method='mtp'`）是保留能力，仍受同一套不变式与测试约束，但不是 README 主线。
 
 冲突时按此顺序裁决：用户当前任务 → 当前代码、测试与 `Config` → README「性能」与
 `docs/benchmark-details.md`（来自冻结批次）→ 本地 `benchmark/results/optimization-report.md`
@@ -39,6 +39,18 @@ README 一致：
   （offload/swap 入口断言），
   restore 的消费者经 compute-stream event dependency 保证可见性；capture 交给 FLA 的
   `cu_seqlens_q` 必须由 graph manager 持有至 graph 销毁，不能随 `reset_context()` 释放。
+- MTP 投机解码（`speculative_method='mtp'`，仅 Qwen3.5 text-only）：`mtp_model` 指向
+  `python -m myvllm.quant.mtp_artifact` 从 BF16 base 抽出的 `mtp.*`（自量化产物不含它），要求
+  `kvcache_dtype='fp8_per_token_head'` 与 `gdn_decode_core_backend='cuda'`，不满足即报错。
+  每条序列持有 1+k 个 GDN 槽（`HybridStatePool`）：验证步用逐位置 kernel 把第 t 个 token 之后的
+  状态写进第 t 个槽（FP32 与 INT8 活动态都支持，INT8 时每个位置各自量化并写 scale，下一个 token
+  从量化后再反量化的值起步），接受 n 个后只改槽索引、不拷贝。逐位置 kernel 与逐 token 单次调用
+  逐位一致；但验证行走 paged prefill，整条贪心输出与非投机只保证到近似平局（分叉点 top-2
+  logit 差很小），不保证逐 token 相同。`enforce_eager=False` 只捕获纯验证批的 CUDA graph
+  （`engine/spec_graph.py`）。draft 出的 token 在提交前不进前缀哈希、不发布检查点。
+  验证支持温度与 top-p / top-k / min-p / presence penalty（penalty 历史按位置只计入 `drafts[:i]`）；
+  可选 `mtp_draft_vocab`（`python -m myvllm.quant.mtp_draft_vocab` 产出）让 draft 只在高频词子集上
+  算 lm_head，验证仍用整词表，只影响接受率。
 - 不允许 silent fallback：目标 kernel、量化格式或执行路径不可用时必须显式报错，
   或由 `Config` 字段明确选择。
 
@@ -51,11 +63,11 @@ README 一致：
 | --- | --- |
 | `main.py` | Qwen3.5-4B 单卡 CLI 入口 |
 | `myvllm/config.py`、`myvllm/preflight.py` | `Config` 字段与执行路径校验 |
-| `myvllm/engine/` | 调度、单卡 worker、runtime_memory / runtime_client、`kv/`（block manager、backend/layout/quant、前缀缓存（LRU 默认 / ARC 可选）、驱逐）、`hybrid/`（state / prefix / offload / swap / transfer） |
-| `myvllm/layers/`、`myvllm/models/` | 模型组件与 Qwen3 / Qwen3.5 / Llama 定义 |
-| `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle |
+| `myvllm/engine/` | 调度、单卡 worker、runtime_memory / runtime_client、MTP 投机（`speculative.py`、`spec_graph.py`）、`kv/`（block manager、backend/layout/quant、前缀缓存（LRU 默认 / ARC 可选）、驱逐）、`hybrid/`（state / prefix / offload / swap / transfer） |
+| `myvllm/layers/`、`myvllm/models/` | 模型组件与 Qwen3 / Qwen3.5 / Llama 定义，Qwen3.5 MTP draft 层（`qwen3_5_mtp.py`） |
+| `myvllm/quant/` | compressed-tensors 加载、dispatch、RTN / SmoothQuant oracle，MTP 权重抽取（`mtp_artifact.py`） |
 | `operators/` | 算子族 `attention`（含 `preprocess` 融合与 `decode_tuning`）、`kv`、`kv_scoring`（可选驱逐分数，默认不启用）、`quant`、`gemm/{int8,fp8}`、`recurrent/gdn`；每族含 cuda / cutlass / triton / pytorch oracle，只放数学语义、layout 契约与 kernel；`common/` 放 CUDA extension JIT 加载器、共用归约 / activation 量化头与 Triton 数值原语（`triton_ops.py`）；backend 选择、运行时状态与生命周期在 `myvllm/` |
-| `benchmark/` | README 表的两步入口 `experiments.py`、完整配置 `readme-full.json`，以及编排与汇总模块 |
+| `benchmark/` | README 表的两步入口 `experiments.py`、4B 完整配置 `readme-4b.json`、9B 待标定模板 `readme-9b.json`，以及编排与汇总模块 |
 | `docs/` | 架构图（`*.excalidraw`）与 README 实测明细（`benchmark-details.md`） |
 | `openwiki/` | 生成的只读资料 |
 | `third_party/cutlass` | git submodule |
