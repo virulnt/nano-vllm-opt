@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="2130" viewBox="0 0 1640 2130">
 <title>12-swap-state-machine</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 12  ·  主线 3 · 抢占恢复</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 12  ·  主线 3 · 抢占恢复 · 9B / RTX 5090</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">KV + GDN 状态换出换回状态机</text>
 <text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">KV 与 GDN state 绑在同一 token 边界整体换出    /    hybrid_swap 恢复精确快照，recompute 重跑整段前缀</text>
 <polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
@@ -84,7 +84,7 @@
 <text x="1390.00" y="957.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">预留 miss 页 + reserve_slot</text>
 <text x="1200.00" y="989.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">complete_restore 后才归还 lease</text>
 <rect x="48.00" y="1020.00" width="1544.00" height="280.00" rx="10" fill="#fcf3e6" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="1051.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">C  /  host 页池 · 一块 pinned uint8 arena，KV 与 GDN 共用同一种页</text>
+<text x="66.00" y="1051.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">C  /  host 页池 · 一块 pinned uint8 arena，KV 与 INT8 GDN 共用同一种页</text>
 <rect x="80.00" y="1070.00" width="220.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="190.00" y="1100.64" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">index_host</text>
 <text x="190.00" y="1116.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[max_checkpoints,</text>
@@ -121,7 +121,7 @@
 <text x="1261.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">free pages · 其它快照</text>
 <text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">每页 = chunk_blocks ×（KV payload + scale）/ block；chunk_blocks = min(hybrid_swap_chunk_bytes ÷ block_bytes, max_blocks)。</text>
 <text x="80.00" y="1234.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">一个快照 = 1 个 lease + KV 页 + ⌈gdn_bytes / page_bytes⌉ 个 GDN 页；预算至少要放得下一份满长度快照，否则启动时报错。</text>
-<text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB，hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=None（按页数推导，保证 lease 不先于页耗尽），</text>
+<text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB（9B 实测显式 8 GiB），hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=None（按页数推导，保证 lease 不先于页耗尽），</text>
 <text x="80.00" y="1278.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">hybrid_swap_overflow=recompute，preemption_watermark=True；scale 页偏移按 FP32 对齐校验。</text>
 <rect x="48.00" y="1330.00" width="1544.00" height="220.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="1361.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">D  /  copy stream 数据路径 · 一个完成 event 同时覆盖 KV 与 GDN</text>

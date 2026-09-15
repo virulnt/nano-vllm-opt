@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1800" height="1866" viewBox="0 0 1800 1866">
 <title>02-engine-step</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 02  ·  背景</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 02  ·  背景 · 9B / RTX 5090</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">一步是怎么跑的：从变长请求到一次前向</text>
 <text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">连续批处理  /  decode 优先，只有本步首个 prefill 可按预算分块  /  packed metadata  /  一次前向内按 group 选 kernel  /  engine step 的固定顺序</text>
 <polyline points="48.00,143.00 1752.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
@@ -106,7 +106,7 @@
 <text x="1180.00" y="611.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="start">decode kernel，context_lens=[21]</text>
 <text x="960.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="start">run1  A</text>
 <text x="1060.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">cached, q_i=3</text>
-<text x="1180.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="start">paged_prefill_quantized（读 FP8 页）</text>
+<text x="1180.00" y="637.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="start">flash-attn prefill（FP8 页先反量化；auto 条件满足时）</text>
 <text x="960.00" y="663.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">run2  B</text>
 <text x="1060.00" y="663.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">fresh</text>
 <text x="1180.00" y="663.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="start">varlen flash，读本轮原精度 K/V</text>
@@ -123,7 +123,7 @@
 <polyline points="124.00,850.00 124.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <polyline points="142.00,850.00 142.00,930.00" fill="none" stroke="#4566a9" stroke-width="0.55" stroke-linejoin="round"/>
 <text x="115.00" y="952.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="middle">Embedding</text>
-<text x="115.00" y="970.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[6, 2560]</text>
+<text x="115.00" y="970.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[6, 4096]</text>
 <rect x="210.00" y="840.00" width="300.00" height="100.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="360.00" y="885.69" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="18" fill="#8062aa" text-anchor="middle">32 层 hybrid decoder</text>
 <text x="360.00" y="909.23" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">24 × GDN + 8 × Gated GQA</text>
@@ -169,7 +169,7 @@
 <text x="1290.00" y="1030.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">FINISHED（EOS / max_tokens）：立刻 deallocate KV，释放快照 pin</text>
 <text x="1290.00" y="1048.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">与未发布的预留（已发布的留作复用），worker 释放 active slot。</text>
 <text x="70.00" y="1086.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">为什么混批不用 CUDA graph</text>
-<text x="70.00" y="1111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">prefill / 混批的 T、cu_seqlens、group 划分每步都变 → eager。纯 decode 写入 persistent metadata 缓冲后 replay；hybrid 模型的 graph bucket = 1..32 全部 + 48, 64, …, max_num_seqs，</text>
+<text x="70.00" y="1111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">prefill / 混批的 T、cu_seqlens、group 划分每步都变 → eager（MTP 纯验证批另有 graph）。纯 decode 写入 persistent metadata 缓冲后 replay；hybrid 模型的 graph bucket = 1..32 全部 + 48, 64, …, max_num_seqs，</text>
 <text x="70.00" y="1135.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">只接受 exact B，不做 padding：GDN state 按 slot 原地更新，padding 行会写坏别人的 state；B 不在 bucket 里就走 eager。纯 attention 模型才向上补到最近的 bucket。</text>
 <rect x="48.00" y="1190.00" width="1704.00" height="540.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="1221.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">D  /  一个 engine step  ·  Scheduler.schedule → worker.execute → Scheduler.postprocess 的固定顺序</text>

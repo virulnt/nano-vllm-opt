@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1190" viewBox="0 0 1640 1190">
 <title>03-decode-flow</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 03  ·  主线 1 · 量化与解码</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 03  ·  主线 1 · 量化与解码 · 9B / RTX 5090</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">解码流程：一个 decode step 里 token 走过的算子链</text>
 <text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">纯 decode B 条 · CUDA graph replay · FP8 W8A8（compressed-tensors）+ FP8 KV · 默认 GDN decode core=cuda、producer 融合开启</text>
 <polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
@@ -40,7 +40,7 @@
 <text x="1482.00" y="259.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">append token / finish</text>
 <polyline points="1360.00,246.00 1383.00,246.00" fill="none" stroke="#4566a9" stroke-width="1.4" stroke-linejoin="round"/>
 <polyline points="1374.00,250.00 1383.00,246.00 1374.00,242.00" fill="none" stroke="#4566a9" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="72.00" y="313.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">B 不在 graph bucket 里、或本步混有 prefill → eager。不做 padding：GDN state 按 slot 原地更新，padding 行会写坏别人的 state。</text>
+<text x="72.00" y="313.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">非投机：B 不在 graph bucket 里、或本步混有 prefill → eager。不做 padding：GDN state 按 slot 原地更新，padding 行会写坏别人的 state。</text>
 <text x="72.00" y="335.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">graph capture 之外才能发起异步传输（offload / swap 入口断言）；capture 用到的 cu_seqlens_q 由 graph manager 持有到 graph 销毁。</text>
 <rect x="48.00" y="400.00" width="1544.00" height="640.00" rx="10" fill="#fcf3e6" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="431.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">B  /  一层 decoder 的 decode 路径 · 橙框 = producer 融合（上游算子 + per-token FP8 量化合成一个 kernel）</text>
@@ -49,7 +49,7 @@
 <text x="678.00" y="485.07" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">[R, C, w] · BF16</text>
 <rect x="800.00" y="450.00" width="256.00" height="44.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.2"/>
 <text x="928.00" y="467.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">recurrent state pool</text>
-<text x="928.00" y="485.07" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">[R, H_v, D_k, D_v] · FP32</text>
+<text x="928.00" y="485.07" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">[R, H_v, D_k, D_v] · INT8 + FP32 scales</text>
 <text x="72.00" y="563.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">GDN 层 ×24</text>
 <text x="72.00" y="582.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">linear attention</text>
 <rect x="360.00" y="530.00" width="196.00" height="70.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
@@ -151,7 +151,7 @@
 <text x="1040.00" y="782.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="start">GDN 或 GQA 的输出 + residual → MLP</text>
 <text x="72.00" y="963.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">①③④⑤ 由上游算子直接产出 FP8 A8 + per-token scale：省掉单独的量化 kernel 和一次 BF16 激活的写回再读。②（GDN gated norm + quant）只在 prefill 生效。</text>
 <text x="72.00" y="987.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">decode 时 GatedNorm 已在 core epilogue 里按 head 完成；per-token 量化要跨全部 value head 取 amax，而一个 CTA 只负责一个 head，所以保留独立 kernel。</text>
-<text x="72.00" y="1011.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">FP8 GEMM 默认 cutlass；lm_head 不量化。细节：GDN 层见图 04，解码 kernel 见图 05，注意力与 FP8 KV 见图 06，融合点见图 07；实测结果见图 13。</text>
+<text x="72.00" y="1011.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">9B / RTX 5090：FP8 GEMM 默认 cutlass；lm_head 不量化。细节：GDN 层见图 04，解码 kernel 见图 05，注意力与 FP8 KV 见图 06，融合点见图 07；实测结果见图 13。</text>
 <polyline points="48.00,1054.00 1592.00,1054.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="1075.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="67.00" y="1084.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 控制</text>

@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="1522" viewBox="0 0 1640 1522">
 <title>11-preemption-flow</title>
 <rect width="100%" height="100%" fill="white"/>
-<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 11  ·  主线 3 · 抢占恢复</text>
-<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">抢占恢复流程：KV 与 GDN 状态一起换出、换回</text>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 11  ·  主线 3 · 抢占恢复 · 9B / RTX 5090</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">抢占恢复流程（9B / 5090 · 自然 KV）：KV 与 GDN 状态一起换出、换回</text>
 <text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">hybrid_swap · 同一 token 边界的整体快照 · 独立 copy stream + CUDA event · 高低水位减少反复抢占</text>
 <polyline points="48.00,143.00 1592.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="170.00" width="1544.00" height="830.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
@@ -74,7 +74,7 @@
 <text x="1030.00" y="791.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">够</text>
 <rect x="1140.00" y="768.00" width="430.00" height="64.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <text x="1355.00" y="796.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">SWAPPING_OUT：D2H 入 copy stream</text>
-<text x="1355.00" y="813.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV 块 + GDN slot 保留到 D2H 完成；lease + host 页</text>
+<text x="1355.00" y="813.44" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">KV 块 + INT8 GDN slot 保留到 D2H 完成；lease + host 页</text>
 <polyline points="860.00,847.00 860.00,880.00" fill="none" stroke="#b65869" stroke-width="1.4" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="856.00,871.00 860.00,880.00 864.00,871.00" fill="none" stroke="#b65869" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="870.00" y="863.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#b65869" text-anchor="start">不够（默认 overflow=recompute）</text>

@@ -34,8 +34,10 @@ PROMPTS = (
     ("1, 2, 3, 4, 5, 6,", "7"),
     ("中国的首都是", "北京"),
 )
-# 冒烟用 Table A TPOT 的生产融合栈，与正式批次的 BF16 / FP8 路径一致（含 CUDA Graph）。
-PATH_ARMS = {"bf16": "bf16_fp16kv", "fp8": "w8a8_fp8kv"}
+# 冒烟用 Table A TPOT 的生产融合栈，与正式批次的 BF16 / FP8 路径一致（含 CUDA Graph）；
+# fp8_baseline 是表 1 的基线臂（FLA decode core、无 producer 融合），正式批次前单独验一次。
+PATH_ARMS = {"bf16": ("tableA_tpot", "bf16_fp16kv"), "fp8": ("tableA_tpot", "w8a8_fp8kv"),
+             "fp8_baseline": ("table1", "baseline")}
 
 
 def build_extensions() -> dict:
@@ -55,7 +57,8 @@ def generate(path: str, config_path: Path, max_tokens: int) -> dict:
     from myvllm import LLM, SamplingParams
 
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    model, kwargs = arm_engine_kwargs("tableA_tpot", PATH_ARMS[path], models=config["models"],
+    table, arm = PATH_ARMS[path]
+    model, kwargs = arm_engine_kwargs(table, arm, models=config["models"],
                                       overrides={"gpu_memory_utilization": 0.9, "max_num_seqs": 8,
                                                  "max_model_len": 2048,
                                                  "max_num_batched_tokens": 2048})
@@ -81,7 +84,7 @@ def generate(path: str, config_path: Path, max_tokens: int) -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="benchmark/readme-27b.json")
-    parser.add_argument("--stage", choices=("jit", "bf16", "fp8"), required=True,
+    parser.add_argument("--stage", choices=("jit", *PATH_ARMS), required=True,
                         help="每个 stage 单独进程运行，避免上一台引擎的显存残留影响下一台")
     parser.add_argument("--max-tokens", type=int, default=24)
     parser.add_argument("--out", required=True)

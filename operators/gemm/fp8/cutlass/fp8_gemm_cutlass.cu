@@ -223,27 +223,77 @@ const char *select_tile_sm120(int m, int n, int k) {
     return select_tile_sm89(m, n, k);
 }
 
-// 5090 上只为已测过的 Qwen3.5-9B 投影重定分档；其他 shape 与 RTX PRO 6000
-// 继续沿用现有 sm_120 分档。依据：5090 冷 L2 (256 MiB flush) 的 tile 交错复测。
-const char *select_tile_rtx5090(int m, int n, int k) {
-    if (k == 4096 && n == 8192) {
-        if (m > 64 && m <= 96) return "m32";
-        if (m > 96 && m <= 128) return "wide";
-        if (m > 256 && m <= 384) return "wide";
+// 5090 上只为已测过的 Qwen3.5-9B 投影（K=4096 / 12288）重定分档；其他 shape 与 RTX PRO 6000
+// 继续沿用现有 sm_120 分档。依据：5090 冷 L2 (256 MiB flush) 的 tile 交错复测
+// （scripts/sm120_gemm_bench.py tiles --shapes 9b，M=1–4096 两轮）。
+//
+// M>128 时耗时随 CTA 数呈 wave 台阶：这些 tile 的 smem 都超过 sm_120 每 SM 容量的一半，每 SM
+// 只驻留 1 个 CTA，CTA 数刚越过 SM 数整数倍就多出一个近乎空转的尾 wave（例如 N=4096、M=704
+// 时 128x128 是 192 CTA，需要 2 个 wave）。固定 M 区间表在不同 N 上台阶位置各不相同，因此改为按
+// 「wave 数 × tile 面积 × 每元素成本」取最小。成本系数是各 tile 在 9B 八个投影、M>=128 上
+// us/(wave·BM·BN·K) 的中位数，只用于 tile 间相对比较；尾 wave 按整 wave 计（按 CTA 比例计的
+// 变体在同一数据上选错更多）。各 tile 的 FP32 累加与 EVT scale 语义不变，换档只改变分块与累加顺序。
+const char *select_tile_rtx5090_by_waves(int m, int n, int sm_count) {
+    struct Candidate {
+        const char *id;
+        int bm;
+        int bn;
+        double cost;
+    };
+    constexpr Candidate kCandidates[] = {
+        {"m32", 32, 64, 1.259},
+        {"wide", 128, 64, 0.840},
+        {"vllm_big", 128, 128, 0.763},
+        {"vllm_n8k", 256, 128, 0.731},
+    };
+    const char *best = nullptr;
+    double best_cost = std::numeric_limits<double>::max();
+    for (const auto &c : kCandidates) {
+        const long long ctas = static_cast<long long>((m + c.bm - 1) / c.bm) * ((n + c.bn - 1) / c.bn);
+        const long long waves = (ctas + sm_count - 1) / sm_count;
+        const double cost = static_cast<double>(waves) * c.bm * c.bn * c.cost;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best = c.id;
+        }
     }
-    if (k == 4096 && n == 24576) {
-        if (m > 64 && m <= 96) return "m32";
-        if (m > 96 && m <= 384) return "wide";
+    return best;
+}
+
+const char *select_tile_rtx5090(int m, int n, int k, int sm_count) {
+    if (k != 4096 && k != 12288) {
+        return select_tile_sm120(m, n, k);
     }
-    return select_tile_sm120(m, n, k);
+    // GDN in_proj_ba（N=64）：大 tile 的 N 方向几乎全空转，实测 m32 在 M=1–4096 全程最快；sm_120
+    // 分档只覆盖到 M<=1024，之后会落到 vllm_n4k。
+    if (n <= 128) {
+        return "m32";
+    }
+    if (m <= 128) {
+        if (k == 4096 && n == 8192) {
+            if (m > 64 && m <= 96) return "m32";
+            if (m > 96) return "wide";
+        }
+        if (k == 4096 && n == 24576) {
+            if (m > 64 && m <= 96) return "m32";
+            if (m > 96) return "wide";
+        }
+        return select_tile_sm120(m, n, k);
+    }
+    // 超出扫描范围（生产 prefill 预算 2048）的大 M 保留 sm_89 的长规约 StreamK 分档。
+    if (m > 4096) {
+        return select_tile_sm120(m, n, k);
+    }
+    return select_tile_rtx5090_by_waves(m, n, sm_count);
 }
 
 /// \brief 返回 (M,N,K) 在当前设备上自动分档选中的 tile id；Python 与生产分派同源。
 const char *select_tile_for_shape(int m, int n, int k) {
     const cudaDeviceProp *prop = at::cuda::getCurrentDeviceProperties();
     if (prop->major == 12) {
-        return std::string(prop->name) == "NVIDIA GeForce RTX 5090" ? select_tile_rtx5090(m, n, k)
-                                                                  : select_tile_sm120(m, n, k);
+        return std::string(prop->name) == "NVIDIA GeForce RTX 5090"
+                   ? select_tile_rtx5090(m, n, k, prop->multiProcessorCount)
+                   : select_tile_sm120(m, n, k);
     }
     return select_tile_sm89(m, n, k);
 }

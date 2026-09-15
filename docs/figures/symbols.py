@@ -12,13 +12,13 @@
 
 import argparse
 
-# 简写: (代码名, 含义, Qwen3.5-4B 取值)
+# 简写: (代码名, 含义, Qwen3.5-9B 取值)
 TABLE = {
     "B": ("len(seqs)", "本步序列数", None),
     "T": ("cu_seqlens_q[-1]", "packed query token 总数；纯单 token decode 时 T=B", None),
     "q_i": ("seq.num_scheduled_tokens", "第 i 条序列本轮 query 数", None),
-    "d": ("hidden_size", "hidden size", "2560"),
-    "I": ("intermediate_size", "MLP 中间维度", "9216"),
+    "d": ("hidden_size", "hidden size", "4096"),
+    "I": ("intermediate_size", "MLP 中间维度", "12288"),
     "P": ("num_blocks", "KV 物理块总数", None),
     "S_blk": ("block_size", "每块 token 数（KV 页长）", "16"),
     "J": ("block_tables.shape[1]", "batch 内最长 block table 的块数", None),
@@ -142,7 +142,7 @@ def footer_text(num: str) -> str:
 
 
 def markdown_table() -> str:
-    rows = ["| 简写 | 含义 | 代码名 | Qwen3.5-4B |", "| --- | --- | --- | --- |"]
+    rows = ["| 简写 | 含义 | 代码名 | Qwen3.5-9B |", "| --- | --- | --- | --- |"]
     for sym, (code, meaning, value) in TABLE.items():
         rows.append(f"| `{sym}` | {meaning} | `{code}` | {value or '—'} |")
     return "\n".join(rows)
