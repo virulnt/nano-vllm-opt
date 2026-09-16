@@ -12,7 +12,7 @@
 | **主线 1 · 量化与解码** | | | |
 | 03 | 解码流程 | 一步的外层流程，一层 decoder 的 FP8 decode 算子链与融合点 | [编辑](03-decode-flow.excalidraw) · [SVG](figures/03-decode-flow.svg) · [PNG](figures/03-decode-flow.png) |
 | 04 | GDN 层 | 张量形状、delta rule、prefill / decode 执行路径 | [编辑](04-gdn-layer.excalidraw) · [SVG](figures/04-gdn-layer.svg) · [PNG](figures/04-gdn-layer.png) |
-| 05 | GDN 解码 kernel | FLA 对照、原地更新状态、GatedNorm epilogue、CTA 映射、conv update kernel | [编辑](05-gdn-decode-kernel.excalidraw) · [SVG](figures/05-gdn-decode-kernel.svg) · [PNG](figures/05-gdn-decode-kernel.png) |
+| 05 | GDN 解码 kernel | FLA 对照、原地更新状态、融合 conv / 量化、CTA cluster、独立 conv 备选路径 | [编辑](05-gdn-decode-kernel.excalidraw) · [SVG](figures/05-gdn-decode-kernel.svg) · [PNG](figures/05-gdn-decode-kernel.png) |
 | 06 | 注意力与 FP8 分页 KV | FP8 paged KV 布局与字节数、按 group 的读取语义、decode CTA 映射与 split-K | [编辑](06-attention-fp8-kv.excalidraw) · [SVG](figures/06-attention-fp8-kv.svg) · [PNG](figures/06-attention-fp8-kv.png) |
 | 07 | W8A8 与生产者融合 | 5 个融合点、量化协议与 epilogue 反量化、backend preset、量化产物决定的边界 | [编辑](07-w8a8-fusion.excalidraw) · [SVG](figures/07-w8a8-fusion.svg) · [PNG](figures/07-w8a8-fusion.png) |
 | **主线 2 · 混合前缀缓存** | | | |
@@ -112,20 +112,20 @@
 
 #### 03 解码流程
 
-按「一步 → 一层」展开纯 decode 路径：A 栏是一步的外层流程，B 栏是一层 decoder 里 GDN、GQA、MLP 三条 FP8 算子链，橙框是 producer 融合点。GDN 核心的细节在图 05，融合点在图 07。
+按「一步 → 一层」展开纯 decode 路径：A 栏是一步的外层流程，B 栏是一层 decoder 里 GDN、GQA、MLP 三条 FP8 算子链，橙框是 producer 融合点。B 栏 GDN 的 conv、recurrence 和 A8 输出框表示同一个 CUDA core 的阶段及输出（5090、CUDA W8A8 量化条件满足时），不是三个独立 kernel；旧架构或其他量化配置的路径见图 05。
 
 #### 04 GDN 层
 
-- CUDA frontend 与 core 只用于 cached 单 query decode；prefill、chunked prefill 与混批的 conv 由 `gdn_prefill_conv_backend` 决定（默认 `fla`），递归走 FLA chunk kernel。
+- CUDA frontend 与单 token core 只用于 cached 单 query decode；prefill、chunked prefill 与混批的 conv 由 `gdn_prefill_conv_backend` 决定（默认 `fla`），递归走 FLA chunk kernel。sm_90+ 单 token core 将 conv 融入同一 kernel；更早的架构仍先运行独立 `causal_conv_update_packed`。MTP 逐位置验证仍使用独立 conv。
 - W8A8 激活的 per-token scale 和 KV 的 per-token-per-head scale 是两套不同的量化方式。
 
 #### 05 GDN 解码 kernel
 
-图 05 把图 04 里 cached decode 这条路单独展开：A 栏是 FLA core 的 state gather / scatter，作对照；B 栏是 W8A8 下的默认接线；C 栏展开 CUDA core 的 CTA 与寄存器分工；D 栏是改动理由；E 栏展开 conv update kernel。FLA 和 CUDA 两个分支共用输入投影，投影合并的收益不算在 core 替换上。
+图 05 把图 04 里 cached 单 token decode 单独展开：A 栏是 FLA core 的 state gather / scatter；B 栏以 5090、CUDA W8A8 量化为例画融合 core 的阶段与输出（不是多个 kernel）；C 栏展开 CTA、cluster 与跨 CTA 的量化收尾；D 栏是改动理由；E 栏展开旧架构、FLA frontend 或 MTP 验证使用的独立 conv kernel。FLA 和 CUDA 两个分支共用输入投影，投影合并的收益不算在 core 替换上。
 
 - `in_proj_qkvz` 与 `in_proj_ba` 用同一份 A8，输出分别是 `[q|k|v|z]` 和 `[b|a]`。W8A8 下是两个 GEMM；浮点 GDN 投影按 `segmented` 执行。
-- `causal_conv_update_packed`（core=cuda）原地改写 qkvz 的前 C 列；`causal_conv_update_qkv`（frontend=cuda 且 core=fla）写出三块连续的 Q/K/V 交给 FLA。两者调用同一个 device helper，结果逐位一致。
-- `gdn_decode_core_gated_norm_packed` 按 stride 读 q/k/v，直接更新 `state_slots` 指向的 recurrent pool，并在 epilogue 里做 per-head RMSNorm 与 `SiLU(z)` gate，输出 BF16。9B 默认活动递归状态为 INT8：每步反量化、更新、重新量化，scale 随状态一起保存；图 05 按这一执行路径绘制。per-token 激活量化要跨全部 value head 取 amax，而一个 CTA 只负责一个 head，所以仍由独立的 `quant_per_token` / `fp8_quant_per_token` 完成。
+- sm_90+ 的单 token CUDA core 直接从原始 qkvz 计算 conv，不先改写投影；同 key head 的 value-head CTA 组成 cluster，等待所有成员读完旧 Q/K history 后由 rank 0 写回。更早的架构使用独立 `causal_conv_update_packed` 原地改写 qkvz 的前 C 列；`causal_conv_update_qkv`（frontend=cuda 且 core=fla）写出三块连续的 Q/K/V 交给 FLA。两个独立入口共用 conv device helper。
+- CUDA core 按 slot 直接更新 recurrent pool，并在 epilogue 中做 per-head RMSNorm 与 `SiLU(z)` gate。9B 默认活动态为 INT8：每步反量化、更新、重新量化，scale 随状态一起保存。`out_proj` 为开启 producer 的 W8A8 且对应量化 backend 为 CUDA 时，`gdn_decode_core_gated_norm_quant_packed` 令各 CTA 暂存 BF16 输出与 head amax，由最后完成的 CTA 跨 head 归约并生成 A8 payload/scale，直接交给 `out_proj.forward_quantized`；否则 core 输出 BF16，再走独立量化。MTP 逐位置验证可融合量化，但 conv 仍独立。
 - CUDA core 与 FLA 不逐位一致，容差见测试。
 
 接线在 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core` / `_project_gated_output`，输入约束见 `operators/recurrent/gdn/cuda/kernel.py` 与 `myvllm/preflight.py`。相关测试：`tests/kernels/test_gdn_causal_conv_update_packed.py`、`tests/kernels/test_gdn_decode_core.py`、`tests/quantization/test_gdn_decode_core_cudagraph.py`。kernel 与层级的实测见 [benchmark-details.md](benchmark-details.md)「GDN 解码」。
@@ -138,7 +138,7 @@
 
 #### 07 W8A8 与生产者融合
 
-图 07 对应 `Qwen3_5ForCausalLM.producer_fusion_capability()` 返回的 5 个 producer 键：`rmsnorm_qkv`、`gdn_norm_out_proj`、`o_proj`、`rmsnorm_gate_up`、`silu_mul_down`。另有一个非 producer 键 `gdn_decode_norm_in_core`：decode core 为 `cuda` 时，GDN decode 的 Gated RMSNorm 在 core epilogue 里完成，后接独立的 per-token 量化，与 producer 开关无关；这时 `gdn_norm_out_proj` 只覆盖 prefill（图中②）。
+图 07 的五个 producer 键仍是 `rmsnorm_qkv`、`gdn_norm_out_proj`、`o_proj`、`rmsnorm_gate_up`、`silu_mul_down`。另有三个非 producer 能力：`gdn_decode_norm_in_core`（CUDA core 的 GatedNorm）、`gdn_decode_conv_in_core`（sm_90+ 单 token 融合 conv）、`gdn_decode_quant_in_core`（`out_proj` 为开启 producer 的 W8A8，且量化 backend 为 CUDA）。图示默认 `core=cuda` 时，`gdn_norm_out_proj` 只覆盖 prefill（图中②）；若显式选 `core=fla`，decode 也可走该 standalone producer。core 内量化不计作第六个 producer。
 
 INT8 和 FP8 用同一套接线，只换量化尾段的 policy（qmax 分别是 127 和 448）。带 gate 的 producer（attention gate、GDN gated RMSNorm）只有 CUDA 实现；triton preset 下按 `Config` 走不融合的路径，这是配置决定的，不是运行时回退。GDN 投影量不量化，由 compressed-tensors 产物的 `ignore` 列表决定。
 

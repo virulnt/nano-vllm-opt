@@ -78,7 +78,7 @@
       "workload": {
         "cache_chunk_size": 256,
         "context_length": 2048,
-        "corpus": "tests/benchmarks/wikitext2_test.raw.txt",
+        "corpus": "data/wikitext/wikitext2_test.raw.txt",
         "max_corpus_tokens": null,
         "mode": "ppl",
         "output_tokens": 0,

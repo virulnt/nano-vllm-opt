@@ -33,16 +33,16 @@
 <polyline points="577.00,431.00 586.00,427.00 577.00,423.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="810.00" y="340.00" width="250.00" height="104.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="935.00" y="371.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">conv + GDN core</text>
-<text x="935.00" y="392.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">decode：CUDA core +</text>
-<text x="935.00" y="409.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">GatedNorm epilogue → BF16</text>
+<text x="935.00" y="392.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">decode：sm_90+ conv 并入 core</text>
+<text x="935.00" y="409.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">CUDA A8：core 量化 → A8 + scale</text>
 <text x="935.00" y="426.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">prefill：FLA chunk → BF16</text>
 <polyline points="772.00,360.00 806.00,380.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="796.21,378.88 806.00,380.00 800.27,371.99" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="772.00,427.00 806.00,410.00" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="799.74,417.60 806.00,410.00 796.16,410.45" fill="none" stroke="#8062aa" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="1100.00" y="330.00" width="230.00" height="60.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
-<text x="1215.00" y="355.27" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#728192" text-anchor="middle">quant_per_token</text>
-<text x="1215.00" y="376.79" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">decode：独立量化，非 producer</text>
+<text x="1215.00" y="355.27" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#728192" text-anchor="middle">A8 + scale（core 输出）</text>
+<text x="1215.00" y="376.79" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">独立 quant 为备选路径</text>
 <rect x="1100.00" y="400.00" width="230.00" height="60.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <text x="1215.00" y="424.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">gated_rmsnorm_quantized</text>
 <text x="1215.00" y="446.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">prefill / core=fla：norm·SiLU(z)+quant</text>
@@ -128,8 +128,8 @@
 <ellipse cx="1047.56" cy="806.00" rx="12.00" ry="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
 <text x="1047.56" y="811.18" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#ffffff" text-anchor="middle">5</text>
 <text x="1065.56" y="810.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="start">silu_mul_down</text>
-<text x="1215.36" y="809.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="start">+ gdn_decode_norm_in_core（非 producer）</text>
-<text x="80.00" y="839.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">② 只覆盖 prefill；core=cuda 时 decode 的 GatedNorm 在 core epilogue 内（另报 gdn_decode_norm_in_core），跨 head 的 scale 留给独立量化。</text>
+<text x="1215.36" y="809.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="start">+ decode conv / norm / quant in core（非 producer）</text>
+<text x="80.00" y="839.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">② 只覆盖 prefill；decode 的 norm 在 core 内；CUDA W8A8 producer 开启时，最后 CTA 在 core 内跨 head 量化，否则走独立量化。</text>
 <rect x="48.00" y="900.00" width="900.00" height="330.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="931.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">B  /  量化协议 · 对称、无零点</text>
 <rect x="80.00" y="970.00" width="120.00" height="80.00" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>

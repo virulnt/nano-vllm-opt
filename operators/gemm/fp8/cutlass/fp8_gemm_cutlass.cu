@@ -198,7 +198,7 @@ const char *select_tile_sm89(int m, int n, int k) {
 }
 
 // sm_120（RTX PRO 6000，188 SM）上同一组 Sm89 tile 的交叉点整体前移，按 Qwen3.5-27B 的 7 个投影
-// 形状、M=48–1024 冷 L2 扫描重定（scripts/sm120_gemm_bench.py tiles），M<=64 的选择与 sm_89 相同。
+// 形状、M=48–1024 冷 L2 扫描重定，M<=64 的选择与 sm_89 相同。
 // - N<=128（GDN in_proj_ba）：大 tile 的 N 方向几乎全是空转，m32 在 M<=1024 全程最快；
 // - M<=128：N<=6144 仍是 m32，N 更大时 128x128 tile 已能铺满 SM；
 // - M<=256：N<=6144 用 wide，否则 128x128；
@@ -224,8 +224,8 @@ const char *select_tile_sm120(int m, int n, int k) {
 }
 
 // 5090 上只为已测过的 Qwen3.5-9B 投影（K=4096 / 12288）重定分档；其他 shape 与 RTX PRO 6000
-// 继续沿用现有 sm_120 分档。依据：5090 冷 L2 (256 MiB flush) 的 tile 交错复测
-// （scripts/sm120_gemm_bench.py tiles --shapes 9b，M=1–4096 两轮）。
+// 继续沿用现有 sm_120 分档。依据：5090 冷 L2 (256 MiB flush) 的 tile 交错复测（9B 投影形状，
+// M=1–4096 两轮）。
 //
 // M>128 时耗时随 CTA 数呈 wave 台阶：这些 tile 的 smem 都超过 sm_120 每 SM 容量的一半，每 SM
 // 只驻留 1 个 CTA，CTA 数刚越过 SM 数整数倍就多出一个近乎空转的尾 wave（例如 N=4096、M=704

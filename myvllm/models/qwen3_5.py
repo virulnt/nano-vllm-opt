@@ -19,7 +19,7 @@ from myvllm.layers.linear import (
     get_w8a8_int8_producer_backend,
     is_module_quantized,
 )
-from myvllm.layers.quant import fp8_quant_per_token, quant_per_token
+from myvllm.layers.quant import fp8_quant_per_token, get_fp8_quant_backend, get_int8_quant_backend, quant_per_token
 from myvllm.layers.rotary_embedding import get_rope
 from myvllm.quant.scheme import ExecutionPlan
 from myvllm.utils.context import get_context, use_context
@@ -328,6 +328,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # INT8 检查点池时为本层缩放因子视图 (capacity, HV, V)，FP32 池时为空。
         self.checkpoint_recurrent_scales = torch.tensor([])
 
+        # core 内 per-token 量化的计数器（int32，全 0、自复位）；只在 graph capture 之外分配或扩容，
+        # 扩容时旧 buffer 留在 _retired_token_counters 里，已捕获的 graph 仍引用它们。
+        self._token_counters = torch.tensor([], dtype=torch.int32)
+        self._retired_token_counters: list[torch.Tensor] = []
+
         self.decode_frontend_backend = "unfused"
         self.decode_core_backend = "fla"
         self.prefill_conv_backend = "torch"
@@ -486,12 +491,44 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("GDN state_slots 与序列数不一致")
 
         projected_qkv, z = self._split_qkvz(qkvz)
-        mixed_qkv = causal_conv_update_packed(
-            projected_qkv,
-            self.conv_state_cache,
-            self.conv1d.weight.squeeze(1),
-            context.state_slots,
-        )
+        state_scale = self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None
+        # in_proj GEMM → (conv →) core 以 PDL 串接（sm_90+）：state_slots 是 forward 前写好的 decode metadata，
+        # 前驱都不写它，满足 programmatic_launch.cuh 的前驱契约。sm_90+ 上 conv 融进 core（cluster），
+        # 更早的架构仍是 causal_conv_update_packed + core 两个 kernel，数值逐位相同。
+        conv = {}
+        if self.decode_conv_in_core(projected_qkv.device):
+            mixed_qkv = projected_qkv
+            conv = {"conv_state": self.conv_state_cache, "conv_weight": self.conv1d.weight.squeeze(1)}
+        else:
+            mixed_qkv = causal_conv_update_packed(
+                projected_qkv,
+                self.conv_state_cache,
+                self.conv1d.weight.squeeze(1),
+                context.state_slots,
+                programmatic=True,
+            )
+        if self.decode_quant_in_core():
+            from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_quant_packed
+
+            output_q, output_scale = gdn_decode_core_gated_norm_quant_packed(
+                mixed_qkv,
+                ba,
+                z,
+                self.A_log,
+                self.dt_bias,
+                self.recurrent_state_cache,
+                context.state_slots,
+                self.norm.weight,
+                self._counters_for(mixed_qkv.shape[0], mixed_qkv.device),
+                fp8=self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8,
+                state_scale=state_scale,
+                num_key_heads=self.num_key_heads,
+                head_dim=self.key_head_dim,
+                norm_eps=self.norm.eps,
+                programmatic=True,
+                **conv,
+            )
+            return self.out_proj.forward_quantized(output_q, output_scale)
         gated_output = gdn_decode_core_gated_norm_packed(
             mixed_qkv,
             ba,
@@ -501,12 +538,53 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.recurrent_state_cache,
             context.state_slots,
             self.norm.weight,
-            state_scale=self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None,
+            state_scale=state_scale,
             num_key_heads=self.num_key_heads,
             head_dim=self.key_head_dim,
             norm_eps=self.norm.eps,
+            programmatic=True,
+            **conv,
         )
         return self._project_gated_output(gated_output)
+
+    @staticmethod
+    def decode_conv_in_core(device: torch.device) -> bool:
+        """单 token CUDA decode 是否把 causal conv 融进 core：需要 thread block cluster（cc >= 9.0）。
+
+        这是按设备能力的显式选择，两条路径数值逐位相同；MTP 逐位置路径始终是独立 conv kernel。
+        """
+        return torch.cuda.get_device_capability(device)[0] >= 9
+
+    def decode_quant_in_core(self) -> bool:
+        """CUDA decode core 是否在 epilogue 内完成 out_proj 的 per-token 激活量化。
+
+        条件与 `_project_gated_output` 的量化分支相同（out_proj 为 producer 融合的 W8A8），并要求对应的
+        per-token 量化 backend 是 CUDA：core 内量化与 ``operators.quant.cuda`` 逐位一致，与 Triton
+        producer 没有这一保证，所以 Triton backend 继续走「BF16 输出 → standalone producer」。
+        """
+        if not self.gdn_quant_fused:
+            return False
+        if self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8:
+            return get_fp8_quant_backend() == "cuda"
+        if self.out_proj.execution_plan is ExecutionPlan.W8A8_INT8:
+            return get_int8_quant_backend() == "cuda"
+        return False
+
+    def _counters_for(self, rows: int, device: torch.device) -> torch.Tensor:
+        """返回至少 ``rows`` 个元素的全 0 计数器；不足时在 graph capture 之外扩容（2 的幂，至少 512）。"""
+        counters = self._token_counters
+        if counters.numel() >= rows and counters.device == device:
+            return counters
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"GDN core 量化计数器容量 {counters.numel()} 不足 {rows} 行，且正在 CUDA graph capture 中无法扩容；"
+                "capture 前须先以同一 batch 跑过一次 eager 前向"
+            )
+        capacity = max(512, 1 << (max(rows, 1) - 1).bit_length())
+        if counters.numel():
+            self._retired_token_counters.append(counters)
+        self._token_counters = torch.zeros(capacity, dtype=torch.int32, device=device)
+        return self._token_counters
 
     def _export_conv_states(self, projected_qkv: torch.Tensor, exports) -> None:
         """把各导出点之前 ``kernel`` 个 token 的卷积输入写进检查点池，即该点的 conv state。
@@ -591,6 +669,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("MTP 验证步需要已绑定 conv/recurrent state")
         rows = verify.num_rows
         projected_qkv, z = self._split_qkvz(qkvz[:rows])
+        # 与单 token 路径同一条 PDL 链：verify 的 slot 与行区间在 forward 前由 H2D 拷贝写好。
         mixed_qkv = causal_conv_update_packed_multi(
             projected_qkv,
             self.conv_state_cache,
@@ -598,24 +677,51 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             verify.state_slots,
             verify.out_slots,
             verify.verify_cu,
+            programmatic=True,
         )
-        gated_output = gdn_decode_core_gated_norm_multi_packed(
-            mixed_qkv,
-            ba[:rows],
-            z,
-            self.A_log,
-            self.dt_bias,
-            self.recurrent_state_cache,
-            verify.state_slots,
-            verify.out_slots,
-            verify.verify_cu,
-            self.norm.weight,
-            state_scale=self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None,
-            num_key_heads=self.num_key_heads,
-            head_dim=self.key_head_dim,
-            norm_eps=self.norm.eps,
-        )
-        verified = self._project_gated_output(gated_output)
+        state_scale = self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None
+        if self.decode_quant_in_core():
+            from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_quant_multi_packed
+
+            output_q, output_scale = gdn_decode_core_gated_norm_quant_multi_packed(
+                mixed_qkv,
+                ba[:rows],
+                z,
+                self.A_log,
+                self.dt_bias,
+                self.recurrent_state_cache,
+                verify.state_slots,
+                verify.out_slots,
+                verify.verify_cu,
+                self.norm.weight,
+                self._counters_for(rows, mixed_qkv.device),
+                fp8=self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8,
+                state_scale=state_scale,
+                num_key_heads=self.num_key_heads,
+                head_dim=self.key_head_dim,
+                norm_eps=self.norm.eps,
+                programmatic=True,
+            )
+            verified = self.out_proj.forward_quantized(output_q, output_scale)
+        else:
+            gated_output = gdn_decode_core_gated_norm_multi_packed(
+                mixed_qkv,
+                ba[:rows],
+                z,
+                self.A_log,
+                self.dt_bias,
+                self.recurrent_state_cache,
+                verify.state_slots,
+                verify.out_slots,
+                verify.verify_cu,
+                self.norm.weight,
+                state_scale=state_scale,
+                num_key_heads=self.num_key_heads,
+                head_dim=self.key_head_dim,
+                norm_eps=self.norm.eps,
+                programmatic=True,
+            )
+            verified = self._project_gated_output(gated_output)
         if verify.rest is None:
             return verified
         with use_context(verify.rest):
@@ -899,8 +1005,9 @@ class Qwen3_5ForCausalLM(nn.Module):
         GDN 输出侧按 decode core backend 分成两段口径：
         `gdn_norm_out_proj` 只描述 standalone Gated RMSNorm→A8 producer，它覆盖 prefill，
         以及 core=fla 时的 decode；`gdn_decode_norm_in_core` 为真时，decode 的 Gated RMSNorm
-        已在 CUDA core epilogue 内完成，其后的 per-token 量化与 producer 开关无关——开与关都是
-        「独立量化 + 同一 W8A8 GEMM」，不能把 decode 期差异归因到 `gdn_norm_out_proj`。
+        已在 CUDA core epilogue 内完成；`gdn_decode_quant_in_core` 为真时其后的 per-token 量化也在
+        core 内完成（需 out_proj 为 producer 融合的 W8A8 且量化 backend 为 CUDA），否则是「独立量化 +
+        同一 W8A8 GEMM」，不能把 decode 期差异归因到 `gdn_norm_out_proj`。
         该键由各层 ``decode_core_backend`` 推出，描述接线配置，不证明 GatedNorm 变体 kernel 已执行。
         """
         layers = list(self.model.layers)
@@ -912,6 +1019,17 @@ class Qwen3_5ForCausalLM(nn.Module):
             "gdn_norm_out_proj": (all(module.gdn_quant_fused for module in gdn) if gdn else False),
             "gdn_decode_norm_in_core": (
                 all(module.decode_core_backend == "cuda" for module in gdn) if gdn else False
+            ),
+            "gdn_decode_conv_in_core": (
+                all(module.decode_core_backend == "cuda" for module in gdn)
+                and Qwen3_5GatedDeltaNet.decode_conv_in_core(torch.device("cuda", torch.cuda.current_device()))
+                if gdn
+                else False
+            ),
+            "gdn_decode_quant_in_core": (
+                all(module.decode_core_backend == "cuda" and module.decode_quant_in_core() for module in gdn)
+                if gdn
+                else False
             ),
             "rmsnorm_qkv": (all(layer.input_norm_fused for layer in layers) if layers else False),
             "rmsnorm_gate_up": post_fused,

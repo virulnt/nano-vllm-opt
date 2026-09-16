@@ -1,14 +1,14 @@
 """README 全量 benchmark 的两步入口。
 
 ```bash
-# 跑全部 README 表；默认使用 benchmark/readme-4b.json。
+# 跑全部 README 表；默认使用 benchmark/readme-9b.json。
 uv run python -m benchmark.experiments pilot --out data/readme-run
 
 # 纯 CPU 汇总为可复制到 README 的 Markdown。
 uv run python -m benchmark.experiments render --batch data/readme-run
 ```
 
-测量 worker 位于本地的 `tests/benchmarks/`，因此换机时仍需准备模型、数据与 harness。
+测量实现位于 `benchmark/`，换机时仍需准备模型与本机路径配置。
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from benchmark import orchestrator as rforch  # noqa: E402
 from benchmark import summary as rfsummary  # noqa: E402
 
 
-FULL_CONFIG = _REPO_ROOT / "benchmark" / "readme-4b.json"
+FULL_CONFIG = _REPO_ROOT / "benchmark" / "readme-9b.json"
 
 
 def completed_cell(out: Path, request, fingerprint: str) -> bool:

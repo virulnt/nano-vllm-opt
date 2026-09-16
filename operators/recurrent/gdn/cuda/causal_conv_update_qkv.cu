@@ -12,6 +12,12 @@
 //          |
 //          v
 //      decode core
+//
+// packed 与 packed_multi 变体可选 PDL 发射（programmatic_launch.cuh）：生产链上前驱是 in_proj_ba GEMM、
+// 后继是 decode core；拆分 Q/K/V 的 causal_conv_update_qkv 仍是普通 launch。
+
+#include "conv_update.cuh"
+#include "programmatic_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -35,41 +41,9 @@ namespace {
 // 每 CTA 128 线程、每线程一个 channel。channel tile 取 128 而不是 256，是为了在 B=1 时仍能
 // 铺开足够多的 CTA（C=8192 -> 64 个）；本 kernel 访存量小，tile 再大只会减少并行度。
 constexpr int kThreads = 128;
-constexpr int kConvWidth = 4;
-
-/// 8 字节对齐的 4 个 BF16，用于把一个 channel 的整条 history 一次读入寄存器再整条写回。
-/// conv state 的 (slot, channel) 行在 [capacity, C, 4] 里正好是 8 字节，且首地址按 torch 的
-/// 分配粒度对齐，因此该向量化不需要改动 pool layout。
-struct alignas(8) BF16x4 {
-    __nv_bfloat16 v[kConvWidth];
-};
-
-static_assert(sizeof(BF16x4) == 8, "BF16x4 必须正好覆盖一个 channel 的 W=4 history");
-
-// 一个 channel 的 conv/移位/SiLU：阶段 1 kernel 与 packed 变体共用同一段代码，逐位一致由此保证，
-// 不靠两份手抄。state_row 读后写回；调用方保证同一线程独占该行。
-__device__ __forceinline__ __nv_bfloat16 conv_update_channel(BF16x4 *state_row, const BF16x4 &taps,
-                                                             __nv_bfloat16 current) {
-    // history 与 taps 一次性进寄存器；后续只在寄存器上算，state 只读写一次。
-    const BF16x4 history = *state_row;
-    // valid depthwise 卷积只覆盖 [s1, s2, s3, x]——s0 属于上一个 token 的窗口。
-    float accumulator = __bfloat162float(history.v[1]) * __bfloat162float(taps.v[0]);
-    accumulator = fmaf(__bfloat162float(history.v[2]), __bfloat162float(taps.v[1]), accumulator);
-    accumulator = fmaf(__bfloat162float(history.v[3]), __bfloat162float(taps.v[2]), accumulator);
-    accumulator = fmaf(__bfloat162float(current), __bfloat162float(taps.v[3]), accumulator);
-    // 移位后的 history 写回同一行。读已完成，同一线程独占该行，无需同步。
-    BF16x4 next;
-    next.v[0] = history.v[1];
-    next.v[1] = history.v[2];
-    next.v[2] = history.v[3];
-    next.v[3] = current;
-    *state_row = next;
-    // 先舍回 BF16 再做 SiLU——生产链路的 conv1d 输出正是先落到 BF16 才进激活，
-    // 直接把未舍入的 FP32 交给 SiLU 会系统性偏离 oracle。SiLU 写成「乘 sigmoid 的倒数」，
-    // 与 PyTorch 的 opmath 形式一致。
-    const float convolved = __bfloat162float(__float2bfloat16(accumulator));
-    return __float2bfloat16(convolved * (1.0f / (1.0f + expf(-convolved))));
-}
+using conv_update::BF16x4;
+using conv_update::conv_update_channel;
+using conv_update::kConvWidth;
 
 // slot-aware conv/SiLU/QKV producer。
 // 线程映射：blockIdx.y = 序列，blockIdx.x * kThreads + threadIdx.x = channel；每线程独占一个
@@ -114,6 +88,8 @@ __global__ void causal_conv_update_qkv_kernel(
 
 // packed 变体：SiLU 结果原地覆盖 projected 的同一元素。每线程先把 current 读进寄存器再写，
 // channel 间无依赖，原地安全；输出布局与输入相同 [B, C]，供 decode core 按 stride 直接寻址。
+// 可选 PDL 发射（见 programmatic_launch.cuh）：wait 之前只读 conv 权重；wait 之后才允许 decode core
+// launch，core 的 slot 读取与状态预取因此与本 kernel 的主体重叠，而不会越过本 kernel 的前驱。
 __global__ void causal_conv_update_packed_kernel(
     __nv_bfloat16 *__restrict__ projected,     // [B, C]，原地，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,    // [capacity, C, 4]，原地
@@ -124,11 +100,13 @@ __global__ void causal_conv_update_packed_kernel(
     if (channel >= conv_dim) {
         return;
     }
+    const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
+    programmatic_launch::wait_for_prerequisite_grids();  // projected 由前驱 GEMM 写出
+    programmatic_launch::allow_dependent_grids();
     const int64_t sequence = blockIdx.y;
     const int64_t slot = state_slots[sequence];
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
     BF16x4 *const state_row = reinterpret_cast<BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel;
-    const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
     __nv_bfloat16 *const element = projected + sequence * projected_row_stride + channel;
     *element = conv_update_channel(state_row, taps, *element);
 }
@@ -136,7 +114,7 @@ __global__ void causal_conv_update_packed_kernel(
 // 投机验证的逐位置变体：一条序列的 T_b 个 token（行 [cu[b], cu[b+1])）按时间顺序推进同一段寄存器 history，
 // 第 t 个 token 之后的 history 写进 out_slots[b, t] 的行；初始 history 从 state_slots[b] 读，
 // 只读不写（除非它恰好也是某个 out_slots）。逐 token 调用同一个 conv_update_channel，
-// 所以与「T 次单 token packed 调用」逐位一致。
+// 所以与「T 次单 token packed 调用」逐位一致。PDL 约束同 packed 变体：wait 之前只读 conv 权重。
 __global__ void causal_conv_update_packed_multi_kernel(
     __nv_bfloat16 *__restrict__ projected,     // [N, C]，原地，行步长 projected_row_stride
     __nv_bfloat16 *__restrict__ conv_state,    // [capacity, C, 4]
@@ -149,14 +127,16 @@ __global__ void causal_conv_update_packed_multi_kernel(
     if (channel >= conv_dim) {
         return;
     }
+    const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
+    programmatic_launch::wait_for_prerequisite_grids();  // projected 由前驱 GEMM 写出
+    programmatic_launch::allow_dependent_grids();
     const int64_t sequence = blockIdx.y;
     const int64_t slot = state_slots[sequence];
     assert(slot >= 0 && slot < capacity && "GDN state slot 越界");
-    BF16x4 history = *(reinterpret_cast<const BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel);
-    const BF16x4 taps = *(reinterpret_cast<const BF16x4 *>(weight) + channel);
     const int64_t row_begin = verify_cu[sequence];
     const int num_tokens = static_cast<int>(verify_cu[sequence + 1] - row_begin);
     assert(num_tokens >= 1 && num_tokens <= max_tokens && "投机验证行数越界");
+    BF16x4 history = *(reinterpret_cast<const BF16x4 *>(conv_state) + slot * static_cast<int64_t>(conv_dim) + channel);
     for (int t = 0; t < num_tokens; ++t) {
         const int64_t row = row_begin + t;
         const int64_t out_slot = out_slots[sequence * max_tokens + t];
@@ -306,12 +286,13 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
 /// \param projected_qkv [B, C] BF16 CUDA，最后维连续、行步长可大于 C；**原地**覆盖为 conv+SiLU
 ///        输出并原样返回（strided 视图时即写回 qkvz 的前 C 列）。
 /// \param conv_state, weight, state_slots 与 `causal_conv_update_qkv` 相同契约。
+/// \param programmatic 以 PDL 发射（programmatic_launch.cuh）；调用方须满足其中的前驱契约，cc < 9.0 时忽略。
 /// \return projected_qkv 本身（同一 storage、同一 data_ptr）。
 ///
 /// 数值、conv state 更新与 slot 契约和拆分变体逐位一致（同一 device helper）；区别只是输出保持
 /// packed [B, C]，供 gdn_decode_core 按 stride 直接寻址。B=0 不 launch、不写 state。
 at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
-                                          const at::Tensor &weight, const at::Tensor &state_slots) {
+                                          const at::Tensor &weight, const at::Tensor &state_slots, bool programmatic) {
     check_conv_update_contract("causal_conv_update_packed", projected_qkv, conv_state, weight, state_slots);
     const int64_t batch = projected_qkv.size(0);
     const int64_t conv_dim = projected_qkv.size(1);
@@ -332,13 +313,13 @@ at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const
     }
     const dim3 grid(static_cast<unsigned int>((conv_dim + kThreads - 1) / kThreads), static_cast<unsigned int>(batch));
     auto stream = at::cuda::getCurrentCUDAStream();
-    causal_conv_update_packed_kernel<<<grid, kThreads, 0, stream>>>(
+    programmatic_launch::launch(
+        causal_conv_update_packed_kernel, grid, dim3(kThreads), stream, programmatic, 1,
         reinterpret_cast<__nv_bfloat16 *>(projected_qkv.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(conv_state.data_ptr<at::BFloat16>()),
         reinterpret_cast<const __nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), state_slots.data_ptr<int64_t>(),
         static_cast<int>(conv_dim), projected_row_stride("causal_conv_update_packed", projected_qkv),
         static_cast<int>(capacity));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return projected_qkv;
 }
 
@@ -348,10 +329,12 @@ at::Tensor causal_conv_update_packed_cuda(const at::Tensor &projected_qkv, const
 /// \param state_slots [B] int64，初始 history 所在槽，只读。
 /// \param out_slots [B, T_max] int64 contiguous，第 t 个 token 之后的 history 写到 out_slots[b, t]。
 /// \param verify_cu [B+1] int64 device，行区间前缀和，1 <= T_b <= T_max。
+/// \param programmatic 同 causal_conv_update_packed_cuda。
 /// \return projected_qkv 本身。
 at::Tensor causal_conv_update_packed_multi_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                                 const at::Tensor &weight, const at::Tensor &state_slots,
-                                                const at::Tensor &out_slots, const at::Tensor &verify_cu) {
+                                                const at::Tensor &out_slots, const at::Tensor &verify_cu,
+                                                bool programmatic) {
     TORCH_CHECK(out_slots.is_cuda() && out_slots.scalar_type() == at::kLong && out_slots.dim() == 2 &&
                     out_slots.is_contiguous(),
                 "out_slots must be contiguous int64 [B, T] on CUDA");
@@ -376,14 +359,14 @@ at::Tensor causal_conv_update_packed_multi_cuda(const at::Tensor &projected_qkv,
     const at::cuda::CUDAGuard guard(projected_qkv.device());
     const dim3 grid(static_cast<unsigned int>((conv_dim + kThreads - 1) / kThreads), static_cast<unsigned int>(batch));
     auto stream = at::cuda::getCurrentCUDAStream();
-    causal_conv_update_packed_multi_kernel<<<grid, kThreads, 0, stream>>>(
+    programmatic_launch::launch(
+        causal_conv_update_packed_multi_kernel, grid, dim3(kThreads), stream, programmatic, 1,
         reinterpret_cast<__nv_bfloat16 *>(projected_qkv.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 *>(conv_state.data_ptr<at::BFloat16>()),
         reinterpret_cast<const __nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), state_slots.data_ptr<int64_t>(),
         out_slots.data_ptr<int64_t>(), verify_cu.data_ptr<int64_t>(), static_cast<int>(tokens),
         static_cast<int>(conv_dim),
         projected_row_stride("causal_conv_update_packed_multi", projected_qkv), static_cast<int>(conv_state.size(0)));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return projected_qkv;
 }
 

@@ -19,6 +19,14 @@
   与 T 次单 token 调用逐位一致。
 - `checkpoint_quantize_state` / `checkpoint_dequantize_state`：前缀检查点递归状态的 INT8 编解码，
   每（层，头，v）列沿 K 一个 FP32 缩放因子，舍入沿用 KV 的 ``KVInt8Policy``。
+- `gdn_decode_core_gated_norm_quant_packed` / `gdn_decode_core_gated_norm_quant_multi_packed`：在 GatedNorm
+  之后由每个 token 最后完成的 CTA 做 per-token INT8/FP8 量化，直接产出 out_proj 的 ``(payload, scale)``，
+  与「GatedNorm 输出 → standalone per-token producer」逐位一致。
+- 两个 GatedNorm 单 token 入口都可选 ``conv_state`` / ``conv_weight``：sm_90+ 上把 causal conv 融进 core，
+  同一 key head 的 HV / H 个 CTA 组成 cluster，只由 rank 0 写回 Q/K 的 conv history。
+- `set_programmatic_launch` / `programmatic_launch_active`：packed conv 与 GatedNorm core 的
+  ``programmatic=True`` 调用以 Programmatic Dependent Launch（sm_90+）发射时的进程级总开关与生效查询，
+  契约见 ``programmatic_launch.cuh``。
 
 Raw 与 GatedNorm 共用同一个 templated core；不支持的布局、dtype 或宽度显式报错，
 不转交 PyTorch 或 Triton。
@@ -46,9 +54,15 @@ __all__ = [
     "gdn_decode_core_gated_norm_multi_kernel_attributes",
     "gdn_decode_core_gated_norm_multi_packed",
     "gdn_decode_core_gated_norm_packed",
+    "gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
+    "gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes",
+    "gdn_decode_core_gated_norm_quant_multi_packed",
+    "gdn_decode_core_gated_norm_quant_packed",
     "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
     "load_extension",
+    "programmatic_launch_active",
+    "set_programmatic_launch",
 ]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
@@ -175,6 +189,8 @@ def causal_conv_update_packed(
     conv_state: torch.Tensor,
     weight: torch.Tensor,
     state_slots: torch.Tensor,
+    *,
+    programmatic: bool = False,
 ) -> torch.Tensor:
     """`causal_conv_update_qkv` 的原地变体：SiLU 结果写回 ``projected_qkv`` 自身并返回它。
 
@@ -184,8 +200,14 @@ def causal_conv_update_packed(
     数值、conv state 更新与 slot 契约与 `causal_conv_update_qkv` 逐位一致（共用同一 device
     helper）；区别只是输出保持 packed ``[B, C]`` 布局，供 `gdn_decode_core_packed` 按 stride 直接寻址，
     不再物化三块 Q/K/V。``B=0`` 时不 launch、不写 state。
+
+    ``programmatic=True`` 以 Programmatic Dependent Launch 发射（sm_90+，其它架构忽略）：kernel 在
+    griddepcontrol.wait 之前只读 conv 权重，等前驱完成后才放行后继的 decode core，因此对前驱没有额外要求；
+    数值与普通 launch 逐位相同。
     """
-    return load_extension().causal_conv_update_packed(projected_qkv, conv_state, weight, state_slots)
+    return load_extension().causal_conv_update_packed(
+        projected_qkv, conv_state, weight, state_slots, bool(programmatic)
+    )
 
 
 def gdn_decode_core_packed(
@@ -279,6 +301,9 @@ def gdn_decode_core_gated_norm_packed(
     scale: float | None = None,
     recurrence_eps: float = 1e-6,
     norm_eps: float = 1e-6,
+    conv_state: torch.Tensor | None = None,
+    conv_weight: torch.Tensor | None = None,
+    programmatic: bool = False,
 ) -> torch.Tensor:
     """融合 recurrent core 与 Gated RMSNorm epilogue，返回 ``[B, HV, V]`` BF16 gated 输出。
 
@@ -289,6 +314,13 @@ def gdn_decode_core_gated_norm_packed(
         norm_weight: ``[V]`` BF16 contiguous，即 ``Qwen3_5RMSNormGated.weight``。
         recurrence_eps: Q/K L2 norm 的 epsilon。
         norm_eps: Gated RMSNorm 的 epsilon（与 ``recurrence_eps`` 是两个独立数学含义）。
+        conv_state / conv_weight: 可选、须同时给出。给出时 ``mixed_qkv`` 是 conv 之前的 raw projection
+            （``qkvz`` 的前 C 列视图），conv + SiLU 在 core 内完成并原地更新 ``conv_state``
+            （``[capacity, C, 4]`` BF16，与 ``recurrent_state`` 同一 slot 空间），数值与先调用
+            `causal_conv_update_packed` 逐位相同；需要 sm_90+（thread block cluster），其它设备报错。
+        programmatic: 以 Programmatic Dependent Launch 发射（sm_90+，其它架构忽略）。调用方保证流内前驱
+            不写 ``state_slots``，且前驱若同为 PDL kernel（``causal_conv_update_packed``），它在等待自己的
+            前驱之后才放行本 kernel；数值与普通 launch 逐位相同。
 
     数值边界与「`gdn_decode_core_packed` → standalone `gated_rmsnorm_quant_*` 的 norm/gate 段」一致：
     head 输出先舍到 BF16 再升回 FP32，normalize / ×weight / ×SiLU(z) 逐级舍回 BF16。
@@ -299,7 +331,7 @@ def gdn_decode_core_gated_norm_packed(
     return load_extension().gdn_decode_core_gated_norm_packed(
         mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_scale, GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN,
         state_slots, norm_weight, int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps),
-        float(norm_eps),
+        float(norm_eps), conv_state, conv_weight, bool(programmatic),
     )
 
 
@@ -310,6 +342,8 @@ def causal_conv_update_packed_multi(
     state_slots: torch.Tensor,
     out_slots: torch.Tensor,
     verify_cu: torch.Tensor,
+    *,
+    programmatic: bool = False,
 ) -> torch.Tensor:
     """投机验证的逐位置 conv 更新，原地覆盖 ``projected_qkv`` 并返回它。
 
@@ -319,9 +353,10 @@ def causal_conv_update_packed_multi(
         state_slots: ``[B]`` int64，初始 history 所在槽，只读。
         out_slots: ``[B, T_max]`` int64 contiguous，第 t 个 token 之后的 history 写到 ``out_slots[b, t]``。
         verify_cu: ``[B+1]`` int64 device，各序列行区间的前缀和，``1 <= T_b <= T_max``。
+        programmatic: 同 `causal_conv_update_packed`；前驱同样不得写 ``out_slots`` / ``verify_cu``。
     """
     return load_extension().causal_conv_update_packed_multi(
-        projected_qkv, conv_state, weight, state_slots, out_slots, verify_cu
+        projected_qkv, conv_state, weight, state_slots, out_slots, verify_cu, bool(programmatic)
     )
 
 
@@ -343,6 +378,7 @@ def gdn_decode_core_gated_norm_multi_packed(
     scale: float | None = None,
     recurrence_eps: float = 1e-6,
     norm_eps: float = 1e-6,
+    programmatic: bool = False,
 ) -> torch.Tensor:
     """投机验证的逐位置 decode core，返回 ``[B*T, HV, V]`` BF16 gated 输出。
 
@@ -352,11 +388,13 @@ def gdn_decode_core_gated_norm_multi_packed(
     ``recurrent_state`` 为 int8 负载时必须带 ``state_scale [capacity, HV, V]``（同 `gdn_decode_core_packed`）：
     每个位置各自按列 absmax 量化，负载与缩放因子都写进 ``out_slots[b, t]``；后一个 token 从量化后再反量化的
     值起步，所以与逐 token 单次调用逐位一致。FP32 state 不传 ``state_scale``。
+
+    ``programmatic`` 同 `gdn_decode_core_gated_norm_packed`；前驱同样不得写 ``out_slots`` / ``verify_cu``。
     """
     return load_extension().gdn_decode_core_gated_norm_multi_packed(
         mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_scale, GDN_CKPT_QMAX, GDN_CKPT_SCALE_MIN,
         state_slots, out_slots, verify_cu, norm_weight, int(num_key_heads), int(head_dim), _check_scale(scale),
-        float(recurrence_eps), float(norm_eps),
+        float(recurrence_eps), float(norm_eps), bool(programmatic),
     )
 
 
@@ -391,3 +429,110 @@ def checkpoint_dequantize_state(q: torch.Tensor, scale: torch.Tensor, dst: torch
         RuntimeError: CUDA 不可用，或 dtype、形状、设备、层内布局不符。
     """
     load_extension().checkpoint_dequantize_state(q, scale, dst)
+
+
+def set_programmatic_launch(enabled: bool) -> None:
+    """设置 GDN decode 链 PDL 的进程级总开关（默认开启）。
+
+    只影响 ``programmatic=True`` 的调用：关闭后它们退回普通 launch，数值逐位不变。供 A/B 对拍与性能对照；
+    CUDA graph 捕获时的开关状态会固化进 graph，切换后需要重新捕获。
+    """
+    load_extension().set_programmatic_launch(bool(enabled))
+
+
+def programmatic_launch_active() -> bool:
+    """当前设备上 ``programmatic=True`` 的调用是否真的以 PDL 发射（总开关打开、cc >= 9.0、CUDA runtime >= 12.3）。"""
+    torch.cuda.init()
+    return bool(load_extension().programmatic_launch_active())
+
+
+def gdn_decode_core_gated_norm_quant_packed(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    output_gate: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    norm_weight: torch.Tensor,
+    token_counters: torch.Tensor,
+    *,
+    fp8: bool,
+    state_scale: torch.Tensor | None = None,
+    num_key_heads: int = 16,
+    head_dim: int = 128,
+    scale: float | None = None,
+    recurrence_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+    conv_state: torch.Tensor | None = None,
+    conv_weight: torch.Tensor | None = None,
+    programmatic: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """decode core + Gated RMSNorm + per-token 激活量化，返回 out_proj 的 W8A8 输入 ``(payload, scale)``。
+
+    Args:
+        mixed_qkv / ba / output_gate / A_log / dt_bias / recurrent_state / state_slots / norm_weight / state_scale /
+            scale / recurrence_eps / norm_eps / conv_state / conv_weight / programmatic: 同
+            `gdn_decode_core_gated_norm_packed`。
+        token_counters: ``[>= B]`` int32 CUDA、初值全 0 的计数器；每个 token 的最后一个 CTA 用完后复位为 0，
+            可跨层、跨步复用，但不能被并发执行的两个 launch 共用。CUDA graph 捕获其地址，必须常驻。
+        fp8: True 为 FP8 E4M3 payload，False 为对称 INT8 payload。
+
+    Returns:
+        ``(payload [B, HV*V], scale [B] FP32)``，与 `gdn_decode_core_gated_norm_packed` 的输出展平后交给
+        ``operators.quant.cuda`` 的 ``fp8_quant_per_token`` / ``quant_per_token`` 逐位相同。
+    """
+    return tuple(
+        load_extension().gdn_decode_core_gated_norm_quant_packed(
+            mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_scale, GDN_CKPT_QMAX,
+            GDN_CKPT_SCALE_MIN, state_slots, norm_weight, token_counters, int(num_key_heads), int(head_dim),
+            _check_scale(scale), float(recurrence_eps), float(norm_eps), bool(fp8), conv_state, conv_weight,
+            bool(programmatic),
+        )
+    )
+
+
+def gdn_decode_core_gated_norm_quant_multi_packed(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    output_gate: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    out_slots: torch.Tensor,
+    verify_cu: torch.Tensor,
+    norm_weight: torch.Tensor,
+    token_counters: torch.Tensor,
+    *,
+    fp8: bool,
+    state_scale: torch.Tensor | None = None,
+    num_key_heads: int = 16,
+    head_dim: int = 128,
+    scale: float | None = None,
+    recurrence_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+    programmatic: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """投机验证逐位置变体的融合量化入口：参数同 `gdn_decode_core_gated_norm_multi_packed`，另加
+    ``token_counters``（``[>= N]``）与 ``fp8``；返回 ``(payload [N, HV*V], scale [N])``。"""
+    return tuple(
+        load_extension().gdn_decode_core_gated_norm_quant_multi_packed(
+            mixed_qkv, ba, output_gate, A_log, dt_bias, recurrent_state, state_scale, GDN_CKPT_QMAX,
+            GDN_CKPT_SCALE_MIN, state_slots, out_slots, verify_cu, norm_weight, token_counters,
+            int(num_key_heads), int(head_dim), _check_scale(scale), float(recurrence_eps), float(norm_eps),
+            bool(fp8), bool(programmatic),
+        )
+    )
+
+
+def gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes() -> dict[str, int]:
+    """融合量化变体（INT8 state、FP8 payload，sm_120 生产组合）的资源属性，字段与口径同其它 attributes 入口。"""
+    torch.cuda.init()
+    return dict(load_extension().gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes())
+
+
+def gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes() -> dict[str, int]:
+    """sm_120 生产组合（融合 conv + INT8 state + FP8 payload）的资源属性，字段与口径同其它 attributes 入口。"""
+    torch.cuda.init()
+    return dict(load_extension().gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes())

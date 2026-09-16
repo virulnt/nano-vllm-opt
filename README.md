@@ -12,7 +12,7 @@
 
 ## 性能
 
-环境：RTX 5090 32 GB（sm_120），CUDA 12.8，PyTorch 2.10，Qwen3.5-9B。除特别说明外均为 FP8 W8A8 + FP8 KV。**所有数字都是 2026-10-03 的单 seed、单次测量**，没有多组重复；参数与诊断计数见 [docs/benchmark-details.md](docs/benchmark-details.md#0-9b--rtx-5090-重测2026-10-03)。4B / RTX 4070 SUPER 的整套主表是备份版，见[附录](docs/benchmark-details.md#附录4b--rtx-4070-super-备份版-readme-主表)。
+环境：RTX 5090 32 GB（sm_120），CUDA 12.8，PyTorch 2.10，Qwen3.5-9B。除特别说明外均为 FP8 W8A8 + FP8 KV。
 
 ### 量化
 
@@ -22,7 +22,7 @@
 | FP8 / BF16 | 10.23 GiB | 536,832 | 7.75 ms | 7.021 |
 | FP8 / FP8 | 10.23 GiB | 1,049,312 | 7.70 ms | 7.026 |
 
-BF16 KV 使用 `flash_attn` 与 256 token 的块，FP8 KV 使用 CUDA paged attention 与 16 token 的块。FP8 权重的 PPL 低于 BF16，与 4B 的方向相反，原因尚未核实，见[明细](docs/benchmark-details.md#量化与-gdn-解码)。
+BF16 KV 使用 `flash_attn` 与 256 token 的块，FP8 KV 使用 CUDA paged attention 与 16 token 的块。
 
 ### GDN 解码
 
@@ -48,10 +48,10 @@ C=16 下降 33.2%，主要来自 CUDA kernel（单开 −26.0%）：FLA 路径�
 | 8 槽（0.11 GiB） | 32 GiB | 0.0% | 81.0% | 7,133 | 3.42 s | 13.78 s |
 | 73 槽（1 GiB，默认） | 无 | 3.3% | 77.7% | 7,253 | 3.46 s | 13.73 s |
 | 73 槽（1 GiB，默认） | 32 GiB | 0.0% | 81.0% | 7,133 | 3.40 s | 13.75 s |
-| 295 槽（4 GiB）† | 无 | 0.8% | 67.5% | 6,456 | 3.28 s | 14.75 s |
-| 295 槽（4 GiB）† | 32 GiB | 0.0% | 67.6% | 6,455 | 3.33 s | 14.77 s |
+| 295 槽（4 GiB） | 无 | 0.8% | 67.5% | 6,456 | 3.28 s | 14.75 s |
+| 295 槽（4 GiB） | 32 GiB | 0.0% | 67.6% | 6,455 | 3.33 s | 14.77 s |
 
-† 4 GiB 两行来自另一组负载：同一 trace 前 300 s（1,788 条，前 60 s 预热、后 1,475 条计入），其余设置相同。窗口更长、请求构成不同，预填充与 TTFT 的绝对值不能和上面五行直接比较，只看同组内开 / 关 CPU 层的差别。
+4 GiB 两行来自另一组负载：同一 trace 前 300 s（1,788 条，前 60 s 预热、后 1,475 条计入），其余设置相同。窗口更长、请求构成不同，预填充与 TTFT 的绝对值不能和上面五行直接比较，只看同组内开 / 关 CPU 层的差别。
 
 - 快照缺失指「KV 还在、但对应 GDN 快照已被淘汰」的可复用 token 占比。只命中 KV、没有 GDN 状态时一个 token 都跳不过，这部分只能重算。
 - 默认配置（73 槽 + CPU 层）相对无前缀缓存：每请求预填充少 29%，TTFT p50 降 41%、p95 降 22%。
@@ -70,39 +70,39 @@ C=16 下降 33.2%，主要来自 CUDA kernel（单开 −26.0%）：FLA 路径�
 | 换出 | 关 | 293.9 s | 0.67 s | 273 s | 327 次换出 | 0 |
 | 换出 | 开 | 295.1 s | 0.62 s | 275 s | 25 次换出 | 0 |
 
-**这是单 seed 的探索结果，不是 3 seed 冻结批次，差异在几秒以内的不作结论。** 四臂共用同一份请求计划，2,138 条请求全部完成，无 OOM、无超时。
-
 - 水位指准入时为活动请求预留一块余量，并按解码的块需求提前换出。相对重算，它把抢占从 433 降到 27、重算 token 降约 88%，洪峰请求完成时延 p95 降约 11%。
 - 换出把重算降到 0，洪峰请求完成时延 p95 同样降约 12%，但与「重算 + 水位」只差约 5 s（不到 2%），本次不能区分。换出的代价是占用显存：自动 KV 比重算少 141 块，普通换出单向搬运 10.07 GiB。
 - 水位让换出基本不再搬运：换出次数 327 → 25，搬运 0.82 GiB，重复抢占 125 → 1，「恢复后未前进即再抢占」29 → 0。
-- 并发上限选 384 是实测结果：512 槽在 0.9 显存比例下运行中 OOM（GDN 活动状态 7.45 GiB，剩余激活空间不足）。
-- 0.5 档洪峰与 4B / 4070 SUPER 的备份版见 [明细](docs/benchmark-details.md#3-请求抢占与恢复)。
 
 ## 快速开始
 
+在仓库根目录执行（首次 clone 需带 CUTLASS submodule：`git clone --recurse-submodules https://github.com/virulnt/nano-vllm-opt.git`）。需要 Linux x86_64、Python 3.12、CUDA 12.8 与 RTX 5090；先自行准备 Qwen3.5-9B BF16 模型及其 **compressed-tensors FP8 W8A8 产物**，模型权重不入库。设置两个路径后：
+
 ```bash
 uv sync --extra dev
+export BF16_MODEL="$HOME/huggingface/Qwen3.5-9B"
+export FP8_MODEL="$HOME/huggingface/Qwen3.5-9B-W8A8-FP8"
 
-# 加载 9B 的 FP8 W8A8 产物，路径按本机调整；FP8 KV 默认开启
-uv run python main.py --model ~/huggingface/Qwen3.5-9B-W8A8-FP8 -p "介绍一下 KV Cache"
-
+# FP8 KV 默认开启
+uv run python main.py --model "$FP8_MODEL" -p "介绍一下 KV Cache"
 # BF16 模型 + BF16 KV
-uv run python main.py --model ~/huggingface/Qwen3.5-9B --no-fp8-kv
+uv run python main.py --model "$BF16_MODEL" --no-fp8-kv
 ```
 
 `main.py` 不带 `--model` 时默认加载 4B 的 FP8 产物（`~/huggingface/Qwen3.5-4B-W8A8-FP8`）。
 
-## 复现性能数据
+## 性能配置与复现
 
-需要本地模型和未入库的 `tests/benchmarks/` 测量代码。9B 各表的配置都在 `benchmark/readme-9b.json`（量化、GDN 解码、前缀缓存的 8 / 73 槽两档、抢占恢复）；前缀缓存表的 4 GiB 两行用 300 s 窗口，冻结配置在 `data/readme-9b-table2-20261003/pilot-config.json`。完整跑一遍 `readme-9b.json` 会包含已跑过的抢占恢复表；只重测其余表时，用去掉 `table3_pressure` 的副本。不带 `--config` 时 `pilot` 默认使用 4B 的 `benchmark/readme-4b.json`。
+9B / RTX 5090 的[冻结配置](benchmark/readme-9b.json)、[编排入口](benchmark/experiments.py)及测量实现都在 `benchmark/`。权重与原始数据、测量结果不入库：先按上节准备两个模型目录，再从仓库根目录执行（`prepare_9b` 下载固定版本的 WikiText-2、Mooncake、ServeGen 数据并校验指纹；将配置中的 AutoDL 模型路径改成当前机器的绝对路径）：
 
 ```bash
-mkdir -p data/mooncake && curl -L -o data/mooncake/toolagent_trace.jsonl \
-  https://raw.githubusercontent.com/kvcache-ai/Mooncake/16b7ba3c7364eb8d36d04378bc7d28013bea1a1e/FAST25-release/traces/toolagent_trace.jsonl
-
-uv run python -m benchmark.experiments pilot --config <配置> --out data/readme-run     # 跑全部实验，中断后加 --resume
-uv run python -m benchmark.experiments render --batch data/readme-run                  # 从结果生成表格
+uv run python -m benchmark.prepare_9b --bf16-model "$BF16_MODEL" --fp8-model "$FP8_MODEL"
+uv run python -m benchmark.experiments pilot --config data/readme-9b-local.json --out data/readme-9b-run
+uv run python -m benchmark.experiments render --batch data/readme-9b-run
+# 中断后续跑：pilot 加 --resume，沿用同一 --config 和 --out
 ```
+
+`render` 从已完成的结果生成 `data/readme-9b-run/readme-tables.md`，不重新跑 GPU；失败格或指纹不一致时拒绝出表。该配置为单 seed，统计样本量不足会提示 warning，不应把小差异当确定收益。README 前缀缓存表中 295 槽两行来自另一个 300 s 批次，不在此 120 s 配置内，不能用上述单批次重现；历史数据与口径见[性能明细](docs/benchmark-details.md)。下载失败或外部模型/环境不匹配时需先解决前置条件，命令不会伪造结果。
 
 ## 代码结构
 
