@@ -262,8 +262,6 @@ at::Tensor gdn_decode_core_gated_norm_multi_packed_cuda(const at::Tensor &mixed_
                                                         const at::Tensor &verify_cu, const at::Tensor &norm_weight,
                                                         int64_t num_key_heads, int64_t head_dim, double scale,
                                                         double recurrence_eps, double norm_eps, bool programmatic);
-void set_programmatic_launch(bool enabled);
-bool programmatic_launch_active();
 std::vector<at::Tensor> gdn_decode_core_gated_norm_quant_packed_cuda(
     const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &output_gate, const at::Tensor &A_log,
     const at::Tensor &dt_bias, const at::Tensor &recurrent_state, const c10::optional<at::Tensor> &state_scale,
@@ -335,8 +333,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes);
-    m.def("set_programmatic_launch", &nano_gdn::set_programmatic_launch, py::arg("enabled"));
-    m.def("programmatic_launch_active", &nano_gdn::programmatic_launch_active);
     m.def("gdn_decode_core_gated_norm_multi_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_multi_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_multi_int8_kernel_attributes",

@@ -18,7 +18,7 @@
 
 | 权重 / KV | 权重显存 | KV 容量（token） | TPOT（C=8） | WikiText-2 PPL |
 | --- | ---: | ---: | ---: | ---: |
-| BF16 / BF16 | 16.68 GiB | 324,352 | 14.10 ms | 7.123 |
+| BF16 / BF16 | 16.68 GiB | 324,352 | 14.10 ms | 7.023 |
 | FP8 / BF16 | 10.23 GiB | 536,832 | 7.75 ms | 7.021 |
 | FP8 / FP8 | 10.23 GiB | 1,049,312 | 7.70 ms | 7.026 |
 
@@ -91,6 +91,19 @@ uv run python main.py --model "$BF16_MODEL" --no-fp8-kv
 
 `main.py` 不带 `--model` 时默认加载 4B 的 FP8 产物（`~/huggingface/Qwen3.5-4B-W8A8-FP8`）。
 
+### 离线量化
+
+Qwen3.5 主线采用 **FP8 W8A8**：权重使用 per-channel RTN，激活使用动态 per-token 量化，不做平滑、无需校准数据；另保留 INT8 GPTQ 入口。量化方法与接口位于 `myvllm/quant/`，由 `scripts/*.sh` 调用 llm-compressor 导出 compressed-tensors 产物，`lm_head` 保持原精度。
+
+在安装 `llmcompressor` 的量化环境中运行（INT8 GPTQ 另需 `datasets`），输出目录须不存在或为空：
+
+```bash
+# FP8 主线
+bash scripts/quantize_fp8.sh --model "$BF16_MODEL" --output "$FP8_MODEL"
+# INT8 GPTQ
+bash scripts/quantize_int8.sh --model "$BF16_MODEL" --output "$HOME/huggingface/Qwen3.5-9B-GPTQ-INT8"
+```
+
 ## 性能配置与复现
 
 9B / RTX 5090 的[冻结配置](benchmark/readme-9b.json)、[编排入口](benchmark/experiments.py)及测量实现都在 `benchmark/`。权重与原始数据、测量结果不入库：先按上节准备两个模型目录，再从仓库根目录执行（`prepare_9b` 下载固定版本的 WikiText-2、Mooncake、ServeGen 数据并校验指纹；将配置中的 AutoDL 模型路径改成当前机器的绝对路径）：
@@ -102,7 +115,7 @@ uv run python -m benchmark.experiments render --batch data/readme-9b-run
 # 中断后续跑：pilot 加 --resume，沿用同一 --config 和 --out
 ```
 
-`render` 从已完成的结果生成 `data/readme-9b-run/readme-tables.md`，不重新跑 GPU；失败格或指纹不一致时拒绝出表。该配置为单 seed，统计样本量不足会提示 warning，不应把小差异当确定收益。README 前缀缓存表中 295 槽两行来自另一个 300 s 批次，不在此 120 s 配置内，不能用上述单批次重现；历史数据与口径见[性能明细](docs/benchmark-details.md)。下载失败或外部模型/环境不匹配时需先解决前置条件，命令不会伪造结果。
+`render` 从已完成的结果生成 `data/readme-9b-run/readme-tables.md`，不重新跑 GPU；失败格或指纹不一致时拒绝出表。README 前缀缓存表中 295 槽两行来自另一个 300 s 批次，不在此 120 s 配置内，不能用上述单批次重现；历史数据与口径见[性能明细](docs/benchmark-details.md)。下载失败或外部模型/环境不匹配时需先解决前置条件，命令不会伪造结果。
 
 ## 代码结构
 

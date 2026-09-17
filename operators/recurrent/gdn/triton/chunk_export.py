@@ -6,10 +6,10 @@
 ``fla/ops/common/chunk_delta_h.py::chunk_gated_delta_rule_fwd_kernel_h_blockdim64``，只保留模型用到的
 分支（varlen、标量门 ``g``、无 ``gk``、``state_v_first=False``、保存 ``v_new``），算术与存储顺序不变，
 并加一处旁路：块起点若被选为导出点，把寄存器里的 FP32 状态额外写进紧凑缓冲区；目标为 INT8 检查点池时，
-同一旁路就地按每（头，v）列量化后写 int8 负载与 FP32 缩放因子（``EXPORT_INT8``，量化语义与
-``checkpoint_quant.py`` 的独立 kernel、引擎 CUDA kernel 逐位一致）。``h`` 仍按
-``k.dtype`` 写出、原样交给 ``chunk_fwd_o``，所以输出与末态应与公共入口逐位相同——由
-``tests/kernels/test_gdn_chunk_export.py`` 逐 config 对拍证明。
+同一旁路就地按每（头，v）列量化后写 int8 负载与 FP32 缩放因子（``EXPORT_INT8``，量化 helper 取自
+``checkpoint_quant.py``，与 PyTorch oracle、引擎 CUDA kernel 逐位一致）。``h`` 仍按
+``k.dtype`` 写出、原样交给 ``chunk_fwd_o``，所以输出与末态应与公共入口逐位相同——由逐 config
+对拍测试证明。
 
 为什么不整份物化 FP32 ``h``：它额外写出与 ``h`` 等大的 FP32 流量，GDN 核心明显变慢；那条参考实现
 留在 ``chunk_states_ref.py`` 作 oracle。旁路只写被选中的块：每个导出点

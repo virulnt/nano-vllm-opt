@@ -1,9 +1,6 @@
-"""记录 `GPUWorker` 资源分配的预算分子并推导 KV 池块数。FP16 与 INT8 的预算分子应一致而块数比应接近块字节比，否则视为环境显存漂移，不能用于跨配置结论。"""
+"""记录 `GPUWorker` 资源分配的预算分子并推导 KV 池块数。"""
 
 from myvllm.engine.kv.layout import kv_block_bytes
-
-# 预算分子跨配置的容许相对偏差。
-_BUDGET_TOLERANCE = 0.02
 
 
 def probe_kv_budget():
@@ -61,68 +58,3 @@ def budget_cell(llm, probe: dict) -> dict:
         # 上界：环境占用全部退还（含不可释放的 CUDA context）时能拿到的块数。
         "blocks_at_zero_env": (budget + env) // block_bytes,
     }
-
-
-def blocks_needed(length: int, block_size: int) -> int:
-    """装下 length 个 token 需要的块数（末块不满也要整块）。"""
-    return -(-length // block_size)
-
-
-def implied_budget_range(blocks: int, block_bytes: int) -> tuple[int, int]:
-    """由实得块数反推预算区间 [blocks×块字节, (blocks+1)×块字节)。
-
-    块数 = 预算 // 块字节，故一个块数对应一段左闭右开的预算区间。
-    """
-    return blocks * block_bytes, (blocks + 1) * block_bytes
-
-
-def drift_note(cells: dict[str, dict]) -> str | None:
-    """跨配置一致性判据：返回告警文本，一致时返回 None。
-
-    Args:
-        cells: {标签: 单格结果}，须含 `kv_blocks` 与 `kv_block_bytes`。
-               调用方只应传入**同一权重、同一长度**的若干格（如 B0 与 B2）。
-
-    两条判据，都不含拍脑袋的容差：
-
-    1. **块数区间必须相交**。块数 = 预算 // 块字节，故每格的块数反推出一段预算
-       区间；若各格区间的交集为空，就不存在任何一个预算能同时产生这些块数，
-       两格必然跑在不同环境下。举例：块字节 36.0 与 18.5625 MiB 时，
-       FP16 得 6 块要求预算 ∈ [216, 252) MiB、INT8 得 16 块要求 ∈ [297, 316) MiB，
-       两段不相交——「INT8 把池翻了 2.67 倍」不是量化的性质而是环境漂移。
-    2. **预算分子必须相等**（有记录时）。分子与 kvcache_dtype 无关，
-       相差超过 2% 即为环境漂移的直接证据。
-    """
-    usable = {k: v for k, v in cells.items() if v.get("kv_blocks") and v.get("kv_block_bytes")}
-    if len(usable) < 2:
-        return None
-    notes = []
-
-    ranges = {k: implied_budget_range(v["kv_blocks"], v["kv_block_bytes"]) for k, v in usable.items()}
-    lower = max(lo for lo, _ in ranges.values())
-    upper = min(hi for _, hi in ranges.values())
-    if lower >= upper:
-        detail = "，".join(
-            f"{k} {v['kv_blocks']} 块⇒预算 ∈ [{lo / 2**20:.0f}, {hi / 2**20:.0f}) MiB"
-            for (k, v), (lo, hi) in zip(usable.items(), ranges.values())
-        )
-        big, small = (
-            max(usable.items(), key=lambda kv: kv[1]["kv_block_bytes"]),
-            min(usable.items(), key=lambda kv: kv[1]["kv_block_bytes"]),
-        )
-        ratio = small[1]["kv_blocks"] / big[1]["kv_blocks"]
-        notes.append(
-            f"块数反推的预算区间无交集（{detail}）——不存在能同时产生这些块数的预算，"
-            f"故 {small[0]}/{big[0]} = {ratio:.2f}× 不是量化的性质而是环境漂移"
-        )
-
-    budgets = {k: v["budget_bytes"] for k, v in usable.items() if v.get("budget_bytes")}
-    if len(budgets) >= 2:
-        lo, hi = min(budgets.values()), max(budgets.values())
-        if hi - lo > _BUDGET_TOLERANCE * hi:
-            detail = "，".join(f"{k} {v / 2**20:.0f} MiB" for k, v in budgets.items())
-            notes.append(
-                f"预算分子跨配置不一致（{detail}，相差 {(hi - lo) / 2**20:.0f} MiB）"
-                f"——分子与 kvcache_dtype 无关，差异来自环境显存漂移"
-            )
-    return "；".join(notes) if notes else None

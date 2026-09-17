@@ -15,7 +15,6 @@ from myvllm.engine.hybrid.state import (
     bind_hybrid_checkpoints_to_modules,
     bind_hybrid_state_to_modules,
     host_checkpoint_capacity,
-    hybrid_checkpoint_bytes,
     hybrid_state_bytes,
 )
 from myvllm.engine.hybrid.swap import (
@@ -57,7 +56,6 @@ class RuntimeMemoryPlan:
 @dataclass(frozen=True)
 class RuntimeResources:
     kv_cache: torch.Tensor
-    kv_scale_cache: torch.Tensor | None
     kv_score_sum: torch.Tensor | None
     hybrid_state_pool: HybridStatePool | None
     hybrid_state_checkpoints: HybridStateCheckpointPool | None
@@ -88,7 +86,7 @@ def plan_runtime_memory(
     必须在推导 KV block 数之前扣除；等 KV 池吃满预算后才在首次 capture 分配会 OOM。
     """
     hf_config = config.hf_config
-    # 检查点池与 staging 按检查点格式计字节，active pool 恒为 FP32 活动态；三者都是前向必须常驻的显存。
+    # active pool 按活动态格式、检查点池与 staging 按检查点格式计字节；三者都是前向必须常驻的显存。
     checkpoint_slots = (
         config.hybrid_state_cache_slots if is_hybrid_model(hf_config) and config.enable_prefix_cache else 0
     )
@@ -104,7 +102,7 @@ def plan_runtime_memory(
     active_slots = config.max_num_seqs * (1 + _spare_state_slots(config)) if is_hybrid_model(hf_config) else 0
     resident = (
         hybrid_state_bytes(hf_config, active_slots, config.hybrid_state_active_dtype)
-        + hybrid_checkpoint_bytes(hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype)
+        + hybrid_state_bytes(hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype)
         if active_slots
         else 0
     )
@@ -301,4 +299,4 @@ def allocate_runtime_resources(
         if allocated != planned:
             raise RuntimeError(f"hybrid swap host 页几何与 preflight 推导不一致：planned={planned}，allocated={allocated}")
         print("HYBRID_SWAP_HOST_POOL " + json.dumps(swap.host_pool_stats(), sort_keys=True), flush=True)
-    return RuntimeResources(payload, scale_cache, score_sum, state_pool, checkpoints, offload, swap)
+    return RuntimeResources(payload, score_sum, state_pool, checkpoints, offload, swap)

@@ -95,12 +95,8 @@ def set_w8a8_int8_gemm_backend(backend: str) -> None:
 
 def set_w8a8_fp8_gemm_backend(backend: str) -> None:
     global _W8A8_FP8_GEMM_BACKEND
-    assert backend in (
-        "scaled_mm",
-        "triton_epilogue",
-        "cutlass",
-        "cuda",
-    )
+    if backend not in ("scaled_mm", "triton_epilogue", "cutlass", "cuda"):
+        raise ValueError("W8A8 FP8 GEMM backend 必须是 'scaled_mm'、'triton_epilogue'、'cutlass' 或 'cuda'")
     _W8A8_FP8_GEMM_BACKEND = backend
 
 

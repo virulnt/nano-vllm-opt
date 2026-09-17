@@ -3,16 +3,16 @@
 只有输出由唯一 Linear 组消费的 RMSNorm 可以折叠缩放；正式 W8A8 路径只加载 compressed-tensors 产物，不使用本模块。
 """
 
-from datetime import datetime, timezone  # noqa: I001
 from collections.abc import Iterable, Sequence
+from datetime import UTC, datetime
 
 import torch
 
-from myvllm.layers.quant import quant_per_channel
 from myvllm.quant.artifact import (
     CalibrationManifest,
     QuantConfigError,
 )
+from myvllm.quant.rtn import quant_per_channel
 
 # scale 与 absmax 的下界。LLMC 用的也是 1e-5：低于它的通道本来就没有信息量，
 # 再往下取只会让 1/w 把噪声放大成主导项。
@@ -38,8 +38,21 @@ SMOOTH_GROUPS = {
     "mlp": ("post_attention_layernorm", ("mlp.gate_proj", "mlp.up_proj")),
 }
 
+# fold 假设 RMSNorm 输出为 `x_hat * gamma`。Qwen3.5 等 `(1 + gamma)` 参数化的 norm 做 `gamma /= s`
+# 会静默破坏等价性，因此只放行已确认乘 gamma 且层命名匹配 SMOOTH_GROUPS 的模型
+# （transformers 5.10.1 的 Qwen3RMSNorm / LlamaRMSNorm）。
+FOLDABLE_MODEL_TYPES = ("qwen3", "llama")
+
 
 # --- 纯函数 --------------------------------------------------------------------
+
+
+def check_foldable_model_type(model_type: object) -> None:
+    """拒绝 RMSNorm 参数化不是 `x_hat * gamma` 的模型。"""
+    if model_type not in FOLDABLE_MODEL_TYPES:
+        raise QuantConfigError(
+            f"SmoothQuant fold 只支持 model_type {FOLDABLE_MODEL_TYPES}，实际是 {model_type!r}"
+        )
 
 
 def _check_1d_finite(name: str, tensor: torch.Tensor) -> torch.Tensor:
@@ -114,6 +127,7 @@ def compute_group_weight_absmax(weights: Iterable[torch.Tensor]) -> torch.Tensor
     return absmax
 
 
+@torch.no_grad()
 def fold_rmsnorm_linears(
     norm_weight: torch.Tensor,
     linear_weights: Sequence[torch.Tensor],
@@ -149,8 +163,7 @@ def quantize_weight_per_channel(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """per-output-channel 对称 W8：返回 `(int8 [N,K], fp16 scale [N])`。
 
-    直接复用 runtime 的 `quant_per_channel()`，包括它"用 FP32 scale 取整、落盘 FP16 scale"
-    的既有契约。导出侧另写一份公式，就意味着产物与推理路径从第一天起就不是同一个东西。
+    复用离线 RTN helper，取整与返回使用同一个 FP16 scale；不接入引擎加载路径。
     """
     if weight.ndim != 2:
         raise QuantConfigError(f"weight 必须是二维 [N, K]，实际 shape={tuple(weight.shape)}")
@@ -160,7 +173,7 @@ def quantize_weight_per_channel(
 def build_calibration_manifest(
     *,
     method: str,
-    alpha: float,
+    alpha: float | None,
     dataset_name: str,
     dataset_fingerprint: str,
     num_samples: int,
@@ -173,7 +186,7 @@ def build_calibration_manifest(
     """组装 `calibration_manifest.json`，让一次校准可以被原样回放。"""
     return CalibrationManifest(
         method=method,
-        alpha=float(alpha),
+        alpha=None if alpha is None else float(alpha),
         dataset_name=dataset_name,
         dataset_fingerprint=dataset_fingerprint,
         num_samples=num_samples,
@@ -181,5 +194,5 @@ def build_calibration_manifest(
         seed=seed,
         source_model=source_model,
         source_revision=source_revision,
-        created_at=created_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        created_at=created_at or datetime.now(UTC).isoformat(timespec="seconds"),
     )

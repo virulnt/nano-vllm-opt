@@ -54,12 +54,8 @@ def _run(args) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     tables = tuple(frozen.matrix)
-    group_tables = tuple(table for table in tables if table in rforch.GROUP_TABLES)
-    cell_tables = tuple(table for table in tables if table not in rforch.GROUP_TABLES)
-    requests = rforch.build_cell_requests(frozen, cell_tables)
-    groups = [group for _ in group_tables for group in rforch.build_table3_groups(frozen)]
-    print(f"批次 {frozen.batch_id}，配置指纹 {fingerprint[:16]}…，"
-          f"共 {len(requests)} 格 + {len(groups)} 组", flush=True)
+    requests = rforch.build_cell_requests(frozen, tables)
+    print(f"批次 {frozen.batch_id}，配置指纹 {fingerprint[:16]}…，共 {len(requests)} 格", flush=True)
 
     (out / "pilot-config.json").write_text(
         Path(args.config).read_text(encoding="utf-8"), encoding="utf-8"
@@ -93,30 +89,7 @@ def _run(args) -> int:
             + (f" ← {cell['error']}" if cell["status"] != "ok" else ""),
             flush=True,
         )
-    for index, group in enumerate(groups, start=1):
-        started = time.perf_counter()
-        workdir = workdir_root / "pilot" / group.table / f"g{group.group}"
-        cells = rforch.run_table3_group(
-            group,
-            batch_dir=out,
-            phase="pilot",
-            frozen_fingerprint=fingerprint,
-            worker=lambda payload, _w=workdir: rforch.subprocess_worker(
-                payload, workdir=_w / payload["recovery"]
-            ),
-            artifact_path=(group.model_path
-                           if (Path(group.model_path) / "artifact_manifest.json").is_file()
-                           else None),
-        )
-        failures += sum(cell["status"] != "ok" for cell in cells)
-        print(
-            f"[组 {index}/{len(groups)}] {group.table} g{group.group}: "
-            f"{sum(cell['status'] == 'ok' for cell in cells)}/{len(cells)} 档成功 "
-            f"({time.perf_counter() - started:.1f}s)",
-            flush=True,
-        )
-
-    print(f"完成：{len(requests)} 格 + {len(groups)} 组，失败 {failures} 项；"
+    print(f"完成：{len(requests)} 格，失败 {failures} 项；"
           f"结果在 {out / 'pilot'}", flush=True)
     return int(bool(failures))
 
@@ -153,7 +126,7 @@ def main(argv=None) -> int:
     pilot.add_argument("--config", default=str(FULL_CONFIG), help="完整工作负载配置")
     pilot.add_argument("--out", required=True, help="本地结果目录（应为空；续跑时为中断的批次目录）")
     pilot.add_argument("--resume", action="store_true",
-                       help="跳过同一冻结配置下已成功落盘的格（仅 cell 表；Table 3 的组照常重跑）")
+                       help="跳过同一冻结配置下已成功落盘的格")
 
     render = sub.add_parser("render", help="从 pilot 结果生成 README 表格")
     render.add_argument("--batch", required=True, help="pilot 的输出目录")

@@ -18,7 +18,7 @@ SCHEMA_VERSION = "serving_metrics_v2"
 QUANTILE_METHOD = "nearest_rank"
 DEFAULT_QUANTILES: tuple[int, ...] = (50, 95, 99)
 
-# §5.2 样本门槛：不满足时该格只能标 exploratory，不得写入 README headline。
+# 样本门槛：不满足时该格只能标 exploratory，不得写入 README headline。
 MIN_AGGREGATE_REQUESTS = 1000
 MIN_SEED_REQUESTS = 100
 
@@ -51,7 +51,7 @@ def _is_number(value: Any) -> bool:
 
 
 def validate_record(record: Mapping[str, Any]) -> None:
-    """校验单条 request record 具备 §4.1 全部字段；不校验取值范围。"""
+    """校验单条 request record 具备 `_REQUIRED_RECORD_FIELDS` 全部字段；不校验取值范围。"""
     missing = [field for field in _REQUIRED_RECORD_FIELDS if field not in record]
     if missing:
         raise SchemaError(f"request record 缺少字段：{missing}")
@@ -115,8 +115,8 @@ def meets_joint_slo(record: Mapping[str, Any], *, ttft_ms: float, tpot_ms: float
     """联合 TTFT + request TPOT 判定。
 
     timeout、未首 token、未完成均判失败，不从判定中剔除——它们必须留在 SLO 分母里。
-    输出恰好 1 token 的请求没有 request TPOT，此时只受 TTFT 约束（§4.1 明确约束，
-    不是"数据缺失所以跳过"）。
+    输出恰好 1 token 的请求没有 request TPOT，此时只受 TTFT 约束（这是
+    定义，不是"数据缺失所以跳过"）。
     """
     if record.get("timed_out"):
         return False
@@ -198,7 +198,7 @@ def failure_counts(records: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {"num_timed_out": timed_out, "num_failed": failed}
 
 
-# --- measurement-window 速率与聚合指标（§4.2） -----------------------------------
+# --- measurement-window 速率与聚合指标 -----------------------------------------
 
 
 def _in_measurement_window(value: Any, *, start_s: float | None, end_s: float | None) -> bool:
@@ -303,7 +303,7 @@ def cell_metrics(
     measurement_start_s: float | None = None,
     measurement_end_s: float | None = None,
 ) -> dict[str, Any]:
-    """单个 `(stage, workload, offered_rate, seed)` 格的完整聚合指标（§4.2）。"""
+    """单个 `(stage, workload, offered_rate, seed)` 格的完整聚合指标。"""
     cohort = _measurement_cohort(records, start_s=measurement_start_s, end_s=measurement_end_s)
     ttfts = [value for record in cohort if (value := ttft_s(record)) is not None]
     tpots = [value for record in cohort if (value := request_tpot_s(record)) is not None]
@@ -328,7 +328,7 @@ def cell_metrics(
 
 
 def sample_profile(*, per_seed_counts: Sequence[int], declared_profile: str = "confirmation") -> str:
-    """按声明 profile 与 §5.2 样本门槛判定 `confirmation`/`exploratory`。
+    """按声明 profile 与样本门槛判定 `confirmation`/`exploratory`。
 
     足够多的 scan 样本仍是 scan，不能因为请求数恰好超过门槛就升级为正式结论；
     confirmation 则至少需要三个独立 seed、每 seed 100 条和聚合 1,000 条。
@@ -351,7 +351,7 @@ def aggregate_seed_cells(
     分位数与 SLO 用汇合后的逐请求样本重算，不对每个 seed 已算好的分位数再聚合
     （个位数 seed 数下对分位数取平均/中位数不是任何标准意义上的分位数）。速率类
     对每个 seed 的（分子, 分母）求和后统一相除：多个 seed 是同一系统的独立重复
-    实验，各自的 measurement duration 顺序相加，与单 seed 的 `measurement_rates`
+    实验，各自的 measurement duration 顺序相加，与单个 cell 的 `measurement_rates`
     使用同一定义。
 
     Args:
@@ -396,7 +396,7 @@ def aggregate_seed_cells(
     }
 
 
-# --- 时间序列分箱（§4.4） ---------------------------------------------------------
+# --- 时间序列分箱 ---------------------------------------------------------------
 
 
 def _mean_optional(values: Sequence[float | None]) -> float | None:
@@ -481,11 +481,6 @@ def bin_timeline(samples: Sequence[Mapping[str, Any]], *, bin_s: float = 1.0) ->
         rows.append(row)
         prev = row
     return rows
-
-
-def filter_phase(rows: Sequence[Mapping[str, Any]], phase: str) -> list[dict[str, Any]]:
-    """只保留指定 phase 的分箱行；用于把 drain 从 measurement 窗口的读数中挡出去。"""
-    return [dict(row) for row in rows if row.get("phase") == phase]
 
 
 # --- hybrid 检查点计数器的窗口拆分 -------------------------------------------------

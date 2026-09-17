@@ -101,7 +101,7 @@ class Scheduler:
     def __init__(self, config: Config):
         # 所有字段直接从 config 读取，不在本类里重复 Config 的默认值——Config 是
         # 执行路径的唯一事实源。传非 Config 对象（测试桩）必须显式
-        # 提供 Scheduler 会读到的全部字段，见 `tests/helpers/scheduler_config.py`。
+        # 提供 Scheduler 会读到的全部字段。
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
@@ -204,12 +204,6 @@ class Scheduler:
         if runner.stats is not self.stats:
             raise ValueError("active KV eviction 必须与 scheduler 共享同一个 EvictionStats")
         self.eviction = runner
-
-    def clear_kv_pressure_history(self) -> None:
-        """清除上一轮 workload 的 CRITICAL 资格，保留累计统计。"""
-        self.kv_pressure_critical = False
-        self.recent_preemptions.clear()
-        self._last_critical_step = -1
 
     def _update_pressure_state(self) -> None:
         """按真实 KV pool utilization 与近期 preemption 更新二态滞回机。"""
@@ -422,6 +416,9 @@ class Scheduler:
                         self._restore_deferred = True
                     break
                 if seq.gdn.tier == "host" and num_cached_blocks > 0:
+                    if self._prior_run_holds_restore_resources(seq):
+                        self._restore_deferred = True
+                        break
                     if staging_waited_seq is not seq and self._wait_for_prefix_staging():
                         # 等来的那趟恢复落地时会把回填发布进 GPU，本请求可能已能从 GPU 命中
                         # 同一前缀；沿用等待前的 host 命中会白走一趟 H2D。原位重新规划，
@@ -610,6 +607,19 @@ class Scheduler:
             # 传输已经落地，资源没有理由再压一步。
             self.poll_prefix_restores()
         return True
+
+    def _prior_run_holds_restore_resources(self, seq: Sequence) -> bool:
+        """被抢占后重新入场的请求，上一次运行是否还占着 host 恢复要用的资源。
+
+        host 恢复在 schedule 内就为 ``seq_id`` 预留 active slot，而本步被抢占者的旧 slot 要等
+        engine 在 schedule 返回后按 ``dead_seq_ids`` 释放；同一 ``seq_id`` 再预留会被 state pool
+        拒绝。上一次运行的恢复租约未落地时，transfer 层按 ``(seq_id, host_slot)`` 登记的那一趟
+        也还在，再发起同键的一趟会把它顶掉。旧 slot 在本步结束前释放，租约在 DMA 落地后的
+        poll 里归还，所以推迟是有界的，不必降级成更浅的命中。
+        """
+        return seq.seq_id in self.dead_seq_ids or any(
+            lease.seq_id == seq.seq_id for lease in self.prefix_restore_leases
+        )
 
     def _wait_for_prefix_staging(self) -> bool:
         """staging 已耗尽且有在途恢复时，忙等最老一趟落地，返回是否等过。

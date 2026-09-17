@@ -10,18 +10,6 @@ from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataV
 from myvllm.utils.context import reset_context, set_context
 
 
-def tensor_identity(tensor: torch.Tensor) -> tuple:
-    """返回决定 graph tensor 身份的内存与 layout 信息。"""
-    return (
-        tensor.data_ptr(),
-        tensor.storage_offset(),
-        tensor.dtype,
-        str(tensor.device),
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
-    )
-
-
 HYBRID_DENSE_BUCKET_LIMIT = 32
 
 
@@ -46,10 +34,7 @@ class CUDAGraphManager:
         # 持有 capture 输出，避免共享 graph pool 复用其 storage。
         self.outputs: dict[int, torch.Tensor] = {}
         # 强引用 capture 使用的 persistent metadata views。
-        self.captured_refs: dict[
-            int,
-            dict[str, tuple[torch.Tensor, tuple]],
-        ] = {}
+        self.captured_refs: dict[int, dict[str, torch.Tensor]] = {}
         self.signature: tuple[str, ...] | None = None
         self._hybrid = False
 
@@ -199,8 +184,8 @@ class CUDAGraphManager:
     def _capture_refs(
         self,
         view: DecodeMetadataView,
-    ) -> dict[str, tuple[torch.Tensor, tuple]]:
-        """记录并强引用 capture 使用的 metadata views。"""
+    ) -> dict[str, torch.Tensor]:
+        """校验并强引用 capture 使用的 metadata views。"""
         fields = {
             "input_ids": view.input_ids,
             "positions": view.positions,
@@ -219,25 +204,9 @@ class CUDAGraphManager:
             base = device_tensors[name]
             if tensor.data_ptr() != base.data_ptr() or tensor.dtype != base.dtype or tensor.device != base.device:
                 raise RuntimeError(f"capture 视图字段 {name} 不是 DecodeMetadataBuffers 的前缀视图")
-            refs[name] = (
-                tensor,
-                tensor_identity(tensor),
-            )
+            refs[name] = tensor
 
         return refs
-
-    def verify_captured_refs(self, batch_size: int) -> None:
-        """诊断 capture 后 metadata tensor 身份是否变化。"""
-        refs = self.captured_refs[batch_size]
-        device_tensors = self.buffers.device_tensors()
-
-        for name, (tensor, identity) in refs.items():
-            base = device_tensors[name]
-            current = base[: tensor.shape[0]]
-            if tensor_identity(tensor) != identity or tensor_identity(current) != identity:
-                raise RuntimeError(
-                    f"bucket {batch_size} 的 {name} 身份已变化：{identity} vs {tensor_identity(current)}"
-                )
 
     def replay(
         self,

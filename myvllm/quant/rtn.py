@@ -1,97 +1,106 @@
-"""提供 RTN 与 GPTQ v1 W4 layout 的纯函数，作为 checkpoint 格式验证和反量化 oracle。
+"""离线 RTN：llm-compressor 正式导出接口，以及独立的 INT8 数值 oracle。
 
-``qweight`` 沿 K 每八个 int4 低位优先打包；真实零点为 8，而 v1 ``qzeros`` 的存储值为 7，读取该字段的消费者必须先加一还原。
+`quantize_rtn` / `run_rtn` 用 QuantizationModifier 导出 compressed-tensors；FP8 主线无需校准数据，
+激活使用动态 per-token scale。它们不调用下方的自研 INT8 纯函数。
+
+`quant_per_channel` 仅作数值 oracle，不接入引擎加载路径。它使用 ``absmax / 127`` 与 [-127, 127]，
+compressed-tensors 使用 ``absmax / 127.5`` 与 [-128, 127]，两者不能逐位对拍。
 """
+
+from pathlib import Path
+from typing import Any
 
 import torch
 
-# 对称 4bit 的真实零点
-GPTQ_ZERO_POINT = 8
-# v1 checkpoint 里 qzeros 的存储值（= 真实零点 - 1）
-GPTQ_V1_STORED_ZERO = 7
-# 每个 int32 打包多少个 4bit 值
-PACK_FACTOR = 8
-# 对称 4bit 的正半幅：量化到 [-7, 7] 再加零点
-_SYM_MAX = 7.0
-# scale 的下界必须取 fp16 能表示的最小正规数：scale 落盘就是 fp16，任何比这更小的
-# 下界都会在 .to(float16) 时归零，守卫等于没写。归零的后果是整个 group 静默变成 0，
-# 而逐权重误差被其余正常 group 稀释掉，测试抓不住。
-# （Qwen3-4B 实测最小非零 scale 8.4e-5，只比这个值高 1.4 倍，余量并不宽。）
-_MIN_SCALE = torch.finfo(torch.float16).tiny
+from myvllm.quant import common
+
+# FP16 最小正 subnormal。下界取它而不是最小正规数 6.1e-5：后者会把 absmax < 127 * 6.1e-5
+# 的行的 scale 抬高，可用码值随之变少；subnormal 仍然能被 FP16 精确表示，不会归零。
+_FP16_MIN_SUBNORMAL = 2.0**-24
 
 
-def quantize_group_sym(w: torch.Tensor, g_size: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
-    """对称 group RTN 量化。
+def _fp16_scale_ceil(scale: torch.Tensor) -> torch.Tensor:
+    """把 FP32 scale 舍入为不小于原值的最近 FP16，供取整与落盘共用。
+
+    取整必须使用落盘后的 FP16 scale，否则反量化端看到的 scale 与取整时不同，码值不再是
+    最近点。向上舍入保证 ``|w| / scale <= qmax``，FP16 舍入不会引入截断。
+    """
+    scale = scale.clamp(min=_FP16_MIN_SUBNORMAL)
+    rounded = scale.to(torch.float16)
+    # 正 FP16 的位模式随数值单调递增，加一即为下一个可表示值。
+    below = (rounded.float() < scale).to(torch.int16)
+    rounded = (rounded.view(torch.int16) + below).view(torch.float16)
+    if not bool(torch.isfinite(rounded).all()):
+        raise ValueError("权重 absmax 过大，scale 超出 FP16 可表示范围")
+    return rounded
+
+
+def quant_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """离线 per-output-channel INT8 RTN，返回 int8 [N, K] 与 FP16 scale [N]。"""
+    if w.ndim != 2 or not w.is_floating_point() or not bool(torch.isfinite(w).all()):
+        raise ValueError("权重必须是有限的二维浮点张量")
+    weight = w.detach().float()
+    scale = _fp16_scale_ceil(weight.abs().amax(dim=-1) / 127.0)
+    payload = (weight / scale.float()[:, None]).round().clamp(-127, 127).to(torch.int8)
+    return payload, scale
+
+
+def quantize_rtn(
+    model: Any,
+    tokenizer: Any,
+    output_dir: str | Path,
+    *,
+    scheme: str = "w8a8_fp8",
+    ignore: list[str] | tuple[str, ...] = ("lm_head",),
+) -> Any:
+    """对已加载模型做无校准 RTN，写出标准 compressed-tensors。
 
     Args:
-        w: (N, K) 权重，nn.Linear 的原始朝向（输出维在前）。fp16/bf16 直接传，
-           不必先 .float()——内部会在转置那一步一并升到 fp32
-        g_size: group 大小，须整除 K
+        model: 调用方持有的模型，oneshot 会原地修改参数。
+        tokenizer: 与模型匹配的 tokenizer，随产物保存。
+        output_dir: 不存在或为空的输出目录。
+        scheme: 引擎量化模式；默认 FP8，也支持显式 INT8 RTN。
+        ignore: 不量化的模块名或正则，必须包含 `lm_head`；Qwen3.5 调用方还须排除视觉塔与 MTP。
 
     Returns:
-        q: (K, N) uint8，取值 [0, 15]，已加零点 8——注意转置成了 GPTQ 的 K-major
-        scales: (K // g_size, N) fp16
+        oneshot 返回的量化模型。
+
+    Raises:
+        ValueError: 方案、ignore 或输出目录不合法。
+        ImportError: 缺少 llmcompressor；不降级为自研 oracle。
     """
-    n, k = w.shape
-    assert k % g_size == 0, f"K={k} 不能被 group 大小 {g_size} 整除"
-    # 先转置后升精度：反过来会多一份全尺寸 fp32 中间张量，且慢三成
-    wt = w.t().contiguous().float()  # (K, N)
-    absmax = wt.reshape(k // g_size, g_size, n).abs().amax(dim=1)  # (K//g, N)
-    scales = (absmax / _SYM_MAX).clamp(min=_MIN_SCALE)
-    scales_exp = scales.repeat_interleave(g_size, dim=0)  # (K, N)
-    q = (wt / scales_exp).round().to(torch.int32) + GPTQ_ZERO_POINT
-    return q.clamp(0, 15).to(torch.uint8), scales.to(torch.float16)
+    if scheme not in common.SCHEMES:
+        raise ValueError(f"RTN 只支持 {tuple(common.SCHEMES)}，实际为 {scheme!r}")
+    if "lm_head" not in ignore:
+        raise ValueError("lm_head 不量化，ignore 必须包含 'lm_head'")
+    output = common.check_output_dir(output_dir)
+
+    from llmcompressor import oneshot
+    from llmcompressor.modifiers.quantization import QuantizationModifier
+
+    recipe = QuantizationModifier(targets="Linear", scheme=common.SCHEMES[scheme], ignore=list(ignore))
+    # 权重 observer 只看权重；激活 scale 在推理时计算，不得为此加载数据集或执行校准 forward。
+    return oneshot(model=model, tokenizer=tokenizer, recipe=recipe, output_dir=str(output))
 
 
-def pack_int4_gptq(q: torch.Tensor) -> torch.Tensor:
-    """(K, N) uint8 nibble → (K//8, N) int32，沿 K 方向 LSB-first 打包。"""
-    k, n = q.shape
-    assert k % PACK_FACTOR == 0, f"K={k} 不能被 {PACK_FACTOR} 整除"
-    # 在 int64 上累加：最高那个 nibble 要左移 28 位，15 << 28 已超出 int32 正区间，
-    # 直接在 int32 上做会丢位；累加完再整体转 int32（按位截断，与 GPTQ 一致）。
-    grouped = q.to(torch.int64).reshape(k // PACK_FACTOR, PACK_FACTOR, n)
-    packed = torch.zeros(k // PACK_FACTOR, n, dtype=torch.int64, device=q.device)
-    for i in range(PACK_FACTOR):
-        packed |= (grouped[:, i, :] & 0xF) << (4 * i)
-    return packed.to(torch.int32)
+def run_rtn(source: str | Path, output: str | Path, *, scheme: str = "w8a8_fp8") -> None:
+    """从本地 HF checkpoint 生成 RTN 产物与 artifact manifest，不创建校准记录。
 
-
-def unpack_int4_gptq(qweight: torch.Tensor) -> torch.Tensor:
-    """(K//8, N) int32 → (K, N) uint8，pack_int4_gptq 的逆。"""
-    rows, n = qweight.shape
-    shifts = 4 * torch.arange(PACK_FACTOR, device=qweight.device, dtype=torch.int32)
-    # 负数右移是算术移位、会拖高位符号，但随后的 & 0xF 把它们全掩掉
-    q = (qweight.unsqueeze(1) >> shifts.view(1, PACK_FACTOR, 1)) & 0xF
-    return q.reshape(rows * PACK_FACTOR, n).to(torch.uint8)
-
-
-def dequant_gptq_sym(qweight: torch.Tensor, scales: torch.Tensor, g_size: int) -> torch.Tensor:
-    """反量化回 (N, K) fp16，零点按 Marlin 的约定硬编码为 8（不读 qzeros）。
-
-    名字里的 sym 是硬前提，不是修饰：只对 sym=True 的 checkpoint 成立。喂一个
-    非对称的进来不会报错，会安静地算出错误权重——这正是量化路径最难查的一类故障，
-    所以把前提写进函数名，让调用方在写下这个名字时就得先确认它。
+    模型按原架构加载并原地量化，Qwen3.5 保持 `model.language_model.*`；输出非空或架构不受支持时
+    在加载权重前报 ValueError。缺少可选工具链时显式报 ImportError，不加载 datasets。
     """
-    q = unpack_int4_gptq(qweight).to(torch.float32)  # (K, N)
-    scales_exp = scales.float().repeat_interleave(g_size, dim=0)
-    w = (q - GPTQ_ZERO_POINT) * scales_exp  # (K, N)
-    return w.t().contiguous().to(torch.float16)
+    if scheme not in common.SCHEMES:
+        raise ValueError(f"RTN 只支持 {tuple(common.SCHEMES)}，实际为 {scheme!r}")
+    source, output = Path(source).expanduser(), common.check_output_dir(output)
+    model_type = common.read_model_type(source)
 
+    from transformers import AutoTokenizer
 
-def make_qzeros_v1_sym(k: int, n: int, g_size: int, device=None) -> torch.Tensor:
-    """产 v1 对称量化的常量 qzeros：(K//g, N//8) int32，每 nibble 为 7。
-
-    nano-vllm 自己不读 qzeros（Marlin 隐含零点 8），写它纯粹是为了兼容旧 GPTQ v1
-    的对称零点约定，仅供格式 oracle 使用；生产产物采用 compressed-tensors。
-    """
-    assert n % PACK_FACTOR == 0, f"N={n} 不能被 {PACK_FACTOR} 整除"
-    assert k % g_size == 0, f"K={k} 不能被 group 大小 {g_size} 整除"
-    word = 0
-    for i in range(PACK_FACTOR):
-        word |= GPTQ_V1_STORED_ZERO << (4 * i)  # 0x77777777，正数不溢出
-    return torch.full((k // g_size, n // PACK_FACTOR), word, dtype=torch.int32, device=device)
-
-
-def make_g_idx(k: int, g_size: int, device=None) -> torch.Tensor:
-    """产 desc_act=False 的顺序 g_idx：(K,) int32 == arange(K) // g_size。"""
-    return torch.arange(k, dtype=torch.int32, device=device) // g_size
+    tokenizer = AutoTokenizer.from_pretrained(str(source))
+    model = common.load_model(source, model_type)
+    print(f"[rtn] {source} → {output}：{scheme}，无平滑、无校准", flush=True)
+    quantize_rtn(model, tokenizer, output, scheme=scheme, ignore=common.quantization_ignore(model_type))
+    common.drop_non_linear_ignores(output, model)
+    # 先定稿 config，再哈希所有产物文件；无校准流程不伪造 calibration_manifest。
+    common.write_artifact_manifest(output, str(source.resolve()), common.checkpoint_digest(source), scheme, method="rtn")
+    print(f"[rtn] 写出 {output}", flush=True)

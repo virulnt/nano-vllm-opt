@@ -1,6 +1,5 @@
-"""Serving 与相邻 benchmark（prefix cache、ARC 论文实验、eviction 诊断）共用的基础
-设施：stage/workload 解析、引擎旋钮、prompt 与 warmup helper、调度压力探针、KV 池
-一致性校验、worker 失败诊断与通用渲染 helper。
+"""Serving 与 README 测量 worker 共用的基础设施：stage/workload 解析、引擎旋钮、
+prompt 与 warmup helper、调度压力探针、worker 失败诊断与通用渲染 helper。
 
 不判定 SLO、容量或吞吐结论——那些收敛在 `serving_metrics.py`；本模块只提供构建
 被测系统与描述其观测状态所需的可复用零件，因此不 import `serving_metrics`。
@@ -14,7 +13,6 @@ from dataclasses import asdict, dataclass, replace
 from random import Random
 from typing import Any
 
-from myvllm.config import Config
 from myvllm.preflight import _OPERATOR_BACKEND_ALIASES
 
 _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
@@ -49,29 +47,6 @@ _DEFAULT_STAGE_LABEL = "default"
 # `bench_serving.py` 的 `_WORKLOAD_SLO` — 阈值是判读参数，不属于本模块的构建期职责。
 _DEFAULT_SLO_TTFT_MS = 500.0
 _DEFAULT_SLO_TPOT_MS = 30.0
-
-# 瓶颈判定阈值：达到即认为该资源已被打满。取 0.9 而不是 1.0，因为 block 粒度与
-# chunked prefill 的收尾都会让峰值差一点点到不了满。
-_KV_SATURATED = 0.9
-_TOKEN_BUDGET_SATURATED = 0.9
-
-# KV 池跨格的相对极差容差。实测同配置各格仍有约 0.3% 漂移（warmup 的 activation
-# 峰值本身不是逐字节确定的），逐字节相等会把每次运行都标成不一致，噪声淹没真信号。
-_CAPACITY_TOLERANCE = 0.02
-
-
-def parse_int_list(text: str, *, name: str) -> list[int]:
-    """解析逗号分隔正整数列表；重复值直接拒绝，避免同一格覆盖结果。"""
-    try:
-        values = [int(item) for item in text.split(",") if item]
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"{name} 必须是逗号分隔整数：{text!r}") from exc
-    if not values or any(value <= 0 for value in values):
-        raise argparse.ArgumentTypeError(f"{name} 必须是非空正整数列表：{text!r}")
-    if len(set(values)) != len(values):
-        raise argparse.ArgumentTypeError(f"{name} 不能包含重复值：{values!r}")
-    return values
-
 
 def parse_seed_list(text: str, *, name: str = "seeds") -> list[int]:
     """解析非负整数 seed 列表；0 是默认且合法的随机数种子。"""
@@ -429,50 +404,11 @@ def resolve_engine_knobs(args: argparse.Namespace) -> dict[str, int]:
     }
 
 
-# --- 瓶颈判定 --------------------------------------------------------------------
-
-
-def classify_bottleneck(
-    row: Mapping[str, Any],
-    *,
-    kv_threshold: float = _KV_SATURATED,
-    budget_threshold: float = _TOKEN_BUDGET_SATURATED,
-) -> str:
-    """按实测遥测机械判定该格被什么资源卡住。
-
-    只看三个观测量：KV 池峰值占用率、单步 token 预算峰值占用率、抢占次数。判据固定
-    且全部写在返回值旁边的表里，避免「看到某个数字变快了就说某个模块有效」。抢占
-    只可能因 KV 不足触发（`Scheduler.schedule` 里 `can_append` 失败才 preempt），
-    所以它与高 KV 占用率同属 KV-bound 证据。
-
-    Returns:
-        `"kv_bound"` | `"token_budget_bound"` | `"kv_and_token_budget_bound"` |
-        `"unsaturated"`（两项都没打满且无抢占）| `"unknown"`（遥测缺失）。
-    """
-    kv = row.get("kv_utilization_peak")
-    budget = row.get("token_budget_utilization_peak")
-    if not isinstance(kv, (int, float)) or isinstance(kv, bool):
-        return "unknown"
-    if not isinstance(budget, (int, float)) or isinstance(budget, bool):
-        return "unknown"
-    preemptions = row.get("preemptions")
-    preempted = isinstance(preemptions, (int, float)) and not isinstance(preemptions, bool) and preemptions > 0
-    kv_bound = preempted or kv >= kv_threshold
-    budget_bound = budget >= budget_threshold
-    if kv_bound and budget_bound:
-        return "kv_and_token_budget_bound"
-    if kv_bound:
-        return "kv_bound"
-    if budget_bound:
-        return "token_budget_bound"
-    return "unsaturated"
-
-
 def _utilization_fields(row: Mapping[str, Any], *, kv_blocks: int, max_num_batched_tokens: int) -> dict[str, Any]:
     """把峰值占用换算成利用率；分母取本次运行真实的池大小与单步 token 预算。
 
-    这两个比值是 `classify_bottleneck` 的全部输入。放在测量侧算而不是渲染侧算，是
-    因为分母（KV 块数、token 预算）属于该次运行的引擎状态，事后从别处凑会凑错。
+    放在测量侧算而不是渲染侧算，是因为分母（KV 块数、token 预算）属于该次运行的
+    引擎状态，事后从别处凑会凑错。
     """
     used = row.get("max_used_blocks")
     scheduled = row.get("max_total_scheduled_tokens")
@@ -486,48 +422,7 @@ def _utilization_fields(row: Mapping[str, Any], *, kv_blocks: int, max_num_batch
     }
 
 
-def capacity_consistency(
-    rows: Sequence[Mapping[str, Any]], *, tolerance: float = _CAPACITY_TOLERANCE
-) -> dict[str, Any]:
-    """检查同一 stage 的各格是否跑在同一个 KV 池上。
-
-    每格是独立子进程独立建引擎，`GPUWorker` 的资源分配读的是 `mem_get_info()` 这个
-    **全卡**空闲显存。桌面或别的进程占用一漂，各格 KV 池就不同大，而汇总只取第一个
-    成功格的容量当成整级的容量。不校验的话，环境漂移会被读成配置收益。
-
-    Returns:
-        `consistent` 在相对极差超过 `tolerance` 时为 False；`capacities` 始终列出
-        全部不同的容量值，`relative_spread` 给出实际相对极差，
-        `env_occupied_spread_bytes` 是同级各格「本进程 torch 之外的显存占用」极差。
-    """
-    capacities = sorted(
-        {
-            int(row["kv_tokens_capacity"])
-            for row in rows
-            if row.get("status") == "ok" and isinstance(row.get("kv_tokens_capacity"), (int, float))
-        }
-    )
-    env = [
-        row["env_occupied_bytes"]
-        for row in rows
-        if isinstance(row.get("env_occupied_bytes"), (int, float))
-        and not isinstance(row.get("env_occupied_bytes"), bool)
-    ]
-    relative_spread = (capacities[-1] - capacities[0]) / capacities[-1] if capacities else None
-    return {
-        "consistent": relative_spread is None or relative_spread <= tolerance,
-        "capacities": capacities,
-        "relative_spread": relative_spread,
-        "env_occupied_spread_bytes": (max(env) - min(env)) if len(env) >= 2 else None,
-    }
-
-
 # --- prompt 生成与引擎状态清理 ----------------------------------------------------
-
-
-def _workload_sequence_capacity(kv_tokens_capacity: int, block_size: int, tokens: int) -> int:
-    blocks_per_seq = (tokens + block_size - 1) // block_size
-    return kv_tokens_capacity // (blocks_per_seq * block_size) if blocks_per_seq else 0
 
 
 def _make_prompts(seed: int, repeat_index: int, count: int, prompt_tokens: int) -> list[list[int]]:
@@ -600,24 +495,14 @@ def _clear_prefix_cache_metadata(engine) -> None:
     engine.scheduler.block_manager.reset_prefix_cache()
 
 
-def _clear_kv_pressure_history(engine) -> None:
-    """隔离前后两次独立运行，避免上一次的 preemption 让下一次从 CRITICAL 起跑。"""
-    scheduler = engine.scheduler
-    scheduler.clear_kv_pressure_history()
-    scheduler.stats.max_kv_utilization = 0.0
-
-
 def warmup_shapes(engine, sampling_params_factory, prompt_len: int, max_batch: int = 1) -> None:
     """按本格实际会出现的 M（每步参与计算的 token 行数）逐个预热。
 
-    W8A8 的 int8 GEMM 挂 `@triton.autotune(key=["M", "N", "K"])`：M 在预填充是本步
-    的 token 数、在解码是本步的序列数。每出现一个没见过的 M，Triton 就跑一次约两秒
-    的配置扫描——它整个落在某一个请求的时间窗口里，能把该格的延迟抬高一个数量级，
-    测到的是调优而不是推理。序列陆续结束会让解码的 M 从 batch 一路递减到 1，故
-    1..max_batch 每个都要预热。
-
-    正式部署走 CUDA graph，各 batch 桶在捕获期就已定型，不存在这段抖动；这是 eager
-    基准必须自己补上的一步，不是引擎缺陷。
+    以 M 为 autotune key 的 Triton kernel（FLA 的 GDN 分块 kernel、Triton backend 的
+    GEMM 与激活量化）每遇到一个没见过的 M 就做一次配置扫描：M 在预填充是本步的 token
+    数、在解码是本步的序列数。扫描整个落在某一个请求的时间窗口里，能把该格的延迟抬高
+    一个数量级，测到的是调优而不是推理。序列陆续结束会让解码的 M 从 batch 一路递减到
+    1，故 1..max_batch 每个都要预热。
     """
     # 预填充侧：用与真实 prompt 等长的一条，覆盖 M = prompt_len；
     # max_tokens=2 顺带覆盖解码 M=1。

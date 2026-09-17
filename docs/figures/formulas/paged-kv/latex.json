@@ -1,8 +1,0 @@
-{
-  "page-address": "\\mathrm{page}=\\mathrm{block\\_table}[b,\\lfloor j/S\\rfloor]\\ ;\\quad \\mathrm{offset}=j\\% S",
-  "score": "\\mathrm{score}_j=(q\\cdot K_q[j])\\,s_K[j]/\\sqrt{D}",
-  "output": "\\mathrm{output}=\\sum_j\\mathrm{softmax}(\\mathrm{score})_j\\cdot s_V[j]\\cdot V_q[j]",
-  "pages": "K_q/V_q\\ \\mathrm{pages}",
-  "payload-shape": "\\mathrm{FP8\\ payload}\\ [P,S,H_{\\mathrm{kv}},D]",
-  "scale-shape": "\\mathrm{FP32\\ scale}\\ [P,S,H_{\\mathrm{kv}}]"
-}

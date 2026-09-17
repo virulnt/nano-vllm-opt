@@ -184,9 +184,6 @@ cython_debug/
 # Ruff stuff:
 .ruff_cache/
 
-# CI 安装清单：在 runner 上现生成，不入库
-ci-requirements.txt
-
 # 本地 benchmark / profiler 产物不是版本化事实源；协议 manifest 与原始样本保留在本机。
 /data/
 /logs/
@@ -207,7 +204,6 @@ ci-requirements.txt
 # Pi 跨 session 草稿是本地运行态；只保留目录用途说明。
 .clangd
 .clang-format
-.openwikiignore
 .pi/
 AGENTS.md
 
@@ -216,7 +212,6 @@ AGENTS.md
 
 # 实测摘要报告是本地事实源，同样不进入这个对外展示仓库；本地保留、README 仍引用其章节。
 /benchmark/results/
-openwiki
 
 # 本地 4B/27B 标定与 AutoDL 工具不入公开 9B 复现链；原路径与 data/ 备份均保留。
 /benchmark/autodl/
@@ -227,6 +222,6 @@ openwiki
 /benchmark/servegen-9b.json
 
 # 本地 kernel 检查脚本与 Claude 工作约定不入公开仓库；本地保留。
-/scripts/
 /.claude/
 /CLAUDE.md
+/.serena/

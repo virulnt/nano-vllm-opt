@@ -76,14 +76,13 @@ def file_sha256(path: Path | str) -> str:
 # --- 读取与身份校验 -------------------------------------------------------------
 
 
-def load_cells(batch_dir: Path | str, *, phase: str = "pilot",
-               subdir: str | None = None) -> list[dict]:
+def load_cells(batch_dir: Path | str, *, phase: str = "pilot") -> list[dict]:
     """读入一个批次某个阶段的全部 cell，逐份校验身份后按稳定顺序返回。
 
     失败格照常返回（`status="error"`），完整 stdout/stderr 原样保留——只保留成功臂
     的结果表没法回答「有没有跑不起来的配置」，那正是最需要出现在报告里的信息。
     """
-    directory = subdir or phase
+    directory = phase
     batch_dir = Path(batch_dir)
     root = batch_dir / directory
     if not root.is_dir():
@@ -265,32 +264,6 @@ def paired_median_ratio(rows, *, table, baseline_arm, arm, value_key=None) -> di
         "baseline_median": median(p["baseline"] for p in pairs),
         "treatment_median": median(p["treatment"] for p in pairs),
     }
-
-
-def table_a_tpot_ratios(rows, *, table: str = "tableA_tpot") -> dict[str, dict]:
-    """Table A 的每一档都对 BF16 求比值，绝不对上一行。
-
-    对上一行会让第三档的数字变成「相对第二档」，读者却会按表头理解成「相对 BF16」；
-    这是同一张表里最容易被误读、也最容易被误写的一处。
-    """
-    spec = TABLES[table]
-    baseline = spec.baseline_arm
-    out: dict[str, dict] = {}
-    for arm in spec.arms:
-        if arm == baseline:
-            base_rows = [r for r in _rows_for(rows, table) if r.get("arm") == baseline]
-            values = [_measurement(r, spec.value_key) for r in base_rows]
-            if not values:
-                raise SummaryError(f"{table} 缺少基线 {baseline} 的样本")
-            out[arm] = {"ratio_vs_bf16": 1.0, "median": median(values), "n_pairs": len(values)}
-            continue
-        paired = paired_median_ratio(rows, table=table, baseline_arm=baseline, arm=arm)
-        out[arm] = {
-            "ratio_vs_bf16": paired["ratio"],
-            "median": paired["treatment_median"],
-            "n_pairs": paired["n_pairs"],
-        }
-    return out
 
 
 # --- 可比性 --------------------------------------------------------------------
@@ -750,52 +723,6 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
     return entry
 
 
-def _summarize_table3(cells: list[dict], blockers: list[str],
-                      sample_gate: list[str] | None = None, spec: TableSpec | None = None) -> dict:
-    gate = blockers if sample_gate is None else sample_gate
-    table = "table3"
-    spec = spec or TABLES[table]
-    entry, rows = _base_entry(cells, table, blockers, spec)
-    # recompute 不参与逐 token 一致性门禁：它重新 prefill 走 chunk kernel，且另一条
-    # 请求被抢占后本请求的 decode 批结构也随之改变，与 no_preempt 逐位等价从不是它的
-    # 设计保证，因此该差异只记录、不否决。hybrid_swap 行是异步 swap，同样改变批结构，
-    # 门禁改看同组同步 swap（批结构与 no_preempt 相同）的逐 token 结果。
-    def _correct(row: dict) -> bool:
-        observation = row.get("observation", {})
-        if row.get("arm") == "hybrid_swap":
-            return observation.get("sync_swap_token_identical") is True
-        return observation.get(spec.correctness_key) is True
-
-    bad = [row for row in _rows_for(cells, table)
-           if row.get("arm") != "recompute" and not _correct(row)]
-    entry["correctness_failures"] = [
-        {"arm": row.get("arm"), "group": row.get("group"), "path": row.get("_path")}
-        for row in bad
-    ]
-    if bad:
-        blockers.append(f"table3 的逐 token 一致性门禁未通过：{sorted({r.get('arm') for r in bad})}")
-    for arm in spec.arms:
-        arm_rows = [row for row in rows if row.get("arm") == arm and row.get("status") == "ok"]
-        arm_entry: dict[str, Any] = {
-            "wall_s": _absolute_stats([row["observation"]["wall_s"] for row in arm_rows]),
-            "recomputed_prefill_tokens": _absolute_stats([
-                row["observation"]["recomputed_prefill_tokens"] for row in arm_rows
-            ], allow_zero=True),
-        }
-        if arm not in spec.reference_arms:
-            arm_entry["stall_s"] = _absolute_stats([
-                _measurement(row, "stall_s") for row in arm_rows
-            ])
-        if arm != spec.baseline_arm and arm not in spec.reference_arms:
-            paired = paired_median_ratio(cells, table=table,
-                                         baseline_arm=spec.baseline_arm, arm=arm)
-            arm_entry["paired"] = paired
-            if paired["n_pairs"] < spec.min_pairs:
-                gate.append(f"table3/{arm} 仅 {paired['n_pairs']} 对，门槛 {spec.min_pairs}")
-        entry["arms"][arm] = arm_entry
-    return entry
-
-
 _PRESSURE_DIAGNOSTICS = (
     "preemptions", "swap_preemptions", "swap_overflow_recompute", "recomputed_prefill_tokens",
     "repeat_preemptions", "repeat_preemptions_no_progress", "proactive_swap_preemptions",
@@ -803,75 +730,6 @@ _PRESSURE_DIAGNOSTICS = (
 )
 _PRESSURE_SERVICE = ("output_throughput_tok_s", "e2e_p95_s", "itl_p99_s", "ttft_p95_s",
                      "e2e_p50_s", "itl_p50_s")
-
-
-_BURST_SERVICE = ("burst_makespan_s", "burst_stall_p99_s", "background_ttft_p99_s", "background_e2e_p99_s")
-_BURST_COUNTS = ("burst_requests", "burst_preempted_requests", "burst_preemptions", "burst_swap_preemptions",
-                 "burst_recomputed_prefill_tokens", "burst_repeat_preemptions",
-                 "burst_repeat_preemptions_no_progress", "burst_proactive_swap_preemptions",
-                 "burst_swap_overflow_recompute", "burst_swap_out_bytes", "burst_swap_in_bytes")
-
-
-def _summarize_burst(cells: list[dict], blockers: list[str], gate: list[str], spec: TableSpec) -> dict:
-    """突发口径：每臂取突发批完成时间、停顿与背景请求时延，逐对比较完成时间。
-
-    运行到全部完成，所以有未完成请求的格没有 makespan，直接否决 headline；没有抢占说明
-    突发没压出显存压力，同样否决。突发规模与实测压力比随表报出，不隐藏人为参数。
-    """
-    table = "table3_pressure"
-    entry, rows = _base_entry(cells, table, blockers, spec)
-    entry["measurement"] = "burst"
-    entry["scenarios"] = {}
-    for scenario in sorted({str(row.get("scenario", "")) for row in rows}):
-        scenario_rows = [row for row in rows if str(row.get("scenario", "")) == scenario]
-        scenario_entry: dict[str, Any] = {"arms": {}}
-        for arm in spec.arms:
-            arm_rows = [row for row in scenario_rows if row.get("arm") == arm and row.get("status") == "ok"]
-            if not arm_rows:
-                continue
-            observations = [row["observation"] for row in arm_rows]
-            if not all(obs.get("burst_complete") is True for obs in observations):
-                blockers.append(f"{table}/{scenario}/{arm} 突发批有未完成请求，没有可比的完成时间")
-                continue
-            arm_entry: dict[str, Any] = {"n": len(arm_rows)}
-            for key in _BURST_SERVICE:
-                values = [obs.get(key) for obs in observations]
-                if any(not isinstance(v, (int, float)) or isinstance(v, bool) for v in values):
-                    blockers.append(f"{table}/{scenario}/{arm} 缺少 {key}")
-                    continue
-                arm_entry[key] = _absolute_stats(values, allow_zero=True)
-            for key in _BURST_COUNTS:
-                values = [obs.get(key) for obs in observations]
-                arm_entry[key] = sum(values) if all(isinstance(v, int) for v in values) else None
-            arm_entry["burst_unfinished_background"] = sum(
-                int(obs.get("background_unfinished") or 0) for obs in observations)
-            ratios = [obs.get("burst_demand_ratio") for obs in observations]
-            arm_entry["burst_demand_ratio"] = (
-                _absolute_stats(ratios, allow_zero=True)
-                if all(isinstance(v, (int, float)) for v in ratios) else None)
-            total = (None if arm_entry["burst_preemptions"] is None or arm_entry["burst_swap_preemptions"] is None
-                     else arm_entry["burst_preemptions"] + arm_entry["burst_swap_preemptions"])
-            arm_entry["burst_total_preemptions"] = total
-            if total == 0 and spec.require_preemption:
-                blockers.append(f"{table}/{scenario}/{arm} 突发期间没有任何抢占，压力未打出")
-            arm_entry["kv_blocks"] = sorted({
-                row.get("resolved_config", {}).get("num_kvcache_blocks") for row in arm_rows} - {None})
-            if len(arm_rows) < spec.min_pairs:
-                gate.append(f"{table}/{scenario}/{arm} 仅 {len(arm_rows)} 次观测，门槛 {spec.min_pairs}")
-            scenario_entry["arms"][arm] = arm_entry
-        paired = {}
-        for arm in spec.arms:
-            if arm == spec.baseline_arm or arm not in scenario_entry["arms"] \
-                    or spec.baseline_arm not in scenario_entry["arms"]:
-                continue
-            try:
-                paired[arm] = paired_median_reduction(scenario_rows, table=table, baseline_arm=spec.baseline_arm,
-                                                      arm=arm, value_key="burst_makespan_s")
-            except SummaryError as exc:
-                blockers.append(f"{table}/{scenario}/{arm} 配对失败：{exc}")
-        scenario_entry["paired_burst_makespan"] = paired
-        entry["scenarios"][scenario] = scenario_entry
-    return entry
 
 
 def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
@@ -884,8 +742,6 @@ def _summarize_table3_pressure(cells: list[dict], blockers: list[str],
     gate = blockers if sample_gate is None else sample_gate
     table = "table3_pressure"
     spec = spec or TABLES[table]
-    if spec.measurement == "burst":
-        return _summarize_burst(cells, blockers, gate, spec)
     entry, rows = _base_entry(cells, table, blockers, spec)
     entry["scenarios"] = {}
     # 按 offered rate 从低到高排场景：压力轴要按强度读，不按场景名的字母序。
@@ -1021,11 +877,11 @@ def _seed_count(matrix: dict) -> int:
 
 def _seed_count_text(matrix: dict) -> str:
     count = _seed_count(matrix)
-    return "1 seed（单 seed）" if count == 1 else f"{count} seeds"
+    return "1 seed" if count == 1 else f"{count} seeds"
 
 
 def _repeat_text(matrix: dict) -> str:
-    """区分「同一负载重复」与「多个独立 seed」：单 seed 的重复只反映运行波动。"""
+    """区分「同一负载重复」与「多个独立 seed」：固定负载的重复只反映运行波动。"""
     groups = int(matrix.get("groups", 0))
     order = matrix.get("arm_order_by_group")
     if order:
@@ -1084,8 +940,6 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
     t1 = matrix.get("table1", {})
     t2 = matrix.get("table2", {})
     t2w = {**workload, **t2.get("workload", {})}
-    t3 = matrix.get("table3", {})
-    t3w = {**workload, **t3.get("workload", {})}
     t3p = matrix.get("table3_pressure", {})
     t3p_w = {**workload, **t3p.get("workload", {})}
     capa = matrix.get("tableA_capacity", {})
@@ -1120,7 +974,7 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
         )
     else:
         t2_protocol = (
-             f"scenarios=" + ", ".join(
+             "scenarios=" + ", ".join(
                  f"{name}: {spec.get('revisit_docs')} docs"
                  for name, spec in t2.get("scenarios", {}).items()
              ) + f"; shared prefix={t2w.get('revisit_prefix_tokens')}; "
@@ -1150,25 +1004,6 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"GPU util={t1.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
          f"KV blocks={blocks('table1')}"],
         ["Table 2 protocol", t2_protocol],
-        ["Table 3 protocol",
-         f"2 deterministic requests (prompt seed 20260908), "
-         f"{t3w.get('context')} / {t3w.get('decode_tokens')} tokens; "
-         f"batched={t3w.get('max_num_batched_tokens')}; warmup={t3w.get('warmup_passes')}; "
-         f"events={t3w.get('trace_events')}; {t3.get('groups')} paired groups; "
-         f"GPU util={t3.get('engine_overrides', {}).get('gpu_memory_utilization')}; "
-         f"swap host={t3.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB; "
-         f"KV blocks={blocks('table3')}"],
-        ["Table 3 pressure protocol",
-         f"DAPO rollout ({t3p_w.get('rollout_file')}, sha256 {str(t3p_w.get('rollout_sha256'))[:12]}; "
-         f"stage={t3p_w.get('rollout_stage')}); "
-         + (f"ServeGen background (rate_scale={t3p_w.get('servegen_rate_scale')}) with the rollout injected at "
-            f"t={t3p_w.get('burst_at_s')} s, run to completion; "
-            if t3p_w.get("traffic_pattern") == "burst" else "all sequences at t=0; ") +
-         f"{_seed_count_text(t3p)}; max_len/batched/seqs={t3p_w.get('max_model_len')}/"
-         f"{t3p_w.get('max_num_batched_tokens')}/{t3p_w.get('max_num_seqs')}; prefix cache off; "
-         f"KV capacity={t3p.get('capacity_policy', 'common')}; swap host="
-         f"{t3p.get('engine_overrides_by_arm', {}).get('hybrid_swap', {}).get('hybrid_swap_host_bytes', 0) / 2**30:.0f} GiB"]
-        if t3p and t3p_w.get("traffic_pattern") in ("rollout", "burst") else
         ["Table 3 pressure protocol",
          f"ServeGen production-parameter-driven synthetic workload ({t3p_w.get('servegen_dir')}, "
          f"sha256 {str(t3p_w.get('servegen_sha256'))[:12]}; start={t3p_w.get('servegen_start_s')} s); "
@@ -1216,16 +1051,16 @@ def _build_table0_rows(frozen: dict, cells: list[dict]) -> list[list[str]]:
          f"{ppl.get('workload', {}).get('stride')}/{ppl.get('workload', {}).get('cache_chunk_size')}; "
          f"resolved enforce_eager={_values_text(cell['resolved_config'].get('enforce_eager') for cell in rows('tableA_ppl') if cell.get('status') == 'ok')}"],
     ]
-    # 单表标定没有执行其它协议，不能用 None 占位行暗示跑过 Poisson / 固定抢占。
+    # 单表标定没有执行其它协议，不能用 None 占位行暗示跑过它们。
     protocol_tables = {
         "Table 1 protocol": {"table1"}, "Table 2 protocol": {"table2"},
-        "Table 3 protocol": {"table3"}, "Table 3 pressure protocol": {"table3_pressure"},
+        "Table 3 pressure protocol": {"table3_pressure"},
         "Table A protocols": {"tableA_capacity", "tableA_tpot", "tableA_ppl"},
     }
     table_rows = [row for row in table_rows
                   if row[0] not in protocol_tables or protocol_tables[row[0]] & matrix.keys()]
     # 预算是请求值；以下逐臂行来自已构建引擎的 resolved config 和真实 tensor allocation。
-    for table in ("table1", "table2", "table3_pressure", "table3", "tableA_capacity",
+    for table in ("table1", "table2", "table3_pressure", "tableA_capacity",
                   "tableA_tpot", "tableA_ppl"):
         for arm in sorted({cell["arm"] for cell in rows(table)}):
             arm_rows = [cell for cell in rows(table, arm) if cell.get("status") == "ok"]
@@ -1304,8 +1139,6 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
                 entry = _summarize_decode_table(cells, table, blockers, sample_gate=warnings, spec=spec)
             elif table == "table2":
                 entry = _summarize_table2(cells, blockers, sample_gate=warnings, spec=spec)
-            elif table == "table3":
-                entry = _summarize_table3(cells, blockers, sample_gate=warnings, spec=spec)
             elif table == "table3_pressure":
                 entry = _summarize_table3_pressure(cells, blockers, sample_gate=warnings, spec=spec)
             elif table in ("tableA_capacity", "tableA_ppl"):
@@ -1328,10 +1161,6 @@ def summarize(batch_dir: Path | str, *, tables: Sequence[str] | None = None,
 
 
 # --- 渲染 ----------------------------------------------------------------------
-
-
-def _fmt(value: float, digits: int = 2) -> str:
-    return f"{value:.{digits}f}"
 
 
 def _fmt_range(stats: dict, *, scale: float = 1.0, digits: int = 3) -> str:
@@ -1468,7 +1297,7 @@ def render_tables(summary: dict) -> str:
                        for stat in scenario_entry["arms"].values() if stat.get("capture")), None)
         lines += ["", f"engine oracle（无限缓存可复用 token / 输入 token）：{pct(oracle)}。"
                   + (f"TTFT 为 {t2_seeds} 个 seed 合并后的逐请求分位数。" if t2_seeds != 1 else
-                     "TTFT 为单 seed 回放的逐请求分位数，只代表该固定负载。"), ""]
+                     "TTFT 为该次回放的逐请求分位数，只代表该固定负载。"), ""]
         for scenario, scenario_entry in scenarios.items():
             paired = scenario_entry.get("paired")
             if paired is not None:
@@ -1545,32 +1374,7 @@ def render_tables(summary: dict) -> str:
                  "记账，命中落在哪一层都计入。", ""]
         lines += details("表 2 诊断：checkpoint 缺失、host 命中与搬运字节、尾延迟", diag)
 
-    if "table3_pressure" in tables and tables["table3_pressure"].get("measurement") == "burst":
-        entry, spec = tables["table3_pressure"], table_spec("table3_pressure", summary.get("matrix", {}).get("table3_pressure"))
-        lines += ["### 表 3：突发负载下的抢占恢复", "",
-                  "| 恢复策略 | 水位策略 | 突发批完成时间 ↓ | 突发请求最长停顿 p99 ↓ | 背景 e2e p99 ↓ | 抢占 | "
-                  "无进展再抢占 | 重算 token | D2H / H2D |",
-                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-        for scenario_entry in entry.get("scenarios", {}).values():
-            for arm in spec.arms:
-                stat = scenario_entry["arms"].get(arm)
-                if stat is None:
-                    continue
-                recovery, watermark = TABLE3_PRESSURE_ARM_LABELS[arm]
-                d2h, h2d = stat.get("burst_swap_out_bytes"), stat.get("burst_swap_in_bytes")
-                bytes_text = ("—" if not d2h and not h2d else f"{(d2h or 0) / 2**30:.2f} / {(h2d or 0) / 2**30:.2f} GiB")
-                lines.append(
-                    f"| {recovery} | {watermark} | {stat['burst_makespan_s']['median']:,.1f} s | "
-                    f"{stat['burst_stall_p99_s']['median']:,.1f} s | "
-                    f"{stat['background_e2e_p99_s']['median']:,.1f} s | {stat['burst_total_preemptions']:,} | "
-                    f"{stat['burst_repeat_preemptions_no_progress']:,} | "
-                    f"{stat['burst_recomputed_prefill_tokens']:,} | {bytes_text} |")
-        single = _seed_count(summary.get("matrix", {}).get("table3_pressure", {})) == 1
-        lines += ["", "背景是 ServeGen 在线流量，突发是在固定时刻一次性注入的 DAPO rollout；运行到全部请求完成，"
-                  "抢占后的恢复成本计入完成时间。突发规模与注入时刻是人为参数，KV 容量为各臂自然容量。"
-                  + ("单次观测，不是多次运行的中位数。" if single else "每格为多次运行的中位数。")
-                  + "最长停顿含抢占后一直没恢复、直到收尾的截尾时长。", ""]
-    elif "table3_pressure" in tables:
+    if "table3_pressure" in tables:
         entry, spec = tables["table3_pressure"], table_spec("table3_pressure", summary.get("matrix", {}).get("table3_pressure"))
         scenarios = entry.get("scenarios", {})
         title = ("### 表 3：ServeGen 工作点标定（非正式性能结果）"
@@ -1615,9 +1419,8 @@ def render_tables(summary: dict) -> str:
                     f"{stat['e2e_p95_s']['median']:,.2f} s | "
                     f"{ms(stat['itl_p99_s'])} ms |" + surge_cells(stat)
                 )
-        single_seed = _seed_count(summary.get("matrix", {}).get("table3_pressure", {})) == 1
-        lines += ["", ("单 seed：每格是该固定负载下的一次观测，不是 seed 间中位数，尾延迟只代表该负载。"
-                       if single_seed else "每格为 seed 间中位数。")
+        aggregated = _seed_count(summary.get("matrix", {}).get("table3_pressure", {})) > 1
+        lines += ["", ("每格为 seed 间中位数。" if aggregated else "")
                   + "输出间隔 p99 取 measurement cohort 全部逐 token 间隔，"
                   "不是请求级平均 TPOT。", ""]
         unfinished = [(scenario, arm, stat) for scenario, scenario_entry in scenarios.items()
@@ -1669,20 +1472,6 @@ def render_tables(summary: dict) -> str:
         diag += ["", "> 计数为 measurement 窗口、全部 seed 合计。swap 次数减少可能只是准入更保守、"
                  "请求排队更久，必须与主表的吞吐和完成时延一起读。", ""]
         lines += details("表 3 诊断：收益从哪里来", diag)
-
-    if "table3" in tables:
-        entry, spec = tables["table3"], table_spec("table3", summary.get("matrix", {}).get("table3"))
-        body = ["| 恢复策略 | 抢占恢复停顿 | 额外重算 token | trace 总耗时 |",
-                "| --- | ---: | ---: | ---: |"]
-        for arm in spec.arms:
-            stat = entry["arms"][arm]
-            stall = "—" if arm in spec.reference_arms else f"{stat['stall_s']['median'] * 1000:.1f} ms"
-            body.append(f"| `{arm}` | {stall} | {stat['recomputed_prefill_tokens']['median']:,.0f} | "
-                        f"{stat['wall_s']['median']:.3f} s |")
-        speedup = entry["arms"]["hybrid_swap"]["paired"]
-        body += ["", f"逐组比值 `recompute 停顿 / hybrid_swap 停顿` 的中位数为 {speedup['speedup']:.2f}×"
-                 f"（{speedup['n_pairs']} 组）。hybrid_swap 与同组 no_preempt 逐 token 一致。", ""]
-        lines += ["### 表 3b：固定抢占下的恢复成本（机制实验）", "", *body]
 
     required_a = {"tableA_tpot", "tableA_capacity", "tableA_ppl"}
     if required_a <= set(tables):

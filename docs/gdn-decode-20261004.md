@@ -116,6 +116,6 @@ uv run --no-sync --with ninja python /root/autodl-tmp/nano-vllm-gdn-kernel-ab.py
 
 ## 3. 不同测量口径的隔离
 
-- README 端到端 12 格重测：`data/readme-gdn-20261004/`，TPOT 单位 ms；单 seed、单组。
+- README 端到端 12 格重测：`data/readme-gdn-20261004/`，TPOT 单位 ms。
 - C=16 整模型 CUPTI 诊断：`data/readme-gdn-20261004/profile-c16.json`，GDN core 约 520.5 µs/step，占 kernel duration 总和 6.8%。kernel duration 总和不是 wall TPOT，PDL 重叠可能重复计入。
 - 本报告第 1、2 节：纯 GDN 算子链 / core，单位 µs/层，不加载模型权重、不执行 GEMM。

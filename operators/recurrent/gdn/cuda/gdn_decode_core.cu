@@ -705,16 +705,6 @@ std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_int8_kernel_attr
     return decode_core_attributes<GdnEpilogue::GatedNorm, true, true>();
 }
 
-/// \brief 设置 GDN decode 链 PDL 的进程级总开关（默认开启），供 A/B 对拍与性能对照。
-void set_programmatic_launch(bool enabled) {
-    programmatic_launch::g_enabled.store(enabled, std::memory_order_relaxed);
-}
-
-/// \brief 当前设备上 programmatic=True 的调用是否真的以 PDL 发射（总开关、cc >= 9.0、CUDA runtime >= 12.3）。
-bool programmatic_launch_active() {
-    return programmatic_launch::active();
-}
-
 namespace {
 
 template <typename TokenQuant>

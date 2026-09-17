@@ -33,7 +33,7 @@ def batched_rejection_verify(draft_lists: list[list[int]], probs: torch.Tensor, 
         sampler: 提供 ``sample(probs)``；该采样对每行概率的正缩放不变，残差无需重归一。
 
     Returns:
-        每条序列已接受的 token，长度在 ``[1, d_s + 1]``；与逐行的 ``rejection_verify`` 同分布。
+        每条序列已接受的 token，长度在 ``[1, d_s + 1]``；分布等同逐行的确定性 draft 拒绝采样。
     """
     counts = [len(drafts) + 1 for drafts in draft_lists]
     if probs.size(0) != sum(counts):
@@ -70,42 +70,3 @@ def batched_rejection_verify(draft_lists: list[list[int]], probs: torch.Tensor, 
     return results
 
 
-def rejection_verify(draft_tokens: list[int], probs: torch.Tensor, sampler, temperature: float = 1.0) -> list[int]:
-    """逐行验证确定性 drafter 的提案并返回已接受 token；引擎走 ``batched_rejection_verify``，这里作参考实现。
-
-    Args:
-        draft_tokens: 顺序 draft 提案，长度为 ``d``。
-        probs: 温度采样时为 ``(d + 1, vocab)`` 概率；贪心时只读取各行 argmax。
-        sampler: 残差或 bonus token 的采样器。
-        temperature: 0 时走无随机性的贪心验证。
-
-    Returns:
-        长度在 ``[1, d + 1]`` 的已接受 token 列表。
-    """
-    d = len(draft_tokens)
-    if temperature == 0:
-        return greedy_verify_tokens(draft_tokens, probs.argmax(dim=-1).tolist())
-
-    accepted: list[int] = []
-    for i in range(d):
-        x = draft_tokens[i]
-        p_x = float(probs[i, x])
-        if float(torch.rand(())) < min(1.0, p_x):
-            accepted.append(x)
-            continue
-        # 残差重采样：relu(p - onehot(x)) 归一化 = 去掉 x 后重归一
-        residual = probs[i].clone()
-        residual[x] = 0.0
-        residual.clamp_(min=0.0)
-        total = float(residual.sum())
-        if total <= 0.0:
-            # 退化：p 几乎是 x 的点质量（数值边界），取除 x 外 argmax
-            token = int(residual.argmax())
-        else:
-            token = int(sampler.sample((residual / total).unsqueeze(0))[0])
-        accepted.append(token)
-        return accepted
-    # 全部 draft 接受（含 d==0）：bonus / 单步 decode
-    bonus = int(sampler.sample(probs[d].unsqueeze(0))[0])
-    accepted.append(bonus)
-    return accepted

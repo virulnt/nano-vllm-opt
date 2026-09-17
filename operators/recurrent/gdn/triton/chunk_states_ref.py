@@ -9,7 +9,7 @@
 ``chunk_fwd_o``。recurrence kernel 在每个块开始处把寄存器中的 FP32 状态按 ``h`` 的元素类型写出
 （``fla/ops/common/chunk_delta_h.py``），``v_new`` 与末态都取寄存器值，与 ``h`` 的存储 dtype 无关；
 因此 BF16 输出能否与公共入口逐位相同只取决于「kernel 内 FP32→BF16」与 ``Tensor.to`` 的舍入是否一致，
-由 ``tests/kernels/test_gdn_chunk_export.py`` 对拍证明，不在这里假设。
+由对拍测试证明，不在这里假设。
 
 只覆盖推理前向：无 autograd、无 context parallel、无 ``use_gate_in_kernel`` / beta sigmoid 融合、
 ``state_v_first=False``、``chunk_size=64``。FLA 把公共入口派发给可选 backend（FlashQLA、Ascend、

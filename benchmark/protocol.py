@@ -21,7 +21,6 @@ from myvllm.quant.artifact import (
     check_nonempty_string,
     check_sha256_hex,
     dump_canonical_json,
-    dump_canonical_jsonl,
     load_artifact_manifest,
 )
 
@@ -51,15 +50,6 @@ _OFFICIAL_REQUIRED = (
 def write_json_atomic(path: Path | str, value: Mapping[str, Any]) -> None:
     """规范化 + 原子写单个 JSON。实现在 artifact 层，这里只是 benchmark 侧的调用序。"""
     dump_canonical_json(dict(value), path)
-
-
-def write_jsonl_atomic(path: Path | str, rows: Iterable[Mapping[str, Any]]) -> None:
-    """一次性原子写整份 JSONL：每行一条规范化紧凑 JSON。
-
-    先在内存里把所有行序列化完再落盘，任一行含 NaN/Inf 都会在写文件之前中止——
-    结果事实源要么完整正确，要么根本不存在，不留半份。
-    """
-    dump_canonical_jsonl(rows, path)
 
 
 def manifest_path_for(result_path: Path | str) -> Path:

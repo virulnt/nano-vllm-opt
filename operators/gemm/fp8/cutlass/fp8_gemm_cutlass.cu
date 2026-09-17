@@ -1,4 +1,4 @@
-// Ada SM89 FP8 GEMM 的 CUTLASS backend，EVT 融合逐行/逐列 FP32 反量化。
+// FP8 GEMM 的 CUTLASS backend（Sm89 tile，sm_89 与 sm_120 共用），EVT 融合逐行/逐列 FP32 反量化。
 // 复用 CUTLASS Universal GEMM/EVT 与 vLLM 的 tile、FastAccum、Stream-K 调度边界；scale ABI 由本文件定义。
 // A[M,K] 与 B[N,K] 分别映射 RowMajor/ColumnMajor，CUTLASS predication 处理 M/N 尾块。
 // K 维未按 16 个 FP8 元素对齐、输入/输出不合法或 can_implement 失败均显式报错，不换 backend。

@@ -1,30 +1,30 @@
 # nano-vllm-opt 架构图
 
-14 张图统一按 Qwen3.5-9B / RTX 5090 的主配置绘制：FP8 W8A8 + FP8 KV、INT8 GDN 活动态、73 槽默认 GPU 快照池；图 13 引用 [README 性能](../README.md#性能) 与 [实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03) 的 2026-10-03 单 seed 批次。编号就是阅读顺序；每张图有 `.excalidraw`、SVG、PNG 三份。图 01 的容量曲线按 9B 几何计算；图 06 B 栏是 9B / 5090 的容量实测，不把旧 4B 数据挪用。MTP 投机路径未纳入这三条主线的图示与实测，边界见下方补充。
+14 张图统一按 Qwen3.5-9B / RTX 5090 的主配置绘制：FP8 W8A8 + FP8 KV、INT8 GDN 活动态、73 槽默认 GPU 快照池；图 13 引用 [README 性能](../README.md#性能) 与 [实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03) 的 2026-10-03 批次。编号就是阅读顺序；每张图有 `.excalidraw`、SVG 两份：`.excalidraw` 是唯一事实源，SVG 由 [`export_svg.py`](export_svg.py) 渲染，PNG 不入库。图 01 的容量曲线按 9B 几何计算；图 06 B 栏是 9B / 5090 的容量实测，不把旧 4B 数据挪用。MTP 投机路径未纳入这三条主线的图示与实测，边界见下方补充。
 
-![系统总览](figures/01-overview.svg)
+![系统总览](01-overview.svg)
 
 | 图 | 标题 | 内容 | 文件 |
 | --- | --- | --- | --- |
 | **背景** | | | |
-| 01 | 系统总览 | 调度、前向、GDN state 与 paged KV 的位置，每请求状态随长度的增长 | [编辑](01-overview.excalidraw) · [SVG](figures/01-overview.svg) · [PNG](figures/01-overview.png) |
-| 02 | 一步是怎么跑的 | 连续批处理、step n 的 packed metadata 与 `prefill_groups`、一个 engine step 的固定顺序 | [编辑](02-engine-step.excalidraw) · [SVG](figures/02-engine-step.svg) · [PNG](figures/02-engine-step.png) |
+| 01 | 系统总览 | 调度、前向、GDN state 与 paged KV 的位置，每请求状态随长度的增长 | [编辑](01-overview.excalidraw) · [SVG](01-overview.svg) |
+| 02 | 一步是怎么跑的 | 连续批处理、step n 的 packed metadata 与 `prefill_groups`、一个 engine step 的固定顺序 | [编辑](02-engine-step.excalidraw) · [SVG](02-engine-step.svg) |
 | **主线 1 · 量化与解码** | | | |
-| 03 | 解码流程 | 一步的外层流程，一层 decoder 的 FP8 decode 算子链与融合点 | [编辑](03-decode-flow.excalidraw) · [SVG](figures/03-decode-flow.svg) · [PNG](figures/03-decode-flow.png) |
-| 04 | GDN 层 | 张量形状、delta rule、prefill / decode 执行路径 | [编辑](04-gdn-layer.excalidraw) · [SVG](figures/04-gdn-layer.svg) · [PNG](figures/04-gdn-layer.png) |
-| 05 | GDN 解码 kernel | FLA 对照、原地更新状态、融合 conv / 量化、CTA cluster、独立 conv 备选路径 | [编辑](05-gdn-decode-kernel.excalidraw) · [SVG](figures/05-gdn-decode-kernel.svg) · [PNG](figures/05-gdn-decode-kernel.png) |
-| 06 | 注意力与 FP8 分页 KV | FP8 paged KV 布局与字节数、按 group 的读取语义、decode CTA 映射与 split-K | [编辑](06-attention-fp8-kv.excalidraw) · [SVG](figures/06-attention-fp8-kv.svg) · [PNG](figures/06-attention-fp8-kv.png) |
-| 07 | W8A8 与生产者融合 | 5 个融合点、量化协议与 epilogue 反量化、backend preset、量化产物决定的边界 | [编辑](07-w8a8-fusion.excalidraw) · [SVG](figures/07-w8a8-fusion.svg) · [PNG](figures/07-w8a8-fusion.png) |
+| 03 | 解码流程 | 一步的外层流程，一层 decoder 的 FP8 decode 算子链与融合点 | [编辑](03-decode-flow.excalidraw) · [SVG](03-decode-flow.svg) |
+| 04 | GDN 层 | 张量形状、delta rule、prefill / decode 执行路径 | [编辑](04-gdn-layer.excalidraw) · [SVG](04-gdn-layer.svg) |
+| 05 | GDN 解码 kernel | FLA 对照、原地更新状态、融合 conv / 量化、CTA cluster、独立 conv 备选路径 | [编辑](05-gdn-decode-kernel.excalidraw) · [SVG](05-gdn-decode-kernel.svg) |
+| 06 | 注意力与 FP8 分页 KV | FP8 paged KV 布局与字节数、按 group 的读取语义、decode CTA 映射与 split-K | [编辑](06-attention-fp8-kv.excalidraw) · [SVG](06-attention-fp8-kv.svg) |
+| 07 | W8A8 与生产者融合 | 5 个融合点、量化协议与 epilogue 反量化、backend preset、量化产物决定的边界 | [编辑](07-w8a8-fusion.excalidraw) · [SVG](07-w8a8-fusion.svg) |
 | **主线 2 · 混合前缀缓存** | | | |
-| 08 | 混合前缀流程 | 一条请求从匹配、clamp、分层命中到只算后缀、写回与降级 | [编辑](08-prefix-flow.excalidraw) · [SVG](figures/08-prefix-flow.svg) · [PNG](figures/08-prefix-flow.png) |
-| 09 | 前缀对齐与可复用边界 | KV 命中深度退到状态快照，active state 与快照的格式和大小 | [编辑](09-prefix-boundary.excalidraw) · [SVG](figures/09-prefix-boundary.svg) · [PNG](figures/09-prefix-boundary.png) |
-| 10 | GDN 状态快照：两级缓存与生命周期 | GPU 层、host 层状态机，stream 顺序，两级之间的写入 / 降级 / 命中 / 回填 | [编辑](10-checkpoint-lifecycle.excalidraw) · [SVG](figures/10-checkpoint-lifecycle.svg) · [PNG](figures/10-checkpoint-lifecycle.png) |
+| 08 | 混合前缀流程 | 一条请求从匹配、clamp、分层命中到只算后缀、写回与降级 | [编辑](08-prefix-flow.excalidraw) · [SVG](08-prefix-flow.svg) |
+| 09 | 前缀对齐与可复用边界 | KV 命中深度退到状态快照，active state 与快照的格式和大小 | [编辑](09-prefix-boundary.excalidraw) · [SVG](09-prefix-boundary.svg) |
+| 10 | GDN 状态快照：两级缓存与生命周期 | GPU 层、host 层状态机，stream 顺序，两级之间的写入 / 降级 / 命中 / 回填 | [编辑](10-checkpoint-lifecycle.excalidraw) · [SVG](10-checkpoint-lifecycle.svg) |
 | **主线 3 · 抢占恢复** | | | |
-| 11 | 抢占恢复流程 | 一步 schedule 里的换回 / 水位 / 抢占决策，一个被抢占请求的 stream 时间线 | [编辑](11-preemption-flow.excalidraw) · [SVG](figures/11-preemption-flow.svg) · [PNG](figures/11-preemption-flow.png) |
-| 12 | KV + GDN 状态换出换回状态机 | 序列状态机、资源归属、host 页池、copy stream 路径、高低水位 | [编辑](12-swap-state-machine.excalidraw) · [SVG](figures/12-swap-state-machine.svg) · [PNG](figures/12-swap-state-machine.png) |
+| 11 | 抢占恢复流程 | 一步 schedule 里的换回 / 水位 / 抢占决策，一个被抢占请求的 stream 时间线 | [编辑](11-preemption-flow.excalidraw) · [SVG](11-preemption-flow.svg) |
+| 12 | KV + GDN 状态换出换回状态机 | 序列状态机、资源归属、host 页池、copy stream 路径、高低水位 | [编辑](12-swap-state-machine.excalidraw) · [SVG](12-swap-state-machine.svg) |
 | **结果与附录** | | | |
-| 13 | 三条主线实测结果 | 9B / 5090 单 seed：问题 → 机制 → 证据 | [编辑](13-results.excalidraw) · [SVG](figures/13-results.svg) · [PNG](figures/13-results.png) |
-| 14 | 附录：ARC 替换策略 | 可选策略（默认 LRU）：分区、ghost 反馈、块的分配与释放 | [编辑](14-arc-appendix.excalidraw) · [SVG](figures/14-arc-appendix.svg) · [PNG](figures/14-arc-appendix.png) |
+| 13 | 三条主线实测结果 | 9B / 5090：问题 → 机制 → 证据 | [编辑](13-results.excalidraw) · [SVG](13-results.svg) |
+| 14 | 附录：ARC 替换策略 | 可选策略（默认 LRU）：分区、ghost 反馈、块的分配与释放 | [编辑](14-arc-appendix.excalidraw) · [SVG](14-arc-appendix.svg) |
 
 ## 读图约定
 
@@ -33,12 +33,12 @@
 - 箭头：实线表示数据依赖或状态迁移，虚线表示条件、恢复或反馈；不带箭头的灰色虚线表示局部展开。
 - 矩阵方格只示意布局，格数不代表元素数；图中的 block_table、slot 等是自洽的示例值。
 - 图与 README 统一把 GDN 的 checkpoint 叫「状态快照」；代码名照写，对应 `GDNCheckpointManager`、`HostCheckpointIndex` 等类。
-- 图 06 B 栏的 KV 容量与图 13 来自 9B / 5090 的 [实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03)。量化 / GDN、前缀、抢占分别来自独立单 seed 批次；容量与 TPOT 使用不同的显存预算，不合并为一次运行结果。
+- 图 06 B 栏的 KV 容量与图 13 来自 9B / 5090 的 [实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03)。量化 / GDN、前缀、抢占分别来自独立批次；容量与 TPOT 使用不同的显存预算，不合并为一次运行结果。
 - 公式只用来说明算法和布局。舍入、非有限值、mask 和各 backend 的具体行为以代码和测试为准。
 
 ## 维度与记号
 
-图里的维度和公式量都用下表的缩写；函数、kernel、类、Config 字段、存储张量等没有缩写的对象照写代码全名，一个缩写只对应一个代码名。下表和每张图底部的「符号 ↔ 代码」行都由 [`figures/symbols.py`](figures/symbols.py) 生成：直接运行输出本表，加图编号输出该图的页脚，加 `--check` 检查图里用到的缩写是否都在表里。改记号只改这个脚本，不为了文档去改代码里的名字。
+图里的维度和公式量都用下表的缩写；函数、kernel、类、Config 字段、存储张量等没有缩写的对象照写代码全名，一个缩写只对应一个代码名。下表和每张图底部的「符号 ↔ 代码」行都由 [`symbols.py`](symbols.py) 生成：直接运行输出本表，加图编号输出该图的页脚，加 `--check` 检查图里用到的缩写是否都在表里。改记号只改这个脚本，不为了文档去改代码里的名字。
 
 | 简写 | 含义 | 代码名 | Qwen3.5-9B |
 | --- | --- | --- | --- |
@@ -128,7 +128,7 @@
 - CUDA core 按 slot 直接更新 recurrent pool，并在 epilogue 中做 per-head RMSNorm 与 `SiLU(z)` gate。9B 默认活动态为 INT8：每步反量化、更新、重新量化，scale 随状态一起保存。`out_proj` 为开启 producer 的 W8A8 且对应量化 backend 为 CUDA 时，`gdn_decode_core_gated_norm_quant_packed` 令各 CTA 暂存 BF16 输出与 head amax，由最后完成的 CTA 跨 head 归约并生成 A8 payload/scale，直接交给 `out_proj.forward_quantized`；否则 core 输出 BF16，再走独立量化。MTP 逐位置验证可融合量化，但 conv 仍独立。
 - CUDA core 与 FLA 不逐位一致，容差见测试。
 
-接线在 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core` / `_project_gated_output`，输入约束见 `operators/recurrent/gdn/cuda/kernel.py` 与 `myvllm/preflight.py`。相关测试：`tests/kernels/test_gdn_causal_conv_update_packed.py`、`tests/kernels/test_gdn_decode_core.py`、`tests/quantization/test_gdn_decode_core_cudagraph.py`。kernel 与层级的实测见 [benchmark-details.md](benchmark-details.md)「GDN 解码」。
+接线在 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core` / `_project_gated_output`，输入约束见 `operators/recurrent/gdn/cuda/kernel.py` 与 `myvllm/preflight.py`。kernel 与层级的实测见 [benchmark-details.md](benchmark-details.md)「GDN 解码」。
 
 #### 06 注意力与 FP8 分页 KV
 
@@ -155,7 +155,7 @@ INT8 和 FP8 用同一套接线，只换量化尾段的 policy（qmax 分别是 
 
 #### 10 GDN 状态快照：两级缓存与生命周期
 
-![GDN 状态快照：两级缓存与生命周期](figures/10-checkpoint-lifecycle.svg)
+![GDN 状态快照：两级缓存与生命周期](10-checkpoint-lifecycle.svg)
 
 - GPU 层（`HybridStateIndex`）当前默认 **73 槽（约 1 GiB）**、LRU（`hybrid_state_gpu_eviction_policy`，ARC 需显式选择），淘汰时跳过被 pin 的槽。host 层（`HostCheckpointIndex`）是 pinned 内存上的 LRU，`hybrid_state_host_bytes=None` 时取 2 GiB；9B 前缀实测显式设为 32 GiB（另有 8 GiB swap 预算），不是默认值。图 10 画的是默认 73 槽；图 13 将 8 槽作为两级缓存的机制对照（与默认 73 槽另行比较）。
 - GPU 层分两步写入：
@@ -185,7 +185,7 @@ A 栏是 `Scheduler.schedule` 里与抢占相关的判断顺序（poll → 换�
 
 #### 13 三条主线实测结果
 
-同一指标的条形共用刻度，基线为灰色。量化 / GDN 行区分容量、C=16 TPOT 两种测量；前缀行是 8 槽仅 GPU 对 8 槽 + 32 GiB CPU 层的 120 s 窗口；抢占行是 9B 自然 KV、ServeGen 参数驱动的 0.65 人工洪峰（重算对换出 + 水位）。三者不是同一个 workload，均为单 seed，不作小差异的胜负结论。
+同一指标的条形共用刻度，基线为灰色。量化 / GDN 行区分容量、C=16 TPOT 两种测量；前缀行是 8 槽仅 GPU 对 8 槽 + 32 GiB CPU 层的 120 s 窗口；抢占行是 9B 自然 KV、ServeGen 参数驱动的 0.65 人工洪峰（重算对换出 + 水位）。三者不是同一个 workload。
 
 #### 14 附录：ARC 替换策略
 
@@ -202,15 +202,13 @@ ARC 是可选策略：`prefix_cache_eviction_policy`（KV）与 `hybrid_state_gp
 - 冷 miss 时如果 T1 已满，可以直接淘汰，不留 ghost。
 - 同批内的 canonical 合并和 swap 回滚只是拿回块的所有权，保留原分区，不算前缀命中。
 
-行为对照见 `tests/engine/kv_cache/test_prefix_arc.py` 与 `test_prefix_arc_reference.py`。
-
 ## 9B / 5090 的图示口径与保留能力
 
 9B 的 GDN 头数、层数及快照尺寸与 4B 相同，但 hidden / MLP 宽度分别是 4096 / 12288；FP8 KV 每 token 占 16,640 B（8 层 × K/V × 4 KV head × 256 维 payload 加 FP32 scale）。活动池默认 INT8，单份 14,548,992 B（约 13.9 MiB）。图 01 的两条 KV 直线和状态横线按这些值重算；文本配置见[上游模型配置](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/config.json)，执行路径以 `myvllm/config.py`、`myvllm/preflight.py` 为准。
 
-- **量化与 prefill**：9B / 5090 的 FP8 W8A8 + FP8 KV 档位实测权重 10.23 GiB、KV 容量 1,049,312 token、C=8 稳态 TPOT 7.70 ms；BF16 / BF16 档分别是 16.68 GiB、324,352 token、14.10 ms。容量和 TPOT 使用不同的显存比例，不能用它们计算同一运行中的显存用量。量化 KV + `cuda` 时 `quantized_prefill_backend=auto` 在已安装 flash-attn 等条件满足后选 `flash_attn`，只替换 prefill 消费端；显式 `native` 或 `auto` 条件不足时才走量化分页 prefill（图 06 C 栏的备选路径）。PPL 中 FP8 低于 BF16 的方向尚待独立复算，不据此宣称量化提高质量。
-- **前缀缓存**：默认 GPU 快照池为 73 槽（约 1 GiB），host 层默认 2 GiB；9B / 5090 测量显式使用 32 GiB host、8 GiB swap 预算。Mooncake 前 120 s、输入不截断、拉伸 5 倍的单 seed 对照中，8 槽只开 GPU 时每请求预填充 8,530 token、TTFT p50 4.40 s；加 host 后 7,133 token、3.42 s。73 槽 + host 同为 7,133 token、3.40 s，CPU 命中次数由 275 降至 19。4 GiB / 300 s 的部署预算测量 CPU 只命中 3 次，不能用该工作点说明两级缓存的收益；图 13 使用 8 槽的 120 s 窗口，详见[实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03)。
-- **抢占恢复**：9B 在 RTX 5090 上按 ServeGen 参数合成洪峰（不是原始生产 trace），自然 KV、最大并发 384；开启水位的重算在 0.65 档洪峰请求完成时延 p95 为 299.0 s，换出 + 水位为 295.1 s，单 seed 的几秒差异不作胜负判断。换出消除重算，水位主要抑制反复抢占与搬运；图 13 使用 9B 自然 KV，不再使用 4B 固定 KV 高压实验。
+- **量化与 prefill**：9B / 5090 的 FP8 W8A8 + FP8 KV 档位实测权重 10.23 GiB、KV 容量 1,049,312 token、C=8 稳态 TPOT 7.70 ms；BF16 / BF16 档分别是 16.68 GiB、324,352 token、14.10 ms。容量和 TPOT 使用不同的显存比例，不能用它们计算同一运行中的显存用量。量化 KV + `cuda` 时 `quantized_prefill_backend=auto` 在已安装 flash-attn 等条件满足后选 `flash_attn`，只替换 prefill 消费端；显式 `native` 或 `auto` 条件不足时才走量化分页 prefill（图 06 C 栏的备选路径）。WikiText-2 PPL 三档分别为 7.023（BF16 / BF16）、7.021（FP8 / BF16）、7.026（FP8 / FP8），相对 BF16 的差异约为 −0.03% / +0.04%；仅说明该评测下 PPL 接近，不据此宣称量化提高质量。
+- **前缀缓存**：默认 GPU 快照池为 73 槽（约 1 GiB），host 层默认 2 GiB；9B / 5090 测量显式使用 32 GiB host、8 GiB swap 预算。Mooncake 前 120 s、输入不截断、拉伸 5 倍的对照中，8 槽只开 GPU 时每请求预填充 8,530 token、TTFT p50 4.40 s；加 host 后 7,133 token、3.42 s。73 槽 + host 同为 7,133 token、3.40 s，CPU 命中次数由 275 降至 19。4 GiB / 300 s 的部署预算测量 CPU 只命中 3 次，不能用该工作点说明两级缓存的收益；图 13 使用 8 槽的 120 s 窗口，详见[实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03)。
+- **抢占恢复**：9B 在 RTX 5090 上按 ServeGen 参数合成洪峰（不是原始生产 trace），自然 KV、最大并发 384；开启水位的重算在 0.65 档洪峰请求完成时延 p95 为 299.0 s，换出 + 水位为 295.1 s。换出消除重算，水位主要抑制反复抢占与搬运；图 13 使用 9B 自然 KV，不再使用 4B 固定 KV 高压实验。
 
 ### 保留能力：MTP 投机解码
 
@@ -220,6 +218,8 @@ ARC 是可选策略：`prefix_cache_eviction_policy`（KV）与 `hybrid_state_gp
 
 ## 修改图
 
-- **文字**：SVG 里每个 `<text>` 对应 Excalidraw 文本元素的一行，文档顺序一致。只改文字时，两边同步修改同一行，再用 `rsvg-convert figures/NN-*.svg -o figures/NN-*.png` 重出 PNG（字体取 Noto Sans CJK SC）。仓库里没有 Excalidraw → SVG 的导出脚本，增删行或挪动元素时 SVG 要手工同步几何位置。
-- **记号**：先改 `figures/symbols.py`，再用它生成页脚替换图中「符号 ↔ 代码」行，最后跑 `python docs/figures/symbols.py --check`。
-- **公式**：GDN recurrence、FP8 Linear、paged KV、split-K 与 ARC 条件等公式用 LaTeX 排版后经 `latex + dvisvgm` 转成 SVG 路径，嵌在 `.excalidraw` 的 `files` 里，不依赖外部资源。源码在每个公式元素的 `customData.latex`，早期公式另存于[公式目录](figures/formulas/)。改公式要重新渲染并替换图片，Excalidraw 里不能直接编辑。
+`.excalidraw` 是唯一事实源。改完图重跑 `python docs/export_svg.py` 重新生成 SVG（可加图编号只渲染部分图，如 `python docs/export_svg.py 05 13`）；需要 PNG 时加 `--png`（经 rsvg-convert，字体取 Noto Sans CJK SC）。SVG 与 PNG 都是派生物，删掉后重跑脚本即可重建。
+
+- **文字**：在 `.excalidraw` 里改（或直接编辑元素 JSON）后重跑导出脚本。SVG 里每个 `<text>` 对应文本元素的一行，文档顺序一致。
+- **记号**：先改 `symbols.py`，再用它生成页脚替换图中「符号 ↔ 代码」行，跑 `python docs/symbols.py --check`，最后重跑导出脚本。
+- **公式**：GDN recurrence、FP8 Linear、paged KV、split-K 与 ARC 条件等公式用 LaTeX 排版后经 `latex + dvisvgm` 转成 SVG 路径，嵌在 `.excalidraw` 的 `files` 里，不依赖外部资源。源码在每个公式元素的 `customData.latex`。改公式要重新渲染并替换图片，Excalidraw 里不能直接编辑。

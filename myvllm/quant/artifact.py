@@ -230,7 +230,9 @@ class CalibrationManifest:
     """
 
     method: str
-    alpha: float
+    # None 表示本流程没有确定的迁移强度（未平滑，或 scale 取自参考 checkpoint），由 method 区分；
+    # 不用哨兵数值，避免误读成某个迁移强度
+    alpha: float | None
     dataset_name: str
     dataset_fingerprint: str
     num_samples: int
@@ -246,11 +248,12 @@ class CalibrationManifest:
         for name in ("method", "dataset_name", "source_model", "source_revision"):
             check_nonempty_string(name, getattr(self, name), QuantConfigError)
         check_iso8601_timestamp("created_at", self.created_at, QuantConfigError)
-        if not isinstance(self.alpha, (int, float)) or isinstance(self.alpha, bool):
-            raise QuantConfigError(f"alpha 必须是数值，实际是 {self.alpha!r}")
-        # alpha 是 SmoothQuant 的迁移强度：0 全给权重、1 全给激活，出界即公式无意义
-        if not 0.0 <= float(self.alpha) <= 1.0:
-            raise QuantConfigError(f"alpha 必须落在 [0, 1]，实际是 {self.alpha!r}")
+        if self.alpha is not None:
+            if not isinstance(self.alpha, (int, float)) or isinstance(self.alpha, bool):
+                raise QuantConfigError(f"alpha 必须是数值或 null，实际是 {self.alpha!r}")
+            # alpha 是 SmoothQuant 的迁移强度：0 全给权重、1 全给激活，出界即公式无意义
+            if not 0.0 <= float(self.alpha) <= 1.0:
+                raise QuantConfigError(f"alpha 必须落在 [0, 1]，实际是 {self.alpha!r}")
         check_sha256_hex("dataset_fingerprint", self.dataset_fingerprint, QuantConfigError)
         for name in ("num_samples", "seq_len"):
             check_integer(name, getattr(self, name), QuantConfigError, minimum=1)

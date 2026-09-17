@@ -309,16 +309,6 @@ class Score {
         }
     }
 
-    __device__ void copy_to_smem(ElementAccum *smem_ptr) {
-        int lane = threadIdx.x % 32;
-        if (lane == 0) {
-            int warp_idx = threadIdx.x / 32;
-            for (int i = 0; i < size(score_); i++) {
-                smem_ptr[i * 4 + warp_idx] = score_(i);
-            }
-        }
-    }
-
     __device__ void set_mask(const Context<KernelTraits> &ctx, const ForwardParams &params, int nbidx) {
         const int block_start_row = nbidx * KernelTraits::kBlockN;
 

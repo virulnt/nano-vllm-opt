@@ -154,6 +154,11 @@ class LLMEngine:
     def step(self):
         """调度并执行一个批次，然后提交模型结果。"""
         seqs, is_prefill = self.scheduler.schedule()
+        dead_seq_ids = self.scheduler.drain_dead_seq_ids()
+        if dead_seq_ids:
+            # 抢占者的旧 slot 必须早于 prepare_* 回收；空批次也不能跳过，
+            # 否则下一步 host 恢复仍被 dead IDs 阻挡，无法重新准入。
+            self.worker.release_sequence_states(dead_seq_ids)
         if not seqs:
             return [], 0, 0
         befores = [seq.num_completion_tokens - len(seq.draft_tokens) for seq in seqs]
@@ -161,11 +166,6 @@ class LLMEngine:
         prefill_tokens = (
             sum(seq.num_scheduled_tokens for seq in seqs) - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
         )
-        dead_seq_ids = self.scheduler.drain_dead_seq_ids()
-        if dead_seq_ids:
-            # preempted 请求可能在同一 schedule 末尾重新入场；必须在 prepare_* 为它
-            # 重新分配 state slot 之前释放旧状态。
-            self.worker.release_sequence_states(dead_seq_ids)
         if self.scheduler.speculative:
             accepted, drafts = self.worker.execute_speculative(seqs)
             accepted, prepared = self.scheduler.prepare_speculative_postprocess(seqs, accepted)

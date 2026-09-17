@@ -25,14 +25,10 @@
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <utility>
 
 namespace nano_gdn {
 namespace programmatic_launch {
-
-// 进程级总开关，默认开启；只供 A/B 对拍与性能对照。调用点的 programmatic 参数与它同时为真才生效。
-inline std::atomic<bool> g_enabled{true};
 
 /// \brief 等待流内前驱 grid 完成且其写入对本 grid 可见；未以 PDL 发射时立即返回。
 __device__ __forceinline__ void wait_for_prerequisite_grids() {
@@ -48,10 +44,10 @@ __device__ __forceinline__ void allow_dependent_grids() {
 #endif
 }
 
-/// \brief 当前设备是否允许 PDL：总开关打开、cc >= 9.0 且编译期 CUDA runtime >= 12.3。
+/// \brief 当前设备是否允许 PDL：cc >= 9.0 且编译期 CUDA runtime >= 12.3。
 inline bool active() {
 #if CUDART_VERSION >= 12030
-    return g_enabled.load(std::memory_order_relaxed) && at::cuda::getCurrentDeviceProperties()->major >= 9;
+    return at::cuda::getCurrentDeviceProperties()->major >= 9;
 #else
     return false;
 #endif

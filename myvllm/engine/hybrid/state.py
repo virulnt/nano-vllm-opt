@@ -32,7 +32,11 @@ def _gdn_dims(hf_config) -> tuple[int, int, int, int, int, int]:
 
 
 def hybrid_state_bytes(hf_config, capacity: int, dtype: str = "fp32") -> int:
-    """返回指定 capacity、指定活动态格式的 GDN state 字节数（与同格式检查点每槽字节相同）。"""
+    """返回 ``capacity`` 份指定格式 GDN state 的字节数。
+
+    活动态、GPU 检查点、host 层与 staging 共用 ``CheckpointLayout`` 字段表，同格式时每槽字节相同，
+    统一按这一个函数计量。
+    """
     if _gdn_dims(hf_config)[0] == 0:
         return 0
     return capacity * CheckpointLayout.from_config(hf_config, dtype).bytes_per_slot()
@@ -76,13 +80,6 @@ class CheckpointLayout:
         return tensors
 
 
-def hybrid_checkpoint_bytes(hf_config, capacity: int, dtype: str = "fp32") -> int:
-    """返回 ``capacity`` 份指定格式检查点的字节数；活动态字节仍用 ``hybrid_state_bytes``。"""
-    if _gdn_dims(hf_config)[0] == 0:
-        return 0
-    return capacity * CheckpointLayout.from_config(hf_config, dtype).bytes_per_slot()
-
-
 def transcode_state(
     src_dtype: str, src: tuple[torch.Tensor, ...], dst_dtype: str, dst: tuple[torch.Tensor, ...]
 ) -> None:
@@ -117,7 +114,7 @@ def host_checkpoint_capacity(hf_config, host_bytes: int, dtype: str = "fp32") ->
     if host_bytes == 0:
         return 0
 
-    per_checkpoint = hybrid_checkpoint_bytes(hf_config, 1, dtype)
+    per_checkpoint = hybrid_state_bytes(hf_config, 1, dtype)
     if per_checkpoint == 0:
         raise ValueError("模型不含 linear_attention 层，不需要 GDN 检查点 host 池")
 

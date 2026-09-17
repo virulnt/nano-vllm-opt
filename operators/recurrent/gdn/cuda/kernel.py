@@ -24,9 +24,8 @@
   与「GatedNorm 输出 → standalone per-token producer」逐位一致。
 - 两个 GatedNorm 单 token 入口都可选 ``conv_state`` / ``conv_weight``：sm_90+ 上把 causal conv 融进 core，
   同一 key head 的 HV / H 个 CTA 组成 cluster，只由 rank 0 写回 Q/K 的 conv history。
-- `set_programmatic_launch` / `programmatic_launch_active`：packed conv 与 GatedNorm core 的
-  ``programmatic=True`` 调用以 Programmatic Dependent Launch（sm_90+）发射时的进程级总开关与生效查询，
-  契约见 ``programmatic_launch.cuh``。
+- packed conv 与 GatedNorm core 的 ``programmatic=True`` 调用在 sm_90+ 上以 Programmatic Dependent
+  Launch 发射，契约见 ``programmatic_launch.cuh``。
 
 Raw 与 GatedNorm 共用同一个 templated core；不支持的布局、dtype 或宽度显式报错，
 不转交 PyTorch 或 Triton。
@@ -61,8 +60,6 @@ __all__ = [
     "gdn_decode_core_kernel_attributes",
     "gdn_decode_core_packed",
     "load_extension",
-    "programmatic_launch_active",
-    "set_programmatic_launch",
 ]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
@@ -429,21 +426,6 @@ def checkpoint_dequantize_state(q: torch.Tensor, scale: torch.Tensor, dst: torch
         RuntimeError: CUDA 不可用，或 dtype、形状、设备、层内布局不符。
     """
     load_extension().checkpoint_dequantize_state(q, scale, dst)
-
-
-def set_programmatic_launch(enabled: bool) -> None:
-    """设置 GDN decode 链 PDL 的进程级总开关（默认开启）。
-
-    只影响 ``programmatic=True`` 的调用：关闭后它们退回普通 launch，数值逐位不变。供 A/B 对拍与性能对照；
-    CUDA graph 捕获时的开关状态会固化进 graph，切换后需要重新捕获。
-    """
-    load_extension().set_programmatic_launch(bool(enabled))
-
-
-def programmatic_launch_active() -> bool:
-    """当前设备上 ``programmatic=True`` 的调用是否真的以 PDL 发射（总开关打开、cc >= 9.0、CUDA runtime >= 12.3）。"""
-    torch.cuda.init()
-    return bool(load_extension().programmatic_launch_active())
 
 
 def gdn_decode_core_gated_norm_quant_packed(
