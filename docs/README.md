@@ -1,6 +1,6 @@
 # nano-vllm-opt 架构图
 
-14 张图统一按 Qwen3.5-9B / RTX 5090 的主配置绘制：FP8 W8A8 + FP8 KV、INT8 GDN 活动态、73 槽默认 GPU 快照池；图 13 引用 [README 性能](../README.md#性能) 与 [实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03) 的 2026-10-03 批次。编号就是阅读顺序；每张图有 `.excalidraw`、SVG 两份：`.excalidraw` 是唯一事实源，SVG 由 [`export_svg.py`](export_svg.py) 渲染，PNG 不入库。图 01 的容量曲线按 9B 几何计算；图 06 B 栏是 9B / 5090 的容量实测，不把旧 4B 数据挪用。MTP 投机路径未纳入这三条主线的图示与实测，边界见下方补充。
+14 张图统一按 Qwen3.5-9B / RTX 5090 的主配置绘制：FP8 W8A8 + FP8 KV、FP8 GDN 活动态、73 槽默认 GPU 快照池；图 13 引用 [README 性能](../README.md#性能) 与 [实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03) 的 2026-10-03 批次。编号就是阅读顺序；每张图有 `.excalidraw`、SVG 两份：`.excalidraw` 是唯一事实源，SVG 由 [`export_svg.py`](export_svg.py) 渲染，PNG 不入库。图 01 的容量曲线按 9B 几何计算；图 06 B 栏是 9B / 5090 的容量实测，不把旧 4B 数据挪用。MTP 投机路径未纳入这三条主线的图示与实测，边界见下方补充。
 
 ![系统总览](01-overview.svg)
 
@@ -124,11 +124,38 @@
 图 05 把图 04 里 cached 单 token decode 单独展开：A 栏是 FLA core 的 state gather / scatter；B 栏以 5090、CUDA W8A8 量化为例画融合 core 的阶段与输出（不是多个 kernel）；C 栏展开 CTA、cluster 与跨 CTA 的量化收尾；D 栏是改动理由；E 栏展开旧架构、FLA frontend 或 MTP 验证使用的独立 conv kernel。FLA 和 CUDA 两个分支共用输入投影，投影合并的收益不算在 core 替换上。
 
 - `in_proj_qkvz` 与 `in_proj_ba` 用同一份 A8，输出分别是 `[q|k|v|z]` 和 `[b|a]`。W8A8 下是两个 GEMM；浮点 GDN 投影按 `segmented` 执行。
-- sm_90+ 的单 token CUDA core 直接从原始 qkvz 计算 conv，不先改写投影；同 key head 的 value-head CTA 组成 cluster，等待所有成员读完旧 Q/K history 后由 rank 0 写回。更早的架构使用独立 `causal_conv_update_packed` 原地改写 qkvz 的前 C 列；`causal_conv_update_qkv`（frontend=cuda 且 core=fla）写出三块连续的 Q/K/V 交给 FLA。两个独立入口共用 conv device helper。
-- CUDA core 按 slot 直接更新 recurrent pool，并在 epilogue 中做 per-head RMSNorm 与 `SiLU(z)` gate。9B 默认活动态为 INT8：每步反量化、更新、重新量化，scale 随状态一起保存。`out_proj` 为开启 producer 的 W8A8 且对应量化 backend 为 CUDA 时，`gdn_decode_core_gated_norm_quant_packed` 令各 CTA 暂存 BF16 输出与 head amax，由最后完成的 CTA 跨 head 归约并生成 A8 payload/scale，直接交给 `out_proj.forward_quantized`；否则 core 输出 BF16，再走独立量化。MTP 逐位置验证可融合量化，但 conv 仍独立。
+- sm_90+ 的单 token CUDA core 默认融合 conv，直接从原始 qkvz 计算而不先改写投影；同 key head 的 value-head CTA 组成 cluster，等待所有成员读完旧 Q/K history 后由 rank 0 写回。更早的架构使用独立 `causal_conv_update_packed` 原地改写 qkvz 的前 C 列；`causal_conv_update_qkv`（frontend=cuda 且 core=fla）写出三块连续的 Q/K/V 交给 FLA。两个独立入口共用 conv device helper。
+- CUDA core 按 slot 直接更新 recurrent pool；epilogue 做 per-head RMSNorm、乘 norm 权重，再乘前处理已计算的 `SiLU(z)`。9B 默认活动态为 FP8（可显式改为 INT8）：每步反量化、更新、重新量化，scale 随状态一起保存。`out_proj` 为开启 producer 的 W8A8 且对应量化 backend 为 CUDA 时，`gdn_decode_core_gated_norm_quant_packed` 令各 CTA 暂存 BF16 输出与 head amax，由最后完成的 CTA 跨 head 归约并生成 A8 payload/scale，直接交给 `out_proj.forward_quantized`；否则 core 输出 BF16，再走独立量化。MTP 逐位置验证可融合量化，但 conv 仍独立。
 - CUDA core 与 FLA 不逐位一致，容差见测试。
 
-接线在 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core` / `_project_gated_output`，输入约束见 `operators/recurrent/gdn/cuda/kernel.py` 与 `myvllm/preflight.py`。kernel 与层级的实测见 [benchmark-details.md](benchmark-details.md)「GDN 解码」。
+##### CTA 内算法与同步
+
+一个 CTA 处理一条序列的一个 value head，256 个线程分为 8 个 warp，`D_k = D_v = 128`。融合 conv 的 GatedNorm 路径在 prologue 中按下表生产中间量；此时 warp3 处理的是输出门控 z，不是递归所用的 decay / β。
+
+| Warp | 前处理分工 |
+| --- | --- |
+| warp0 | Q 的 conv + SiLU + L2 norm，每个 lane 处理 4 维 |
+| warp1 | K 的 conv + SiLU + L2 norm，每个 lane 处理 4 维 |
+| warp2 lane0 | 计算 decay = exp(g) 和 β；β 先舍到 BF16 再升回 FP32 |
+| warp3 | 计算本 head 全部 128 维 `SiLU(z)`，每个 lane 处理 4 维，存入 FP32 `s_output_silu` |
+| warp4 | V 的 0–31 通道：conv + SiLU，写回对应 history |
+| warp5 | V 的 32–63 通道：conv + SiLU，写回对应 history |
+| warp6 | V 的 64–95 通道：conv + SiLU，写回对应 history |
+| warp7 | V 的 96–127 通道：conv + SiLU，写回对应 history |
+
+V 与 `SiLU(z)` 都不依赖 Q/K norm 或 recurrent state，因此不必串在它们之后；Q/K 仍各用单 warp 归约，保持原来的归约次序。未融合 conv 时，warp0/1、warp4–7 读取独立 conv 已处理的 Q/K/V，分工不变；Raw 变体不读取 z，也不执行 warp3 的输出门控计算。
+
+后续仍按图 04 的衰减、预测、delta rule、rank-1 更新和读出公式执行，只改变前处理的执行者：
+
+1. **barrier 1** 发布 Q/K/V、decay、β 和预计算的 `SiLU(z)`。融合 conv 时，Q/K 的新 history 暂存 shared memory；V history 由当前 value-head CTA 独占，可直接写回。随后 `cluster_arrive()` 标记本 CTA 已读完旧 Q/K history。
+2. **全部 8 个 warp 参与 recurrence。**state 进入寄存器，8-bit（INT8 / FP8）先按列 scale 反量化；衰减后，各 warp 计算 prediction 的部分和，**barrier 2** 发布这些部分和。
+3. 各线程归约自己 4 列的 prediction，求 δ，做 rank-1 更新并计算 readout 的部分和；8-bit 同时累积列 absmax。**barrier 3** 发布 readout / absmax，供后续状态量化和输出使用。
+4. 8-bit state 按列归约 absmax、重新量化写回；warp0 归约 readout 并完成 epilogue。输出逐级遵循 `readout → BF16 → RMSNorm → BF16 → ×norm_weight → BF16 → ×SiLU(z) → BF16`，预计算的 `SiLU(z)` 本身保持 FP32，不额外舍到 BF16。
+5. 启用 core 内激活量化时，再由该 token 最后完成的 CTA 归约全部 head 的 amax，生成 payload / scale，并复位计数器。此阶段原有的 fence、CTA barrier 与原子计数保持不变。
+
+V 与输出 `SiLU(z)` 的生产者调整复用 barrier 1，不新增 CTA barrier；上述三处 CTA barrier 不代表整个融合 kernel 的同步总数。单 token 融合 conv 仍在末尾 `cluster_wait()` 后由 rank 0 写回 Q/K history；逐位置变体仍用末尾 CTA barrier 保护 `s_output_silu` 等 shared memory，避免下一 token 提前覆盖当前 token 尚未读完的数据。
+
+接线在 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core` / `_project_gated_output`，输入约束见 `operators/recurrent/gdn/cuda/kernel.py` 与 `myvllm/preflight.py`。CTA 调度与舍入边界见 `operators/recurrent/gdn/cuda/gdn_decode_core.cu` 的 `gdn_decode_core_kernel`；图 04 的递归公式不变。kernel 与层级的实测见 [benchmark-details.md](benchmark-details.md)「GDN 解码」。
 
 #### 06 注意力与 FP8 分页 KV
 
@@ -151,7 +178,7 @@ INT8 和 FP8 用同一套接线，只换量化尾段的 policy（qmax 分别是 
 #### 09 前缀对齐与可复用边界
 
 - 命中流程：KV 按链式 block hash 连续匹配，`GDNCheckpointManager.clamp` 把命中深度退到两层里最深的快照；深度相同时用 GPU 层。
-- 两层用同一格式，由 `hybrid_state_checkpoint_dtype` 决定。Qwen3.5 开启前缀缓存时 auto 解析为 `int8`：recurrent state 每（层，头，v）一个 FP32 scale，conv state 保持 BF16，每份约 13.9 MiB；`fp32` 每份约 49.5 MiB。9B 默认活动池同为 INT8，从活动池保存 / 恢复快照是逐字段拷贝、逐位一致；单独将活动态或快照改为 FP32 时需重新考虑量化边界。图 09 B 栏已按 INT8 活动池绘制。
+- 两层用同一格式，由 `hybrid_state_checkpoint_dtype` 决定。Qwen3.5 开启前缀缓存时 auto 解析为 `fp8`（活动态显式为 `int8` 时跟随为 `int8`）：recurrent state 为 E4M3 / int8 负载加每（层，头，v）一个 FP32 scale，conv state 保持 BF16，每份约 13.9 MiB；`fp32` 每份约 49.5 MiB。9B 默认活动池同为 FP8，从活动池保存 / 恢复快照是逐字段拷贝、逐位一致；活动态与快照不能混用 INT8 与 FP8，单独将活动态或快照改为 FP32 时需重新考虑量化边界。
 
 #### 10 GDN 状态快照：两级缓存与生命周期
 
@@ -204,7 +231,7 @@ ARC 是可选策略：`prefix_cache_eviction_policy`（KV）与 `hybrid_state_gp
 
 ## 9B / 5090 的图示口径与保留能力
 
-9B 的 GDN 头数、层数及快照尺寸与 4B 相同，但 hidden / MLP 宽度分别是 4096 / 12288；FP8 KV 每 token 占 16,640 B（8 层 × K/V × 4 KV head × 256 维 payload 加 FP32 scale）。活动池默认 INT8，单份 14,548,992 B（约 13.9 MiB）。图 01 的两条 KV 直线和状态横线按这些值重算；文本配置见[上游模型配置](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/config.json)，执行路径以 `myvllm/config.py`、`myvllm/preflight.py` 为准。
+9B 的 GDN 头数、层数及快照尺寸与 4B 相同，但 hidden / MLP 宽度分别是 4096 / 12288；FP8 KV 每 token 占 16,640 B（8 层 × K/V × 4 KV head × 256 维 payload 加 FP32 scale）。活动池默认 FP8（INT8 同字节数），单份 14,548,992 B（约 13.9 MiB）。图 01 的两条 KV 直线和状态横线按这些值重算；文本配置见[上游模型配置](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/config.json)，执行路径以 `myvllm/config.py`、`myvllm/preflight.py` 为准。
 
 - **量化与 prefill**：9B / 5090 的 FP8 W8A8 + FP8 KV 档位实测权重 10.23 GiB、KV 容量 1,049,312 token、C=8 稳态 TPOT 7.70 ms；BF16 / BF16 档分别是 16.68 GiB、324,352 token、14.10 ms。容量和 TPOT 使用不同的显存比例，不能用它们计算同一运行中的显存用量。量化 KV + `cuda` 时 `quantized_prefill_backend=auto` 在已安装 flash-attn 等条件满足后选 `flash_attn`，只替换 prefill 消费端；显式 `native` 或 `auto` 条件不足时才走量化分页 prefill（图 06 C 栏的备选路径）。WikiText-2 PPL 三档分别为 7.023（BF16 / BF16）、7.021（FP8 / BF16）、7.026（FP8 / FP8），相对 BF16 的差异约为 −0.03% / +0.04%；仅说明该评测下 PPL 接近，不据此宣称量化提高质量。
 - **前缀缓存**：默认 GPU 快照池为 73 槽（约 1 GiB），host 层默认 2 GiB；9B / 5090 测量显式使用 32 GiB host、8 GiB swap 预算。Mooncake 前 120 s、输入不截断、拉伸 5 倍的对照中，8 槽只开 GPU 时每请求预填充 8,530 token、TTFT p50 4.40 s；加 host 后 7,133 token、3.42 s。73 槽 + host 同为 7,133 token、3.40 s，CPU 命中次数由 275 降至 19。4 GiB / 300 s 的部署预算测量 CPU 只命中 3 次，不能用该工作点说明两级缓存的收益；图 13 使用 8 槽的 120 s 窗口，详见[实测明细](benchmark-details.md#0-9b--rtx-5090-重测2026-10-03)。

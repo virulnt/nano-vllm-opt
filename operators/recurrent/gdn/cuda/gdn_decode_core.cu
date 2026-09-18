@@ -18,11 +18,12 @@
 // 两个变体各自有独立的零 spill 资源门禁。per-token 量化需要跨 value head 归约，保持为下游
 // standalone producer，不把第二阶段伪装成 recurrent core 的一部分。
 //
-// state 存储按 kInt8State 模板化：FP32 池原样读写；INT8 池（与 GDN 检查点同一格式：int8 负载 +
-// 每（头，v）列沿 K 一个 FP32 缩放因子）在 pass 1 反量化、pass 2 更新后按列 absmax 重新量化写回。
-// 量化数值契约是 KVInt8Policy（__fdiv_rn、round-half-up、非有限列收敛为 0 负载 / 1.0 缩放因子），
-// 与检查点量化 kernel 对同一 FP32 输入逐位一致；元素级编解码走 int8_state_codec.cuh 的等价实现，
-// 不占 XU 管线（MUFU / I2F / F2I / FRND），缩放因子本身仍由 KVInt8Policy::scale 计算。
+// state 存储按 StateFormat 模板化：FP32 池原样读写；INT8 / FP8 池（与 GDN 检查点同一格式：int8 或 E4M3FN
+// 负载 + 每（头，v）列沿 K 一个 FP32 缩放因子）在 pass 1 反量化、pass 2 更新后按列 absmax 重新量化写回。
+// 量化数值契约是 KVInt8Policy / KVFp8Policy（__fdiv_rn；INT8 round-half-up，FP8 钳位后 RN 转 E4M3；
+// 非有限列收敛为 0 负载 / 1.0 缩放因子），与检查点量化 kernel 对同一 FP32 输入逐位一致；元素级编解码走
+// int8_state_codec.cuh / fp8_state_codec.cuh 的等价实现（除法不走 MUFU + slowpath，INT8 另避开
+// I2F / F2I / FRND），缩放因子本身仍由 policy 的 scale 计算。
 //
 // 每个 token 只有 3 次 CTA barrier（prologue、pred 部分和、o / absmax 部分和）：δ 与列缩放因子
 // 由每个线程为自己持有的 4 列按原归约次序冗余计算，GatedNorm 的 BF16 舍入与 RMS 由 warp0 独做，
@@ -35,14 +36,15 @@
 // （行区间 [cu[b], cu[b+1])，各序列 T_b 可不同），从 state_slots[b] 读初始状态，第 t 个 token
 // 之后的状态写进 out_slots[b, t]。逐 token 数学与单 token kernel 完全相同，所以
 // 「T 次单 token 调用」与「一次 T token 调用」逐位一致（测试以此为 oracle）。
-// kPerPosition 与 kInt8State 可叠加：每个位置各自量化并把负载与缩放因子写进 out_slots[b, t]，
+// kPerPosition 与 8-bit state 可叠加：每个位置各自量化并把负载与缩放因子写进 out_slots[b, t]，
 // 下一个 token 的寄存器起点取「量化后再反量化」的值（而不是 FP32 原值），与单 token 调用读回
-// 已写回 state 的数值一致，逐位一致性因此对 INT8 同样成立。
+// 已写回 state 的数值一致，逐位一致性因此对 INT8 / FP8 同样成立。
 
 #include "../../../common/cuda/activation_quant_policy.cuh"
 #include "../../../common/cuda/block_reduce.cuh"
 #include "../../../kv/cuda/kv_quant_policy.cuh"
 #include "conv_update.cuh"
+#include "fp8_state_codec.cuh"
 #include "int8_state_codec.cuh"
 #include "programmatic_launch.cuh"
 
@@ -92,6 +94,49 @@ enum class GdnEpilogue {
     Raw,
     GatedNorm,
 };
+
+// 递归状态的存储格式：FP32 原样读写；INT8 / FP8 为 1 字节负载 + 每（头，v）列一个 FP32 缩放因子，
+// 两者走同一套「pass 1 反量化、pass 2 后按列 absmax 重新量化」流程，只差 policy 与元素级编解码。
+enum class StateFormat {
+    Fp32,
+    Int8,
+    Fp8,
+};
+
+template <StateFormat kFormat>
+struct StateCodec {};  // FP32 不经过编解码
+
+template <>
+struct StateCodec<StateFormat::Int8> {
+    using Policy = nano_kv_cache::KVInt8Policy;
+    __device__ __forceinline__ static float4 dequant_x4(uint32_t word) { return int8_state::dequant_x4(word); }
+    __device__ __forceinline__ static uint32_t quantize_x4(float4 value, float4 scale, float4 reciprocal, float qmax,
+                                                           uint32_t keep) {
+        return int8_state::quantize_x4(value, scale, reciprocal, qmax, keep);
+    }
+};
+
+template <>
+struct StateCodec<StateFormat::Fp8> {
+    using Policy = nano_kv_cache::KVFp8Policy;
+    __device__ __forceinline__ static float4 dequant_x4(uint32_t word) { return fp8_state::dequant_x4(word); }
+    // qmax 恒为 448，钳位由 cvt 的 satfinite 完成（见 fp8_state_codec.cuh）。
+    __device__ __forceinline__ static uint32_t quantize_x4(float4 value, float4 scale, float4 reciprocal, float,
+                                                           uint32_t keep) {
+        return fp8_state::quantize_x4(value, scale, reciprocal, keep);
+    }
+};
+
+template <StateFormat kFormat>
+const char *state_format_label() {
+    if constexpr (kFormat == StateFormat::Int8) {
+        return "_int8";
+    } else if constexpr (kFormat == StateFormat::Fp8) {
+        return "_fp8";
+    } else {
+        return "";
+    }
+}
 
 template <bool kDtBiasIsBF16>
 __device__ __forceinline__ float load_dt_bias(const void *dt_bias, int hv) {
@@ -196,13 +241,13 @@ __device__ __forceinline__ void prefetch_l2(const void *address, int tid) {
 // 每 SM 最少驻留的 CTA 数，经 __launch_bounds__ 把寄存器约束在 65536 / (256 * 2) = 128 以内；越界时
 // ptxas 会 spill，由零 spill 门禁显式失败。INT8 逐位置变体在 sm_120 上 128 个寄存器放不下，sm_89 上叠加
 // core 内 token quant 后也放不下（ptxas 实测均会 spill），这两种保持 1 CTA/SM，与不加约束时的 occupancy
-// 相同。
-template <bool kInt8State, bool kPerPosition, bool kTokenQuant>
+// 相同；FP8 state 沿用同一约束（未单独实测寄存器余量）。
+template <bool kQuantState, bool kPerPosition, bool kTokenQuant>
 constexpr int min_ctas_per_sm() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    return kInt8State && kPerPosition ? 1 : 2;
+    return kQuantState && kPerPosition ? 1 : 2;
 #else
-    return kInt8State && kPerPosition && kTokenQuant ? 1 : 2;
+    return kQuantState && kPerPosition && kTokenQuant ? 1 : 2;
 #endif
 }
 
@@ -211,17 +256,17 @@ constexpr int min_ctas_per_sm() {
 // kEpilogue 只改变收尾：Raw 写 BF16 readout；GatedNorm 由 warp0 复现模型
 // RMSNorm/SiLU-gate 的数值边界。Raw 路径经 if constexpr 编译期裁掉全部 epilogue 代码，
 // 不引入 runtime branch。
-template <bool kDtBiasIsBF16, GdnEpilogue kEpilogue, bool kInt8State, bool kPerPosition = false,
+template <bool kDtBiasIsBF16, GdnEpilogue kEpilogue, StateFormat kStateFormat, bool kPerPosition = false,
           typename TokenQuant = NoTokenQuant, bool kFusedConv = false>
-__global__ void __launch_bounds__(kThreads,
-                                  min_ctas_per_sm<kInt8State, kPerPosition, kHasTokenQuant<TokenQuant>>())
+__global__ void __launch_bounds__(kThreads, min_ctas_per_sm<kStateFormat != StateFormat::Fp32, kPerPosition,
+                                                            kHasTokenQuant<TokenQuant>>())
     gdn_decode_core_kernel(const __nv_bfloat16 *__restrict__ mixed_qkv,  // [B*T, C]:(qkv_stride, 1)，packed [Q | K | V]
                            const __nv_bfloat16 *__restrict__ a,          // [B*T, HV]:(gate_stride, 1)
                            const __nv_bfloat16 *__restrict__ b,          // [B*T, HV]:(gate_stride, 1)
                            const float *__restrict__ A_log,              // [HV]
                            const void *__restrict__ dt_bias,             // [HV]，BF16 或 FP32
-                           void *__restrict__ pool,  // [capacity, HV, K, V]，FP32 或 int8 负载，原地
-                           float *__restrict__ pool_scale,  // [capacity, HV, V]，仅 INT8；FP32 为 nullptr
+                           void *__restrict__ pool,  // [capacity, HV, K, V]，FP32 或 int8 / E4M3 负载，原地
+                           float *__restrict__ pool_scale,  // [capacity, HV, V]，仅 8-bit state；FP32 为 nullptr
                            const int64_t *__restrict__ state_slots,      // [B]，初始状态
                            const int64_t *__restrict__ out_slots,        // [B, T_max]，kPerPosition 时逐位置写回
                            const int64_t *__restrict__ verify_cu,        // [B+1]，kPerPosition 时各序列的行区间
@@ -241,6 +286,8 @@ __global__ void __launch_bounds__(kThreads,
     static_assert(!kHasTokenQuant<TokenQuant> || kEpilogue == GdnEpilogue::GatedNorm,
                   "per-token 量化只接在 GatedNorm epilogue 之后");
     static_assert(!kFusedConv || !kPerPosition, "融合 conv 只覆盖单 token 路径");
+    constexpr bool kQuantState = kStateFormat != StateFormat::Fp32;
+    using Codec = StateCodec<kStateFormat>;
     __shared__ float s_q[kHeadDim];
     __shared__ float s_k[kHeadDim];
     __shared__ __align__(16) float s_v[kHeadDim];
@@ -248,12 +295,14 @@ __global__ void __launch_bounds__(kThreads,
     // 先完成的 warp 可能已在 pass 2 写 o，不能复用同一块。
     __shared__ __align__(16) float s_pred[kWarps][kHeadDim];
     __shared__ __align__(16) float s_o[kWarps][kHeadDim];
-    // GatedNorm：BF16 舍入后的 head 输出，只由 warp0 读写。
+    // GatedNorm：BF16 舍入后的 head 输出只由 warp0 读写；SiLU(z) 由 warp3 在 prologue 提前计算，
+    // 保持 FP32 到最终乘法，不能额外引入 BF16 舍入。两者都由逐位置变体的末尾 barrier 保护复用。
     __shared__ __align__(16) float s_out[kEpilogue == GdnEpilogue::GatedNorm ? kHeadDim : 1];
+    __shared__ float s_output_silu[kEpilogue == GdnEpilogue::GatedNorm ? kHeadDim : 1];
     __shared__ float s_decay;
     __shared__ float s_beta;
-    // INT8 state 专用：各 warp 的列 absmax 部分值。
-    __shared__ __align__(16) float s_amax[kInt8State ? kWarps : 1][kHeadDim];
+    // 8-bit state 专用：各 warp 的列 absmax 部分值。
+    __shared__ __align__(16) float s_amax[kQuantState ? kWarps : 1][kHeadDim];
     // token quant 专用：block_reduce 的 scratch 与「本 CTA 是该 token 最后完成者」标记。
     __shared__ float s_reduce[kHasTokenQuant<TokenQuant> ? kWarps : 1];
     __shared__ bool s_last_cta;
@@ -281,12 +330,12 @@ __global__ void __launch_bounds__(kThreads,
     const int64_t source_offset = (slot * num_value_heads + hv) * static_cast<int64_t>(kHeadDim * kHeadDim);
     const int64_t source_scale_offset = (slot * num_value_heads + hv) * kHeadDim;
     const float *const source = static_cast<const float *>(pool) + source_offset;
-    const int8_t *const source_q = static_cast<const int8_t *>(pool) + source_offset;
-    const float *const source_scale = kInt8State ? pool_scale + source_scale_offset : nullptr;
+    const uint8_t *const source_q = static_cast<const uint8_t *>(pool) + source_offset;
+    const float *const source_scale = kQuantState ? pool_scale + source_scale_offset : nullptr;
 
     // 阶段 0: 初始状态行与缩放因子预取进 L2；pass 1 的 LDG 排在 prologue 与 barrier 之后，预取把
     // 这次 DRAM 往返移出关键路径。
-    if constexpr (kInt8State) {
+    if constexpr (kQuantState) {
         prefetch_l2<kHeadDim * kHeadDim>(source_q, tid);
         prefetch_l2<kHeadDim * static_cast<int>(sizeof(float))>(source_scale, tid);
     } else {
@@ -296,7 +345,7 @@ __global__ void __launch_bounds__(kThreads,
     programmatic_launch::wait_for_prerequisite_grids();
 
     float4 s[kRowsPerWarp];
-    // INT8：首个 token 取初始槽的缩放因子，之后沿用上一 token 量化时写出的缩放因子。
+    // 8-bit state：首个 token 取初始槽的缩放因子，之后沿用上一 token 量化时写出的缩放因子。
     float4 column_scale = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
 
     for (int t = 0; t < num_tokens; ++t) {
@@ -311,11 +360,12 @@ __global__ void __launch_bounds__(kThreads,
         state_scale_offset = (out_slot * num_value_heads + hv) * kHeadDim;
     }
     float *const state = static_cast<float *>(pool) + state_offset;
-    int8_t *const state_q = static_cast<int8_t *>(pool) + state_offset;
-    float *const state_scale = kInt8State ? pool_scale + state_scale_offset : nullptr;
+    uint8_t *const state_q = static_cast<uint8_t *>(pool) + state_offset;
+    float *const state_scale = kQuantState ? pool_scale + state_scale_offset : nullptr;
 
-    // 阶段 1: prologue——warp0 做 Q、warp1 做 K 的 L2 norm（各自单 warp 持有整条 head，不需要 CTA barrier），
-    // 前 4 个 warp 写 s_v，warp2 的 lane 0 算 decay 与 beta，四件事并行。
+    // 阶段 1: prologue——warp0 / warp1 各自归一化整条 Q / K（融合时现算 conv / SiLU），warp2 lane0 算 decay / beta，
+    // warp3 提前计算输出 SiLU(z)，warp4–7 写 s_v，避免 V 排在 Q/K 归约或 gate 之前串行执行。
+    // 所有跨 warp 的消费仍在现有 barrier 1 之后，不增加同步。
     const __nv_bfloat16 *token = mixed_qkv + row_index * qkv_stride;
     const int q_channel = h * kHeadDim;
     const int k_channel = num_key_heads * kHeadDim + h * kHeadDim;
@@ -338,10 +388,11 @@ __global__ void __launch_bounds__(kThreads,
                               1.0f, recurrence_eps, lane);
         }
         // V channel 由本 hv 独占，新 history 直接写回；Q/K 的写回见阶段 8。
-        if (tid < kHeadDim) {
+        if (tid >= kHeadDim) {
+            const int dim = tid - kHeadDim;
             BF16x4 next;
-            s_v[tid] = convolve(v_channel + tid, next);
-            conv_rows[v_channel + tid] = next;
+            s_v[dim] = convolve(v_channel + dim, next);
+            conv_rows[v_channel + dim] = next;
         }
     } else {
         if (warp == 0) {
@@ -351,9 +402,9 @@ __global__ void __launch_bounds__(kThreads,
             l2_normalize_head([&](int dim) { return __bfloat162float(token[k_channel + dim]); }, s_k, 1.0f,
                               recurrence_eps, lane);
         }
-        // warp0 / warp1 在完成各自的 norm 后写 s_v 的前 64 维；这部分只能排在它们的 warp 级归约之后。
-        if (tid < kHeadDim) {
-            s_v[tid] = __bfloat162float(token[v_channel + tid]);
+        if (tid >= kHeadDim) {
+            const int dim = tid - kHeadDim;
+            s_v[dim] = __bfloat162float(token[v_channel + dim]);
         }
     }
     // gate 不依赖 Q/K norm：放在 warp2，避免排在 Q/K 归约之后串行执行。
@@ -366,14 +417,25 @@ __global__ void __launch_bounds__(kThreads,
         const float sigmoid = 1.0f / (1.0f + expf(-__bfloat162float(b[gate_index])));
         s_beta = __bfloat162float(__float2bfloat16(sigmoid));
     }
-    __syncthreads();  // barrier 1: s_q / s_k / s_v / s_decay / s_beta 对全 CTA 可见
+    if constexpr (kEpilogue == GdnEpilogue::GatedNorm) {
+        if (warp == 3) {
+            const __nv_bfloat16 *gate_head = output_gate + row_index * gate_token_stride + hv * gate_head_stride;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int dim = lane + i * 32;
+                const float gate_value = __bfloat162float(gate_head[dim]);
+                s_output_silu[dim] = gate_value / (1.0f + expf(-gate_value));
+            }
+        }
+    }
+    __syncthreads();  // barrier 1: Q / K / V、decay / beta 与输出 SiLU(z) 对全 CTA 可见
     if constexpr (kFusedConv) {
         cluster_arrive();  // 本 CTA 对旧 Q/K conv history 的读取已全部完成
     }
 
-    // 阶段 2: pass 1——state 进寄存器（INT8 先按列缩放因子反量化）并衰减，同时算 pred = k̂ᵀ S 的本 warp 部分和。
+    // 阶段 2: pass 1——state 进寄存器（8-bit 先按列缩放因子反量化）并衰减，同时算 pred = k̂ᵀ S 的本 warp 部分和。
     // 第 0 个 token 从初始槽读；之后的 token 直接沿用寄存器里上一 token 的结果。
-    if constexpr (kInt8State) {
+    if constexpr (kQuantState) {
         if (t == 0) {
             column_scale = __ldcs(reinterpret_cast<const float4 *>(source_scale + column));
         }
@@ -385,10 +447,10 @@ __global__ void __launch_bounds__(kThreads,
         const int row = warp + kWarps * i;
         float4 value;
         if (kPerPosition && t > 0) {
-            value = s[i];  // INT8 下已是上一 token 量化后再反量化的值
-        } else if constexpr (kInt8State) {
+            value = s[i];  // 8-bit 下已是上一 token 量化后再反量化的值
+        } else if constexpr (kQuantState) {
             // 与 checkpoint_dequantize_state 同口径：float(q) * scale，衰减另乘，不合并。
-            const float4 q = int8_state::dequant_x4(
+            const float4 q = Codec::dequant_x4(
                 __ldcs(reinterpret_cast<const unsigned int *>(source_q + row * kHeadDim + column)));
             value = make_float4(q.x * column_scale.x, q.y * column_scale.y, q.z * column_scale.z,
                                 q.w * column_scale.w);
@@ -428,7 +490,7 @@ __global__ void __launch_bounds__(kThreads,
                             beta * (v.w - total.w));
     }
 
-    // 阶段 4: pass 2——rank-1 更新、写回 pool（INT8 暂留寄存器并累积列 absmax）、并算 o = q̂ᵀ S 的本 warp 部分和。
+    // 阶段 4: pass 2——rank-1 更新、写回 pool（8-bit 暂留寄存器并累积列 absmax）、并算 o = q̂ᵀ S 的本 warp 部分和。
     float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 amax = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
@@ -442,7 +504,7 @@ __global__ void __launch_bounds__(kThreads,
         value.z = fmaf(kr, delta.z, value.z);
         value.w = fmaf(kr, delta.w, value.w);
         s[i] = value;
-        if constexpr (kInt8State) {
+        if constexpr (kQuantState) {
             amax.x = int8_state::max_nan(amax.x, fabsf(value.x));
             amax.y = int8_state::max_nan(amax.y, fabsf(value.y));
             amax.z = int8_state::max_nan(amax.z, fabsf(value.z));
@@ -456,14 +518,14 @@ __global__ void __launch_bounds__(kThreads,
         o.w = fmaf(qr, value.w, o.w);
     }
     *reinterpret_cast<float4 *>(&s_o[warp][column]) = o;
-    if constexpr (kInt8State) {
+    if constexpr (kQuantState) {
         *reinterpret_cast<float4 *>(&s_amax[warp][column]) = amax;
     }
     // barrier 3: o 与列 absmax 的部分和全部落盘。此后不再有线程读 s_q / s_k / s_v / s_beta / s_pred，
-    // 逐位置变体下一 token 的 prologue 只需等末尾 barrier 保护 s_o / s_amax / s_out 的读取。
+    // 逐位置变体下一 token 的 prologue 只需等末尾 barrier 保护 s_o / s_amax / s_out / s_output_silu 的读取。
     __syncthreads();
 
-    if constexpr (kInt8State) {
+    if constexpr (kQuantState) {
         // 阶段 5: 每个线程为自己的 4 列归约 8 个 warp 的 absmax、求缩放因子并量化本线程的 16 行。
         // 8 个 warp 冗余计算同一列的缩放因子，结果逐位相同；只由 warp0 写回全局。旧缩放因子在 pass 1
         // 已读完（逐位置变体只在 t == 0 读），原地覆写安全。
@@ -476,7 +538,7 @@ __global__ void __launch_bounds__(kThreads,
             column_amax.z = int8_state::max_nan(column_amax.z, part.z);
             column_amax.w = int8_state::max_nan(column_amax.w, part.w);
         }
-        using Policy = nano_kv_cache::KVInt8Policy;
+        using Policy = typename Codec::Policy;
         const bool inv_x = !isfinite(column_amax.x);
         const bool inv_y = !isfinite(column_amax.y);
         const bool inv_z = !isfinite(column_amax.z);
@@ -496,11 +558,11 @@ __global__ void __launch_bounds__(kThreads,
 #pragma unroll
         for (int i = 0; i < kRowsPerWarp; ++i) {
             const int row = warp + kWarps * i;
-            const uint32_t packed = int8_state::quantize_x4(s[i], sc, reciprocal, state_qmax, keep);
+            const uint32_t packed = Codec::quantize_x4(s[i], sc, reciprocal, state_qmax, keep);
             __stcs(reinterpret_cast<unsigned int *>(state_q + row * kHeadDim + column), packed);
             if constexpr (kPerPosition) {
                 // 下一个 token 必须读到与单 token 调用相同的值：float(q) * scale，而不是量化前的 FP32。
-                const float4 q = int8_state::dequant_x4(packed);
+                const float4 q = Codec::dequant_x4(packed);
                 s[i] = make_float4(q.x * sc.x, q.y * sc.y, q.z * sc.z, q.w * sc.w);
             }
         }
@@ -546,7 +608,6 @@ __global__ void __launch_bounds__(kThreads,
             sumsq = warp_sum(sumsq);
             const float inv_rms = __shfl_sync(
                 0xffffffffu, lane == 0 ? rsqrtf(sumsq / static_cast<float>(kHeadDim) + norm_eps) : 0.0f, 0);
-            const __nv_bfloat16 *gate_head = output_gate + row_index * gate_token_stride + hv * gate_head_stride;
             float head_max = 0.0f;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -556,9 +617,7 @@ __global__ void __launch_bounds__(kThreads,
                 const __nv_bfloat16 normalized = __float2bfloat16(s_out[dim] * inv_rms);
                 const __nv_bfloat16 weighted =
                     __float2bfloat16(__bfloat162float(normalized) * __bfloat162float(norm_weight[dim]));
-                const float gate_value = __bfloat162float(gate_head[dim]);
-                const float silu = gate_value / (1.0f + expf(-gate_value));
-                const __nv_bfloat16 output = __float2bfloat16(__bfloat162float(weighted) * silu);
+                const __nv_bfloat16 output = __float2bfloat16(__bfloat162float(weighted) * s_output_silu[dim]);
                 out[(row_index * num_value_heads + hv) * kHeadDim + dim] = output;
                 // 与 standalone per-token producer 同口径：fmaxf 跳过 NaN，max 与归约次序无关。
                 head_max = fmaxf(head_max, fabsf(__bfloat162float(output)));
@@ -612,7 +671,8 @@ __global__ void __launch_bounds__(kThreads,
         }
     }
     if constexpr (kPerPosition) {
-        // 下一个 token 的 pass 2 会重写 s_o / s_amax、epilogue 会重写 s_out / s_last_cta；本 token 的读取必须先全部完成。
+        // 下一个 token 的 prologue 会重写 s_output_silu，pass 2 / epilogue 会重写 s_o / s_amax / s_out / s_last_cta；
+        // 本 token 的读取必须先全部完成。
         __syncthreads();
     }
     if constexpr (kFusedConv) {
@@ -654,15 +714,15 @@ void check_kernel_attributes(const char *kernel_name, const std::map<std::string
 
 // 同一 epilogue 下两个 dt_bias dtype 实例取更差一侧；不同 epilogue 的资源占用各自独立上报，
 // 不让 GatedNorm 的寄存器增长污染 Raw 的门禁。
-template <GdnEpilogue kEpilogue, bool kInt8State = false, bool kPerPosition = false,
+template <GdnEpilogue kEpilogue, StateFormat kStateFormat = StateFormat::Fp32, bool kPerPosition = false,
           typename TokenQuant = NoTokenQuant, bool kFusedConv = false>
 std::map<std::string, int64_t> decode_core_attributes() {
     cudaFuncAttributes with_bias{};
     cudaFuncAttributes without_bias{};
     C10_CUDA_CHECK(cudaFuncGetAttributes(
-        &with_bias, gdn_decode_core_kernel<true, kEpilogue, kInt8State, kPerPosition, TokenQuant, kFusedConv>));
+        &with_bias, gdn_decode_core_kernel<true, kEpilogue, kStateFormat, kPerPosition, TokenQuant, kFusedConv>));
     C10_CUDA_CHECK(cudaFuncGetAttributes(
-        &without_bias, gdn_decode_core_kernel<false, kEpilogue, kInt8State, kPerPosition, TokenQuant, kFusedConv>));
+        &without_bias, gdn_decode_core_kernel<false, kEpilogue, kStateFormat, kPerPosition, TokenQuant, kFusedConv>));
     const cudaFuncAttributes worst = worst_of(with_bias, without_bias);
     return {
         {"threads_per_block", kThreads},
@@ -690,19 +750,29 @@ std::map<std::string, int64_t> gdn_decode_core_gated_norm_kernel_attributes() {
     return decode_core_attributes<GdnEpilogue::GatedNorm>();
 }
 
-/// \brief 读取 INT8 state 的 GatedNorm 变体资源属性（生产 INT8 活动态路径），口径同上。
+/// \brief 读取 INT8 state 的 GatedNorm 变体资源属性（INT8 活动态路径），口径同上。
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_kernel_attributes() {
-    return decode_core_attributes<GdnEpilogue::GatedNorm, true>();
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Int8>();
+}
+
+/// \brief 读取 FP8 state 的 GatedNorm 变体资源属性（FP8 活动态路径），口径同上。
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_kernel_attributes() {
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Fp8>();
 }
 
 /// \brief 读取投机验证用的逐位置 GatedNorm 变体（FP32 state）的资源属性，口径同上。
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_kernel_attributes() {
-    return decode_core_attributes<GdnEpilogue::GatedNorm, false, true>();
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Fp32, true>();
 }
 
 /// \brief 读取投机验证用的逐位置 GatedNorm 变体（INT8 state）的资源属性，口径同上。
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_int8_kernel_attributes() {
-    return decode_core_attributes<GdnEpilogue::GatedNorm, true, true>();
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Int8, true>();
+}
+
+/// \brief 读取投机验证用的逐位置 GatedNorm 变体（FP8 state）的资源属性，口径同上。
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_fp8_kernel_attributes() {
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Fp8, true>();
 }
 
 namespace {
@@ -719,15 +789,15 @@ const char *token_quant_label() {
 }
 
 // 每个模板实例首次 launch 时核对一次资源属性（零 spill 门禁），结果按实例缓存。
-template <GdnEpilogue kEpilogue, bool kInt8State, bool kPerPosition, typename TokenQuant, bool kFusedConv>
+template <GdnEpilogue kEpilogue, StateFormat kStateFormat, bool kPerPosition, typename TokenQuant, bool kFusedConv>
 void check_launch_config_once() {
     static const bool checked = [] {
         const std::string name = std::string("gdn_decode_core_") +
                                  (kEpilogue == GdnEpilogue::Raw ? "raw" : "gated_norm") + (kPerPosition ? "_multi" : "") +
-                                 (kInt8State ? "_int8" : "") + token_quant_label<TokenQuant>() +
+                                 state_format_label<kStateFormat>() + token_quant_label<TokenQuant>() +
                                  (kFusedConv ? "_fused_conv" : "");
         check_kernel_attributes(name.c_str(),
-                                decode_core_attributes<kEpilogue, kInt8State, kPerPosition, TokenQuant, kFusedConv>());
+                                decode_core_attributes<kEpilogue, kStateFormat, kPerPosition, TokenQuant, kFusedConv>());
         return true;
     }();
     (void)checked;
@@ -825,13 +895,17 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
     TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log must be float32, got ", A_log.scalar_type());
     TORCH_CHECK(dt_bias.scalar_type() == at::kBFloat16 || dt_bias.scalar_type() == at::kFloat,
                 "dt_bias must be bfloat16 or float32, got ", dt_bias.scalar_type());
-    // state 格式由 recurrent_state 的 dtype 决定：FP32 不带缩放因子；int8 必须带 [capacity, HV, V]
-    // FP32 列缩放因子（与 GDN INT8 检查点同一格式）。两者不匹配显式报错，不猜测。
-    const bool int8_state = recurrent_state.scalar_type() == at::kChar;
-    TORCH_CHECK(int8_state || recurrent_state.scalar_type() == at::kFloat,
-                "recurrent_state must be float32 or int8, got ", recurrent_state.scalar_type());
-    TORCH_CHECK(int8_state == state_scale.has_value(),
-                "int8 recurrent_state requires state_scale, float32 recurrent_state must not pass it");
+    // state 格式由 recurrent_state 的 dtype 决定：FP32 不带缩放因子；int8 / float8_e4m3fn 必须带
+    // [capacity, HV, V] FP32 列缩放因子（与 GDN 同格式检查点一致）。两者不匹配显式报错，不猜测。
+    const at::ScalarType state_dtype = recurrent_state.scalar_type();
+    const StateFormat state_format = state_dtype == at::kChar             ? StateFormat::Int8
+                                     : state_dtype == at::kFloat8_e4m3fn ? StateFormat::Fp8
+                                                                          : StateFormat::Fp32;
+    TORCH_CHECK(state_format != StateFormat::Fp32 || state_dtype == at::kFloat,
+                "recurrent_state must be float32, int8 or float8_e4m3fn, got ", state_dtype);
+    const bool quantized_state = state_format != StateFormat::Fp32;
+    TORCH_CHECK(quantized_state == state_scale.has_value(),
+                "int8 / float8_e4m3fn recurrent_state requires state_scale, float32 recurrent_state must not pass it");
     TORCH_CHECK(state_slots.scalar_type() == at::kLong, "state_slots must be int64");
     TORCH_CHECK(mixed_qkv.dim() == 2 && A_log.dim() == 1 && dt_bias.dim() == 1 && recurrent_state.dim() == 4 &&
                     state_slots.dim() == 1,
@@ -872,13 +946,13 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
                 " for batch ", batch);
     TORCH_CHECK(capacity <= std::numeric_limits<int>::max(), "capacity exceeds the CUDA kernel index range");
     TORCH_CHECK(gate_stride <= std::numeric_limits<int>::max(), "gate stride exceeds the CUDA kernel index range");
-    // FP32 state 按 float4、int8 负载按 char4 读写，kernel 入口还对每个 (slot, head) 块发 L2 bulk prefetch，
+    // FP32 state 按 float4、8-bit 负载按 4 字节读写，kernel 入口还对每个 (slot, head) 块发 L2 bulk prefetch，
     // 源地址须 16 字节对齐；块大小是 16 的倍数，只需校验基址。contiguous 不蕴含对齐（任意 storage offset
     // 的 view 也 contiguous）。
     TORCH_CHECK((reinterpret_cast<uintptr_t>(recurrent_state.data_ptr()) & 0xF) == 0,
                 "recurrent_state must be 16-byte aligned for vector access and L2 bulk prefetch");
     float *state_scale_ptr = nullptr;
-    if (int8_state) {
+    if (quantized_state) {
         const at::Tensor &sc = *state_scale;
         TORCH_CHECK(sc.is_cuda() && sc.device() == mixed_qkv.device(),
                     "gdn_decode_core requires all tensors on the same CUDA device");
@@ -896,10 +970,12 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
     // 与 causal_conv_update_qkv 同一理由：首次调用核对 launch 配置并解析 function handle；这里还多守
     // 一条零 spill 门禁（见文件头）。每个 (epilogue, state 格式, 逐位置, token quant) 实例各自持有独立
     // 门禁，一个变体的寄存器增长不会让其它变体失效。
-    if (int8_state) {
-        check_launch_config_once<kEpilogue, true, kPerPosition, TokenQuant, kFusedConv>();
+    if (state_format == StateFormat::Int8) {
+        check_launch_config_once<kEpilogue, StateFormat::Int8, kPerPosition, TokenQuant, kFusedConv>();
+    } else if (state_format == StateFormat::Fp8) {
+        check_launch_config_once<kEpilogue, StateFormat::Fp8, kPerPosition, TokenQuant, kFusedConv>();
     } else {
-        check_launch_config_once<kEpilogue, false, kPerPosition, TokenQuant, kFusedConv>();
+        check_launch_config_once<kEpilogue, StateFormat::Fp32, kPerPosition, TokenQuant, kFusedConv>();
     }
 
     // 融合 conv：同一 key head 的 r = HV / H 个 CTA 组成 cluster，需要 sm_90+；其余契约与 causal_conv_update_packed
@@ -957,12 +1033,17 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
             token_quant.counters, conv_state_ptr, conv_weight_ptr);
     };
     const bool bf16_bias = dt_bias.scalar_type() == at::kBFloat16;
-    if (int8_state) {
-        bf16_bias ? launch(gdn_decode_core_kernel<true, kEpilogue, true, kPerPosition, TokenQuant, kFusedConv>)
-                  : launch(gdn_decode_core_kernel<false, kEpilogue, true, kPerPosition, TokenQuant, kFusedConv>);
+    auto launch_format = [&](auto format) {
+        constexpr StateFormat kFormat = decltype(format)::value;
+        bf16_bias ? launch(gdn_decode_core_kernel<true, kEpilogue, kFormat, kPerPosition, TokenQuant, kFusedConv>)
+                  : launch(gdn_decode_core_kernel<false, kEpilogue, kFormat, kPerPosition, TokenQuant, kFusedConv>);
+    };
+    if (state_format == StateFormat::Int8) {
+        launch_format(std::integral_constant<StateFormat, StateFormat::Int8>{});
+    } else if (state_format == StateFormat::Fp8) {
+        launch_format(std::integral_constant<StateFormat, StateFormat::Fp8>{});
     } else {
-        bf16_bias ? launch(gdn_decode_core_kernel<true, kEpilogue, false, kPerPosition, TokenQuant, kFusedConv>)
-                  : launch(gdn_decode_core_kernel<false, kEpilogue, false, kPerPosition, TokenQuant, kFusedConv>);
+        launch_format(std::integral_constant<StateFormat, StateFormat::Fp32>{});
     }
     return out;
 }
@@ -975,11 +1056,11 @@ at::Tensor launch_gdn_decode_core(const at::Tensor &mixed_qkv, const at::Tensor 
 /// \param ba [B, 2·HV] BF16 contiguous，前 HV 列是 b、后 HV 列是 a（`in_proj_ba = [in_proj_b | in_proj_a]` 的输出）。
 /// \param A_log [HV] FP32 contiguous。
 /// \param dt_bias [HV] BF16 或 FP32 contiguous，按参数实际 dtype；kernel 载入后升 FP32。
-/// \param recurrent_state [capacity, HV, K, V] FP32 或 int8 负载，基址 16 字节对齐，contiguous；
+/// \param recurrent_state [capacity, HV, K, V] FP32 或 int8 / float8_e4m3fn 负载，基址 16 字节对齐，contiguous；
 ///        原地改写 state_slots 指向的行。
-/// \param state_scale int8 state 时必传：[capacity, HV, V] FP32 contiguous 列缩放因子，与负载同步原地改写；
+/// \param state_scale 8-bit state 时必传：[capacity, HV, V] FP32 contiguous 列缩放因子，与负载同步原地改写；
 ///        FP32 state 时必须为空。
-/// \param state_qmax / state_scale_min int8 state 的量化上界与缩放因子下限（GDN 检查点契约常量）。
+/// \param state_qmax / state_scale_min 8-bit state 的量化上界（INT8 127、FP8 448）与缩放因子下限（GDN 检查点契约常量）。
 /// \param state_slots [B] int64 contiguous，互异且落在 [0, capacity)；越界 device assert。
 /// \param scale 非正表示按 head_dim^-0.5 解析。
 /// \return [B, HV, V] BF16，新分配。
@@ -1053,7 +1134,7 @@ at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, c
 /// \param mixed_qkv / ba / output_gate [N, ...]，序列 b 占行 [verify_cu[b], verify_cu[b+1])；
 ///        其余布局契约同 gdn_decode_core_gated_norm_packed_cuda。
 /// \param recurrent_state / state_scale / state_qmax / state_scale_min 同 gdn_decode_core_packed_cuda：FP32 或
-///        INT8（带 [capacity, HV, V] 列缩放因子）；INT8 时每个位置各自量化并写出负载与缩放因子。
+///        INT8 / FP8（带 [capacity, HV, V] 列缩放因子）；8-bit 时每个位置各自量化并写出负载与缩放因子。
 /// \param state_slots [B] int64，初始状态所在槽（上一步已提交的状态），只读。
 /// \param out_slots [B, T_max] int64 contiguous，第 t 个 token 之后的状态写进 out_slots[b, t]；
 ///        允许与 state_slots[b] 相同（同一 CTA 先读后写），不同序列之间必须互不相交。
@@ -1204,12 +1285,26 @@ std::vector<at::Tensor> gdn_decode_core_gated_norm_quant_multi_packed_cuda(
 
 /// \brief 融合 per-token 量化变体（INT8 state、FP8 payload）的资源属性，口径同上。
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes() {
-    return decode_core_attributes<GdnEpilogue::GatedNorm, true, false, nano_activation_quant::Fp8Policy>();
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Int8, false,
+                                  nano_activation_quant::Fp8Policy>();
 }
 
-/// \brief sm_120 生产组合（融合 conv + INT8 state + FP8 payload）的资源属性，口径同上。
+/// \brief 融合 conv + INT8 state + FP8 payload 的资源属性，口径同上。
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes() {
-    return decode_core_attributes<GdnEpilogue::GatedNorm, true, false, nano_activation_quant::Fp8Policy, true>();
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Int8, false,
+                                  nano_activation_quant::Fp8Policy, true>();
+}
+
+/// \brief 融合 per-token 量化变体（FP8 state、FP8 payload）的资源属性，口径同上。
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes() {
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Fp8, false,
+                                  nano_activation_quant::Fp8Policy>();
+}
+
+/// \brief sm_120 生产组合（融合 conv + FP8 state + FP8 payload）的资源属性，口径同上。
+std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes() {
+    return decode_core_attributes<GdnEpilogue::GatedNorm, StateFormat::Fp8, false,
+                                  nano_activation_quant::Fp8Policy, true>();
 }
 
 }  // namespace nano_gdn

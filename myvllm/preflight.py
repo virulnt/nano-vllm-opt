@@ -17,7 +17,7 @@ from myvllm.engine.kv.quant import (
 )
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
-from operators.recurrent.gdn.checkpoint_contracts import CHECKPOINT_DTYPES
+from operators.recurrent.gdn.checkpoint_contracts import CHECKPOINT_DTYPES, QUANTIZED_CHECKPOINT_DTYPES
 
 if TYPE_CHECKING:
     from myvllm.config import Config
@@ -133,7 +133,7 @@ _QUANT_SCOPED_BACKEND_FIELDS = {
 
 
 def _auto_gdn_checkpoint_error(config: "Config", feature: str) -> str | None:
-    """CPU 层与 INT8 检查点格式的 auto 解析共用同一组前提：Qwen3.5 且开启前缀缓存。"""
+    """CPU 层与 8-bit 检查点格式的 auto 解析共用同一组前提：Qwen3.5 且开启前缀缓存。"""
     architectures = getattr(config.hf_config, "architectures", None) or []
     if "Qwen3_5ForCausalLM" not in architectures:
         return f"{feature}只支持 Qwen3.5 text-only"
@@ -477,9 +477,19 @@ def run_preflight(
             f"（{error}）" if error else "",
         )
 
+    # auto 的 8-bit 格式默认 FP8（与 FP8 权重 / 激活 / KV 主线一致）；另一侧已显式选了 8-bit 格式时跟随它，
+    # 活动态与检查点之间没有 INT8 ↔ FP8 的直接转换。
+    state_quant_default = next(
+        (
+            dtype
+            for dtype in (config.hybrid_state_active_dtype, config.hybrid_state_checkpoint_dtype)
+            if dtype in QUANTIZED_CHECKPOINT_DTYPES
+        ),
+        "fp8",
+    )
     if config.hybrid_state_checkpoint_dtype is None:
-        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint INT8 格式")
-        config.hybrid_state_checkpoint_dtype = "fp32" if error else "int8"
+        error = _auto_gdn_checkpoint_error(config, f"GDN checkpoint {state_quant_default.upper()} 格式")
+        config.hybrid_state_checkpoint_dtype = "fp32" if error else state_quant_default
         logger.info(
             "hybrid_state_checkpoint_dtype=None 解析为 %r%s",
             config.hybrid_state_checkpoint_dtype,
@@ -487,7 +497,7 @@ def run_preflight(
         )
 
     if config.hybrid_state_active_dtype is None:
-        config.hybrid_state_active_dtype = "int8" if is_qwen35 else "fp32"
+        config.hybrid_state_active_dtype = state_quant_default if is_qwen35 else "fp32"
         logger.info("hybrid_state_active_dtype=None 解析为 %r", config.hybrid_state_active_dtype)
 
     if config.preemption_recovery == "auto":
@@ -538,7 +548,18 @@ def run_preflight(
                 unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
         if config.hybrid_state_checkpoint_dtype != "fp32":
             if not config.enable_prefix_cache:
-                unsupported.append("hybrid_state_checkpoint_dtype='int8' 要求 enable_prefix_cache=True")
+                unsupported.append(
+                    f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
+                )
+        if (
+            config.hybrid_state_active_dtype in QUANTIZED_CHECKPOINT_DTYPES
+            and config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES
+            and config.hybrid_state_active_dtype != config.hybrid_state_checkpoint_dtype
+        ):
+            unsupported.append(
+                f"hybrid_state_active_dtype={config.hybrid_state_active_dtype!r} 与 "
+                f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 不能混用两种 8-bit 格式"
+            )
 
         if unsupported:
             raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
@@ -550,9 +571,11 @@ def run_preflight(
     elif config.hybrid_state_materialization != "step_end":
         raise ValueError("hybrid_state_materialization='in_kernel' 仅支持 Qwen3.5 text-only")
     elif config.hybrid_state_checkpoint_dtype != "fp32":
-        raise ValueError("hybrid_state_checkpoint_dtype='int8' 仅支持 Qwen3.5 text-only")
+        raise ValueError(
+            f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 仅支持 Qwen3.5 text-only"
+        )
     elif config.hybrid_state_active_dtype != "fp32":
-        raise ValueError("hybrid_state_active_dtype='int8' 仅支持 Qwen3.5 text-only")
+        raise ValueError(f"hybrid_state_active_dtype={config.hybrid_state_active_dtype!r} 仅支持 Qwen3.5 text-only")
 
     frontend_error = _cuda_gdn_decode_frontend_error(config)
     if config.gdn_decode_frontend_backend == "auto":

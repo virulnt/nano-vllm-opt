@@ -14,7 +14,7 @@
 <text x="430.00" y="249.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">机制</text>
 <text x="430.00" y="272.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">W8A8 compressed-tensors + FP8 KV</text>
 <text x="430.00" y="292.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">packed projection 共享一份 A8</text>
-<text x="430.00" y="311.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">CUDA core 按 slot 更新 INT8 state</text>
+<text x="430.00" y="311.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">CUDA core 按 slot 更新 FP8 state</text>
 <text x="430.00" y="330.80" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">GatedNorm epilogue + producer 融合</text>
 <text x="430.00" y="385.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="start">图 03 – 07</text>
 <polyline points="400.00,236.00 400.00,468.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
@@ -47,7 +47,7 @@
 <text x="72.00" y="647.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">GPU 快照预算有限。</text>
 <text x="430.00" y="585.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">机制</text>
 <text x="430.00" y="608.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">KV 与 GDN 按同一链式 hash 对齐</text>
-<text x="430.00" y="628.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">GPU 快照 INT8 + pinned host，均 LRU</text>
+<text x="430.00" y="628.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">GPU 快照 FP8 + pinned host，均 LRU</text>
 <text x="430.00" y="647.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">in_kernel：前向中途导出快照</text>
 <text x="430.00" y="666.80" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">GPU 淘汰降级到 host，命中回填 GPU</text>
 <text x="430.00" y="686.12" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">异步 restore，CUDA event 排序</text>

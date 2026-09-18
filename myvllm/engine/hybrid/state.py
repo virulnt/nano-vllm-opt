@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from operators.recurrent.gdn.checkpoint_contracts import checkpoint_fields
+from operators.recurrent.gdn.checkpoint_contracts import QUANTIZED_CHECKPOINT_DTYPES, checkpoint_fields
 
 
 def _gdn_dims(hf_config) -> tuple[int, int, int, int, int, int]:
@@ -85,21 +85,22 @@ def transcode_state(
 ) -> None:
     """按字段表在两种状态格式之间搬运一份 GDN state；活动态、检查点、host 与 staging 共用。
 
-    ``src`` / ``dst`` 按 ``CheckpointLayout`` 字段顺序、每个字段以层维开头。同格式逐字段拷贝（INT8
-    活动态与 INT8 检查点之间因此逐位一致）；FP32 → INT8 是量化点，INT8 → FP32 是反量化点，
-    两者与活动态 INT8 的 decode core 共用同一套每（层，头，v）列 absmax 公式。
+    ``src`` / ``dst`` 按 ``CheckpointLayout`` 字段顺序、每个字段以层维开头。同格式逐字段拷贝（8-bit
+    活动态与同格式检查点之间因此逐位一致）；FP32 → INT8 / FP8 是量化点，反向是反量化点，两者与
+    活动态 8-bit 的 decode core 共用同一套每（层，头，v）列 absmax 公式。INT8 与 FP8 之间不直接转换（会叠加
+    两次量化误差），由 preflight 拒绝这种组合。
     """
     dst[0].copy_(src[0])
     if src_dtype == dst_dtype:
         for destination, source in zip(dst[1:], src[1:], strict=True):
             destination.copy_(source)
         return
-    if src_dtype == "fp32" and dst_dtype == "int8":
+    if src_dtype == "fp32" and dst_dtype in QUANTIZED_CHECKPOINT_DTYPES:
         from operators.recurrent.gdn.cuda.kernel import checkpoint_quantize_state
 
         checkpoint_quantize_state(src[1], dst[1], dst[2])
         return
-    if src_dtype == "int8" and dst_dtype == "fp32":
+    if src_dtype in QUANTIZED_CHECKPOINT_DTYPES and dst_dtype == "fp32":
         from operators.recurrent.gdn.cuda.kernel import checkpoint_dequantize_state
 
         checkpoint_dequantize_state(src[1], src[2], dst[1])
@@ -131,8 +132,8 @@ class HybridStatePool:
     """固定容量的 active GDN state pool。
 
     活动态与同格式检查点共用 ``CheckpointLayout`` 字段表（槽维在层维之后）：``"fp32"`` 为
-    ``conv_states`` / ``recurrent_states``；``"int8"`` 为 ``conv_states`` / ``recurrent_q`` /
-    ``recurrent_scale``，decode core 每步读 INT8 反量化、更新后按列 absmax 重新量化写回。
+    ``conv_states`` / ``recurrent_states``；``"int8"`` / ``"fp8"`` 为 ``conv_states`` / ``recurrent_q`` /
+    ``recurrent_scale``，decode core 每步读 8-bit 负载反量化、更新后按列 absmax 重新量化写回。
 
     每条序列持有一个「已提交槽」（``slot_for`` 返回它，前缀检查点、swap 与普通前向都只读写
     这一个槽）。开启 MTP 投机时另持 ``spare_slots_per_sequence`` 个备用槽：验证步把第 t 个
@@ -221,7 +222,7 @@ class HybridStatePool:
             ]
         # 从零开始的请求依赖零初值；整片覆盖的 restore 不读它，清零只是多一次 memset。
         if zero:
-            # INT8 下负载与缩放因子同时清零：反量化结果为 0，与 FP32 零初值一致。
+            # 8-bit 下负载与缩放因子同时清零：反量化结果为 0，与 FP32 零初值一致。
             for field in self.slot_fields(slot):
                 field.zero_()
         self._sequence_to_slot[sequence_id] = slot
@@ -292,7 +293,7 @@ class HybridStatePool:
 class HybridStateCheckpointPool:
     """设备侧 GDN prefix checkpoint 存储。
 
-    ``"fp32"`` 字段为 ``conv_states`` / ``recurrent_states``；``"int8"`` 为 ``conv_states`` /
+    ``"fp32"`` 字段为 ``conv_states`` / ``recurrent_states``；``"int8"`` / ``"fp8"`` 为 ``conv_states`` /
     ``recurrent_q`` / ``recurrent_scale``（每（层，头，v）一个缩放因子），不存在 ``recurrent_states``。
     """
 
@@ -368,7 +369,9 @@ def bind_hybrid_state_to_modules(model, pool: HybridStatePool) -> int:
             module.conv_state_cache = fields[0]
             module.recurrent_state_cache = fields[1]
             # FP32 活动态没有缩放因子；空张量表示「recurrent_state_cache 就是 FP32 状态本身」。
-            module.recurrent_scale_cache = fields[2] if pool.dtype == "int8" else torch.tensor([])
+            module.recurrent_scale_cache = (
+                fields[2] if pool.dtype in QUANTIZED_CHECKPOINT_DTYPES else torch.tensor([])
+            )
             layer_id += 1
 
     if layer_id != pool.conv_states.shape[0]:
@@ -379,15 +382,15 @@ def bind_hybrid_state_to_modules(model, pool: HybridStatePool) -> int:
 def bind_hybrid_checkpoints_to_modules(model, checkpoints: HybridStateCheckpointPool) -> int:
     """按执行顺序把检查点池的每层视图绑定给 GDN module，供 in_kernel 前向中途导出直接写入。
 
-    INT8 池绑定负载与缩放因子：导出 kernel 在旁路里就地量化（与 ``transcode_state`` 同一语义），
-    所以 in_kernel 导出点是 INT8 格式下的另一个编码写入口，不经过 ``transcode_state``。
+    8-bit 池绑定负载与缩放因子：导出 kernel 在旁路里就地量化（与 ``transcode_state`` 同一语义），
+    所以 in_kernel 导出点是 8-bit 格式下的另一个编码写入口，不经过 ``transcode_state``。
     """
-    int8 = checkpoints.dtype == "int8"
+    quantized = checkpoints.dtype in QUANTIZED_CHECKPOINT_DTYPES
     layer_id = 0
     for module in model.modules():
         if hasattr(module, "checkpoint_conv_states") and hasattr(module, "checkpoint_recurrent_states"):
             module.checkpoint_conv_states = checkpoints.conv_states[layer_id]
-            if int8:
+            if quantized:
                 module.checkpoint_recurrent_states = checkpoints.recurrent_q[layer_id]
                 module.checkpoint_recurrent_scales = checkpoints.recurrent_scale[layer_id]
             else:

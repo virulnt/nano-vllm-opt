@@ -49,7 +49,7 @@
 <text x="678.00" y="485.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">[R, C, w] · BF16</text>
 <rect x="800.00" y="450.00" width="256.00" height="44.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.2"/>
 <text x="928.00" y="468.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">recurrent state pool</text>
-<text x="928.00" y="485.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">[R, H_v, D_k, D_v] · INT8 + FP32 scales</text>
+<text x="928.00" y="485.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">[R, H_v, D_k, D_v] · FP8 + FP32 scales</text>
 <text x="72.00" y="563.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#26364a" text-anchor="start">GDN 层 ×24</text>
 <text x="72.00" y="582.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">linear attention</text>
 <rect x="360.00" y="530.00" width="196.00" height="70.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>

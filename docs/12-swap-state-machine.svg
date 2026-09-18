@@ -84,7 +84,7 @@
 <text x="1390.00" y="957.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="middle">预留 miss 页 + reserve_slot</text>
 <text x="1200.00" y="989.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">complete_restore 后才归还 lease</text>
 <rect x="48.00" y="1020.00" width="1544.00" height="280.00" rx="10" fill="#fcf3e6" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="1051.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">C  /  host 页池 · 一块 pinned uint8 arena，KV 与 INT8 GDN 共用同一种页</text>
+<text x="66.00" y="1051.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">C  /  host 页池 · 一块 pinned uint8 arena，KV 与 FP8 GDN 共用同一种页</text>
 <rect x="80.00" y="1070.00" width="220.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="190.00" y="1100.64" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#4566a9" text-anchor="middle">index_host</text>
 <text x="190.00" y="1116.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">[max_checkpoints,</text>
