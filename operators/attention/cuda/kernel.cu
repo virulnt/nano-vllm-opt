@@ -389,11 +389,8 @@ at::Tensor flash_attn_with_kvcache_cuda(const torch::Tensor &q, const torch::Ten
     return out;
 }
 
-// paged_decode_quantized 系列共用的冻结工作点校验：
-// payload=int8/E4M3FN、head_dim∈{128,256}、block_size=16、num_q_heads 整除 num_kv_heads；
-// 两种 1-byte payload 共用 warp 映射，其余 shape 显式拒绝，不做静默降级。head 数量本身
-// 不进 kernel 的线程映射（grid 按 (batch, q_head) 展开，kv_head 由整除比例算出），
-// 所以不冻结具体的 GQA 比例；head_dim 与页长决定 lane / token 组映射，必须逐档实例化。
+// 量化 decode 支持：INT8/E4M3FN、D=128/256、block_size=16、Q 头数为 KV 头数的整数倍。
+// head_dim 和页长决定线程映射；GQA 比例只影响 kv_head 寻址，不固定具体头数。
 struct DecodeQuantizedShape {
     int batch;
     int num_q_heads;
@@ -435,11 +432,8 @@ DecodeQuantizedShape check_paged_decode_quantized_inputs(const char *op_name, co
                 ": K/V payload must share shape and be [num_blocks, block_size, num_kv_heads, head_dim]");
     TORCH_CHECK(k_cache.is_contiguous() && v_cache.is_contiguous(), op_name,
                 " requires contiguous K/V payload");
-    // decode kernel 每 lane 做 128 位向量载入（LDG.E.128）。页内所有偏移都是
-    // head_dim 的倍数、段内偏移是 16 的倍数，因此基址 16 字节对齐即全程对齐。
-    // contiguous 不蕴含这一点：非零 storage_offset 的 1-byte payload view 可以是错位的。
-    // 这里显式拒绝而不是退回窄载入——后者会让每个 payload 退化成多条 LDG，在真实推理
-    // 路径上恒定付出成倍的访存指令。引擎侧的 KV cache 由单块分配切片而来，必然满足。
+    // 16 字节向量载入要求基址对齐；页内偏移已是 16 的倍数。
+    // contiguous 视图仍可能有未对齐的 storage_offset，必须单独检查地址。
     constexpr int64_t kPayloadAlignBytes = 16;
     const auto check_payload_alignment = [&](const torch::Tensor &payload, const char *name) {
         const auto misalign = reinterpret_cast<uintptr_t>(payload.data_ptr()) % kPayloadAlignBytes;

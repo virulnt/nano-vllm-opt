@@ -55,9 +55,7 @@ def _store_score_kernel(
     if IS_FIRST_LAYER:
         tl.store(score_sum_ptr + index, score)
     else:
-        # 单层 score 已饱和到 FLT_MAX，但跨层累加仍会溢出成 inf，污染持久化的驱逐分数页
-        # （PagedEviction 的 argsort 因此失去排序语义）。add 后再 atomic_min 收回上界，
-        # 与 store_per_token_head.py 同一写法、与 CUDA 的 atomic_add_score 同一契约。
+        # 单层有限不代表累加后有限；add 后钳到 FP32 上限，避免分数页保留 Inf。
         tl.atomic_add(score_sum_ptr + index, score)
         tl.atomic_min(score_sum_ptr + index, _FP32_MAX)
 

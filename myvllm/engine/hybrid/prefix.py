@@ -705,14 +705,10 @@ class GDNCheckpointManager:
         return (seq.num_prompt_tokens - 1) // self.block_size * self.block_size
 
     def chunk_limit(self, seq: "Sequence", num_tokens: int) -> int:
-        """让本步 prefill 停在可存 checkpoint 的位置，一步可以跨过多个间隔边界。
+        """按检查点边界限制 prefill；in_kernel 改走中途导出。
 
-        检查点只能取前向末端的 state，所以停在哪里就决定存哪一份。仿 vLLM
-        ``mamba_cache_mode="align"``（commit 73a78e6f 的 ``_mamba_block_aligned_split``）：
-        未收尾时末端向下取整到间隔边界，跨过的中间边界不存；跨过 prompt 尾部（见
-        ``prompt_tail``）时先停在尾部，留下重放与多轮续写的复用点；KV frontier 始终是
-        强制停靠点。若每步只推进到下一个边界，prefill 会被限在一个间隔一步，实际 chunk
-        大小就不再由 token 预算决定。预算不足一个间隔时照常推进、本步不存。
+        step_end 借鉴 vLLM 73a78e6f 的 align 分块：未收尾末端向下取整到间隔边界，
+        可跨过多个间隔，但须停靠 prompt_tail / KV frontier；预算不足一间隔时照常推进、不存快照。
         """
         if num_tokens <= 0:
             return num_tokens
@@ -739,10 +735,8 @@ class GDNCheckpointManager:
     def ends_prefill_admission(self, seq: "Sequence") -> bool:
         """本步已定的计划是否结束本步 prefill 准入（``chunk_limit`` 之后调用）。
 
-        间隔边界与 KV frontier 的停靠 / 导出会让多条 prompt 同时处于分块中途、一起占着
-        检查点槽位，所以刻意串行：这类行结束本步准入。prompt 尾部停靠不同——余下至多
-        一块，下一步必然收尾——若也串行，每条超过一块的 prompt 都会独占一步准入，
-        同一步本可一起排的短 prompt 被拆成逐条推进。尾部导出同理。
+        间隔 / frontier 停靠或导出结束准入，避免多条中途请求占满检查点槽；
+        仅尾部停靠或导出不阻断后续准入，因其余量至多一块。
         """
         tail = self.prompt_tail(seq)
         end = seq.num_cached_tokens + seq.num_scheduled_tokens
@@ -751,18 +745,11 @@ class GDNCheckpointManager:
         return any(point.origin_tokens != tail for point in seq.gdn.exports)
 
     def _plan_in_kernel(self, seq: "Sequence", num_tokens: int) -> int:
-        """``in_kernel``：把本步的检查点候选换成前向中途的导出点，只在没有合法点时截断。
+        """将尾部、KV frontier 与最大间隔边界映射到最近的合法导出点。
 
-        候选与 ``step_end`` 相同——prompt 尾部、KV frontier、未收尾步里最大的一个间隔边界——
-        但不再让调度步停在那里。合法落点须同时满足 ``p % block_size == 0``（身份可预览）与
-        ``(p - s) % 64 == 0``（FLA 以本次调用的起点 ``s`` 重新分块，块起点才有状态），且
-        ``s < p < 步末``。每个候选向下取最近的合法点；取不到时本步截断到该候选，走步末保存，
-        更深的候选留给下一步。候选按位置升序处理，截断后的候选自然不再考虑。
-
-        非收尾步先把本步 token 数向下取整到 64 的倍数：decode 行挤占预算后步长不再
-        是 64 的倍数，会让下一步起点偏离导出网格（块 16 时起点模 64 须为 16 的倍数才有合法点），
-        取整保持起点对齐，候选因此几乎总能导出而不再截断。收尾步不取整；取整后不足一个分块时
-        保留原步长，按原有候选逻辑处理。
+        落点 p 须满足 p % block_size == 0、(p - 本步起点) % 64 == 0，且严格位于步内。
+        候选按位置处理；无合法点则截断到该候选并保存末态，更深候选延后。
+        非收尾步向下对齐到 64 token，保持后续导出网格；不足 64 时保留原步长。
         """
         seq.gdn.exports = []
         start = seq.num_cached_tokens

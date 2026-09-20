@@ -1,11 +1,11 @@
 #pragma once
 
-// 满 warp / 全 block 参与的 FP32 标量归约，供 KV store、activation quant 与 GDN kernel 共用。
+// KV、激活量化与 GDN 共用的 FP32 标量归约。
 //
-// 只覆盖“每线程一个 float、结合律二元算子、结果广播给全部参与线程”的归约。子 warp 分组
-// 归约（attention 的 mfa::warp_reduce_* 与 paged decode 的 8-lane 点积）、online-softmax 的
-// (m, l, acc) 合并以及按列向量的跨 warp 求和都不属于本文件：它们的分组或状态合并契约不同。
-// 线程数、shared-memory 布局与 tile 常量仍由各 kernel 本地持有。
+//   每线程一个值 -> warp 内归约 -> warp 0 汇总 -> 广播给全 block
+//
+// 只处理完整 warp / block；不用于 8-lane 分组或 online softmax 的 (m, l, acc) 合并。
+// 线程数和 shared memory 由调用方提供。
 
 #include <cuda_runtime.h>
 

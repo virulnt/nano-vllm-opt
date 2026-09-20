@@ -1,9 +1,14 @@
 """GDN Gated RMSNorm + per-token activation quant 与 decode core 的独立 PyTorch oracle。
 
-该实现刻意不导入 CUDA backend 或 kernel helper。它复现 Qwen3.5 reference 的舍入顺序：每个
-value head 独立 RMSNorm，先回到 model dtype 与权重相乘，再以 FP32 SiLU gate 相乘并再次舍回
-model dtype；量化 scale 覆盖同一 token 的全部 value heads，量化尾段复用
-``operators.quant.pytorch`` 的 per-token oracle。
+    每个 head：FP32 RMSNorm -> 模型 dtype -> 乘 weight -> 模型 dtype
+                                                         |
+                      FP32 SiLU(gate) -------------------> 乘法
+                                                         |
+                                                    模型 dtype
+                                                         |
+                                      全部 heads 共用一个量化 scale
+
+不导入 CUDA backend 或 kernel helper；量化复用 ``operators.quant.pytorch`` 的独立 oracle。
 """
 
 from __future__ import annotations

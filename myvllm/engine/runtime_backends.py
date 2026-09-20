@@ -1,7 +1,6 @@
-"""Worker 进程的 backend 安装与模型 backend 绑定。
+"""worker 后端安装与模型绑定。
 
-这是 preflight 静态校验的运行时续篇：包含 CUDA capability 检查、extension 预编译和
-进程级 setter，因此必须在 worker 初始化期间执行；一个 worker 进程只安装一套配置。
+设备能力检查、扩展预编译和进程级配置均在初始化期间完成；每进程只安装一套配置。
 """
 
 from __future__ import annotations
@@ -81,12 +80,7 @@ def build_and_load_mtp(config):
 
 
 def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, fp8_backend: str) -> None:
-    """按执行方案预构建被显式选中的 native GEMM extension。
-
-    只构建本次真正会走到的那一个：INT8 与 FP8 是互斥的执行方案，`Config` 已保证
-    非默认后端只能与对应的 `quantization` 组合，这里不重复校验，也不预防性地把
-    两条都编译一遍。
-    """
+    """仅预编译本次量化方案选中的 GEMM 扩展；配置兼容性已由 Config 校验。"""
     if quantization == "w8a8_int8":
         if int8_backend == "cuda":
             from operators.gemm.int8.cuda import load_extension
@@ -118,10 +112,7 @@ def install_process_backends(config) -> None:
         load_kv_extension()
     set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend, config.quantized_prefill_backend))
     set_quant_mode(config.quantization)
-    # 逐模块是否量化由 artifact 的 `ignore` 决定，不能从 `config.quantization` 这个
-    # dtype 反推——同为 w8a8_int8 的不同 compressed-tensors 产物，GDN 投影是否量化
-    # 可能不同（RedHatAI 排除、NotaMG 不排除）。未加载 artifact（BF16 直跑）时为空集，
-    # 等价于"没有模块被判定为已量化"。
+    # 量化模块集合以产物为准，不能由全局 dtype 推断；BF16 模型使用空集。
     set_quantized_module_names(config.quant_artifact_metadata.quantized_modules if config.quant_artifact_metadata else ())
     set_w8a8_int8_producer_backend(config.w8a8_int8_producer_backend)
     # 未融合路径的激活量化与 producer 融合核共用同一个后端选择：两者是同一段
@@ -132,9 +123,7 @@ def install_process_backends(config) -> None:
     set_w8a8_int8_gemm_backend(config.w8a8_int8_gemm_backend)
     set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
     set_w8a8_producer_fusion(config.w8a8_producer_fusion)
-    # 与 decode QK 前处理同理：显式选中的 native backend 在模型构造与 graph capture
-    # 前完成 extension 构建，避免首次 forward 把编译（CUTLASS 模板展开尤其慢）计入请求
-    # 延迟。构建失败在这里直接抛出，不留到首次 forward 才失败。
+    # 首次前向 / graph capture 前完成扩展构建，编译失败直接在启动时报错。
     _preload_native_gemm_extension(config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend)
 
 

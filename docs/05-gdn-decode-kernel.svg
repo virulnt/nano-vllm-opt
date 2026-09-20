@@ -194,7 +194,7 @@
 <text x="1336.00" y="1512.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">需 W8A8 producer + CUDA 量化；否则独立量化。</text>
 <polyline points="48.00,2067.00 1952.00,2067.00" fill="none" stroke="#d6e0e9" stroke-width="1.5" stroke-linejoin="round"/>
 <text x="66.00" y="2112.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">适用范围：路径由 Config 决定，不做自动回退</text>
-<text x="66.00" y="2150.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">CUDA core：Qwen3.5 text-only；H_k/H_v=16/32，D_k=D_v=128，w=4；BF16 activation，FP8 recurrent state + FP32 scale（FP32 可选）。</text>
+<text x="66.00" y="2150.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">CUDA core：Qwen3.5 text-only；H_k/H_v=16/32，D_k=D_v=128，w=4；BF16 激活；状态默认 FP8 + FP32 scale，可选 INT8 / FP32。</text>
 <text x="66.40" y="2182.80" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">仅 is_prefill=False、每序列 1 个 query 且 cache 已绑定；prefill / chunked / 混批仍走 FLA chunk，不进入这条 CUDA core 链路。</text>
 <text x="66.00" y="2218.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">sm_90+ 单 token 融合 conv；core 内量化需 W8A8 producer + CUDA backend。MTP 逐位置仍用独立 conv；core 与 FLA 不逐位一致。</text>
 <rect x="66.00" y="2260.00" width="12.00" height="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1.5"/>
@@ -207,7 +207,7 @@
 <text x="1148.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">8-bit 激活 + scale</text>
 <text x="1545.00" y="2270.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">实线：数据    虚线：state 写回</text>
 <text x="48.00" y="2307.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · operators/recurrent/gdn/cuda/{causal_conv_update_qkv,gdn_decode_core}.cu · operators/quant/{cuda,triton}/</text>
-<text x="48.00" y="2329.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">约束与测试  myvllm/preflight.py · tests/kernels/test_gdn_decode_core.py · tests/quantization/test_gdn_decode_core_cudagraph.py  /  kernel 级实测见 docs/benchmark-details.md</text>
+<text x="48.00" y="2329.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">配置约束  myvllm/preflight.py  /  历史微基准见 docs/benchmark-details.md，不代表当前 kernel 耗时</text>
 <polyline points="48.00,1547.00 1952.00,1547.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <text x="66.40" y="1583.68" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#287e78" text-anchor="start">E  /  独立 conv 路径 · causal_conv_update_qkv.cu（旧架构、FLA frontend 或 MTP 验证）</text>
 <text x="80.00" y="1615.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">一个线程 = 一条序列 b 的一个 channel c</text>

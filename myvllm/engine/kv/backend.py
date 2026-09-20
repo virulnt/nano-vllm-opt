@@ -238,21 +238,12 @@ def _flash_prefill_chunk(q, storage, chunk, softmax_scale):
 
 
 def paged_prefill_quantized_flash(q, storage, metadata, softmax_scale):
-    """prefix 命中 / 分块 prefill：8-bit 页反量化成 q.dtype 的 256-token 临时页，再走 flash-attn。
+    """将引用的 8-bit KV 页反量化到 q.dtype，再调用 flash-attn 分页 prefill。
 
-    ``materialize_quantized`` 按 block table 逐行输出 ``[rows * max_blocks, block, kv_heads, dim]``，
-    每行的逻辑 block 连续排布；把列数补齐到 256-token 的整数倍后，同一段内存可以原样重解释为
-    256-token 页，新页表就是逐行递增的连续编号，不需要读回 device 上的序列长度。补齐列填 -1，
-    materialize 把它映射到物理页 0，读到的内容落在 cu_seqlens_k 之外，被 causal/长度掩掉。
-
-    反量化与原 CUDA kernel 同口径（payload × FP32 scale 舍入到模型 dtype 后进 MMA），只有
-    attention 累加次序不同，因此两条路径不逐位一致。
-
-    runner 给出 ``flash_chunks`` 时按段执行：每段各行只物化自己的页，临时页不超过
-    `flash_prefill_workspace_tokens`，运行时规划器为它预留了显存。没有分段的调用方（投机验证
-    的 CUDA graph 需要静态形状）走下面的补齐布局：临时页为
-    ``rows × ceil(max_blocks·block / 256) × 256 × kv_heads × dim × 2（K/V）`` 个元素，随批内最长行
-    与行数一起增长，不在规划器预留之内。
+    逻辑块连续物化，按 256 token 对齐（大块沿用原页大小）；补位 -1 读物理页 0，由长度掩码排除。
+    反量化口径与 CUDA 路径相同，但 attention 累加顺序不同，不保证逐位一致。
+    flash_chunks 使用已预留的限额工作区；未分段路径供静态验证图使用，临时元素数为
+    rows * ceil(max_blocks * block / 256) * 256 * kv_heads * dim * 2，未计入该预留。
     """
     from operators.kv.cuda import materialize_quantized
 

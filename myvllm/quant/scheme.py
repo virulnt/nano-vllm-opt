@@ -57,10 +57,7 @@ TORCH_WEIGHT_DTYPE: dict[ExecutionPlan, torch.dtype] = {
     ExecutionPlan.W8A8_INT8: torch.int8,
     ExecutionPlan.W8A8_FP8: torch.float8_e4m3fn,
 }
-# config.json 顶层 `quantization_config.format` 字符串到执行方案的映射。`format`
-# 只描述存储契约，这里只用它做一次廉价的产物类型判路（Config 在决定要不要
-# 调用较重的 inspect_quant_artifact 之前用得上）；真正的语义权威校验仍是
-# compressed_tensors.py 里基于 config_groups 的 QuantScheme 匹配。
+# format 仅用于预检前的类型判路；完整语义仍由 compressed_tensors.py 按 config_groups 校验。
 FORMAT_TO_EXECUTION_PLAN: dict[str, ExecutionPlan] = {
     "int-quantized": ExecutionPlan.W8A8_INT8,
     "float-quantized": ExecutionPlan.W8A8_FP8,

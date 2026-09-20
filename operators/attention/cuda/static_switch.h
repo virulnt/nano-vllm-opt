@@ -22,13 +22,8 @@
         }                                             \
     }()
 
-// paged KV 的 tile 宽度必须整除 page_block_size，否则一个 kBlockN tile 会跨越多个物理
-// block，而 Key/Value 的 gmem->smem 拷贝只按一个基址 + 固定 row stride 连续读 kBlockN 行
-// （prefill.cuh / decode.cuh 的 get_{k,v}_gmem_ptr 每个 tile 只解一次 block table）。
-//
-// 传进来的 TILE_N 必须是 dispatch.h 里 `paged_block_n()` 的返回值，不要直接传
-// page_block_size：host 侧的 split 启发式也按同一个函数算 n_block 数量，两处若各自
-// 编码一遍"page size → tile 宽度"的映射，改其中一个就会静默失配。
+// 原精度 K/V 每 tile 只查一次 block table，因此 tile 宽度必须整除页长。
+// TILE_N 必须来自 dispatch.h 的 paged_block_n()，与 host split 划分使用同一规则。
 #define PAGED_BLOCK_N_SWITCH(TILE_N, CONST_NAME, ...) \
     [&] {                                             \
         if ((TILE_N) == 64) {                         \

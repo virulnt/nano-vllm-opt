@@ -1,11 +1,12 @@
-"""连续、分页和量化分页 KV 的 varlen Triton prefill，共用以 ``PAGED``/``QUANT_KV`` 特化的 online-softmax kernel。
-Causal mask 右下对齐：query 局部位置 ``i`` 只可见 ``j <= seqlen_k - seqlen_q + i``。
+"""连续、分页和量化 KV 共用的 Triton prefill。
 
-Grid 为 ``(cdiv(max_seqlen_q, BM), num_seqs, num_q_heads)``，每个 program 处理一个 (Q 块, 序列, Q 头)。
-``PAGED`` 只改变 K/V 寻址：BN 整除 BLOCK_SIZE 且 start_n 按 BN 步进，每 tile 落在同一物理块，
-一次标量查表即可。``QUANT_KV`` 借鉴 QServe 的 consumer-fused read：tile 内按 ``x * scale`` 反量化
-到 model dtype 后立刻参与 QK/PV，不物化完整 FP16 KV；与 decode 不同，这里不做 scale folding——
-BM 行共享同一个 K/V tile，逐元素反量化的开销已被摊薄。"""
+    连续地址 / block table -> K/V tile -> 可选反量化 -> QK -> softmax -> PV
+
+每个 program 处理 (Q 块, 序列, Q 头)，grid=(cdiv(max_seqlen_q, BM), num_seqs, num_q_heads)。
+分页时 BN 必须整除 BLOCK_SIZE，一个 tile 只查一个物理页。
+量化路径借鉴 QServe：tile 内反量化到模型 dtype，供 BM 行复用，不生成完整 FP16 KV。
+因果掩码右对齐：query i 仅可见 j <= seqlen_k - seqlen_q + i。
+"""
 import torch
 import triton
 import triton.language as tl
@@ -36,10 +37,8 @@ INT8_NUM_STAGES_SMALL = 2
 def _prefill_tile_config(block_size: int, int8: bool) -> tuple[int, int, int, int]:
     """按 KV cache block_size 选择 paged prefill 的 (BM, BN, num_warps, num_stages)。
 
-    BN 必须整除 block_size，保证一个 tile 落在同一物理块内（_varlen_prefill_kernel
-    的 PAGED 分支假设）。block_size >= 64 时复用原始 BN=64 网格搜索结果；更小的
-    block_size（当前唯一取值 16）用 BN=block_size 的独立搜索结果，tile 形状变了，
-    warps/stages 不能沿用 BN=64 的结论。
+    BN 必须整除 block_size，一个 tile 不能跨物理页。
+    小页使用单独的 tile、warps 和 stages 配置，不沿用 BN=64 的设置。
     """
     if block_size >= 64:
         bn = 64

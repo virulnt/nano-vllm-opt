@@ -151,21 +151,11 @@ void run_gemm(const at::Tensor &a, const at::Tensor &b, const at::Tensor &a_scal
 
 }  // namespace
 
-// tile 分档。所有配置共用 FP32 accumulator 与同一 EVT；FastAccum 是 CUTLASS 的 SM89
-// 主循环调度 tag，不改变 mma.sync 的 FP32 累加 ABI。FP32 不满足结合律，因此分块会改变
-// 最低位，判据是各自与 float64 oracle 的容差，而非 tile 间逐位相同。
-//
-// vllm_n4k_streamk 名义上用 ThreadblockSwizzleStreamK，但 mode 传的是 kGemmSplitKParallel：
-// CUTLASS 的 StreamK swizzle 只在 kGemm 模式下做 SK 负载均衡，其余模式全部按 data-parallel
-// 切分（threadblock_swizzle_streamk.h）。因此该档没有切 K，与 vllm_n4k 同 tile、同累加次序、
-// 输出逐位相同，只差 CTA 光栅化顺序。在 sm_89 上这一差异让它在大 M prefill 明显快于
-// vllm_n4k、在中等 M 略慢（交叉点约 M=4.6K），性能收益来自光栅化而不是 Stream-K；自动分档
-// 因此只在 M > kStreamkRasterMinM 时选它。
-//
-// M<=512 的阈值（m32 取到 M<=64，其后 wide）来自 RTX 4070 SUPER（sm_89）冷 L2 微基准
-// （本地 data/gemm_backend_fp8_cold_tiles.json，未入库）；m16 与 m32 差距在 5% 以内，只作为
-// 显式 tile id 保留。M>512 的 shape 分档来自同卡端到端与投影微基准。换硬件或换形状族需要重测；
-// sm_120 已重测，另用 select_tile_sm120（见下）。
+// 各 tile 共用 FP32 累加与 EVT 缩放；分块可能改变舍入，按 float64 oracle 的容差验收。
+// vllm_n4k_streamk 在当前 kGemmSplitKParallel 模式下不切 K，只改变 CTA 遍历顺序；
+// 它与 vllm_n4k 的 tile 和累加次序相同。不要把这个名字理解成启用了 Stream-K。
+// sm_89 阈值来源：RTX 4070 SUPER 冷 L2 测量，本地 data/gemm_backend_fp8_cold_tiles.json。
+// 换硬件或形状需重测；sm_120 另有分档。
 struct TileEntry {
     const char *id;
     int max_m;  // 含；wide 用 INT_MAX 兜底
@@ -197,13 +187,8 @@ const char *select_tile_sm89(int m, int n, int k) {
     return n <= 8192 ? "vllm_n8k" : "vllm_big";
 }
 
-// sm_120（RTX PRO 6000，188 SM）上同一组 Sm89 tile 的交叉点整体前移，按 Qwen3.5-27B 的 7 个投影
-// 形状、M=48–1024 冷 L2 扫描重定，M<=64 的选择与 sm_89 相同。
-// - N<=128（GDN in_proj_ba）：大 tile 的 N 方向几乎全是空转，m32 在 M<=1024 全程最快；
-// - M<=128：N<=6144 仍是 m32，N 更大时 128x128 tile 已能铺满 SM；
-// - M<=256：N<=6144 用 wide，否则 128x128；
-// - M<=512：一律 128x128（vllm_big 与 vllm_n4k 是同一实例），不再用 wide；
-// - 更大 M 与 sm_89 相同。
+// sm_120 复用 Sm89 tile，但单独选择阈值，避免窄 N 的填充浪费与大 M 的 CTA 不足。
+// 阈值来源：RTX PRO 6000（188 SM），Qwen3.5-27B 的 7 个投影形状，M=48–1024 冷 L2 扫描。
 const char *select_tile_sm120(int m, int n, int k) {
     if (n <= 128 && m <= 1024) {
         return "m32";
@@ -223,16 +208,14 @@ const char *select_tile_sm120(int m, int n, int k) {
     return select_tile_sm89(m, n, k);
 }
 
-// 5090 上只为已测过的 Qwen3.5-9B 投影（K=4096 / 12288）重定分档；其他 shape 与 RTX PRO 6000
-// 继续沿用现有 sm_120 分档。依据：5090 冷 L2 (256 MiB flush) 的 tile 交错复测（9B 投影形状，
-// M=1–4096 两轮）。
+// 5090 的 9B 投影分档：每 SM 驻留一个 CTA，尾部不足一轮也按整轮计算。
 //
-// M>128 时耗时随 CTA 数呈 wave 台阶：这些 tile 的 smem 都超过 sm_120 每 SM 容量的一半，每 SM
-// 只驻留 1 个 CTA，CTA 数刚越过 SM 数整数倍就多出一个近乎空转的尾 wave（例如 N=4096、M=704
-// 时 128x128 是 192 CTA，需要 2 个 wave）。固定 M 区间表在不同 N 上台阶位置各不相同，因此改为按
-// 「wave 数 × tile 面积 × 每元素成本」取最小。成本系数是各 tile 在 9B 八个投影、M>=128 上
-// us/(wave·BM·BN·K) 的中位数，只用于 tile 间相对比较；尾 wave 按整 wave 计（按 CTA 比例计的
-// 变体在同一数据上选错更多）。各 tile 的 FP32 累加与 EVT scale 语义不变，换档只改变分块与累加顺序。
+//   (M, N, tile) -> CTA 数 -> ceil(CTA / SM) -> wave 数
+//   估计成本 = wave 数 * BM * BN * 相对成本系数
+//
+// 系数来自 9B 投影冷 L2 测量（256 MiB flush），是 us/(wave*BM*BN*K) 的相对中位数。
+// 只覆盖 K=4096/12288、128<M<=4096；其它形状沿用 sm_120 分档。
+// 换 tile 可能改变 FP32 累加顺序。
 const char *select_tile_rtx5090_by_waves(int m, int n, int sm_count) {
     struct Candidate {
         const char *id;

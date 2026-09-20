@@ -103,7 +103,7 @@ def _paged_decode_quantized_split_kernel(
         key_scales = tl.load(key_scale_ptrs, mask=mask_n, other=0.0)
         key_block = tl.load(key_ptrs, mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        # folded scale：先在整数格点上做点积，再乘 per-token 缩放（同单核路径）
+        # K payload 转 FP32 后做点积，再乘 per-token scale，与单核路径相同。
         scores = tl.sum(q[None, :] * key_block, axis=1) * key_scales * softmax_scale
         scores = tl.where(mask_n, scores, -1e38)
         block_max = tl.max(scores[None, :], axis=1)

@@ -116,10 +116,10 @@
 <polyline points="340.00,1143.00 340.00,1150.00 598.00,1150.00 598.00,1143.00" fill="none" stroke="#287e78" stroke-width="1.1" stroke-linejoin="round"/>
 <text x="469.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#287e78" text-anchor="middle">⌈num_blocks / chunk_blocks⌉ 个 KV 页</text>
 <polyline points="604.00,1143.00 604.00,1150.00 950.00,1150.00 950.00,1143.00" fill="none" stroke="#8062aa" stroke-width="1.1" stroke-linejoin="round"/>
-<text x="777.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN [conv | recurrent] 字节流跨页</text>
+<text x="777.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#8062aa" text-anchor="middle">GDN 卷积、递归状态及 scale 跨页存储</text>
 <polyline points="956.00,1143.00 956.00,1150.00 1566.00,1150.00 1566.00,1143.00" fill="none" stroke="#728192" stroke-width="1.1" stroke-linejoin="round"/>
 <text x="1261.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">free pages · 其它快照</text>
-<text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">每页 = chunk_blocks ×（KV payload + scale）/ block；chunk_blocks = min(hybrid_swap_chunk_bytes ÷ block_bytes, max_blocks)。</text>
+<text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">页字节数 = chunk_blocks * block_bytes；chunk_blocks = min(预算 // block_bytes, max_blocks)，block_bytes 含 KV payload 与 scale。</text>
 <text x="80.00" y="1234.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">一个快照 = 1 个 lease + KV 页 + ⌈gdn_bytes / page_bytes⌉ 个 GDN 页；预算至少要放得下一份满长度快照，否则启动时报错。</text>
 <text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB（9B 实测显式 8 GiB），hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=None（按页数推导，保证 lease 不先于页耗尽），</text>
 <text x="80.00" y="1278.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">hybrid_swap_overflow=recompute，preemption_watermark=True；scale 页偏移按 FP32 对齐校验。</text>
@@ -201,8 +201,10 @@
 <rect x="280.00" y="1774.00" width="26.00" height="22.00" fill="#fcf3e6" stroke="#b77836" stroke-width="1.2" stroke-dasharray="6 5"/>
 <text x="293.00" y="1789.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#b77836" text-anchor="middle">+1</text>
 <text x="360.00" y="1682.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">活动请求 = running + restoring + 已持有 block_table 的 waiting</text>
-<text x="360.00" y="1702.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">虚线块：每个活动请求「再长 block_size 个 token」要的块（精确值：</text>
-<text x="360.00" y="1720.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">decode 写满一块才要新块）；候选只加增长，它当前所需另算</text>
+<text x="360.00" y="1702.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">虚线块：默认预留再长 block_size 个 token 所需的块；</text>
+<text x="360.00" y="1719.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">候选只加增长，当前所需另算。</text>
+<text x="360.00" y="1742.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">换回视野 hybrid_swap_restore_headroom_tokens：</text>
+<text x="360.00" y="1759.28" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">None 为一块，显式 0..block_size；0 仍保护本步欠尾页。</text>
 <text x="360.00" y="1788.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="start">候选当前所需：新请求 = allocation_plan 的新块；</text>
 <text x="360.00" y="1806.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#4566a9" text-anchor="start">换回 = swap_restore_free_demand + 未缓存尾块</text>
 <text x="72.00" y="1858.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">空闲块数</text>
@@ -220,7 +222,8 @@
 <text x="560.00" y="1909.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#26364a" text-anchor="middle">当前所需 + 余量（高水位线）</text>
 <text x="72.00" y="1953.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">只因余量推迟时计数 headroom_deferrals；不退而求其次，下一步重新核算。</text>
 <text x="72.00" y="1975.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">活动集合为空时余量为 0：否则池子只比 prompt 略大时会死锁（活性豁免）。</text>
-<text x="72.00" y="1997.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">best-effort：余量只是准入时刻的快照，不为谁持续保留，减少而不消除换出 ↔ 换回乒乓。</text>
+<text x="72.00" y="1997.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">best-effort：余量只是准入时刻的快照，减少而不消除换出 ↔ 换回乒乓。</text>
+<text x="72.00" y="2015.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">换回视野仅支持 hybrid_swap + 水位开启；不改变新请求准入或主动换出。</text>
 <text x="846.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">低水位 · _proactive_swap_out：每步 schedule 开头预检下一步（仅 hybrid_swap）</text>
 <text x="1090.00" y="1677.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">step k</text>
 <text x="1282.00" y="1677.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">step k+1</text>

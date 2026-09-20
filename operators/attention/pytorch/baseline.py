@@ -154,8 +154,7 @@ def _gather_paged_kv(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """按 block table 显式 gather 分页 KV，展平成连续 varlen 布局。
 
-    这是 paged 正确性判据的核心：用 Python 索引逐序列取物理块，与 kernel 的 tile 地址
-    计算完全独立。block table 乱序时两者才可能分歧，而乱序正是要测的场景。
+    用 Python 索引取物理块，不复用 kernel 寻址，便于检查乱序 block table 等情况。
 
     Args:
         cache: ``[num_blocks, block_size, num_kv_heads, head_dim]``；INT8/FP8 时必须给

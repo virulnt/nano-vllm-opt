@@ -1,20 +1,14 @@
-"""GDN 分块预填充的参考实现：整份物化每个 64-token 块起点的 FP32 状态。
+"""GDN 状态导出的对照实现，不用于生产推理。
 
-用途只有对拍：它调用 FLA 原 recurrence kernel，与 ``chunk_export.py`` 复制的 kernel 相互独立，
-为紧凑旁路导出提供逐位 oracle；整份物化 FP32 状态的额外带宽使它不进生产路径。
+    FLA 原递归 kernel -> 全部块起点 h (FP32) -> 转 k.dtype -> chunk_fwd_o
+                            |
+                         返回作对照
 
-血缘：逐步复刻 ``flash-linear-attention==0.5.2`` 的 ``chunk_gated_delta_rule`` →
-``ChunkGatedDeltaRuleFunction.forward`` → ``chunk_gated_delta_rule_fwd``（``fla/ops/gated_delta_rule/chunk.py``），
-只替换 ``chunk_gated_delta_rule_fwd_h`` 的 launcher：``h`` 按 FP32 分配，再整份转成 ``k.dtype`` 交给
-``chunk_fwd_o``。recurrence kernel 在每个块开始处把寄存器中的 FP32 状态按 ``h`` 的元素类型写出
-（``fla/ops/common/chunk_delta_h.py``），``v_new`` 与末态都取寄存器值，与 ``h`` 的存储 dtype 无关；
-因此 BF16 输出能否与公共入口逐位相同只取决于「kernel 内 FP32→BF16」与 ``Tensor.to`` 的舍入是否一致，
-由对拍测试证明，不在这里假设。
-
-只覆盖推理前向：无 autograd、无 context parallel、无 ``use_gate_in_kernel`` / beta sigmoid 融合、
-``state_v_first=False``、``chunk_size=64``。FLA 把公共入口派发给可选 backend（FlashQLA、Ascend、
-TileLang、intra-card CP）时，本入口与公共入口不再是同一实现，因此检测到任一可用 backend 即报错，
-不静默走另一条路径。版本锁定：FLA 升级后必须重新核对上述调用顺序并重跑对拍。
+沿用 FLA 0.5.2 的 chunk_gated_delta_rule 前向，只把 h 改为 FP32 分配。
+直接调用 fla/ops/common/chunk_delta_h.py 的原 kernel，不调用 chunk_export 的副本。
+v_new 与末态仍取寄存器值；h 的转换舍入是否一致由对拍检查。
+仅支持推理前向、chunk_size=64、state_v_first=False；不支持 autograd、context parallel、
+use_gate_in_kernel 或 beta sigmoid 融合。版本或可选后端不符时报错；升级 FLA 后须重新对拍。
 """
 
 from __future__ import annotations

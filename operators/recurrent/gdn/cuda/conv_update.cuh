@@ -1,7 +1,6 @@
 #pragma once
 
-// GDN decode 的单 channel causal conv 步进（W=4 depthwise + SiLU），packed conv kernel 与融合 conv 的
-// decode core 共用这一段代码，两者逐位一致由此保证，不靠两份手抄。
+// GDN 单 channel 的 W=4 depthwise conv + SiLU；packed conv 与融合 conv 的 decode core 共用。
 
 #include <cuda_bf16.h>
 
@@ -31,9 +30,8 @@ __device__ __forceinline__ __nv_bfloat16 conv_step(const BF16x4 &history, const 
     next.v[1] = history.v[2];
     next.v[2] = history.v[3];
     next.v[3] = current;
-    // 先舍回 BF16 再做 SiLU——生产链路的 conv1d 输出正是先落到 BF16 才进激活，
-    // 直接把未舍入的 FP32 交给 SiLU 会系统性偏离 oracle。SiLU 写成「乘 sigmoid 的倒数」，
-    // 与 PyTorch 的 opmath 形式一致。
+    // conv 先舍回 BF16，再按 PyTorch opmath 计算 x * (1 / (1 + exp(-x)))。
+    // 不能把未舍入的 FP32 conv 直接送进 SiLU。
     const float convolved = __bfloat162float(__float2bfloat16(accumulator));
     return __float2bfloat16(convolved * (1.0f / (1.0f + expf(-convolved))));
 }

@@ -2,10 +2,9 @@
 //
 //   FP32 state (L, HV, K, V) --列 absmax over K--> scale (L, HV, V) --KVInt8Policy / KVFp8Policy--> payload
 //
-// 每个 warp 处理一个（层，头）的 32 列 V 段，lane 独占一列、顺序扫完整列 K：列 absmax 不需要跨线程
-// 归约，每一行 32 个 lane 的访问是连续的 128 B。舍入、缩放因子下限与非有限列收敛沿用 KV 的 policy
-// （__fdiv_rn；INT8 round-half-up，FP8 钳位到 ±qmax 后 RN 转 E4M3），与 PyTorch oracle
-// （operators/recurrent/gdn/pytorch/checkpoint_quant.py）逐位一致。负载格式由目标张量 dtype 决定。
+// 一个 lane 独占一列并遍历 K，无需跨线程归约；warp 同时访问相邻 32 列。
+// 目标 dtype 选择 KV policy：div.rn、scale 下限、非有限列写 0/1；INT8 用 half-up，FP8 钳位后 RN 转 E4M3。
+// 逐位对照见 ../pytorch/checkpoint_quant.py。
 // 层维允许任意步长（检查点池 [:, slot] 视图），层内 (HV, K, V) 连续。
 
 #include "../../../kv/cuda/kv_quant_policy.cuh"

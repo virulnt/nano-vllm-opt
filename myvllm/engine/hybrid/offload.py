@@ -1,12 +1,7 @@
-"""GDN 前缀检查点的异步 Host capture / restore。
+"""GDN 前缀检查点的异步保存、降级与恢复。
 
-Capture: active state -> [编码] -> GPU staging -> pinned host
-Demote:  GPU checkpoint 槽 -> GPU staging -> pinned host（GPU 淘汰降级）
-Restore: pinned host -> GPU staging -> [解码] -> active state [-> GPU checkpoint 回填槽]
-
-staging 隔离 active state，保证异步传输期间数据稳定。host 池、staging 与 GPU 检查点池同一格式
-（``CheckpointLayout``）：检查点之间只搬字节，编码与解码只发生在与活动态交界的两处，且只在
-两边格式不同时发生（``transcode_state`` 对同格式逐字段拷贝）。
+GPU 状态经 staging 与 pinned host 互传；恢复可回填 GPU 检查点。
+staging 保持传输源稳定；检查点同格式只拷贝，仅与异格式活动态交界时编解码。
 """
 
 from collections import deque

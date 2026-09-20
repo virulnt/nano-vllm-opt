@@ -1,4 +1,4 @@
-"""Scheduler 的 hybrid swap hook 到 GPUWorker 公开方法的 typed 适配层。"""
+"""将 scheduler 的 swap hook 适配到 GPUWorker 接口。"""
 
 from __future__ import annotations
 

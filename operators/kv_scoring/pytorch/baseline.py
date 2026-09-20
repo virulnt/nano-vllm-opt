@@ -41,10 +41,8 @@ def accumulate_scores(
 
     key_absmax, key_rms = absmax_rms(key_f)
     value_absmax, value_rms = absmax_rms(value_f)
-    # ratio = value_norm/(key_norm+eps)，norm = absmax*rms。按两个 absmax 中较大者 m 归一，
-    # 两个比值 absmax/m 都落在 [0,1]：只按 key_absmax 归一时，key_absmax 极小（如 1e-38）
-    # 会把有限真值推出 FP32 值域。真值超出 FP32 值域时饱和到 finfo.max：score 页是持久
-    # 排序元数据，有限模型输入和跨层累加都不能把 inf 留给 eviction。
+    # 分子分母同除 max(K_absmax, V_absmax)，避免极小 K 或极大 V 导致中间量溢出。
+    # 结果与跨层累加均饱和到 FP32 上限，分数页不能留下 Inf。
     m = torch.maximum(key_absmax, value_absmax)
     m_safe = torch.where(m > 0.0, m, torch.ones_like(m))
     key_ratio = key_absmax / m_safe

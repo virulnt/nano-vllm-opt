@@ -1,11 +1,8 @@
 #pragma once
 
-// KV payload 的数值 policy。
-//
-// 与 Activation QuantPolicy 故意分离：KV 使用 half-up INT8 rounding、KV_SCALE_MIN，以及整条
-// non-finite vector 收敛为 unit scale/zero payload 的契约。调用方负责向量有效性判定、归约、
-// slot mapping 与 scatter。GDN 前缀检查点的 INT8 递归状态（operators/recurrent/gdn/cuda/
-// checkpoint_quant.cu）采用同一契约，经相对路径 include 本文件，scale 下限由其调用方另行传入。
+// KV 量化规则，与激活量化分开：INT8 用 round-half-up，scale 有下限。
+// 含 NaN/Inf 的整个向量写 scale=1、payload=0；调用方负责归约和分页写入。
+// GDN INT8/FP8 状态也复用这些规则，但单独传入 scale 下限。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>

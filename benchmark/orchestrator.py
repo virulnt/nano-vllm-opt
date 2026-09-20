@@ -611,6 +611,50 @@ def _servegen_config(workload: dict) -> dict:
     }
 
 
+def _rollout_config(workload: dict, seed: int | None = None) -> dict:
+    """校验 rollout 输入文件并构造 worker 配置。
+
+    缺省全部在 t=0 提交，测量窗口只覆盖提交时刻；分组错开到达时窗口覆盖到最后一组到达，
+    用与 worker 相同的 `group_arrivals` 和同一个 cell seed 计算。耗时、吞吐及机制计数
+    必须读取完整 run_* 指标。
+    """
+    stage = workload["rollout_stage"]
+    if stage not in ("natural", "replay"):
+        raise OrchestratorError(f"rollout_stage 只能是 natural 或 replay，实际 {stage!r}")
+    files = {"rollout_file": "rollout_sha256"}
+    if stage == "replay":
+        files["rollout_lengths_file"] = "rollout_lengths_sha256"
+    resolved_files = {}
+    for key, sha_key in files.items():
+        path = _REPO_ROOT / workload[key]
+        if not path.is_file():
+            raise OrchestratorError(f"缺少 rollout 文件 {path}")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest != workload[sha_key]:
+            raise OrchestratorError(f"{path} sha256 不符：期望 {workload[sha_key]}，实际 {digest}")
+        resolved_files[key] = str(path)
+        resolved_files[sha_key] = workload[sha_key]
+    config = {
+        "traffic_pattern": "rollout", "rollout_stage": stage, **resolved_files,
+        "prompt_tokens": 512, "output_tokens": 0, "offered_rate_req_s": 0.0,
+        "warmup_duration_s": 0.0, "measurement_duration_s": 1.0,
+    }
+    if "rollout_group_interarrival_s" in workload:
+        import json
+
+        from benchmark.rollout_workload import group_arrivals
+
+        interarrival = workload["rollout_group_interarrival_s"]
+        groups = len(json.loads(Path(resolved_files["rollout_file"]).read_text(encoding="utf-8"))["prompts"])
+        try:
+            last_arrival_s = group_arrivals(groups, interarrival, int(seed))[-1]
+        except (TypeError, ValueError) as error:
+            raise OrchestratorError(f"rollout_group_interarrival_s 非法：{error}") from error
+        config.update(rollout_group_interarrival_s=float(interarrival),
+                      measurement_duration_s=last_arrival_s + 1.0)
+    return config
+
+
 def _table2_worker_request(payload: dict):
     from benchmark.subprocess_quant import WorkerRequest
 
@@ -619,7 +663,7 @@ def _table2_worker_request(payload: dict):
     # 旧 trace 配置靠 trace_path 选择 Mooncake；无 trace 的旧配置默认 revisit。
     # 仅缺省时沿用这些约定，显式给出的未知类型不能被替换成另一种负载。
     traffic_pattern = workload.get("traffic_pattern", "mooncake" if "trace_path" in workload else "revisit")
-    if traffic_pattern not in ("mooncake", "servegen", "unique", "revisit"):
+    if traffic_pattern not in ("mooncake", "servegen", "unique", "revisit", "rollout"):
         raise OrchestratorError(f"不支持 traffic_pattern={traffic_pattern!r}")
     if "trace_path" in workload and traffic_pattern != "mooncake":
         raise OrchestratorError(f"trace_path 与 traffic_pattern={traffic_pattern!r} 冲突；trace 只能使用 mooncake")
@@ -652,6 +696,7 @@ def _table2_worker_request(payload: dict):
         # 长会话的观察与收尾：进度快照间隔与会话时长上限（probe 用）；缺省时行为不变。
         "progress_interval_s": float(workload.get("progress_interval_s", 60.0)),
         "session_time_limit_s": workload.get("session_time_limit_s"),
+        "collect_diagnostics": bool(workload.get("collect_diagnostics", False)),
     }
     if "trace_path" in workload:
         # trace 回放：到达表由 trace 窗口 × 拉伸系数决定，warmup 段即 trace 开头的缓存预热。
@@ -678,6 +723,8 @@ def _table2_worker_request(payload: dict):
             "warmup_duration_s": warmup_trace_s * stretch,
             "measurement_duration_s": (window_s - warmup_trace_s) * stretch,
         })
+    elif traffic_pattern == "rollout":
+        config.update(_rollout_config(workload, seed=int(payload["seed"])))
     elif traffic_pattern == "servegen":
         config.update(_servegen_config(workload))
     elif traffic_pattern == "unique":

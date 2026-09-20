@@ -1,44 +1,27 @@
-// Qwen3.5 GDN decode core：按 state slot 原地更新 recurrent state。
+// Qwen3.5 GDN 解码：每个 CTA 处理一个 (sequence, value_head)。
 //
-//   packed Q/K/V + [b|a]
-//            |
-//      Q/K norm + gate
-//            |
-//      GDN recurrence
-//            |
-//   update recurrent state
-//            |
-//     output / epilogue
+//   packed Q/K/V + [b|a]       state pool[slot]
+//            |                       |
+//   可选 conv -> Q/K norm      读取 / 反量化
+//            |                       |
+//            +----> 递归更新 <--------+
+//                      |
+//           +----------+-----------+
+//           |                      |
+//     写回 / 重新量化          BF16 输出
+//                                  |
+//                         可选 RMSNorm + SiLU gate
+//                                  |
+//                         可选 per-token INT8/FP8 量化
 //
-// 每个 CTA 处理一个 (batch, value head)，state 直接从 persistent pool 读写。
+// Raw 直接输出；GatedNorm 保留独立算子的 BF16 舍入点，各变体分别检查零 spill。
+// 激活量化需跨 value head 归约，由该 token 最后完成的 CTA 执行（阶段 7）。
+// 状态支持 FP32、INT8、FP8；8-bit 每 (head, v) 沿 K 求 absmax，与检查点共用格式和量化规则。
+// 8-bit 状态遇到非有限列时写 payload=0、scale=1；编解码见 int8_state_codec.cuh / fp8_state_codec.cuh。
 //
-// kernel 按 GdnEpilogue 模板化出两个变体，共用同一份 recurrence、layout 与同步不变式：
-//   Raw       = recurrent core 的独立基线，直接写 BF16 readout；
-//   GatedNorm = 生产 epilogue，复现 standalone Gated RMSNorm/SiLU-gate 的 BF16 数值边界。
-// 两个变体各自有独立的零 spill 资源门禁。per-token 量化需要跨 value head 归约，保持为下游
-// standalone producer，不把第二阶段伪装成 recurrent core 的一部分。
-//
-// state 存储按 StateFormat 模板化：FP32 池原样读写；INT8 / FP8 池（与 GDN 检查点同一格式：int8 或 E4M3FN
-// 负载 + 每（头，v）列沿 K 一个 FP32 缩放因子）在 pass 1 反量化、pass 2 更新后按列 absmax 重新量化写回。
-// 量化数值契约是 KVInt8Policy / KVFp8Policy（__fdiv_rn；INT8 round-half-up，FP8 钳位后 RN 转 E4M3；
-// 非有限列收敛为 0 负载 / 1.0 缩放因子），与检查点量化 kernel 对同一 FP32 输入逐位一致；元素级编解码走
-// int8_state_codec.cuh / fp8_state_codec.cuh 的等价实现（除法不走 MUFU + slowpath，INT8 另避开
-// I2F / F2I / FRND），缩放因子本身仍由 policy 的 scale 计算。
-//
-// 每个 token 只有 3 次 CTA barrier（prologue、pred 部分和、o / absmax 部分和）：δ 与列缩放因子
-// 由每个线程为自己持有的 4 列按原归约次序冗余计算，GatedNorm 的 BF16 舍入与 RMS 由 warp0 独做，
-// 数值与「tid < 128 各算一列再经 shared memory 广播」逐位相同。kernel 入口把本 CTA 的状态行
-// 预取进 L2，与 prologue 的 Q/K/V 访存和 L2 norm 重叠。状态每步只读一次、写一次，读写都用 streaming
-// （evict-first）缓存提示：大 batch 下每层状态远超 L2，不让它挤掉 conv → core → quant 之间流动的激活。可选 PDL 发射（programmatic_launch.cuh）时，slot
-// 读取与预取发生在 griddepcontrol.wait 之前，与前驱 conv kernel 的执行重叠。
-//
-// 另有 kPerPosition 变体供投机验证：同一 CTA 在寄存器里连续推进一条序列的 T_b 个 token
-// （行区间 [cu[b], cu[b+1])，各序列 T_b 可不同），从 state_slots[b] 读初始状态，第 t 个 token
-// 之后的状态写进 out_slots[b, t]。逐 token 数学与单 token kernel 完全相同，所以
-// 「T 次单 token 调用」与「一次 T token 调用」逐位一致（测试以此为 oracle）。
-// kPerPosition 与 8-bit state 可叠加：每个位置各自量化并把负载与缩放因子写进 out_slots[b, t]，
-// 下一个 token 的寄存器起点取「量化后再反量化」的值（而不是 FP32 原值），与单 token 调用读回
-// 已写回 state 的数值一致，逐位一致性因此对 INT8 / FP8 同样成立。
+// 单 token 状态读写各一次，用 evict-first 避免挤掉激活缓存；PDL 允许在等待 conv 前预取状态。
+// 投机验证按 [cu[b], cu[b+1]) 顺序推进，状态逐步写入 out_slots[b, t]。
+// 8-bit 状态每步量化后再反量化，作为下一步输入，保持与逐 token 调用相同的舍入。
 
 #include "../../../common/cuda/activation_quant_policy.cuh"
 #include "../../../common/cuda/block_reduce.cuh"
@@ -152,10 +135,9 @@ __device__ __forceinline__ float warp_sum(float value) {
     return nano_reduce::warp_reduce(value, nano_reduce::SumOp{});
 }
 
-// 一个 warp 对一个 128 维 head 做 L2 norm 并写进 dst：lane 经 load(dim) 取 dim = lane + 32 i 的 4 个分量（直接读
-// mixed_qkv，或融合 conv 时现算），4 个 32 维
-// chunk 的平方和按 (c0 + c1) + (c2 + c3) 分组、固定归约次序，lane 0 求 rsqrt(Σ + eps) · multiplier 后广播。
-// raw 值先暂存 dst，拿到 scale 后回读缩放，避免在寄存器里常驻 4 个分量。K 传 multiplier = 1（乘 1 精确）。
+// 一个 warp 归一化一个 128 维 head；load 读取投影或现算 conv，每 lane 取 lane + 32*i。
+// 四段平方和固定按 (c0 + c1) + (c2 + c3) 合并，再广播 rsqrt(sum + eps) * multiplier。
+// 原值暂存 dst，减少寄存器占用；K 的 multiplier 为 1。
 template <typename Load>
 __device__ __forceinline__ void l2_normalize_head(Load load, float *dst, float multiplier, float eps, int lane) {
     float chunk01 = 0.0f;
@@ -183,9 +165,9 @@ __device__ __forceinline__ void l2_normalize_head(Load load, float *dst, float m
     }
 }
 
-// 融合 conv 时同一 key head 的 r = HV / H 个 CTA 组成一个 cluster（sm_90+）：都读旧的 Q/K conv history，
-// 只有 rank 0 写回新 history。读完后 arrive，rank 0 在 kernel 末尾 wait 之后才写，arrive / wait 相距整个
-// recurrence，正常情况下 wait 不等待。cc < 9.0 的设备由 launch 侧拒绝融合 conv；若被误发射则 trap。
+// 融合 conv：同一 key head 的 HV/H 个 CTA 组成 cluster。
+//   各 CTA 读旧 Q/K history -> arrive -> recurrence -> wait -> rank 0 写新 history
+// 必须先读完再写，避免覆盖其它 CTA 的输入；仅支持 sm_90+，更早架构由入口拒绝、device 端 trap。
 __device__ __forceinline__ void cluster_arrive() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
@@ -238,10 +220,9 @@ __device__ __forceinline__ void prefetch_l2(const void *address, int tid) {
 #endif
 }
 
-// 每 SM 最少驻留的 CTA 数，经 __launch_bounds__ 把寄存器约束在 65536 / (256 * 2) = 128 以内；越界时
-// ptxas 会 spill，由零 spill 门禁显式失败。INT8 逐位置变体在 sm_120 上 128 个寄存器放不下，sm_89 上叠加
-// core 内 token quant 后也放不下（ptxas 实测均会 spill），这两种保持 1 CTA/SM，与不加约束时的 occupancy
-// 相同；FP8 state 沿用同一约束（未单独实测寄存器余量）。
+// 2 CTA/SM 将每线程寄存器限制为 128；spill 会被首次 launch 的资源检查拒绝。
+// INT8 逐位置变体在 sm_120，或 sm_89 + token quant 下会超限，故放宽为 1 CTA/SM。
+// FP8 state 沿用该设置，未单独测量寄存器余量。
 template <bool kQuantState, bool kPerPosition, bool kTokenQuant>
 constexpr int min_ctas_per_sm() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -251,11 +232,9 @@ constexpr int min_ctas_per_sm() {
 #endif
 }
 
-// 单 token GDN recurrence，1 CTA = (sequence, value_head)，state 全程驻寄存器（映射见文件头）。
-// dt_bias 按参数实际 dtype 模板化载入后升 FP32，避免在 Python 侧物化一份 FP32 副本。
-// kEpilogue 只改变收尾：Raw 写 BF16 readout；GatedNorm 由 warp0 复现模型
-// RMSNorm/SiLU-gate 的数值边界。Raw 路径经 if constexpr 编译期裁掉全部 epilogue 代码，
-// 不引入 runtime branch。
+// 1 CTA = (sequence, value_head)，state 驻寄存器；逐位置变体在同一 CTA 内连续推进 token。
+// dt_bias 按实际 dtype 载入后升 FP32，不在 Python 侧复制。
+// Raw 写 BF16；GatedNorm 由 warp0 完成 norm/gate，保留模型舍入点；变体在编译期选择。
 template <bool kDtBiasIsBF16, GdnEpilogue kEpilogue, StateFormat kStateFormat, bool kPerPosition = false,
           typename TokenQuant = NoTokenQuant, bool kFusedConv = false>
 __global__ void __launch_bounds__(kThreads, min_ctas_per_sm<kStateFormat != StateFormat::Fp32, kPerPosition,
@@ -333,8 +312,7 @@ __global__ void __launch_bounds__(kThreads, min_ctas_per_sm<kStateFormat != Stat
     const uint8_t *const source_q = static_cast<const uint8_t *>(pool) + source_offset;
     const float *const source_scale = kQuantState ? pool_scale + source_scale_offset : nullptr;
 
-    // 阶段 0: 初始状态行与缩放因子预取进 L2；pass 1 的 LDG 排在 prologue 与 barrier 之后，预取把
-    // 这次 DRAM 往返移出关键路径。
+    // 阶段 0: 提前把初态与 scale 预取到 L2；实际读取在 prologue 和 barrier 之后。
     if constexpr (kQuantState) {
         prefetch_l2<kHeadDim * kHeadDim>(source_q, tid);
         prefetch_l2<kHeadDim * static_cast<int>(sizeof(float))>(source_scale, tid);
@@ -471,8 +449,8 @@ __global__ void __launch_bounds__(kThreads, min_ctas_per_sm<kStateFormat != Stat
     *reinterpret_cast<float4 *>(&s_pred[warp][column]) = pred;
     __syncthreads();  // barrier 2: 8 个 warp 的 pred 部分和全部落到 s_pred
 
-    // 阶段 3: 每个线程为自己的 4 列求 δ = β (v − Σ_w pred_w)。warp 次序 0..7、从 0 起累加，与原先
-    // 「tid < 128 各算一列写 s_delta 再 barrier」的表达式和归约次序相同，8 个 warp 得到同一组值。
+    // 阶段 3: 每线程计算自己 4 列的 delta = beta * (v - sum(pred_w))。
+    // 各 warp 都从 0 起、按 0..7 顺序累加，得到相同的 delta，无需再广播。
     float4 delta;
     {
         float4 total = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -581,9 +559,9 @@ __global__ void __launch_bounds__(kThreads, min_ctas_per_sm<kStateFormat != Stat
             out[(row_index * num_value_heads + hv) * kHeadDim + tid] = __float2bfloat16(total);
         }
     } else {
-        // 阶段 6: Gated RMSNorm epilogue，由 warp0 独做。每个 lane 按 warp 0..7 的次序求自己 4 列的 head
-        // 输出并舍到 BF16 再升回 FP32，复现 standalone 路径「core_out 以 BF16 落盘后再读回 FP32」的
-        // 数值边界——这一步不能省；经 s_out 转成 lane-strided 布局后，RMS 与 standalone kernel 同口径。
+        // 阶段 6: warp0 完成 Gated RMSNorm。
+        //   按 warp 0..7 合并输出 -> BF16 -> FP32 s_out -> RMSNorm -> gate
+        // BF16 舍入不能省；s_out 改为 lane-strided 读取，与独立 norm kernel 的归约顺序一致。
         if (warp == 0) {
             float4 total = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll kReduceUnroll
@@ -632,10 +610,11 @@ __global__ void __launch_bounds__(kThreads, min_ctas_per_sm<kStateFormat != Stat
     }
 
     if constexpr (kHasTokenQuant<TokenQuant>) {
-        // 阶段 7: per-token 量化。scale 要跨同一 token 的全部 value head 归约，而 CTA 映射是 (token, head)：
-        // 每个 CTA 发布本 head 的 BF16 输出与 absmax 后原子计数，最后到达的 CTA 读回整个 token 量化，并把
-        // 计数器复位为 0 供下一层 / 下一步复用（graph replay 安全）。数值与 standalone per_token_quant
-        // （同一 QuantPolicy、absmax → scale → 1/scale → quantize）逐位相同。
+        // 阶段 7: 所有 value head 共用一个 token scale。
+        //   各 CTA 写 head 输出 / absmax -> fence -> 原子计数
+        //                                              |
+        //   最后到达的 CTA：归约 token absmax -> scale -> 量化整行
+        // 由最后一个 CTA 将计数器归零，供后续层、步骤及 graph replay 复用；量化规则与独立 kernel 相同。
         __threadfence();  // warp0 写出的 out / head_absmax 先于计数对其它 CTA 可见
         __syncthreads();
         if (tid == 0) {
@@ -704,8 +683,7 @@ cudaFuncAttributes worst_of(const cudaFuncAttributes &lhs, const cudaFuncAttribu
 void check_kernel_attributes(const char *kernel_name, const std::map<std::string, int64_t> &attributes) {
     TORCH_CHECK(attributes.at("max_threads_per_block") >= kThreads, kernel_name, " 的 CTA 需要 ", kThreads,
                 " 线程，但本设备上该 kernel 只允许 ", attributes.at("max_threads_per_block"));
-    // 零 spill 门禁：localSizeBytes 覆盖 ptxas 的 spill store/load 与任何 local 数组。state 一旦落到
-    // local memory，「读一次写一次」的设计前提就没了，性能会静默退化，必须在这里显式失败。
+    // state 必须驻寄存器；localSizeBytes 非零表示 spill 或 local 数组，直接拒绝该实例。
     TORCH_CHECK(attributes.at("local_size_bytes") == 0, kernel_name, " kernel 使用了 ",
                 attributes.at("local_size_bytes"), " 字节 local memory（寄存器 spill 或 local 数组）；",
                 "零 spill 是该 kernel 的性能不变式，请检查 ptxas -v 与寄存器预算（当前 numRegs=",

@@ -367,6 +367,12 @@ def run_preflight(
         raise ValueError("hybrid_swap_max_checkpoints 必须为 >= 1 的整数或 None")
     if type(config.preemption_watermark) is not bool:
         raise TypeError("preemption_watermark 必须是 bool")
+    restore_tokens = config.hybrid_swap_restore_headroom_tokens
+    if restore_tokens is not None:
+        if type(restore_tokens) is not int:
+            raise TypeError("hybrid_swap_restore_headroom_tokens 必须是整数或 None")
+        if not 0 <= restore_tokens <= block_size:
+            raise ValueError(f"hybrid_swap_restore_headroom_tokens 必须在 0..{block_size} 内或为 None")
     if config.hybrid_swap_overflow not in ("recompute", "reject"):
         raise ValueError("hybrid_swap_overflow 必须是 'recompute' 或 'reject'")
     if config.hybrid_state_cache_slots < 1:
@@ -508,6 +514,14 @@ def run_preflight(
             config.preemption_recovery,
             f"（{error}）" if error else "",
         )
+
+    if restore_tokens is not None and (
+        config.preemption_recovery != "hybrid_swap" or not config.preemption_watermark
+    ):
+        raise ValueError("hybrid_swap_restore_headroom_tokens 仅支持 hybrid_swap 且 preemption_watermark=True")
+    if config.preemption_recovery == "hybrid_swap" and config.preemption_watermark and restore_tokens is None:
+        config.hybrid_swap_restore_headroom_tokens = block_size
+        logger.info("hybrid_swap_restore_headroom_tokens=None 解析为 %d", block_size)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_host_bytes is None:
         config.hybrid_swap_host_bytes = HYBRID_SWAP_HOST_BYTES_AUTO

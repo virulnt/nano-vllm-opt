@@ -41,8 +41,7 @@ def _merge_splits_kernel(
         + split_offsets * stride_pls
         + q_head_idx * stride_plh
     )
-    # other=-inf：填充「这个 split 槽位不存在」（num_splits 以外），与业务哨兵
-    # -1e38（真实写出的空 split LSE，见模块 docstring）是两个层面。
+    # 不存在的 split 用 -inf 屏蔽；实际存在但无 KV 的 split 写 -1e38，不能混用。
     lse = tl.load(lse_ptrs, mask=split_mask, other=float("-inf"))
 
     m = tl.max(lse, axis=0)

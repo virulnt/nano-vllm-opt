@@ -130,16 +130,10 @@ def _minimum_host_bytes(page_bytes: int, gdn_bytes: int, max_checkpoints: int, m
 
 
 def auto_max_checkpoints(host_bytes: int, page_bytes: int, gdn_bytes: int, max_blocks: int, chunk_blocks: int) -> int:
-    """返回让 lease 永远不先于 Host 页耗尽的 checkpoint 份数。
+    """按最小快照容量加一个 lease，使 host 页优先耗尽。
 
-    每份至少占 1 个 KV 页 + GDN 页，每个 lease 另占一行 index。n* 是能同时放下的最小
-    checkpoint 的最大份数（整数不等式 ``n(1+g) <= page_count(n)`` 与下式等价）；取 n*+1
-    使 N 份在页上不可能同时存在，于是 lease 耗尽分支不可达。只取 n* 时，``page_count(n*)``
-    比 ``page_count(n*+1)`` 多一行 index 的字节，边界上可能放得下第 n*+1 份却没有 lease。
-
-    预算仅够「index + 一份满长度」附近时，多出的 index 行会让最小预算校验失败；此时逐份
-    回退到仍能通过校验的最大 N（至少 1，1 份也放不下时交给 ``host_pool_geometry`` 报错）。
-    这只发生在预算约等于一份满长度 checkpoint 的配置，回退后 lease 可能先于页耗尽。
+    每份最少占一个 KV 页、GDN 页及一行索引。若索引挤占一份满长快照的最低预算，
+    则减少 lease 至可容纳（至少 1）；此边界下 lease 可能先耗尽，容量不足由几何校验报错。
     """
     per_checkpoint = (1 + _gdn_pages(gdn_bytes, page_bytes)) * page_bytes + max_blocks * torch.int64.itemsize
     checkpoints = host_bytes // per_checkpoint + 1

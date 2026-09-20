@@ -1,9 +1,15 @@
-// 在显式 CUDA backend 上将 FP16/BF16 K/V 融合量化为 scale-only INT8 / FP8 E4M3FN 并 scatter 到分页 payload。
-// grid=(tokens, kv_heads)：可均分且对齐时一个 warp 处理一个 (token, kv_head)，否则 128-thread scalar 路径覆盖尾元素；scale 与 payload 共用 (slot, head)。
-// INT8 与 FP8 共用同一份 kernel 模板、线程映射与校验，只有 KVInt8Policy / KVFp8Policy 决定 scale 与 payload 转换，互不作为对方的 fallback。
-// warp 与 scalar 两路径的 payload 与 scale 按构造逐位相等（同一 absmax、同一 Policy 公式），score 只保证浮点容差；
-// slot=-1 不写，非有限向量写 scale=1、payload=0 且 score 贡献为零。
-// 仅接受校验过的 CUDA device、dtype、shape、layout 与量化常量；不支持的配置 TORCH_CHECK 拒绝，不切换 backend。
+// K/V 量化并写入分页缓存。
+//
+//   K/V (token, head) --+-> absmax -> scale --+
+//                      |                    +-> 量化 payload
+//                      +--------------------+
+//                      +-> 可选驱逐分数
+//
+// payload 与 scale 按同一个 (slot, head) 写入分页缓存。
+//
+// 对齐且可均分时用一个 warp，否则用 128 线程处理尾元素；两者 payload/scale 逐位相同，
+// 分数只保证浮点容差。INT8/FP8 的数值规则由 KVInt8Policy / KVFp8Policy 决定。
+// slot=-1 不写；非有限向量写 scale=1、payload=0，分数贡献为 0。不支持的输入报错。
 
 #include "kv_quant_policy.cuh"
 #include "lane_vector.cuh"

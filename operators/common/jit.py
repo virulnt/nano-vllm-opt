@@ -1,8 +1,10 @@
 """各算子族 CUDA extension 的惰性 JIT 加载。
 
-每个族在模块级声明一个 ``LazyCudaExtension``：sources、include 路径、C++ 标准、额外 nvcc
-flag 与最低 compute capability 仍由该族持有，这里只统一「进程级单例 + 双检锁 + 当前设备
-arch」的加载骨架。CUDA、架构或头文件不满足时显式报错，不回退到其他 backend。
+    load() -> 已加载？ -> 返回模块
+                 |
+                 否 -> 加锁并复查 -> 按当前设备架构编译 / 读缓存
+
+各算子族提供源文件、编译参数和最低架构。CUDA、架构或头文件不满足时直接报错。
 """
 
 from __future__ import annotations

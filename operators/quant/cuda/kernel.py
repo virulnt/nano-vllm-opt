@@ -39,8 +39,7 @@ _EXTENSION = LazyCudaExtension(
     extra_cuda_cflags=[
         "--expt-relaxed-constexpr",
         "--expt-extended-lambda",
-        # 刻意不开 --use_fast_math：它会把 expf 换成 __expf，SiLU 的精度随之下降，
-        # 而这个 backend 的存在意义就是和 Triton / PyTorch 逐位对齐地比较量化结果。
+        # 不开 --use_fast_math：expf 换为 __expf 会改变 SiLU 输出及量化舍入。
     ],
 )
 

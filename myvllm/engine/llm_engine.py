@@ -23,11 +23,9 @@ def _finish_reason(seq: Sequence, eos: int) -> str:
 
 
 class LLMEngine:
-    """串联调度器与单卡 ``GPUWorker`` 的同步引擎。
+    """同步串联调度、GPU 执行与结果提交，并管理 worker 生命周期。
 
-    引擎拥有请求状态与 worker 生命周期；每次 ``step`` 先调度一个批次，再提交
-    模型结果。KV active reclaim 发生在 scheduler 分配失败路径；worker 只执行
-    模型计算与 GPU 侧传输，不修改 scheduler 的主机侧状态。
+    scheduler 管请求与 KV 回收；worker 只执行计算与传输，不修改调度状态。
     """
 
     def __init__(self, model, **kwargs):
@@ -79,8 +77,7 @@ class LLMEngine:
         if model_runner is None:
             return
         self.worker.exit()
-        # Scheduler 持有 RuntimeClient hooks；先断开这条反向引用，否则 atexit 注册
-        # 的 engine 会经 scheduler → client → worker 保留整套 GPU model。
+        # 断开 scheduler -> client -> worker 引用，避免 atexit 保留 GPU 模型。
         self.scheduler._hybrid_swap_hooks = None
         self.scheduler._hybrid_prefix_hooks = None
         del self.runtime
@@ -237,8 +234,7 @@ class LLMEngine:
                 prefill_throughput = prefill_tokens / elapsed
             if decode_tokens:
                 decode_throughput = decode_tokens / elapsed
-            # 只在 tqdm 自身因 completion 更新时刷新终端；逐 decode step 重绘既会
-            # 生成巨量日志，也会在短 CUDA Graph step 上引入可观的 host I/O 开销。
+            # 随请求完成刷新，避免每个 decode 步重绘终端。
             pbar.set_postfix(
                 {
                     "Prefill": f"{int(prefill_throughput)}tok/s",

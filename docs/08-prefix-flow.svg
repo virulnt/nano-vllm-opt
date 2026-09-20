@@ -53,7 +53,7 @@
 <text x="830.00" y="544.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">是</text>
 <rect x="620.00" y="560.00" width="400.00" height="64.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <text x="820.00" y="589.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">pin host 快照 + allocate KV</text>
-<text x="820.00" y="606.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">copy stream：H2D → staging → active slot，顺带回填 GPU 槽</text>
+<text x="820.00" y="606.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">copy stream：H2D → staging → active slot；可选 GPU 回填</text>
 <rect x="620.00" y="656.00" width="400.00" height="64.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
 <text x="820.00" y="685.09" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">compute stream wait_event</text>
 <text x="820.00" y="702.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">CPU 不等 DMA；恢复与本步前向由 CUDA event 排序</text>

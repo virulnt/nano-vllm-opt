@@ -1,10 +1,11 @@
-"""单 Triton kernel 对最后一维执行动态 per-token 对称 INT8 / FP8 E4M3 量化，每个 program 产出一行 payload 与 FP32 scale。
+"""Triton per-token 量化，每个 program 处理末维连续的一行。
 
-每个 program 处理一行（一个 token），K 维要求连续、只按元素序偏移。两遍分块先归约 absmax 再量化；INT8 与 FP8 共用 absmax、scale 与 reciprocal 口径，只有量化尾段由
-``QUANT_FP8`` constexpr 选择，两者各自编译、各自 autotune，互不作为对方的 fallback。
+    第一遍：分块读取 -> FP32 absmax -> scale
+    第二遍：分块回读 -> 缩放 -> 舍入 / 钳位 -> payload
 
-- INT8：round-half-to-even 后限制到 [-127, 127]，零行 scale 固定为 1.0。
-- FP8：cast 前显式限制到 [-448, 448]；scale 忽略 NaN，NaN 保留、±Inf 饱和，零行 scale 为 1.0。
+INT8 用 round-half-to-even，限制到 [-127, 127]；FP8 转换前限制到 [-448, 448]。
+scale 忽略 NaN；全零行 scale=1。FP8 保留 NaN，将 Inf 饱和到 +/-448。
+QUANT_FP8 编译期选择格式，两种格式分别调优。
 """
 
 import torch
@@ -65,9 +66,8 @@ def _per_token_quant_kernel(
     # 第二遍：乘以 scale 的倒数（与 CUDA quant_ratio 同口径），一行只算一次倒数。
     # FP8 行的 absmax 为 Inf 时 scale=Inf、inv_scale=0，Inf 元素自身会在尾段被显式绕开。
     inv_scale = 1.0 / scale
-    # scale 小到 FP32 倒数溢出成 inf 时（BF16 subnormal 行，absmax ~1e-38）：vals*inf 把
-    # 小值放大到满幅，0*inf 产生的 NaN 又被 clamp 折成下界。条件是逐行标量，分支对整个
-    # program 一致，正常行不承担除法开销；口径与 CUDA 的 quant_ratio 一致。
+    # 极小 scale 的倒数可能溢出；此时改用除法，避免小值饱和或 0*Inf 产生 NaN。
+    # 分支在整行内一致，与 CUDA quant_ratio 相同。
     reciprocal_ok = inv_scale < float("inf")
     for k0 in range(0, K, BLOCK_K):
         offs = k0 + tl.arange(0, BLOCK_K)
@@ -79,8 +79,7 @@ def _per_token_quant_kernel(
             ratio = vals / scale
 
         if QUANT_FP8:
-            # Inf 输入：inv_scale 可能已经是 0，vals*0 会产生伪 NaN（IEEE inf*0=nan）；
-            # 显式饱和到 ±448——FP8 E4M3 没有 inf 编码，这是该输入在网格里唯一合理的值。
+            # E4M3 无 Inf 编码；显式饱和到 +/-448，避免 Inf*0 产生 NaN。
             ratio = tl.where(vals == float("inf"), _FP8_MAX_TL, ratio)
             ratio = tl.where(vals == float("-inf"), -_FP8_MAX_TL, ratio)
             # NaN 输入：tl.clamp(nan, ...) 会把 NaN 错误折成下界，必须在 clamp 前绕开，
@@ -99,7 +98,7 @@ def _quant_per_token(x: torch.Tensor, payload_dtype: torch.dtype) -> tuple[torch
     """两个公开入口共用的校验、展平与 launch；``payload_dtype`` 决定 kernel 尾段。"""
     assert x.is_cuda, "per-token 量化只在 GPU 上做"
     assert x.dtype in (torch.float16, torch.bfloat16), f"只支持 FP16/BF16 激活，收到 {x.dtype}"
-    # K 维不连续时按元素序偏移会取到错误的元素，且没有任何运行期迹象，必须挡在门口
+    # kernel 不接收 K 维 stride，非连续输入会读错元素。
     assert x.stride(-1) == 1, "最后一维必须连续；请先 .contiguous()"
 
     k = x.shape[-1]
@@ -125,7 +124,7 @@ def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     支持任意前导维：内部展平成 `[M, K]`，`q` 恢复原 shape、`scale` 恢复 `x.shape[:-1]`。
     Linear 热路径传进来的本来就是二维，高维支持是给 RMSNorm 与独立测试用的。
 
-    全程无 `.item()` / `.tolist()` / host 分支，可被 CUDA graph 捕获。
+    不读取 device tensor 的值到 host，可被 CUDA graph 捕获。
     """
     return _quant_per_token(x, torch.int8)
 
@@ -135,6 +134,6 @@ def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
     形状约定同 ``quant_per_token``；数值契约（全零行、NaN/Inf 策略、饱和边界）见模块 docstring。
 
-    全程无 ``.item()`` / ``.tolist()`` / host 分支，可被 CUDA graph 捕获。
+    不读取 device tensor 的值到 host，可被 CUDA graph 捕获。
     """
     return _quant_per_token(x, torch.float8_e4m3fn)

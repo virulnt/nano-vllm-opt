@@ -242,13 +242,8 @@ std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_
 
     const at::cuda::CUDAGuard guard(projected_qkv.device());
 
-    // 首次调用时核对编译产物在**首次调用所在设备**上真的接受 kThreads：架构不匹配或
-    // 寄存器压力会把 maxThreadsPerBlock 压到 128 以下，直接 launch 只会得到一条没有
-    // 上下文的 invalid configuration。顺带让 runtime 在这里就解析出 function handle——
-    // 否则首次 `<<<>>>` 会走惰性路径，compute-sanitizer 会记一条 cuKernelGetFunction
-    // CUDA_ERROR_INVALID_HANDLE（runtime 自行回退，访存与竞争检查均无告警）。
-    // 函数内静态只初始化一次，异构多卡时第二张卡不会被复查；冻结工作点是 TP=1 + sm_89，
-    // 且 extension 本身按 device 0 的 capability 编译，这里不额外做 per-device 缓存。
+    // 首次调用检查线程上限，并提前解析函数句柄，避免惰性解析触发 sanitizer 的 INVALID_HANDLE。
+    // 静态检查只覆盖首次调用的设备，不适用于异构多卡。
     static const bool launch_config_checked = [] {
         cudaFuncAttributes attributes{};
         C10_CUDA_CHECK(cudaFuncGetAttributes(&attributes, causal_conv_update_qkv_kernel));

@@ -1,10 +1,11 @@
 #pragma once
 
-// RMSNorm(+residual) 与 SiLU×Mul 融合 per-token 量化的共用 kernel 模板。
-// payload 类型与量化尾段由 QuantPolicy（公共 Activation QuantPolicy 的 Int8Policy / Fp8Policy）注入，
-// INT8（producer_int8.cu）与 FP8（producer_fp8.cu）两条 backend
-// 共用同一份线程映射、shared memory 布局和向量化路径，互不作为对方的 fallback。
-// 非 CUDA FP16/BF16、非法布局或超出动态 shared-memory 限制由调用方的入口函数显式报错。
+// RMSNorm、SiLU*Mul、attention gate 与激活量化融合，一个 CTA 处理一个 token。
+//
+//   FP32 计算 -> 舍回模型 dtype -> shared memory -> absmax -> INT8/FP8 + scale
+//
+// 舍入点不能省；各算子保留自己的中间舍入，QuantPolicy 只决定最后的量化规则。
+// 输入、布局和动态 shared memory 上限由入口校验。
 
 #include "reduce.cuh"
 
@@ -270,9 +271,7 @@ __global__ void attention_gate_quant_kernel(const scalar_t *__restrict__ x, cons
     }
 }
 
-// 四个 producer 入口（INT8/FP8 的 RMSNorm/SiLU×Mul、attention gate）共用的动态 shared
-// memory 容量检查：超过 sm_89 的 100KB 动态 smem 上限就报错，不能静默换成重读全局的慢
-// 路径，否则 benchmark 口径不可比。
+// 各融合量化入口共用：超过当前设备的动态 shared memory 上限就报错，不切换计算路径。
 inline void check_producer_smem(size_t smem, at::DeviceIndex device, const char *what, int k) {
     int max_smem = 0;
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));

@@ -84,9 +84,7 @@ class Qwen3_5RMSNorm(nn.Module):
 class Qwen3_5RMSNormGated(nn.Module):
     """GDN per-head RMSNorm + SiLU gate。
 
-    producer fusion（gated RMSNorm 直接产 A8）只有 CUDA backend 实现，INT8/FP8 都没有
-    Triton 版本——与 attention gate producer 同理，backend != "cuda" 时不融合，不报错、
-    不 fallback，只是退回未融合路径。
+    INT8 / FP8 直接产出 A8 的融合仅支持 CUDA；其他后端使用未融合路径。
     """
 
     def __init__(self, head_dim: int, eps: float = 1e-6) -> None:
@@ -226,15 +224,9 @@ def _resolve_in_proj_merge_mode(quantize: bool) -> str:
 
 
 def _gdn_projection_quantized(layer_idx: int, name: str) -> bool:
-    """按 artifact 实际量化集合判定某个 GDN Linear 是否量化。
+    """按产物的 quantized_modules 判定 GDN 投影是否量化。
 
-    不能从 `_QUANT_MODE`（int8/fp8 这个 dtype）反推：同为 `w8a8_int8` 的不同
-    compressed-tensors 产物，GDN 投影是否量化并不一致——RedHatAI 的 W8A8 把
-    `linear_attn.*` 整体放进 `ignore`（GDN 保持 BF16），NotaMG 的
-    `Qwen3.5-4B-W8A8-Dynamic` 只 ignore `conv1d`，其余投影是真正的 INT8 权重。
-    量化边界的唯一事实源是 `QuantArtifactMetadata.quantized_modules`
-    （`myvllm/quant/compressed_tensors.py` 按架构 + `ignore` 计算），经
-    `set_quantized_module_names` 注入进程状态。
+    集合由架构与 ignore 规则计算并注入进程；同一全局 dtype 下也可能有未量化投影。
     """
     checkpoint_name = f"model.language_model.layers.{layer_idx}.linear_attn.{name}"
     return is_module_quantized(checkpoint_name)
@@ -954,18 +946,13 @@ class Qwen3_5ForCausalLM(nn.Module):
         super().__init__()
         self.model = Qwen3_5Model(config)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
-        # tied 时整个 Parameter 对象别名到 embed_tokens.weight（而非只共享 .data）：
-        # `named_parameters()` 按对象身份去重，strict loader 据此只要求 checkpoint 提供
-        # 一份 embedding 张量——NotaMG 的 W8A8-Dynamic 之类 untied 产物则各自独立加载。
+        # 共享 Parameter 而非仅 .data，让 strict loader 按对象去重，只要求一份 embedding。
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
 
     @staticmethod
     def map_checkpoint_weight_name(name: str) -> str | None:
-        # vision tower 在不同产物里的命名不一致：这仓库自己整理过的文本产物（如
-        # Qwen3.5-4B-W8A8-FP8）是顶层 model.visual.*；直接从 HF 原始 VLM checkpoint
-        # 派生的产物（如 NotaMG/Qwen3.5-4B-W8A8-Dynamic）把 visual 嵌在
-        # model.language_model.visual.* 下。text-only 模型两种都不需要，一并跳过。
+        # text-only 主模型跳过两种命名的视觉权重及独立加载的 MTP 权重。
         if name.startswith(("model.visual.", "model.language_model.visual.", "mtp.")):
             return None
         prefix = "model.language_model."
@@ -1001,15 +988,11 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.lm_head(hidden_states)
 
     def producer_fusion_capability(self) -> dict[str, bool]:
-        """返回实际启用的 producer fusion。
+        """报告融合接线配置，不证明对应 kernel 已实际执行。
 
-        GDN 输出侧按 decode core backend 分成两段口径：
-        `gdn_norm_out_proj` 只描述 standalone Gated RMSNorm→A8 producer，它覆盖 prefill，
-        以及 core=fla 时的 decode；`gdn_decode_norm_in_core` 为真时，decode 的 Gated RMSNorm
-        已在 CUDA core epilogue 内完成；`gdn_decode_quant_in_core` 为真时其后的 per-token 量化也在
-        core 内完成（需 out_proj 为 producer 融合的 W8A8 且量化 backend 为 CUDA），否则是「独立量化 +
-        同一 W8A8 GEMM」，不能把 decode 期差异归因到 `gdn_norm_out_proj`。
-        该键由各层 ``decode_core_backend`` 推出，描述接线配置，不证明 GatedNorm 变体 kernel 已执行。
+        gdn_norm_out_proj 表示独立归一化量化，覆盖 prefill 与 FLA decode；
+        gdn_decode_norm_in_core / gdn_decode_quant_in_core 分别表示 CUDA core 内融合归一化 / 量化。
+        后者需 W8A8 out_proj 融合且量化后端为 CUDA，否则仍独立量化后调用同一 GEMM。
         """
         layers = list(self.model.layers)
         gdn = [layer.linear_attn for layer in layers if layer.layer_type == "linear_attention"]

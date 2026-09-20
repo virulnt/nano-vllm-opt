@@ -1,14 +1,15 @@
 [project]
 name = "nano-vllm-opt"
 version = "0.1.0"
-description = "A minimal, from-scratch reimplementation of nano-vllm (Qwen3 inference)"
+description = "Single-GPU inference optimization for Qwen3.5 hybrid models, based on nano-vLLM"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 
 dependencies = [
     "torch==2.10.0",
     "transformers==5.10.1",
-    # 仅用于 benchmark/测试对比（flash_attn 对比后端与对照组），引擎默认 triton 后端不依赖。
+    # 用于原精度 KV 的 flash_attn 后端，以及量化 KV + CUDA 在 auto 条件满足时的 prefill 消费端。
+    # 后一种路径的 KV 写入与 decode 仍用 CUDA；本依赖也用于 benchmark/测试对照。
     # 官方暂未提供 Torch 2.10 + CUDA 12 的 x86_64 wheel；该社区 wheel 的构建环境与项目一致。
     "flash-attn @ https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
     # Qwen3.5 的 Gated DeltaNet recurrence；模型路径缺包时显式报错，不走 Torch fallback。

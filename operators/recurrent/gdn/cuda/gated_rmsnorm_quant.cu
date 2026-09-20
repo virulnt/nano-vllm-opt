@@ -10,10 +10,8 @@
 //          |
 //       out_proj
 //
-// kernel 本体通过公共 Activation QuantPolicy 的 Int8Policy / Fp8Policy 模板化；INT8/FP8
-// 共用线程映射与 shared memory 布局，互不作为对方的 fallback。该 policy 只定义 activation
-// 的 scale 与 payload conversion；warp/block 归约来自公共 block_reduce.cuh，线程映射与动态
-// shared-memory 布局仍在本地。
+// INT8/FP8 共用线程与共享内存布局，由 activation_quant_policy.cuh 决定量化规则。
+// 归约复用 block_reduce.cuh；不在两种格式之间自动切换。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>

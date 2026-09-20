@@ -1,8 +1,7 @@
 """离线 GPTQ：用 llm-compressor 生成引擎可加载的 W8A8 INT8 / FP8 compressed-tensors 产物。
 
-本模块负责 GPTQ recipe 与校准流程；架构加载和产物血缘工具共用 `common.py`。
-Hessian 求解复用 llm-compressor，不在此实现。可选工具链 llmcompressor / datasets 在执行时导入；
-transformers 属于引擎原有依赖。产物只覆盖引擎的两条加载血缘（见 `scheme.FORMAT_TO_EXECUTION_PLAN`），不产出 INT4。
+Hessian 求解复用 llm-compressor，架构与血缘工具共用 common.py；不导出 INT4。
+可选依赖 llmcompressor / datasets 在执行时导入。
 
 用法（在另装 llm-compressor 的量化环境中）：
 
