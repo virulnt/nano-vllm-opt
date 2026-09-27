@@ -40,10 +40,12 @@ class Config:
     quantized_prefill_backend: str = "auto"
     decode_qkv_preprocess_backend: str = "auto"
 
-    # Qwen3.5 GDN backends。
+    # Qwen3.5 GDN backends。解码只有 CUDA 实现（auto 解析为 cuda，不支持即报错）；
+    # 预填充分块递归只有 FlashInfer，短卷积默认自研 CUDA，torch 仅作参考路径。
     gdn_decode_frontend_backend: str = "auto"
     gdn_decode_core_backend: str = "auto"
-    gdn_prefill_conv_backend: str = "fla"
+    gdn_prefill_conv_backend: str = "cuda"
+    gdn_prefill_core_backend: str = "flashinfer"
 
     # Active KV eviction 默认关闭
     kv_eviction_min_retained_tokens: int | None = None

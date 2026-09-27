@@ -30,7 +30,7 @@ BF16 KV 使用 `flash_attn` 与 256 token 的块，FP8 KV 使用 CUDA paged atte
 
 | 执行路径 | C=1 | C=8 | C=16 |
 | --- | ---: | ---: | ---: |
-| FLA 递归（基线） | 9.09 ms | 10.85 ms | 12.12 ms |
+| FLA 递归（历史基线，FLA 已移除） | 9.09 ms | 10.85 ms | 12.12 ms |
 | 仅 CUDA 解码 kernel | 7.94 ms | 8.40 ms | 8.92 ms |
 | 仅激活量化融合 | 8.18 ms | 9.75 ms | 10.99 ms |
 | 两者都开 | 7.30 ms | 7.59 ms | 8.04 ms |

@@ -185,49 +185,35 @@ def _warmup_gdn_decode_core(config) -> None:
     torch.cuda.synchronize()
 
 
-def _warmup_gdn_chunk_export(config) -> None:
-    """确认 FLA 派发路径与旁路导出 kernel 复刻的一致，并在服务前完成它的 autotune。
+def _warmup_gdn_flashinfer(config) -> None:
+    """服务前编译无导出与检查点导出的 FlashInfer 特化，避免首请求承担 JIT。"""
+    from operators.recurrent.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
 
-    旁路 kernel 与 FLA 原 kernel 各自 autotune；不预热时第一次导出会在请求里跑完 8 个 config。
-    导出目标按 ``hybrid_state_checkpoint_dtype`` 取：INT8 / FP8 旁路是另外的 constexpr 特化（autotune key
-    含 ``EXPORT_QUANT`` / ``EXPORT_FP8``），只预热 FP32 版会把它们的编译与调优留到第一个请求里。输入长度取模型
-    warmup 的 prefill 长度，与 FLA 自己的调优输入同尺寸。
-    """
-    from operators.recurrent.gdn.triton.chunk_export import (
-        build_export_slot,
-        chunk_gated_delta_rule_export_into,
-        require_fla_reference_path,
-    )
-
-    require_fla_reference_path()
-    hf_config = config.hf_config
-    # 模型把 q/k repeat_interleave 到 value head 数后再进 FLA（见 Qwen3_5GatedDeltaNet._unfused_frontend）。
-    heads = hf_config.linear_num_value_heads
-    head_k, head_v = hf_config.linear_key_head_dim, hf_config.linear_value_head_dim
-    tokens = max(64, min(config.max_num_batched_tokens, config.max_model_len))
+    hf = config.hf_config
+    heads, dk, dv = hf.linear_num_value_heads, hf.linear_key_head_dim, hf.linear_value_head_dim
+    tokens = max(128, min(config.max_num_batched_tokens, config.max_model_len))
     device = torch.device("cuda", torch.cuda.current_device())
-    qk = torch.randn(1, tokens, heads, head_k, dtype=torch.bfloat16, device=device)
-    states = torch.zeros(1, heads, head_k, head_v, dtype=torch.float32, device=device)
-    if config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES:
-        export_states = torch.empty(
-            1, heads, head_k, head_v, dtype=checkpoint_payload_dtype(config.hybrid_state_checkpoint_dtype), device=device
+    q = torch.randn(1, tokens, hf.linear_num_key_heads, dk, dtype=torch.bfloat16, device=device)
+    v = torch.randn(1, tokens, heads, dv, dtype=torch.bfloat16, device=device)
+    g = -torch.ones(1, tokens, heads, dtype=torch.float32, device=device)
+    beta = torch.full_like(g, 0.5)
+    state = torch.zeros(1, heads, dk, dv, device=device, dtype=torch.float32)
+    cu = torch.tensor([0, tokens], dtype=torch.int64, device=device)
+    chunk_gated_delta_rule_flashinfer(q, q, v, g, beta, state, cu, query_lengths=(tokens,))
+    if config.hybrid_state_materialization == "in_kernel":
+        slots = torch.full(((tokens + 63) // 64,), -1, dtype=torch.int32, device=device)
+        slots[1] = 0
+        payload = torch.empty(
+            1, heads, dk, dv, dtype=checkpoint_payload_dtype(config.hybrid_state_checkpoint_dtype), device=device
         )
-        export_scales = torch.empty(1, heads, head_v, dtype=torch.float32, device=device)
-    else:
-        export_states, export_scales = states, None
-    chunk_gated_delta_rule_export_into(
-        qk,
-        qk,
-        torch.randn(1, tokens, heads, head_v, dtype=torch.bfloat16, device=device),
-        -torch.ones(1, tokens, heads, dtype=torch.float32, device=device),
-        torch.full((1, tokens, heads), 0.5, dtype=torch.bfloat16, device=device),
-        states.clone(),
-        torch.tensor([0, tokens], dtype=torch.long, device=device),
-        build_export_slot((tokens + 63) // 64, [(0, 0)], 1, device),
-        export_states,
-        use_qk_l2norm_in_kernel=True,
-        export_scales=export_scales,
-    )
+        scales = (
+            torch.empty(1, heads, dv, device=device, dtype=torch.float32)
+            if config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES else None
+        )
+        chunk_gated_delta_rule_flashinfer(
+            q, q, v, g, beta, state, cu, slots, payload,
+            export_scales=scales, query_lengths=(tokens,),
+        )
     torch.cuda.synchronize()
 
 
@@ -236,9 +222,10 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
     backend = config.gdn_decode_frontend_backend
     binder = getattr(model, "set_gdn_decode_frontend_backend", None)
     if binder is None:
+        # 非 GDN 模型：preflight 已把 frontend 解析为 unfused、core 保持 auto，两者都不参与前向。
         if backend != "unfused":
             raise RuntimeError(f"当前模型不支持 gdn_decode_frontend_backend={backend!r}")
-        if config.gdn_decode_core_backend != "fla":
+        if config.gdn_decode_core_backend == "cuda":
             raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={config.gdn_decode_core_backend!r}")
         return 0
     if backend == "cuda":
@@ -252,19 +239,25 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
     layers = binder(backend)
     # 有 decode frontend setter 的模型（Qwen3.5）同样持有 prefill conv setter；两者一起绑定。
     prefill_conv = config.gdn_prefill_conv_backend
+    if prefill_conv == "cuda":
+        capability = torch.cuda.get_device_capability()
+        if capability not in {(8, 9), (12, 0)}:
+            raise RuntimeError(f"CUDA GDN prefill conv 只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
+        from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
+
+        # 服务前完成 JIT 构建，避免首个预填充请求承担编译时间；已构建时是 no-op。
+        load_gdn_extension()
     model.set_gdn_prefill_conv_backend(prefill_conv)
-    if config.hybrid_state_materialization == "in_kernel":
-        _warmup_gdn_chunk_export(config)
+    prefill_core = config.gdn_prefill_core_backend
+    model.set_gdn_prefill_core_backend(prefill_core)
+    _warmup_gdn_flashinfer(config)
     core = config.gdn_decode_core_backend
     core_binder = getattr(model, "set_gdn_decode_core_backend", None)
     if core_binder is None:
-        if core != "fla":
-            raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={core!r}")
-    else:
-        if core == "cuda":
-            # preflight 已保证 frontend 为 cuda，extension 已在上面构建；重复 load 是 no-op。
-            _warmup_gdn_decode_core(config)
-        core_binder(core)
+        raise RuntimeError("当前模型有 GDN frontend setter 却没有 decode core setter")
+    # preflight 已保证 frontend 与 core 都为 cuda，extension 已在上面构建；重复 load 是 no-op。
+    _warmup_gdn_decode_core(config)
+    core_binder(core)
     print(
         "GDN_DECODE_FRONTEND "
         + json.dumps(
@@ -272,6 +265,7 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
                 "backend": backend,
                 "core": core,
                 "prefill_conv": prefill_conv,
+                "prefill_core": prefill_core,
                 "layers": layers,
                 "enforce_eager": enforce_eager,
                 "graph_policy": "hybrid-exact-bucket-v1",

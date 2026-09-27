@@ -115,10 +115,10 @@ class StageSpec:
     # 否则表里只会有「两条一起开」的合成收益。
     prefix_cache_eviction_policy: str = "lru"
     # 融合与 GEMM 轴。Config 的默认值不是"关闭"（`w8a8_producer_fusion` 默认 True、
-    # `gdn_decode_frontend_backend` 默认 "unfused"），所以声称"跑在同一条 FP8 stack
+    # `gdn_decode_frontend_backend` 默认 "auto"），所以声称"跑在同一条 FP8 stack
     # 上"的对照必须把它们显式写出来，否则不同表实际跑的是不同路径。
     # W8A8 专属的三个字段默认 None = 不传：原精度 stage 带上它们会被 Config 拒绝。
-    gdn_decode_frontend_backend: str = "unfused"
+    gdn_decode_frontend_backend: str = "auto"
     w8a8_producer_fusion: bool | None = None
     w8a8_fp8_producer_backend: str | None = None
     w8a8_fp8_gemm_backend: str | None = None
@@ -280,7 +280,7 @@ _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
     "operator_backend": _OPERATOR_CHOICES,
     "preemption_recovery": _RECOVERY_CHOICES,
     "prefix_cache_eviction_policy": _PREFIX_POLICY_CHOICES,
-    "gdn_decode_frontend_backend": ("unfused", "cuda"),
+    "gdn_decode_frontend_backend": ("auto", "cuda"),
     "w8a8_fp8_producer_backend": ("triton", "cuda"),
     "w8a8_fp8_gemm_backend": ("scaled_mm", "triton_epilogue", "cutlass", "cuda"),
 }
