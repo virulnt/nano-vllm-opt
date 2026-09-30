@@ -1,48 +1,9 @@
-"""离线 RTN：llm-compressor 正式导出接口，以及独立的 INT8 数值 oracle。
-
-`quantize_rtn` / `run_rtn` 用 QuantizationModifier 导出 compressed-tensors；FP8 主线无需校准数据，
-激活使用动态 per-token scale。它们不调用下方的自研 INT8 纯函数。
-
-`quant_per_channel` 仅作数值 oracle，不接入引擎加载路径。它使用 ``absmax / 127`` 与 [-127, 127]，
-compressed-tensors 使用 ``absmax / 127.5`` 与 [-128, 127]，两者不能逐位对拍。
-"""
+"""离线 RTN：用 llm-compressor 导出动态激活 FP8 compressed-tensors 产物。"""
 
 from pathlib import Path
 from typing import Any
 
-import torch
-
 from myvllm.quant import common
-
-# FP16 最小正 subnormal。下界取它而不是最小正规数 6.1e-5：后者会把 absmax < 127 * 6.1e-5
-# 的行的 scale 抬高，可用码值随之变少；subnormal 仍然能被 FP16 精确表示，不会归零。
-_FP16_MIN_SUBNORMAL = 2.0**-24
-
-
-def _fp16_scale_ceil(scale: torch.Tensor) -> torch.Tensor:
-    """把 FP32 scale 舍入为不小于原值的最近 FP16，供取整与落盘共用。
-
-    取整必须使用落盘后的 FP16 scale，否则反量化端看到的 scale 与取整时不同，码值不再是
-    最近点。向上舍入保证 ``|w| / scale <= qmax``，FP16 舍入不会引入截断。
-    """
-    scale = scale.clamp(min=_FP16_MIN_SUBNORMAL)
-    rounded = scale.to(torch.float16)
-    # 正 FP16 的位模式随数值单调递增，加一即为下一个可表示值。
-    below = (rounded.float() < scale).to(torch.int16)
-    rounded = (rounded.view(torch.int16) + below).view(torch.float16)
-    if not bool(torch.isfinite(rounded).all()):
-        raise ValueError("权重 absmax 过大，scale 超出 FP16 可表示范围")
-    return rounded
-
-
-def quant_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """离线 per-output-channel INT8 RTN，返回 int8 [N, K] 与 FP16 scale [N]。"""
-    if w.ndim != 2 or not w.is_floating_point() or not bool(torch.isfinite(w).all()):
-        raise ValueError("权重必须是有限的二维浮点张量")
-    weight = w.detach().float()
-    scale = _fp16_scale_ceil(weight.abs().amax(dim=-1) / 127.0)
-    payload = (weight / scale.float()[:, None]).round().clamp(-127, 127).to(torch.int8)
-    return payload, scale
 
 
 def quantize_rtn(
@@ -59,7 +20,7 @@ def quantize_rtn(
         model: 调用方持有的模型，oneshot 会原地修改参数。
         tokenizer: 与模型匹配的 tokenizer，随产物保存。
         output_dir: 不存在或为空的输出目录。
-        scheme: 引擎量化模式；默认 FP8，也支持显式 INT8 RTN。
+        scheme: 引擎量化模式；仅支持 FP8。
         ignore: 不量化的模块名或正则，必须包含 `lm_head`；Qwen3.5 调用方还须排除视觉塔与 MTP。
 
     Returns:

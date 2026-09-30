@@ -75,7 +75,7 @@ __global__ void causal_conv_update_qkv_kernel(
     const __nv_bfloat16 output =
         conv_update_channel(state_row, taps, projected[sequence * projected_row_stride + channel]);
 
-    // 阶段 2: 按 channel 区间落到三块独立连续 buffer，FLA 入口因此不需要 contiguous copy。
+    // 阶段 2: 按 channel 区间落到三块独立连续 buffer，下游无需再做 split 后的 contiguous copy。
     if (channel < key_dim) {
         query[sequence * static_cast<int64_t>(key_dim) + channel] = output;
     } else if (channel < 2 * key_dim) {

@@ -15,13 +15,11 @@ from myvllm.layers.linear import (
     set_quantized_module_names,
     set_w8a8_fp8_gemm_backend,
     set_w8a8_fp8_producer_backend,
-    set_w8a8_int8_gemm_backend,
-    set_w8a8_int8_producer_backend,
     set_w8a8_producer_fusion,
 )
-from myvllm.layers.quant import set_fp8_quant_backend, set_int8_quant_backend
+from myvllm.layers.quant import set_fp8_quant_backend
 from myvllm.models.llama import LlamaForCausalLM
-from myvllm.models.qwen3 import Qwen3ForCausalLM, set_decode_qkv_preprocess_backend
+from myvllm.models.qwen3 import Qwen3ForCausalLM
 from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM
 from myvllm.utils.loader import load_model
 from operators.recurrent.gdn.checkpoint_contracts import QUANTIZED_CHECKPOINT_DTYPES, checkpoint_payload_dtype
@@ -79,57 +77,77 @@ def build_and_load_mtp(config):
     return mtp
 
 
-def _preload_native_gemm_extension(quantization: str | None, int8_backend: str, fp8_backend: str) -> None:
-    """仅预编译本次量化方案选中的 GEMM 扩展；配置兼容性已由 Config 校验。"""
-    if quantization == "w8a8_int8":
-        if int8_backend == "cuda":
-            from operators.gemm.int8.cuda import load_extension
-        elif int8_backend == "cutlass":
-            from operators.gemm.int8.cutlass import load_extension
-        else:
-            return
-        load_extension()
-    elif quantization == "w8a8_fp8":
-        if fp8_backend == "cuda":
-            from operators.gemm.fp8.cuda import load_extension
-        elif fp8_backend == "cutlass":
-            from operators.gemm.fp8.cutlass import load_extension
-        else:
-            return
-        load_extension()
+def _preload_native_gemm_extension(quantization: str | None, fp8_backend: str | None) -> None:
+    """仅预编译本次量化方案选中的 FP8 GEMM 扩展；取值合法性已由 Config 校验。"""
+    if quantization != "w8a8_fp8":
+        return
+    if fp8_backend == "cute":
+        # 依赖缺失或架构不足时启动即报错，不回退到 CUDA backend。各 kernel 组合在模型加载后按
+        # 投影形状预编译（_warmup_cute_gemm）。
+        try:
+            import cutlass.cute  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 nvidia-cutlass-dsl==4.6.1") from exc
+        if torch.cuda.get_device_capability() < (8, 9):
+            raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 sm_89+ FP8 tensor core")
+        return
+    from operators.gemm.fp8.cuda import load_extension
+
+    load_extension()
+
+
+def _warmup_cute_gemm(model, config) -> None:
+    """graph capture 与首个请求之前，按量化投影的 (N, K) 预编译 CuTe GEMM 会用到的全部组合。
+
+    M 覆盖到 prefill token 预算与 decode / MTP 验证批行数中的较大者；超出这个范围的 M 不会出现在
+    前向里。capture 内首次编译会显式报错（见 operators.gemm.fp8.cute.kernel）。MTP draft 层是 BF16，
+    不走 FP8 GEMM，不需要预热。
+    """
+    if config.quantization != "w8a8_fp8" or config.w8a8_fp8_gemm_backend != "cute":
+        return
+    from myvllm.layers.linear import LinearBase
+    from operators.gemm.fp8.cute import kernel as cute_gemm
+
+    shapes = {
+        tuple(module.weight.shape)
+        for module in model.modules()
+        if isinstance(module, LinearBase) and module.quantized
+    }
+    rows_per_seq = 1 + (config.num_speculative_tokens if config.speculative_method == "mtp" else 0)
+    max_m = max(config.max_num_batched_tokens, config.max_num_seqs * rows_per_seq)
+    built = cute_gemm.warmup(shapes, max_m, out_dtype=config.hf_config.dtype)
+    print(
+        "CUTE_FP8_GEMM_WARMUP " + json.dumps({"shapes": sorted(shapes), "max_m": max_m, "compiled": built}),
+        flush=True,
+    )
 
 
 def install_process_backends(config) -> None:
     """安装当前 worker 的进程级 backend，并在首次 forward 前预编译 native extension。"""
-    set_decode_qkv_preprocess_backend(config.decode_qkv_preprocess_backend)
-    if config.decode_qkv_preprocess_backend == "cuda":
-        capability = torch.cuda.get_device_capability()
-        if capability != (8, 9):
-            raise RuntimeError(f"CUDA decode QK preprocess v1 只支持 sm_89，当前 sm_{capability[0]}{capability[1]}")
-        # 显式模式必须在模型 warmup 与 graph capture 前完成 extension 构建；import 本身不编译。
-        from operators.kv.cuda import load_extension as load_kv_extension
-
-        load_kv_extension()
     set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend, config.quantized_prefill_backend))
     set_quant_mode(config.quantization)
     # 量化模块集合以产物为准，不能由全局 dtype 推断；BF16 模型使用空集。
     set_quantized_module_names(config.quant_artifact_metadata.quantized_modules if config.quant_artifact_metadata else ())
-    set_w8a8_int8_producer_backend(config.w8a8_int8_producer_backend)
+    # 量化后端字段只在对应 quantization 下非 None；None 表示该路径不存在，保持进程级默认（CUDA）。
     # 未融合路径的激活量化与 producer 融合核共用同一个后端选择：两者是同一段
     # per-token 量化数学，分开配置只会让“这次跑的到底是哪套 kernel”更难说清。
-    set_int8_quant_backend(config.w8a8_int8_producer_backend)
-    set_w8a8_fp8_producer_backend(config.w8a8_fp8_producer_backend)
-    set_fp8_quant_backend(config.w8a8_fp8_producer_backend)
-    set_w8a8_int8_gemm_backend(config.w8a8_int8_gemm_backend)
-    set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
+    if config.w8a8_fp8_producer_backend is not None:
+        set_w8a8_fp8_producer_backend(config.w8a8_fp8_producer_backend)
+        set_fp8_quant_backend(config.w8a8_fp8_producer_backend)
+    if config.w8a8_fp8_gemm_backend is not None:
+        set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
     set_w8a8_producer_fusion(config.w8a8_producer_fusion)
     # 首次前向 / graph capture 前完成扩展构建，编译失败直接在启动时报错。
-    _preload_native_gemm_extension(config.quantization, config.w8a8_int8_gemm_backend, config.w8a8_fp8_gemm_backend)
+    _preload_native_gemm_extension(config.quantization, config.w8a8_fp8_gemm_backend)
 
 
 def _warmup_gdn_decode_frontend(config) -> None:
-    """在 graph capture 前以独立 scratch state 触发 native frontend 的首次开销。"""
-    from operators.recurrent.gdn.cuda import causal_conv_update_qkv
+    """在 graph capture 前以独立 scratch state 触发 packed conv frontend 的首次开销。
+
+    sm_89 的 decode 走 causal_conv_update_packed + core 两个 kernel；sm_90+ 的 conv 融进 core，
+    此时这里只完成 packed 入口一次性的 launch 配置核对，不影响前向。
+    """
+    from operators.recurrent.gdn.cuda import causal_conv_update_packed
 
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
@@ -137,13 +155,11 @@ def _warmup_gdn_decode_frontend(config) -> None:
     conv_dim = 2 * key_heads * head_dim + hf_config.linear_num_value_heads * hf_config.linear_value_head_dim
     width = hf_config.linear_conv_kernel_dim
     device = torch.device("cuda", torch.cuda.current_device())
-    causal_conv_update_qkv(
+    causal_conv_update_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, conv_dim, width, dtype=torch.bfloat16, device=device),
         torch.zeros(conv_dim, width, dtype=torch.bfloat16, device=device),
         torch.zeros(1, dtype=torch.int64, device=device),
-        num_key_heads=key_heads,
-        head_dim=head_dim,
     )
     torch.cuda.synchronize()
 
@@ -200,16 +216,20 @@ def _warmup_gdn_flashinfer(config) -> None:
     state = torch.zeros(1, heads, dk, dv, device=device, dtype=torch.float32)
     cu = torch.tensor([0, tokens], dtype=torch.int64, device=device)
     chunk_gated_delta_rule_flashinfer(q, q, v, g, beta, state, cu, query_lengths=(tokens,))
+    # 单序列无导出在 SM120 会被 FlashInfer 自动路由到 CP，多序列仍走非 CP；两种特化都要提前编译。
+    half = tokens // 2
+    cu_pair = torch.tensor([0, half, tokens], dtype=torch.int64, device=device)
+    chunk_gated_delta_rule_flashinfer(
+        q, q, v, g, beta, state.expand(2, -1, -1, -1).contiguous(), cu_pair, query_lengths=(half, tokens - half)
+    )
     if config.hybrid_state_materialization == "in_kernel":
         slots = torch.full(((tokens + 63) // 64,), -1, dtype=torch.int32, device=device)
         slots[1] = 0
-        payload = torch.empty(
-            1, heads, dk, dv, dtype=checkpoint_payload_dtype(config.hybrid_state_checkpoint_dtype), device=device
-        )
-        scales = (
-            torch.empty(1, heads, dv, device=device, dtype=torch.float32)
-            if config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES else None
-        )
+        quantized = config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES
+        # fp32 检查点没有 8-bit 负载与缩放因子，导出直接写 FP32 状态。
+        payload_dtype = checkpoint_payload_dtype(config.hybrid_state_checkpoint_dtype) if quantized else torch.float32
+        payload = torch.empty(1, heads, dk, dv, dtype=payload_dtype, device=device)
+        scales = torch.empty(1, heads, dv, device=device, dtype=torch.float32) if quantized else None
         chunk_gated_delta_rule_flashinfer(
             q, q, v, g, beta, state, cu, slots, payload,
             export_scales=scales, query_lengths=(tokens,),
@@ -219,11 +239,12 @@ def _warmup_gdn_flashinfer(config) -> None:
 
 def bind_model_backends(model, config, enforce_eager: bool) -> int:
     """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
+    _warmup_cute_gemm(model, config)
     backend = config.gdn_decode_frontend_backend
     binder = getattr(model, "set_gdn_decode_frontend_backend", None)
     if binder is None:
-        # 非 GDN 模型：preflight 已把 frontend 解析为 unfused、core 保持 auto，两者都不参与前向。
-        if backend != "unfused":
+        # 非 GDN 模型：preflight 让 frontend 与 core 都保持 auto，两者都不参与前向。
+        if backend != "auto":
             raise RuntimeError(f"当前模型不支持 gdn_decode_frontend_backend={backend!r}")
         if config.gdn_decode_core_backend == "cuda":
             raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={config.gdn_decode_core_backend!r}")

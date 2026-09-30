@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -17,42 +16,10 @@ from typing import Any
 
 import torch
 
-__all__ = ["LazyCudaExtension", "cutlass_include_dir"]
+__all__ = ["LazyCudaExtension"]
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 PathsOrFactory = Sequence[Path] | Callable[[], Sequence[Path]]
-
-
-def cutlass_include_dir() -> Path:
-    """返回 CUTLASS/CuTe 的 ``include`` 目录。
-
-    查找顺序：``CUTLASS_DIR`` 环境变量 → 仓库内 ``third_party/cutlass``。两者都不存在时
-    抛 ``RuntimeError`` 并给出获取方式，不静默跳过 CUDA backend。
-
-    Raises:
-        RuntimeError: 找不到 CUTLASS，或找到的目录里缺少 ``cutlass/`` 或 ``cute/`` 头文件。
-    """
-    candidates: list[Path] = []
-    env_dir = os.environ.get("CUTLASS_DIR")
-    if env_dir:
-        candidates.append(Path(env_dir).expanduser())
-    candidates.append(_REPO_ROOT / "third_party" / "cutlass")
-
-    for root in candidates:
-        include = root / "include"
-        if (include / "cute" / "tensor.hpp").is_file() and (include / "cutlass" / "cutlass.h").is_file():
-            return include
-
-    searched = "\n  ".join(str(c) for c in candidates)
-    raise RuntimeError(
-        "CUTLASS/CuTe headers were not found.\n"
-        f"Searched:\n  {searched}\n"
-        "Fix it by either:\n"
-        "  export CUTLASS_DIR=/path/to/cutlass\n"
-        "or\n"
-        "  git submodule update --init third_party/cutlass"
-    )
 
 
 class LazyCudaExtension:
@@ -60,7 +27,7 @@ class LazyCudaExtension:
 
     ``torch.utils.cpp_extension.load`` 自带磁盘缓存，但并发首次调用仍可能重复进入编译，
     所以用锁把它收敛成一次。``include_dirs`` 可以是 callable，用于只在加载时才解析、且解析
-    失败应当报错的路径（如 CUTLASS）。
+    失败应当报错的路径。
 
     Args:
         name: extension 模块名，同时是 torch 构建缓存目录名。

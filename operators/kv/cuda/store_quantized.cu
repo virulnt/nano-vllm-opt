@@ -8,7 +8,7 @@
 // payload 与 scale 按同一个 (slot, head) 写入分页缓存。
 //
 // 对齐且可均分时用一个 warp，否则用 128 线程处理尾元素；两者 payload/scale 逐位相同，
-// 分数只保证浮点容差。INT8/FP8 的数值规则由 KVInt8Policy / KVFp8Policy 决定。
+// 分数只保证浮点容差。FP8 的数值规则由 KVFp8Policy 决定。
 // slot=-1 不写；非有限向量写 scale=1、payload=0，分数贡献为 0。不支持的输入报错。
 
 #include "kv_quant_policy.cuh"
@@ -37,7 +37,7 @@ constexpr int kMaxPerWarpLane = 32;
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "PyTorch and CUDA E4M3FN payloads must share a one-byte ABI");
-static_assert(sizeof(KVInt8Policy::payload_t) == 1 && sizeof(KVFp8Policy::payload_t) == 1,
+static_assert(sizeof(KVFp8Policy::payload_t) == 1,
               "warp 路径的 store 对齐按 1 字节 payload 推导");
 
 // warp 路径：一个满 warp 负责一个 (token, kv_head)，归约全部是 warp shuffle，因此既不需要
@@ -227,7 +227,7 @@ __global__ void store_quantized_scalar_kernel(
     }
 }
 
-// INT8/FP8 入口共用的 host skeleton：校验、score 模式与 warp/scalar dispatch 只随 Policy 与
+// FP8 入口共用的 host skeleton：校验、score 模式与 warp/scalar dispatch 只随 Policy 与
 // payload dtype 变化。`name`、`label` 与 `payload_name` 只用于报错信息。
 template <typename Policy>
 void store_quantized_cuda_impl(const char *name, const char *label, at::ScalarType payload_dtype,
@@ -360,38 +360,11 @@ void store_quantized_cuda_impl(const char *name, const char *label, at::ScalarTy
 
 }  // namespace
 
-/// \brief 融合量化 key/value 并按 slot_mapping 写入对称 INT8 payload 与 FP32 缩放页。
-/// \param key (tokens, kv_heads, head_dim) fp16/bf16, 最后一维连续。
-/// \param value 同 key 的 shape/dtype/连续性要求。
-/// \param slot_mapping (tokens) int32, 连续, -1 表示跳过 token。
-/// \param k_cache (num_blocks, block_size, kv_heads, head_dim) signed int8, 连续, 原地修改。
-/// \param v_cache 同 k_cache 的 shape/dtype/连续性要求。
-/// \param k_scales payload.shape[:-1] float32, 连续, 按相同 payload slot 原地修改。
-/// \param v_scales 同 k_scales 的 shape/dtype/连续性要求。
-/// \param score_sum 可选连续 float32 (num_blocks, block_size, kv_heads) 分数表。
-/// \param qmin 逻辑量化区间下界, 必须与 Triton/PyTorch oracle 同源
-///     (operators.kv.contracts.quant_bounds)。
-/// \param qmax 逻辑量化区间上界, 同上。
-/// \param score_eps 驱逐分母下限, 仅 score_sum 存在时校验并使用。
-/// \param scale_min 对称量化 scale 下限, 必须与 Triton/PyTorch oracle 一致。
-/// \param is_first_layer 为 true 时覆盖 score_sum，否则累加本层贡献。
-///
-/// payload=clamp(floor(x/scale+0.5), qmin, qmax)，__fdiv_rn 强制 IEEE round-to-nearest。
-/// 在当前 CUDA stream 异步执行; 非有限 key/value 向量写 scale=1、payload=0, wrapper 不做
-/// launch 前的主机同步拒绝, 因而可以被 CUDA graph 捕获。所有输入须位于同一 CUDA device。
-void store_int8_cuda(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slot_mapping,
-                     at::Tensor &k_cache, at::Tensor &v_cache, at::Tensor &k_scales, at::Tensor &v_scales,
-                     const c10::optional<at::Tensor> &score_sum, double qmin, double qmax, double score_eps,
-                     double scale_min, bool is_first_layer) {
-    store_quantized_cuda_impl<KVInt8Policy>("store_int8", "INT8", at::kChar, "signed torch.int8", key, value,
-                                            slot_mapping, k_cache, v_cache, k_scales, v_scales, score_sum, qmin, qmax,
-                                            score_eps, scale_min, is_first_layer);
-}
 
 /// \brief 将 FP16/BF16 K/V 量化并 scatter 到 scale-only E4M3FN 分页存储。
 /// \param k_cache/v_cache 连续 E4M3FN (num_blocks, block_size, kv_heads, head_dim)，原地修改。
 ///
-/// 其余参数、错误条件与 CUDA graph 口径同 store_int8_cuda；payload 为
+/// 当前 CUDA stream 异步执行，可被 CUDA graph 捕获；payload 为
 /// clamp(x/scale, qmin, qmax) 后经 __nv_fp8_e4m3 构造转换（见 KVFp8Policy）。
 void store_fp8_cuda(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slot_mapping, at::Tensor &k_cache,
                     at::Tensor &v_cache, at::Tensor &k_scales, at::Tensor &v_scales,

@@ -1,10 +1,10 @@
-// GDN 前缀检查点递归状态的 INT8 / FP8 量化与反量化：每（层，头，v）列沿 K 归约一个 FP32 缩放因子。
+// GDN 前缀检查点递归状态的 FP8 量化与反量化：每（层，头，v）列沿 K 归约一个 FP32 缩放因子。
 //
-//   FP32 state (L, HV, K, V) --列 absmax over K--> scale (L, HV, V) --KVInt8Policy / KVFp8Policy--> payload
+//   FP32 state (L, HV, K, V) --列 absmax over K--> scale (L, HV, V) --KVFp8Policy--> payload
 //
 // 一个 lane 独占一列并遍历 K，无需跨线程归约；warp 同时访问相邻 32 列。
-// 目标 dtype 选择 KV policy：div.rn、scale 下限、非有限列写 0/1；INT8 用 half-up，FP8 钳位后 RN 转 E4M3。
-// 逐位对照见 ../pytorch/checkpoint_quant.py。
+// KV policy 固定为 FP8：div.rn、scale 下限、非有限列写 0/1，钳位后 RN 转 E4M3。
+// 逐位对照见本地 tests/oracles/gdn/checkpoint_quant.py。
 // 层维允许任意步长（检查点池 [:, slot] 视图），层内 (HV, K, V) 连续。
 
 #include "../../../kv/cuda/kv_quant_policy.cuh"
@@ -26,7 +26,6 @@ namespace {
 
 using nano_kv_cache::absmax_with_nonfinite;
 using nano_kv_cache::KVFp8Policy;
-using nano_kv_cache::KVInt8Policy;
 
 constexpr int kLanes = 32;
 constexpr int kWarpsPerBlock = 4;
@@ -138,9 +137,9 @@ LaunchShape launch_shape(const at::Tensor &state) {
 
 /// \brief 量化 GDN 检查点递归状态：每（层，头，v）列沿 K 一个 FP32 缩放因子。
 /// \param src (L, HV, K, V) FP32 CUDA，层内连续（strides[1:] = (K*V, V, 1)），层维步长任意。
-/// \param q 与 src 同形状、同布局约束的 int8 或 float8_e4m3fn 目标，原地写入；dtype 决定负载格式。
+/// \param q 与 src 同形状、同布局约束的 float8_e4m3fn 目标，原地写入；dtype 决定负载格式。
 /// \param scale (L, HV, V) FP32 目标，层内连续，原地写入。
-/// \param qmax 对称量化上界（INT8 为 127，FP8 为 448）；负载钳位到 [-qmax, qmax]。
+/// \param qmax 对称量化上界（FP8 为 448）；负载钳位到 [-qmax, qmax]。
 /// \param scale_min 缩放因子下限。
 ///
 /// 在调用方当前 CUDA stream 上 launch，无同步、无内部分配，可进入 CUDA graph；引擎只在 graph 外调用。
@@ -150,7 +149,7 @@ void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, 
     const LaunchShape shape = launch_shape(src);
     const int64_t layers = src.size(0);
     const bool fp8 = q.scalar_type() == at::kFloat8_e4m3fn;
-    TORCH_CHECK(fp8 || q.scalar_type() == at::kChar, "q must be int8 or float8_e4m3fn, got ", q.scalar_type());
+    TORCH_CHECK(fp8, "q must be float8_e4m3fn, got ", q.scalar_type());
     check_state_view("src", src, at::kFloat, src.sizes(), src.device());
     check_state_view("q", q, q.scalar_type(), src.sizes(), src.device());
     check_state_view("scale", scale, at::kFloat, {layers, shape.heads, shape.value_dim}, src.device());
@@ -164,16 +163,12 @@ void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, 
             shape.heads, shape.key_dim, shape.value_dim, shape.value_tiles, shape.num_tiles,
             static_cast<float>(qmax), static_cast<float>(scale_min));
     };
-    if (fp8) {
         launch(quantize_state_kernel<KVFp8Policy>, static_cast<__nv_fp8_e4m3 *>(q.data_ptr()));
-    } else {
-        launch(quantize_state_kernel<KVInt8Policy>, q.data_ptr<int8_t>());
-    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 /// \brief checkpoint_quantize_state_cuda 的逆：dst = float(q) * scale，按列广播缩放因子。
-/// \param q (L, HV, K, V) int8 或 float8_e4m3fn CUDA，层内连续，层维步长任意。
+/// \param q (L, HV, K, V) float8_e4m3fn CUDA，层内连续，层维步长任意。
 /// \param scale (L, HV, V) FP32，层内连续。
 /// \param dst 与 q 同形状的 FP32 目标（通常是活动池 [:, slot] 视图），原地写入。
 ///
@@ -182,7 +177,7 @@ void checkpoint_dequantize_state_cuda(const at::Tensor &q, const at::Tensor &sca
     const LaunchShape shape = launch_shape(q);
     const int64_t layers = q.size(0);
     const bool fp8 = q.scalar_type() == at::kFloat8_e4m3fn;
-    TORCH_CHECK(fp8 || q.scalar_type() == at::kChar, "q must be int8 or float8_e4m3fn, got ", q.scalar_type());
+    TORCH_CHECK(fp8, "q must be float8_e4m3fn, got ", q.scalar_type());
     check_state_view("q", q, q.scalar_type(), q.sizes(), q.device());
     check_state_view("scale", scale, at::kFloat, {layers, shape.heads, shape.value_dim}, q.device());
     check_state_view("dst", dst, at::kFloat, q.sizes(), q.device());
@@ -195,11 +190,7 @@ void checkpoint_dequantize_state_cuda(const at::Tensor &q, const at::Tensor &sca
             payload, scale.data_ptr<float>(), dst.data_ptr<float>(), q.stride(0), scale.stride(0), dst.stride(0),
             shape.heads, shape.key_dim, shape.value_dim, shape.value_tiles, shape.num_tiles);
     };
-    if (fp8) {
         launch(dequantize_state_kernel<__nv_fp8_e4m3>, static_cast<const __nv_fp8_e4m3 *>(q.data_ptr()));
-    } else {
-        launch(dequantize_state_kernel<int8_t>, q.data_ptr<int8_t>());
-    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -210,7 +201,6 @@ namespace {
 // FlashInfer 的一列 K 在内存连续。warp 沿 K 归约，shared memory 把量化结果转成池的 [K,V]。
 // 每 CTA 处理 32 列；各 warp 分时处理四列，所有线程再合并写出连续的 V 字节。
 // Codec 复用 decode 的修正除法与字节打包；scale 仍由公共 KV policy 决定。
-template<bool FP8>
 __global__ void fi_quantize_scatter(const float* src, uint8_t* dst, float* scales,
                                     const int64_t* rows, int64_t pool_rows, int heads, int kd, int vd,
                                     int64_t src_stride, int64_t dst_stride, int64_t scale_stride,
@@ -235,18 +225,17 @@ __global__ void fi_quantize_scatter(const float* src, uint8_t* dst, float* scale
                 if (k0 + 2 < kd) x.z = p[k0 + 2];
             }
         }
-        float a = int8_state::max_nan(fabsf(x.x), fabsf(x.y));
-        a = int8_state::max_nan(a, fabsf(x.z));
-        a = int8_state::max_nan(a, fabsf(x.w));
-        for (int delta = 16; delta; delta /= 2) a = int8_state::max_nan(a, __shfl_xor_sync(0xffffffff, a, delta));
+        float a = fp8_state::max_nan(fabsf(x.x), fabsf(x.y));
+        a = fp8_state::max_nan(a, fabsf(x.z));
+        a = fp8_state::max_nan(a, fabsf(x.w));
+        for (int delta = 16; delta; delta /= 2) a = fp8_state::max_nan(a, __shfl_xor_sync(0xffffffff, a, delta));
         const bool invalid = !isfinite(a);
-        const float s = nano_kv_cache::KVInt8Policy::scale(a, qmax, scale_min, invalid);
-        const float r = int8_state::refined_reciprocal(s);
+        const float s = nano_kv_cache::KVFp8Policy::scale(a, qmax, scale_min, invalid);
+        const float r = fp8_state::refined_reciprocal(s);
         const float4 ss = make_float4(s, s, s, s), rr = make_float4(r, r, r, r);
         const uint32_t keep = invalid ? 0u : 0xffffffffu;
         uint32_t word;
-        if constexpr (FP8) word = fp8_state::quantize_x4(x, ss, rr, keep);
-        else word = int8_state::quantize_x4(x, ss, rr, qmax, keep);
+        word = fp8_state::quantize_x4(x, ss, rr, keep);
         #pragma unroll
         for (int z = 0; z < 4; ++z) tile[k0 + z][j] = (word >> (8 * z)) & 255;
         if (lane == 0 && v < vd) scales[row * scale_stride + h * vd + v] = s;
@@ -307,7 +296,7 @@ void check_fi_io(const at::Tensor& fi, const at::Tensor& pool, const c10::option
     TORCH_CHECK(pool.dim() == 4 && pool.size(1) == fi.size(1) && pool.size(2) == fi.size(3) && pool.size(3) == fi.size(2), "pool must be (capacity,H,K,V)");
     TORCH_CHECK(pool.stride(3) == 1 && pool.stride(2) == pool.size(3) && pool.stride(1) == pool.size(2) * pool.size(3), "pool rows must be contiguous");
     TORCH_CHECK(rows.is_cuda() && rows.device() == fi.device() && rows.scalar_type() == at::kLong && rows.is_contiguous() && rows.dim() == 1 && rows.numel() == fi.size(0), "rows must be CUDA int64 (N,)");
-    TORCH_CHECK(pool.scalar_type() == at::kFloat || pool.scalar_type() == at::kChar || pool.scalar_type() == at::kFloat8_e4m3fn, "pool must be FP32/INT8/FP8");
+    TORCH_CHECK(pool.scalar_type() == at::kFloat || pool.scalar_type() == at::kFloat8_e4m3fn, "pool must be FP32/FP8");
     if (pool.scalar_type() != at::kFloat) {
         TORCH_CHECK(scales.has_value(), "8-bit state requires scales");
         const auto& s = *scales;
@@ -317,7 +306,7 @@ void check_fi_io(const at::Tensor& fi, const at::Tensor& pool, const c10::option
 } // namespace
 
 /// \brief 池行直接 gather 并反量化/转置到 FlashInfer FP32 (N,H,V,K)。
-/// \param pool CUDA (capacity,H,K,V)，FP32/INT8/FP8，行内连续；scales 为可选 FP32 (capacity,H,V)。
+/// \param pool CUDA (capacity,H,K,V)，FP32/FP8，行内连续；scales 为可选 FP32 (capacity,H,V)。
 /// \param rows 同设备 int64 (N,)，索引越界由 device assert 拒绝。
 /// \param dst 连续 FP32 (N,H,V,K)，原地写入；当前 stream，无同步、分配，可捕获 graph。
 void checkpoint_gather_flashinfer_cuda(const at::Tensor& pool, const c10::optional<at::Tensor>& scales,
@@ -333,14 +322,13 @@ void checkpoint_gather_flashinfer_cuda(const at::Tensor& pool, const c10::option
         kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(payload, nullptr, s, nullptr, dst.data_ptr<float>(), rows.data_ptr<int64_t>(), pool.size(0), h, k, v, pool.stride(0), ss, dst.stride(0));
     };
     if (pool.scalar_type() == at::kFloat) launch(pool.data_ptr<float>(), fi_transpose_pool<float, true, false>);
-    else if (pool.scalar_type() == at::kChar) launch(pool.data_ptr<int8_t>(), fi_transpose_pool<int8_t, true, false>);
     else launch(static_cast<const uint8_t*>(pool.data_ptr()), fi_transpose_pool<uint8_t, true, true>);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 /// \brief FlashInfer FP32 (N,H,V,K) 直接量化/转置 scatter 到池行，复用状态 codec。
 /// \param src 连续 FP32 CUDA (N,H,V,K)；8-bit 路径要求 K=128，其余形状显式拒绝。
-/// \param pool CUDA (capacity,H,K,V)，FP32/INT8/FP8；rows 必须唯一，未选择池行保持不变。
+/// \param pool CUDA (capacity,H,K,V)，FP32/FP8；rows 必须唯一，未选择池行保持不变。
 /// \param scales 可选 FP32 (capacity,H,V)，8-bit 必填；其余契约同 gather，当前 stream、可捕获 graph。
 void checkpoint_scatter_flashinfer_cuda(const at::Tensor& src, const at::Tensor& pool,
                                         const c10::optional<at::Tensor>& scales, const at::Tensor& rows,
@@ -359,8 +347,7 @@ void checkpoint_scatter_flashinfer_cuda(const at::Tensor& src, const at::Tensor&
         auto launch = [&](auto kernel) {
             kernel<<<grid, 256, 0, stream>>>(src.data_ptr<float>(), static_cast<uint8_t*>(pool.data_ptr()), scales->data_ptr<float>(), rows.data_ptr<int64_t>(), pool.size(0), h, k, v, src.stride(0), pool.stride(0), scales->stride(0), float(qmax), float(scale_min));
         };
-        if (pool.scalar_type() == at::kFloat8_e4m3fn) launch(fi_quantize_scatter<true>);
-        else launch(fi_quantize_scatter<false>);
+        launch(fi_quantize_scatter);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

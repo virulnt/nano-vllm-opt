@@ -8,22 +8,6 @@ from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from myvllm.layers.layernorm import RMSNorm
 from myvllm.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 from myvllm.layers.rotary_embedding import get_rope
-from myvllm.utils.context import get_context
-
-_DECODE_QKV_PREPROCESS_BACKEND = "unfused"
-
-
-def set_decode_qkv_preprocess_backend(backend: str) -> None:
-    """设置后续构造 Qwen3Attention 时捕获的 decode 前处理 backend。"""
-    if backend not in ("unfused", "cuda"):
-        raise ValueError(f"未知 decode QKV preprocess backend: {backend!r}")
-    global _DECODE_QKV_PREPROCESS_BACKEND
-    _DECODE_QKV_PREPROCESS_BACKEND = backend
-
-
-def get_decode_qkv_preprocess_backend() -> str:
-    """返回后续 Qwen3Attention 构造期使用的 backend。"""
-    return _DECODE_QKV_PREPROCESS_BACKEND
 
 
 class Qwen3Attention(nn.Module):
@@ -55,7 +39,6 @@ class Qwen3Attention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
         self.qkv_bias = qkv_bias
-        self.decode_qkv_preprocess_backend = get_decode_qkv_preprocess_backend()
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -106,19 +89,6 @@ class Qwen3Attention(nn.Module):
         return self._forward_qkv(positions, qkv)
 
     def _forward_qkv(self, positions: torch.Tensor, qkv: torch.Tensor) -> torch.Tensor:
-        context = get_context()
-        if self.decode_qkv_preprocess_backend == "cuda" and not context.is_prefill:
-            q = self.attn.preprocess_and_store(
-                qkv,
-                positions,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.q_norm.eps,
-                self.rotary_emb.cos_sin_cache,
-            )
-            o = self.attn.decode_cached(q)
-            return self.o_proj(o.flatten(1, -1))
-
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)

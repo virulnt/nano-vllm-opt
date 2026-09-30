@@ -24,7 +24,7 @@ class OperandScheme:
     """权重或激活各一份的量化语义，字段直接对应 compressed-tensors ``config_groups``。"""
 
     num_bits: int
-    dtype: str  # "int8" | "fp8_e4m3"
+    dtype: str  # "fp8_e4m3"
     strategy: str  # "channel" | "token" | "block" | "group" | ...
     symmetric: bool
     dynamic: bool
@@ -43,30 +43,25 @@ class QuantScheme:
 class ExecutionPlan(Enum):
     """QuantScheme 命中的执行方案。"""
 
-    W8A8_INT8 = "w8a8_int8"
     W8A8_FP8 = "w8a8_fp8"
 
 
 # safetensors 头部 dtype 记号，供 compressed_tensors.py 校验权重张量的物理存储。
 TENSOR_DTYPE_TAG: dict[ExecutionPlan, str] = {
-    ExecutionPlan.W8A8_INT8: "I8",
     ExecutionPlan.W8A8_FP8: "F8_E4M3",
 }
 # 运行时 ABI dtype，供 linear.py 分配参数存储；与上表一一对应。
 TORCH_WEIGHT_DTYPE: dict[ExecutionPlan, torch.dtype] = {
-    ExecutionPlan.W8A8_INT8: torch.int8,
     ExecutionPlan.W8A8_FP8: torch.float8_e4m3fn,
 }
 # format 仅用于预检前的类型判路；完整语义仍由 compressed_tensors.py 按 config_groups 校验。
 FORMAT_TO_EXECUTION_PLAN: dict[str, ExecutionPlan] = {
-    "int-quantized": ExecutionPlan.W8A8_INT8,
     "float-quantized": ExecutionPlan.W8A8_FP8,
 }
 
 # compressed-tensors 的 (num_bits, type) 组合到内部 dtype 记号的映射。只收录本项目
-# 已支持的两种；其余组合（如 fp8 num_bits!=8、int4）不在 W8A8 语义范围内，显式拒绝。
+# 已支持的 FP8；其余组合（如 fp8 num_bits!=8、int4）不在 W8A8 语义范围内，显式拒绝。
 _RAW_DTYPE_TO_INTERNAL: dict[tuple[int, str], str] = {
-    (8, "int"): "int8",
     (8, "float"): "fp8_e4m3",
 }
 
@@ -117,15 +112,10 @@ def match_execution_plan(scheme: QuantScheme) -> ExecutionPlan:
 
     匹配表：
 
-        int8/channel/静态   x  int8/token/动态   -> W8A8_INT8
         fp8_e4m3/channel/静态 x fp8_e4m3/token/动态 -> W8A8_FP8
         fp8_e4m3/block      x  fp8_e4m3/group      -> 显式拒绝（FP8_BLOCK 非本阶段目标）
     """
     weights, activations = scheme.weights, scheme.activations
-    if _matches(weights, dtype="int8", strategy="channel", dynamic=False) and _matches(
-        activations, dtype="int8", strategy="token", dynamic=True
-    ):
-        return ExecutionPlan.W8A8_INT8
     if _matches(weights, dtype="fp8_e4m3", strategy="channel", dynamic=False) and _matches(
         activations, dtype="fp8_e4m3", strategy="token", dynamic=True
     ):

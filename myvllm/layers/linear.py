@@ -2,25 +2,21 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from myvllm.layers.quant import fp8_quant_per_token, quant_per_token
+from myvllm.layers.quant import fp8_quant_per_token
 from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
 
 _ACTIVATION_QUANT_BY_PLAN = {
-    ExecutionPlan.W8A8_INT8: quant_per_token,
     ExecutionPlan.W8A8_FP8: fp8_quant_per_token,
 }
 
 _QUANT_MODE: str | None = None
 _QUANTIZED_MODULE_NAMES: frozenset[str] = frozenset()
 _W8A8_PRODUCER_FUSION = True
-_W8A8_INT8_PRODUCER_BACKEND = "triton"
-_W8A8_FP8_PRODUCER_BACKEND = "triton"
-_W8A8_INT8_GEMM_BACKEND = "triton"
-_W8A8_FP8_GEMM_BACKEND = "triton_epilogue"
+_W8A8_FP8_PRODUCER_BACKEND = "cuda"
+_W8A8_FP8_GEMM_BACKEND = "cute"
 
 _EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
-    "w8a8_int8": ExecutionPlan.W8A8_INT8,
     "w8a8_fp8": ExecutionPlan.W8A8_FP8,
 }
 
@@ -28,8 +24,8 @@ _EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
 def set_quant_mode(mode: str | None):
     """设置后续 Linear 层的量化模式；只接受 compressed-tensors W8A8 执行方案。"""
     global _QUANT_MODE
-    if mode not in (None, "w8a8_int8", "w8a8_fp8"):
-        raise ValueError(f"quant mode 必须是 None、'w8a8_int8' 或 'w8a8_fp8'，实际 {mode!r}")
+    if mode not in (None, "w8a8_fp8"):
+        raise ValueError(f"quant mode 必须是 None 或 'w8a8_fp8'，实际 {mode!r}")
     _QUANT_MODE = mode
 
 
@@ -44,7 +40,7 @@ def set_quantized_module_names(names) -> None:
     与 `_QUANT_MODE` 分工不同：`_QUANT_MODE` 只回答"已量化模块按哪套执行方案跑"，
     这个集合回答"某个具体 checkpoint 模块是否属于已量化集合"——由
     `QuantArtifactMetadata.quantized_modules`（compressed-tensors `ignore` 逐模块
-    校验的结果）决定，不能从 `_QUANT_MODE` 反推：同为 `w8a8_int8` 的不同 artifact，
+    校验的结果）决定，不能从 `_QUANT_MODE` 反推：同为 `w8a8_fp8` 的不同 artifact，
     GDN 投影是否量化可能不同（见 rules/quantization.md 的血缘分离）。
     """
     global _QUANTIZED_MODULE_NAMES
@@ -64,21 +60,10 @@ def set_w8a8_producer_fusion(enabled: bool) -> None:
     _W8A8_PRODUCER_FUSION = enabled
 
 
-def set_w8a8_int8_producer_backend(backend: str) -> None:
-    global _W8A8_INT8_PRODUCER_BACKEND
-    if backend not in ("triton", "cuda"):
-        raise ValueError("W8A8 INT8 producer backend 必须是 'triton' 或 'cuda'")
-    _W8A8_INT8_PRODUCER_BACKEND = backend
-
-
-def get_w8a8_int8_producer_backend() -> str:
-    return _W8A8_INT8_PRODUCER_BACKEND
-
-
 def set_w8a8_fp8_producer_backend(backend: str) -> None:
     global _W8A8_FP8_PRODUCER_BACKEND
-    if backend not in ("triton", "cuda"):
-        raise ValueError("W8A8 FP8 producer backend 必须是 'triton' 或 'cuda'")
+    if backend != "cuda":
+        raise ValueError("W8A8 FP8 producer backend 必须是 'cuda'")
     _W8A8_FP8_PRODUCER_BACKEND = backend
 
 
@@ -86,17 +71,10 @@ def get_w8a8_fp8_producer_backend() -> str:
     return _W8A8_FP8_PRODUCER_BACKEND
 
 
-def set_w8a8_int8_gemm_backend(backend: str) -> None:
-    global _W8A8_INT8_GEMM_BACKEND
-    if backend not in ("triton", "cuda", "cutlass"):
-        raise ValueError("W8A8 INT8 GEMM backend 必须是 'triton'、'cuda' 或 'cutlass'")
-    _W8A8_INT8_GEMM_BACKEND = backend
-
-
 def set_w8a8_fp8_gemm_backend(backend: str) -> None:
     global _W8A8_FP8_GEMM_BACKEND
-    if backend not in ("scaled_mm", "triton_epilogue", "cutlass", "cuda"):
-        raise ValueError("W8A8 FP8 GEMM backend 必须是 'scaled_mm'、'triton_epilogue'、'cutlass' 或 'cuda'")
+    if backend not in ("cute", "cuda"):
+        raise ValueError("W8A8 FP8 GEMM backend 必须是 'cute' 或 'cuda'")
     _W8A8_FP8_GEMM_BACKEND = backend
 
 
@@ -125,7 +103,6 @@ class LinearBase(nn.Module):
             self._gemm = resolve_linear_backend(
                 self.execution_plan,
                 fp8_gemm_backend=_W8A8_FP8_GEMM_BACKEND,
-                int8_gemm_backend=_W8A8_INT8_GEMM_BACKEND,
             )
 
             weight_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]

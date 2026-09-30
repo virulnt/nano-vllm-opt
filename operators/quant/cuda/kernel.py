@@ -1,6 +1,6 @@
-"""原生 CUDA producer-fused INT8/FP8 量化 backend 的加载与包装。
+"""原生 CUDA producer-fused FP8 量化 backend 的加载与包装。
 
-导入不构建 extension；CUDA 不可用时显式报错，且不回退到 Triton。
+导入不构建 extension；CUDA 不可用时显式报错，且不回退到其他实现。
 """
 
 from __future__ import annotations
@@ -12,14 +12,10 @@ import torch
 from operators.common.jit import LazyCudaExtension
 
 __all__ = [
-    "attention_gate_quantized",
     "attention_gate_quantized_fp8",
     "fp8_quant_per_token",
     "load_extension",
-    "quant_per_token",
-    "rmsnorm_quantized",
     "rmsnorm_quantized_fp8",
-    "silu_and_mul_quantized",
     "silu_and_mul_quantized_fp8",
 ]
 
@@ -32,7 +28,6 @@ _EXTENSION = LazyCudaExtension(
     owner="operators.quant.cuda",
     sources=[
         _NATIVE_DIR / "per_token_quant.cu",
-        _NATIVE_DIR / "producer_int8.cu",
         _NATIVE_DIR / "producer_fp8.cu",
     ],
     include_dirs=[_NATIVE_DIR],
@@ -49,16 +44,10 @@ def load_extension(verbose: bool = False):
     return _EXTENSION.load(verbose)
 
 
-def quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """量化已物化的 FP16/BF16 激活为 per-token 对称 INT8。"""
-    return tuple(load_extension().quant_per_token(x))
-
-
 def fp8_quant_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """量化已物化的 FP16/BF16 激活为 per-token 对称 FP8 E4M3。
 
-    非有限输入的口径与 Triton backend 一致：+-Inf 饱和到 +-448，NaN 原样透传且不
-    污染同行 scale。完整依据见 `operators/quant/triton/per_token.py`。
+    非有限输入中 +-Inf 饱和到 +-448，NaN 原样透传且不污染同行 scale。
     """
     return tuple(load_extension().fp8_quant_per_token(x))
 
@@ -82,63 +71,6 @@ def attention_gate_quantized_fp8(
     return tuple(load_extension().attention_gate_quantized_fp8(x, gate))
 
 
-def attention_gate_quantized(
-    x: torch.Tensor, gate: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """融合 Attention sigmoid gate、乘法与 token-wide 对称 INT8 量化。
-
-    Args:
-        x: ``[M,H,D]`` FP16/BF16 CUDA readout，末维连续。
-        gate: 与 x 同 shape/dtype/device，允许 Q/G split 后带 head/token stride 的 view。
-
-    Returns:
-        连续 ``[M,H,D]`` int8 payload 与 ``[M]`` FP32 scale；不修改输入。
-        sigmoid 和乘法分别舍回 model dtype，再量化，与 eager 模型一致。
-
-    Raises:
-        RuntimeError: dtype/layout/device 或 shared-memory 容量不满足 native 契约。
-    """
-    return tuple(load_extension().attention_gate_quantized(x, gate))
-
-
-def rmsnorm_quantized(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    residual: torch.Tensor | None = None,
-    *,
-    weight_offset: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """融合 RMSNorm、可选 residual add 与 per-token A8。
-
-    Args:
-        x: ``[..., K]`` FP16/BF16 CUDA tensor，最后一维连续。
-        weight: ``[K]``，与 ``x`` 同 dtype/device。
-        eps: RMSNorm 方差 epsilon。
-        residual: 与 ``x`` 同形；给出时先做 residual add 并额外返回相加结果。
-        weight_offset: 在 FP32 里加到每个 weight 上；Qwen3.5 的 1-centered RMSNorm 传 1.0。
-
-    Returns:
-        ``(q, scale)``，或给了 ``residual`` 时的 ``(q, scale, residual_out)``。
-        ``q`` int8 与 ``x`` 同形；``scale`` float32，形状为 ``x.shape[:-1]``。
-    """
-    out = load_extension().rmsnorm_quantized(x, weight, float(eps), residual, float(weight_offset))
-    return tuple(out)
-
-
-def silu_and_mul_quantized(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """融合 SiLU-and-Mul 与 per-token A8，不物化 FP 激活。
-
-    Args:
-        x: ``[..., 2K]`` FP16/BF16 CUDA tensor，最后一维连续。
-
-    Returns:
-        ``(q, scale)``：``q`` 为 ``[..., K]`` int8，``scale`` 为 ``x.shape[:-1]`` float32。
-    """
-    out = load_extension().silu_and_mul_quantized(x)
-    return tuple(out)
-
-
 def rmsnorm_quantized_fp8(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -149,9 +81,9 @@ def rmsnorm_quantized_fp8(
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """融合 RMSNorm、可选 residual add 与 per-token FP8 E4M3 A8。
 
-    与 `rmsnorm_quantized` 的唯一差异是量化网格与非有限值口径（见
-    `operators/quant/triton/per_token.py`）；`(normalized * weight)` 先舍回
-    模型 dtype 再决定 absmax 这一顺序两者相同，不可省。
+    使用 E4M3 量化网格、NaN 保留与 Inf 饱和口径；
+    `(normalized * weight)` 先舍回
+    模型 dtype 再决定 absmax 这一顺序不可省。
 
     Args:
         x: ``[..., K]`` FP16/BF16 CUDA tensor，最后一维连续。

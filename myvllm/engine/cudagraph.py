@@ -9,7 +9,6 @@ import torch
 from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView
 from myvllm.utils.context import reset_context, set_context
 
-
 HYBRID_DENSE_BUCKET_LIMIT = 32
 
 
@@ -37,6 +36,8 @@ class CUDAGraphManager:
         self.captured_refs: dict[int, dict[str, torch.Tensor]] = {}
         self.signature: tuple[str, ...] | None = None
         self._hybrid = False
+        self.attention_runtime = None
+        self.attention_plans: dict[int, object] = {}
 
     def bind_buffers(self, buffers: DecodeMetadataBuffers) -> None:
         """绑定 persistent metadata buffers。"""
@@ -54,8 +55,6 @@ class CUDAGraphManager:
             config.quantization,
             config.w8a8_producer_fusion,
             config.decode_qkv_preprocess_backend,
-            config.w8a8_int8_gemm_backend,
-            config.w8a8_int8_producer_backend,
             config.w8a8_fp8_producer_backend,
             config.w8a8_fp8_gemm_backend,
             "qwen3-decode-qkv-preprocess-v1",
@@ -137,6 +136,11 @@ class CUDAGraphManager:
             graph = torch.cuda.CUDAGraph()
             view = buffers.write_capture(bs)
             refs = self._capture_refs(view)
+            # runner 在模型含 attention 层时总会建 runtime；没有 attention 层的模型（纯 GDN 测试替身）无需规划。
+            if self.attention_runtime is not None:
+                self.attention_plans[bs] = self.attention_runtime.prepare(
+                    [1] * bs, [1] * bs, [[0] for _ in range(bs)], decode=True, graph_batch=bs,
+                )
             self._set_context_from_view(view)
 
             try:
@@ -172,13 +176,14 @@ class CUDAGraphManager:
         set_context(
             False,
             cu_seqlens_q=view.cu_seqlens_q,
-            # Graph 拓扑固定，split-K 按模型最大长度 capture。
+            # capture 时没有请求，按模型上限给出；attention 只读 FlashInfer 规划，不读这个 host 值。
             max_seqlen_k=self.config.max_model_len,
             slot_mapping=view.slot_mapping,
             context_lens=view.context_lens,
             block_tables=view.block_tables,
             query_lengths=(1,) * view.padded_batch,
             state_slots=view.state_slots,
+            attention_plan=self.attention_plans.get(view.padded_batch),
         )
 
     def _capture_refs(
@@ -245,5 +250,6 @@ class CUDAGraphManager:
         self.graph_pool = None
         self.outputs.clear()
         self.captured_refs.clear()
+        self.attention_plans.clear()
         self.signature = None
         self._hybrid = False

@@ -34,9 +34,8 @@ class Config:
     # Operator backend。
     operator_backend: str = "cutlass"
     attention_backend: str | None = None
-    # 仅选择量化 KV 的 prefill 消费端，不改变写入、decode 或布局。
-    # native 沿用 attention 后端；flash_attn 直读新鲜 K/V，缓存页先反量化并按 256 token 对齐。
-    # auto 在量化 KV + cuda、页可对齐且已安装 flash-attn 时选它，否则选 native。
+    # 仅选择量化 KV 的 prefill 消费端，不改变写入、decode 或布局。只剩 FlashInfer（新鲜 prefill 读原精度
+    # K/V，分页 prefill 直读 FP8 payload 与 per-(token, head) scale）；auto 解析为 flashinfer。
     quantized_prefill_backend: str = "auto"
     decode_qkv_preprocess_backend: str = "auto"
 
@@ -72,11 +71,11 @@ class Config:
     hybrid_state_materialization: str | None = None
     # GPU / CPU 检查点共用格式，卷积状态不变；8-bit 递归状态按（层，头，v）存 FP32 scale。
     # in_kernel 与步末保存同格式；8-bit 活动态与检查点必须同格式，FP32 转 8-bit 会引入量化误差。
-    # None：Qwen3.5 + 前缀缓存选 fp8（跟随显式 int8 活动态），否则选 fp32。
+    # None：Qwen3.5 + 前缀缓存选 fp8，否则选 fp32。
     hybrid_state_checkpoint_dtype: str | None = None
-    # 递归状态支持 fp32 / fp8 / int8，卷积状态不变；8-bit 仅支持 Qwen3.5。
+    # 递归状态支持 fp32 / fp8，卷积状态不变；fp8 仅支持 Qwen3.5。
     # decode 每步反量化、更新、按（层，头，v）沿 K 取 absmax 重量化；同格式快照逐字段拷贝。
-    # None：Qwen3.5 选 fp8（跟随显式 int8 检查点），否则选 fp32。
+    # None：Qwen3.5 选 fp8，否则选 fp32。
     hybrid_state_active_dtype: str | None = None
 
     # Preemption recovery / hybrid swap。
@@ -98,9 +97,9 @@ class Config:
     quantization: str | None = None
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(init=False, default=None, repr=False)
     w8a8_producer_fusion: bool = True
-    w8a8_int8_producer_backend: str | None = None
     w8a8_fp8_producer_backend: str | None = None
-    w8a8_int8_gemm_backend: str | None = None
+    # 'cute'（CuTe DSL，默认；按模型投影形状在 graph capture 前预编译）或 'cuda'（原生 CUDA）。
+    # 旧取值 'cutlass'（CUTLASS 2.x extension）已删除，preflight 显式拒绝。None 由 operator_backend 解析。
     w8a8_fp8_gemm_backend: str | None = None
 
     # 投机解码。当前只支持 Qwen3.5 自带的 MTP 层做 draft：``mtp_model`` 指向

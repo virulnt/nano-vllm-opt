@@ -736,7 +736,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", default=None, help="checkpoint 或 compressed-tensors 产物路径")
     parser.add_argument("--quantization", default="none", choices=_QUANT_CHOICES)
     parser.add_argument("--kvcache-dtype", default="fp16", choices=_KV_DTYPE_CHOICES)
-    parser.add_argument("--attention-backend", default="triton", choices=_ATTENTION_CHOICES)
+    parser.add_argument("--attention-backend", default="flashinfer", choices=_ATTENTION_CHOICES)
     parser.add_argument("--operator-backend", default="cutlass", choices=_OPERATOR_CHOICES)
     parser.add_argument(
         "--stage",
@@ -803,11 +803,11 @@ def _parser() -> argparse.ArgumentParser:
         help="1/0；只对 W8A8 路径有效，缺省不传（保持 Config 默认）",
     )
     parser.add_argument(
-        "--w8a8-fp8-producer-backend", default=None, choices=("triton", "cuda"),
+        "--w8a8-fp8-producer-backend", default=None, choices=("cuda",),
     )
     parser.add_argument(
         "--w8a8-fp8-gemm-backend", default=None,
-        choices=("scaled_mm", "triton_epilogue", "cutlass", "cuda"),
+        choices=("cute", "cuda"),
     )
     parser.add_argument("--hybrid-swap-max-checkpoints", type=int, default=1)
     parser.add_argument(
@@ -1012,7 +1012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for seed in seeds
             ]
         )
-        artifact_path = args.model if len(stages) == 1 and args.quantization == "w8a8" else None
+        artifact_path = args.model if len(stages) == 1 and args.quantization == "w8a8_fp8" else None
         result, manifest = write_result_document(
             args.json,
             payload,

@@ -8,10 +8,6 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch==2.10.0",
     "transformers==5.10.1",
-    # 用于原精度 KV 的 flash_attn 后端，以及量化 KV + CUDA 在 auto 条件满足时的 prefill 消费端。
-    # 后一种路径的 KV 写入与 decode 仍用 CUDA；本依赖也用于 benchmark/测试对照。
-    # 官方暂未提供 Torch 2.10 + CUDA 12 的 x86_64 wheel；该社区 wheel 的构建环境与项目一致。
-    "flash-attn @ https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
     # Qwen3.5 Gated DeltaNet 预填充分块递归（含检查点导出）；解码走自研 CUDA。缺包时 preflight 显式报错，
     # 不走 Torch fallback。0.7.3 的 SM8x / SM120 非 CP 路径与已验证的 commit 7a13d7ba 逐字节相同。
     "flashinfer-python==0.7.3",

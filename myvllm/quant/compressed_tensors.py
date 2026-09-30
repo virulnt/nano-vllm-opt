@@ -43,7 +43,7 @@ class QuantArtifactMetadata:
     quantized_modules: tuple[str, ...]
     tensor_names: tuple[str, ...]
     tensor_files: tuple[str, ...]
-    # QuantScheme 匹配结果（"w8a8_int8" | "w8a8_fp8"）；下游 Config/linear.py 据此选路，
+    # QuantScheme 匹配结果（"w8a8_fp8"）；下游 Config/linear.py 据此选路，
     # 不重新解析 config_groups。
     execution_plan: str
 
@@ -94,7 +94,7 @@ def _validate_quantization_config(
 ) -> tuple[tuple[str, ...], tuple[str, ...], ExecutionPlan]:
     """两层校验：`format` 只判存储契约，量化语义交给 QuantScheme 匹配器。
 
-    `format` 描述产物怎么编码（`int-quantized` / `float-quantized`），不能反推量化
+    `format` 描述产物怎么编码（`float-quantized`），不能反推量化
     语义；`config_groups` 才是语义事实源。两者独立校验、再要求彼此一致，避免"以
     format 猜方案"这种不可靠的映射。
     """
@@ -281,7 +281,7 @@ def _read_tensor_headers(files: tuple[Path, ...]) -> dict[str, _TensorHeader]:
     for file in files:
         try:
             with safe_open(file, framework="pt", device="cpu") as handle:
-                for name in handle.keys():
+                for name in handle.keys():  # noqa: SIM118 — safe_open 不是可迭代 Mapping，只提供 keys()。
                     if name in headers:
                         raise QuantArtifactError(f"张量 {name} 在 {headers[name].file} 与 {file.name} 重复映射")
                     tensor = handle.get_slice(name)
@@ -304,8 +304,8 @@ def _validate_tensor_headers(
 ) -> None:
     """按 `weight_dtype_tag`（QuantScheme 匹配出的执行方案对应的物理 dtype）校验张量头。
 
-    INT8/FP8 共用同一套结构性规则（缺失/多余/形状/scale 浮点性），只有权重张量的
-    期望 dtype 记号随方案变化——这就是"两层校验"在张量层的体现。
+    先核对张量集合、形状与 scale 浮点性，再检查权重的 FP8 物理 dtype；
+    存储格式与 config_groups 的语义必须同时满足。
     """
     expected_quant_tensors = {name for prefix in expected for name in (prefix + ".weight", prefix + ".weight_scale")}
     missing = sorted(expected_quant_tensors - headers.keys())

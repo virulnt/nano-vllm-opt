@@ -1,6 +1,6 @@
 #pragma once
 
-// producer-fused INT8/FP8 量化与 standalone per-token quant 共用的对齐 helper，并引入公共
+// producer-fused FP8 量化与 standalone per-token quant 共用的对齐 helper，并引入公共
 // block 归约。调用方须满足 block 全员到达归约及向量化对齐契约。
 
 #include "../../common/cuda/activation_quant_policy.cuh"

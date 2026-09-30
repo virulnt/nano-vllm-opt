@@ -5,7 +5,7 @@
 ## 功能
 
 - FP8 W8A8 权重（compressed-tensors 格式）与 FP8 KV Cache（每 token、每 KV head 一个 scale）
-- GDN 解码 CUDA kernel：直接在状态池上原地更新递归状态，融合门控 RMSNorm；活动递归状态默认以 FP8（E4M3）存储（每列一个缩放因子，可显式改为 INT8），每步反量化、更新后重新量化
+- GDN 解码 CUDA kernel：直接在状态池上原地更新递归状态，融合门控 RMSNorm；活动递归状态以 FP8（E4M3）存储（每列一个缩放因子），每步反量化、更新后重新量化
 - 激活量化融合：RMSNorm、SiLU 门控直接输出 FP8 激活，线性层前不再单独量化
 - 混合前缀缓存：KV 前缀块加对应位置的 GDN 状态快照，快照分 GPU / CPU 两级，递归状态默认以 FP8 存储，与活动状态同格式
 - 抢占换出：KV 与 GDN 状态在同一 token 位置异步换出到 CPU，换回后继续解码，不重新预填充；按解码的块需求提前换出，减少反复抢占
@@ -75,7 +75,7 @@ C=16 下降 33.7%，主要来自 CUDA kernel（单开 −26.4%）：FLA 路径�
 
 ## 快速开始
 
-在仓库根目录执行（首次 clone 需带 CUTLASS submodule：`git clone --recurse-submodules https://github.com/virulnt/nano-vllm-opt.git`）。需要 Linux x86_64、Python 3.12、CUDA 12.8 与 RTX 5090；先自行准备 Qwen3.5-9B BF16 模型及其 **compressed-tensors FP8 W8A8 产物**，模型权重不入库。设置两个路径后：
+在仓库根目录执行（`git clone https://github.com/virulnt/nano-vllm-opt.git`）。需要 Linux x86_64、Python 3.12、CUDA 12.8 与 RTX 5090；先自行准备 Qwen3.5-9B BF16 模型及其 **compressed-tensors FP8 W8A8 产物**，模型权重不入库。设置两个路径后：
 
 ```bash
 uv sync --extra dev
@@ -94,15 +94,12 @@ uv run python main.py --model "$BF16_MODEL" --no-fp8-kv
 
 ### 离线量化
 
-Qwen3.5 主线采用 **FP8 W8A8**：权重使用 per-channel RTN，激活使用动态 per-token 量化，不做平滑、无需校准数据；另保留 INT8 GPTQ 入口。量化方法与接口位于 `myvllm/quant/`，由 `scripts/*.sh` 调用 llm-compressor 导出 compressed-tensors 产物，`lm_head` 保持原精度。
+Qwen3.5 主线采用 **FP8 W8A8**：权重使用 per-channel RTN，激活使用动态 per-token 量化，不做平滑、无需校准数据。量化方法与接口位于 `myvllm/quant/`，由 `scripts/*.sh` 调用 llm-compressor 导出 compressed-tensors 产物，`lm_head` 保持原精度。
 
-在安装 `llmcompressor` 的量化环境中运行（INT8 GPTQ 另需 `datasets`），输出目录须不存在或为空：
+在安装 `llmcompressor` 的量化环境中运行，输出目录须不存在或为空：
 
 ```bash
-# FP8 主线
 bash scripts/quantize_fp8.sh --model "$BF16_MODEL" --output "$FP8_MODEL"
-# INT8 GPTQ
-bash scripts/quantize_int8.sh --model "$BF16_MODEL" --output "$HOME/huggingface/Qwen3.5-9B-GPTQ-INT8"
 ```
 
 ## 性能配置与复现
@@ -124,7 +121,7 @@ uv run python -m benchmark.experiments render --batch data/readme-9b-run
 | --- | --- |
 | `operators/recurrent/gdn/` | GDN 解码 kernel、卷积状态更新、快照量化 |
 | `operators/gemm/fp8/`、`operators/quant/` | FP8 GEMM 与激活量化 |
-| `operators/attention/`、`operators/kv/` | FP8 paged attention 与 KV 写入 |
+| `operators/kv/`、`myvllm/engine/kv/flashinfer.py` | FP8 KV 写入；attention 经 FlashInfer 规划与执行 |
 | `myvllm/engine/kv/` | KV 块管理、前缀缓存 |
 | `myvllm/engine/hybrid/` | GDN 状态快照、CPU 层、换出 / 换回 |
 | `myvllm/engine/scheduler.py` | 调度、抢占与提前换出 |

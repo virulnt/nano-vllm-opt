@@ -1,6 +1,6 @@
 """KV 驱逐评分的 CUDA 入口。
 
-原精度 K/V 使用独立评分 kernel；INT8/FP8/fused QK 复用对应 store 的评分分支。
+原精度 K/V 使用独立评分 kernel；FP8 复用对应 store 的评分分支。
 本模块校验并传入分数页；CUDA 或构建不可用时直接报错。
 """
 
@@ -15,11 +15,9 @@ from operators.kv.contracts import KV_SCALE_MIN, KVQuantMode, quant_bounds
 from operators.kv_scoring.contracts import SCORE_EPS, validate_score_sum
 
 __all__ = [
-    "fused_qk_norm_rope_quant_store_with_score",
     "load_extension",
-    "store_fp16_score",
     "store_fp8_with_score",
-    "store_int8_with_score",
+    "store_fp16_score",
 ]
 
 _NATIVE_DIR = Path(__file__).resolve().parent
@@ -72,33 +70,6 @@ def store_fp16_score(
     load_extension().store_fp16_score(key, value, slot_mapping, score_sum, SCORE_EPS, layer_id == 0)
 
 
-def store_int8_with_score(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    k_scales: torch.Tensor,
-    v_scales: torch.Tensor,
-    score_sum: torch.Tensor,
-    *,
-    layer_id: int,
-) -> None:
-    """``operators.kv.cuda.store_int8`` 的带分数页变体：同一个 kernel，打开融合的分数归约分支。"""
-    from operators.kv.cuda import load_extension as load_kv_extension
-
-    if k_cache.dtype != torch.int8 or v_cache.dtype != torch.int8:
-        raise TypeError("INT8 CUDA backend 只接受 signed torch.int8 payload")
-    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
-        raise TypeError("INT8 CUDA backend 要求 float32 缩放页")
-    validate_score_sum(score_sum, k_cache=k_cache, device=key.device, layer_id=layer_id)
-    qmin, qmax = quant_bounds(KVQuantMode.INT8_PER_TOKEN_HEAD)
-    load_kv_extension().store_int8(
-        key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, score_sum, qmin, qmax, SCORE_EPS,
-        KV_SCALE_MIN, layer_id == 0,
-    )
-
-
 def store_fp8_with_score(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -123,39 +94,4 @@ def store_fp8_with_score(
     load_kv_extension().store_fp8(
         key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, score_sum, qmin, qmax, SCORE_EPS,
         KV_SCALE_MIN, layer_id == 0,
-    )
-
-
-def fused_qk_norm_rope_quant_store_with_score(
-    qkv: torch.Tensor,
-    positions: torch.Tensor,
-    q_norm_weight: torch.Tensor,
-    k_norm_weight: torch.Tensor,
-    eps: float,
-    cos_sin_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    k_scales: torch.Tensor,
-    v_scales: torch.Tensor,
-    score_sum: torch.Tensor,
-    *,
-    layer_id: int,
-) -> torch.Tensor:
-    """``operators.attention.cuda.fused_qk_norm_rope_quant_store`` 的带分数页变体：同一个 kernel。"""
-    from operators.attention.cuda.qk_norm_rope_store import load_extension as load_qk_extension
-
-    if k_cache.dtype == torch.int8 and v_cache.dtype == torch.int8:
-        mode = KVQuantMode.INT8_PER_TOKEN_HEAD
-    elif k_cache.dtype == torch.float8_e4m3fn and v_cache.dtype == torch.float8_e4m3fn:
-        mode = KVQuantMode.FP8_PER_TOKEN_HEAD
-    else:
-        raise TypeError("fused QK preprocess 只接受同 dtype INT8/E4M3FN payload")
-    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
-        raise TypeError("fused QK preprocess 要求 float32 缩放页")
-    validate_score_sum(score_sum, k_cache=k_cache, device=qkv.device, layer_id=layer_id)
-    qmin, qmax = quant_bounds(mode)
-    return load_qk_extension().fused_qk_norm_rope_quant_store(
-        qkv, positions, q_norm_weight, k_norm_weight, float(eps), cos_sin_cache, slot_mapping,
-        k_cache, v_cache, k_scales, v_scales, score_sum, qmin, qmax, KV_SCALE_MIN, SCORE_EPS, layer_id == 0,
     )

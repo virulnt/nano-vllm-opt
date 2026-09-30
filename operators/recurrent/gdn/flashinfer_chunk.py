@@ -71,6 +71,7 @@ def chunk_gated_delta_rule_flashinfer(
     state_pool: torch.Tensor | None = None,
     state_pool_scales: torch.Tensor | None = None,
     state_pool_rows: torch.Tensor | None = None,
+    use_cp: bool | str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """运行 packed 预填充并把所选块起点状态写入检查点池。
 
@@ -80,7 +81,7 @@ def chunk_gated_delta_rule_flashinfer(
         initial_state: FP32 ``(N, HV, K, V)``，None 表示零初态。
         cu_seqlens: CUDA int32/int64 ``(N + 1,)`` packed 序列偏移。
         export_slot: int32 ``(sum(ceil(length / 64)),)``，全局块号到池行，-1 跳过。
-        export_states: 连续 ``(R, HV, K, V)`` FP32/int8/float8_e4m3fn 池；只写选中行。
+        export_states: 连续 ``(R, HV, K, V)`` FP32/float8_e4m3fn 池；只写选中行。
         export_scales: 8-bit 池必需的连续 FP32 ``(R, HV, V)`` 列缩放因子。
         use_qk_l2norm_in_kernel: FP32 L2 归一化、eps=1e-6 后舍入到输入 dtype（FlashInfer normalize_qk）。
         query_lengths: 必填的 host 序列长度，避免读取 device cu_seqlens 引入同步。
@@ -92,6 +93,10 @@ def chunk_gated_delta_rule_flashinfer(
         beta_is_logit: beta 是否为原始 logits；保持输入 dtype 决定的 sigmoid 舍入。
         state_pool, state_pool_scales, state_pool_rows: 可选活动池与唯一行索引，直接 gather 到
             FlashInfer 布局并把末态 scatter 回原池；此时 initial_state 必须为 None，返回末态为转置视图。
+        use_cp: 无导出时交给 FlashInfer 的 chunk 并行（CP）选择；``"auto"`` 用 FlashInfer 按
+            （序列数 × value head）与 SM 数的启发式（SM120 只在 B=1 这类并行度不足时开 CP；SM8x 只在
+            cc 8.0 开），``False`` 强制非 CP。有导出时 FlashInfer 的索引检查点只支持非 CP，
+            此参数不生效；传 ``True`` 且有导出时报错。
 
     Returns:
         输出 ``(1, T, HV, V)`` BF16 与末态 ``(N, HV, K, V)`` FP32。
@@ -119,9 +124,13 @@ def chunk_gated_delta_rule_flashinfer(
         raise ValueError("FlashInfer prefill 需要 host query_lengths，不能隐式读取 device cu_seqlens")
     if len(query_lengths) != n or sum(query_lengths) != q.shape[1]:
         raise ValueError("query_lengths 必须与 packed 输入一致")
-    quantized = export_states is not None and export_states.dtype in (torch.int8, torch.float8_e4m3fn)
+    quantized = export_states is not None and export_states.dtype == torch.float8_e4m3fn
     if export_scales is not None and not quantized:
         raise ValueError("export_scales 只用于 8-bit 导出")
+    if use_cp not in ("auto", True, False):
+        raise ValueError(f"use_cp 必须是 'auto'、True 或 False，实际 {use_cp!r}")
+    if use_cp is True and export_slot is not None:
+        raise ValueError("FlashInfer 索引检查点导出只支持非 CP 路径，不能强制 use_cp=True")
     fi_state = None
     if state_pool is not None:
         if initial_state is not None or state_pool_rows is None:
@@ -143,10 +152,10 @@ def chunk_gated_delta_rule_flashinfer(
         if export_slot.shape != (offsets[-1],) or export_slot.dtype != torch.int32:
             raise ValueError("export_slot 必须为全局块数长度的 int32 向量")
         if (
-            export_states.dtype not in (torch.float32, torch.int8, torch.float8_e4m3fn)
+            export_states.dtype not in (torch.float32, torch.float8_e4m3fn)
             or not export_states.is_contiguous()
         ):
-            raise ValueError("导出池必须为连续 FP32/int8/float8_e4m3fn")
+            raise ValueError("导出池必须为连续 FP32/float8_e4m3fn")
         if export_states.shape[1:] != (heads, dk, dv):
             raise ValueError("导出池必须为 (R, HV, K, V)")
         if quantized and (
@@ -219,7 +228,7 @@ def chunk_gated_delta_rule_flashinfer(
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         gate_domain="log",
-        use_cp=False,
+        use_cp=False if checkpoints is not None else use_cp,
         backend="flashinfer",
         cu_seqlens_cpu=host_cu,
         **kwargs,

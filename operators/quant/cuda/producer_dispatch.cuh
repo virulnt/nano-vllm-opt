@@ -1,7 +1,7 @@
 #pragma once
 
 // 融合激活量化的 host 分派：校验 -> 分配输出 -> 检查对齐/smem -> 当前 stream 发射。
-// INT8/FP8 共用此流程，QuantPolicy 决定量化格式；线程映射见 producer_kernels.cuh。
+// 各 producer 共用此流程，QuantPolicy 固定 FP8 量化口径；线程映射见 producer_kernels.cuh。
 
 #include "producer_kernels.cuh"
 

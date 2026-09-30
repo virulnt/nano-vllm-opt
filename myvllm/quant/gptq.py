@@ -1,11 +1,10 @@
-"""离线 GPTQ：用 llm-compressor 生成引擎可加载的 W8A8 INT8 / FP8 compressed-tensors 产物。
+"""离线 GPTQ：用 llm-compressor 生成引擎可加载的 W8A8 FP8 compressed-tensors 产物。
 
 Hessian 求解复用 llm-compressor，架构与血缘工具共用 common.py；不导出 INT4。
 可选依赖 llmcompressor / datasets 在执行时导入。
 
 用法（在另装 llm-compressor 的量化环境中）：
 
-    python -m myvllm.quant.gptq --scheme w8a8_int8 --output ~/huggingface/Qwen3.5-4B-GPTQ-INT8
     python -m myvllm.quant.gptq --scheme w8a8_fp8 --output ~/huggingface/Qwen3.5-4B-GPTQ-FP8
 """
 
@@ -69,7 +68,7 @@ def quantize_gptq(
     output_dir: str | Path,
     max_seq_length: int,
     *,
-    scheme: str = "w8a8_int8",
+    scheme: str = "w8a8_fp8",
     ignore: list[str] | tuple[str, ...] = ("lm_head",),
     smoothing_strength: float | None = None,
     batch_size: int | None = None,
@@ -218,7 +217,7 @@ def run_gptq(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="GPTQ 生成引擎可加载的 W8A8 INT8 / FP8 compressed-tensors 产物")
+    parser = argparse.ArgumentParser(description="GPTQ 生成引擎可加载的 W8A8 FP8 compressed-tensors 产物")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help=f"源模型目录，默认 {DEFAULT_MODEL}")
     parser.add_argument("--output", type=Path, required=True, help="输出目录，必须不存在或为空")
     parser.add_argument("--scheme", required=True, choices=tuple(SCHEMES))

@@ -24,8 +24,7 @@ from myvllm.engine.hybrid.swap import (
     kv_block_transfer_bytes,
     planned_swap_geometry,
 )
-from myvllm.engine.kv.backend import flash_prefill_workspace_tokens
-from myvllm.engine.kv.layout import _kv_dims, bind_kv_cache_to_modules, build_kv_cache, kv_block_bytes
+from myvllm.engine.kv.layout import bind_kv_cache_to_modules, build_kv_cache, kv_block_bytes
 
 
 @dataclass(frozen=True)
@@ -50,7 +49,6 @@ class RuntimeMemoryPlan:
     max_blocks_per_checkpoint: int
     num_kv_blocks: int
     kv_budget_bytes: int
-    prefill_workspace_reserve: int = 0
 
 
 @dataclass(frozen=True)
@@ -130,19 +128,11 @@ def plan_runtime_memory(
             + hybrid_state_bytes(hf_config, 1, config.hybrid_state_active_dtype)
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
-    # 量化 KV 走 flash-attn 分页 prefill 时，每次调用把本段 8-bit 页反量化成模型 dtype 的 K/V 临时页。
-    # runner 按 flash_prefill_workspace_tokens 切段，所以峰值有界；预热只跑单行新鲜 prefill，采不到它，
-    # 不预留的话 KV 池吃满预算后，重算长上下文的分块 prefill 会在运行中 OOM。materialize 只输出
-    # fp16 / bf16，按 2 字节计。
-    workspace_reserve = 0
-    if config.quantized_prefill_backend == "flash_attn":
-        _, kv_heads, head_dim = _kv_dims(hf_config)
-        workspace_reserve = flash_prefill_workspace_tokens(config.max_model_len) * kv_heads * head_dim * 2 * 2
     profile = after_gdn or before_gdn
     budget = int(
         profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - profile.peak + profile.current
     )
-    auto_num_blocks = (budget - swap_reserve - workspace_reserve) // block_bytes
+    auto_num_blocks = (budget - swap_reserve) // block_bytes
     if config.num_kvcache_blocks == -1:
         num_blocks = auto_num_blocks
     elif config.num_kvcache_blocks <= 0:
@@ -169,7 +159,6 @@ def plan_runtime_memory(
         max_blocks,
         num_blocks,
         budget,
-        workspace_reserve,
     )
 
 

@@ -1,7 +1,7 @@
 // 原精度 FP16/BF16 K/V 的 PagedEviction 驱逐分数归约：‖V‖₂/(‖K‖₂+ε)，按 (token, kv_head) 写入 FP32 分数页。
 // 每 CTA 归约一个 (token, kv_head)，与 kv/cuda 的 payload scatter 共用 slot/head 索引，但读的是写入前的 K/V，
 // 因此与 scatter 的先后顺序无关；layer 0 覆盖、后续层饱和累加，slot=-1 不写。
-// 量化路径（INT8/FP8/fused QK）的分数在各自 store kernel 内融合归约，不经过本文件。
+// 量化路径（FP8/fused QK）的分数在各自 store kernel 内融合归约，不经过本文件。
 
 // block_reduce / score_ratio / atomic_add_score 与 kv/cuda 的量化 store kernel 共用同一实现（include path 指向 operators/kv/cuda）。
 #include "kv_quant_policy.cuh"

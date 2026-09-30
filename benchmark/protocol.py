@@ -164,10 +164,10 @@ def _torch_environment() -> dict[str, str]:
             "cuda_version": "",
         }
     try:
-        import triton
+        from importlib.metadata import PackageNotFoundError, version
 
-        triton_version = getattr(triton, "__version__", "")
-    except ImportError:
+        triton_version = version("triton")
+    except PackageNotFoundError:
         triton_version = ""
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
     driver = _run_capture(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]) if gpu_name else ""
@@ -380,8 +380,8 @@ def artifact_lineage(model_path: Path | str) -> dict[str, str | None]:
 
     一次 benchmark 同时跑多份权重时 `write_result_document(artifact_path=...)` 只能
     记一份产物身份，此时把本函数的结果写进 `config`，让每一行都说得清自己是哪条
-    血缘——INT8（`int-quantized`）与 FP8（`float-quantized`）是两份不同产物，混读
-    会让「FP8 相对 INT8 差多少」这类结论失去意义。
+    血缘。不同来源的 FP8 产物不能仅凭相同执行格式视为同一份权重，否则无法追溯
+    数值或性能差异来自量化产物还是引擎执行路径。
 
     Returns:
         `quant_method` / `format` / `version` 三项；原精度权重没有

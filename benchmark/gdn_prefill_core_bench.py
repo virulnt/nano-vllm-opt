@@ -26,7 +26,6 @@ def execution_source_hashes():
         "operators/recurrent/gdn/cuda/__init__.py",
         "operators/recurrent/gdn/cuda/causal_conv_prefill.cu",
         "operators/recurrent/gdn/cuda/fp8_state_codec.cuh",
-        "operators/recurrent/gdn/cuda/int8_state_codec.cuh",
         "operators/kv/cuda/kv_quant_policy.cuh",
         "myvllm/models/qwen3_5.py", "myvllm/config.py", "myvllm/preflight.py",
         "myvllm/engine/model_runner.py", "myvllm/engine/runtime_backends.py",
@@ -79,7 +78,7 @@ def main():
     parser.add_argument("--heads", type=int, default=32)
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=30)
-    parser.add_argument("--state-dtype", choices=("int8", "fp8"), default="fp8")
+    parser.add_argument("--state-dtype", choices=("fp8",), default="fp8")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--ncu-range", action="store_true")
     parser.add_argument("--unaligned", action="store_true", help="各序列长度减去 3*n+7，覆盖不齐长度")
@@ -92,6 +91,8 @@ def main():
     parser.add_argument("--export-mode", choices=("dense", "sparse", "production"), default="dense")
     parser.add_argument("--scope", choices=("all", "kernel", "full_chain"), default="all")
     parser.add_argument("--export-only", action="store_true")
+    parser.add_argument("--use-cp", choices=("auto", "off"), default="auto",
+                        help="无导出调用的 FlashInfer CP 选择；有导出时 FlashInfer 只支持非 CP")
     args = parser.parse_args()
     source = execution_source_hashes()
     if args.length < 65:
@@ -116,7 +117,7 @@ def main():
     state = torch.randn(args.batch, h, d, d, device="cuda") * 0.1
     cu_host = list(accumulate(lengths, initial=0))
     cu = torch.tensor(cu_host, dtype=torch.int64, device="cuda")
-    payload_dtype = torch.int8 if args.state_dtype == "int8" else torch.float8_e4m3fn
+    payload_dtype = torch.float8_e4m3fn
     active = torch.empty_like(state, dtype=payload_dtype)
     active_scale = torch.empty(args.batch, h, d, device="cuda")
     checkpoint_quantize_state(state, active, active_scale)
@@ -193,7 +194,7 @@ def main():
             cu_seqlens=cu,
             cu_seqlens_cpu=cu_host,
             gate_domain="log",
-            use_cp=False,
+            use_cp=False if export or args.use_cp == "off" else "auto",
             backend="flashinfer",
             use_qk_l2norm_in_kernel=True,
             **gate_kwargs,
@@ -226,12 +227,13 @@ def main():
             state_pool=active,
             state_pool_scales=active_scale,
             state_pool_rows=active_rows,
+            use_cp=False if args.use_cp == "off" else "auto",
         )
         return result
 
     flush = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
     print(f"GPU={torch.cuda.get_device_name()} B={args.batch} L={args.length} HV={h} D={d} state={args.state_dtype}")
-    print(f"export_mode={args.export_mode} exported_rows={len(pairs)} external_gates={args.external_gates}")
+    print(f"export_mode={args.export_mode} exported_rows={len(pairs)} external_gates={args.external_gates} use_cp={args.use_cp}")
     print(
         f"native_gva={args.native_gva} prebuilt_metadata={args.prebuilt_metadata} reuse_buffers={args.reuse_buffers} raw_gates={args.raw_gates}"
     )

@@ -1,6 +1,6 @@
 """离线 W8A8 公共入口；shell 只转发参数，算法与产物协议留在 Python 包内。
 
-默认 FP8 → RTN（无校准）、INT8 → GPTQ（需校准）；两者均不平滑、动态 per-token 激活。
+默认 FP8 → RTN（无校准）；可显式选 GPTQ，激活使用动态 per-token scale。
 已有 GPTQ / SmoothQuant 实验仍可直接调用 `gptq` 模块，不改变引擎加载协议。
 """
 
@@ -10,7 +10,7 @@ from pathlib import Path
 from myvllm.quant.common import DEFAULT_MODEL, SCHEMES
 from myvllm.quant.gptq import CALIB_SAMPLES, CALIB_SEQLEN
 
-_DEFAULT_METHODS = {"w8a8_fp8": "rtn", "w8a8_int8": "gptq"}
+_DEFAULT_METHODS = {"w8a8_fp8": "rtn"}
 _METHODS = ("rtn", "gptq")
 
 
@@ -29,7 +29,7 @@ def quantize(
     Args:
         source: 原精度 checkpoint 目录。
         output: 不存在或为空的输出目录，拒绝覆盖已有产物。
-        scheme: `w8a8_fp8` 或 `w8a8_int8`，与引擎 Config 一致。
+        scheme: `w8a8_fp8`，与引擎 Config 一致。
         method: None 按 scheme 选择默认算法，也可显式选择 RTN 或 GPTQ，不自动 fallback。
         num_samples: GPTQ 校准片段数，默认 512；RTN 不接受此参数。
         seq_len: GPTQ 每条片段长度，默认 1024；RTN 不接受此参数。
@@ -61,11 +61,11 @@ def quantize(
 
 def main(argv: list[str] | None = None) -> int:
     """解析统一量化 CLI；--help 无需可选量化工具链 llmcompressor / datasets。"""
-    parser = argparse.ArgumentParser(description="离线 W8A8：FP8 默认 RTN，INT8 默认 GPTQ，激活动态 per-token")
+    parser = argparse.ArgumentParser(description="离线 W8A8：FP8 默认 RTN，可显式选择 GPTQ，激活动态 per-token")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help=f"源模型目录，默认 {DEFAULT_MODEL}")
     parser.add_argument("--output", type=Path, required=True, help="输出目录，必须不存在或为空")
     parser.add_argument("--scheme", required=True, choices=tuple(SCHEMES))
-    parser.add_argument("--method", choices=_METHODS, help="默认 FP8 用 rtn，INT8 用 gptq")
+    parser.add_argument("--method", choices=_METHODS, help="默认用 rtn，也可显式选择 gptq")
     parser.add_argument("--calib-samples", type=int, help=f"仅 GPTQ，默认 {CALIB_SAMPLES}")
     parser.add_argument("--calib-seqlen", type=int, help=f"仅 GPTQ，默认 {CALIB_SEQLEN}")
     parser.add_argument("--seed", type=int, help="仅 GPTQ，默认 0")

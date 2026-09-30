@@ -1,6 +1,6 @@
 #pragma once
 
-// 激活 INT8/FP8 的 scale 与量化规则；归约见 block_reduce.cuh。
+// 激活 FP8 的 scale 与量化规则；归约见 block_reduce.cuh。
 // 不用于 KV：KV 的舍入、最小 scale 和非有限值处理规则不同。
 
 #include <cuda_fp8.h>
@@ -15,18 +15,6 @@ namespace nano_activation_quant {
 // 进入后续 clamp，同时保持小值的正确舍入比例。
 __device__ __forceinline__ float quant_ratio(float value, float scale, float inv_scale) {
     return isfinite(inv_scale) ? value * inv_scale : __fdiv_rn(value, scale);
-}
-
-constexpr float kSymmetricInt8Max = 127.0f;
-
-// 全零 activation 行使用 unit scale，避免低精度 epsilon 下溢后产生 Inf。
-__device__ __forceinline__ float symmetric_scale(float absmax) {
-    return absmax == 0.0f ? 1.0f : absmax / kSymmetricInt8Max;
-}
-
-__device__ __forceinline__ int8_t quantize_symmetric(float value, float scale, float inv_scale) {
-    const float q = fminf(fmaxf(rintf(quant_ratio(value, scale, inv_scale)), -kSymmetricInt8Max), kSymmetricInt8Max);
-    return static_cast<int8_t>(q);
 }
 
 constexpr float kFp8E4M3Max = 448.0f;
@@ -51,15 +39,6 @@ __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float value, float scale, 
     return __nv_fp8_e4m3(
         fminf(fmaxf(quant_ratio(value, scale, inv_scale), -kFp8E4M3Max), kFp8E4M3Max));
 }
-
-struct Int8Policy {
-    using payload_t = int8_t;
-
-    __device__ __forceinline__ static float scale(float absmax) { return symmetric_scale(absmax); }
-    __device__ __forceinline__ static payload_t quantize(float value, float scale, float inv_scale) {
-        return quantize_symmetric(value, scale, inv_scale);
-    }
-};
 
 struct Fp8Policy {
     using payload_t = __nv_fp8_e4m3;

@@ -13,7 +13,7 @@
 | 03 | 解码流程：GDN、注意力和 MLP | [编辑](03-decode-flow.excalidraw) · [SVG](03-decode-flow.svg) |
 | 04 | GDN 层：投影、卷积、递归与输出 | [编辑](04-gdn-layer.excalidraw) · [SVG](04-gdn-layer.svg) |
 | 05 | GDN 解码 kernel：状态更新、融合与线程分工 | [编辑](05-gdn-decode-kernel.excalidraw) · [SVG](05-gdn-decode-kernel.svg) |
-| 06 | 注意力：FP8 分页 KV、读取路径与 split-K | [编辑](06-attention-fp8-kv.excalidraw) · [SVG](06-attention-fp8-kv.svg) |
+| 06 | 注意力：FP8 分页 KV、读取路径与 split-K（自研 decode 已删除，图为历史） | [编辑](06-attention-fp8-kv.excalidraw) · [SVG](06-attention-fp8-kv.svg) |
 | 07 | W8A8：激活量化融合与 GEMM | [编辑](07-w8a8-fusion.excalidraw) · [SVG](07-w8a8-fusion.svg) |
 | 08 | 前缀复用：匹配、恢复与后缀计算 | [编辑](08-prefix-flow.excalidraw) · [SVG](08-prefix-flow.svg) |
 | 09 | 可复用边界：KV 与 GDN 状态对齐 | [编辑](09-prefix-boundary.excalidraw) · [SVG](09-prefix-boundary.svg) |
@@ -130,7 +130,7 @@ sm_90 及以上的单 token core 融合卷积；更早架构先运行独立 `cau
 CUDA core 直接按 slot 读写状态池（历史 FLA 基线需先收集本批状态、算完再写回）。投影与 core 是两段，不能把投影优化计入 core 的收益。
 
 - `in_proj_qkvz` 和 `in_proj_ba` 共用一份量化激活，分别输出 `[q|k|v|z]` 和 `[b|a]`。W8A8 下是两个 GEMM；浮点投影按 `segmented` 执行。
-- 递归状态默认 FP8，可选 INT8 或 FP32。8-bit 路径每步反量化、更新，再沿 K 维按列量化，保存 FP32 scale。
+- 递归状态默认 FP8，可选 FP32。FP8 路径每步反量化、更新，再沿 K 维按列量化，保存 FP32 scale。
 - epilogue 完成每 head 的 RMSNorm 和输出门控。`out_proj` 开启 W8A8 融合且量化后端为 CUDA 时，最后完成的 CTA 汇总全部 head 的 absmax，生成量化激活及 scale，直接供 `out_proj` 使用；否则输出 BF16，再单独量化。
 - 融合卷积时，共享同一 key head 的 CTA 组成 cluster，rank 0 等所有成员读完旧 Q/K 历史后再写回。MTP 验证不走这条融合卷积路径。
 
@@ -155,9 +155,9 @@ CUDA core 直接按 slot 读写状态池（历史 FLA 基线需先收集本批�
 
 新鲜 prefill 直接用本轮算出的原精度 K/V；decode、前缀命中和分块 prefill 需要读取缓存页。
 
-量化 KV + CUDA 下，`quantized_prefill_backend=auto` 在已安装 flash-attn、页长能整分或整拼为 256 token 时选择 `flash_attn`：把需要的 FP8 页反量化成临时页后计算。KV 写入和 decode 仍使用 CUDA 量化页。显式 `native` 或 auto 条件不满足时，prefill 使用原后端；显式 `flash_attn` 条件不满足则报错。
+attention 全部由 FlashInfer（fa2）执行，flash-attn 与自研 FP8 分页 decode（含 split-K）均已删除；图 06 画的 split-K 读取路径是删除前的实现，仅作历史参考。新鲜 prefill 读本轮原精度 K/V；decode、前缀命中与分块 prefill 直接读 FP8 页及其 per-(token, head) FP32 scale，不先反量化成临时页。每步在 host 上规划一次，所有层共享规划结果；decode 的页索引由 persistent device 页表在 GPU 上展开。KV 写入仍是自研 CUDA kernel。
 
-Qwen3.5 的原精度 KV 要配 `flash_attn`，页长为 256 的倍数；FP8 KV 可配 CUDA 或 Triton。图中 CUDA decode 要求 16-token 页，这是该 kernel 的限制，不是所有后端的通用限制。`Config` 默认的原精度 KV + CUDA 组合不能直接用于 Qwen3.5；`main.py` 默认选择 FP8 KV。
+原精度 KV 与 FP8 KV 都只配 `flashinfer`，页长只要求是 ≥16 的 2 次幂。MTP 验证步同样经 FlashInfer 规划，验证 graph 每个 batch 一份 graph 模式规划、replay 前重新规划，因此与 eager 的 attention 舍入可差 1 个 BF16 ulp。`main.py` 默认选择 FP8 KV。
 
 #### 07 W8A8 与生产者融合
 
@@ -165,7 +165,7 @@ Qwen3.5 的原精度 KV 要配 `flash_attn`，页长为 256 的倍数；FP8 KV �
 
 CUDA core 已包含 decode 的门控归一化，因此 `gdn_norm_out_proj` 的独立算子只用于 prefill。core 内量化不另算一个融合点。
 
-INT8 和 FP8 共用调用流程，但量化算法不同，qmax 分别为 127 和 448。带门控的量化融合只有 CUDA 实现；Triton 配置使用分开的算子。GDN 投影是否量化由 compressed-tensors 产物的 `ignore` 列表决定，`lm_head` 不量化。
+权重、激活与 KV 的 8-bit 量化只有 FP8（E4M3，qmax 448）一种格式，所有量化与融合算子都只有 CUDA 实现。GDN 投影是否量化由 compressed-tensors 产物的 `ignore` 列表决定，`lm_head` 不量化。
 
 ### 主线 2 · 混合前缀缓存
 
@@ -177,9 +177,9 @@ KV 命中不等于能直接继续计算：GDN 还需要同一位置的递归状�
 
 `GDNCheckpointManager.clamp` 在两级目录中找最深可用快照；深度相同时优先 GPU。
 
-GPU 和 CPU 快照共用 `hybrid_state_checkpoint_dtype`。Qwen3.5 开启前缀缓存时默认 FP8，显式选择 INT8 活动态时跟随为 INT8。递归状态每个（层、头、v）列保存一个 FP32 scale，卷积状态保持模型 dtype（9B 为 BF16）。每份 8-bit 快照约 13.9 MiB，FP32 约 49.5 MiB。
+GPU 和 CPU 快照共用 `hybrid_state_checkpoint_dtype`。Qwen3.5 开启前缀缓存时默认 FP8，否则 FP32。递归状态每个（层、头、v）列保存一个 FP32 scale，卷积状态保持模型 dtype（9B 为 BF16）。每份 8-bit 快照约 13.9 MiB，FP32 约 49.5 MiB。
 
-活动态和快照同格式时逐字段拷贝，不再量化。FP32 与 8-bit 之间需要量化或反量化；INT8 与 FP8 不能直接混用。
+活动态和快照同格式时逐字段拷贝，不再量化。FP32 与 FP8 之间需要量化或反量化。
 
 #### 10 GDN 状态快照：两级缓存与生命周期
 

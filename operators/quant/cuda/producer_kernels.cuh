@@ -2,7 +2,7 @@
 
 // RMSNorm、SiLU*Mul、attention gate 与激活量化融合，一个 CTA 处理一个 token。
 //
-//   FP32 计算 -> 舍回模型 dtype -> shared memory -> absmax -> INT8/FP8 + scale
+//   FP32 计算 -> 舍回模型 dtype -> shared memory -> absmax -> FP8 + scale
 //
 // 舍入点不能省；各算子保留自己的中间舍入，QuantPolicy 只决定最后的量化规则。
 // 输入、布局和动态 shared memory 上限由入口校验。
@@ -237,7 +237,7 @@ __global__ void silu_mul_quant_kernel(const scalar_t *__restrict__ x, typename Q
 // Attention output * sigmoid(gate) 融合 per-token 量化：一个 CTA 负责一个 token 的
 // 所有 heads，共用一个 scale。线程线性遍历 [H,D]，以独立 token/head stride 读取 x 与
 // gate；sigmoid 与乘法各舍回 model dtype，等价于现有 eager 模型而非无限精度融合公式。
-// 量化尾段由 QuantPolicy 注入，INT8/FP8 共用同一份线程映射与 shared memory 布局。
+// 量化尾段由 QuantPolicy 固定 FP8 口径，不改变线程映射与 shared memory 布局。
 template <typename scalar_t, typename QuantPolicy>
 __global__ void attention_gate_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
                                             typename QuantPolicy::payload_t *__restrict__ q, float *__restrict__ scale,

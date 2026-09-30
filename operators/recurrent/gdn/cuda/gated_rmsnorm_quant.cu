@@ -1,17 +1,17 @@
-// Qwen3.5 GDN：per-head Gated RMSNorm + per-token INT8/FP8 量化。
+// Qwen3.5 GDN：per-head Gated RMSNorm + per-token FP8 量化。
 //
 //   x [M,H,K] + gate
 //          |
 //   Gated RMSNorm
 //          |
-//   per-token INT8/FP8 quant
+//   per-token FP8 quant
 //          |
 //   (A8, scale)
 //          |
 //       out_proj
 //
-// INT8/FP8 共用线程与共享内存布局，由 activation_quant_policy.cuh 决定量化规则。
-// 归约复用 block_reduce.cuh；不在两种格式之间自动切换。
+// FP8 共用线程与共享内存布局，由 activation_quant_policy.cuh 决定量化规则。
+// 归约复用 block_reduce.cuh；输出格式固定为 FP8。
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -35,7 +35,6 @@
 namespace nano_gdn {
 
 using nano_activation_quant::Fp8Policy;
-using nano_activation_quant::Int8Policy;
 using nano_reduce::block_reduce;
 using nano_reduce::MaxOp;
 using nano_reduce::SumOp;
@@ -50,11 +49,11 @@ constexpr int kWarps = kThreads / 32;
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 payload 会错位");
 
-// GDN per-head RMSNorm + token-wide INT8/FP8 quant kernel。
+// GDN per-head RMSNorm + token-wide FP8 quant kernel。
 // 该 kernel 替代「per-head RMSNorm -> model dtype 写回 -> SiLU gate -> model dtype 写回 ->
 // per-token 量化」链。一个 CTA 映射一个 [H, K] token，warp 以步长 8 轮转 heads；
 // row[H, K] 保存最终 model-dtype 值的 FP32 表示，供 token-wide absmax 与量化复用。
-// 量化尾段由 QuantPolicy 注入，INT8/FP8 共用同一份线程映射与 shared memory 布局。
+// 量化尾段由 QuantPolicy 注入，FP8 共用同一份线程映射与 shared memory 布局。
 template <typename scalar_t, typename QuantPolicy>
 __global__ void gated_rmsnorm_quant_kernel(const scalar_t *__restrict__ x, const scalar_t *__restrict__ gate,
                                            const scalar_t *__restrict__ weight,
@@ -140,7 +139,7 @@ void check_common_inputs(const at::Tensor &x, const at::Tensor &gate, const at::
     TORCH_CHECK(x.size(2) > 0, "K must be positive");
 }
 
-// INT8/FP8 入口共用的 host skeleton：校验、smem 预算、dispatch 与 launch 只随 payload dtype 和
+// FP8 入口共用的 host skeleton：校验、smem 预算、dispatch 与 launch 只随 payload dtype 和
 // QuantPolicy 变化。
 template <typename QuantPolicy>
 std::vector<at::Tensor> gated_rmsnorm_quant_cuda_impl(const at::Tensor &x, const at::Tensor &gate,
@@ -205,19 +204,6 @@ std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, co
     return gated_rmsnorm_quant_cuda_impl<Fp8Policy>(x, gate, weight, eps, at::kFloat8_e4m3fn);
 }
 
-/// \brief 融合 Qwen3.5 GDN Gated RMSNorm 与 per-token 对称 INT8 动态量化。
-/// \param x [M, H, K] FP16/BF16 CUDA recurrent readout，最后一维连续。
-/// \param gate [M, H, K] FP16/BF16 CUDA gate z，与 x 同 shape/dtype/device/末维 layout。
-/// \param weight [K] FP16/BF16 CUDA RMSNorm weight，与 x 同 dtype/device 且连续。
-/// \param eps RMSNorm epsilon。
-/// \return {q, scale}：q 为 [M, H, K] int8，scale 为 [M] float32。
-///
-/// 与 FP8 版本共用同一 kernel 模板、host skeleton 与 shared memory 布局，只有量化尾段不同
-/// （Int8Policy）；每个 head 独立 RMSNorm，单个 token 的全部 heads 共用一个 scale。
-std::vector<at::Tensor> gated_rmsnorm_quantized_cuda(const at::Tensor &x, const at::Tensor &gate,
-                                                     const at::Tensor &weight, double eps) {
-    return gated_rmsnorm_quant_cuda_impl<Int8Policy>(x, gate, weight, eps, at::kChar);
-}
 
 }  // namespace nano_gdn
 
@@ -237,6 +223,11 @@ at::Tensor causal_conv_update_packed_multi_cuda(const at::Tensor &projected_qkv,
 at::Tensor causal_conv1d_prefill_varlen_cuda(const at::Tensor &x, const at::Tensor &weight, const at::Tensor &cu,
                                             const c10::optional<at::Tensor> &state,
                                             const c10::optional<at::Tensor> &slots);
+std::vector<at::Tensor> causal_conv1d_prefill_varlen_qkv_cuda(const at::Tensor &x, const at::Tensor &weight,
+                                                              const at::Tensor &cu,
+                                                              const c10::optional<at::Tensor> &state,
+                                                              const c10::optional<at::Tensor> &slots, int64_t key_dim,
+                                                              int64_t head_dim, bool normalize_qk);
 // 定义在 gdn_decode_core.cu。
 at::Tensor gdn_decode_core_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &A_log,
                                        const at::Tensor &dt_bias, const at::Tensor &recurrent_state,
@@ -254,7 +245,6 @@ at::Tensor gdn_decode_core_gated_norm_packed_cuda(const at::Tensor &mixed_qkv, c
                                                   const c10::optional<at::Tensor> &conv_weight, bool programmatic);
 std::map<std::string, int64_t> gdn_decode_core_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_kernel_attributes();
-std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_kernel_attributes();
 at::Tensor gdn_decode_core_gated_norm_multi_packed_cuda(const at::Tensor &mixed_qkv, const at::Tensor &ba,
                                                         const at::Tensor &output_gate, const at::Tensor &A_log,
@@ -270,21 +260,18 @@ std::vector<at::Tensor> gdn_decode_core_gated_norm_quant_packed_cuda(
     const at::Tensor &dt_bias, const at::Tensor &recurrent_state, const c10::optional<at::Tensor> &state_scale,
     double state_qmax, double state_scale_min, const at::Tensor &state_slots, const at::Tensor &norm_weight,
     const at::Tensor &token_counters, int64_t num_key_heads, int64_t head_dim, double scale, double recurrence_eps,
-    double norm_eps, bool fp8, const c10::optional<at::Tensor> &conv_state,
+    double norm_eps, const c10::optional<at::Tensor> &conv_state,
     const c10::optional<at::Tensor> &conv_weight, bool programmatic);
 std::vector<at::Tensor> gdn_decode_core_gated_norm_quant_multi_packed_cuda(
     const at::Tensor &mixed_qkv, const at::Tensor &ba, const at::Tensor &output_gate, const at::Tensor &A_log,
     const at::Tensor &dt_bias, const at::Tensor &recurrent_state, const c10::optional<at::Tensor> &state_scale,
     double state_qmax, double state_scale_min, const at::Tensor &state_slots, const at::Tensor &out_slots,
     const at::Tensor &verify_cu, const at::Tensor &norm_weight, const at::Tensor &token_counters,
-    int64_t num_key_heads, int64_t head_dim, double scale, double recurrence_eps, double norm_eps, bool fp8,
+    int64_t num_key_heads, int64_t head_dim, double scale, double recurrence_eps, double norm_eps,
     bool programmatic);
-std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes();
-std::map<std::string, int64_t> gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_kernel_attributes();
-std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_int8_kernel_attributes();
 std::map<std::string, int64_t> gdn_decode_core_gated_norm_multi_fp8_kernel_attributes();
 // 定义在 checkpoint_quant.cu。
 void checkpoint_quantize_state_cuda(const at::Tensor &src, const at::Tensor &q, const at::Tensor &scale, double qmax,
@@ -301,9 +288,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "nano-vllm-opt operators.recurrent.gdn CUDA backend";
     m.def("causal_conv1d_prefill_varlen", &nano_gdn::causal_conv1d_prefill_varlen_cuda, py::arg("x"), py::arg("weight"),
           py::arg("cu_seqlens"), py::arg("conv_state"), py::arg("state_slots"));
+    m.def("causal_conv1d_prefill_varlen_qkv", &nano_gdn::causal_conv1d_prefill_varlen_qkv_cuda, py::arg("x"),
+          py::arg("weight"), py::arg("cu_seqlens"), py::arg("conv_state"), py::arg("state_slots"),
+          py::arg("key_dim"), py::arg("head_dim"), py::arg("normalize_qk"));
     m.def("gated_rmsnorm_quantized_fp8", &nano_gdn::gated_rmsnorm_quantized_fp8_cuda, py::arg("x"), py::arg("gate"),
-          py::arg("weight"), py::arg("eps"));
-    m.def("gated_rmsnorm_quantized", &nano_gdn::gated_rmsnorm_quantized_cuda, py::arg("x"), py::arg("gate"),
           py::arg("weight"), py::arg("eps"));
     m.def("causal_conv_update_qkv", &nano_gdn::causal_conv_update_qkv_cuda, py::arg("projected_qkv"),
           py::arg("conv_state"), py::arg("weight"), py::arg("state_slots"), py::arg("num_key_heads"),
@@ -333,7 +321,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("mixed_qkv"), py::arg("ba"), py::arg("output_gate"), py::arg("A_log"), py::arg("dt_bias"),
           py::arg("recurrent_state"), py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"),
           py::arg("state_slots"), py::arg("norm_weight"), py::arg("token_counters"), py::arg("num_key_heads"),
-          py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"), py::arg("norm_eps"), py::arg("fp8"),
+          py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"), py::arg("norm_eps"),
           py::arg("conv_state"), py::arg("conv_weight"), py::arg("programmatic"));
     m.def("gdn_decode_core_gated_norm_quant_multi_packed",
           &nano_gdn::gdn_decode_core_gated_norm_quant_multi_packed_cuda, py::arg("mixed_qkv"), py::arg("ba"),
@@ -341,25 +329,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("state_scale"), py::arg("state_qmax"), py::arg("state_scale_min"), py::arg("state_slots"),
           py::arg("out_slots"), py::arg("verify_cu"), py::arg("norm_weight"), py::arg("token_counters"),
           py::arg("num_key_heads"), py::arg("head_dim"), py::arg("scale"), py::arg("recurrence_eps"),
-          py::arg("norm_eps"), py::arg("fp8"), py::arg("programmatic"));
-    m.def("gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes",
-          &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_kernel_attributes);
-    m.def("gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes",
-          &nano_gdn::gdn_decode_core_gated_norm_int8_fp8_quant_fused_conv_kernel_attributes);
+          py::arg("norm_eps"), py::arg("programmatic"));
     m.def("gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_fp8_fp8_quant_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_fp8_fp8_quant_fused_conv_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_multi_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_multi_kernel_attributes);
-    m.def("gdn_decode_core_gated_norm_multi_int8_kernel_attributes",
-          &nano_gdn::gdn_decode_core_gated_norm_multi_int8_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_multi_fp8_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_multi_fp8_kernel_attributes);
     m.def("gdn_decode_core_kernel_attributes", &nano_gdn::gdn_decode_core_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_kernel_attributes", &nano_gdn::gdn_decode_core_gated_norm_kernel_attributes);
-    m.def("gdn_decode_core_gated_norm_int8_kernel_attributes",
-          &nano_gdn::gdn_decode_core_gated_norm_int8_kernel_attributes);
     m.def("gdn_decode_core_gated_norm_fp8_kernel_attributes",
           &nano_gdn::gdn_decode_core_gated_norm_fp8_kernel_attributes);
     m.def("checkpoint_quantize_state", &nano_gdn::checkpoint_quantize_state_cuda, py::arg("src"), py::arg("q"),
