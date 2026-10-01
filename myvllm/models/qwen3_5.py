@@ -122,6 +122,8 @@ class Qwen3_5Attention(nn.Module):
             base=rope["rope_theta"],
         )
         self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
+        # decode 步的 Q/K norm + RoPE 实现；由 set_decode_qkv_preprocess_backend 按 Config 绑定。
+        self.decode_qkv_preprocess_backend = "unfused"
         qkv_plans = {proj.execution_plan for proj in (self.q_proj, self.k_proj, self.v_proj)}
         self.input_quant_fused = (
             len(qkv_plans) == 1
@@ -157,9 +159,17 @@ class Qwen3_5Attention(nn.Module):
         query, gate = q_and_gate.view(-1, self.num_heads, self.head_dim * 2).chunk(2, dim=-1)
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
-        query = self.q_norm(query)
-        key = self.k_norm(key)
-        query, key = self.rotary_emb(positions, query, key)
+        if self.decode_qkv_preprocess_backend == "cuda" and not get_context().is_prefill:
+            from operators.quant.cuda import qk_rmsnorm_rope
+
+            query, key = qk_rmsnorm_rope(
+                query, key, self.q_norm.weight, self.k_norm.weight, self.rotary_emb.cos_sin_cache, positions,
+                self.rotary_emb.rotary_dim, self.q_norm.eps,
+            )
+        else:
+            query = self.q_norm(query)
+            key = self.k_norm(key)
+            query, key = self.rotary_emb(positions, query, key)
         output = self.attn(query, key, value).view(-1, self.num_heads, self.head_dim)
         return self._project_output(output, gate)
 
@@ -901,6 +911,18 @@ class Qwen3_5ForCausalLM(nn.Module):
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.flashinfer_workspace = workspace
         return self._set_gdn_backend("prefill_core_backend", backend)
+
+    def set_decode_qkv_preprocess_backend(self, backend: str) -> int:
+        if backend not in ("cuda", "unfused"):
+            raise ValueError(f"未知 decode QKV 预处理 backend {backend!r}")
+        layers = 0
+        for module in self.modules():
+            if isinstance(module, Qwen3_5Attention):
+                if backend == "cuda" and module.q_norm.eps != module.k_norm.eps:
+                    raise ValueError("融合 Q/K norm 要求 q_norm 与 k_norm 的 eps 相同")
+                module.decode_qkv_preprocess_backend = backend
+                layers += 1
+        return layers
 
     def set_gdn_decode_core_backend(self, backend: str) -> int:
         if backend != "cuda":

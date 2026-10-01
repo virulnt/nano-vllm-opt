@@ -32,27 +32,66 @@ def _host_int32(values) -> torch.Tensor:
     return torch.as_tensor(np.asarray(values, dtype=np.int32))
 
 
-def _page_indices(block_tables, counts: np.ndarray):
+class _GatherIndexStaging:
+    """device 页表展开用的 pinned gather 下标，两槽轮换。
+
+    H2D 用 ``non_blocking``：同一槽在上一次拷贝完成前不能覆写，复用前等它的 event。容量按需翻倍；
+    换缓冲前已等过该槽 event，旧缓冲不再被拷贝引用。
+    """
+
+    def __init__(self, slots: int = 2):
+        self._buffers: list[torch.Tensor | None] = [None] * slots
+        self._events: list[torch.cuda.Event | None] = [None] * slots
+        self._next = 0
+
+    def acquire(self, total: int) -> tuple[torch.Tensor, int]:
+        slot = self._next
+        self._next = (slot + 1) % len(self._buffers)
+        if self._events[slot] is not None:
+            self._events[slot].synchronize()
+        buffer = self._buffers[slot]
+        if buffer is None or buffer.numel() < total:
+            capacity = max(total, 2 * buffer.numel() if buffer is not None else 4096)
+            self._buffers[slot] = buffer = torch.empty(capacity, dtype=torch.int32, pin_memory=True)
+        return buffer[:total], slot
+
+    def record(self, slot: int) -> None:
+        if self._events[slot] is None:
+            self._events[slot] = torch.cuda.Event()
+        self._events[slot].record()
+
+
+def _page_indices(block_tables, counts: np.ndarray, staging: _GatherIndexStaging | None = None):
     """把各行前 ``counts[i]`` 个物理页号压平成 FlashInfer 的 ``paged_kv_indices``。
 
     Args:
         block_tables: host 上的逐行页号列表，或 device 上 ``(rows, max_blocks)`` int32 的补齐页表。
         counts: ``(rows,)`` 每行可见页数（host）。
+        staging: device 页表路径的 pinned 索引缓冲；None 时用可分页内存（H2D 同步，仅供测试）。
 
-    device 页表在 GPU 上按 ``output_size`` 展开，不触发 host 同步；越界与负页号无法在 host 检查，
-    由调用方保证页表覆盖可见 KV（runner 的 persistent 页表只写已分配页）。
+    device 页表：host 只按 ``counts`` 算出展平后的 gather 下标（不读页号本身），一次 H2D 后在 GPU 上
+    ``index_select``，不触发 host 同步。越界与负页号无法在 host 检查，由调用方保证页表覆盖可见 KV
+    （runner 的 persistent 页表只写已分配页）。
     """
     if isinstance(block_tables, torch.Tensor):
         rows, width = block_tables.shape
         if len(counts) != rows or (rows and int(counts.max()) > width):
             raise ValueError("FlashInfer device block table 的行数或宽度不能覆盖可见 KV")
+        if not block_tables.is_contiguous():
+            raise ValueError("FlashInfer device block table 必须行连续，才能按展平下标 gather")
+        counts = np.asarray(counts, dtype=np.int64)
         total = int(counts.sum())
-        device = block_tables.device
-        counts_dev = torch.as_tensor(counts, dtype=torch.int64).to(device, non_blocking=True)
-        row = torch.repeat_interleave(torch.arange(rows, device=device), counts_dev, output_size=total)
-        starts = torch.as_tensor(np.concatenate(([0], np.cumsum(counts)[:-1])), dtype=torch.int64)
-        col = torch.arange(total, device=device) - starts.to(device, non_blocking=True)[row]
-        return block_tables[row, col].to(torch.int32)
+        # 第 j 个输出属于第 r 行时，展平下标 = r * width + (j - starts[r])。
+        offsets = np.arange(rows, dtype=np.int64) * width - (np.cumsum(counts) - counts)
+        flat = np.arange(total, dtype=np.int64) + np.repeat(offsets, counts)
+        if staging is None:
+            index = torch.from_numpy(flat.astype(np.int32)).to(block_tables.device)
+        else:
+            host, slot = staging.acquire(total)
+            host.numpy()[:] = flat
+            index = host.to(block_tables.device, non_blocking=True)
+            staging.record(slot)
+        return block_tables.view(-1).index_select(0, index)
     if len(block_tables) != len(counts):
         raise ValueError("FlashInfer block table 行数与 key_lengths 不一致")
     parts = []
@@ -92,6 +131,7 @@ class FlashInferRuntime:
         self.block_size = block_size
         self.max_pages = -(-max_model_len // block_size)
         self._wrappers = {}
+        self._gather_staging = _GatherIndexStaging()
         # 第一次使用前必须清零；在 warmup 前分配，显存规划才能观察到这份常驻成本。
         # 常驻缓冲（float workspace 与各 wrapper 自带的 int workspace）先清空缓存再一起分配，独占新段：
         # 若落进加载 / warmup 留下的临时大段，该段在 warmup 后无法归还，规划器会把段内空洞计为已用，
@@ -178,7 +218,7 @@ class FlashInferRuntime:
         else:
             lengths = np.asarray(key_lengths, dtype=np.int64)
             counts = -(-lengths // self.block_size)
-            args = (_host_int32(np.concatenate(([0], np.cumsum(counts)))), _page_indices(block_tables, counts),
+            args = (_host_int32(np.concatenate(([0], np.cumsum(counts)))), _page_indices(block_tables, counts, self._gather_staging),
                     _host_int32(np.where(lengths > 0, (lengths - 1) % self.block_size + 1, 0)),
                     self.num_heads, self.num_kv_heads, self.head_dim, self.block_size)
             common["use_token_head_sf"] = token_head_scales

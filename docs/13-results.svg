@@ -37,7 +37,7 @@
 <text x="1398.26" y="336.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">10.23 GiB</text>
 <text x="1210.00" y="368.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">BF16 → FP8 W8A8</text>
 <text x="820.00" y="403.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">KV 容量：324,352（BF16）→ 536,832（W8A8 / BF16 KV）→ 1,049,312 token（+FP8 KV）</text>
-<text x="820.00" y="425.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">同为 W8A8 时容量 1.95×；相对 BF16 3.24×。PPL 7.023 → 7.026（+0.04%）。</text>
+<text x="820.00" y="425.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">同为 W8A8 时容量 1.95×；相对 BF16 3.24×。PPL 7.123 → 7.026（未退化）。</text>
 <text x="820.00" y="447.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">消融（C=16）：只开 CUDA core −26.4%，只开 producer 融合 −9.4%；不可相加。</text>
 <text x="820.00" y="465.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">GDN 为复测；容量 / PPL 保留原测量。</text>
 <rect x="48.00" y="512.00" width="1544.00" height="316.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>

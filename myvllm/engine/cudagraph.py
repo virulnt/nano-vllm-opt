@@ -38,6 +38,8 @@ class CUDAGraphManager:
         self._hybrid = False
         self.attention_runtime = None
         self.attention_plans: dict[int, object] = {}
+        # (config.model 原值, resolve 结果)：签名每步 decode 都要比对，resolve 要查文件系统。
+        self._resolved_model: tuple[str, str] | None = None
 
     def bind_buffers(self, buffers: DecodeMetadataBuffers) -> None:
         """绑定 persistent metadata buffers。"""
@@ -48,8 +50,13 @@ class CUDAGraphManager:
     def current_signature(self) -> tuple[str, ...]:
         """返回影响 graph kernel 拓扑的配置签名。"""
         config = self.config
+        # 只按路径字符串缓存：运行中改 config.model 仍会失配；不跟踪同一路径的 symlink 被改指向，
+        # 权重在加载时已定，改指向本就不影响已加载模型。
+        model = str(config.model)
+        if self._resolved_model is None or self._resolved_model[0] != model:
+            self._resolved_model = (model, str(Path(model).resolve()))
         return (
-            str(Path(config.model).resolve()),
+            self._resolved_model[1],
             config.kvcache_dtype,
             config.attention_backend,
             config.quantization,

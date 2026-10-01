@@ -42,7 +42,8 @@ PATHS: dict[str, dict] = {
 
 # Table 1 与 Table A 都不研究 prefix reuse，必须显式关闭；依赖 Config 默认值会让两表
 # 静默跑在 `enable_prefix_cache=True`，与冻结协议不符。Table 2 在自己的臂定义里重新开启。
-_FUSION_OFF = {"gdn_decode_frontend_backend": "auto", "w8a8_producer_fusion": False,
+# Qwen3.5 的 decode 前端只有 CUDA 实现，auto 必然解析为 cuda；请求值写成解析结果，否则 check_resolved 判漂移。
+_FUSION_OFF = {"gdn_decode_frontend_backend": "cuda", "w8a8_producer_fusion": False,
                "enable_prefix_cache": False}
 # 最终 FP8 stack 融合全开，含 decode core。
 _FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "gdn_decode_core_backend": "cuda",
@@ -60,7 +61,7 @@ FUSION_ARMS: dict[str, dict] = {
 # 历史容量/PPL结果不改写；新运行只关闭 producer 融合，GDN 仍使用唯一的 CUDA core。
 # BF16 档不写 `w8a8_producer_fusion`——没有 W8A8 时显式传 False 会被 Config 拒绝。
 QUANT_ARMS: dict[str, dict] = {
-    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "auto",
+    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "cuda",
                      "enable_prefix_cache": False},
     "w8a8_fp16kv": {"path": "w8a8_fp16kv", **_FUSION_OFF},
     "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_OFF},
@@ -219,6 +220,12 @@ def table_spec(table: str, matrix: dict | None = None) -> TableSpec:
     """按冻结矩阵选择已有臂与并发档，保留原有比较契约和样本量提示门槛。"""
     spec = TABLES[table]
     matrix = matrix or {}
+    # 冻结矩阵可改选基线臂（须是本表已有臂）：表 1 的 FLA 基线臂随 FLA 删除已不可运行，新批次以
+    # core_only 为基线；历史批次不写此键，沿用 TableSpec 的基线。
+    baseline = matrix.get("baseline_arm", spec.baseline_arm)
+    if baseline not in spec.arms:
+        raise ValueError(f"{table}.baseline_arm={baseline!r} 不是本表的臂 {spec.arms}")
+    spec = replace(spec, baseline_arm=baseline)
     arms = matrix.get("arms", list(spec.arms))
     if (not isinstance(arms, list) or not arms or any(not isinstance(a, str) for a in arms)
             or len(set(arms)) != len(arms) or not set(arms) <= set(spec.arms)

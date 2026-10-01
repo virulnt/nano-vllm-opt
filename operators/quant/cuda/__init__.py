@@ -7,6 +7,7 @@ from .kernel import (
     attention_gate_quantized_fp8,
     fp8_quant_per_token,
     load_extension,
+    qk_rmsnorm_rope,
     rmsnorm_quantized_fp8,
     silu_and_mul_quantized_fp8,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "attention_gate_quantized_fp8",
     "fp8_quant_per_token",
     "load_extension",
+    "qk_rmsnorm_rope",
     "rmsnorm_quantized_fp8",
     "silu_and_mul_quantized_fp8",
 ]

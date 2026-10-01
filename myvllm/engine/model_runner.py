@@ -388,8 +388,9 @@ class ModelRunner:
             raise RuntimeError("decode metadata 缓冲尚未建立；bind_state_resources 必须先于 decode")
         batch = len(seqs)
         state_slots = self._hybrid_state_slot_ids(seqs)
+        replays_graph = self._decode_replays_graph(batch)
         # graph replay 用 bucket 行数（非 hybrid 会 padding）；eager 只写实际 batch。
-        padded_batch = self.cudagraphs.padded_batch_for(batch) if self._decode_replays_graph(batch) else batch
+        padded_batch = self.cudagraphs.padded_batch_for(batch) if replays_graph else batch
         view = self.decode_metadata.write(seqs, self.block_size, state_slots, padded_batch=padded_batch)
         self._decode_view = view
         set_context(
@@ -409,7 +410,7 @@ class ModelRunner:
                 # 不在 host 逐行拼接（大 batch 长上下文时是 ms 级的 Python 开销）。
                 view.block_tables,
                 decode=True,
-                graph_batch=padded_batch if self._decode_replays_graph(batch) else None,
+                graph_batch=padded_batch if replays_graph else None,
             ),
         )
         return view.input_ids, view.positions
