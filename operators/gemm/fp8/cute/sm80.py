@@ -1,17 +1,18 @@
-"""sm80：cp.async 多级流水 + mma.sync 的 FP8 GEMM，带确定性 split-K；sm_89 上的默认实现。
+"""cp.async 多级流水 FP8 GEMM，sm_89 默认实现。
 
-优化历程见 OPTIMIZATION.md（原 v1～v5 逐版演进，v1～v4 的阅读版代码已删除，本文件即原 v5）。
-kernel 有编译期常量 ``splits``：splits > 1 时 grid 第三维切 K（每个 CTA 处理连续 ``k_per`` 个 k-tile），
-各 split 把 FP32 部分和写进 workspace，最后到达的 CTA 按 split 序号 0..S-1 的固定顺序求和后走同一 scale 尾处理。
-累加顺序只取决于 (tile, splits)，与 CTA 到达顺序无关，同一配置逐位可复现。
+    E4M3 A/B -> cp.async 环形 smem -> ldmatrix + mma.sync -> FP32 acc
+                                                               |
+                      可选 split-K 固定序归约 -> 行/列 scale -> BF16/FP16
 
-数学契约为 (a @ b.T) * a_scale[:,None] * b_scale[None,:]；FP32 累加，split 只改变 FP32 求和顺序。
+split-K 的最后一个 CTA 按 split 序号求和，到达顺序不影响结果；配置只改变 FP32 累加顺序。
+数学契约：(a @ b.T) * a_scale[:,None] * b_scale[None,:]。
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import cast
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -75,11 +76,7 @@ class TileConfig:
 
 
 def _ab_smem_layout(cfg: TileConfig, rows: int):
-    """K-major FP8 操作数的 smem 布局：每行 BK 字节，按 16 B 块做 XOR swizzle。
-
-    行宽 128 B 用 Swizzle<3,4,3>（块号 ^= 行号 % 8），64 B 用 Swizzle<2,4,3>（两行共用一条
-    128 B bank 行）；这让 cp.async 的 16 B 写入与 ldmatrix 的 8 行读取都不产生 bank 冲突。
-    """
+    """K-major smem：BK=128/64 分别用 Swizzle<3,4,3>/<2,4,3>，匹配 cp.async 与 ldmatrix 访问。"""
     atom = cute.make_composed_layout(
         cute.make_swizzle(3 if cfg.bk == 128 else 2, 4, 3),
         0,
@@ -89,11 +86,9 @@ def _ab_smem_layout(cfg: TileConfig, rows: int):
 
 
 def _c_smem_layout(cfg: TileConfig):
-    """16 位输出暂存布局：原子宽 min(BN, 64) 个元素，16 B 块号与行号 XOR。
+    """16 位输出 smem：16 B 块号与行号 XOR，分散同列 8 行的 bank 访问。
 
-    累加器片段每次写 4 B，8 行同列；不 swizzle 时 8 行落在同一组 bank 上。
-    指针 swizzle 按字节地址计算（与 FP8 操作数的 Swizzle<3,4,3> 同一口径），所以块内位数是 4（16 B），
-    不是按 16 位元素数的 3；按元素写会只异或到行号的高 2 位，r 与 r + 4 行仍落在同一组 bank 上。
+    swizzle 按字节而非元素寻址，块内位数必须为 4；写成 3 会让 r 与 r+4 行仍冲突。
     """
     width = min(cfg.bn, 64)
     chunk_bits = int(math.log2(width // 8))  # 每行 16 B 块数的位数，行距恰为 2^(4 + chunk_bits) 字节
@@ -111,9 +106,8 @@ class Fp8GemmKernel:
     入口只接受裸指针与运行时整数，避免每次调用构造 DLPack 张量；对齐假设由 Torch 入口校验：
     a/b 首地址与行距 16 B 对齐、K 是 16 的倍数、N 是 8 的倍数、out 行主序连续。
 
-    ``even=True`` 是整除特化：调用方保证 M % BM == 0、N % BN == 0、K % BK == 0，kernel 不生成
-    任何边界谓词。通用版本只走一条带谓词的路径：若同时生成「整块无谓词 / 边界有谓词」两条分支，
-    ptxas 会把它们合成互斥谓词，两边的地址计算与 cp.async 都要占发射槽。
+    ``even=True`` 要求 M/N/K 分别为 BM/BN/BK 的倍数，省去边界谓词；否则统一用带谓词路径，
+    不在主循环混入整块/尾块双分支，避免重复地址计算与搬运指令。
 
     ``splits > 1`` 是 split-K 版本（段数是编译期常量，归约时各段读回可以并发发出），额外要求：
     - ``ws_ptr``：FP32 workspace，(splits, M, ldw)，ldw = ceil(N / BN) * BN；不需要清零，每个 split
@@ -252,8 +246,7 @@ class Fp8GemmKernel:
                 cA = cute.domain_offset((0, residue, 0), cA)
                 cB = cute.domain_offset((0, residue, 0), cB)
 
-            # 主循环 buffer 与 epilogue 暂存共用一块 smem：大 tile 两者相加会超过单 CTA 上限。
-            # Align/MemRange 是元类构造的 DSL 类型，不是 Python 泛型；显式提供 struct 读取的元数据。
+            # 主循环与 epilogue 复用 smem，避免大 tile 超预算；Align/MemRange 提供 DSL struct 元数据。
             @cute.struct
             class StorageAB:
                 __annotations__ = {
@@ -272,6 +265,8 @@ class Fp8GemmKernel:
             # scale 不与主循环 buffer 共用：epilogue 写 sC 时仍要读它。
             sSA = smem.allocate_tensor(cutlass.Float32, cute.make_layout(cfg.bm), byte_alignment=16)  # (BM,)
             sSB = smem.allocate_tensor(cutlass.Float32, cute.make_layout(cfg.bn), byte_alignment=16)  # (BN,)
+            # 非 split 路径不访问计数器；借用已有 view，不额外分配 smem。
+            sArrive = sSA
             if cutlass.const_expr(self.split):
                 sArrive = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1), byte_alignment=4)  # (1,)
             sA = StorageAB(raw).a.get_tensor(sA_layout.outer, swizzle=sA_layout.inner)  # (BM, BK, stages)
@@ -315,8 +310,7 @@ class Fp8GemmKernel:
                     for i in cutlass.range_constexpr(tBpB.shape[1]):
                         tBpB[v, i, 0] = cute.elem_less(tBcB[(0, v), i, 0, 0][0], N)
 
-            # 阶段 2：预取。scale 随第一个 group 一起搬：epilogue 只读 smem，DRAM 延迟藏在主循环里；
-            # 越界行/列不搬，对应 smem 是未定义值，但那些输出不会写回。
+            # 阶段 2：预取操作数和 scale；scale 到 epilogue 才消费，越界输出不写回。
             scale_atom = cute.make_copy_atom(
                 cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.ALWAYS),
                 cutlass.Float32,
@@ -342,9 +336,8 @@ class Fp8GemmKernel:
             if cutlass.const_expr(even):
                 self._load_tile(g2s, tAgA, tAsA, tApA, tBgB, tBsB, tBpB, k_begin, 0, -1, 1)
             else:
-                # 只有 K 余数需要清零：左移后第一个 k-tile 的越界列被跳过，而它们参与每个输出的
-                # 点积，未初始化的 FP8 位模式可能是 NaN。这些列只在 stage 0，之后被完整覆盖。
-                # M/N 越界行不清零：MMA 输出第 i 行只依赖 A 第 i 行（列同理），越界输出不写回。
+                # K 尾部参与有效点积，stage 0 的越界列必须清零，避免未初始化 FP8/NaN 污染结果。
+                # M/N 越界只影响不写回的输出，无需清零。
                 if residue != 0 and k_begin == 0:
                     tAsA[None, None, None, 0].fill(0)
                     tBsB[None, None, None, 0].fill(0)
@@ -395,11 +388,9 @@ class Fp8GemmKernel:
             cute.copy(s2r_A, tXsA[None, None, 0, 0], tXrA[None, None, 0])
             cute.copy(s2r_B, tXsB[None, None, 0, 0], tXrB[None, None, 0])
 
-            # 阶段 4：主循环。k-tile kt 读 stage kt % stages，并把 kt + stages - 1 搬进上一轮刚读空的
-            # stage (kt - 1) % stages：该 stage 的最后一次读发生在上一轮末尾的 barrier 之前。
-            # 搬运按行轮转分散到各 k-block，与 ldmatrix/MMA 交错，避免一次性占满 MIO 队列使
-            # ldmatrix 排队；最后一个 k-block 发完后提交 group，再等待下一份并从下一个 stage 预取
-            # 寄存器。按 stages 静态展开，读写 stage 号都是常量，swizzle 后的 smem 偏移在编译期算完。
+            # 阶段 4：环形流水，按 stages 静态展开，固定 smem 地址。
+            #   读 kt%stages -> ldmatrix/MMA 与下一 tile 搬运交错 -> commit/wait -> 预取寄存器
+            # 写入 (kt-1)%stages；上一轮末尾 barrier 已保证该 stage 读完。
             for kt_outer in range(cute.ceil_div(k_tiles, cfg.stages)):
                 kt0 = kt_outer * cfg.stages
                 for s in cutlass.range_constexpr(cfg.stages):
@@ -431,16 +422,15 @@ class Fp8GemmKernel:
             cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()  # scale 可见；之后 sC 会覆盖主循环 smem
 
-            # 阶段 4b：split-K 归约。每个 split 把 FP32 部分和按 MMA 片段原样写进 workspace（只写有效行，
-            # 列已按 BN 补齐），fence 后对本 tile 的计数器加一；最后到达的 CTA 按 z = 0..S-1 的固定顺序
-            # 读回求和，再走下面与不切 K 相同的尾处理。每个线程只读写自己片段的位置，不需要 smem 交换。
+            # 阶段 4b：各 split 写 FP32 workspace -> fence -> 计数 -> 最后 CTA 按 0..S-1 求和。
+            # 只写有效行，列补齐到 BN；各线程独占片段，无需 shared 交换。
             is_last = cutlass.Boolean(True)
+            tile_id = tile_m * tiles_n + tile_n
+            cW = cute.local_tile(
+                cute.make_identity_tensor((M, cute.size(mW, mode=[1]))), (cfg.bm, cfg.bn), (tile_m, tile_n)
+            )
+            tCcW = thr_mma.partition_C(cW)
             if cutlass.const_expr(self.split):
-                tile_id = tile_m * tiles_n + tile_n
-                cW = cute.local_tile(
-                    cute.make_identity_tensor((M, cute.size(mW, mode=[1]))), (cfg.bm, cfg.bn), (tile_m, tile_n)
-                )
-                tCcW = thr_mma.partition_C(cW)
                 tCgW = thr_mma.partition_C(cute.local_tile(mW[None, None, bidz], (cfg.bm, cfg.bn), (tile_m, tile_n)))
                 for i in cutlass.range_constexpr(cute.size(acc)):
                     if cute.elem_less(tCcW[i][0], M):
@@ -489,16 +479,17 @@ class Fp8GemmKernel:
         even = self.even
         tiler = (cfg.bm, cfg.bn, cfg.bk)
         coord = (tile_m, tile_n, None)
-        # 阶段 5：寄存器内融合 scale，乘法顺序 (acc * a_scale) * b_scale 与 CUTLASS EVT 树相同。
-        # 片段到 (行, 列) 的偏移是静态的：trace 期按偏移去重，每个不同的行/列只读一次 scale。
+        # 阶段 5：固定顺序 (acc * a_scale) * b_scale；trace 期按行/列去重 scale 读取。
         tCcC_local = thr_mma.partition_C(cute.make_identity_tensor((cfg.bm, cfg.bn)))
         row0, col0 = tCcC_local[0]
         offsets = [tCcC_local.layout(i) for i in range(cute.size(acc))]
-        sa = {r: sSA[row0 + r] for r in sorted({o[0] for o in offsets})}
-        sb = {c: sSB[col0 + c] for c in sorted({o[1] for o in offsets})}
+        # 标量索引读取 FP32；上游 Tensor 标注还包含切片和坐标张量的返回类型。
+        sa = {r: cast(cutlass.Float32, sSA[row0 + r]) for r in sorted({o[0] for o in offsets})}
+        sb = {c: cast(cutlass.Float32, sSB[col0 + c]) for c in sorted({o[1] for o in offsets})}
         out = cute.make_fragment_like(acc, self.out_dtype)
         for i in cutlass.range_constexpr(cute.size(acc)):
-            out[i] = ((acc[i] * sa[offsets[i][0]]) * sb[offsets[i][1]]).to(self.out_dtype)
+            value = cast(cutlass.Float32, acc[i])
+            out[i] = ((value * sa[offsets[i][0]]) * sb[offsets[i][1]]).to(self.out_dtype)
         cute.autovec_copy(out, thr_mma.partition_C(sC))
         cute.arch.sync_threads()
 

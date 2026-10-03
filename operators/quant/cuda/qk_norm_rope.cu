@@ -1,13 +1,11 @@
-// Qwen3.5 full attention 的 Q/K 预处理：每 head 1-centered RMSNorm + 部分 RoPE，一个 warp 处理一个 (token, head)。
+// Qwen3.5 attention 的 Q/K 预处理，一个 warp 处理一个 (token,head)。
 //
-//   q/k 投影 (BF16, 可带 stride) -> FP32 -> sum(x^2) -> x * inv_rms * (1 + w) -> BF16
-//                                                                              |
-//                         rotary 区按 (i, i + rotary_dim/2) 成对旋转 -> BF16 -> 连续输出
+//   BF16 Q/K 投影视图 -> FP32 1-centered RMSNorm -> BF16
+//                                                  |
+//                                部分 RoPE -> BF16 连续 Q/K
 //
-// 替换 Qwen3_5RMSNorm(q/k) + RotaryEmbedding 的约 20 个 torch kernel。舍入点与 eager 路径一致：norm 结果先舍到
-// BF16 再进 RoPE，RoPE 的两次乘法分别舍入（__fmul_rn）再相减，不收缩成 FMA。平方和按 lane 内顺序累加后 warp
-// 归约，与 torch mean 的归约次序不同，norm 输出可差 1 个 BF16 ulp。
-// 与 norm producer 同属「投影后、消费前」的激活预处理，放在本 extension 复用其 JIT 与 binding。
+// norm 后先舍回 BF16；RoPE 乘法分别舍入，不收缩成 FMA。
+// 平方和归约顺序与 torch mean 不同，norm 输出可差 1 个 BF16 ulp。
 
 #include <cuda_bf16.h>
 

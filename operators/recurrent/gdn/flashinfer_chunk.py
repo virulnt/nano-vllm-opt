@@ -1,7 +1,9 @@
-"""FlashInfer 预填充分块递归适配：FP32 状态转置与块起点检查点导出。
+"""FlashInfer GDN 预填充与块起点检查点导出。
 
-接口依据固定提交 7a13d7ba9b75c9bb9c02452df36e3f34417b5d57 的 gdn_prefill.py：
-log gate 是自然对数；每序列 checkpoint 数为 floor(length / 64)；indexed checkpoint 只用非 CP 路径。
+    pool [N,H,K,V] -> FP32 [N,H,V,K] -> packed prefill -> 末态 / 选中检查点回写
+
+接口固定于提交 7a13d7ba9b75c9bb9c02452df36e3f34417b5d57 的 gdn_prefill.py。
+log gate 用自然对数；每序列 floor(length/64) 个 checkpoint，索引导出仅支持非 CP 路径。
 """
 
 from collections.abc import Sequence
@@ -93,10 +95,8 @@ def chunk_gated_delta_rule_flashinfer(
         beta_is_logit: beta 是否为原始 logits；保持输入 dtype 决定的 sigmoid 舍入。
         state_pool, state_pool_scales, state_pool_rows: 可选活动池与唯一行索引，直接 gather 到
             FlashInfer 布局并把末态 scatter 回原池；此时 initial_state 必须为 None，返回末态为转置视图。
-        use_cp: 无导出时交给 FlashInfer 的 chunk 并行（CP）选择；``"auto"`` 用 FlashInfer 按
-            （序列数 × value head）与 SM 数的启发式（SM120 只在 B=1 这类并行度不足时开 CP；SM8x 只在
-            cc 8.0 开），``False`` 强制非 CP。有导出时 FlashInfer 的索引检查点只支持非 CP，
-            此参数不生效；传 ``True`` 且有导出时报错。
+        use_cp: 无导出时，``"auto"`` 用 FlashInfer 按序列/head 并行度与 SM 数选 chunk 并行，
+            False 强制关闭；索引导出只支持非 CP，导出时显式传 True 报错。
 
     Returns:
         输出 ``(1, T, HV, V)`` BF16 与末态 ``(N, HV, K, V)`` FP32。

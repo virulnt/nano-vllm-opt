@@ -1,8 +1,12 @@
-// GDN packed 变长预填充卷积：只复用 decode 的 W=4 数值定义，不经过 FLA。
-// 输出与 pool 写回分成两个同 stream 的 kernel，避免末尾 CTA 写回 history 时首部 CTA 仍在读取旧值。
-// 支持 BF16、最后维连续的输入（允许投影的行步长）、int32/int64 边界与 int64 slot。
-// _qkv 入口把输出直接拆成连续 Q/K/V，并可在写出前做 Q/K 的 L2 归一化：FlashInfer 预填充要求
-// 连续 Q/K/V 且自带独立 normalize_qk，融合后省掉三次 .contiguous() 拷贝与一次 Q/K 读写。
+// GDN 变长 prefill：复用 decode 的 W=4 卷积定义。
+//
+//   packed BF16 + 旧 history -> conv + SiLU -> packed / 连续 Q/K/V
+//                                                    |
+//                                            可选 Q/K L2 norm
+//   全部输出完成 -> 第二个 kernel 写回 history
+//
+// 两个 kernel 必须同 stream，避免旧 history 读完前被覆盖。
+// 输入末维连续、行步长可变；边界为 int32/int64，slot 为 int64。
 
 #include "conv_update.cuh"
 
@@ -36,11 +40,10 @@ struct QkvSplit {
     bool normalize;
 };
 
-// 复刻 FlashInfer 0.7.3 normalize_qk（D=128、BF16）的归约次序，使融合结果与独立 kernel 逐位一致：
-// 它用 16 个 lane 各顺序累加 8 个元素（ss = ss + r*r），再按 8/4/2/1 蝶形归约，最后
-// BF16(r * rsqrt(ss + 1e-6))。这里一个 warp 覆盖一个 head，lane j 持 4 个元素；奇 lane 接着
-// 偶 lane 的部分和继续累加，即得到对方 lane j/2 的同序部分和，再在奇 lane 间按 16/8/4/2 蝶形归约。
-// 浮点加法可交换，所以对称蝶形的每对加数与对方一致。调用方保证整个 warp 同在 Q 或 K 区间。
+// 对齐 FlashInfer 0.7.3 normalize_qk 的 BF16 舍入与求和顺序：
+//   偶 lane 的 4 项 -> 奇 lane 续加 4 项 -> 奇 lane 间 16/8/4/2 蝶形归约
+//   -> BF16(x * rsqrt(sum + 1e-6))
+// 一个满 warp 处理一个 Q/K head（D=128），等价于上游 16 lane 各累加 8 项。
 __device__ __forceinline__ BF16Channels<4> l2norm_head128(BF16Channels<4> y) {
     constexpr unsigned kFull = 0xffffffffu;
     const int lane = threadIdx.x & 31;
@@ -66,10 +69,9 @@ __device__ __forceinline__ BF16Channels<4> l2norm_head128(BF16Channels<4> y) {
     return y;
 }
 
-// CTA 独占时间 tile 与连续 channel；对齐输入每线程 4 个 channel，以 8 字节访问 x/y。
-// 向量路径每 CTA 一个 token，避免串行时间循环限制小 batch 的并行度；非对齐输入走
-// Vector=1 的 16-token 滑窗路径，摊薄 metadata 与历史读取。channel 放在 grid.x，
-// 相邻 CTA 覆盖相邻地址。tile 间不共享结果；pool 写回仍由后续 kernel 执行。
+// CTA 独占时间 tile 和 channel 段，tile 间无依赖。
+// 对齐路径：每 CTA 一个 token，每线程 4 个 channel（8 B）。
+// 标量路径：每 CTA 16-token 滑窗；两条路径均由后续 kernel 写回 pool。
 template <typename Index, int Vector, bool Split = false>
 __global__ void causal_conv_prefill_output_kernel(
     const __nv_bfloat16* x, const BF16x4* weight, const Index* cu,

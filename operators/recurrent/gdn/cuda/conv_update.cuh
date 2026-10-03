@@ -9,9 +9,7 @@ namespace conv_update {
 
 constexpr int kConvWidth = 4;
 
-/// 8 字节对齐的 4 个 BF16，用于把一个 channel 的整条 history 一次读入寄存器再整条写回。
-/// conv state 的 (slot, channel) 行在 [capacity, C, 4] 里正好是 8 字节，且首地址按 torch 的
-/// 分配粒度对齐，因此该向量化不需要改动 pool layout。
+/// 一条 history = 4 个 BF16 = 8 B，一次读写；调用方保证 pool 首地址 8 字节对齐。
 struct alignas(8) BF16x4 {
     __nv_bfloat16 v[kConvWidth];
 };
@@ -30,8 +28,7 @@ __device__ __forceinline__ __nv_bfloat16 conv_step(const BF16x4 &history, const 
     next.v[1] = history.v[2];
     next.v[2] = history.v[3];
     next.v[3] = current;
-    // conv 先舍回 BF16，再按 PyTorch opmath 计算 x * (1 / (1 + exp(-x)))。
-    // 不能把未舍入的 FP32 conv 直接送进 SiLU。
+    // 保留模型舍入点：FP32 conv -> BF16 -> FP32 SiLU -> BF16。
     const float convolved = __bfloat162float(__float2bfloat16(accumulator));
     return __float2bfloat16(convolved * (1.0f / (1.0f + expf(-convolved))));
 }

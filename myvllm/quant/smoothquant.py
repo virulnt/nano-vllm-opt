@@ -13,20 +13,8 @@ from myvllm.quant.artifact import (
     QuantConfigError,
 )
 
-# scale 与 absmax 的下界。LLMC 用的也是 1e-5：低于它的通道本来就没有信息量，
-# 再往下取只会让 1/w 把噪声放大成主导项。
+# 限制 scale / absmax 下界，避免近零通道的倒数放大噪声。
 DEFAULT_EPS = 1e-5
-
-# 每层可量化的 HF Linear（相对 `model.layers.<i>.` 的后缀）
-QUANTIZED_LINEARS = (
-    "self_attn.q_proj",
-    "self_attn.k_proj",
-    "self_attn.v_proj",
-    "self_attn.o_proj",
-    "mlp.gate_proj",
-    "mlp.up_proj",
-    "mlp.down_proj",
-)
 
 # 两组"norm -> 共享输入的 Linear"折叠对
 SMOOTH_GROUPS = {
@@ -41,9 +29,6 @@ SMOOTH_GROUPS = {
 # 会静默破坏等价性，因此只放行已确认乘 gamma 且层命名匹配 SMOOTH_GROUPS 的模型
 # （transformers 5.10.1 的 Qwen3RMSNorm / LlamaRMSNorm）。
 FOLDABLE_MODEL_TYPES = ("qwen3", "llama")
-
-
-# --- 纯函数 --------------------------------------------------------------------
 
 
 def check_foldable_model_type(model_type: object) -> None:
@@ -71,7 +56,7 @@ def compute_smooth_scale(
 ) -> torch.Tensor:
     """SmoothQuant 的逐输入通道缩放 `s_j = act_j^alpha / weight_j^(1-alpha)`。
 
-    全程 FP32：BF16 只有 8 位尾数，先取幂再相除会把舍入误差放大后永久烙进权重。
+    全程 FP32，避免 BF16 幂运算和除法的舍入误差固化到权重。
 
     与本地 llm-compressor 0.12.0 的指数公式一致：激活使用 ``alpha``，权重使用
     ``1-alpha``。llm-compressor 另外把权重动态范围乘以 2；这只给整组 scale 引入统一
@@ -134,8 +119,7 @@ def fold_rmsnorm_linears(
 ) -> None:
     """就地执行 `gamma /= s` 与 `W[:, j] *= s[j]`，保持各自原 dtype。
 
-    就地是有意的：Qwen3-4B 的一层权重就有上亿个元素，导出侧不该为一次对角缩放再留一份
-    副本。计算走 FP32、写回原 dtype，避免 BF16 上"先乘后除"把有效位磨掉。
+    就地更新避免复制整层权重；计算走 FP32，避免 BF16 乘除损失有效位。
     """
     if norm_weight.ndim != 1:
         raise QuantConfigError(f"norm_weight 必须是一维，实际 shape={tuple(norm_weight.shape)}")

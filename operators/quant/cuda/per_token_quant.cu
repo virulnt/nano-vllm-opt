@@ -31,17 +31,15 @@ namespace {
 
 constexpr int kMaxThreads = 256;
 constexpr int kVec = 8;  // 16-byte input vector access 的 16-bit 元素数。
-// vectorized 路径每线程缓存前 kCachedVec 个 uint4（最多 64 B），第二遍直接复用。K=4096、256 线程
-// 时每线程只有 2 个向量，整行都不回读；更宽的行超出部分回读 global。
+// 每线程缓存前 kCachedVec 个 uint4（最多 64 B），第二遍复用；超出部分回读 global。
 constexpr int kCachedVec = 4;
 
 static_assert(sizeof(c10::Float8_e4m3fn) == sizeof(__nv_fp8_e4m3),
               "torch 与 CUDA 的 E4M3 标量宽度必须一致，否则 reinterpret_cast 会错位");
 
-// per-token quant kernel：QuantPolicy 固定 FP8 的 scale 与 payload conversion。一个 block
-// 处理一行，vectorized 变体按 uint4 读、uint2 写，并把前 kCachedVec 轮输入留在寄存器里供第二遍复用；
-// scalar 变体处理 tail 或未对齐行。所有线程都到达 block reduction，尾部由 grid-stride
-// 条件屏蔽，数值 policy 不得改变此映射或同步边界。
+// 一个 CTA = 一行：absmax -> scale -> FP8；量化规则由 QuantPolicy 决定。
+// 对齐路径用 uint4 读、uint2 写并缓存前几轮；标量路径处理尾部/未对齐行。
+// 所有线程共同归约，尾元素用循环条件屏蔽，不能提前退出。
 template <typename scalar_t, bool Vectorized, typename QuantPolicy>
 __global__ void per_token_quant_kernel(const scalar_t *__restrict__ x,
                                        typename QuantPolicy::payload_t *__restrict__ q, float *__restrict__ scale,
@@ -66,8 +64,7 @@ __global__ void per_token_quant_kernel(const scalar_t *__restrict__ x,
                 absmax = fmaxf(absmax, fabsf(static_cast<float>(values[j])));
             }
         };
-        // cached 只用编译期下标访问，便于编译器分配到寄存器；不排除 spill，以 ptxas -v 的
-        // local memory 报告为准。
+        // 编译期下标便于寄存器分配；是否 spill 仍以 ptxas 的 local memory 报告为准。
 #pragma unroll
         for (int c = 0; c < kCachedVec; ++c) {
             const int i = threadIdx.x + c * blockDim.x;
@@ -161,15 +158,10 @@ std::vector<at::Tensor> per_token_quant_cuda_impl(const at::Tensor &x, at::Scala
                                                        (stride_q % kVec == 0) && is_aligned(x_ptr, 16) &&
                                                        is_aligned(q_ptr, 8);
                                const int threads = pick_threads(vectorized ? k / kVec : k);
-                               if (vectorized) {
-                                   per_token_quant_kernel<scalar_t, true, QuantPolicy><<<static_cast<int>(m), threads,
-                                                                                          0, stream>>>(
-                                       x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
-                               } else {
-                                   per_token_quant_kernel<scalar_t, false, QuantPolicy><<<static_cast<int>(m), threads,
-                                                                                           0, stream>>>(
-                                       x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
-                               }
+                               auto kernel = vectorized ? per_token_quant_kernel<scalar_t, true, QuantPolicy>
+                                                        : per_token_quant_kernel<scalar_t, false, QuantPolicy>;
+                               kernel<<<static_cast<int>(m), threads, 0, stream>>>(
+                                   x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
                            }));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -193,8 +185,7 @@ std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor &x) {
 
 }  // namespace nano_quant
 
-// operators.quant.cuda 的 PyTorch extension binding。整个 extension 只能有一处 PYBIND11_MODULE，
-// 其余 TU 的入口在这里前置声明后注册。
+// extension 只在此处绑定，其余源文件的入口统一声明、注册。
 namespace nano_fused_quant {
 
 std::vector<at::Tensor> rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &weight, double eps,

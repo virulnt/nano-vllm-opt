@@ -11,8 +11,7 @@
 
 namespace nano_activation_quant {
 
-// BF16 subnormal 行的 scale 可使 reciprocal 溢出。此时必须直接除法，避免 0 * Inf
-// 进入后续 clamp，同时保持小值的正确舍入比例。
+// subnormal scale 的倒数可能溢出；改用直接除法，避免 0 * Inf 并保留小值比例。
 __device__ __forceinline__ float quant_ratio(float value, float scale, float inv_scale) {
     return isfinite(inv_scale) ? value * inv_scale : __fdiv_rn(value, scale);
 }
@@ -24,8 +23,7 @@ __device__ __forceinline__ float fp8_scale(float absmax) {
     return absmax == 0.0f ? 1.0f : __fdiv_rn(absmax, kFp8E4M3Max);
 }
 
-// NaN 原样交给 E4M3 conversion；+-Inf 饱和为 E4M3 的最大有限值。NaN 不污染 scale 由各
-// kernel 的 absmax 归约（fmaxf 忽略 NaN）保证，不在本函数内处理。
+// NaN 保留、Inf 饱和；调用方用 fmaxf 求 absmax，避免 NaN 污染 scale。
 __device__ __forceinline__ __nv_fp8_e4m3 quantize_fp8(float value, float scale, float inv_scale) {
     if (value != value) {
         return __nv_fp8_e4m3(value);

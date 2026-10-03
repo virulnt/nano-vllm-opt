@@ -1,6 +1,11 @@
-"""原生 CUDA FP16/BF16 scatter 与 scale-only FP8 分页 KV store 的惰性加载和 Python 包装。
-缺 CUDA 或构建失败显式报错而不回退；量化写入将非有限向量编码为 ``scale=1, payload=0``，且不在 launch 前同步。
-本模块入口不接受驱逐分数页；带 ``score_sum`` 的写入见 ``operators.kv_scoring.cuda``。"""
+"""分页 KV 的 CUDA 入口，首次调用才加载 extension。
+
+    FP16/BF16 K/V --+-> 按 slot 原样 scatter
+                   +-> 按 (token,head) 量化 -> FP8 payload + FP32 scale
+
+非有限向量编码为 scale=1、payload=0；launch 前不同步。
+带分数页的入口见 operators.kv_scoring.cuda；CUDA 或构建不可用时直接报错。
+"""
 
 from __future__ import annotations
 
