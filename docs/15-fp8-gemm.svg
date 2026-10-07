@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1560" height="1711" viewBox="0 0 1560 1711">
+<title>15-fp8-gemm</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="48.00" y="38.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 15  ·  Qwen3.5-9B / RTX 5090</text>
+<text x="48.00" y="91.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="32" fill="#26364a" text-anchor="start">CuTe FP8 GEMM：分档、TMA 流水与 split-K</text>
+<text x="48.00" y="130.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="start">RTX 5090 / sm_120 路径 · 同一生产入口与 warmup 使用同一版本 · 其它已支持设备走各自实现，不静默换 backend</text>
+<polyline points="48.00,151.00 1512.00,151.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="174.00" width="1464.00" height="242.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="210.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#4566a9" text-anchor="start">A  /  执行计划：先按形状选配置，再编译/缓存</text>
+<rect x="68.00" y="238.00" width="332.00" height="124.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="234.00" y="271.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">输入契约</text>
+<text x="234.00" y="304.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">A_q [M,K]，W_q [N,K]</text>
+<text x="234.00" y="328.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">均为 FP8 E4M3</text>
+<text x="234.00" y="351.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">FP32 scale [M] / [N]</text>
+<rect x="432.00" y="238.00" width="332.00" height="124.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="598.00" y="271.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">select_tile</text>
+<text x="598.00" y="304.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">M / N / K + 设备信息</text>
+<text x="598.00" y="328.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">5090 计划表优先</text>
+<text x="598.00" y="351.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">未命中再按分档规则选择</text>
+<rect x="796.00" y="238.00" width="332.00" height="124.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="962.00" y="271.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">_plan</text>
+<text x="962.00" y="304.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">确定 BM / BN / BK</text>
+<text x="962.00" y="328.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">cfg.stages 与 splits</text>
+<text x="962.00" y="351.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">不在计时中做算法搜索</text>
+<rect x="1160.00" y="238.00" width="332.00" height="124.00" rx="10" fill="#ffffff" stroke="#4566a9" stroke-width="1.5"/>
+<text x="1326.00" y="271.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#4566a9" text-anchor="middle">CuTe sm_120</text>
+<text x="1326.00" y="304.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">TMA load + Tensor Core</text>
+<text x="1326.00" y="328.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">当前 compute stream 发射</text>
+<text x="1326.00" y="351.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">输出 [M,N] BF16 / FP16</text>
+<polyline points="404.00,300.00 428.00,300.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="419.00,304.00 428.00,300.00 419.00,296.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="768.00,300.00 792.00,300.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="783.00,304.00 792.00,300.00 783.00,296.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1132.00,300.00 1156.00,300.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="1147.00,304.00 1156.00,300.00 1147.00,296.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="48.00" y="440.00" width="1464.00" height="374.00" rx="10" fill="#f2eef8" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="476.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8062aa" text-anchor="start">B  /  Warp Specialization：一个 producer warp 与多组 MMA warps</text>
+<rect x="68.00" y="520.00" width="300.00" height="176.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
+<text x="218.00" y="553.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#b77836" text-anchor="middle">producer warp</text>
+<text x="218.00" y="586.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">producer_acquire：等 empty</text>
+<text x="218.00" y="610.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">TMA 装载 A/B 到 shared</text>
+<text x="218.00" y="633.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">producer_commit 推进流水</text>
+<text x="723.00" y="536.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">shared sA / sB · swizzle 布局 · 环形 stage</text>
+<rect x="418.00" y="570.00" width="190.00" height="76.00" rx="10" fill="#ffffff" stroke="#287e78" stroke-width="1.5"/>
+<text x="513.00" y="603.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="middle">stage 0</text>
+<text x="513.00" y="635.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#26364a" text-anchor="middle">FP8 tile</text>
+<rect x="628.00" y="570.00" width="190.00" height="76.00" rx="10" fill="#ffffff" stroke="#287e78" stroke-width="1.5"/>
+<text x="723.00" y="603.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="middle">stage 1</text>
+<text x="723.00" y="635.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#26364a" text-anchor="middle">FP8 tile</text>
+<rect x="838.00" y="570.00" width="190.00" height="76.00" rx="10" fill="#ffffff" stroke="#287e78" stroke-width="1.5"/>
+<text x="933.00" y="603.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="middle">stage 2</text>
+<text x="933.00" y="635.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#26364a" text-anchor="middle">FP8 tile</text>
+<rect x="1078.00" y="520.00" width="414.00" height="176.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
+<text x="1285.00" y="553.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#8062aa" text-anchor="middle">MMA warps</text>
+<text x="1285.00" y="586.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">consumer_wait：等 full</text>
+<text x="1285.00" y="610.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">ldmatrix → 寄存器双缓冲</text>
+<text x="1285.00" y="633.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">FP8 Tensor Core MMA</text>
+<text x="1285.00" y="657.00" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">FP32 accumulator</text>
+<polyline points="372.00,608.00 414.00,608.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="405.00,612.00 414.00,608.00 405.00,604.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1032.00,608.00 1074.00,608.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="1065.00,612.00 1074.00,608.00 1065.00,604.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1285.00,700.00 1285.00,748.00 218.00,748.00 218.00,700.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="222.00,709.00 218.00,700.00 214.00,709.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="418.00" y="696.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#26364a" text-anchor="start">consumer_release 在末条 MMA 后释放该 stage，</text>
+<text x="418.00" y="719.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#26364a" text-anchor="start">不能让 TMA 覆盖尚未读完的 shared 数据。</text>
+<text x="68.00" y="786.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">图中仅示意 3 个 stage；实际级数由 cfg.stages 决定。full 等 TMA 数据到齐，empty 等消费者释放。</text>
+<rect x="48.00" y="838.00" width="1464.00" height="288.00" rx="10" fill="#eaf6f3" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="874.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#287e78" text-anchor="start">C  /  可选 split-K：并行增加 CTA，最后到达者完成固定序归约</text>
+<rect x="68.00" y="902.00" width="332.00" height="150.00" rx="10" fill="#ffffff" stroke="#287e78" stroke-width="1.5"/>
+<text x="234.00" y="935.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="middle">各 split CTA</text>
+<text x="234.00" y="968.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">只计算自己的 K 段</text>
+<text x="234.00" y="992.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">部分和写入 FP32 workspace</text>
+<text x="234.00" y="1015.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">不先各自乘 scale</text>
+<rect x="432.00" y="902.00" width="332.00" height="150.00" rx="10" fill="#ffffff" stroke="#287e78" stroke-width="1.5"/>
+<text x="598.00" y="935.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="middle">发布与计数</text>
+<text x="598.00" y="968.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">fence + MMA 线程同步</text>
+<text x="598.00" y="992.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">atomic_add 到达计数</text>
+<text x="598.00" y="1015.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">判定是否最后一个 split</text>
+<rect x="796.00" y="902.00" width="332.00" height="150.00" rx="10" fill="#ffffff" stroke="#287e78" stroke-width="1.5"/>
+<text x="962.00" y="935.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="middle">最后到达 CTA</text>
+<text x="962.00" y="968.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">按 z=0..splits-1 顺序</text>
+<text x="962.00" y="992.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">累加全部 FP32 部分和</text>
+<text x="962.00" y="1015.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">与到达先后顺序无关</text>
+<rect x="1160.00" y="902.00" width="332.00" height="150.00" rx="10" fill="#ffffff" stroke="#287e78" stroke-width="1.5"/>
+<text x="1326.00" y="935.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#287e78" text-anchor="middle">复位并写输出</text>
+<text x="1326.00" y="968.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">到达计数器归零</text>
+<text x="1326.00" y="992.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">只由归约者执行 epilogue</text>
+<text x="1326.00" y="1015.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">其它 split 不写最终输出</text>
+<polyline points="404.00,977.00 428.00,977.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="419.00,981.00 428.00,977.00 419.00,973.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="768.00,977.00 792.00,977.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="783.00,981.00 792.00,977.00 783.00,973.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1132.00,977.00 1156.00,977.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="1147.00,981.00 1156.00,977.00 1147.00,973.00" fill="none" stroke="#287e78" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="68.00" y="1090.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">splits=1 时不走 workspace/计数器归约。自动 split-K 只用于 5090 计划表覆盖且 tile 匹配的形状；并非所有小 M 都切 K。</text>
+<rect x="48.00" y="1150.00" width="1464.00" height="260.00" rx="10" fill="#fff4e7" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="1186.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#b77836" text-anchor="start">D  /  Epilogue：寄存器内融合 scale，再经 shared 写回</text>
+<rect x="68.00" y="1214.00" width="332.00" height="132.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
+<text x="234.00" y="1247.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#b77836" text-anchor="middle">FP32 累加结果</text>
+<text x="234.00" y="1280.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">非 split 路径直接使用</text>
+<text x="234.00" y="1304.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">split 路径先完成固定序求和</text>
+<rect x="432.00" y="1214.00" width="332.00" height="132.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
+<text x="598.00" y="1247.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#b77836" text-anchor="middle">scale + cast</text>
+<text x="598.00" y="1280.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">(acc * s_A[m]) * s_W[n]</text>
+<text x="598.00" y="1304.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">转换为 BF16 / FP16</text>
+<text x="598.00" y="1327.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">不物化单独反量化张量</text>
+<rect x="796.00" y="1214.00" width="332.00" height="132.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
+<text x="962.00" y="1247.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#b77836" text-anchor="middle">stmatrix</text>
+<text x="962.00" y="1280.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">寄存器片段 → shared sC</text>
+<text x="962.00" y="1304.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">fence_proxy + MMA 同步</text>
+<text x="962.00" y="1327.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">复用 shared 前等待读取结束</text>
+<rect x="1160.00" y="1214.00" width="332.00" height="132.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
+<text x="1326.00" y="1247.20" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="20" fill="#b77836" text-anchor="middle">warp 0 TMA store</text>
+<text x="1326.00" y="1280.62" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">shared sC → 全局输出</text>
+<text x="1326.00" y="1304.08" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">commit / wait read 完成</text>
+<text x="1326.00" y="1327.54" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="middle">边界由 TMA 补零或裁剪</text>
+<polyline points="404.00,1280.00 428.00,1280.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="419.00,1284.00 428.00,1280.00 419.00,1276.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="768.00,1280.00 792.00,1280.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="783.00,1284.00 792.00,1280.00 783.00,1276.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1132.00,1280.00 1156.00,1280.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="1147.00,1284.00 1156.00,1280.00 1147.00,1276.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="68.00" y="1384.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">shared sC 的通用代理写入必须先对 TMA 异步代理可见。输出 store 的 commit/wait 不可省略。</text>
+<rect x="48.00" y="1434.00" width="1464.00" height="172.00" rx="10" fill="#f3f5f8" stroke="#d6e0e9" stroke-width="1.5"/>
+<text x="68.00" y="1470.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8794a3" text-anchor="start">E  /  正确性、capture 与计时边界</text>
+<text x="68.00" y="1510.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">warmup 必须在 capture 外完成首次编译和 split-K 计数器分配；相同设备并发 split-K 调用必须遵守计数器串行化契约。</text>
+<text x="68.00" y="1533.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">微基准：相同输入/scale 的 FP32 reference 校验，再与 torch._scaled_mm 默认算法成对计时；保留全部 GPU activity 和失败形状。</text>
+<text x="68.00" y="1556.94" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">分块与 split-K 可能改变 FP32 累加顺序，不改变 scale-only 数学契约；实现机制不等于已验证的性能收益。</text>
+<text x="48.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：operators/gemm/fp8/cute/{kernel.py,sm120.py} · 微基准：benchmark/gemm_tensorwise_bench.py</text>
+<text x="48.00" y="1675.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：M / N / K = a.shape[0] / b.shape[0] / a.shape[1] · BM / BN / BK = cfg.bm / cfg.bn / cfg.bk · A_q / s_A = x_q / x_scale · W_q / s_W = weight / weight_scale · N_SM = sm_count</text>
+<text x="48.00" y="1693.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">cfg.stages 为流水级数；splits 为 GEMM split-K 段数；两者由 tile / 执行计划确定，不是模型维度</text>
+</svg>

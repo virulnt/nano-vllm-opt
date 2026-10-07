@@ -904,9 +904,8 @@ _HOST_POOL_LOG = "HYBRID_PREFIX_HOST_POOL "
 def _hybrid_state_allocation(cell: dict) -> dict:
     """返回 cell 的 GDN 状态分配；host/staging 缺报时用引擎启动日志回填。
 
-    2026-09-25 之前的 worker 从 runner 上找 CPU 层，而它只挂在 worker.resources，
-    于是 host/staging 恒报 0。引擎建池时打印的 ``HYBRID_PREFIX_HOST_POOL`` 行来自真实
-    分配，可以替代；日志缺失时保持原值，不猜。
+    引擎启动日志中的 ``HYBRID_PREFIX_HOST_POOL`` 记录真实分配，可用于补全未回报的
+    host/staging 字段；日志缺失时保持原值，不推断容量。
     """
     allocation = dict(cell.get("observation", {}).get("hybrid_state_allocation") or {})
     if not allocation or allocation.get("host_checkpoint_slots"):
@@ -1169,7 +1168,7 @@ def _fmt_range(stats: dict, *, scale: float = 1.0, digits: int = 3) -> str:
 
 
 TABLE1_ROW_LABELS = {
-    "baseline": "Baseline（FLA recurrent + 独立 GatedNorm / producer）",
+    "baseline": "参考路径（归档结果）",
     "core_only": "+ CUDA core / GatedNorm",
     "producer_only": "+ Producer fusion（单独开启）",
     "core_producer": "完整优化",

@@ -920,7 +920,14 @@ def _pressure_observation(cell: dict, workload: dict) -> dict:
     in_system = [row["waiting_requests_mean"] + row["running_requests_mean"] for row in measurement]
     quarter = max(1, len(measurement) // 4)
     duration = cell.get("measurement_duration_s")
+    rollout = {}
+    if workload.get("traffic_pattern") == "rollout":
+        from benchmark.rollout_metrics import observe
+
+        rollout["rollout_metrics"] = observe(
+            cohort, cell["trace_stats"]["rollouts_per_prompt"], expected=cell["trace_stats"]["sequences"])
     return {
+        **rollout,
         **_whole_run_metrics(rows, cohort),
         **_surge_metrics(rows, cohort, per_request, workload),
         "waiting_first_quarter_mean": (sum(waiting[:quarter]) / quarter) if waiting else None,

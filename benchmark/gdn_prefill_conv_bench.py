@@ -1,8 +1,7 @@
 """GDN packed 预填充卷积冷 L2 对照，比较 torch 模型路径与 CUDA pool 原地写回。
 
-运行示例（在工作区根目录，借主工作区解释器，不执行 uv sync）：
-    PYTHONPATH=.:tests TORCH_EXTENSIONS_DIR=... \
-        /path/to/main/.venv/bin/python -m benchmark.gdn_prefill_conv_bench
+运行示例（仓库根目录）：
+    uv run python -m benchmark.gdn_prefill_conv_bench
 """
 
 from __future__ import annotations

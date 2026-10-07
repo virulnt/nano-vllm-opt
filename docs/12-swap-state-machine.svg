@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="2130" viewBox="0 0 1640 2130">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1640" height="2160" viewBox="0 0 1640 2160">
 <title>12-swap-state-machine</title>
 <rect width="100%" height="100%" fill="white"/>
 <text x="48.32" y="39.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">图 12  ·  主线 3 · 抢占恢复 · 9B / RTX 5090</text>
@@ -24,7 +24,7 @@
 <polyline points="612.00,338.00 786.00,338.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round"/>
 <polyline points="777.00,342.00 786.00,338.00 777.00,334.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="699.00" y="276.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="middle">can_append=false</text>
-<text x="699.00" y="299.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">抢占队尾（低水位见 E）</text>
+<text x="699.00" y="299.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="middle">抢占队尾（提前换出见 E）</text>
 <text x="699.00" y="363.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">lease + host pages</text>
 <text x="745.00" y="398.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">在途 swap-out 的独占块够用 → 本序列让位一步</text>
 <text x="745.03" y="416.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">不再多抢占一个请求</text>
@@ -35,7 +35,7 @@
 <polyline points="1435.00,378.00 1435.00,583.00 1314.00,583.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="1323.00,579.00 1314.00,583.00 1323.00,587.00" fill="none" stroke="#b77836" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1425.00" y="406.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="end">FIFO 队首</text>
-<text x="1425.00" y="429.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">free ≥ 需求 + 高水位余量（见 E），active 持有者 &lt; R</text>
+<text x="1425.00" y="429.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">free ≥ 需求 + 增长余量（见 E），active 持有者 &lt; R</text>
 <text x="1425.00" y="453.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">链式 hash 按 generation 缓存</text>
 <text x="1425.00" y="507.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">plan：驻留同内容块直接复用</text>
 <text x="1425.00" y="529.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b77836" text-anchor="end">只对 miss 块做 H2D</text>
@@ -121,8 +121,8 @@
 <text x="1261.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">free pages · 其它快照</text>
 <text x="80.00" y="1210.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">页字节数 = chunk_blocks * block_bytes；chunk_blocks = min(预算 // block_bytes, max_blocks)，block_bytes 含 KV payload 与 scale。</text>
 <text x="80.00" y="1234.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">一个快照 = 1 个 lease + KV 页 + ⌈gdn_bytes / page_bytes⌉ 个 GDN 页；预算至少要放得下一份满长度快照，否则启动时报错。</text>
-<text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB（9B 实测显式 8 GiB），hybrid_swap_chunk_bytes=16 MiB，hybrid_swap_max_checkpoints=None（按页数推导，保证 lease 不先于页耗尽），</text>
-<text x="80.00" y="1278.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">hybrid_swap_overflow=recompute，preemption_watermark=True；scale 页偏移按 FP32 对齐校验。</text>
+<text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB，chunk=16 MiB；rollout swap 为 24 GiB，Mooncake 前缀 CPU 为 32 GiB（不同实验）。</text>
+<text x="80.00" y="1278.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">max_checkpoints=None 按页数推导；overflow=recompute，preemption_watermark=True；scale 页偏移按 FP32 对齐。</text>
 <rect x="48.00" y="1330.00" width="1544.00" height="220.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
 <text x="66.00" y="1361.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">D  /  copy stream 数据路径 · 一个完成 event 同时覆盖 KV 与 GDN</text>
 <text x="70.00" y="1411.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">换出</text>
@@ -173,9 +173,9 @@
 <polyline points="1207.00,1492.00 1216.00,1488.00 1207.00,1484.00" fill="none" stroke="#8062aa" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1190.00" y="1446.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">块主序 staging；FP8 payload 按 raw bytes scatter；全命中 chunk 跳过</text>
 <rect x="48.00" y="1580.00" width="1544.00" height="460.00" rx="10" fill="#edf2fc" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="1611.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">E  /  抢占水位 · 高水位给准入与换回留增长余量，低水位按下一步需求提前一步换出（preemption_watermark=True，默认）</text>
+<text x="66.00" y="1611.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#4566a9" text-anchor="start">E  /  抢占水位 · 准入余量 + 提前换出；按实际块需求预测，不是固定显存百分比阈值</text>
 <polyline points="820.00,1630.00 820.00,2020.00" fill="none" stroke="#d6e0e9" stroke-width="1" stroke-linejoin="round"/>
-<text x="72.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">高水位 · _headroom：准入新请求 / 开始换回之前的容量判断（两种恢复方式都生效）</text>
+<text x="72.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">准入余量 · _headroom：接纳新请求 / 换回前检查容量（两种恢复方式都生效）</text>
 <text x="72.00" y="1684.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">running</text>
 <rect x="190.00" y="1668.00" width="26.00" height="22.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
 <rect x="220.00" y="1668.00" width="26.00" height="22.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
@@ -219,12 +219,12 @@
 <polyline points="370.00,1834.00 370.00,1890.00" fill="none" stroke="#26364a" stroke-width="1.5" stroke-linejoin="round"/>
 <text x="370.00" y="1909.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#26364a" text-anchor="middle">当前所需</text>
 <polyline points="560.00,1834.00 560.00,1890.00" fill="none" stroke="#26364a" stroke-width="1.5" stroke-linejoin="round"/>
-<text x="560.00" y="1909.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#26364a" text-anchor="middle">当前所需 + 余量（高水位线）</text>
+<text x="560.00" y="1909.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#26364a" text-anchor="middle">当前所需 + 增长余量</text>
 <text x="72.00" y="1953.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">只因余量推迟时计数 headroom_deferrals；不退而求其次，下一步重新核算。</text>
 <text x="72.00" y="1975.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">活动集合为空时余量为 0：否则池子只比 prompt 略大时会死锁（活性豁免）。</text>
 <text x="72.00" y="1997.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">best-effort：余量只是准入时刻的快照，减少而不消除换出 ↔ 换回乒乓。</text>
 <text x="72.00" y="2015.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">换回视野仅支持 hybrid_swap + 水位开启；不改变新请求准入或主动换出。</text>
-<text x="846.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">低水位 · _proactive_swap_out：每步 schedule 开头预检下一步（仅 hybrid_swap）</text>
+<text x="846.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">提前换出 · _proactive_swap_out：每步开头预检本步与下一步需求（仅 hybrid_swap）</text>
 <text x="1090.00" y="1677.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">step k</text>
 <text x="1282.00" y="1677.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">step k+1</text>
 <text x="1474.00" y="1677.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">step k+2</text>
@@ -238,14 +238,14 @@
 <rect x="1384.00" y="1688.00" width="180.00" height="52.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
 <text x="1474.00" y="1710.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">poll：D2H 落地，块回池</text>
 <text x="1474.00" y="1728.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">发起者才继续</text>
-<text x="846.00" y="1786.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">低水位</text>
+<text x="846.00" y="1786.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#4566a9" text-anchor="start">提前换出</text>
 <text x="846.00" y="1804.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">（提前一步）</text>
 <rect x="1000.00" y="1756.00" width="180.00" height="52.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
 <text x="1090.00" y="1778.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">预检：下一步盖不住</text>
 <text x="1090.00" y="1796.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="middle">→ 从队尾发起换出</text>
 <rect x="1192.00" y="1756.00" width="180.00" height="52.00" rx="10" fill="#eaf6f3" stroke="#287e78" stroke-width="1.5"/>
-<text x="1282.00" y="1778.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">poll：块恰好回池</text>
-<text x="1282.00" y="1796.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">没有请求停顿</text>
+<text x="1282.00" y="1778.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">若 D2H 完成则块回池</text>
+<text x="1282.00" y="1796.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#287e78" text-anchor="middle">可能避免额外停顿</text>
 <rect x="1384.00" y="1756.00" width="180.00" height="52.00" rx="10" fill="#f1f4f7" stroke="#728192" stroke-width="1.5"/>
 <text x="1474.00" y="1787.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#728192" text-anchor="middle">正常 decode</text>
 <polyline points="1181.00,1714.00 1191.00,1714.00" fill="none" stroke="#69798b" stroke-width="1.3" stroke-linejoin="round"/>
@@ -275,5 +275,6 @@
 <text x="787.00" y="2084.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / host</text>
 <rect x="1008.00" y="2075.00" width="11.00" height="11.00" fill="#b65869" stroke="#b65869" stroke-width="1"/>
 <text x="1027.00" y="2084.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">失败</text>
-<text x="48.00" y="2111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  engine/scheduler.py · engine/hybrid/swap.py · engine/kv/block_manager.py</text>
+<text x="48.00" y="2111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/engine/scheduler.py · myvllm/engine/hybrid/swap.py · myvllm/engine/kv/block_manager.py</text>
+<text x="48.00" y="2141.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：R = HybridStatePool.capacity</text>
 </svg>

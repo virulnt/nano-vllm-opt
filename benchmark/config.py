@@ -1,4 +1,4 @@
-"""README 各表的冻结定义：路径、臂、配对键、允许差异字段与样本门槛。
+"""引擎基准协议：路径、臂、配对键、允许差异字段与样本门槛。
 
 这里是「表结构」的唯一事实源。允许差异字段是刻意逐表写死的白名单而不是黑名单：
 新加一个引擎旋钮时，默认行为是「两臂之间它必须相同」，需要它变化的人得显式登记，
@@ -9,10 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-# 所有量化路径统一使用 FlashInfer；保留各臂的块大小以避免同时改变非目标变量。
-# README 冻结数字来自旧自研 decode 与 CUTLASS 2.x FP8 GEMM 批次，不代表当前配置的重新测量结果。
-#
-# 五表固定 `enforce_eager=False`，与生产默认值一致。host 检查点层与 hybrid_swap 的异步传输
+# attention 路径使用 FlashInfer；各臂的页长由协议固定，避免同时改变非目标变量。
+# 路径默认启用 CUDA Graph，各表可显式覆盖。host 检查点层与 hybrid_swap 的异步传输
 # 在 capture 之外排队，因此能与 graph 共存；Qwen3.5 hybrid decode 只回放精确 batch bucket，
 # 其余 batch 仍 eager。
 PATHS: dict[str, dict] = {
@@ -50,7 +48,7 @@ _FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "gdn_decode_core_backend": 
               "w8a8_producer_fusion": True, "w8a8_fp8_producer_backend": "cuda",
               "enable_prefix_cache": False}
 
-# 历史 Table 1 四臂身份保留在 TableSpec 供解析；运行时只剩 CUDA core 的两条 producer 臂。
+# TableSpec 保留结果解析所需的臂身份；可执行臂只比较 CUDA core 上的 producer 融合。
 FUSION_ARMS: dict[str, dict] = {
     "core_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
                   "gdn_decode_core_backend": "cuda", "w8a8_producer_fusion": False,
@@ -58,7 +56,7 @@ FUSION_ARMS: dict[str, dict] = {
     "core_producer": {"path": "w8a8_fp8kv", **_FUSION_ON},
 }
 
-# 历史容量/PPL结果不改写；新运行只关闭 producer 融合，GDN 仍使用唯一的 CUDA core。
+# 容量/PPL 默认关闭 producer 融合，GDN 使用 CUDA core。
 # BF16 档不写 `w8a8_producer_fusion`——没有 W8A8 时显式传 False 会被 Config 拒绝。
 QUANT_ARMS: dict[str, dict] = {
     "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "cuda",
@@ -220,8 +218,8 @@ def table_spec(table: str, matrix: dict | None = None) -> TableSpec:
     """按冻结矩阵选择已有臂与并发档，保留原有比较契约和样本量提示门槛。"""
     spec = TABLES[table]
     matrix = matrix or {}
-    # 冻结矩阵可改选基线臂（须是本表已有臂）：表 1 的 FLA 基线臂随 FLA 删除已不可运行，新批次以
-    # core_only 为基线；历史批次不写此键，沿用 TableSpec 的基线。
+    # 基线必须属于本表已知臂；可执行的 producer 消融显式选择 core_only。
+    # 未提供覆盖值时沿用 TableSpec，以保持已有结果的解析契约。
     baseline = matrix.get("baseline_arm", spec.baseline_arm)
     if baseline not in spec.arms:
         raise ValueError(f"{table}.baseline_arm={baseline!r} 不是本表的臂 {spec.arms}")

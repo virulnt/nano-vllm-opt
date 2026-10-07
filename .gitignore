@@ -217,7 +217,6 @@ AGENTS.md
 /benchmark/autodl/
 /benchmark/readme-4b.json
 /benchmark/readme-27b.json
-/benchmark/rollout_workload.py
 /benchmark/servegen-4b.json
 /benchmark/servegen-9b.json
 

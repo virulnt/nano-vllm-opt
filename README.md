@@ -12,7 +12,7 @@
 
 ## 性能
 
-环境：RTX 5090 32 GB（sm_120），CUDA 12.8，PyTorch 2.10，Qwen3.5-9B。除特别说明外均为 FP8 W8A8 + FP8 KV。
+记录环境：RTX 5090 32 GB（sm_120），CUDA 12.8，PyTorch 2.10，Qwen3.5-9B。除特别说明外均为 FP8 W8A8 + FP8 KV。以下为固定批次实测，不代表当前版本的重新测量。
 
 ### 量化
 
@@ -22,20 +22,11 @@
 | FP8 / BF16 | 10.23 GiB | 536,832 | 7.75 ms | 7.021 |
 | FP8 / FP8 | 10.23 GiB | 1,049,312 | 7.70 ms | 7.026 |
 
-BF16 KV 使用 `flash_attn` 与 256 token 的块，FP8 KV 使用 CUDA paged attention 与 16 token 的块。
+该批次 BF16 KV 与 FP8 KV 的页长分别为 256、16 token，表中结果是整条执行路径的比较，不是单独量化算子的收益。
 
 ### GDN 解码
 
-稳态 TPOT，输入 1,024 / 输出 256，C 为并发解码请求数。
-
-| 执行路径 | C=1 | C=8 | C=16 |
-| --- | ---: | ---: | ---: |
-| FLA 递归（历史基线，FLA 已移除） | 9.09 ms | 10.85 ms | 12.12 ms |
-| 仅 CUDA 解码 kernel | 7.94 ms | 8.40 ms | 8.92 ms |
-| 仅激活量化融合 | 8.18 ms | 9.75 ms | 10.99 ms |
-| 两者都开 | 7.30 ms | 7.59 ms | 8.04 ms |
-
-C=16 下降 33.7%，主要来自 CUDA kernel（单开 −26.4%）：FLA 路径每步要把状态从池里收集出来、算完再写回，自写 kernel 直接按 slot 读写状态池。
+CUDA core 直接按请求 slot 原地更新递归状态，并支持 FP8 状态与融合量化输出。单层递归 core 的 FlashInfer 对照及精度边界见[实测明细](docs/benchmark-details.md#gdn-decode-core-与-flashinfer)，测量入口为 `benchmark.gdn_decode_core_bench`；core 耗时不能代替模型级 TPOT。
 
 ### 混合前缀缓存
 
@@ -88,7 +79,7 @@ uv run python main.py --model "$FP8_MODEL" -p "介绍一下 KV Cache"
 uv run python main.py --model "$BF16_MODEL" --no-fp8-kv
 ```
 
-`main.py` 不带 `--model` 时默认加载 4B 的 FP8 产物（`~/huggingface/Qwen3.5-4B-W8A8-FP8`）。
+运行 9B 时须显式传入 `--model`，不要依赖默认模型路径。
 
 恢复侧的实验参数 `Config.hybrid_swap_restore_headroom_tokens` 默认为 `None`（hybrid swap 且水位开启时预留一整块增长空间）；显式 `0..kvcache_block_size` 只调整换回余量，要求 `preemption_watermark=True`，不改变新请求准入或主动换出。较短视野可能增加重复抢占，默认值未调整。
 
@@ -104,16 +95,22 @@ bash scripts/quantize_fp8.sh --model "$BF16_MODEL" --output "$FP8_MODEL"
 
 ## 性能配置与复现
 
-9B / RTX 5090 的[冻结配置](benchmark/readme-9b.json)、[编排入口](benchmark/experiments.py)及测量实现都在 `benchmark/`。权重与原始数据、测量结果不入库：先按上节准备两个模型目录，再从仓库根目录执行（`prepare_9b` 下载固定版本的 WikiText-2、Mooncake、ServeGen 数据并校验指纹；将配置中的 AutoDL 模型路径改成当前机器的绝对路径）：
+`benchmark/resume-9b.json` 固定权重容量、8 槽 GPU / 32 GiB CPU 的 Mooncake 前缀缓存，以及 256 条分组 rollout 的四臂对照。先准备模型目录并设置 `BF16_MODEL`、`FP8_MODEL`，再从仓库根目录执行：
 
 ```bash
-uv run python -m benchmark.prepare_9b --bf16-model "$BF16_MODEL" --fp8-model "$FP8_MODEL"
-uv run python -m benchmark.experiments pilot --config data/readme-9b-local.json --out data/readme-9b-run
-uv run python -m benchmark.experiments render --batch data/readme-9b-run
-# 中断后续跑：pilot 加 --resume，沿用同一 --config 和 --out
+uv run --with pyarrow python -m benchmark.resume prepare \
+  --bf16-model "$BF16_MODEL" --fp8-model "$FP8_MODEL" --out data/resume-inputs
+uv run python -m benchmark.experiments pilot \
+  --config data/resume-inputs/resume-9b-local.json --out data/resume-run
+uv run python -m benchmark.gemm_tensorwise_bench data/resume-gemm
+uv run python -m benchmark.gdn_decode_core_bench --out data/resume-gdn.json
+uv run python -m benchmark.resume render --batch data/resume-run \
+  --gemm data/resume-gemm/summary.json --gdn data/resume-gdn.json
 ```
 
-`render` 从已完成的结果生成 `data/readme-9b-run/readme-tables.md`，不重新跑 GPU；失败格或指纹不一致时拒绝出表。README 前缀缓存表中 295 槽两行来自另一个 300 s 批次，不在此 120 s 配置内，不能用上述单批次重现；历史数据与口径见[性能明细](docs/benchmark-details.md)。下载失败或外部模型/环境不匹配时需先解决前置条件，命令不会伪造结果。
+准备阶段校验固定数据与 token 指纹，不下载模型；测量续跑时给 `pilot` 加 `--resume`，沿用同一配置和输出目录。`render` 仅读取结果，生成 `resume-summary.json` 与 `resume-tables.md`，不重新运行 GPU。完整协议、输入说明与限制见[复现说明](docs/benchmark-details.md#简历指标复现入口)。
+
+新运行测量当前实现，不保证与记录数字完全一致，也不覆盖上述实测表。README 的 295 槽快照结果来自单独的 300 s 窗口，不在这套 8 槽配置内，不能混作同一组对照。
 
 ## 代码结构
 

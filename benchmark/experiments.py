@@ -1,11 +1,11 @@
-"""README 全量 benchmark 的两步入口。
+"""引擎 benchmark 的执行与汇总入口。
 
 ```bash
-# 跑全部 README 表；默认使用 benchmark/readme-9b.json。
-uv run python -m benchmark.experiments pilot --out data/readme-run
+# 使用已准备好的配置运行引擎实验。
+uv run python -m benchmark.experiments pilot --config data/resume-inputs/resume-9b-local.json --out data/resume-run
 
-# 纯 CPU 汇总为可复制到 README 的 Markdown。
-uv run python -m benchmark.experiments render --batch data/readme-run
+# rollout 与独立微基准的完整汇总见 benchmark.resume。
+uv run python -m benchmark.resume render --batch data/resume-run
 ```
 
 测量实现位于 `benchmark/`，换机时仍需准备模型与本机路径配置。
@@ -122,13 +122,13 @@ def main(argv=None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    pilot = sub.add_parser("pilot", help="跑完整 README benchmark")
+    pilot = sub.add_parser("pilot", help="运行配置中的引擎 benchmark")
     pilot.add_argument("--config", default=str(FULL_CONFIG), help="完整工作负载配置")
     pilot.add_argument("--out", required=True, help="本地结果目录（应为空；续跑时为中断的批次目录）")
     pilot.add_argument("--resume", action="store_true",
                        help="跳过同一冻结配置下已成功落盘的格")
 
-    render = sub.add_parser("render", help="从 pilot 结果生成 README 表格")
+    render = sub.add_parser("render", help="将 pilot 引擎结果汇总为 Markdown")
     render.add_argument("--batch", required=True, help="pilot 的输出目录")
 
     args = parser.parse_args(argv)
