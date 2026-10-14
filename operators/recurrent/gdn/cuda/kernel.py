@@ -246,11 +246,11 @@ def gdn_decode_core_packed(
         ba: ``[B, 2*HV]`` BF16 contiguous，前 HV 列是 b、后 HV 列是 a（`in_proj_ba` 的输出）。
         A_log: ``[HV]`` FP32。
         dt_bias: ``[HV]``，BF16 或 FP32（按参数实际 dtype）。
-        recurrent_state: ``[capacity, HV, K, V]``，**原地**改写 ``state_slots`` 指向的行。FP32 原样读写；
+        recurrent_state: ``[capacity, HV, K, V]``，**原地**改写 ``state_slots`` 指向的行。FP32 原样读写，BF16 写回舍入；
             float8_e4m3fn 为 GDN 同格式检查点的负载，每步反量化 → 更新 → 按列 absmax 重新量化写回。
         state_slots: ``[B]`` int64，互异且落在 ``[0, capacity)``；越界由 device assert 拦截。
         state_scale: 8-bit state 必传的 ``[capacity, HV, V]`` FP32 列缩放因子（与负载同步原地改写）；
-            FP32 state 必须为 ``None``。
+            FP32/BF16 state 必须为 ``None``。
         scale: ``None`` 表示 ``head_dim ** -0.5``。
 
     ``B=0`` 在解析 packed 指针偏移之前返回空结果、不写 state。
@@ -436,7 +436,7 @@ def checkpoint_quantize_state(src: torch.Tensor, q: torch.Tensor, scale: torch.T
     """把 FP32 递归状态量化写入 ``q``（float8_e4m3fn）与 ``scale``（每（层，头，v）一个 FP32）。
 
     Args:
-        src: ``(层, 头, K, V)`` FP32 CUDA；层内连续，层维可带步长（检查点池 ``[:, slot]`` 视图）。
+        src: ``(层, 头, K, V)`` FP32/BF16 CUDA；层内连续，层维可带步长（检查点池 ``[:, slot]`` 视图）。
         q: 与 ``src`` 同形状的 float8_e4m3fn 目标，布局约束同 ``src``。
         scale: ``(层, 头, V)`` FP32 目标，层内连续。
 
@@ -447,7 +447,7 @@ def checkpoint_quantize_state(src: torch.Tensor, q: torch.Tensor, scale: torch.T
 
 
 def checkpoint_dequantize_state(q: torch.Tensor, scale: torch.Tensor, dst: torch.Tensor) -> None:
-    """``checkpoint_quantize_state`` 的逆：``dst = float(q) * scale``，写入 FP32 ``dst``（形状同 ``q``）。
+    """``checkpoint_quantize_state`` 的逆：``dst = float(q) * scale``，写入 FP32/BF16 ``dst``（形状同 ``q``）。
 
     Raises:
         RuntimeError: CUDA 不可用，或 dtype、形状、设备、层内布局不符。

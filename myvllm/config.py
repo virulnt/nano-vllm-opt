@@ -10,6 +10,9 @@ if TYPE_CHECKING:
     from myvllm.quant.compressed_tensors import QuantArtifactMetadata
 
 
+DEFAULT_NUM_SPECULATIVE_TOKENS = 4
+
+
 @dataclass(slots=True)
 class Config:
     """引擎启动配置；跨模块执行路径由 preflight 统一解析。"""
@@ -40,6 +43,9 @@ class Config:
     # decode 步 attention 的 Q/K norm + RoPE：cuda 为单 kernel 融合（仅 Qwen3.5），unfused 走模型 torch 算子；
     # auto 在 Qwen3.5 上解析为 cuda。
     decode_qkv_preprocess_backend: str = "auto"
+    # auto 在兼容的 BF16 Qwen3.5 上选 CuTe；Q/K 不覆盖已绑定的普通 Decode CUDA 路径。
+    qwen35_qk_norm_rope_backend: str = "auto"
+    qwen35_final_rmsnorm_backend: str = "auto"
 
     # Qwen3.5 GDN backends。解码只有 CUDA 实现（auto 解析为 cuda，不支持即报错）；
     # 预填充分块递归只有 FlashInfer，短卷积默认自研 CUDA，torch 仅作参考路径。
@@ -47,6 +53,7 @@ class Config:
     gdn_decode_core_backend: str = "auto"
     gdn_prefill_conv_backend: str = "cuda"
     gdn_prefill_core_backend: str = "flashinfer"
+    gdn_prefill_gate_backend: str = "auto"
 
     # Active KV eviction 默认关闭
     kv_eviction_min_retained_tokens: int | None = None
@@ -72,12 +79,12 @@ class Config:
     # None：Qwen3.5 + 前缀缓存 + token 预算 >= 64 时选 in_kernel，否则选 step_end。
     hybrid_state_materialization: str | None = None
     # GPU / CPU 检查点共用格式，卷积状态不变；8-bit 递归状态按（层，头，v）存 FP32 scale。
-    # in_kernel 与步末保存同格式；8-bit 活动态与检查点必须同格式，FP32 转 8-bit 会引入量化误差。
-    # None：Qwen3.5 + 前缀缓存选 fp8，否则选 fp32。
+    # in_kernel 与步末保存同格式；浮点活动态转 8-bit 检查点会引入量化误差。
+    # None：Qwen3.5 + 前缀缓存沿用活动态格式，否则选 fp32。
     hybrid_state_checkpoint_dtype: str | None = None
-    # 递归状态支持 fp32 / fp8，卷积状态不变；fp8 仅支持 Qwen3.5。
-    # decode 每步反量化、更新、按（层，头，v）沿 K 取 absmax 重量化；同格式快照逐字段拷贝。
-    # None：Qwen3.5 选 fp8，否则选 fp32。
+    # 活动递归状态支持 fp32 / bf16 / fp8，卷积状态不变。BF16 每个 decode 位置写回时舍入；
+    # FP8 每步解码并按列重量化。swap 同格式逐字段复制，不经过前缀检查点格式。
+    # None：Qwen3.5 选 bf16，否则选 fp32。
     hybrid_state_active_dtype: str | None = None
 
     # Preemption recovery / hybrid swap。
@@ -107,8 +114,14 @@ class Config:
     # 投机解码。当前只支持 Qwen3.5 自带的 MTP 层做 draft：``mtp_model`` 指向
     # ``myvllm/quant/mtp_artifact.py`` 抽出的 BF16 ``mtp.*`` 产物目录。
     speculative_method: str | None = None
-    num_speculative_tokens: int = 3
+    num_speculative_tokens: int = DEFAULT_NUM_SPECULATIVE_TOKENS
     mtp_model: str | None = None
+    # 仅量化 draft 输出头；'unquantized' 使用目标头原精度，验证始终不受影响。
+    mtp_draft_head_quantization: str = "fp8"
+    # auto 在 SM89 / SM120 的 BF16 MTP + FP8 Draft Head 上选 cute_fused，否则选 separate。
+    mtp_draft_head_backend: str = "auto"
+    # 启用 MTP 时 auto 为非贪心 Verify 选 CuTe；Target 分布仍由同一个 Sampler.probs 构造。
+    mtp_rejection_backend: str = "auto"
     # draft 只在这个高频 token 子集上取 argmax（``myvllm/quant/mtp_draft_vocab.py`` 产出的 JSON）；
     # 验证仍用整词表，只影响接受率。None 表示 draft 用整词表。
     mtp_draft_vocab: str | None = None

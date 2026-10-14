@@ -31,6 +31,7 @@ class Qwen3_5RMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
+        self.final_backend = "torch"
         self.execution_plan = get_execution_plan()
         self.fp8_producer_backend = (
             get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
@@ -44,6 +45,14 @@ class Qwen3_5RMSNorm(nn.Module):
         output = x_f32 * torch.rsqrt(x_f32.pow(2).mean(-1, keepdim=True) + self.eps)
         output = (output * (1.0 + self.weight.float())).to(x.dtype)
         return output if residual is None else (output, residual)
+
+    def forward_final(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        if self.final_backend == "cute":
+            from operators.quant.cute import final_rmsnorm
+
+            return final_rmsnorm(x, residual, self.weight, self.eps)
+        output, _ = self(x, residual)
+        return output
 
     def forward_quantized(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         """融合 1-centered RMSNorm + per-token FP8 量化，保持 `weight_offset=1.0`。"""
@@ -124,6 +133,7 @@ class Qwen3_5Attention(nn.Module):
         self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
         # decode 步的 Q/K norm + RoPE 实现；由 set_decode_qkv_preprocess_backend 按 Config 绑定。
         self.decode_qkv_preprocess_backend = "unfused"
+        self.torch_qk_replacement = None
         qkv_plans = {proj.execution_plan for proj in (self.q_proj, self.k_proj, self.v_proj)}
         self.input_quant_fused = (
             len(qkv_plans) == 1
@@ -159,10 +169,13 @@ class Qwen3_5Attention(nn.Module):
         query, gate = q_and_gate.view(-1, self.num_heads, self.head_dim * 2).chunk(2, dim=-1)
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
+        qk_preprocess = self.torch_qk_replacement
         if self.decode_qkv_preprocess_backend == "cuda" and not get_context().is_prefill:
             from operators.quant.cuda import qk_rmsnorm_rope
 
-            query, key = qk_rmsnorm_rope(
+            qk_preprocess = qk_rmsnorm_rope
+        if qk_preprocess is not None:
+            query, key = qk_preprocess(
                 query, key, self.q_norm.weight, self.k_norm.weight, self.rotary_emb.cos_sin_cache, positions,
                 self.rotary_emb.rotary_dim, self.q_norm.eps,
             )
@@ -298,6 +311,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.decode_core_backend = "cuda"
         self.prefill_conv_backend = "torch"
         self.prefill_core_backend = "flashinfer"
+        self.prefill_gate_backend = "torch"
         self.flashinfer_workspace = {}
 
         self.decode_shared_quant = self._resolve_decode_shared_quant()
@@ -695,9 +709,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_qkv, z = self._split_qkvz(qkvz)
         query, key, value, qk_normalized = self._unfused_frontend(projected_qkv)
 
-        b, a = ba.split(self.num_value_heads, dim=-1)
-        beta = b.sigmoid().view(1, -1, self.num_value_heads)
-        gate = (-self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)).view(1, -1, self.num_value_heads)
+        if self.prefill_gate_backend == "cute":
+            from operators.recurrent.gdn.cute.prefill_gate import prefill_gate_beta
+
+            gate, beta = prefill_gate_beta(ba, self.A_log, self.dt_bias)
+        else:
+            b, a = ba.split(self.num_value_heads, dim=-1)
+            beta = b.sigmoid().view(1, -1, self.num_value_heads)
+            gate = (-self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)).view(1, -1, self.num_value_heads)
 
         if self.prefill_core_backend != "flashinfer":
             raise RuntimeError(f"GDN 预填充只有 FlashInfer 实现，当前 prefill_core_backend={self.prefill_core_backend!r}")
@@ -860,8 +879,7 @@ class Qwen3_5Model(nn.Module):
         residual = None
         for layer in self.layers:
             hidden_states, residual = layer(positions, hidden_states, residual)
-        hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+        return self.norm.forward_final(hidden_states, residual)
 
 
 class Qwen3_5ForCausalLM(nn.Module):
@@ -901,6 +919,11 @@ class Qwen3_5ForCausalLM(nn.Module):
         if backend not in ("torch", "cuda"):
             raise ValueError(f"未知 GDN prefill conv backend {backend!r}")
         return self._set_gdn_backend("prefill_conv_backend", backend)
+
+    def set_gdn_prefill_gate_backend(self, backend: str) -> int:
+        if backend not in ("torch", "cute"):
+            raise ValueError(f"未知 GDN prefill gate backend {backend!r}")
+        return self._set_gdn_backend("prefill_gate_backend", backend)
 
     def set_gdn_prefill_core_backend(self, backend: str) -> int:
         if backend != "flashinfer":

@@ -20,9 +20,13 @@ from myvllm.layers.linear import (
 from myvllm.layers.quant import set_fp8_quant_backend
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.models.qwen3 import Qwen3ForCausalLM
-from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM
+from myvllm.models.qwen3_5 import Qwen3_5Attention, Qwen3_5ForCausalLM
 from myvllm.utils.loader import load_model
-from operators.recurrent.gdn.checkpoint_contracts import QUANTIZED_CHECKPOINT_DTYPES, checkpoint_payload_dtype
+from operators.recurrent.gdn.checkpoint_contracts import (
+    FLOAT_STATE_DTYPES,
+    QUANTIZED_CHECKPOINT_DTYPES,
+    checkpoint_payload_dtype,
+)
 
 MODEL_REGISTRY = {
     "Qwen3ForCausalLM": Qwen3ForCausalLM,
@@ -100,8 +104,8 @@ def _warmup_cute_gemm(model, config) -> None:
     """graph capture 与首个请求之前，按量化投影的 (N, K) 预编译 CuTe GEMM 会用到的全部组合。
 
     M 覆盖到 prefill token 预算与 decode / MTP 验证批行数中的较大者；超出这个范围的 M 不会出现在
-    前向里。capture 内首次编译会显式报错（见 operators.gemm.fp8.cute.kernel）。MTP draft 层是 BF16，
-    不走 FP8 GEMM，不需要预热。
+    前向里。capture 内首次编译会显式报错（见 operators.gemm.fp8.cute.kernel）。
+    MTP 层保留 BF16；它的独立 FP8 输出头由 runner 预热，不参与验证 graph。
     """
     if config.quantization != "w8a8_fp8" or config.w8a8_fp8_gemm_backend != "cute":
         return
@@ -175,11 +179,10 @@ def _warmup_gdn_decode_core(config) -> None:
     conv_dim = 2 * key_heads * head_dim + value_heads * hf_config.linear_value_head_dim
     device = torch.device("cuda", torch.cuda.current_device())
     value_dim = hf_config.linear_value_head_dim
-    # 按活动态格式预热对应模板实例：8-bit 实例各有独立的零 spill 门禁，也要在 capture 前触发。
-    quantized_state = config.hybrid_state_active_dtype in QUANTIZED_CHECKPOINT_DTYPES
-    state_dtype = (
-        checkpoint_payload_dtype(config.hybrid_state_active_dtype) if quantized_state else torch.float32
-    )
+    # 每种存储格式有独立的零 spill 门禁，按实际池格式预热。
+    state_format = config.hybrid_state_active_dtype
+    quantized_state = state_format in QUANTIZED_CHECKPOINT_DTYPES
+    state_dtype = checkpoint_payload_dtype(state_format) if quantized_state else FLOAT_STATE_DTYPES[state_format]
     state = torch.zeros(1, value_heads, head_dim, value_dim, dtype=state_dtype, device=device)
     gdn_decode_core_gated_norm_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
@@ -235,6 +238,27 @@ def _warmup_gdn_flashinfer(config) -> None:
             export_scales=scales, query_lengths=(tokens,),
         )
     torch.cuda.synchronize()
+
+
+def bind_qwen35_cute_producers(model, mtp, config) -> None:
+    """在首次 warmup 前替换已显式选择的 producer，不更改默认或 graph 的边界。"""
+    if config.qwen35_qk_norm_rope_backend == "cute":
+        from operators.quant.cute import qk_rmsnorm_rope
+
+        for root in (model, mtp):
+            if root is None:
+                continue
+            for module in root.modules():
+                if isinstance(module, Qwen3_5Attention):
+                    if module.q_norm.eps != module.k_norm.eps:
+                        raise ValueError("CuTe Q/K norm 要求 q_norm 与 k_norm 的 eps 相同")
+                    module.torch_qk_replacement = qk_rmsnorm_rope
+    if config.qwen35_final_rmsnorm_backend == "cute":
+        model.model.norm.final_backend = "cute"
+        if mtp is not None:
+            mtp.norm.final_backend = "cute"
+    if config.gdn_prefill_gate_backend == "cute":
+        model.set_gdn_prefill_gate_backend("cute")
 
 
 def bind_model_backends(model, config, enforce_eager: bool) -> int:

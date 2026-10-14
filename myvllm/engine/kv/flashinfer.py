@@ -52,7 +52,7 @@ class _GatherIndexStaging:
         buffer = self._buffers[slot]
         if buffer is None or buffer.numel() < total:
             capacity = max(total, 2 * buffer.numel() if buffer is not None else 4096)
-            self._buffers[slot] = buffer = torch.empty(capacity, dtype=torch.int32, pin_memory=True)
+            self._buffers[slot] = buffer = torch.empty(capacity, dtype=torch.int32, device="cpu", pin_memory=True)
         return buffer[:total], slot
 
     def record(self, slot: int) -> None:
@@ -113,7 +113,7 @@ class FlashInferRuntime:
     """每个 runner 一份工作区；每个 (模式, graph bucket, plan_key) 一个 wrapper。
 
     graph bucket 的 wrapper 持有固定地址的分页索引缓冲，CUDA graph 捕获其 ``run()``；每次 replay 前
-    在 capture 外重新 ``plan()``，把本批索引写进同一组缓冲。
+    在 capture 外重新 ``plan()``，把本批索引写进同一组缓冲。decode 的 split 拓扑由 FlashInfer 固定。
 
     int workspace（FlashInfer 的规划信息）不用 wrapper 自带的 8 MiB：graph bucket 与混合批的分组 wrapper
     多在 KV 分配之后才创建，按个数累计会超出显存预算。所有 graph bucket 共用一份（任一 bucket 都在
@@ -169,9 +169,9 @@ class FlashInferRuntime:
         import flashinfer
 
         key = (mode, graph_batch, plan_key)
-        wrapper = self._wrappers.get(key)
-        if wrapper is not None:
-            return wrapper
+        entry = self._wrappers.get(key)
+        if entry is not None:
+            return entry
         graph = {}
         if graph_batch is not None:
             graph = {
@@ -201,20 +201,20 @@ class FlashInferRuntime:
         int_workspace = (self._graph_int_workspace if graph
                          else torch.empty(_INT_WORKSPACE_BYTES, dtype=torch.uint8, device="cuda"))
         wrapper.reset_workspace_buffer(self.workspace, int_workspace)
-        self._wrappers[key] = wrapper
-        return wrapper
+        entry = (wrapper, torch.cuda.Event())
+        self._wrappers[key] = entry
+        return entry
 
     def _prepare(self, query_lengths, key_lengths, block_tables, *, decode, graph_batch, plan_key):
         mode = "decode" if decode else "ragged" if block_tables is None else "paged"
-        wrapper = self._wrapper(mode, graph_batch, plan_key, sum(query_lengths))
+        wrapper, uploaded = self._wrapper(mode, graph_batch, plan_key, sum(query_lengths))
         cu_q = _host_int32([0, *accumulate(query_lengths)])
         common = {"q_data_type": self.dtype, "kv_data_type": self.kv_dtype, "sm_scale": self.head_dim**-0.5}
         token_head_scales = self.kv_dtype == torch.float8_e4m3fn and mode != "ragged"
         if mode == "ragged":
             # 新鲜 prefill 读本步原精度 K/V，即使缓存 payload 是 FP8。
             common["kv_data_type"] = self.dtype
-            wrapper.plan(cu_q, _host_int32([0, *accumulate(key_lengths)]), self.num_heads, self.num_kv_heads,
-                         self.head_dim, causal=True, **common)
+            args = (cu_q, _host_int32([0, *accumulate(key_lengths)]), self.num_heads, self.num_kv_heads, self.head_dim)
         else:
             lengths = np.asarray(key_lengths, dtype=np.int64)
             counts = -(-lengths // self.block_size)
@@ -222,11 +222,19 @@ class FlashInferRuntime:
                     _host_int32(np.where(lengths > 0, (lengths - 1) % self.block_size + 1, 0)),
                     self.num_heads, self.num_kv_heads, self.head_dim, self.block_size)
             common["use_token_head_sf"] = token_head_scales
-            if decode:
-                # 固定 split 拓扑由 FlashInfer graph-aware planner 保证；每次 replay 前重新规划。
-                wrapper.plan(*args, **common)
-            else:
-                wrapper.plan(cu_q, *args, causal=True, **common)
+            if not decode:
+                args = (cu_q, *args)
+        if not decode:
+            common["causal"] = True
+
+        # FlashInfer 在 CPU 上覆写同一个 wrapper 的 pinned workspace，再异步上传。
+        # 只等上次规划的 H2D，不等该规划之后提交的 attention；首次调用时 event 尚未记录，无需等待。
+        uploaded.synchronize()
+        try:
+            wrapper.plan(*args, **common)
+        finally:
+            # 即使规划异常退出，也保护可能已提交的拷贝。
+            uploaded.record()
         return FlashInferPlan(wrapper, token_head_scales, common["sm_scale"])
 
 

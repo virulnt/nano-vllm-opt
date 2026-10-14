@@ -83,7 +83,7 @@ def chunk_gated_delta_rule_flashinfer(
         initial_state: FP32 ``(N, HV, K, V)``，None 表示零初态。
         cu_seqlens: CUDA int32/int64 ``(N + 1,)`` packed 序列偏移。
         export_slot: int32 ``(sum(ceil(length / 64)),)``，全局块号到池行，-1 跳过。
-        export_states: 连续 ``(R, HV, K, V)`` FP32/float8_e4m3fn 池；只写选中行。
+        export_states: 连续 ``(R, HV, K, V)`` FP32/BF16/float8_e4m3fn 池；只写选中行。
         export_scales: 8-bit 池必需的连续 FP32 ``(R, HV, V)`` 列缩放因子。
         use_qk_l2norm_in_kernel: FP32 L2 归一化、eps=1e-6 后舍入到输入 dtype（FlashInfer normalize_qk）。
         query_lengths: 必填的 host 序列长度，避免读取 device cu_seqlens 引入同步。
@@ -152,10 +152,10 @@ def chunk_gated_delta_rule_flashinfer(
         if export_slot.shape != (offsets[-1],) or export_slot.dtype != torch.int32:
             raise ValueError("export_slot 必须为全局块数长度的 int32 向量")
         if (
-            export_states.dtype not in (torch.float32, torch.float8_e4m3fn)
+            export_states.dtype not in (torch.float32, torch.bfloat16, torch.float8_e4m3fn)
             or not export_states.is_contiguous()
         ):
-            raise ValueError("导出池必须为连续 FP32/float8_e4m3fn")
+            raise ValueError("导出池必须为连续 FP32/BF16/float8_e4m3fn")
         if export_states.shape[1:] != (heads, dk, dv):
             raise ValueError("导出池必须为 (R, HV, K, V)")
         if quantized and (

@@ -19,6 +19,9 @@ import cutlass
 import torch
 from cutlass import cute
 
+from operators.common.cute.reduction import INVALID_INDEX
+from operators.sampling.cute.argmax import _launch_argmax_tiles
+
 __all__ = ["Fp8GemmKernel", "TileConfig", "fp8_gemm"]
 
 _MMA_SHAPE = (16, 8, 32)
@@ -109,6 +112,9 @@ class Fp8GemmKernel:
     ``even=True`` 要求 M/N/K 分别为 BM/BN/BK 的倍数，省去边界谓词；否则统一用带谓词路径，
     不在主循环混入整块/尾块双分支，避免重复地址计算与搬运指令。
 
+    ``argmax=True`` 时 c_ptr 是 [M, tiles_n, 2] 的 Int32 缓冲，每个 pair 保存 BF16 舍入后的分数位模式
+    （拓宽到 FP32）和逻辑列号；valid_n 之外的列不参与归约。
+
     ``splits > 1`` 是 split-K 版本（段数是编译期常量，归约时各段读回可以并发发出），额外要求：
     - ``ws_ptr``：FP32 workspace，(splits, M, ldw)，ldw = ceil(N / BN) * BN；不需要清零，每个 split
       在计数前写完自己负责的全部有效行；
@@ -118,13 +124,18 @@ class Fp8GemmKernel:
     - ``k_per``：每个 split 的 k-tile 数，调用方保证 (splits - 1) * k_per < k_tiles，即每个 split 非空。
     """
 
-    def __init__(self, cfg: TileConfig, out_dtype: type[cutlass.Numeric], even: bool, splits: int = 1):
+    def __init__(
+        self, cfg: TileConfig, out_dtype: type[cutlass.Numeric], even: bool, splits: int = 1, *, argmax: bool = False,
+    ):
         cfg.validate()
         if splits < 1:
             raise ValueError("splits 必须 >= 1")
+        if argmax and out_dtype is not cutlass.BFloat16:
+            raise ValueError("FP8 GEMM+Argmax 要求 BF16 舍入")
         self.cfg = cfg
         self.out_dtype = out_dtype
         self.even = even
+        self.argmax = argmax
         self.splits = splits
         self.split = splits > 1
 
@@ -146,6 +157,8 @@ class Fp8GemmKernel:
         raster: cutlass.Int32,
         k_per: cutlass.Int32,
         stream: cuda.CUstream,
+        valid_n: cutlass.Int32 = 0,
+        output_ptr: cute.Pointer = None,
     ):
         cfg = self.cfg
         # 对齐假设写进类型，cp.async 与 16 B 写回才能证明向量化合法。
@@ -155,7 +168,11 @@ class Fp8GemmKernel:
         ldb = cute.assume(ldb, divby=16)
         mA = cute.make_tensor(a_ptr, cute.make_layout((m, k), stride=(lda, 1)))  # (M, K)，FP8
         mB = cute.make_tensor(b_ptr, cute.make_layout((n, k), stride=(ldb, 1)))  # (N, K)，FP8
-        mC = cute.make_tensor(c_ptr, cute.make_layout((m, n), stride=(n, 1)))  # (M, N)，BF16/FP16
+        tiles_n = cute.ceil_div(n, cfg.bn)
+        if cutlass.const_expr(self.argmax):
+            mC = cute.make_tensor(c_ptr, cute.make_layout((m, tiles_n, 2), stride=(2 * tiles_n, 2, 1)))
+        else:
+            mC = cute.make_tensor(c_ptr, cute.make_layout((m, n), stride=(n, 1)))  # (M, N)，BF16/FP16
         mSA = cute.make_tensor(a_scale_ptr, cute.make_layout(m))  # (M,)，FP32
         mSB = cute.make_tensor(b_scale_ptr, cute.make_layout(n))  # (N,)，FP32
 
@@ -187,16 +204,18 @@ class Fp8GemmKernel:
 
         # 光栅化：沿 M 方向每 raster 个 CTA 一组再推进 N，让同组共享 B 列块、提高 L2 复用。
         tiles_m = cute.ceil_div(m, cfg.bm)
-        tiles_n = cute.ceil_div(n, cfg.bn)
         ldw = tiles_n * cfg.bn
         mW = cute.make_tensor(ws_ptr, cute.make_layout((m, ldw, self.splits), stride=(ldw, 1, m * ldw)))  # (M, ldw, S)，FP32
         self.kernel(
-            mA, mB, mSA, mSB, mC, mW, cnt_ptr, sA_layout, sB_layout, sC_layout, g2s, s2g, mma, raster, k_per
+            mA, mB, mSA, mSB, mC, mW, cnt_ptr, sA_layout, sB_layout, sC_layout, g2s, s2g, mma, raster, k_per, valid_n
         ).launch(
             grid=(tiles_m * raster, cute.ceil_div(tiles_n, raster), self.splits),
             block=(cfg.threads, 1, 1),
             stream=stream,
         )
+        if cutlass.const_expr(self.argmax):
+            # 同一 TVM-FFI 调用连续发射两阶段，避免中间回到 Python、拉大短 kernel 间隙。
+            _launch_argmax_tiles(c_ptr, output_ptr, m, tiles_n, stream)
 
     @cute.kernel
     def kernel(
@@ -216,6 +235,7 @@ class Fp8GemmKernel:
         mma: cute.TiledMma,
         raster: cutlass.Int32,
         k_per: cutlass.Int32,
+        valid_n: cutlass.Int32,
     ):
         cfg = self.cfg
         even = self.even
@@ -234,7 +254,10 @@ class Fp8GemmKernel:
             # 阶段 1：CTA 视图。通用版本把 K 余数放到第一个 k-tile：整体左移 residue，越界列由坐标判定跳过。
             gA = cute.local_tile(mA, tiler, coord, proj=(1, None, 1))  # (BM, BK, k_tiles)
             gB = cute.local_tile(mB, tiler, coord, proj=(None, 1, 1))  # (BN, BK, k_tiles)
-            gC = cute.local_tile(mC, tiler, coord, proj=(1, 1, None))  # (BM, BN)
+            if cutlass.const_expr(self.argmax):
+                gC = mC
+            else:
+                gC = cute.local_tile(mC, tiler, coord, proj=(1, 1, None))  # (BM, BN)
             residue = K - cutlass.Int32(cfg.bk) * cute.size(gA, mode=[2])  # <= 0，且是 16 的倍数
             cA = cute.local_tile(cute.make_identity_tensor(mA.shape), tiler, coord, proj=(1, None, 1))
             cB = cute.local_tile(cute.make_identity_tensor(mB.shape), tiler, coord, proj=(None, 1, 1))
@@ -365,8 +388,10 @@ class Fp8GemmKernel:
             tCsB = thr_mma.partition_B(sB)
             tCrA = mma.make_fragment_A(tCsA[None, None, None, 0])  # (MMA, MMA_M, MMA_K)
             tCrB = mma.make_fragment_B(tCsB[None, None, None, 0])  # (MMA, MMA_N, MMA_K)
-            tCgC = thr_mma.partition_C(gC)
-            acc = mma.make_fragment_C(tCgC)  # (MMA, MMA_M, MMA_N)，FP32
+            if cutlass.const_expr(self.argmax):
+                acc = mma.make_fragment_C(thr_mma.partition_C(sC))
+            else:
+                acc = mma.make_fragment_C(thr_mma.partition_C(gC))  # (MMA, MMA_M, MMA_N)，FP32
             acc.fill(0.0)
 
             s2r_A = cute.make_tiled_copy_A(
@@ -455,7 +480,7 @@ class Fp8GemmKernel:
                     if tidx == 0:
                         # 本 launch 内不会再有 CTA 访问这个计数器；复位后同 stream 的下一次 launch 可直接复用。
                         cute.make_tensor(cnt_ptr + tile_id, cute.make_layout(1))[0] = cutlass.Int32(0)
-                self._epilogue(acc, mma, sSA, sSB, sC, gC, s2g, tidx, tile_m, tile_n, M, N)
+                self._epilogue(acc, mma, sSA, sSB, sC, gC, s2g, tidx, tile_m, tile_n, M, N, valid_n)
 
     @cute.jit
     def _epilogue(
@@ -472,8 +497,9 @@ class Fp8GemmKernel:
         tile_n: cutlass.Int32,
         M: cutlass.Int32,
         N: cutlass.Int32,
+        valid_n: cutlass.Int32,
     ):
-        """阶段 5–6：融合 scale 并写回 BF16/FP16；split-K 时只由最后到达的 CTA 调用。"""
+        """融合 scale 后写回 BF16/FP16 或 tile 最大值；split-K 仅由最后到达的 CTA 写。"""
         cfg = self.cfg
         thr_mma = mma.get_slice(tidx)
         even = self.even
@@ -493,21 +519,57 @@ class Fp8GemmKernel:
         cute.autovec_copy(out, thr_mma.partition_C(sC))
         cute.arch.sync_threads()
 
-        # 阶段 6：smem -> gmem，每线程 16 B；N 是 8 的倍数，所以 16 B 向量要么全在界内要么全越界。
-        thr_s2g = s2g.get_slice(tidx)
-        tDsC = thr_s2g.partition_S(sC)
-        tDgC = thr_s2g.partition_D(gC)
-        tDrC = cute.make_fragment_like(tDsC, self.out_dtype)
-        cute.autovec_copy(tDsC, tDrC)
-        if cutlass.const_expr(even):
-            cute.copy(s2g, tDrC, tDgC)
+        if cutlass.const_expr(self.argmax):
+            self._store_argmax_tiles(sC, gC, tidx % 32, tidx // 32, tile_m, tile_n, M, valid_n)
         else:
-            cC = cute.local_tile(cute.make_identity_tensor((M, N)), tiler, coord, proj=(1, 1, None))
-            tDcC = thr_s2g.partition_S(cC)
-            for i in cutlass.range_constexpr(cute.size(tDrC, mode=[1])):
-                for j in cutlass.range_constexpr(cute.size(tDrC, mode=[2])):
-                    if cute.elem_less(tDcC[0, i, j][0], M) and cute.elem_less(tDcC[0, i, j][1], N):
-                        cute.copy(s2g, tDrC[None, i, j], tDgC[None, i, j])
+            # N 是 8 的倍数，所以 16 B 向量要么全在界内要么全越界。
+            thr_s2g = s2g.get_slice(tidx)
+            tDsC = thr_s2g.partition_S(sC)
+            tDgC = thr_s2g.partition_D(gC)
+            tDrC = cute.make_fragment_like(tDsC, self.out_dtype)
+            cute.autovec_copy(tDsC, tDrC)
+            if cutlass.const_expr(even):
+                cute.copy(s2g, tDrC, tDgC)
+            else:
+                cC = cute.local_tile(cute.make_identity_tensor((M, N)), tiler, coord, proj=(1, 1, None))
+                tDcC = thr_s2g.partition_S(cC)
+                for i in cutlass.range_constexpr(cute.size(tDrC, mode=[1])):
+                    for j in cutlass.range_constexpr(cute.size(tDrC, mode=[2])):
+                        if cute.elem_less(tDcC[0, i, j][0], M) and cute.elem_less(tDcC[0, i, j][1], N):
+                            cute.copy(s2g, tDrC[None, i, j], tDgC[None, i, j])
+
+    @cute.jit
+    def _store_argmax_tiles(self, sC, pairs, lane, warp, tile_m, tile_n, rows, valid_n):
+        cfg = self.cfg
+        warps = cfg.threads // 32
+        # 共享内存已是 BF16，与未融合写回的舍入点相同；补齐列不参与比较。
+        for i in cutlass.range_constexpr(cute.ceil_div(cfg.bm, warps)):
+            row = warp + i * warps
+            global_row = tile_m * cfg.bm + row
+            if (row < cfg.bm) & (global_row < rows):
+                packed = cutlass.Uint32(0)
+                for j in cutlass.range_constexpr(cfg.bn // 32):
+                    col = lane + j * 32
+                    if tile_n * cfg.bn + col < valid_n:
+                        bits = cutlass.Uint32(sC[row, col].bitcast(cutlass.Uint16))
+                        # 高 16 位按 BF16 数值排序，低 16 位按本地列号降序，以一条整数 REDUX 归约。
+                        ordered = bits ^ (0x8000 | ((bits >> 15) * 0x7FFF))
+                        magnitude = bits & 0x7FFF
+                        if magnitude == 0:
+                            ordered = cutlass.Uint32(0x8000)  # +0/-0 同分。
+                        if magnitude > 0x7F80:
+                            ordered = cutlass.Uint32(0xFFFF)  # NaN 优先，与 torch.argmax 一致。
+                        key = (ordered << 16) | cutlass.Uint32(0xFFFF - col)
+                        packed = cutlass.max(packed, key)
+                packed = cute.arch.warp_redux_sync(packed, "umax")
+                if lane == 0:
+                    best, best_id = cutlass.Float32(float("-inf")), cutlass.Int32(INVALID_INDEX)
+                    if packed != 0:  # 整个 tile 都是补齐列时不读 sC。
+                        col = cutlass.Int32(0xFFFF - (packed & 0xFFFF))
+                        best = cutlass.Float32(sC[row, col])
+                        best_id = tile_n * cfg.bn + col
+                    pairs[global_row, tile_n, 0] = best.bitcast(cutlass.Int32)
+                    pairs[global_row, tile_n, 1] = best_id
 
     @cute.jit
     def _load_tile(

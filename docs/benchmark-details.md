@@ -44,7 +44,7 @@ uv run python -m benchmark.resume render --batch data/resume-run \
 
 **微基准范围**：GEMM 对照使用相同 FP8 E4M3 输入与 scalar scale，BF16 输出；CuTe 仍经真实 per-token/per-channel 生产入口，但本实验将 scale 展开为常量，不代表非均匀 scale 的全部生产性能。baseline 为 `torch._scaled_mm(..., use_fast_accum=False)` 的默认算法，不做额外算法搜索；使用 cuBLASLt 名称前须核对结果内保留的完整 `kernel_names`。计时采用 CUPTI 的全部 GPU activity 总时长，不含 host launch 开销；权重和激活做有限轮换，不声称所有形状都是冷 L2。GDN 每样本前刷写 256 MiB，24 层图的事件时间除以 24；状态持续原地更新，不在样本间复位，与历史测量一致。FP32 FlashInfer 对照为 K-major batch state，不含池 gather/scatter；BF16 为 V-major 索引池。只测递归 core，不包含卷积、Gated RMSNorm 或激活量化；FP8 状态收益不能表述成同精度算法加速。
 
-**历史数字与重测边界**：简历的 Mooncake `4.49 → 3.33 s` 与 rollout 约 `26% / 26.5 万 token` 来自 2026-11-07 的独立批次，不是 README 的 `4.40 → 3.42 s`、`27% / 249,576 token`。GDN 的 `43.69 → 12.93 µs` 是 FP32 对照与 FP8 状态路径的历史 core 微基准，其原实验 revision 与完整 manifest 未恢复，不能承诺逐位复现。当前源码、编译器、量化产物或 GPU 时钟变化都可能改变重测值；本入口不加载历史终端数字冒充本次测量，也不覆盖 README 冻结实测。
+**历史数字与重测边界**：简历的 Mooncake `4.49 → 3.33 s` 与 rollout 约 `26% / 26.5 万 token` 来自 2026-11-07 的独立批次，不是 README 的 `4.40 → 3.42 s`、`27% / 249,576 token`。GDN 的 `43.69 → 12.93 µs` 是 FP32 对照与 FP8 状态路径的历史 core 微基准，其原实验 revision 与完整 manifest 未恢复，不能承诺逐位复现。两套 9B 配方显式锁定 FP8 活动态和已启用的 FP8 前缀快照，不继承当前 BF16 默认值。当前源码、编译器、量化产物或 GPU 时钟变化都可能改变重测值；本入口不加载历史终端数字冒充本次测量，也不覆盖 README 冻结实测。
 
 ## 9B / RTX 5090 实测记录
 
@@ -102,7 +102,7 @@ Mooncake Tool&Agent 前 300 s（1,788 条，前 60 s 预热、后 240 s 计入 1
 
 ### 混合前缀缓存：两级快照验证
 
-同一负载取前 120 s（643 条，预热 24 s，测量 517 条），拉伸 5 倍、不截断、最大并发 128、自然 KV、CPU 层 32 GiB，只改 GPU 快照槽数。8 槽与 73 槽按同一协议测量；「无前缀缓存」为同协议、同型号 RTX 5090 的补测。所有请求均完成，无抢占。8 槽是预算曲线低端，用来验证机制；73 槽是 `Config` 默认值。
+同一负载取前 120 s（643 条，预热 24 s，测量 517 条），拉伸 5 倍、不截断、最大并发 128、自然 KV、CPU 层 32 GiB，只改 GPU 快照槽数。8 槽与 73 槽按同一协议测量；「无前缀缓存」为同协议、同型号 RTX 5090 的补测。所有请求均完成，无抢占。8 槽是预算曲线低端，用来验证机制；73 槽仍是 `Config` 的默认槽数，但表中的字节预算是 FP8 快照口径。
 
 | GPU 快照 | CPU 层 | 自然 KV（块） | GDN 快照缺失 | 捕获率 | 每请求实际预填充 | TTFT p50 | TTFT p95 | TTFT p99 | TPOT p50 | CPU 命中 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

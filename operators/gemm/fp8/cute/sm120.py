@@ -20,6 +20,8 @@ import cutlass
 import cutlass.utils.hopper_helpers as sm90_utils
 from cutlass import cute, pipeline, utils
 
+from operators.common.cute.reduction import INVALID_INDEX, argmax_take_other, warp_argmax
+
 from .sm80 import TileConfig
 
 __all__ = ["Fp8GemmKernel", "TileConfig", "fp8_gemm"]
@@ -45,7 +47,7 @@ class Fp8GemmKernel:
     ``splits > 1`` 的 workspace / 计数器契约与 sm80 完全相同（见 sm80.Fp8GemmKernel）。
     """
 
-    def __init__(self, cfg: TileConfig, out_dtype: type[cutlass.Numeric], splits: int = 1):
+    def __init__(self, cfg: TileConfig, out_dtype: type[cutlass.Numeric], splits: int = 1, *, argmax: bool = False):
         # 不复用 sm80 的 cp.async 线程约束；TMA 允许不同的 tile/warp 排布。
         mma_m, mma_n, _ = _MMA_SHAPE
         if cfg.bm % (cfg.warps_m * mma_m) or cfg.bn % (cfg.warps_n * mma_n * 2):
@@ -64,6 +66,7 @@ class Fp8GemmKernel:
         self.out_dtype = out_dtype
         self.splits = splits
         self.split = splits > 1
+        self.argmax = argmax
         self.mma_warps = cfg.warps_m * cfg.warps_n
         self.mma_threads = self.mma_warps * 32
         self.threads = self.mma_threads + 32
@@ -86,6 +89,7 @@ class Fp8GemmKernel:
         raster: cutlass.Int32,
         k_per: cutlass.Int32,
         stream: cuda.CUstream,
+        valid_n: cutlass.Int32 = 0,
     ):
         cfg = self.cfg
         k = cute.assume(k, divby=16)
@@ -94,7 +98,6 @@ class Fp8GemmKernel:
         ldb = cute.assume(ldb, divby=16)
         mA = cute.make_tensor(a_ptr, cute.make_layout((m, k), stride=(lda, 1)))  # (M, K)，FP8
         mB = cute.make_tensor(b_ptr, cute.make_layout((n, k), stride=(ldb, 1)))  # (N, K)，FP8
-        mC = cute.make_tensor(c_ptr, cute.make_layout((m, n), stride=(n, 1)))  # (M, N)，BF16/FP16
         mSA = cute.make_tensor(a_scale_ptr, cute.make_layout(m))  # (M,)，FP32
         mSB = cute.make_tensor(b_scale_ptr, cute.make_layout(n))  # (N,)，FP32
 
@@ -114,9 +117,16 @@ class Fp8GemmKernel:
         tma_b, tma_mB = cute.nvgpu.cpasync.make_tiled_tma_atom(
             cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), mB, cute.slice_(sB_layout, (None, None, 0)), (cfg.bn, cfg.bk)
         )
-        tma_c, tma_mC = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            cute.nvgpu.cpasync.CopyBulkTensorTileS2GOp(), mC, sC_layout, (cfg.bm, cfg.bn)
-        )
+        tiles_n = cute.ceil_div(n, cfg.bn)
+        if cutlass.const_expr(self.argmax):
+            # 不构造输出 TMA 描述符；tma_c 参数在这一特化不访问。
+            tma_c = tma_a
+            tma_mC = cute.make_tensor(c_ptr, cute.make_layout((m, tiles_n, 2), stride=(2 * tiles_n, 2, 1)))
+        else:
+            mC = cute.make_tensor(c_ptr, cute.make_layout((m, n), stride=(n, 1)))
+            tma_c, tma_mC = cute.nvgpu.cpasync.make_tiled_tma_atom(
+                cute.nvgpu.cpasync.CopyBulkTensorTileS2GOp(), mC, sC_layout, (cfg.bm, cfg.bn)
+            )
 
         mma = cute.make_tiled_mma(
             cute.nvgpu.warp.MmaFP8Op(cutlass.Float8E4M3FN, cutlass.Float32, _MMA_SHAPE),
@@ -125,12 +135,11 @@ class Fp8GemmKernel:
         )
 
         tiles_m = cute.ceil_div(m, cfg.bm)
-        tiles_n = cute.ceil_div(n, cfg.bn)
         ldw = tiles_n * cfg.bn
         mW = cute.make_tensor(ws_ptr, cute.make_layout((m, ldw, self.splits), stride=(ldw, 1, m * ldw)))  # (M, ldw, S)，FP32
         self.kernel(
             tma_a, tma_mA, tma_b, tma_mB, tma_c, tma_mC, mSA, mSB, mW, cnt_ptr,
-            sA_layout, sB_layout, sC_layout, mma, m, n, raster, k_per,
+            sA_layout, sB_layout, sC_layout, mma, m, n, raster, k_per, valid_n,
         ).launch(
             grid=(tiles_m * raster, cute.ceil_div(tiles_n, raster), self.splits),
             block=(self.threads, 1, 1),
@@ -158,6 +167,7 @@ class Fp8GemmKernel:
         N: cutlass.Int32,
         raster: cutlass.Int32,
         k_per: cutlass.Int32,
+        valid_n: cutlass.Int32,
     ):
         cfg = self.cfg
         tidx, _, _ = cute.arch.thread_idx()
@@ -172,7 +182,8 @@ class Fp8GemmKernel:
             if warp_idx == self.mma_warps:
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_a)
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_b)
-                cute.nvgpu.cpasync.prefetch_descriptor(tma_c)
+                if cutlass.const_expr(not self.argmax):
+                    cute.nvgpu.cpasync.prefetch_descriptor(tma_c)
 
             # 阶段 1：stage/sC 复用 smem，128 B swizzle 要求基址 1024 B 对齐。
             # mbarrier、scale 和计数器跨阶段存活，单独分配。
@@ -216,7 +227,10 @@ class Fp8GemmKernel:
 
             gA = cute.local_tile(mA, (cfg.bm, cfg.bk), (tile_m, None))  # (BM, BK, k_tiles)，TMA 坐标张量
             gB = cute.local_tile(mB, (cfg.bn, cfg.bk), (tile_n, None))  # (BN, BK, k_tiles)
-            gC = cute.local_tile(mC, (cfg.bm, cfg.bn), (tile_m, tile_n))  # (BM, BN)，TMA 坐标张量
+            if cutlass.const_expr(self.argmax):
+                gC = mC  # 全局 [M, tiles_n, 2]，只写当前 tile 的局部结果。
+            else:
+                gC = cute.local_tile(mC, (cfg.bm, cfg.bn), (tile_m, tile_n))
             k_tiles = cute.size(gA, mode=[2])
             k_begin = cutlass.Int32(0)
             if cutlass.const_expr(self.split):
@@ -227,7 +241,7 @@ class Fp8GemmKernel:
                 self._mma_warps(
                     mainloop, sA, sB, sC, sSA, sSB, mSA, mSB, gC, mW, cnt_ptr,
                     sArrive,
-                    tma_c, mma, tidx, warp_idx, tile_m, tile_n, tiles_n, bidz, k_tiles, M, N,
+                    tma_c, mma, tidx, warp_idx, tile_m, tile_n, tiles_n, bidz, k_tiles, M, N, valid_n,
                 )
             else:
                 # 阶段 3（生产 warp）：每个 k-tile 等 stage 空出、登记期望字节，再发 A、B 两条 TMA。
@@ -317,6 +331,7 @@ class Fp8GemmKernel:
         k_tiles: cutlass.Int32,
         M: cutlass.Int32,
         N: cutlass.Int32,
+        valid_n: cutlass.Int32,
     ):
         cfg = self.cfg
         mma_sync = pipeline.NamedBarrier(barrier_id=_MMA_BARRIER_ID, num_threads=self.mma_threads)
@@ -349,8 +364,12 @@ class Fp8GemmKernel:
         tCsB = thr_mma.partition_B(sB)
         tCrA = mma.make_fragment_A(tCsA[None, None, None, 0])  # (MMA, MMA_M, MMA_K)
         tCrB = mma.make_fragment_B(tCsB[None, None, None, 0])  # (MMA, MMA_N, MMA_K)
-        # gC 是 TMA 坐标张量，不能直接作片段模板；按它的分区形状建寄存器累加器。
-        acc = cute.make_rmem_tensor(thr_mma.partition_C(gC).shape, cutlass.Float32)  # (MMA, MMA_M, MMA_N)
+        # Argmax 的 gC 是全局归约缓冲，片段几何应取 CTA 的 BF16 sC。
+        if cutlass.const_expr(self.argmax):
+            acc_shape = thr_mma.partition_C(sC).shape
+        else:
+            acc_shape = thr_mma.partition_C(gC).shape
+        acc = cute.make_rmem_tensor(acc_shape, cutlass.Float32)
         acc.fill(0.0)
         s2r_A = cute.make_tiled_copy_A(
             cute.make_copy_atom(cute.nvgpu.warp.LdMatrix8x8x16bOp(False, 4), cutlass.Float8E4M3FN), mma
@@ -435,17 +454,42 @@ class Fp8GemmKernel:
             )
             thr_r2s = r2s.get_slice(tidx)
             cute.copy(r2s, thr_r2s.retile(out), thr_r2s.partition_D(sC))
-            # 通用代理写入的 sC 要对 TMA（异步代理）可见：每个写线程先 fence，再屏障。
-            cute.arch.fence_proxy("async.shared", space="cta")
-            mma_sync.arrive_and_wait()
-            if warp_idx == 0:
-                tDsC, tDgC = cute.nvgpu.cpasync.tma_partition(
-                    tma_c, 0, cute.make_layout(1), cute.group_modes(sC, 0, 2), cute.group_modes(gC, 0, 2)
-                )
-                cute.copy(tma_c, tDsC, tDgC)
-                cute.arch.cp_async_bulk_commit_group()
-                # CTA 退出前 TMA 必须读完 sC；只等读完成，写入 gmem 由 kernel 结束保证可见。
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
+            if cutlass.const_expr(self.argmax):
+                mma_sync.arrive_and_wait()
+                self._store_argmax_tiles(sC, gC, tidx % 32, warp_idx, tile_m, tile_n, M, valid_n)
+            else:
+                # 通用代理写入的 sC 要对 TMA（异步代理）可见：每个写线程先 fence，再屏障。
+                cute.arch.fence_proxy("async.shared", space="cta")
+                mma_sync.arrive_and_wait()
+                if warp_idx == 0:
+                    tDsC, tDgC = cute.nvgpu.cpasync.tma_partition(
+                        tma_c, 0, cute.make_layout(1), cute.group_modes(sC, 0, 2), cute.group_modes(gC, 0, 2)
+                    )
+                    cute.copy(tma_c, tDsC, tDgC)
+                    cute.arch.cp_async_bulk_commit_group()
+                    # CTA 退出前 TMA 必须读完 sC；只等读完成，写入 gmem 由 kernel 结束保证可见。
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+    @cute.jit
+    def _store_argmax_tiles(self, sC, pairs, lane, warp, tile_m, tile_n, rows, valid_n):
+        cfg = self.cfg
+        # 完成所有 K 段累加、两个 scale 和 BF16 舍入后再比较。填充列不能与真实负 logit 竞争。
+        for i in cutlass.range_constexpr(cute.ceil_div(cfg.bm, self.mma_warps)):
+            row = warp + i * self.mma_warps
+            global_row = tile_m * cfg.bm + row
+            if (row < cfg.bm) & (global_row < rows):
+                best, best_id = cutlass.Float32(float("-inf")), cutlass.Int32(INVALID_INDEX)
+                for j in cutlass.range_constexpr(cfg.bn // 32):
+                    col = lane + j * 32
+                    word = tile_n * cfg.bn + col
+                    if word < valid_n:
+                        value = cutlass.Float32(sC[row, col])
+                        if argmax_take_other(best, best_id, value, word):
+                            best, best_id = value, word
+                best, best_id = warp_argmax(best, best_id)
+                if lane == 0:
+                    pairs[global_row, tile_n, 0] = best.bitcast(cutlass.Int32)
+                    pairs[global_row, tile_n, 1] = best_id
 
 
 def fp8_gemm(a, b, a_scale, b_scale, out_dtype=None, tile: str | None = None, splits: int | None = None):

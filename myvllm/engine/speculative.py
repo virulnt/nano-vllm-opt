@@ -4,6 +4,8 @@ MTP draft 一律取 argmax，提案分布是点质量；此时标准 speculative
 退化为 ``p(x)``，拒绝后从去掉 ``x`` 的目标分布重采样，输出分布与直接从目标模型采样一致。
 """
 
+from itertools import accumulate
+
 import torch
 
 
@@ -21,6 +23,47 @@ def greedy_verify_tokens(draft_tokens: list[int], target_tokens: list[int]) -> l
         if token != target_tokens[index]:
             return [*draft_tokens[:index], target_tokens[index]]
     return [*draft_tokens, target_tokens[-1]]
+
+
+def warmup_cute_rejection(device: torch.device, vocab: int) -> None:
+    """形状为动态参数；用一条 bonus 行预热两个 kernel，不消费 RNG。"""
+    from operators.sampling.cute.rejection import rejection_sample
+
+    i32 = {"dtype": torch.int32, "device": device}
+    f32 = {"dtype": torch.float32, "device": device}
+    noise = torch.ones((1, vocab), **f32)
+    probs = torch.full_like(noise, 1.0 / vocab)
+    rejection_sample(probs, torch.zeros(1, **i32), torch.tensor([0, 1], **i32), torch.zeros(1, **f32), noise)
+
+
+def cute_batched_rejection_verify(draft_lists: list[list[int]], probs: torch.Tensor) -> list[list[int]]:
+    """复用 Target 概率，GPU 只采每条序列的首拒绝或 bonus；一次回传深度和 token。"""
+    from operators.sampling.cute.rejection import rejection_sample
+
+    rows, vocab = probs.shape
+    cu_rows = list(accumulate((len(drafts) + 1 for drafts in draft_lists), initial=0))
+    if rows != cu_rows[-1]:
+        raise ValueError(f"probs 行数 {rows} 与 draft 位置总数 {cu_rows[-1]} 不一致")
+    if not draft_lists:
+        return []
+    if any(not 0 <= token < vocab for drafts in draft_lists for token in drafts):
+        raise ValueError("draft token id 超过目标词表范围")
+    device = probs.device
+
+    def device_indices(values):
+        return torch.tensor(values, dtype=torch.int32, device="cpu", pin_memory=True).to(device, non_blocking=True)
+
+    draft_ids = device_indices([token for drafts in draft_lists for token in (*drafts, 0)])
+    cu = device_indices(cu_rows)
+    uniforms = torch.rand(rows, dtype=torch.float32, device=device)
+    # 每条序列只消费一行独立 Exp(1) 噪声；分布相同，不保证与 Torch 路径的 RNG 序列相同。
+    noise = torch.empty((len(draft_lists), vocab), dtype=torch.float32, device=device).exponential_(1)
+    counts, tokens = rejection_sample(probs, draft_ids, cu, uniforms, noise)
+    accepted, replacement = torch.stack((counts.to(torch.int64), tokens)).tolist()
+    return [
+        [*drafts[:depth], token]
+        for drafts, depth, token in zip(draft_lists, accepted, replacement, strict=True)
+    ]
 
 
 def batched_rejection_verify(draft_lists: list[list[int]], probs: torch.Tensor, sampler) -> list[list[int]]:

@@ -33,9 +33,11 @@ _TILES: dict[str, tuple[int, int, int, int, int, int]] = {
     "m64n128": (64, 128, 128, 4, 2, 2),
     "m64n256": (64, 256, 64, 4, 2, 4),
     "m96n128": (96, 128, 128, 3, 2, 2),
+    "m80n64": (80, 64, 128, 4, 1, 4),
+    "m80n128": (80, 128, 128, 3, 1, 4),
     # sm120 TMA 专用：同 CTA tile、MMA warp 加倍，仅 RTX 5090 分档表选用。
     "m16w4": (16, 64, 128, 5, 1, 4),
-    # N=1024、16 < M <= 24：缩短每个 split 的流水环，CTA / MMA 排布保持不变。
+    # SM120 缩短 split 流水；SM89 的小批 Draft Argmax 可少用一阶段 smem。
     "m16w4_p4": (16, 64, 128, 4, 1, 4),
     "m32w8": (32, 64, 128, 5, 2, 4),
     "m64n64w8": (64, 64, 128, 5, 2, 4),
@@ -54,6 +56,17 @@ _TILES: dict[str, tuple[int, int, int, int, int, int]] = {
     "m64n256w8": (64, 256, 64, 4, 2, 4),
 }
 TILE_IDS = tuple(_TILES)
+
+# 4070 SUPER / Qwen3.5-4B 的 65..80 个验证 token：减少 BM=128 的尾块开销，保留 BK 和累加顺序。
+_RTX4070S_M80_PLAN = {
+    (64, 2560): "m80n64",
+    (1024, 2560): "m80n64",
+    (2560, 4096): "m80n64",
+    (2560, 9216): "m80n64",
+    (8192, 2560): "m80n64",
+    (12288, 2560): "m80n128",
+    (18432, 2560): "m80n128",
+}
 
 # 对应 CUTLASS 的 GemmIdentityThreadblockSwizzle<1>：blockIdx.x 走 M、blockIdx.y 走 N。
 # vllm_n4k_streamk 在 CUTLASS 里只改变 CTA 遍历顺序（不切 K），这里用 M 方向分组光栅化近似。
@@ -179,6 +192,9 @@ def _select_tile(m: int, n: int, k: int, index: int) -> str:
         if name == "NVIDIA GeForce RTX 5090":
             return _select_rtx5090(m, n, k, sm_count)
         return _select_sm120(m, n, k)
+    if (capability == (8, 9) and name == "NVIDIA GeForce RTX 4070 SUPER" and 64 < m <= 80
+            and (tile := _RTX4070S_M80_PLAN.get((n, k)))):
+        return tile
     return _select_sm89(m, n, k)
 
 

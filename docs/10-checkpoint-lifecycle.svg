@@ -142,7 +142,7 @@
 <rect x="80.00" y="1520.00" width="200.00" height="360.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
 <text x="180.00" y="1680.40" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">Active state</text>
 <text x="180.00" y="1696.22" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="middle">HybridStatePool</text>
-<text x="180.00" y="1714.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">slot = 请求 · FP8 + scale</text>
+<text x="180.00" y="1714.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">slot = 请求 · 默认 BF16</text>
 <text x="180.00" y="1732.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="middle">R = max_num_seqs</text>
 <rect x="560.00" y="1520.00" width="540.00" height="130.00" rx="10" fill="#ffffff" stroke="#8062aa" stroke-width="1.5"/>
 <text x="580.00" y="1544.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#8062aa" text-anchor="start">L1 · GPU 层 · HybridStateIndex</text>
@@ -156,7 +156,7 @@
 <rect x="890.00" y="1558.00" width="52.00" height="40.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
 <rect x="952.00" y="1558.00" width="52.00" height="40.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
 <rect x="1014.00" y="1558.00" width="52.00" height="40.00" fill="#f2edf8" stroke="#8062aa" stroke-width="1.2"/>
-<text x="580.00" y="1620.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">默认 73 slots · FP8 ≈ 13.9 MiB / 份 · pin-aware LRU（可选 ARC）</text>
+<text x="580.00" y="1620.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">默认 73 槽 · BF16 ≈ 25.5 MiB / 份 · pin-aware LRU（可选 ARC）</text>
 <text x="580.00" y="1638.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#69798b" text-anchor="start">被 pin 的槽（命中读取中 / 待发布）不可淘汰</text>
 <rect x="560.00" y="1750.00" width="540.00" height="130.00" rx="10" fill="#ffffff" stroke="#b77836" stroke-width="1.5"/>
 <text x="580.00" y="1774.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="start">L2 · CPU 层 · HostCheckpointIndex（pinned host）</text>
@@ -224,7 +224,7 @@
 <text x="1335.00" y="1798.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">D2D → staging → D2H</text>
 <text x="1120.00" y="1836.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="12" fill="#b77836" text-anchor="start">CAPTURING，poll 后 READY</text>
 <text x="72.00" y="1911.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">写入只进 GPU 层；CPU 层主要靠降级填充：GPU 淘汰时只把语义点（KV 分叉点 / prompt 尾部 / decode 边界）或被复用过、且 KV 前缀仍驻留的快照降下去。</text>
-<text x="72.00" y="1933.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">③ 直写只在本步 GPU 预留因全部被 pin 而失败、且边界是语义点时发生；固定间隔点不进 CPU 层。活动态与两层同为 FP8（见图 09 B）。</text>
+<text x="72.00" y="1933.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">③ 直写只在本步 GPU 预留因全部被 pin 而失败、且边界是语义点时发生；固定间隔点不进 CPU 层。两层快照默认与活动态同格式（见图 09 B）。</text>
 <text x="72.00" y="1955.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">staging 恢复优先：有请求在等 H2D 时不降级；回填挤出的 victim 降级时要给紧随其后的恢复留一份 staging。</text>
 <polyline points="48.00,1984.00 1592.00,1984.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="2005.00" width="11.00" height="11.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>

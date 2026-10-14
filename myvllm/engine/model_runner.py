@@ -8,7 +8,13 @@ from myvllm.config import Config
 from myvllm.engine.cudagraph import CUDAGraphManager
 from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
 from myvllm.engine.sequence import Sequence
-from myvllm.engine.speculative import batched_rejection_verify, greedy_verify_tokens
+from myvllm.engine.speculative import (
+    batched_rejection_verify,
+    cute_batched_rejection_verify,
+    greedy_verify_tokens,
+    warmup_cute_rejection,
+)
+from myvllm.layers.draft_head import DraftLMHead
 from myvllm.layers.sampler import Sampler
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.utils.context import (
@@ -49,19 +55,21 @@ class ModelRunner:
     def __init__(self, config: Config, model, mtp=None) -> None:
         self.config = config
         self.model = model
-        # MTP draft 层；None 表示不投机。它与目标模型共用 embedding / lm_head 与 block table。
         self.mtp = mtp
-        # draft 子集 lm_head：(子集权重 (n, hidden)，子集 → 整词表 id (n,))。构造期就切出来，
-        # 让这份拷贝早于 KV cache 按剩余显存定容。
-        self._draft_head: tuple[torch.Tensor, torch.Tensor] | None = None
-        if mtp is not None and config.mtp_draft_vocab is not None:
+        self._draft_head: DraftLMHead | None = None
+        if mtp is not None:
             weight = model.lm_head.weight
-            ids = torch.tensor(
-                load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size),
-                dtype=torch.int64,
-                device=weight.device,
+            ids = None
+            if config.mtp_draft_vocab is not None:
+                ids = torch.tensor(
+                    load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size),
+                    dtype=torch.int64,
+                    device=weight.device,
+                )
+            # BF16 Full 只共享原权重；所有 Draft 都用独立执行对象，副本在 KV 定容前分配。
+            self._draft_head = DraftLMHead(
+                weight, ids, quantization=config.mtp_draft_head_quantization, backend=config.mtp_draft_head_backend,
             )
-            self._draft_head = (weight.index_select(0, ids).contiguous(), ids)
         # 纯验证批的目标前向 graph；由 worker 在资源就绪后按需捕获。
         self.spec_graphs = None
         self.block_size = config.kvcache_block_size
@@ -138,6 +146,11 @@ class ModelRunner:
             self._startup_health_check(seqs)
         else:
             self.run(seqs, True)
+        if self._draft_head is not None:
+            self._draft_head.warmup(min(max_num_batched_tokens, self.config.max_num_seqs))
+        if self.config.mtp_rejection_backend == "cute":
+            weight = self.model.lm_head.weight
+            warmup_cute_rejection(weight.device, weight.size(0))
         torch.cuda.empty_cache()
 
     @torch.inference_mode()
@@ -552,9 +565,8 @@ class ModelRunner:
     def _draft_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
         """draft 的贪心 token；配置了子集时只在子集上算 lm_head，再映射回整词表 id。"""
         if self._draft_head is None:
-            return self._lm_head(hidden).argmax(dim=-1)
-        weight, ids = self._draft_head
-        return ids[F.linear(hidden, weight).argmax(dim=-1)]
+            raise RuntimeError("MTP draft head 尚未构造")
+        return self._draft_head.argmax(hidden)
 
     def _gdn_verify_metadata(self, seqs: list[Sequence]) -> GDNVerifyMetadata | None:
         """批首验证行的逐位置状态槽，以及批尾 prefill 行按行重新定基的 GDN Context。
@@ -647,8 +659,18 @@ class ModelRunner:
                 per_row([seq.top_k for seq in seqs], torch.int64),
                 per_row([seq.min_p for seq in seqs], torch.float32),
             )
-        probs = self.sampler.probs(logits, temperatures, *filters)
-        return batched_rejection_verify([seq.draft_tokens for seq in seqs], probs, self.sampler)
+        # 只在所有采样序列都有小 top-k 限制时缩小归一化和 top-p 的范围。
+        # top_k=0 表示不限制，不能把它混进 shortlist。
+        top_ks = [int(seq.top_k) for seq in seqs]
+        max_top_k = max(top_ks)
+        if logits.size(1) > 4096 and min(top_ks) > 0 and max_top_k <= 64:
+            probs = self.sampler.probs(logits, temperatures, *filters, max_top_k=max_top_k)
+        else:
+            probs = self.sampler.probs(logits, temperatures, *filters)
+        drafts = [seq.draft_tokens for seq in seqs]
+        if self.config.mtp_rejection_backend == "cute":
+            return cute_batched_rejection_verify(drafts, probs)
+        return batched_rejection_verify(drafts, probs, self.sampler)
 
     @torch.inference_mode()
     def run_speculative(self, seqs: list[Sequence]) -> tuple[list[list[int]], list[list[int]]]:
@@ -688,12 +710,10 @@ class ModelRunner:
                 offset += rows
             counts = [1 if seq.is_prefill else seq.num_scheduled_tokens for seq in seqs]
             # 贪心行与非投机一样，在 presence penalty 之后取 argmax。
-            logits = self._speculative_presence_penalty(
-                self._lm_head(hidden[_to_device(logit_rows, torch.int64)]), seqs, counts
-            )
-            # 贪心与采样行各自整批在 GPU 上算完、一次传回 host；逐行 ``int(argmax())`` 或
-            # ``float(p[x])`` 会为每个 draft 位置插入一次 host 同步。
-            greedy_tokens = logits.argmax(dim=-1).tolist() if any(seq.temperature == 0 for seq in seqs) else None
+            head_input = hidden if len(logit_rows) == hidden.size(0) else hidden[_to_device(logit_rows, torch.int64)]
+            logits = self._speculative_presence_penalty(self._lm_head(head_input), seqs, counts)
+            # 混采先提交两条 GPU 路径，再搬回贪心结果，避免在概率计算前等待 GPU。
+            greedy_ids = logits.argmax(dim=-1) if any(seq.temperature == 0 for seq in seqs) else None
             starts = [0, *accumulate(counts)]
             # chunked prefill 中间块不能产出 token，否则会把预测值插进 prompt 中间。
             sampled = [
@@ -707,6 +727,7 @@ class ModelRunner:
                 sampled_logits = logits[_to_device(rows, torch.int64)]
                 accepts = self._verify_sampled([seqs[index] for index in sampled], sampled_logits)
                 sampled_accepts = dict(zip(sampled, accepts, strict=True))
+            greedy_tokens = greedy_ids.tolist() if greedy_ids is not None else None
             accepted_lists = []
             for index, seq in enumerate(seqs):
                 if self._prefill_incomplete(seq):
@@ -738,10 +759,22 @@ class ModelRunner:
         finally:
             reset_context()
 
+    def _mtp_draft_horizon(self, seqs, accepted_lists) -> int:
+        """下步最多会消费的 draft 数；为目标验证的 correction/bonus 保留一格预算。"""
+        horizon = 0
+        k = self.config.num_speculative_tokens
+        for seq, accepted in zip(seqs, accepted_lists, strict=True):
+            if not accepted or (not seq.ignore_eos and self.config.eos in accepted):
+                continue
+            committed = seq.num_completion_tokens - len(seq.draft_tokens) + len(accepted)
+            horizon = max(horizon, seq.max_tokens - committed - 1)
+            if horizon >= k:
+                return k
+        return horizon
+
     def _propose(self, seqs, spans, accepted_lists, hidden, input_ids, positions, context) -> list[list[int]]:
         """MTP 出 draft：首遍覆盖本批全部行（补齐 MTP 层 KV），其后单 token 递推。"""
-        k = self.config.num_speculative_tokens
-        next_tokens = input_ids.new_empty(input_ids.shape)
+        k = self._mtp_draft_horizon(seqs, accepted_lists)
         host_next: list[int] = []
         anchors: list[tuple[int, int, int]] = []  # (seq 下标, 首遍输出行, 该行位置)
         for index, (seq, (offset, rows), accepted) in enumerate(zip(seqs, spans, accepted_lists, strict=True)):
@@ -759,17 +792,25 @@ class ModelRunner:
                 following += [following[-1]] * (rows - len(following))
                 host_next.extend(following)
                 anchors.append((index, offset + len(accepted) - 1, start + len(accepted) - 1))
-        next_tokens.copy_(_to_device(host_next, torch.int64))
-        embeds = self.model.model.embed_tokens(next_tokens)
-        # 首遍与目标前向共用同一份 attention metadata（位置、slot、block table），MTP 层写自己那一层 KV。
+        if len(host_next) != input_ids.numel():
+            raise RuntimeError("MTP 首遍的后继 token 数与目标前向行数不一致")
+        embeds = self.model.model.embed_tokens(_to_device(host_next, torch.int64))
+        # 首遍仍为所有会被发布的 KV 页写入 MTP 层，即使本步之后不再需要提案。
         with use_context(replace(context, gdn_verify=None, logits_indices=None)):
             mtp_hidden = self.mtp(embeds, positions, hidden)
 
         drafts: list[list[int]] = [[] for _ in seqs]
         if not anchors:
             return drafts
-        rows = _to_device([row for _, row, _ in anchors], torch.int64)
-        current_hidden = mtp_hidden[rows]
+        if not k:
+            # 仍需等待首遍 KV 写入完成，再让调度器结算和释放页。
+            torch.cuda.current_stream().synchronize()
+            return drafts
+        if len(anchors) == mtp_hidden.size(0):
+            current_hidden = mtp_hidden
+        else:
+            rows = _to_device([row for _, row, _ in anchors], torch.int64)
+            current_hidden = mtp_hidden[rows]
         current_tokens = self._draft_argmax(current_hidden)
         # 递推期间 draft 留在 device 上，结束后一次搬回 host，避免每步一次同步。
         produced = [(list(range(len(anchors))), current_tokens)]
@@ -783,9 +824,10 @@ class ModelRunner:
             ]
             if not keep:
                 break
-            members = [members[i] for i in keep]
-            keep_index = _to_device(keep, torch.int64)
-            current_hidden, current_tokens = current_hidden[keep_index], current_tokens[keep_index]
+            if len(keep) != len(members):
+                members = [members[i] for i in keep]
+                keep_index = _to_device(keep, torch.int64)
+                current_hidden, current_tokens = current_hidden[keep_index], current_tokens[keep_index]
             step_positions = [anchors[member][2] + step for member in members]
             self._set_mtp_decode_context([seqs[anchors[member][0]] for member in members], step_positions)
             current_hidden = self.mtp(

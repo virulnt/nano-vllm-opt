@@ -87,7 +87,7 @@ RESOLVED_CONFIG_FIELDS = (
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
     # GDN 检查点的格式与取得方式都有 auto 默认（FP8、in_kernel），不回填就看不出这一格跑的是哪条。
     "hybrid_state_checkpoint_dtype", "hybrid_state_materialization",
-    # GDN 活动态格式（Qwen3.5 auto → FP8）与量化 KV 的 prefill 消费端（auto → flashinfer）同理。
+    # GDN 活动态格式与量化 KV 的 prefill 消费端也要记录解析后的值。
     "hybrid_state_active_dtype", "quantized_prefill_backend",
 )
 

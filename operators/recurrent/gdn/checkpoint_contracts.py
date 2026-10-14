@@ -6,7 +6,9 @@
 
 import torch
 
-CHECKPOINT_DTYPES = ("fp32", "fp8")
+FLOAT_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
+CHECKPOINT_DTYPES = ("fp32", "bf16", "fp8")
+ACTIVE_STATE_DTYPES = CHECKPOINT_DTYPES
 # 带「负载 + 每（层，头，v）列缩放因子」字段表的格式。
 QUANTIZED_CHECKPOINT_DTYPES = ("fp8",)
 
@@ -57,8 +59,8 @@ def checkpoint_fields(
     """
     conv = ("conv_states", (num_layers, conv_dim, conv_kernel), conv_dtype)
     state_shape = (num_layers, value_heads, key_dim, value_dim)
-    if dtype == "fp32":
-        return conv, ("recurrent_states", state_shape, torch.float32)
+    if dtype in FLOAT_STATE_DTYPES:
+        return conv, ("recurrent_states", state_shape, FLOAT_STATE_DTYPES[dtype])
     if dtype in QUANTIZED_CHECKPOINT_DTYPES:
         return (
             conv,
@@ -66,4 +68,4 @@ def checkpoint_fields(
             # 沿 K 归约：每（层，头，v 通道）一个缩放因子。
             ("recurrent_scale", (num_layers, value_heads, value_dim), torch.float32),
         )
-    raise ValueError(f"GDN 检查点格式必须是 {CHECKPOINT_DTYPES} 之一，实际 {dtype!r}")
+    raise ValueError(f"GDN 状态存储格式必须是 {ACTIVE_STATE_DTYPES} 之一，实际 {dtype!r}")

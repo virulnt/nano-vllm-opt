@@ -17,12 +17,21 @@ from rich.panel import Panel
 from transformers import AutoTokenizer
 
 from myvllm import LLM, SamplingParams
+from myvllm.config import DEFAULT_NUM_SPECULATIVE_TOKENS
 
 DEFAULT_MODEL = "~/huggingface/Qwen3.5-4B-W8A8-FP8"
 CHAT_REFRESH_PER_SECOND = 12
 SYSTEM_PROMPT = (
     "你是一名 AI Infra 工程师。回答简洁、准确，优先给出可执行的实现或排查建议；"
     "涉及模型推理、CUDA、分布式、量化或 KV Cache 时说明关键假设与风险；不确定时明确说明。"
+)
+
+
+_MTP_OPTION_FIELDS = (
+    "mtp_draft_head_quantization",
+    "mtp_draft_head_backend",
+    "mtp_draft_vocab",
+    "mtp_rejection_backend",
 )
 
 
@@ -58,10 +67,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="MTP draft 产物目录（python -m myvllm.quant.mtp_artifact 抽出的 mtp.*）；给出即开启 MTP 投机",
     )
-    parser.add_argument("--spec-tokens", type=int, default=2, help="MTP 每步 draft 数 k（默认 2）")
+    parser.add_argument(
+        "--spec-tokens",
+        type=int,
+        default=DEFAULT_NUM_SPECULATIVE_TOKENS,
+        help="MTP 每步最多提议的 draft 数 k（默认 %(default)s）",
+    )
+    parser.add_argument("--mtp-draft-head-quantization", choices=("fp8", "unquantized"), help="Draft Head 精度对照")
+    parser.add_argument(
+        "--mtp-draft-head-backend", choices=("auto", "separate", "cute_fused"),
+        help="默认 auto：SM89 / SM120 上的 FP8 Draft Head 用 cute_fused，否则用 separate",
+    )
+    parser.add_argument("--mtp-draft-vocab", help="Draft 子集的 token_ids JSON；不改变 Target 词表")
+    parser.add_argument(
+        "--mtp-rejection-backend", choices=("auto", "torch", "cute"),
+        help="非贪心 MTP 拒绝采样后端（默认 auto，选 cute）",
+    )
     args = parser.parse_args(argv)
     if args.mtp is not None and args.mode != "qwen35":
         parser.error("--mtp 仅支持 --mode qwen35")
+    if args.mtp is None and any(getattr(args, field) is not None for field in _MTP_OPTION_FIELDS):
+        parser.error("Draft Head、子词表和拒绝采样选项需要 --mtp")
     if args.output_format != "text" and not args.print_mode:
         parser.error("--output-format 仅可与 -p/--print 一起使用")
     return args
@@ -96,6 +122,8 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
         if args.mtp is not None
         else {}
     )
+    if speculative:
+        speculative.update({field: val for field in _MTP_OPTION_FIELDS if (val := getattr(args, field)) is not None})
     return LLM(
         path,
         **speculative,

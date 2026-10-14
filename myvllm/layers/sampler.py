@@ -37,13 +37,24 @@ class Sampler(nn.Module):
         top_ps: torch.Tensor | None = None,
         top_ks: torch.Tensor | None = None,
         min_ps: torch.Tensor | None = None,
+        *,
+        max_top_k: int | None = None,
     ) -> torch.Tensor:
-        """构造过滤并重新归一化后的采样分布，不修改输入 logits。"""
+        """构造完整词表分布；调用者可用 host 上的正 top-k 上界跳过全词表排序。"""
         scores = logits.float() / temperatures.unsqueeze(dim=1)
         batch, vocab = scores.shape
+        shortlist = None
+
+        if max_top_k is not None:
+            from operators.sampling.cute.topk import top_k_indices
+
+            # 先按 ID 排小表，后续两个稳定排序与宽词表的 Torch radix sort 使用同一并列顺序。
+            shortlist = top_k_indices(scores, max_top_k).sort(dim=-1).values
+            scores = scores.gather(1, shortlist)
+            vocab = max_top_k
 
         if top_ks is not None:
-            sorted_indices = scores.argsort(dim=-1, descending=True)
+            sorted_indices = scores.argsort(dim=-1, descending=True, stable=shortlist is not None)
             ranks = torch.arange(vocab, device=scores.device).expand(batch, -1)
             remove_sorted = (top_ks.unsqueeze(1) > 0) & (ranks >= top_ks.unsqueeze(1))
             remove = torch.zeros_like(remove_sorted).scatter(1, sorted_indices, remove_sorted)
@@ -51,7 +62,7 @@ class Sampler(nn.Module):
 
         probs = torch.softmax(scores, dim=-1)
         if top_ps is not None:
-            sorted_probs, sorted_indices = probs.sort(dim=-1, descending=True)
+            sorted_probs, sorted_indices = probs.sort(dim=-1, descending=True, stable=shortlist is not None)
             remove_sorted = sorted_probs.cumsum(dim=-1) > top_ps.unsqueeze(1)
             # 保留第一个让累计概率越过阈值的 token，与 Transformers TopPLogitsWarper 一致。
             remove_sorted[:, 1:] = remove_sorted[:, :-1].clone()
@@ -63,7 +74,10 @@ class Sampler(nn.Module):
             threshold = probs.max(dim=-1, keepdim=True).values * min_ps.unsqueeze(1)
             probs = probs.masked_fill(probs < threshold, 0.0)
 
-        return probs / probs.sum(dim=-1, keepdim=True)
+        probs = probs / probs.sum(dim=-1, keepdim=True)
+        if shortlist is not None:
+            return probs.new_zeros(logits.shape).scatter_(1, shortlist, probs)
+        return probs
 
     def sample(self, probs: torch.Tensor) -> torch.Tensor:
         # gumbel-max：对每行按 probs 采样，不原地改 probs

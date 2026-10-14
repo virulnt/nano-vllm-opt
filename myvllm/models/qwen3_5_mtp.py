@@ -1,7 +1,7 @@
 """Qwen3.5 MTP draft 层，对应 HF 的 mtp.* 权重。
 
 归一化的 hidden_p 与 embed(token_(p+1)) 拼接，经 fc、全注意力层和 norm 预测 token_(p+2)。
-embedding / lm_head 共享目标模型权重，不重复注册；MTP 独立加载 BF16，构造时临时禁用量化。
+MTP 层独立加载 BF16，构造时临时禁用量化；embedding 和输出头由 runner 在层外调用。
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ def _floating_construction():
 
 
 class Qwen3_5MTP(nn.Module):
-    """单层 MTP draft；``forward`` 返回已过 ``mtp.norm`` 的隐藏态，logits 由目标 ``lm_head`` 计算。"""
+    """单层 MTP draft；``forward`` 返回已过 ``mtp.norm`` 的隐藏态，logits 由 draft 输出头计算。"""
 
     packed_modules_mapping: ClassVar[dict[str, tuple[str, int]]] = {
         "gate_proj": ("gate_up_proj", 0),
@@ -71,5 +71,4 @@ class Qwen3_5MTP(nn.Module):
             dim=-1,
         )
         hidden_states, residual = self.layers[0](positions, self.fc(fused), None)
-        hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+        return self.norm.forward_final(hidden_states, residual)

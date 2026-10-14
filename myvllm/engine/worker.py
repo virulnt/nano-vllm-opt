@@ -12,6 +12,7 @@ from myvllm.engine.hybrid.transfer import HybridPrefixTransferManager
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.engine.runtime_backends import (
     bind_model_backends,
+    bind_qwen35_cute_producers,
     build_and_load_model,
     build_and_load_mtp,
     install_process_backends,
@@ -41,10 +42,11 @@ class GPUWorker:
             torch.set_default_dtype(config.hf_config.dtype)
             torch.set_default_device("cuda")
             self.model, _ = build_and_load_model(config)
-            # MTP draft 与主模型共用 embedding / lm_head，但有自己的一层 KV，随主模型一起绑定。
+            # MTP 共用目标 embedding；独立的 draft 输出头由 runner 准备。MTP 的一层 KV 随主模型一起绑定。
             self.mtp = build_and_load_mtp(config)
             self.runner = ModelRunner(config, self.model, self.mtp)
             self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, config.enforce_eager)
+            bind_qwen35_cute_producers(self.model, self.mtp, config)
             self.runner.warmup_model()
             self.resources = self._allocate_runtime_resources()
             self.runner.bind_state_resources(self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints)

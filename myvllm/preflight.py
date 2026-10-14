@@ -16,7 +16,7 @@ from myvllm.engine.kv.quant import (
 )
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
-from operators.recurrent.gdn.checkpoint_contracts import CHECKPOINT_DTYPES
+from operators.recurrent.gdn.checkpoint_contracts import ACTIVE_STATE_DTYPES, CHECKPOINT_DTYPES
 
 if TYPE_CHECKING:
     from myvllm.config import Config
@@ -120,7 +120,7 @@ _QUANT_SCOPED_BACKEND_FIELDS = {
 
 
 def _auto_gdn_checkpoint_error(config: "Config", feature: str) -> str | None:
-    """CPU 层与 8-bit 检查点格式的 auto 解析共用同一组前提：Qwen3.5 且开启前缀缓存。"""
+    """CPU 层与检查点格式的 auto 解析共用同一组前提：Qwen3.5 且开启前缀缓存。"""
     architectures = getattr(config.hf_config, "architectures", None) or []
     if "Qwen3_5ForCausalLM" not in architectures:
         return f"{feature}只支持 Qwen3.5 text-only"
@@ -204,16 +204,65 @@ def _resolve_operator_backend(config: "Config") -> None:
     )
 
 
+def _qwen35_cute_producer_error(field: str, hf: Any, is_qwen35: bool) -> str | None:
+    if not is_qwen35 or hf.dtype != torch.bfloat16:
+        return f"{field}='cute' 只支持 BF16 Qwen3.5 text-only"
+    if field == "qwen35_qk_norm_rope_backend":
+        width = getattr(hf, "head_dim", None)
+        rope = getattr(hf, "rope_parameters", None) or {}
+        rotary = int(width * rope.get("partial_rotary_factor", 1.0)) if width in (128, 256) else 0
+        if not rotary or not (width // 16 <= rotary <= width) or rotary & (rotary - 1):
+            return "Qwen3.5 CuTe Q/K norm+RoPE 要求 D=128/256 且 rotary_dim 为 lane 对齐的 2 的幂"
+    if field == "qwen35_final_rmsnorm_backend" and not 0 < getattr(hf, "hidden_size", 0) <= 16384:
+        return "Qwen3.5 CuTe Final RMSNorm 要求 hidden_size 在 [1, 16384]"
+    return None
+
+
+def _check_qwen35_cute_producers(config: "Config", is_qwen35: bool) -> None:
+    fields = ("qwen35_qk_norm_rope_backend", "qwen35_final_rmsnorm_backend", "gdn_prefill_gate_backend")
+    for field in fields:
+        backend = getattr(config, field)
+        if backend not in ("auto", "torch", "cute"):
+            raise ValueError(f"{field} 必须是 'auto'、'torch' 或 'cute'")
+        if backend == "torch":
+            continue
+        error = _qwen35_cute_producer_error(field, config.hf_config, is_qwen35)
+        if backend == "auto":
+            resolved = "torch" if error else "cute"
+            setattr(config, field, resolved)
+            logger.info("%s='auto' 解析为 %r%s", field, resolved, f"（{error}）" if error else "")
+        elif error:
+            raise ValueError(error)
+
+
+def _mtp_fused_draft_head_error(config: "Config") -> str | None:
+    if config.mtp_draft_head_quantization != "fp8" or config.hf_config.dtype != torch.bfloat16:
+        return "mtp_draft_head_backend='cute_fused' 要求 FP8 draft head + BF16 activation"
+    if torch.cuda.get_device_capability(0) not in {(8, 9), (12, 0)}:
+        return "mtp_draft_head_backend='cute_fused' 只支持 SM89 或 SM120"
+    return None
+
+
 def _check_speculative(config: "Config", is_qwen35: bool) -> None:
     """校验 MTP 投机配置，并把 MTP 注意力层计入 KV 布局（``hf_config.mtp_kv_layers``）。
 
     MTP 层与主模型共用 block table，但有自己的一层 K/V；KV 字节数、swap 页几何都经
     ``kv/layout.py`` 的 ``_kv_dims`` 读取这个层数，因此必须在 swap 几何推导之前写入。
     """
+    if config.mtp_draft_head_quantization not in ("fp8", "unquantized"):
+        raise ValueError("mtp_draft_head_quantization 必须是 'fp8' 或 'unquantized'")
+    if config.mtp_draft_head_backend not in ("auto", "separate", "cute_fused"):
+        raise ValueError("mtp_draft_head_backend 必须是 'auto'、'separate' 或 'cute_fused'")
+    if config.mtp_rejection_backend not in ("auto", "torch", "cute"):
+        raise ValueError("mtp_rejection_backend 必须是 'auto'、'torch' 或 'cute'")
     config.hf_config.mtp_kv_layers = 0
     if config.speculative_method is None:
         if config.mtp_draft_vocab is not None:
             raise ValueError("mtp_draft_vocab 只在 speculative_method='mtp' 时有效")
+        if config.mtp_draft_head_backend == "cute_fused" or config.mtp_rejection_backend == "cute":
+            raise ValueError("MTP backend 只在 speculative_method='mtp' 时有效")
+        config.mtp_draft_head_backend = "separate"
+        config.mtp_rejection_backend = "torch"
         return
     if config.speculative_method != "mtp":
         raise ValueError(f"speculative_method 只支持 None 或 'mtp'，实际 {config.speculative_method!r}")
@@ -237,6 +286,21 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
         raise ValueError(
             f"speculative_method='mtp' 要求 gdn_decode_core_backend 解析为 'cuda'，当前 {config.gdn_decode_core_backend!r}"
         )
+    if config.mtp_draft_head_backend != "separate":
+        error = _mtp_fused_draft_head_error(config)
+        if config.mtp_draft_head_backend == "auto":
+            config.mtp_draft_head_backend = "separate" if error else "cute_fused"
+            logger.info(
+                "mtp_draft_head_backend='auto' 解析为 %r%s",
+                config.mtp_draft_head_backend, f"（{error}）" if error else "",
+            )
+        elif error:
+            raise ValueError(error)
+    if config.mtp_rejection_backend == "auto":
+        config.mtp_rejection_backend = "cute"
+        logger.info("mtp_rejection_backend='auto' 解析为 'cute'")
+    if config.mtp_draft_head_quantization == "fp8" and config.hf_config.hidden_size % 16:
+        raise ValueError("MTP FP8 draft head 要求 hidden_size 能被 16 整除")
     if config.mtp_draft_vocab is not None:
         load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size)
     config.hf_config.mtp_kv_layers = 1
@@ -392,8 +456,8 @@ def run_preflight(
         raise ValueError("hybrid_state_materialization 必须是 'step_end'、'in_kernel' 或 None")
     if config.hybrid_state_checkpoint_dtype is not None and config.hybrid_state_checkpoint_dtype not in CHECKPOINT_DTYPES:
         raise ValueError(f"hybrid_state_checkpoint_dtype 必须是 {CHECKPOINT_DTYPES} 之一或 None")
-    if config.hybrid_state_active_dtype is not None and config.hybrid_state_active_dtype not in CHECKPOINT_DTYPES:
-        raise ValueError(f"hybrid_state_active_dtype 必须是 {CHECKPOINT_DTYPES} 之一或 None")
+    if config.hybrid_state_active_dtype is not None and config.hybrid_state_active_dtype not in ACTIVE_STATE_DTYPES:
+        raise ValueError(f"hybrid_state_active_dtype 必须是 {ACTIVE_STATE_DTYPES} 之一或 None")
 
     if config.hybrid_swap_chunk_bytes < 1:
         raise ValueError("hybrid_swap_chunk_bytes 必须 >= 1")
@@ -469,20 +533,19 @@ def run_preflight(
             f"（{error}）" if error else "",
         )
 
-    # auto 的 8-bit 格式只有 FP8（与 FP8 权重 / 激活 / KV 主线一致）。
-    state_quant_default = "fp8"
+    if config.hybrid_state_active_dtype is None:
+        config.hybrid_state_active_dtype = "bf16" if is_qwen35 else "fp32"
+        logger.info("hybrid_state_active_dtype=None 解析为 %r", config.hybrid_state_active_dtype)
+
+    # 无显式覆盖时，保存和恢复已提交状态不做二次量化。
     if config.hybrid_state_checkpoint_dtype is None:
-        error = _auto_gdn_checkpoint_error(config, f"GDN checkpoint {state_quant_default.upper()} 格式")
-        config.hybrid_state_checkpoint_dtype = "fp32" if error else state_quant_default
+        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint 格式")
+        config.hybrid_state_checkpoint_dtype = "fp32" if error else config.hybrid_state_active_dtype
         logger.info(
             "hybrid_state_checkpoint_dtype=None 解析为 %r%s",
             config.hybrid_state_checkpoint_dtype,
             f"（{error}）" if error else "",
         )
-
-    if config.hybrid_state_active_dtype is None:
-        config.hybrid_state_active_dtype = state_quant_default if is_qwen35 else "fp32"
-        logger.info("hybrid_state_active_dtype=None 解析为 %r", config.hybrid_state_active_dtype)
 
     if config.preemption_recovery == "auto":
         error = _auto_hybrid_swap_error(config)
@@ -525,11 +588,10 @@ def run_preflight(
             # 导出点落在 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
             if config.max_num_batched_tokens < 64:
                 unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
-        if config.hybrid_state_checkpoint_dtype != "fp32":
-            if not config.enable_prefix_cache:
-                unsupported.append(
-                    f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
-                )
+        if config.hybrid_state_checkpoint_dtype != "fp32" and not config.enable_prefix_cache:
+            unsupported.append(
+                f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
+            )
 
         if unsupported:
             raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
@@ -565,6 +627,7 @@ def run_preflight(
         config.hf_config.max_position_embeddings,
     )
 
+    _check_qwen35_cute_producers(config, is_qwen35)
     _check_speculative(config, is_qwen35)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
