@@ -2,6 +2,12 @@
 
 本文保留 Qwen3.5-9B / RTX 5090 的测量条件与记录结果。运行入口见下节；[README](../README.md#性能) 为结果摘要，[指标口径](#指标口径) 定义统计方法。各表只代表对应版本、配置与负载，不代表当前代码已重新测量。
 
+## 新简历：MTP-on / 5090 标定入口
+
+在下节 `benchmark.resume prepare` 命令中额外传 `--mtp-model /path/to/Qwen3.5-9B-MTP`，使用新的输入与结果目录。生成器将 `benchmark/resume-mtp-9b.json` 的参数应用到原负载：全部 8 个引擎格开启 MTP k=4、Draft Graph、FP8 Draft Head、FP8 KV 和 BF16 GDN 活动态，并显式固定 `gdn_decode_core_backend=cuda` 和 `gdn_verify_core_backend=cute`。历史实测批次不与此配方混用。容量两臂均使用 FP8 KV，分别加载 BF16/W8A8 目标权重；Mooncake 比较 8 槽下的 CPU 0/32 GiB；rollout 仍是 256 请求的四臂。16/32/32 分别是容量、前缀、rollout 的候选并发上限，不是实测最优值。先在相同资源约束下检验可启动、能 drain、有 CPU 恢复/基线抢占，再冻结完整矩阵；失败或无抢占不出收益结论。
+
+MTP 算子另跑 `python -m benchmark.mtp_fp8_draft_head_bench --out NEW_HEAD.json` 和 `python -m benchmark.gdn_mma_verify_bench --out NEW_VERIFY.json`。前者是合成 FP8 draft head 形状；后者在等长的 5 位置 verify 中对照 FlashInfer BF16、CUDA gated 与 `cute` 对应的 CuTe SIMT + 独立 gated RMSNorm。命令保留原名，但不再测量实验性的 CuTe MMA 对照臂。各路径保留每位置 BF16 checkpoint，不提交到活动态；raw 与含 gated RMSNorm 分开比较，FlashInfer 的输入布局转换不计入算子计时。混合长度格不提供 FlashInfer 对照。这些结果不等于真实请求的 MTP 加速比，不把下节旧 single-token GDN 或 tensorwise GEMM 结果附到新版批次。
+
 ## 简历指标复现入口
 
 `benchmark/resume-9b.json` 保存简历实验的负载条件，与 README 历史批次分开。所有数字都从本次测量生成，不把简历里的目标数字写成断言或预填结果。
@@ -44,7 +50,7 @@ uv run python -m benchmark.resume render --batch data/resume-run \
 
 **微基准范围**：GEMM 对照使用相同 FP8 E4M3 输入与 scalar scale，BF16 输出；CuTe 仍经真实 per-token/per-channel 生产入口，但本实验将 scale 展开为常量，不代表非均匀 scale 的全部生产性能。baseline 为 `torch._scaled_mm(..., use_fast_accum=False)` 的默认算法，不做额外算法搜索；使用 cuBLASLt 名称前须核对结果内保留的完整 `kernel_names`。计时采用 CUPTI 的全部 GPU activity 总时长，不含 host launch 开销；权重和激活做有限轮换，不声称所有形状都是冷 L2。GDN 每样本前刷写 256 MiB，24 层图的事件时间除以 24；状态持续原地更新，不在样本间复位，与历史测量一致。FP32 FlashInfer 对照为 K-major batch state，不含池 gather/scatter；BF16 为 V-major 索引池。只测递归 core，不包含卷积、Gated RMSNorm 或激活量化；FP8 状态收益不能表述成同精度算法加速。
 
-**历史数字与重测边界**：简历的 Mooncake `4.49 → 3.33 s` 与 rollout 约 `26% / 26.5 万 token` 来自 2026-11-07 的独立批次，不是 README 的 `4.40 → 3.42 s`、`27% / 249,576 token`。GDN 的 `43.69 → 12.93 µs` 是 FP32 对照与 FP8 状态路径的历史 core 微基准，其原实验 revision 与完整 manifest 未恢复，不能承诺逐位复现。两套 9B 配方显式锁定 FP8 活动态和已启用的 FP8 前缀快照，不继承当前 BF16 默认值。当前源码、编译器、量化产物或 GPU 时钟变化都可能改变重测值；本入口不加载历史终端数字冒充本次测量，也不覆盖 README 冻结实测。
+**历史数字与重测边界**：简历的 Mooncake `4.49 → 3.33 s` 与 rollout 约 `26% / 26.5 万 token` 来自 2026-11-07 的独立批次，不是 README 的 `4.40 → 3.42 s`、`27% / 249,576 token`。GDN 的 `43.69 → 12.93 µs` 是 FP32 对照与 FP8 状态路径的历史 core 微基准，其原实验 revision 与完整 manifest 未恢复，不能承诺逐位复现。两套 9B 引擎配方现在使用 BF16 GDN 活动态和已启用的 BF16 前缀快照，与历史 FP8 批次的状态精度不同。当前源码、编译器、量化产物或 GPU 时钟变化都可能改变重测值；本入口不加载历史终端数字冒充本次测量，也不覆盖 README 冻结实测。
 
 ## 9B / RTX 5090 实测记录
 

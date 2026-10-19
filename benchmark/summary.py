@@ -1184,6 +1184,7 @@ TABLE3_PRESSURE_ARM_LABELS = {
 }
 TABLEA_ROW_LABELS = {
     "bf16_fp16kv": "BF16 / 原精度 KV",
+    "bf16_fp8kv": "BF16 / FP8 KV",
     "w8a8_fp16kv": "FP8 W8A8 / 原精度 KV",
     "w8a8_fp8kv": "FP8 W8A8 / FP8 KV",
 }

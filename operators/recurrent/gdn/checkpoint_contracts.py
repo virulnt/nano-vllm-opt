@@ -68,4 +68,4 @@ def checkpoint_fields(
             # 沿 K 归约：每（层，头，v 通道）一个缩放因子。
             ("recurrent_scale", (num_layers, value_heads, value_dim), torch.float32),
         )
-    raise ValueError(f"GDN 状态存储格式必须是 {ACTIVE_STATE_DTYPES} 之一，实际 {dtype!r}")
+    raise ValueError(f"GDN 检查点格式必须是 {CHECKPOINT_DTYPES} 之一，实际 {dtype!r}")

@@ -40,7 +40,7 @@ class Sampler(nn.Module):
         *,
         max_top_k: int | None = None,
     ) -> torch.Tensor:
-        """构造完整词表分布；调用者可用 host 上的正 top-k 上界跳过全词表排序。"""
+        """构造完整词表分布；实验参数 max_top_k 不保证与全词表路径的 top-p 截断一致。"""
         scores = logits.float() / temperatures.unsqueeze(dim=1)
         batch, vocab = scores.shape
         shortlist = None

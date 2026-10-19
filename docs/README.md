@@ -1,6 +1,6 @@
 # nano-vllm-opt 架构图
 
-这组图说明 Qwen3.5 的三条执行路径：量化解码、混合前缀缓存、抢占恢复。维度以 Qwen3.5-9B 为例，主配置为 FP8 W8A8 + FP8 KV、FP8 GDN 状态。性能结果见 [README](../README.md#性能)，实验条件见[实测明细](benchmark-details.md)。
+这组图说明 Qwen3.5 的三条执行路径：量化解码、混合前缀缓存、抢占恢复。维度以 Qwen3.5-9B 为例；当前引擎支持 FP8 W8A8 + FP8 KV，GDN 递归状态固定为 BF16。图中 FP8 GDN 标注对应历史实验配置。性能结果见 [README](../README.md#性能)，实验条件见[实测明细](benchmark-details.md)。
 
 第一次读可以先看图 01，再看图 03、11；CuTe FP8 GEMM 细节见图 15。图 13 说明 benchmark 证据链，图 14 是可选的 ARC 缓存策略。MTP 不在图中，见[补充说明](#保留能力mtp-投机解码)。
 
@@ -189,9 +189,11 @@ CUDA core 已包含 decode 的门控归一化，因此 `gdn_norm_out_proj` 的�
 | --- | --- | --- |
 | `mtp_draft_head_backend` | `cute_fused` | SM89 / SM120 上的 BF16 MTP + FP8 Draft Head。用 BF16 舍入后的分数归约，屏蔽补齐列，不写完整 logits；未量化 Draft Head 用 `separate`。 |
 | `mtp_rejection_backend` | `cute` | 只替换非贪心 MTP 拒绝采样；仍由同一个 Sampler 构造 Target 概率，只采首拒绝或 bonus 行。随机数消费顺序不同，不保证同 seed 逐 token 一致。 |
-| `qwen35_qk_norm_rope_backend` | `cute` | 替换原 Torch Q/K 路径（Prefill、Verify、Draft）；普通 Decode 若已选 CUDA 则仍走 CUDA。 |
+| `qwen35_qk_norm_rope_backend` | `cute` | 替换 Prefill、Verify、Draft 的 Torch Q/K 路径；普通 Decode 仍按 `decode_qkv_preprocess_backend` 选 CUDA 或 Torch。 |
 | `qwen35_final_rmsnorm_backend` | `cute` | Target/MTP 末层 residual + RMSNorm，输出 BF16；不替换 LM Head。 |
 | `gdn_prefill_gate_backend` | `cute` | 仅 prefill 路径，包括 Verify 混批的 Prefill 部分。输出交给原 FlashInfer，不改状态池。 |
+| `gdn_decode_core_backend` | `cuda` | Qwen3.5 普通单 token GDN decode 默认使用 CUDA 融合 core；旧配置 `auto` 仍等价于 `cuda`。非 GDN 模型不绑定该 core。SM89 / SM120 上可显式选 `cute`（相同 BF16 / 16+32 heads / 128 维约束）：独立 CUDA conv、CuTe SIMT 递归原地更新状态、独立 gated RMSNorm。不改变 MTP verify 选择。 |
+| `gdn_verify_core_backend` | `auto` | 启用 MTP 时，SM89 / SM120 上的 BF16 模型和活动态（16 个 Q/K head、32 个 V head、维度 128）默认选 `cute`，其他配置选 `cuda`。`cute_sm120` 是旧别名；RTX 5090 的特化仍由 kernel 按设备和形状选择。显式 `cute` 不满足条件时报错；与原生 CUDA 不保证生成相同 token。 |
 
 Q/K 与 Final RMSNorm 的 CuTe 路径和 Torch 路径有数值差异，贪心输出也可能分叉。显式选择
 CuTe 后端时，不满足适用条件会报错。
@@ -201,10 +203,9 @@ MTP CLI A/B：给 `--mtp <产物目录>`，分别用 `--mtp-draft-head-backend s
 `--mtp-draft-head-quantization unquantized`，不与 `cute_fused` 混用。
 Target Head 始终保留 BF16；启动时在 graph capture 外预热选中的后端。
 
-宽词表的 MTP 验证批若所有非贪心行的 top-k 都在 1–64，先按 logits 选小候选集，再在候选集内
-做 top-k 掩码、softmax、top-p 和 min-p；最后散回原词表，保持拒绝采样接口和 RNG 消费形状不变。
-若含不限 top-k 的行则走原概率路径。生成尾部按下步实际剩余预算缩短 Draft 递推，负责写 MTP KV
-的首遍前向不省略。
+MTP 验证与普通解码共用全词表的采样概率计算；即使 top-k 很小，也不缩短 softmax 的归约维度，
+以免浮点舍入改变 top-p 边界保留的 token。生成尾部按下步实际剩余预算缩短 Draft 递推，
+负责写 MTP KV 的首遍前向不省略。
 
 Draft GEMM+Argmax 的独立入口在 `operators/gemm/fp8/cute/argmax.py`。它沿用
 `sm120.py` 的 TMA 或 `sm80.py` 的 cp.async、Tensor Core MMA 和 per-token/per-channel scale，
@@ -242,7 +243,7 @@ KV 命中不等于能直接继续计算：GDN 还需要同一位置的递归状�
 
 `GDNCheckpointManager.clamp` 在两级目录中找最深可用快照；深度相同时优先 GPU。
 
-GPU 和 CPU 快照共用 `hybrid_state_checkpoint_dtype`。Qwen3.5 开启前缀缓存时默认沿用活动态（默认 BF16），也可显式选 FP8 或 FP32。仅 FP8 递归状态按（层、头、v）列保存 FP32 scale；卷积状态保持模型 dtype。9B 每份快照约为 BF16 25.5 MiB、FP8 13.9 MiB、FP32 49.5 MiB。
+GPU 和 CPU 快照共用 `hybrid_state_checkpoint_dtype`。Qwen3.5 开启前缀缓存时，递归状态固定为 BF16，卷积状态保持模型 dtype；不再接受显式 FP8 或 FP32 前缀快照。9B 的 BF16 快照约为 25.5 MiB。
 
 活动态和快照同格式时逐字段拷贝，不再量化。Prefill 中途导出时，FlashInfer 的 FP32 状态直接舍入到 BF16 快照，不经过 FP8。
 
@@ -308,9 +309,11 @@ B1 命中增大 T1 目标容量 `p`，B2 命中减小它。在用块计入容量
 
 MTP 开启时，`mtp_draft_head_quantization="fp8"` 默认生效：启动时从目标输出头生成独立的 FP8 E4M3 权重，draft 使用逐行动态激活量化与 CuTe FP8 GEMM。可设为 `"unquantized"` 恢复原精度。可选的 `mtp_draft_vocab` 对两种模式都生效，只缩小 draft 词表。MTP 层仍为 BF16，目标验证仍使用原精度的全词表输出头；draft 量化可能改变接受率。
 
-Qwen3.5 的 GDN 活动递归状态默认存 BF16（`hybrid_state_active_dtype` 可显式选 `fp8` 或 `fp32`）。每步在 FP32 中递归更新，写回时舍入 BF16，MTP 验证的下一位置从这个舍入值继续。GPU/CPU 前缀检查点默认也沿用活动态格式；hybrid swap 按活动态原格式搬运。Attention KV 格式独立。
+Qwen3.5 的 GDN 活动递归状态固定存 BF16。每步在 FP32 中递归更新，写回时舍入 BF16，MTP 验证的下一位置从这个舍入值继续。GPU/CPU 前缀递归快照也固定为 BF16；hybrid swap 按活动态原格式搬运。Attention KV 格式独立。
 
 每条序列持有 `1+k` 个 GDN 状态槽，验证为每个位置保存状态，接受后只移动槽索引，不复制状态。只有已接受 token 才进入 KV 前缀哈希和快照。纯验证批可用 CUDA graph，混批走常规路径。
+
+`mtp_draft_cuda_graph=True`（CLI `--mtp-draft-cuda-graph`）可单独开启 Draft Graph（默认关闭），需要 MTP、`k >= 2`，且不能与 `enforce_eager=True` 并用。首遍 MTP KV 写入仍走 eager；后续逐 token 按实际 batch 大小回放，FlashInfer 仍在图外重规划。没有精确 bucket 的递推步沿用 eager，不补写 KV 页。
 
 验证支持温度、top-p / top-k / min-p 和 presence penalty。由于验证使用 paged prefill，近似平局时可能与非投机路径选出不同 token，不保证整条输出逐 token 一致。实现见 `myvllm/engine/speculative.py`、`myvllm/engine/spec_graph.py` 和 `myvllm/models/qwen3_5_mtp.py`。
 

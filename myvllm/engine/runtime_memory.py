@@ -104,10 +104,11 @@ def plan_runtime_memory(
         if active_slots
         else 0
     )
+    warmup_transient = max(0, before_gdn.peak - before_gdn.current)
     before_available = (
         int(before_gdn.total * config.gpu_memory_utilization)
         - (before_gdn.total - before_gdn.free)
-        - max(0, before_gdn.peak - before_gdn.current)
+        - warmup_transient
     )
     if active_slots and resident >= before_available:
         raise MemoryError(
@@ -129,9 +130,9 @@ def plan_runtime_memory(
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
     profile = after_gdn or before_gdn
-    budget = int(
-        profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - profile.peak + profile.current
-    )
+    # GDN 常驻分配会抬高 current，不能因此丢掉先前测到的前向临时显存。
+    transient = max(warmup_transient, profile.peak - profile.current)
+    budget = int(profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - transient)
     auto_num_blocks = (budget - swap_reserve) // block_bytes
     if config.num_kvcache_blocks == -1:
         num_blocks = auto_num_blocks

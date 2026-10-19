@@ -169,7 +169,7 @@ def _warmup_gdn_decode_frontend(config) -> None:
 
 
 def _warmup_gdn_decode_core(config) -> None:
-    """在 graph capture 前以独立 scratch pool 触发生产 GatedNorm core 的首次开销。"""
+    """在 graph capture 前以独立 scratch pool 预热生产 decode core。"""
     from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_packed
 
     hf_config = config.hf_config
@@ -184,6 +184,22 @@ def _warmup_gdn_decode_core(config) -> None:
     quantized_state = state_format in QUANTIZED_CHECKPOINT_DTYPES
     state_dtype = checkpoint_payload_dtype(state_format) if quantized_state else FLOAT_STATE_DTYPES[state_format]
     state = torch.zeros(1, value_heads, head_dim, value_dim, dtype=state_dtype, device=device)
+    if config.gdn_decode_core_backend == "cute":
+        from operators.recurrent.gdn.cute import gdn_decode_core_packed
+        from operators.recurrent.gdn.cute.gated_norm import gated_norm
+
+        z = torch.zeros(1, value_heads, value_dim, dtype=torch.bfloat16, device=device)
+        raw = torch.empty_like(z)
+        gdn_decode_core_packed(
+            torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
+            torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
+            torch.zeros(value_heads, dtype=torch.float32, device=device),
+            torch.zeros(value_heads, dtype=torch.bfloat16, device=device),
+            state, torch.zeros(1, dtype=torch.int64, device=device), out=raw,
+        )
+        gated_norm(raw, z, torch.ones(value_dim, dtype=torch.bfloat16, device=device), out=raw, eps=hf_config.rms_norm_eps)
+        torch.cuda.synchronize()
+        return
     gdn_decode_core_gated_norm_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
@@ -228,9 +244,9 @@ def _warmup_gdn_flashinfer(config) -> None:
     if config.hybrid_state_materialization == "in_kernel":
         slots = torch.full(((tokens + 63) // 64,), -1, dtype=torch.int32, device=device)
         slots[1] = 0
-        quantized = config.hybrid_state_checkpoint_dtype in QUANTIZED_CHECKPOINT_DTYPES
-        # fp32 检查点没有 8-bit 负载与缩放因子，导出直接写 FP32 状态。
-        payload_dtype = checkpoint_payload_dtype(config.hybrid_state_checkpoint_dtype) if quantized else torch.float32
+        state_format = config.hybrid_state_checkpoint_dtype
+        quantized = state_format in QUANTIZED_CHECKPOINT_DTYPES
+        payload_dtype = checkpoint_payload_dtype(state_format) if quantized else FLOAT_STATE_DTYPES[state_format]
         payload = torch.empty(1, heads, dk, dv, dtype=payload_dtype, device=device)
         scales = torch.empty(1, heads, dv, device=device, dtype=torch.float32) if quantized else None
         chunk_gated_delta_rule_flashinfer(
@@ -241,7 +257,7 @@ def _warmup_gdn_flashinfer(config) -> None:
 
 
 def bind_qwen35_cute_producers(model, mtp, config) -> None:
-    """在首次 warmup 前替换已显式选择的 producer，不更改默认或 graph 的边界。"""
+    """启动时绑定已解析的 Qwen3.5 producer，不改变普通 decode 的后端选择。"""
     if config.qwen35_qk_norm_rope_backend == "cute":
         from operators.quant.cute import qk_rmsnorm_rope
 
@@ -279,7 +295,7 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
         # 非 GDN 模型：preflight 让 frontend 与 core 都保持 auto，两者都不参与前向。
         if backend != "auto":
             raise RuntimeError(f"当前模型不支持 gdn_decode_frontend_backend={backend!r}")
-        if config.gdn_decode_core_backend == "cuda":
+        if config.gdn_decode_core_backend != "auto":
             raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={config.gdn_decode_core_backend!r}")
         return 0
     if backend == "cuda":
@@ -309,15 +325,17 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
     core_binder = getattr(model, "set_gdn_decode_core_backend", None)
     if core_binder is None:
         raise RuntimeError("当前模型有 GDN frontend setter 却没有 decode core setter")
-    # preflight 已保证 frontend 与 core 都为 cuda，extension 已在上面构建；重复 load 是 no-op。
-    _warmup_gdn_decode_core(config)
     core_binder(core)
+    _warmup_gdn_decode_core(config)
+    if config.gdn_verify_core_backend == "cute":
+        model.set_gdn_verify_core_backend("cute")
     print(
         "GDN_DECODE_FRONTEND "
         + json.dumps(
             {
                 "backend": backend,
                 "core": core,
+                "verify_core": config.gdn_verify_core_backend,
                 "prefill_conv": prefill_conv,
                 "prefill_core": prefill_core,
                 "layers": layers,

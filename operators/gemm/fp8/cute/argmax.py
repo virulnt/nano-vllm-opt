@@ -24,6 +24,10 @@ def _fused_plan(m, n, k, tile, version, splits, index):
             and n in (8192, 16384, 32768, 248320) and k in (2560, 4096)
             and _device_info(index)[1] == "NVIDIA GeForce RTX 4070 SUPER"):
         tile = "m16w4_p4"
+    # 5090 全词表 Draft Head 实测；不外推子词表、其他批大小或用户显式指定的 plan。
+    if (version == "sm120" and tile is None and splits is None and m in (1, 4)
+            and (n, k) == (248320, 4096) and _device_info(index)[1] == "NVIDIA GeForce RTX 5090"):
+        tile, splits = "m16n256", 1
     return _plan(m, n, k, tile, version, splits, index)
 
 

@@ -14,6 +14,11 @@ from dataclasses import dataclass, replace
 # 在 capture 之外排队，因此能与 graph 共存；Qwen3.5 hybrid decode 只回放精确 batch bucket，
 # 其余 batch 仍 eager。
 PATHS: dict[str, dict] = {
+    "bf16_fp8kv": {
+        "model_key": "bf16_model",
+        "kwargs": {"kvcache_dtype": "fp8_per_token_head", "attention_backend": "flashinfer",
+                   "kvcache_block_size": 16, "operator_backend": "cutlass", "enforce_eager": False},
+    },
     "bf16_fp16kv": {
         "model_key": "bf16_model",
         "kwargs": {"kvcache_dtype": "fp16", "attention_backend": "flashinfer",
@@ -77,6 +82,14 @@ QUANT_TPOT_ARMS: dict[str, dict] = {
 # Tables 1/2/3 共用的最终 FP8 stack（融合全开）；Table 2/3 在它之上只改自己的目标轴。
 FINAL_FP8_STACK = {"path": "w8a8_fp8kv", **_FUSION_ON}
 
+MTP_FIELDS = ("speculative_method", "num_speculative_tokens", "mtp_model", "mtp_draft_cuda_graph",
+              "mtp_draft_head_quantization", "mtp_draft_head_backend", "mtp_rejection_backend",
+              "gdn_verify_core_backend")
+
+QWEN35_PRODUCER_FIELDS = (
+    "qwen35_qk_norm_rope_backend", "qwen35_final_rmsnorm_backend", "gdn_prefill_gate_backend",
+)
+
 # 每格结果里必须回填的真实 Config 字段。少一个都会让「这格到底跑的什么」答不上来。
 RESOLVED_CONFIG_FIELDS = (
     "model", "quantization", "kvcache_dtype", "attention_backend", "operator_backend",
@@ -85,10 +98,10 @@ RESOLVED_CONFIG_FIELDS = (
     "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "enforce_eager",
     "enable_prefix_cache", "max_model_len", "max_num_batched_tokens", "max_num_seqs",
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
-    # GDN 检查点的格式与取得方式都有 auto 默认（FP8、in_kernel），不回填就看不出这一格跑的是哪条。
+    # 检查点格式可以随活动态变化，记录解析后的格式与取得方式。
     "hybrid_state_checkpoint_dtype", "hybrid_state_materialization",
-    # GDN 活动态格式与量化 KV 的 prefill 消费端也要记录解析后的值。
     "hybrid_state_active_dtype", "quantized_prefill_backend",
+    *QWEN35_PRODUCER_FIELDS,
 )
 
 _FUSION_FIELDS = frozenset({
@@ -218,6 +231,8 @@ def table_spec(table: str, matrix: dict | None = None) -> TableSpec:
     """按冻结矩阵选择已有臂与并发档，保留原有比较契约和样本量提示门槛。"""
     spec = TABLES[table]
     matrix = matrix or {}
+    if matrix.get("arm_set") == "mtp_capacity" and table == "tableA_capacity":
+        spec = replace(spec, arms=tuple(ARM_SETS[table]["mtp_capacity"]), baseline_arm="bf16_fp8kv")
     # 基线必须属于本表已知臂；可执行的 producer 消融显式选择 core_only。
     # 未提供覆盖值时沿用 TableSpec，以保持已有结果的解析契约。
     baseline = matrix.get("baseline_arm", spec.baseline_arm)
@@ -288,6 +303,11 @@ ARM_TABLES: dict[str, dict[str, dict]] = {
 # 冻结矩阵用 `arm_set` 显式换用的另一套臂定义；未声明时沿用 ARM_TABLES，历史批次不受影响。
 # PPL 的 production 集与 Table A TPOT 同为生产融合栈，用于验证最终部署路径而非无融合路径。
 ARM_SETS: dict[str, dict[str, dict[str, dict]]] = {
+    "tableA_capacity": {"mtp_capacity": {
+        "bf16_fp8kv": {"path": "bf16_fp8kv", "gdn_decode_frontend_backend": "cuda",
+                       "enable_prefix_cache": False},
+        "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_ON},
+    }},
     "tableA_ppl": {"production": QUANT_TPOT_ARMS},
 }
 

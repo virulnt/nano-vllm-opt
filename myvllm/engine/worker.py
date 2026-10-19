@@ -58,13 +58,18 @@ class GPUWorker:
             if not config.enforce_eager:
                 self._assert_cudagraph_capture_ready()
                 if self.mtp is not None:
-                    # 投机模式下 decode 行一律走验证步，只需要验证批的 graph。
-                    from myvllm.engine.spec_graph import SpecVerifyGraphs
+                    # Draft Graph 不包含首遍 KV 写入或 Target 校验，单独捕获和开关。
+                    from myvllm.engine.spec_graph import MTPDraftGraphs, SpecVerifyGraphs
 
                     self.runner.spec_graphs = SpecVerifyGraphs(
                         config, self.model, config.kvcache_block_size, self.device, self.runner.attention_runtime
                     )
                     self.runner.spec_graphs.capture(self.resources.hybrid_state_pool)
+                    if config.mtp_draft_cuda_graph:
+                        self.runner.mtp_draft_graphs = MTPDraftGraphs(
+                            config, self.device, self.runner.attention_runtime, self.runner.spec_graphs.bucket_sizes(),
+                        )
+                        self.runner.mtp_draft_graphs.capture(self.runner._mtp_draft_step)
                 else:
                     self.runner.cudagraphs.capture(self.resources.hybrid_state_pool)
             if config.quantization == "w8a8_fp8":
@@ -186,6 +191,8 @@ class GPUWorker:
             self.runner.cudagraphs.destroy()
             if self.runner.spec_graphs is not None:
                 self.runner.spec_graphs.destroy()
+            if self.runner.mtp_draft_graphs is not None:
+                self.runner.mtp_draft_graphs.destroy()
         # graph 销毁之后才能放掉它引用的 persistent metadata 缓冲。
         self.runner.close()
         torch.cuda.synchronize()

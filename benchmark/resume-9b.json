@@ -27,7 +27,7 @@
         "max_model_len": 32768,
         "max_num_batched_tokens": 2048,
         "max_num_seqs": 64,
-        "hybrid_state_active_dtype": "fp8",
+        "hybrid_state_active_dtype": "bf16",
         "speculative_method": null
       },
       "workload": {
@@ -46,8 +46,8 @@
       "engine_overrides": {
         "gpu_memory_utilization": 0.9,
         "hybrid_state_cache_interval": 512,
-        "hybrid_state_active_dtype": "fp8",
-        "hybrid_state_checkpoint_dtype": "fp8",
+        "hybrid_state_active_dtype": "bf16",
+        "hybrid_state_checkpoint_dtype": "bf16",
         "speculative_method": null,
         "hybrid_state_host_bytes": 34359738368,
         "hybrid_state_host_staging_slots": 2,
@@ -100,7 +100,7 @@
       "capacity_policy": "natural",
       "engine_overrides": {
         "gpu_memory_utilization": 0.9,
-        "hybrid_state_active_dtype": "fp8",
+        "hybrid_state_active_dtype": "bf16",
         "speculative_method": null
       },
       "engine_overrides_by_arm": {

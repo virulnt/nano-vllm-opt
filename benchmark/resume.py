@@ -33,7 +33,23 @@ def bind_lengths(workload, recipe, workload_sha256):
     return {"workload_sha256": workload_sha256, "lengths": lengths, "finish_reasons": reasons}
 
 
-def prepare(bf16_model, fp8_model, out, *, parquet=None, offline=False):
+def apply_mtp_profile(config, mtp_model):
+    artifact = Path(mtp_model).expanduser().resolve()
+    if not (artifact / "mtp.safetensors").is_file():
+        raise FileNotFoundError(artifact / "mtp.safetensors")
+    profile = json.loads((ROOT / "benchmark/resume-mtp-9b.json").read_text())
+    config["batch_id"] = profile["batch_id"]
+    matrix = config["matrix"]
+    for table in matrix.values():
+        table["engine_overrides"].update(profile["engine_overrides"], mtp_model=str(artifact))
+    capacity = matrix["tableA_capacity"]
+    capacity.update(arm_set="mtp_capacity", arms=profile["capacity_arms"], baseline_arm="bf16_fp8kv")
+    capacity["engine_overrides"]["max_num_seqs"] = profile["capacity_seqs"]
+    matrix["table2"]["workload"]["max_num_seqs"] = profile["prefix_seqs"]
+    matrix["table3_pressure"]["workload"]["max_num_seqs"] = profile["rollout_seqs"]
+
+
+def prepare(bf16_model, fp8_model, out, *, parquet=None, offline=False, mtp_model=None):
     from benchmark.prepare_9b import _download, _ensure_file
     from benchmark.protocol import write_json_atomic
     from benchmark.rollout_workload import build, file_sha256
@@ -50,6 +66,8 @@ def prepare(bf16_model, fp8_model, out, *, parquet=None, offline=False):
         if text_config.get("hidden_size") != 4096 or text_config.get("num_hidden_layers") != 32:
             raise ValueError(f"本 recipe 固定 Qwen3.5-9B 几何，模型配置不匹配：{model}")
     config = json.loads(RECIPE.read_text())
+    if mtp_model is not None:
+        apply_mtp_profile(config, mtp_model)
     recipe = config["metadata"]["rollout_recipe"]
     explicit_parquet = parquet is not None
     parquet = Path(parquet or ROOT / "data/dapo/dapo-math-17k.parquet").expanduser()
@@ -195,6 +213,7 @@ def main(argv=None):
     make = sub.add_parser("prepare", help="准备固定题目、历史自然长度与 Mooncake trace")
     make.add_argument("--bf16-model", required=True)
     make.add_argument("--fp8-model", required=True)
+    make.add_argument("--mtp-model", type=Path, help="生成独立的 5090 MTP-on pilot 配置")
     make.add_argument("--parquet", type=Path)
     make.add_argument("--offline", action="store_true")
     make.add_argument("--out", type=Path, required=True, help="新的输入目录")
@@ -204,7 +223,8 @@ def main(argv=None):
     report.add_argument("--gdn", type=Path, help="gdn_decode_core_bench 的结果 JSON")
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        prepare(args.bf16_model, args.fp8_model, args.out, parquet=args.parquet, offline=args.offline)
+        prepare(args.bf16_model, args.fp8_model, args.out, parquet=args.parquet, offline=args.offline,
+                mtp_model=args.mtp_model)
     else:
         render(args.batch, gemm=args.gemm, gdn=args.gdn)
 

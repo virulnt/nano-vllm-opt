@@ -253,13 +253,12 @@ class PrefillAccountant:
     def _capture(self, seqs) -> None:
         """记下本步各请求的 prefill 用量。算式与 `LLMEngine.step()` 逐字对齐。
 
-        decode 序列的 `num_scheduled_tokens` 是 1，扣掉那 1 个 decode token 后恰好为 0；
-        prefill 序列则是本步的 chunk 大小。
+        verify 行的 anchor 和 draft 都是 decode；不能把多位置验证误记为重算 prefill。
         """
         pending: list[tuple[int, int]] = []
         total = 0
         for seq in seqs:
-            tokens = seq.num_scheduled_tokens - (0 if seq.is_prefill else 1)
+            tokens = seq.num_scheduled_tokens if seq.is_prefill else 0
             if tokens:
                 pending.append((seq.seq_id, tokens))
                 total += tokens

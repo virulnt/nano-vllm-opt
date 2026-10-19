@@ -8,17 +8,19 @@ from cutlass import Float32, Int32, Int64, cute
 from operators.common.cute.ffi import launch
 
 _TILE = 4096
+_TILES_PER_PASS = 4
 _THREADS = 128
 
 
 @cute.kernel
-def _encode_top_k(scores: cute.Pointer, keys: cute.Pointer, vocab: Int32, padded: Int32):
+def _encode_top_k(scores: cute.Pointer, keys: cute.Pointer, vocab: Int32, width: Int32, first_col: Int32):
     block, row, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     src = cute.make_tensor(scores + Int64(row) * vocab, (vocab,))
-    dst = cute.make_tensor(keys + Int64(row) * padded, (padded,))
+    dst = cute.make_tensor(keys + Int64(row) * width, (width,))
     for i in cutlass.range_constexpr(4):
-        col = block * (4 * _THREADS) + tid + i * _THREADS
+        local_col = block * (4 * _THREADS) + tid + i * _THREADS
+        col = first_col + local_col
         key = Int64(-9223372036854775808)
         if col < vocab:
             bits = src[col].bitcast(Int32)
@@ -32,14 +34,14 @@ def _encode_top_k(scores: cute.Pointer, keys: cute.Pointer, vocab: Int32, padded
             elif bits < 0:
                 ordered = bits ^ Int32(0x7FFFFFFF)
             key = (Int64(ordered) << 32) | Int64(0xFFFFFFFF - Int64(col))
-        dst[col] = key
+        dst[local_col] = key
 
 
 @cute.jit
-def _launch_encode(scores: cute.Pointer, keys: cute.Pointer, rows: Int32, vocab: Int32, padded: Int32,
-                   stream: cuda.CUstream):
-    _encode_top_k(scores, keys, vocab, padded).launch(
-        grid=(padded // (4 * _THREADS), rows, 1), block=(_THREADS, 1, 1), stream=stream,
+def _launch_encode(scores: cute.Pointer, keys: cute.Pointer, rows: Int32, vocab: Int32, width: Int32,
+                   first_col: Int32, stream: cuda.CUstream):
+    _encode_top_k(scores, keys, vocab, width, first_col).launch(
+        grid=(width // (4 * _THREADS), rows, 1), block=(_THREADS, 1, 1), stream=stream,
     )
 
 
@@ -51,9 +53,16 @@ def top_k_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
     padded = ((vocab + _TILE - 1) // _TILE) * _TILE
     if not (0 < rows <= 65535 and 0 < k <= min(vocab, 64) and padded < 2**31):
         raise ValueError("CuTe Top-K 只支持非空宽词表和 1..64 个候选")
-    keys = torch.empty((rows, padded // _TILE, _TILE), device=scores.device, dtype=torch.int64)
-    launch(_launch_encode, (scores, keys), (Float32, Int64), (Int32(1),) * 3, rows, vocab, padded)
-    # 全局 top-k 必在各块的 top-k 并集。键唯一，集合不受 torch.topk 并列选择影响。
-    candidates = keys.topk(k, dim=-1, sorted=False).values.flatten(1)
-    best = candidates.topk(k, dim=-1).values
+    tiles = padded // _TILE
+    scratch = torch.empty(rows * min(tiles, _TILES_PER_PASS) * _TILE, device=scores.device, dtype=torch.int64)
+    candidates = []
+    for first_tile in range(0, tiles, _TILES_PER_PASS):
+        count = min(_TILES_PER_PASS, tiles - first_tile)
+        width = count * _TILE
+        keys = scratch[:rows * width].view(rows, count, _TILE)
+        launch(_launch_encode, (scores, keys), (Float32, Int64), (Int32(1),) * 4,
+               rows, vocab, width, first_tile * _TILE)
+        # 全局 top-k 必在各块 top-k 的并集；仅保留这些候选，再复用键缓冲。
+        candidates.append(keys.topk(k, dim=-1, sorted=False).values.flatten(1))
+    best = torch.cat(candidates, dim=1).topk(k, dim=-1).values
     return 0xFFFFFFFF - (best & 0xFFFFFFFF)

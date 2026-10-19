@@ -28,6 +28,7 @@ SYSTEM_PROMPT = (
 
 
 _MTP_OPTION_FIELDS = (
+    "mtp_draft_cuda_graph",
     "mtp_draft_head_quantization",
     "mtp_draft_head_backend",
     "mtp_draft_vocab",
@@ -73,6 +74,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_NUM_SPECULATIVE_TOKENS,
         help="MTP 每步最多提议的 draft 数 k（默认 %(default)s）",
     )
+    parser.add_argument("--mtp-draft-cuda-graph", action="store_true", default=None, help="启用逐步 Draft CUDA Graph")
     parser.add_argument("--mtp-draft-head-quantization", choices=("fp8", "unquantized"), help="Draft Head 精度对照")
     parser.add_argument(
         "--mtp-draft-head-backend", choices=("auto", "separate", "cute_fused"),
@@ -87,7 +89,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.mtp is not None and args.mode != "qwen35":
         parser.error("--mtp 仅支持 --mode qwen35")
     if args.mtp is None and any(getattr(args, field) is not None for field in _MTP_OPTION_FIELDS):
-        parser.error("Draft Head、子词表和拒绝采样选项需要 --mtp")
+        parser.error("MTP 相关选项需要 --mtp")
     if args.output_format != "text" and not args.print_mode:
         parser.error("--output-format 仅可与 -p/--print 一起使用")
     return args

@@ -59,8 +59,16 @@ def _cuda_gdn_decode_core_error(config: "Config") -> str | None:
     return None
 
 
+def _cute_gdn_core_error(config: "Config") -> str | None:
+    hf = config.hf_config
+    geometry = (hf.linear_num_key_heads, hf.linear_num_value_heads, hf.linear_key_head_dim, hf.linear_value_head_dim)
+    if hf.dtype is not torch.bfloat16 or config.hybrid_state_active_dtype != "bf16" or geometry != (16, 32, 128, 128):
+        return "要求 BF16 模型和活动态，以及 16/32 个 128 维 QK/V heads"
+    return None
+
+
 def _check_qwen35_gdn_backends(config: "Config") -> None:
-    """校验 Qwen3.5 GDN 的预填充 / 解码后端；两者都没有回退实现，不支持的组合直接报错。"""
+    """校验 Qwen3.5 GDN 的预填充 / 解码后端；不支持的显式组合直接报错。"""
     capability = torch.cuda.get_device_capability()
     if capability not in {(8, 9), (12, 0)}:
         raise ValueError(f"Qwen3.5 GDN（FlashInfer 预填充 + CUDA 解码）只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
@@ -96,11 +104,13 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
     elif config.gdn_decode_frontend_backend == "cuda" and frontend_error:
         raise ValueError(frontend_error)
 
-    # frontend 与 decode core 都只有 CUDA 实现：走到这里 frontend 已是 cuda，core 只需再核对能力矩阵。
-    core_error = _cuda_gdn_decode_core_error(config)
-    if core_error:
-        raise ValueError(core_error)
-    config.gdn_decode_core_backend = "cuda"
+    if config.gdn_decode_core_backend == "cute":
+        if error := _cute_gdn_core_error(config):
+            raise ValueError(f"CuTe GDN decode core {error}")
+    else:
+        if error := _cuda_gdn_decode_core_error(config):
+            raise ValueError(error)
+        config.gdn_decode_core_backend = "cuda"
 
 
 _OPERATOR_BACKEND_ALIASES = {"cuda": "cutlass"}
@@ -257,6 +267,8 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
         raise ValueError("mtp_rejection_backend 必须是 'auto'、'torch' 或 'cute'")
     config.hf_config.mtp_kv_layers = 0
     if config.speculative_method is None:
+        if config.mtp_draft_cuda_graph:
+            raise ValueError("mtp_draft_cuda_graph 需要 speculative_method='mtp'")
         if config.mtp_draft_vocab is not None:
             raise ValueError("mtp_draft_vocab 只在 speculative_method='mtp' 时有效")
         if config.mtp_draft_head_backend == "cute_fused" or config.mtp_rejection_backend == "cute":
@@ -268,6 +280,8 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
         raise ValueError(f"speculative_method 只支持 None 或 'mtp'，实际 {config.speculative_method!r}")
     if type(config.num_speculative_tokens) is not int or config.num_speculative_tokens < 1:
         raise ValueError("num_speculative_tokens 必须是 >= 1 的整数")
+    if config.mtp_draft_cuda_graph and (config.enforce_eager or config.num_speculative_tokens < 2):
+        raise ValueError("mtp_draft_cuda_graph 要求 enforce_eager=False 且 num_speculative_tokens >= 2")
     if not is_qwen35:
         raise ValueError("speculative_method='mtp' 只支持 Qwen3.5 text-only")
     if getattr(config.hf_config, "mtp_num_hidden_layers", 0) != 1:
@@ -279,12 +293,6 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
     if config.kvcache_dtype != "fp8_per_token_head":
         raise ValueError(
             f"speculative_method='mtp' 要求 kvcache_dtype='fp8_per_token_head'，当前 {config.kvcache_dtype!r}"
-        )
-    # 验证步把 decode 行当作 1+k 个 query 的变长批执行，GDN 走逐位置 CUDA kernel。
-    # enforce_eager=False 时只捕获纯验证批的 graph（见 engine/spec_graph.py）。
-    if config.gdn_decode_core_backend != "cuda":
-        raise ValueError(
-            f"speculative_method='mtp' 要求 gdn_decode_core_backend 解析为 'cuda'，当前 {config.gdn_decode_core_backend!r}"
         )
     if config.mtp_draft_head_backend != "separate":
         error = _mtp_fused_draft_head_error(config)
@@ -304,6 +312,26 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
     if config.mtp_draft_vocab is not None:
         load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size)
     config.hf_config.mtp_kv_layers = 1
+
+
+def _resolve_gdn_verify_core(config: "Config") -> None:
+    backend = config.gdn_verify_core_backend
+    if backend == "cuda":
+        return
+    if config.speculative_method is None:
+        config.gdn_verify_core_backend = "cuda"
+        return
+
+    reason = _cute_gdn_core_error(config)
+    if backend == "auto":
+        config.gdn_verify_core_backend = "cuda" if reason else "cute"
+        logger.info(
+            "gdn_verify_core_backend='auto' 解析为 %r%s",
+            config.gdn_verify_core_backend,
+            f"（{reason}）" if reason else "",
+        )
+    elif reason:
+        raise ValueError(f"CuTe GDN Verify {reason}")
 
 
 def run_preflight(
@@ -339,8 +367,15 @@ def run_preflight(
         raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
     if config.gdn_decode_frontend_backend not in ("auto", "cuda"):
         raise ValueError("gdn_decode_frontend_backend 必须是 'auto' 或 'cuda'")
-    if config.gdn_decode_core_backend not in ("auto", "cuda"):
-        raise ValueError("gdn_decode_core_backend 必须是 'auto' 或 'cuda'")
+    if config.gdn_verify_core_backend == "cute_sm120":
+        config.gdn_verify_core_backend = "cute"
+        logger.info("gdn_verify_core_backend='cute_sm120' 是 'cute' 的兼容别名")
+    if config.gdn_verify_core_backend not in ("auto", "cuda", "cute"):
+        raise ValueError("gdn_verify_core_backend 必须是 'auto'、'cuda' 或 'cute'")
+    if config.gdn_verify_core_backend == "cute" and config.speculative_method != "mtp":
+        raise ValueError("CuTe GDN Verify 要求 speculative_method='mtp'")
+    if config.gdn_decode_core_backend not in ("auto", "cuda", "cute"):
+        raise ValueError("gdn_decode_core_backend 必须是 'auto'、'cuda' 或 'cute'")
     if config.gdn_prefill_conv_backend not in ("torch", "cuda"):
         raise ValueError("gdn_prefill_conv_backend 必须是 'torch' 或 'cuda'")
     if config.gdn_prefill_core_backend != "flashinfer":
@@ -537,10 +572,9 @@ def run_preflight(
         config.hybrid_state_active_dtype = "bf16" if is_qwen35 else "fp32"
         logger.info("hybrid_state_active_dtype=None 解析为 %r", config.hybrid_state_active_dtype)
 
-    # 无显式覆盖时，保存和恢复已提交状态不做二次量化。
     if config.hybrid_state_checkpoint_dtype is None:
         error = _auto_gdn_checkpoint_error(config, "GDN checkpoint 格式")
-        config.hybrid_state_checkpoint_dtype = "fp32" if error else config.hybrid_state_active_dtype
+        config.hybrid_state_checkpoint_dtype = "fp32" if error else "bf16"
         logger.info(
             "hybrid_state_checkpoint_dtype=None 解析为 %r%s",
             config.hybrid_state_checkpoint_dtype,
@@ -588,6 +622,10 @@ def run_preflight(
             # 导出点落在 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
             if config.max_num_batched_tokens < 64:
                 unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
+        if config.hybrid_state_active_dtype != "bf16":
+            unsupported.append("hybrid_state_active_dtype 固定为 'bf16'")
+        if config.enable_prefix_cache and config.hybrid_state_checkpoint_dtype != "bf16":
+            unsupported.append("hybrid_state_checkpoint_dtype 固定为 'bf16'")
         if config.hybrid_state_checkpoint_dtype != "fp32" and not config.enable_prefix_cache:
             unsupported.append(
                 f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
@@ -611,9 +649,12 @@ def run_preflight(
 
     if is_qwen35:
         _check_qwen35_gdn_backends(config)
-    elif config.gdn_decode_frontend_backend == "cuda" or config.gdn_decode_core_backend == "cuda":
-        raise ValueError(_cuda_gdn_decode_core_error(config) or "CUDA GDN decode 只支持 Qwen3.5 text-only")
-    # 否则是非 GDN 模型：两个字段都保持 auto，不参与前向，只作 graph key 的一部分。
+    elif config.gdn_decode_frontend_backend == "cuda" or config.gdn_decode_core_backend == "cute":
+        raise ValueError("GDN decode backend 只支持 Qwen3.5 text-only")
+    elif config.gdn_decode_core_backend == "cuda":
+        # 非 GDN 模型用 auto 标记未绑定 core，避免默认 CUDA 被误当成需要绑定的后端。
+        config.gdn_decode_core_backend = "auto"
+        logger.info("非 GDN 模型不使用 gdn_decode_core_backend='cuda'")
 
     # decode 的 Q/K norm + RoPE 融合只有 Qwen3.5 的 CUDA 实现（operators.quant.cuda.qk_rmsnorm_rope）：
     # Qwen3.5 上 auto 解析为 cuda，其余模型解析为 unfused；显式 cuda 用在别的模型上报错。
@@ -629,6 +670,7 @@ def run_preflight(
 
     _check_qwen35_cute_producers(config, is_qwen35)
     _check_speculative(config, is_qwen35)
+    _resolve_gdn_verify_core(config)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
         # 放在 max_model_len 截断之后：index 行宽随它变。runtime_memory 构造 manager 后用同一个

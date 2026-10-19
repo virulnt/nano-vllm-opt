@@ -1,6 +1,7 @@
 """T=1、BF16 pooled Raw 对照。只测固定 slot 稳态，不含布局转换、JIT 或 epilogue。"""
 
 import argparse
+import math
 import statistics
 from importlib.metadata import version
 from pathlib import Path
@@ -66,8 +67,13 @@ def make_arm(inputs, tile):
 
 def errors(actual, target):
     diff = actual.float() - target.float()
-    return {"relative_l2": (diff.norm() / target.float().norm().clamp_min(1e-12)).item(),
-            "max_abs": diff.abs().max().item()}
+    return {"relative_l2": finite_metric((diff.norm() / target.float().norm().clamp_min(1e-12)).item()),
+            "max_abs": finite_metric(diff.abs().max().item())}
+
+
+def finite_metric(value):
+    # JSON 不能表示 NaN/Inf；失败行仍必须能落盘。
+    return value if math.isfinite(value) else None
 
 
 def measure(batch, args):
@@ -79,45 +85,55 @@ def measure(batch, args):
     arms, rows = [], []
     tiles = [None] if args.dispatch_only else [128, 64, 32]
     for tile in tiles + ([0] if args.flashinfer else []):
-        run, pool, out = make_arm(inputs, tile)
-        run()
-        torch.cuda.synchronize()
         name = "cute_auto" if tile is None else f"cute_v{tile}" if tile else "flashinfer_pooled"
-        row = {"B": batch, "T": 1, "backend": name,
-               "state_layout": "KV" if tile != 0 else "VK", "output_error": errors(out, expected_out),
-               "state_error": errors(pool[slots], expected_rows), "samples_us_per_step": []}
-        if (not torch.equal(pool[untouched], initial[untouched])
-                or not all(row[key]["relative_l2"] < 0.02 for key in ("state_error", "output_error"))):
-            raise RuntimeError(f"一步正确性检查失败：{row}")
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
-                                                torch.profiler.ProfilerActivity.CUDA]) as prof:
+        row = {"B": batch, "T": 1, "backend": name, "status": "ok",
+               "state_layout": "KV" if tile != 0 else "VK", "samples_us_per_step": []}
+        rows.append(row)
+        try:
+            run, pool, out = make_arm(inputs, tile)
             run()
             torch.cuda.synchronize()
-        row["gpu_events"] = [event.name for event in prof.events() if event.device_type == torch.autograd.DeviceType.CUDA]
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for _ in range(args.steps):
+            row["output_error"], row["state_error"] = errors(out, expected_out), errors(pool[slots], expected_rows)
+            within_tol = all((err := row[key]["relative_l2"]) is not None and err < 0.02
+                             for key in ("state_error", "output_error"))
+            if not (torch.equal(pool[untouched], initial[untouched]) and within_tol):
+                row.update(status="error", error="一步正确性检查失败")
+                continue
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                    torch.profiler.ProfilerActivity.CUDA]) as prof:
                 run()
-        graph.replay()
-        # 保留 closure 中的设备输入，直到最后一次 graph replay 完成。
-        reset = initial if tile != 0 else initial.transpose(-1, -2).contiguous().transpose(-1, -2)
-        arms.append((run, graph, pool, reset))
-        rows.append(row)
-    torch.cuda.synchronize()
+                torch.cuda.synchronize()
+            row["gpu_events"] = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                for _ in range(args.steps):
+                    run()
+            graph.replay()
+            torch.cuda.synchronize()
+            # 保留 closure 中的设备输入，直到最后一次 graph replay 完成。
+            reset = initial if tile != 0 else initial.transpose(-1, -2).contiguous().transpose(-1, -2)
+            arms.append((run, graph, pool, reset, row))
+        except (RuntimeError, ValueError) as exc:
+            row.update(status="error", error=str(exc))
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     for r in range(args.rounds):
         for j in range(len(arms)):
-            i = (r + j) % len(arms)
-            _, graph, pool, reset = arms[i]
-            pool.copy_(reset)
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            graph.replay()
-            end.record()
-            end.synchronize()
-            rows[i]["samples_us_per_step"].append(start.elapsed_time(end) * 1000 / args.steps)
+            _, graph, pool, reset, row = arms[(r + j) % len(arms)]
+            if row["status"] != "ok":
+                continue
+            try:
+                pool.copy_(reset)
+                start.record()
+                graph.replay()
+                end.record()
+                end.synchronize()
+                row["samples_us_per_step"].append(start.elapsed_time(end) * 1000 / args.steps)
+            except RuntimeError as exc:
+                row.update(status="error", error=str(exc))
     for row in rows:
-        row["median_us_per_step"] = statistics.median(row["samples_us_per_step"])
-        print(f"B={batch} {row['backend']}: {row['median_us_per_step']:.2f} us")
+        if row["status"] == "ok":
+            row["median_us_per_step"] = statistics.median(row["samples_us_per_step"])
+            print(f"B={batch} {row['backend']}: {row['median_us_per_step']:.2f} us")
     return rows
 
 
@@ -143,11 +159,15 @@ def main():
         if not ((config["flashinfer_version"] == "0.7.5" and sm >= (9, 0))
                 or (config["flashinfer_version"] == "0.7.3" and sm == (8, 9))):
             parser.error("FlashInfer 对照要求 0.7.3 / SM89 或 0.7.5 / SM90+")
-    rows = [row for batch in args.batches for row in measure(batch, args)]
     fingerprint = fingerprint_dataset({"generator": "gdn-cute-raw-v1", "seed": args.seed + b, "batch": b}
                                       for b in args.batches)
-    write_result_document(args.out, {"rows": rows}, config=config, repeats=args.rounds,
-                          dataset_fingerprint=fingerprint)
+    rows = []
+    for batch in args.batches:
+        rows.extend(measure(batch, args))
+        write_result_document(args.out, {"rows": rows}, config=config, repeats=args.rounds,
+                              dataset_fingerprint=fingerprint)
+    if any(row["status"] != "ok" for row in rows):
+        raise SystemExit(f"存在失败格，详见 {args.out}")
 
 
 if __name__ == "__main__":

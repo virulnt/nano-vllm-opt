@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from random import Random
 from typing import Any
 
+from benchmark.config import MTP_FIELDS, QWEN35_PRODUCER_FIELDS
 from myvllm.preflight import _OPERATOR_BACKEND_ALIASES
 
 _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
@@ -190,6 +191,7 @@ def _resolved_backend_fields(
         "attention_backend": config.attention_backend,
         "operator_backend": config.operator_backend,
         "decode_qkv_preprocess_backend": config.decode_qkv_preprocess_backend,
+        **{name: getattr(config, name) for name in QWEN35_PRODUCER_FIELDS},
         "resolved_quantization": config.quantization,
         # 融合轴必须回填：只记 attention/operator backend，结果表看不出这一格
         # 到底开没开 GDN frontend 与 producer 融合。
@@ -213,6 +215,8 @@ def _resolved_backend_fields(
         "quantized_prefill_backend": config.quantized_prefill_backend,
         "prefix_cache_eviction_policy": config.prefix_cache_eviction_policy,
     }
+    if getattr(config, "speculative_method", None) == "mtp":
+        fields.update({name: getattr(config, name) for name in MTP_FIELDS})
     # 原精度权重不使用量化 producer/GEMM，manifest 只记录实际可达的 backend。
     if config.quantization == "w8a8_fp8":
         fields.update(

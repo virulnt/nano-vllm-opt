@@ -1,7 +1,7 @@
-"""MTP 纯验证批的目标前向图：每条序列固定 1+k 行。
+"""MTP 的目标验证图与 Draft 单步递推图。
 
-attention 走 FlashInfer paged prefill，GDN 逐位置写状态；禁止填充批大小，避免误写其他序列的槽。
-混有 prefill 或 draft 不足 k 时走 eager；logits 留在图外，避免每个 bucket 常驻整词表输出。
+验证图每条序列固定 1+k 行，attention 走 FlashInfer paged prefill，GDN 逐位置写状态。
+混有 prefill 或 draft 不足 k 时目标前向走 eager；logits 留在图外，避免每个 bucket 常驻整词表输出。
 
 每个 bucket 一份 graph 模式的 FlashInfer 规划（固定地址的 qo / kv 索引缓冲，见 ``FlashInferRuntime``）：
 捕获前按占位 metadata 规划一次，每次 replay 前在 capture 外按本批真实长度与页表重新 ``plan()``。
@@ -13,7 +13,7 @@ from __future__ import annotations
 import torch
 
 from myvllm.engine.cudagraph import HYBRID_DENSE_BUCKET_LIMIT
-from myvllm.utils.context import Context, GDNVerifyMetadata, reset_context, set_context
+from myvllm.utils.context import Context, GDNVerifyMetadata, reset_context, set_context, use_context
 
 
 def _pinned(values, dtype: torch.dtype) -> torch.Tensor:
@@ -185,3 +185,68 @@ class SpecVerifyGraphs:
         self.outputs.clear()
         self.attention_plans.clear()
         self.graph_pool = None
+
+
+class MTPDraftGraphs:
+    """每个精确 batch 捕获单步 Draft；FlashInfer 规划随递推位置更新。"""
+
+    def __init__(self, config, device: torch.device, attention_runtime, bucket_sizes: list[int]) -> None:
+        self.attention_runtime = attention_runtime
+        self.block_size = config.kvcache_block_size
+        self.bucket_sizes = [b for b in bucket_sizes if b <= config.num_kvcache_blocks * self.block_size]
+        batch = max(self.bucket_sizes)
+        self.hidden = torch.zeros(batch, config.hf_config.hidden_size, dtype=config.hf_config.dtype, device=device)
+        self.tokens = torch.zeros(batch, dtype=torch.int64, device=device)
+        self.positions = torch.zeros_like(self.tokens)
+        self.slot_mapping = torch.arange(batch, dtype=torch.int32, device=device)
+        self.positions.copy_(self.slot_mapping % self.block_size)
+        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.outputs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.attention_plans: dict[int, object] = {}
+
+    def _plan(self, batch: int, positions: list[int], block_tables: list[list[int]]):
+        return self.attention_runtime.prepare(
+            (1,) * batch, [p + 1 for p in positions], block_tables,
+            decode=True, graph_batch=batch, plan_key="mtp_draft",
+        )
+
+    @torch.inference_mode()
+    def capture(self, step) -> None:
+        pool = None
+        for batch in reversed(self.bucket_sizes):
+            # 启动时尚无请求持有页；占位行写不同 token slot，不依赖重复写的顺序。
+            positions = [i % self.block_size for i in range(batch)]
+            tables = [[i // self.block_size] for i in range(batch)]
+            plan = self._plan(batch, positions, tables)
+            context = Context(slot_mapping=self.slot_mapping[:batch], attention_plan=plan)
+            args = self.hidden[:batch], self.tokens[:batch], self.positions[:batch]
+            graph = torch.cuda.CUDAGraph()
+            with use_context(context):
+                step(*args)
+                with torch.cuda.graph(graph, pool):
+                    output = step(*args)
+            if pool is None:
+                pool = graph.pool()
+            self.graphs[batch] = graph
+            self.outputs[batch] = output
+            self.attention_plans[batch] = plan
+            torch.cuda.synchronize()
+
+    def replay(self, hidden, tokens, positions: list[int], block_tables: list[list[int]], slot_mapping: list[int]):
+        batch = len(positions)
+        self.hidden[:batch].copy_(hidden)
+        self.tokens[:batch].copy_(tokens)
+        self.positions[:batch].copy_(_pinned(positions, torch.int64), non_blocking=True)
+        self.slot_mapping[:batch].copy_(_pinned(slot_mapping, torch.int32), non_blocking=True)
+        self._plan(batch, positions, block_tables)
+        self.graphs[batch].replay()
+        hidden_out, tokens_out = self.outputs[batch]
+        # 同一 bucket 下次回放会覆写输出；已累计的 draft token 仍需保留到统一回传。
+        return hidden_out, tokens_out.clone()
+
+    def destroy(self) -> None:
+        if self.graphs:
+            torch.cuda.synchronize()
+        self.graphs.clear()
+        self.outputs.clear()
+        self.attention_plans.clear()

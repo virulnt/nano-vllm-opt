@@ -1,4 +1,4 @@
-"""GDN Raw MMA 的实验收尾，保留现有 BF16 Gated RMSNorm 的舍入点。"""
+"""CuTe GDN 的 gated RMSNorm，保留模型中间值的 BF16 舍入点。"""
 
 from functools import cache
 
@@ -11,10 +11,9 @@ from cutlass.cute.runtime import make_ptr
 from .decode import _sum_k
 
 
-@cute.kernel
-def _gated_norm(x: cute.Pointer, z: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+@cute.jit
+def _gated_rows(tile: Int32, x: cute.Pointer, z: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                 rows: Int32, heads: Int32, z_stride: Int64, eps: Float32):
-    tile, _, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     group, lane = tid // 32, tid % 32
     head_row = tile * 4 + group
@@ -40,6 +39,13 @@ def _gated_norm(x: cute.Pointer, z: cute.Pointer, weight: cute.Pointer, out: cut
             dst[v] = BFloat16(Float32(weighted) * silu)
 
 
+@cute.kernel
+def _gated_norm(x: cute.Pointer, z: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, heads: Int32, z_stride: Int64, eps: Float32):
+    tile, _, _ = cute.arch.block_idx()
+    _gated_rows(tile, x, z, weight, out, rows, heads, z_stride, eps)
+
+
 @cute.jit
 def _launch(x: cute.Pointer, z: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
             rows: Int32, heads: Int32, z_stride: Int64, eps: Float32, stream: cuda.CUstream):
@@ -57,8 +63,7 @@ def _compile(device):
                         options="--enable-tvm-ffi")
 
 
-def gated_norm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
-    """内部基准用收尾：同卡 BF16，x/out [rows,heads,128] 连续，z 可有行距；支持原地写 out=x。"""
+def _check_gated_inputs(x, z, weight, out):
     if x.ndim != 3:
         raise ValueError("x must be [rows, heads, 128]")
     rows, heads, v = x.shape
@@ -69,8 +74,15 @@ def gated_norm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, *, out: t
             or (rows > 1 and z.stride(0) < heads * 128) or device.type != "cuda"
             or any(t.device != device or t.dtype != torch.bfloat16 for t in (x, z, weight, out))):
         raise ValueError("expected BF16 gated norm inputs on one CUDA device with dense head layout")
-    with torch.cuda.device(device):
-        run = _compile(device)
+
+
+def gated_norm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, *, out: torch.Tensor,
+               eps: float = 1e-6) -> torch.Tensor:
+    """Decode / verify 收尾：同卡 BF16，x/out [rows,heads,128] 连续，z 可有行距；支持原地写 out=x。"""
+    _check_gated_inputs(x, z, weight, out)
+    rows, heads, _ = x.shape
+    with torch.cuda.device(x.device):
+        run = _compile(x.device)
         run(x.data_ptr(), z.data_ptr(), weight.data_ptr(), out.data_ptr(), rows, heads, z.stride(0),
-            1e-6, torch.cuda.current_stream().cuda_stream)
+            eps, torch.cuda.current_stream().cuda_stream)
     return out

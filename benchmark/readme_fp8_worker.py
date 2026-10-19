@@ -11,13 +11,16 @@ import os
 from typing import Any
 
 # 编排侧规定了哪些字段必须回填；两边共用同一份清单，避免各记一半。
-from benchmark.config import RESOLVED_CONFIG_FIELDS, synthetic_prompt_tokens
+from benchmark.config import MTP_FIELDS, RESOLVED_CONFIG_FIELDS, synthetic_prompt_tokens
 
 
 def resolved_config(config) -> dict[str, Any]:
     """从真实 `Config` 取回执行路径。缺字段直接暴露，不用请求值补。"""
     out: dict[str, Any] = {}
-    for name in RESOLVED_CONFIG_FIELDS:
+    fields = RESOLVED_CONFIG_FIELDS
+    if getattr(config, "speculative_method", None) == "mtp":
+        fields += MTP_FIELDS
+    for name in fields:
         if not hasattr(config, name):
             raise AttributeError(f"Config 没有字段 {name}，回填清单与引擎已经不同步")
         out[name] = getattr(config, name)
@@ -120,6 +123,13 @@ def op_readme_fp8_cell(req) -> dict:
                 "kvcache_block_size": engine.config.kvcache_block_size,
                 "hybrid_state_allocation": hybrid_state_allocation(engine),
             }
+            if engine.config.speculative_method == "mtp":
+                runner = engine.model_runner
+                head = runner._draft_head
+                observation["mtp_layer_parameter_bytes"] = sum(p.nbytes for p in runner.mtp.parameters())
+                observation["mtp_fp8_draft_head_bytes"] = sum(
+                    t.nbytes for t in (head.weight, head.weight_scale) if t is not None
+                ) if head.weight_scale is not None else None
             return {
                 "status": "ok", "observation": observation,
                 "resolved_config": resolved_config(engine.config),

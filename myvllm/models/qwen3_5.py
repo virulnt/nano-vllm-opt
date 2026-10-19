@@ -1,5 +1,6 @@
 """Qwen3.5 hybrid text backbone：full attention + GDN。"""
 
+from functools import cache
 from typing import ClassVar
 
 import torch
@@ -22,6 +23,11 @@ from myvllm.layers.quant import fp8_quant_per_token, get_fp8_quant_backend
 from myvllm.layers.rotary_embedding import get_rope
 from myvllm.quant.scheme import ExecutionPlan
 from myvllm.utils.context import get_context, use_context
+
+
+@cache
+def _is_rtx5090(device: torch.device) -> bool:
+    return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -131,8 +137,8 @@ class Qwen3_5Attention(nn.Module):
             base=rope["rope_theta"],
         )
         self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
-        # decode 步的 Q/K norm + RoPE 实现；由 set_decode_qkv_preprocess_backend 按 Config 绑定。
-        self.decode_qkv_preprocess_backend = "unfused"
+        # 只有 Target 会绑定普通 decode 后端；MTP 递推仍复用 prefill/verify 的 Q/K 实现。
+        self.decode_qkv_preprocess_backend: str | None = None
         self.torch_qk_replacement = None
         qkv_plans = {proj.execution_plan for proj in (self.q_proj, self.k_proj, self.v_proj)}
         self.input_quant_fused = (
@@ -170,10 +176,13 @@ class Qwen3_5Attention(nn.Module):
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
         qk_preprocess = self.torch_qk_replacement
-        if self.decode_qkv_preprocess_backend == "cuda" and not get_context().is_prefill:
-            from operators.quant.cuda import qk_rmsnorm_rope
+        if self.decode_qkv_preprocess_backend is not None and not get_context().is_prefill:
+            if self.decode_qkv_preprocess_backend == "cuda":
+                from operators.quant.cuda import qk_rmsnorm_rope
 
-            qk_preprocess = qk_rmsnorm_rope
+                qk_preprocess = qk_rmsnorm_rope
+            else:
+                qk_preprocess = None
         if qk_preprocess is not None:
             query, key = qk_preprocess(
                 query, key, self.q_norm.weight, self.k_norm.weight, self.rotary_emb.cos_sin_cache, positions,
@@ -307,6 +316,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._retired_token_counters: list[torch.Tensor] = []
 
         # decode frontend 只有 CUDA 实现；None 表示尚未由 set_gdn_decode_frontend_backend 绑定。
+        self.verify_core_backend = "cuda"
         self.decode_frontend_backend = None
         self.decode_core_backend = "cuda"
         self.prefill_conv_backend = "torch"
@@ -487,11 +497,31 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         return self._project_gated_output(gated_output)
 
+    def _cute_decode_core(self, qkvz: torch.Tensor, ba: torch.Tensor, context) -> torch.Tensor:
+        from operators.recurrent.gdn.cuda import causal_conv_update_packed
+        from operators.recurrent.gdn.cute import gdn_decode_core_packed
+        from operators.recurrent.gdn.cute.gated_norm import gated_norm
+
+        if self.conv_state_cache.numel() == 0 or self.recurrent_state_cache.numel() == 0:
+            raise RuntimeError("CuTe GDN core 需要已绑定 conv/recurrent state")
+        slots, lengths = context.state_slots, context.query_lengths
+        if lengths is None or len(lengths) != qkvz.size(0) or any(length != 1 for length in lengths):
+            raise RuntimeError("CuTe GDN decode 要求每条序列 1 个 query token")
+        if slots is None or slots.numel() != len(lengths):
+            raise RuntimeError("GDN state_slots 与序列数不一致")
+
+        qkv, z = self._split_qkvz(qkvz)
+        mixed_qkv = causal_conv_update_packed(qkv, self.conv_state_cache, self.conv1d.weight.squeeze(1), slots,
+                                              programmatic=True)
+        raw = torch.empty_like(z, memory_format=torch.contiguous_format)
+        gdn_decode_core_packed(mixed_qkv, ba, self.A_log, self.dt_bias, self.recurrent_state_cache, slots, out=raw)
+        return self._project_gated_output(gated_norm(raw, z, self.norm.weight, out=raw, eps=self.norm.eps))
+
     @staticmethod
     def decode_conv_in_core(device: torch.device) -> bool:
         """单 token CUDA decode 是否把 causal conv 融进 core：需要 thread block cluster（cc >= 9.0）。
 
-        这是按设备能力的显式选择，两条路径数值逐位相同；MTP 逐位置路径始终是独立 conv kernel。
+        这是按设备能力的显式选择，两条路径数值逐位相同；MTP verify 使用独立的分派规则。
         """
         return torch.cuda.get_device_capability(device)[0] >= 9
 
@@ -622,6 +652,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.in_proj_ba.forward_quantized(x_q, x_scale),
         )
 
+    def _stage_verify_quant(self, verify) -> bool:
+        # 5090 的 post-conv 对照只支持把这两个满长桶的 FP8 量化移出 core，
+        # 不把微基准结论外推到其它状态格式、模型几何或短验证步。
+        batch, width = verify.out_slots.shape
+        return (
+            batch in (1, 4) and width == 5 and verify.num_rows == batch * width
+            and self.recurrent_state_cache.dtype == torch.bfloat16
+            and (self.num_key_heads, self.num_value_heads, self.key_head_dim, self.value_head_dim) == (16, 32, 128, 128)
+            and _is_rtx5090(verify.out_slots.device)
+        )
+
     def _verify_forward(self, qkvz: torch.Tensor, ba: torch.Tensor, verify) -> torch.Tensor:
         """MTP 验证步：批首验证行逐位置推进并写 k+1 个状态槽，批尾 prefill 行走原路径。"""
         from operators.recurrent.gdn.cuda import (
@@ -629,24 +670,40 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             gdn_decode_core_gated_norm_multi_packed,
         )
 
-        if self.decode_core_backend != "cuda":
-            raise RuntimeError("MTP 验证步要求 gdn_decode_core_backend='cuda'")
         if self.conv_state_cache.numel() == 0 or self.recurrent_state_cache.numel() == 0:
             raise RuntimeError("MTP 验证步需要已绑定 conv/recurrent state")
         rows = verify.num_rows
         projected_qkv, z = self._split_qkvz(qkvz[:rows])
-        # 与单 token 路径同一条 PDL 链：verify 的 slot 与行区间在 forward 前由 H2D 拷贝写好。
-        mixed_qkv = causal_conv_update_packed_multi(
-            projected_qkv,
-            self.conv_state_cache,
-            self.conv1d.weight.squeeze(1),
-            verify.state_slots,
-            verify.out_slots,
-            verify.verify_cu,
-            programmatic=True,
-        )
+        # 只对同卡验过的完整 B1T5 桶分派，不读 device metadata；短步及其它 backend 保持原链。
+        fused_conv = (self.verify_core_backend == "cute" and rows == 5 and verify.out_slots.shape == (1, 5)
+                      and _is_rtx5090(projected_qkv.device))
+        taps = self.conv1d.weight.squeeze(1)
+        if not fused_conv:
+            mixed_qkv = causal_conv_update_packed_multi(
+                projected_qkv, self.conv_state_cache, taps, verify.state_slots, verify.out_slots,
+                verify.verify_cu, programmatic=True,
+            )
         state_scale = self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None
-        if self.decode_quant_in_core():
+        if fused_conv:
+            from operators.recurrent.gdn.cute.kernel import verify5_conv_gated
+
+            raw = torch.empty_like(z, memory_format=torch.contiguous_format)
+            verified = self._project_gated_output(verify5_conv_gated(
+                projected_qkv, ba[:rows], z, self.A_log, self.dt_bias, self.recurrent_state_cache,
+                verify.state_slots, verify.out_slots, verify.verify_cu, self.conv_state_cache, taps,
+                self.norm.weight, out=raw, norm_eps=self.norm.eps,
+            ))
+        elif self.verify_core_backend == "cute":
+            from operators.recurrent.gdn.cute import gdn_decode_core_simt_multi_packed
+            from operators.recurrent.gdn.cute.gated_norm import gated_norm
+
+            raw = torch.empty_like(z, memory_format=torch.contiguous_format)
+            gdn_decode_core_simt_multi_packed(
+                mixed_qkv, ba[:rows], self.A_log, self.dt_bias, self.recurrent_state_cache,
+                verify.state_slots, verify.out_slots, verify.verify_cu, out=raw,
+            )
+            verified = self._project_gated_output(gated_norm(raw, z, self.norm.weight, out=raw, eps=self.norm.eps))
+        elif self.decode_quant_in_core() and not self._stage_verify_quant(verify):
             from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_quant_multi_packed
 
             output_q, output_scale = gdn_decode_core_gated_norm_quant_multi_packed(
@@ -701,9 +758,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("Qwen3.5 GDN 需要 packed cu_seqlens_q")
 
         if not context.is_prefill:
-            if self.decode_core_backend != "cuda":
-                raise RuntimeError(f"GDN decode 只有 CUDA 实现，当前 decode_core_backend={self.decode_core_backend!r}")
-            return self._cuda_decode_core(qkvz, ba, context)
+            if self.decode_core_backend == "cute":
+                return self._cute_decode_core(qkvz, ba, context)
+            if self.decode_core_backend == "cuda":
+                return self._cuda_decode_core(qkvz, ba, context)
+            raise RuntimeError(f"未知 GDN decode core backend {self.decode_core_backend!r}")
 
         # 以下只剩预填充（含混批里的 decode 行，它们按长度 1 的序列走分块 kernel）。
         projected_qkv, z = self._split_qkvz(qkvz)
@@ -947,9 +1006,26 @@ class Qwen3_5ForCausalLM(nn.Module):
                 layers += 1
         return layers
 
+    def _check_cute_gdn_core(self) -> None:
+        for layer in self.modules():
+            if isinstance(layer, Qwen3_5GatedDeltaNet) and (
+                (layer.num_key_heads, layer.num_value_heads, layer.key_head_dim, layer.value_head_dim)
+                != (16, 32, 128, 128) or layer.norm.weight.dtype != torch.bfloat16
+            ):
+                raise ValueError("CuTe GDN core 要求 BF16 与 16/32 个 128 维 QK/V heads")
+
+    def set_gdn_verify_core_backend(self, backend: str) -> int:
+        if backend not in ("cuda", "cute"):
+            raise ValueError(f"未知 GDN Verify backend {backend!r}")
+        if backend == "cute":
+            self._check_cute_gdn_core()
+        return self._set_gdn_backend("verify_core_backend", backend)
+
     def set_gdn_decode_core_backend(self, backend: str) -> int:
-        if backend != "cuda":
+        if backend not in ("cuda", "cute"):
             raise ValueError(f"未知 GDN decode core backend {backend!r}")
+        if backend == "cute":
+            self._check_cute_gdn_core()
         return self._set_gdn_backend("decode_core_backend", backend)
 
     def _set_gdn_backend(self, name: str, value: str) -> int:

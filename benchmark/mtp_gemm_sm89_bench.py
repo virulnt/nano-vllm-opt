@@ -30,9 +30,11 @@ def capture(fn, inputs):
     return graph
 
 
-def timings(graphs, steps, rounds, rng):
+def timings(graphs, steps, rounds, rng, *, prepare_replay=None):
     samples = {name: [] for name in graphs}
     for graph in graphs.values():
+        if prepare_replay is not None:
+            prepare_replay()
         graph.replay()
     torch.cuda.synchronize()
     start = torch.cuda.Event(enable_timing=True)
@@ -41,6 +43,8 @@ def timings(graphs, steps, rounds, rng):
     for _ in range(rounds):
         rng.shuffle(names)
         for name in names:
+            if prepare_replay is not None:
+                prepare_replay()
             start.record()
             graphs[name].replay()
             end.record()

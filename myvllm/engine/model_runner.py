@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 from itertools import accumulate
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +28,9 @@ from myvllm.utils.context import (
     set_context,
     use_context,
 )
+
+if TYPE_CHECKING:
+    from myvllm.engine.spec_graph import MTPDraftGraphs, SpecVerifyGraphs
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +75,8 @@ class ModelRunner:
                 weight, ids, quantization=config.mtp_draft_head_quantization, backend=config.mtp_draft_head_backend,
             )
         # 纯验证批的目标前向 graph；由 worker 在资源就绪后按需捕获。
-        self.spec_graphs = None
+        self.spec_graphs: SpecVerifyGraphs | None = None
+        self.mtp_draft_graphs: MTPDraftGraphs | None = None
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
         self.sampler = Sampler()
@@ -659,14 +664,8 @@ class ModelRunner:
                 per_row([seq.top_k for seq in seqs], torch.int64),
                 per_row([seq.min_p for seq in seqs], torch.float32),
             )
-        # 只在所有采样序列都有小 top-k 限制时缩小归一化和 top-p 的范围。
-        # top_k=0 表示不限制，不能把它混进 shortlist。
-        top_ks = [int(seq.top_k) for seq in seqs]
-        max_top_k = max(top_ks)
-        if logits.size(1) > 4096 and min(top_ks) > 0 and max_top_k <= 64:
-            probs = self.sampler.probs(logits, temperatures, *filters, max_top_k=max_top_k)
-        else:
-            probs = self.sampler.probs(logits, temperatures, *filters)
+        # 缩小 softmax 的归约维度可能让累计概率跨过 top-p 阈值，改变目标分布。
+        probs = self.sampler.probs(logits, temperatures, *filters)
         drafts = [seq.draft_tokens for seq in seqs]
         if self.config.mtp_rejection_backend == "cute":
             return cute_batched_rejection_verify(drafts, probs)
@@ -829,11 +828,21 @@ class ModelRunner:
                 keep_index = _to_device(keep, torch.int64)
                 current_hidden, current_tokens = current_hidden[keep_index], current_tokens[keep_index]
             step_positions = [anchors[member][2] + step for member in members]
-            self._set_mtp_decode_context([seqs[anchors[member][0]] for member in members], step_positions)
-            current_hidden = self.mtp(
-                self.model.model.embed_tokens(current_tokens), _to_device(step_positions, torch.int64), current_hidden
-            )
-            current_tokens = self._draft_argmax(current_hidden)
+            block_tables = [seqs[anchors[member][0]].block_table for member in members]
+            slot_mapping = [
+                table[p // self.block_size] * self.block_size + p % self.block_size
+                for table, p in zip(block_tables, step_positions, strict=True)
+            ]
+            graphs = self.mtp_draft_graphs
+            if graphs is not None and len(members) in graphs.graphs:
+                current_hidden, current_tokens = graphs.replay(
+                    current_hidden, current_tokens, step_positions, block_tables, slot_mapping,
+                )
+            else:
+                self._set_mtp_decode_context(block_tables, step_positions, slot_mapping)
+                current_hidden, current_tokens = self._mtp_draft_step(
+                    current_hidden, current_tokens, _to_device(step_positions, torch.int64),
+                )
             produced.append((list(members), current_tokens))
         host = torch.cat([tokens for _, tokens in produced]).tolist()
         cursor = 0
@@ -868,23 +877,24 @@ class ModelRunner:
         finally:
             self._speculative_verify_slots.clear()
 
-    def _set_mtp_decode_context(self, seqs: list[Sequence], positions: list[int]) -> None:
-        """MTP 递推步的单 token decode metadata：位置 p 读写 block table 上的第 p 个 slot。"""
-        slot_mapping = [
-            seq.block_table[position // self.block_size] * self.block_size + position % self.block_size
-            for seq, position in zip(seqs, positions, strict=True)
-        ]
+    def _mtp_draft_step(self, hidden, tokens, positions):
+        hidden = self.mtp(self.model.model.embed_tokens(tokens), positions, hidden)
+        return hidden, self._draft_argmax(hidden)
+
+    def _set_mtp_decode_context(self, block_tables: list[list[int]], positions: list[int], slot_mapping: list[int]) -> None:
+        """MTP 递推步的单 token decode metadata。"""
+        batch = len(positions)
         set_context(
             False,
-            cu_seqlens_q=_to_device(list(range(len(seqs) + 1)), torch.int32),
+            cu_seqlens_q=_to_device(list(range(batch + 1)), torch.int32),
             max_seqlen_q=1,
             max_seqlen_k=max(positions) + 1,
             slot_mapping=_to_device(slot_mapping, torch.int32),
             context_lens=_to_device([position + 1 for position in positions], torch.int32),
-            block_tables=_prepare_block_tables([seq.block_table for seq in seqs]),
-            query_lengths=(1,) * len(seqs),
+            block_tables=_prepare_block_tables(block_tables),
+            query_lengths=(1,) * batch,
             attention_plan=self._prepare_attention(
-                [1] * len(seqs), [position + 1 for position in positions], [seq.block_table for seq in seqs],
+                [1] * batch, [position + 1 for position in positions], block_tables,
                 decode=True, plan_key="mtp_draft",
             ),
         )

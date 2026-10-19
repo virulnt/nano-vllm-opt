@@ -18,13 +18,15 @@ from typing import Any, Callable
 
 from benchmark.config import (
     ARM_TABLES,
+    MTP_FIELDS,
     PATHS,
+    QWEN35_PRODUCER_FIELDS,
     RESOLVED_CONFIG_FIELDS,
     SYNTHETIC_PROMPT_TABLES,
     TABLES,
     arm_definitions,
-    table_spec,
     synthetic_prompt_tokens,
+    table_spec,
 )
 from benchmark.summary import CELL_SCHEMA, record_in_index
 
@@ -211,6 +213,8 @@ def check_resolved(label: str, requested: dict, resolved: dict) -> None:
     if drift:
         raise OrchestratorError(f"{label} 的请求配置与真实 Config 漂移：{drift}")
     missing = [f for f in RESOLVED_CONFIG_FIELDS if f not in resolved]
+    if requested.get("speculative_method") == "mtp":
+        missing.extend(name for name in MTP_FIELDS if name not in resolved)
     if missing:
         raise OrchestratorError(
             f"{label} 的回填配置缺字段 {missing}；无法回答这次运行跑的是什么"
@@ -512,6 +516,8 @@ def _table2_resolved_config(payload: dict, cell: dict) -> dict:
         "preemption_watermark": cell["preemption_watermark"],
         "enable_prefix_cache": cell["enable_prefix_cache"],
         "quantized_prefill_backend": cell["quantized_prefill_backend"],
+        **{name: cell[name] for name in QWEN35_PRODUCER_FIELDS},
+        **{name: cell[name] for name in MTP_FIELDS if name in cell},
         **{key: cell[key] for key in cell
            if key.startswith("hybrid_state_") and key != "hybrid_state_allocation"},
     }
