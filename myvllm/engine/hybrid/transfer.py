@@ -1,6 +1,8 @@
-"""协调 hybrid prefix 传输与 GDN active slot 生命周期。"""
+"""将 hybrid prefix 和 swap 传输资源接入 scheduler hooks。"""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from myvllm.engine.hybrid.offload import (
     HybridPrefixOffloadPool,
@@ -8,6 +10,11 @@ from myvllm.engine.hybrid.offload import (
     HybridPrefixTransfer,
 )
 from myvllm.engine.hybrid.state import HybridStatePool
+
+if TYPE_CHECKING:
+    from myvllm.engine.hybrid.swap import HybridSwapManager
+    from myvllm.engine.scheduler import SchedulerStats
+    from myvllm.engine.sequence import Sequence
 
 
 class HybridPrefixTransferManager:
@@ -103,3 +110,43 @@ class HybridPrefixTransferManager:
     def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
         """轮询 restore。"""
         return self.offload.poll(self._prefix_restores[seq_id, host_slot])
+
+
+class HybridSwapTransfer:
+    """实现 ``HybridSwapHooks``；manager 只接收请求身份与块表，不依赖调度状态。"""
+
+    def __init__(self, manager: HybridSwapManager, stats: SchedulerStats) -> None:
+        self.manager = manager
+        self.stats = stats
+
+    def start_hybrid_swap_out(self, seq: Sequence) -> None:
+        seq_id, generation = seq.seq_id, seq.swap_generation
+        self.manager.start_swap_out(seq_id, generation, list(seq.block_table))
+        bytes_by_part = self.manager.checkpoint_bytes(seq_id, generation)
+        self.stats.swap_out_bytes += bytes_by_part["total"]
+
+    def poll_hybrid_swap_out(self, seq: Sequence) -> bool:
+        return self.manager.poll_swap_out(seq.seq_id, seq.swap_generation)
+
+    def release_hybrid_swap_source(self, seq: Sequence) -> None:
+        self.manager.release_source(seq.seq_id, seq.swap_generation)
+
+    def start_hybrid_restore(self, seq: Sequence, h2d_blocks: list[bool]) -> None:
+        record = self.manager.start_restore(
+            seq.seq_id, seq.swap_generation, list(seq.block_table), list(h2d_blocks)
+        )
+        self.stats.swap_in_bytes += record.restore_h2d_bytes
+
+    def poll_hybrid_restore(self, seq: Sequence) -> bool:
+        return self.manager.poll_restore(seq.seq_id, seq.swap_generation)
+
+    def finish_hybrid_restore(self, seq: Sequence) -> None:
+        seq_id, generation = seq.seq_id, seq.swap_generation
+        self.manager.wait_for_restore(seq_id, generation)
+        self.manager.complete_restore(seq_id, generation)
+
+    def discard_hybrid_checkpoint(self, seq: Sequence) -> None:
+        self.manager.discard_after_completion(seq.seq_id, seq.swap_generation)
+
+    def discard_failed_hybrid_checkpoint(self, seq: Sequence) -> None:
+        self.manager.discard_failed_after_completion(seq.seq_id, seq.swap_generation)

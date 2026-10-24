@@ -281,18 +281,14 @@ class ModelRunner:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
-            # token 内容与 RoPE 位置按真实序号；KV 可见长度与物理寻址按保留
-            # 口径——混合批里被驱逐的 decode 序列块表已紧凑化，真实下标会越界。
-            # prefill 序列驱逐恒为 0，两条口径自然重合。
-            seqlen_k = end - seq.num_evicted_tokens
             input_ids.extend(seq[start:end])
             positions.extend(range(start, end))
             cu_seqlens_q_host.append(cu_seqlens_q_host[-1] + seqlen_q)
-            cu_seqlens_k_host.append(cu_seqlens_k_host[-1] + seqlen_k)
+            cu_seqlens_k_host.append(cu_seqlens_k_host[-1] + end)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
-            max_seqlen_k = max(seqlen_k, max_seqlen_k)
+            max_seqlen_k = max(end, max_seqlen_k)
             query_lengths.append(seqlen_q)
-            key_lengths.append(seqlen_k)
+            key_lengths.append(end)
             fresh = start == 0
             # fresh 读原精度 K/V，其余读分页缓存；单 query 的缓存行单独走 decode kernel。
             group_keys.append((fresh, not fresh and seqlen_q == 1))
@@ -300,18 +296,16 @@ class ModelRunner:
             block_table_rows.append(seq.block_table)
             if not seq.block_table:  # warmup
                 continue
-            write_start = start - seq.num_evicted_tokens
-            write_end = end - seq.num_evicted_tokens
-            start_block = write_start // self.block_size
-            end_block = (write_end + self.block_size - 1) // self.block_size
+            start_block = start // self.block_size
+            end_block = (end + self.block_size - 1) // self.block_size
             for i in range(start_block, end_block):
                 slot_start = seq.block_table[i] * self.block_size
                 if i == start_block:
-                    slot_start += write_start % self.block_size
+                    slot_start += start % self.block_size
                 if i != end_block - 1:
                     slot_end = seq.block_table[i] * self.block_size + self.block_size
                 else:
-                    slot_end = seq.block_table[i] * self.block_size + write_end - i * self.block_size
+                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
         block_tables = _prepare_block_tables(block_table_rows) if has_cached else None
         input_ids = _to_device(input_ids, torch.int64)
@@ -398,9 +392,7 @@ class ModelRunner:
     def prepare_decode(self, seqs: list[Sequence]):
         """把本批 decode metadata 写进 persistent device 缓冲，并按视图设置 Context。
 
-        RoPE 位置按真实 token 序号增长；物理寻址（槽位、上下文长度）一律由保留长度驱动——绝对
-        位置与保留长度分离。`max_seqlen_k` 仍在主机列表上求：`max()` 作用于 CUDA
-        张量会逐元素触发设备到主机同步。
+        `max_seqlen_k` 在主机列表上求，避免对 CUDA 张量逐元素取值导致同步。
         """
         if self.decode_metadata is None:
             raise RuntimeError("decode metadata 缓冲尚未建立；bind_state_resources 必须先于 decode")
@@ -415,7 +407,7 @@ class ModelRunner:
             False,
             cu_seqlens_q=view.cu_seqlens_q,
             max_seqlen_q=1,
-            max_seqlen_k=max(seq.retained_tokens for seq in seqs),
+            max_seqlen_k=max(seq.num_tokens for seq in seqs),
             slot_mapping=view.slot_mapping,
             context_lens=view.context_lens,
             block_tables=view.block_tables,
@@ -423,7 +415,7 @@ class ModelRunner:
             state_slots=view.state_slots,
             attention_plan=self._prepare_attention(
                 [1] * padded_batch,
-                [seq.retained_tokens for seq in seqs] + [0] * (padded_batch - batch),
+                [seq.num_tokens for seq in seqs] + [0] * (padded_batch - batch),
                 # 直接读刚写入的 persistent device 页表（同一 stream 的 H2D 之后），GPU 上展开页索引，
                 # 不在 host 逐行拼接（大 batch 长上下文时是 ms 级的 Python 开销）。
                 view.block_tables,
@@ -687,7 +679,7 @@ class ModelRunner:
             raise RuntimeError("上一步投机验证槽尚未完成 checkpoint 保存")
         try:
             graphs = self.spec_graphs
-            if graphs is not None and self.hybrid_state_pool is not None and graphs.can_replay(seqs):
+            if graphs is not None and graphs.can_replay(seqs):
                 # 纯验证批：metadata 写进持久缓冲后回放；checkpoint 等接受边界确定后在 graph 外保存。
                 hidden, context = graphs.replay(seqs, self.hybrid_state_pool)
                 rows = len(seqs) * graphs.tokens

@@ -54,7 +54,6 @@ class RuntimeMemoryPlan:
 @dataclass(frozen=True)
 class RuntimeResources:
     kv_cache: torch.Tensor
-    kv_score_sum: torch.Tensor | None
     hybrid_state_pool: HybridStatePool | None
     hybrid_state_checkpoints: HybridStateCheckpointPool | None
     hybrid_prefix_offload: HybridPrefixOffloadPool | None
@@ -116,8 +115,7 @@ def plan_runtime_memory(
             f"{max(0, before_available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs}、"
             f"hybrid_state_cache_slots={config.hybrid_state_cache_slots} 或 hybrid_state_host_staging_slots={staging_slots}"
         )
-    enable_score = config.kv_eviction_min_retained_tokens is not None
-    block_bytes = kv_block_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype, enable_score)
+    block_bytes = kv_block_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype)
     transfer_bytes = kv_block_transfer_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype)
     max_blocks = (config.max_model_len + config.kvcache_block_size - 1) // config.kvcache_block_size
     swap_reserve = 0
@@ -163,7 +161,7 @@ def plan_runtime_memory(
     )
 
 
-def allocate_hybrid_state_resources(
+def _allocate_hybrid_state_resources(
     plan: RuntimeMemoryPlan, config, model, device
 ) -> tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]:
     """按规划分配 GDN 资源；KV 块数必须在随后第二次采样后推导。"""
@@ -215,35 +213,27 @@ def allocate_hybrid_state_resources(
     return state_pool, checkpoints, offload
 
 
-def allocate_runtime_resources(
+def _allocate_kv_and_swap(
     plan: RuntimeMemoryPlan,
     config,
     model,
     device,
-    state_resources: tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]
-    | None = None,
-    extra_kv_modules: tuple = (),
+    state_resources: tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None],
+    extra_kv_modules: tuple,
 ) -> RuntimeResources:
-    """分配 KV/swap 并将唯一 resolved block 数回写给 scheduler 和 benchmark。
-
-    ``extra_kv_modules`` 是主模型之外、共用同一 block table 的注意力模块（MTP draft），按顺序接续层号。
-    """
-    if state_resources is None:
-        state_resources = allocate_hybrid_state_resources(plan, config, model, device)
+    """分配 KV/swap 并将唯一 resolved block 数回写给 scheduler 和 benchmark。"""
     state_pool, checkpoints, offload = state_resources
     config.num_kvcache_blocks = plan.num_kv_blocks
-    enable_score = config.kv_eviction_min_retained_tokens is not None
-    payload, scale_cache, score_sum = build_kv_cache(
+    payload, scale_cache = build_kv_cache(
         config.hf_config,
         plan.num_kv_blocks,
         config.kvcache_block_size,
         config.kvcache_dtype,
         device,
-        enable_score,
     )
-    bound_layers = bind_kv_cache_to_modules(model, payload, scale_cache, score_sum)
+    bound_layers = bind_kv_cache_to_modules(model, payload, scale_cache)
     for module in extra_kv_modules:
-        bound_layers = bind_kv_cache_to_modules(module, payload, scale_cache, score_sum, start_layer=bound_layers)
+        bound_layers = bind_kv_cache_to_modules(module, payload, scale_cache, start_layer=bound_layers)
     if bound_layers != payload.shape[1]:
         raise RuntimeError(f"KV cache 绑定层数应为 {payload.shape[1]}，实际 {bound_layers}")
     swap = None
@@ -289,4 +279,17 @@ def allocate_runtime_resources(
         if allocated != planned:
             raise RuntimeError(f"hybrid swap host 页几何与 preflight 推导不一致：planned={planned}，allocated={allocated}")
         print("HYBRID_SWAP_HOST_POOL " + json.dumps(swap.host_pool_stats(), sort_keys=True), flush=True)
-    return RuntimeResources(payload, score_sum, state_pool, checkpoints, offload, swap)
+    return RuntimeResources(payload, state_pool, checkpoints, offload, swap)
+
+
+def allocate_runtime_resources(config, model, device, *, extra_kv_modules: tuple = ()) -> RuntimeResources:
+    """在 warmup 后分配 GDN，再按剩余显存分配 KV/swap。
+
+    MTP 等额外模块共用 KV block table，按主模型后的层号绑定。
+    """
+    before_gdn = sample_memory_profile()
+    gdn_plan = plan_runtime_memory(config, before_gdn)
+    state_resources = _allocate_hybrid_state_resources(gdn_plan, config, model, device)
+    after_gdn = sample_memory_profile()
+    plan = plan_runtime_memory(config, before_gdn, after_gdn)
+    return _allocate_kv_and_swap(plan, config, model, device, state_resources, extra_kv_modules)

@@ -3,8 +3,8 @@
 import torch
 import torch.nn.functional as F
 
-from myvllm.layers.quant import fp8_quant_per_token
 from operators.gemm.fp8.cute import fp8_gemm, fp8_gemm_argmax
+from operators.quant.cuda import fp8_quant_per_token
 
 
 class DraftLMHead:

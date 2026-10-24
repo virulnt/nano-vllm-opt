@@ -9,7 +9,7 @@ class Attention(nn.Module):
     """按当前批次 ``Context`` 执行 prefill 或 paged decode attention。
 
     输入 q/k/v 使用展平 token 维，shape 分别为 ``[T, Hq, D]``、
-    ``[T, Hkv, D]``、``[T, Hkv, D]``。KV payload、可选缩放页与驱逐分数
+    ``[T, Hkv, D]``、``[T, Hkv, D]``。KV payload 与可选缩放页
     由 ``ModelRunner`` 按层绑定，具体读写路径由进程级 KV backend 决定。
     """
 
@@ -25,25 +25,17 @@ class Attention(nn.Module):
         self.head_dim = head_dim
         self.scale = scale
         self.num_kv_heads = num_kv_heads
-        # warmup 发生在 KV cache 绑定前，此时 score 为空；正式绑定后由
-        # bind_kv_cache_to_modules 按模型执行顺序写入非负层号。
-        self.layer_id = -1
         self.k_cache = self.v_cache = torch.tensor([])
         # 8-bit KV 的 per-token-per-kv-head FP32 缩放页；FP16 路径保持空张量。
         self.k_scale_cache = self.v_scale_cache = torch.tensor([])
-        # 驱逐分数 float32[num_blocks, block_size, kv_heads]，独立于 KV payload
-        # dtype、由全层共享；关闭 score 驱逐时保持为空。
-        self.kv_score_sum = torch.tensor([])
 
     def _storage(self) -> KVCacheStorage:
-        """返回当前层已绑定 KV payload、scale 与 score 页的轻量视图。"""
+        """返回当前层已绑定 KV payload 与 scale 页的轻量视图。"""
         return KVCacheStorage(
             self.k_cache,
             self.v_cache,
             self.k_scale_cache if self.k_scale_cache.numel() else None,
             self.v_scale_cache if self.v_scale_cache.numel() else None,
-            self.kv_score_sum if self.kv_score_sum.numel() else None,
-            self.layer_id,
         )
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):

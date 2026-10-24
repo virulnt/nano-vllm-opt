@@ -1,8 +1,7 @@
 """固定 WikiText-2 raw test 的 teacher-forced PPL quality gate。
 
 此 benchmark 只测 token-level next-token distribution：``cache_aware`` 经分页 KV
-回读，但不经过 scheduler 的 CRITICAL pressure 状态机。因此它不是 active eviction
-质量证据；该证据仍由 ``eviction_retention.py`` 提供。
+回读，不经过 serving 调度。
 """
 
 from __future__ import annotations

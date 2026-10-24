@@ -745,7 +745,7 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         metavar="标签:key=value,...",
         help="消融阶梯的一级，可重复；未写的键继承上面的同名参数。可用键："
-        "model/quant/kv/attn/op/evict/evict_window/recovery/swap_*/host_*/prefix_policy",
+        "model/quant/kv/attn/op/recovery/swap_*/host_*/prefix_policy",
     )
     parser.add_argument("--rates", default="4,8", help="offered 到达率阶梯（req/s），逗号分隔")
     parser.add_argument("--seeds", default="0", help="seed 阶梯，逗号分隔；confirmation 至少 3 个")
@@ -778,8 +778,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     parser.add_argument("--enforce-eager", default="1", help="1=eager；0=允许 CUDA graph decode")
-    parser.add_argument("--kv-eviction-min-retained-tokens", type=int, default=None)
-    parser.add_argument("--kv-eviction-recent-window", type=int, default=32)
     parser.add_argument(
         "--preemption-recovery",
         default="recompute",
@@ -807,8 +805,7 @@ def _parser() -> argparse.ArgumentParser:
         "--w8a8-fp8-producer-backend", default=None, choices=("cuda",),
     )
     parser.add_argument(
-        "--w8a8-fp8-gemm-backend", default=None,
-        choices=("cute", "cuda"),
+        "--w8a8-fp8-gemm-backend", default=None, choices=("cute",),
     )
     parser.add_argument("--hybrid-swap-max-checkpoints", type=int, default=1)
     parser.add_argument(
@@ -845,8 +842,6 @@ def _stage_from_args(args: argparse.Namespace) -> StageSpec:
         kvcache_dtype=args.kvcache_dtype,
         attention_backend=args.attention_backend,
         operator_backend=args.operator_backend,
-        kv_eviction_min_retained_tokens=args.kv_eviction_min_retained_tokens,
-        kv_eviction_recent_window=args.kv_eviction_recent_window,
         preemption_recovery=args.preemption_recovery,
         hybrid_swap_max_checkpoints=args.hybrid_swap_max_checkpoints,
         hybrid_swap_host_bytes=args.hybrid_swap_host_bytes,
@@ -902,8 +897,6 @@ def _config_for_manifest(args: argparse.Namespace, stages: Sequence[StageSpec], 
         **knobs,
         "kvcache_block_size": args.kvcache_block_size,
         "enforce_eager": args.enforce_eager == "1",
-        "kv_eviction_min_retained_tokens": args.kv_eviction_min_retained_tokens,
-        "kv_eviction_recent_window": args.kv_eviction_recent_window,
     }
 
 

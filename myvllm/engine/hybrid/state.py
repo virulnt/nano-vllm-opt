@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from operators.recurrent.gdn.checkpoint_contracts import (
+from operators.recurrent.gdn.state_format import (
     FLOAT_STATE_DTYPES,
     QUANTIZED_CHECKPOINT_DTYPES,
     checkpoint_fields,

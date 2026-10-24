@@ -1,4 +1,4 @@
-"""逐序列 TTFT 与逐 token 延迟埋点，直接驱动 `LLMEngine` 的请求与 step 循环。单步产出
+"""逐序列 TTFT 与逐 token 延迟埋点，直接驱动 `LLM` 的请求与 step 循环。单步产出
 多个 token 时，时间戳均匀分配到上次记账时刻与本步结束时刻之间，以处理投机解码。
 
 只服务 README 稳态 decode 格（`readme_fp8_worker`）的一次性提交诊断：serving 的
@@ -206,7 +206,7 @@ def run_decode_diagnostic(engine, prompts, sampling_params, clock=perf_counter) 
     """提交 prompts 并驱动 step 循环至全部结束，返回逐序列延迟观测。
 
     Args:
-        engine: LLMEngine（或提供同名接口的桩）。
+        engine: LLM（或提供同名接口的桩）。
         prompts: str 或 token id 列表的序列。
         sampling_params: 单个 SamplingParams 或与 prompts 等长的列表。
         clock: 计时函数，测试注入假时钟用。

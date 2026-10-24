@@ -7,8 +7,7 @@ from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 
 from myvllm.config import Config
-from myvllm.engine.kv.eviction import PagedEvictionRunner
-from myvllm.engine.runtime_client import RuntimeClient
+from myvllm.engine.hybrid.transfer import HybridSwapTransfer
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.worker import GPUWorker
@@ -22,7 +21,7 @@ def _finish_reason(seq: Sequence, eos: int) -> str:
     return "length"
 
 
-class LLMEngine:
+class LLM:
     """同步串联调度、GPU 执行与结果提交，并管理 worker 生命周期。
 
     scheduler 管请求与 KV 回收；worker 只执行计算与传输，不修改调度状态。
@@ -35,37 +34,21 @@ class LLMEngine:
             raise TypeError(f"未知的 Config 字段：{unknown}")
         config = Config(model, **kwargs)
         self.config = config
-        Sequence.block_size = config.kvcache_block_size
         self.worker = GPUWorker(config)
-        # 本地测试仍读取这一属性；执行体归 worker 所有。
         self.model_runner = self.worker.runner
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.eos = config.eos
         self.scheduler = Scheduler(config)
-        self.runtime = RuntimeClient(self.worker, self.scheduler.stats)
         if config.preemption_recovery == "hybrid_swap":
-            self.scheduler.set_hybrid_swap_hooks(self.runtime)
+            swap = self.worker.resources.hybrid_swap_manager
+            if swap is None:
+                raise RuntimeError("hybrid swap manager 未初始化")
+            self.scheduler.set_hybrid_swap_hooks(HybridSwapTransfer(swap, self.scheduler.stats))
         if self.scheduler.hybrid_host_index is not None:
             if self.worker.prefix_transfer is None:
                 raise RuntimeError("scheduler 开启了 GDN 检查点 CPU 层，但 worker 没有分配 host 池")
             self.scheduler.set_hybrid_prefix_hooks(self.worker.prefix_transfer)
-        # Scheduler 持有 CRITICAL 状态和触发决策；engine 只把 worker 的 score tensor
-        # 与同一个 BlockManager 绑定成 reclaim 执行器。
-        self.eviction = (
-            PagedEvictionRunner(
-                self.scheduler.block_manager,
-                config.kvcache_block_size,
-                config.kv_eviction_min_retained_tokens,
-                config.kv_eviction_recent_window,
-                lambda: self.worker.resources.kv_score_sum,
-                stats=self.scheduler.stats,
-            )
-            if config.kv_eviction_min_retained_tokens is not None
-            else None
-        )
-        if self.eviction is not None:
-            self.scheduler.set_eviction_runner(self.eviction)
         atexit.register(self.exit)
 
     def exit(self):
@@ -77,10 +60,9 @@ class LLMEngine:
         if model_runner is None:
             return
         self.worker.exit()
-        # 断开 scheduler -> client -> worker 引用，避免 atexit 保留 GPU 模型。
+        # 解除 scheduler 对两类传输资源的引用，避免 atexit 保留 GPU 池。
         self.scheduler._hybrid_swap_hooks = None
         self.scheduler._hybrid_prefix_hooks = None
-        del self.runtime
         del self.model_runner
         del self.worker
 
@@ -117,10 +99,10 @@ class LLMEngine:
             raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
         bm.allocate(seq, 0)
         try:
-            return self.worker.prefill_logits(seq)
+            return self.model_runner.prefill_logits(seq)
         finally:
             bm.deallocate(seq)
-            self.worker.release_sequence_states([seq.seq_id])
+            self.model_runner.release_sequence_states([seq.seq_id])
 
     def forward_logits_chunked(self, token_ids: list[int], chunk_size: int) -> torch.Tensor:
         """以分块 KV 回读计算 cache-aware teacher-forced logits。
@@ -143,10 +125,10 @@ class LLMEngine:
             raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
         bm.allocate(seq, 0)
         try:
-            return self.worker.prefill_logits_chunked(seq, chunk_size)
+            return self.model_runner.prefill_logits_chunked(seq, chunk_size)
         finally:
             bm.deallocate(seq)
-            self.worker.release_sequence_states([seq.seq_id])
+            self.model_runner.release_sequence_states([seq.seq_id])
 
     def step(self):
         """调度并执行一个批次，然后提交模型结果。"""
@@ -155,7 +137,7 @@ class LLMEngine:
         if dead_seq_ids:
             # 抢占者的旧 slot 必须早于 prepare_* 回收；空批次也不能跳过，
             # 否则下一步 host 恢复仍被 dead IDs 阻挡，无法重新准入。
-            self.worker.release_sequence_states(dead_seq_ids)
+            self.model_runner.release_sequence_states(dead_seq_ids)
         if not seqs:
             return [], 0, 0
         befores = [seq.num_completion_tokens - len(seq.draft_tokens) for seq in seqs]
@@ -164,20 +146,20 @@ class LLMEngine:
             sum(seq.num_scheduled_tokens for seq in seqs) - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
         )
         if self.scheduler.speculative:
-            accepted, drafts = self.worker.execute_speculative(seqs)
+            accepted, drafts = self.model_runner.run_speculative(seqs)
             accepted, prepared = self.scheduler.prepare_speculative_postprocess(seqs, accepted)
             try:
-                self.worker.save_speculative_checkpoints(seqs)
+                self.model_runner.save_speculative_checkpoints(seqs)
             except Exception:
                 self.scheduler.abort_speculative_checkpoint_transaction(seqs)
                 raise
             self.scheduler.postprocess_speculative(seqs, accepted, drafts, prepared)
         else:
-            token_ids = self.worker.execute(seqs, is_prefill)
+            token_ids = self.model_runner.run(seqs, is_prefill)
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
         finished_seq_ids = self.scheduler.drain_dead_seq_ids()
         if finished_seq_ids:
-            self.worker.release_sequence_states(finished_seq_ids)
+            self.model_runner.release_sequence_states(finished_seq_ids)
         outputs = []
         for seq, before in zip(seqs, befores):
             delta = seq.completion_token_ids[before:]
@@ -191,7 +173,7 @@ class LLMEngine:
         aborted = self.scheduler.abort(seq_id)
         if aborted:
             dead_seq_ids = self.scheduler.drain_dead_seq_ids()
-            self.worker.release_sequence_states(dead_seq_ids)
+            self.model_runner.release_sequence_states(dead_seq_ids)
         return aborted
 
     def is_finished(self):

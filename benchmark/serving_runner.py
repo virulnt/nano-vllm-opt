@@ -15,7 +15,7 @@
       ``outputs`` 为 ``[(seq_id, delta_token_ids, finish_reason), ...]``；
     - ``is_finished()``：调度器是否已无等待或运行中的请求。
 
-这与 `myvllm.engine.llm_engine.LLMEngine` 的实际接口一致；测试用 fake engine 替身。
+这与 `myvllm.LLM` 的实际接口一致；测试用 fake engine 替身。
 """
 
 from __future__ import annotations
@@ -251,7 +251,7 @@ class PrefillAccountant:
             self._scheduler.schedule = self._original
 
     def _capture(self, seqs) -> None:
-        """记下本步各请求的 prefill 用量。算式与 `LLMEngine.step()` 逐字对齐。
+        """记下本步各请求的 prefill 用量。算式与 `LLM.step()` 逐字对齐。
 
         verify 行的 anchor 和 draft 都是 decode；不能把多位置验证误记为重算 prefill。
         """

@@ -108,7 +108,6 @@ def load_model(
 
     loaded_names: list[str] = []
     skipped_names: list[str] = []
-    unexpected_names: list[str] = []
     for file in files:
         with safe_open(file, "pt", "cpu") as f:
             for weight_name in f.keys():
@@ -127,55 +126,44 @@ def load_model(
                     param_target = mapped_base + ".weight_scale"
                 else:
                     param_target = mapped_name
-                for k in packed_modules_mapping:
-                    if k in param_target.split("."):
-                        v, shard_id = packed_modules_mapping[k]
-                        parts = param_target.split(".")
-                        parts[parts.index(k)] = v
-                        param_name = ".".join(parts)
-                        try:
-                            param = _get_parameter_or_buffer(model, param_name)
-                        except AttributeError as exc:
-                            unexpected_names.append(weight_name)
-                            if metadata is not None:
-                                raise ValueError(f"{weight_name} 映射到不存在的模型张量 {param_name}") from exc
-                            raise
-                        loaded = _adapt_compressed_tensor(param, loaded_weight, source_base)
-                        weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                        weight_loader(param, loaded, shard_id)
-                        loaded_names.append(weight_name)
+                parts = param_target.split(".")
+                shard = ()
+                for source, (target, shard_id) in packed_modules_mapping.items():
+                    if source in parts:
+                        parts[parts.index(source)] = target
+                        shard = (shard_id,)
                         break
-                else:
-                    try:
-                        param = _get_parameter_or_buffer(model, param_target)
-                    except AttributeError as exc:
-                        unexpected_names.append(weight_name)
-                        if metadata is not None:
-                            raise ValueError(f"checkpoint 多余张量: {weight_name}") from exc
+                param_name = ".".join(parts)
+                try:
+                    param = _get_parameter_or_buffer(model, param_name)
+                except AttributeError as exc:
+                    if metadata is None:
                         raise
-                    loaded = _adapt_compressed_tensor(param, loaded_weight, source_base)
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    weight_loader(param, loaded)
-                    loaded_names.append(weight_name)
+                    if shard:
+                        raise ValueError(f"{weight_name} 映射到不存在的模型张量 {param_name}") from exc
+                    raise ValueError(f"checkpoint 多余张量: {weight_name}") from exc
+                loaded = _adapt_compressed_tensor(param, loaded_weight, source_base)
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, loaded, *shard)
+                loaded_names.append(weight_name)
 
-    if metadata is None:
-        expected_names = tuple(sorted(loaded_names))
     loaded_tuple = tuple(sorted(loaded_names))
+    if metadata is None:
+        expected_names = loaded_tuple
     skipped_tuple = tuple(sorted(skipped_names))
-    unexpected_tuple = tuple(sorted(unexpected_names))
     if metadata is not None:
         covered = set(loaded_tuple) | set(skipped_tuple)
         missing = sorted(set(expected_names) - covered)
         extra = sorted(covered - set(expected_names))
-        if missing or extra or unexpected_tuple:
+        if missing or extra:
             raise ValueError(
-                f"权重加载集合不完整：missing={missing[:4]}, extra={extra[:4]}, unexpected={list(unexpected_tuple[:4])}"
+                f"权重加载集合不完整：missing={missing[:4]}, extra={extra[:4]}, unexpected=[]"
             )
     return LoadReport(
         expected=expected_names,
         loaded=loaded_tuple,
         skipped=skipped_tuple,
-        unexpected=unexpected_tuple,
+        unexpected=(),
     )
 
 

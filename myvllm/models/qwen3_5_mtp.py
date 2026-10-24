@@ -14,7 +14,7 @@ import torch
 from torch import nn
 
 from myvllm.layers import linear
-from myvllm.layers.linear import ColumnParallelLinear
+from myvllm.layers.linear import Linear
 from myvllm.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm
 
 
@@ -49,7 +49,7 @@ class Qwen3_5MTP(nn.Module):
         with _floating_construction():
             self.pre_fc_norm_embedding = Qwen3_5RMSNorm(hidden, config.rms_norm_eps)
             self.pre_fc_norm_hidden = Qwen3_5RMSNorm(hidden, config.rms_norm_eps)
-            self.fc = ColumnParallelLinear(2 * hidden, hidden, bias=False)
+            self.fc = Linear(2 * hidden, hidden, bias=False)
             self.layers = nn.ModuleList([Qwen3_5DecoderLayer(layer_config, 0)])
             self.norm = Qwen3_5RMSNorm(hidden, config.rms_norm_eps)
 

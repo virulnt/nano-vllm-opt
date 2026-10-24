@@ -1,4 +1,4 @@
-"""离线 GPTQ：用 llm-compressor 生成引擎可加载的 W8A8 FP8 compressed-tensors 产物。
+"""离线 GPTQ：用 llm-compressor 生成 W8A8 FP8 compressed-tensors 产物。
 
 Hessian 求解复用 llm-compressor，架构与血缘工具共用 common.py；不导出 INT4。
 可选依赖 llmcompressor / datasets 在执行时导入。
@@ -217,7 +217,7 @@ def run_gptq(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="GPTQ 生成引擎可加载的 W8A8 FP8 compressed-tensors 产物")
+    parser = argparse.ArgumentParser(description="GPTQ 生成 W8A8 FP8 compressed-tensors 产物")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help=f"源模型目录，默认 {DEFAULT_MODEL}")
     parser.add_argument("--output", type=Path, required=True, help="输出目录，必须不存在或为空")
     parser.add_argument("--scheme", required=True, choices=tuple(SCHEMES))

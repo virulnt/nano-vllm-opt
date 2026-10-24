@@ -1,4 +1,4 @@
-"""CuTe DSL FP8 GEMM：Torch 入口、分档与编译缓存，引擎默认 backend。
+"""CuTe DSL FP8 GEMM：Torch 入口、分档与编译缓存。
 
     E4M3 A/B + scale -> 选择 (tile, split-K) -> 缓存 / 编译 -> 当前 stream 发射
                                                 |
@@ -124,13 +124,11 @@ def _select_sm89(m: int, n: int, k: int) -> str:
         return "m32"
     if m <= 512:
         return "wide"
-    if n <= 4096:
-        return "vllm_n4k_streamk" if (k >= 8192 and m > _STREAMK_RASTER_MIN_M) else "vllm_n4k"
-    return "vllm_big"
+    return _select_large(m, n, k)
 
 
-def _select_sm120_large(m: int, n: int, k: int) -> str:
-    # 沿用 CUTLASS 的 sm120 大 M 阈值，但排除 vllm_n8k；此通用分档未在 sm_120 实测。
+def _select_large(m: int, n: int, k: int) -> str:
+    # 两种架构的大 M 通用分档沿用 CUTLASS 阈值，但都排除 vllm_n8k。
     if n <= 4096:
         return "vllm_n4k_streamk" if (k >= 8192 and m > _STREAMK_RASTER_MIN_M) else "vllm_n4k"
     return "vllm_big"
@@ -147,7 +145,7 @@ def _select_sm120(m: int, n: int, k: int) -> str:
         return "wide" if n <= 6144 else "vllm_big"
     if m <= 512:
         return "vllm_big"
-    return _select_sm120_large(m, n, k)
+    return _select_large(m, n, k)
 
 
 def _select_rtx5090(m: int, n: int, k: int, sm_count: int) -> str:

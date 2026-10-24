@@ -143,8 +143,8 @@ def auto_max_checkpoints(host_bytes: int, page_bytes: int, gdn_bytes: int, max_b
 
 
 def kv_block_transfer_bytes(hf_config, block_size: int, kvcache_dtype: str) -> int:
-    """返回一个 KV block 的 swap 字节数（不含驱逐分数页）。"""
-    return kv_block_bytes(hf_config, block_size, kvcache_dtype, enable_eviction_score=False)
+    """返回一个 KV block 的 swap 字节数。"""
+    return kv_block_bytes(hf_config, block_size, kvcache_dtype)
 
 
 @dataclass(frozen=True)
@@ -229,11 +229,8 @@ class HybridStateCheckpoint:
     num_blocks: int
     source_slot: int
     phase: TransferPhase
-    created_at: float
-    source_blocks: tuple[int, ...]
     host_chunks: tuple[int, ...] = ()
     gdn_pages: tuple[int, ...] = ()
-    destination_blocks: tuple[int, ...] = ()
     destination_slot: int | None = None
     source_released: bool = False
     event: torch.cuda.Event | None = None
@@ -280,7 +277,6 @@ class HybridSwapManager:
         self.payload = payload
         self.scale_cache = scale_cache
         self.state_pool = state_pool
-        self.max_checkpoints = max_checkpoints
         self.max_blocks_per_checkpoint = max_blocks_per_checkpoint
         self.chunk_blocks = chunk_blocks
         self.host_budget_bytes = geometry.budget_bytes
@@ -553,11 +549,9 @@ class HybridSwapManager:
             lease=lease,
             num_blocks=len(block_ids),
             source_slot=source_slot,
-            source_blocks=tuple(block_ids),
             host_chunks=host_chunks,
             gdn_pages=gdn_pages,
             phase=TransferPhase.SWAPPING_OUT,
-            created_at=monotonic(),
             swap_out_started_at=monotonic(),
         )
         self._records[key] = record
@@ -679,7 +673,6 @@ class HybridSwapManager:
             raise ValueError(f"restore H2D 掩码长度应为 {record.num_blocks}，实际 {len(h2d_blocks)}")
 
         destination_slot = self.state_pool.reserve_slot(seq_id)
-        record.destination_blocks = tuple(block_ids)
         record.destination_slot = destination_slot
         record.phase = TransferPhase.RESTORING
         record.restore_started_at = monotonic()

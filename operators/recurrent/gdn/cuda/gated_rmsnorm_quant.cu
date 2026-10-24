@@ -136,51 +136,6 @@ void check_common_inputs(const at::Tensor &x, const at::Tensor &gate, const at::
     TORCH_CHECK(x.size(2) > 0, "K must be positive");
 }
 
-// host 入口：校验 -> 检查 smem 预算 -> 按 dtype 发射。
-template <typename QuantPolicy>
-std::vector<at::Tensor> gated_rmsnorm_quant_cuda_impl(const at::Tensor &x, const at::Tensor &gate,
-                                                      const at::Tensor &weight, double eps,
-                                                      at::ScalarType payload_dtype) {
-    check_common_inputs(x, gate, weight);
-    const at::cuda::CUDAGuard guard(x.device());
-
-    const int64_t m = x.size(0);
-    const int64_t heads = x.size(1);
-    const int64_t k = x.size(2);
-    TORCH_CHECK(heads <= std::numeric_limits<int>::max(), "H exceeds CUDA kernel index range: ", heads);
-    TORCH_CHECK(k <= std::numeric_limits<int>::max(), "K exceeds CUDA kernel index range: ", k);
-
-    auto q = at::empty(x.sizes(), x.options().dtype(payload_dtype));  // [M, H, K]
-    auto scale = at::empty({m}, x.options().dtype(at::kFloat));       // [M]
-    if (m > 0) {
-        const size_t row_elements = static_cast<size_t>(heads) * static_cast<size_t>(k);
-        const size_t smem = (row_elements + static_cast<size_t>(heads) + kWarps) * sizeof(float);
-        int max_smem = 0;
-        C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, x.device().index()));
-        TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "operators.recurrent.gdn.cuda needs ", smem,
-                    " bytes of dynamic shared memory for H=", heads, ", K=", k, " but this device allows ", max_smem);
-
-        auto stream = at::cuda::getCurrentCUDAStream();
-        AT_DISPATCH_SWITCH(
-            x.scalar_type(), "gated_rmsnorm_quant_cuda_impl", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                auto kernel = gated_rmsnorm_quant_kernel<scalar_t, QuantPolicy>;
-                C10_CUDA_CHECK(
-                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-                const auto *x_ptr = x.data_ptr<scalar_t>();
-                const auto *gate_ptr = gate.data_ptr<scalar_t>();
-                const auto *weight_ptr = weight.data_ptr<scalar_t>();
-                auto *q_ptr = reinterpret_cast<typename QuantPolicy::payload_t *>(q.data_ptr());
-                kernel<<<static_cast<unsigned int>(m), kThreads, smem, stream>>>(
-                    x_ptr, gate_ptr, weight_ptr, q_ptr, scale.data_ptr<float>(), static_cast<int>(heads),
-                    static_cast<int>(k), static_cast<float>(eps), x.stride(0), x.stride(1), gate.stride(0),
-                    gate.stride(1), q.stride(0), q.stride(1));
-            }));
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-
-    return {q, scale};
-}
-
 }  // namespace
 
 /// \brief 融合 Qwen3.5 GDN Gated RMSNorm 与 per-token FP8 E4M3 动态量化。
@@ -195,14 +150,47 @@ std::vector<at::Tensor> gated_rmsnorm_quant_cuda_impl(const at::Tensor &x, const
 /// NaN 不进入 absmax 但保留 payload；Inf gated 输出饱和到 +/-448，scale 可为 Inf。
 /// BF16 极小非零 scale 保留 FP32 subnormal；reciprocal 溢出时以直接除法量化。
 std::vector<at::Tensor> gated_rmsnorm_quantized_fp8_cuda(const at::Tensor &x, const at::Tensor &gate,
-                                                         const at::Tensor &weight, double eps) {
-    return gated_rmsnorm_quant_cuda_impl<Fp8Policy>(x, gate, weight, eps, at::kFloat8_e4m3fn);
+                                                       const at::Tensor &weight, double eps) {
+    check_common_inputs(x, gate, weight);
+    const at::cuda::CUDAGuard guard(x.device());
+
+    const int64_t m = x.size(0);
+    const int64_t heads = x.size(1);
+    const int64_t k = x.size(2);
+    TORCH_CHECK(heads <= std::numeric_limits<int>::max(), "H exceeds CUDA kernel index range: ", heads);
+    TORCH_CHECK(k <= std::numeric_limits<int>::max(), "K exceeds CUDA kernel index range: ", k);
+
+    auto q = at::empty(x.sizes(), x.options().dtype(at::kFloat8_e4m3fn));  // [M, H, K]
+    auto scale = at::empty({m}, x.options().dtype(at::kFloat));          // [M]
+    if (m > 0) {
+        const size_t row_elements = static_cast<size_t>(heads) * static_cast<size_t>(k);
+        const size_t smem = (row_elements + static_cast<size_t>(heads) + kWarps) * sizeof(float);
+        int max_smem = 0;
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, x.device().index()));
+        TORCH_CHECK(smem <= static_cast<size_t>(max_smem), "operators.recurrent.gdn.cuda needs ", smem,
+                    " bytes of dynamic shared memory for H=", heads, ", K=", k, " but this device allows ", max_smem);
+
+        auto stream = at::cuda::getCurrentCUDAStream();
+        AT_DISPATCH_SWITCH(
+            x.scalar_type(), "gated_rmsnorm_quant_cuda_impl", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                auto kernel = gated_rmsnorm_quant_kernel<scalar_t, Fp8Policy>;
+                C10_CUDA_CHECK(
+                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+                const auto *x_ptr = x.data_ptr<scalar_t>();
+                const auto *gate_ptr = gate.data_ptr<scalar_t>();
+                const auto *weight_ptr = weight.data_ptr<scalar_t>();
+                auto *q_ptr = reinterpret_cast<Fp8Policy::payload_t *>(q.data_ptr());
+                kernel<<<static_cast<unsigned int>(m), kThreads, smem, stream>>>(
+                    x_ptr, gate_ptr, weight_ptr, q_ptr, scale.data_ptr<float>(), static_cast<int>(heads),
+                    static_cast<int>(k), static_cast<float>(eps), x.stride(0), x.stride(1), gate.stride(0),
+                    gate.stride(1), q.stride(0), q.stride(1));
+            }));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return {q, scale};
 }
 
-
-}  // namespace nano_gdn
-
-namespace nano_gdn {
 // extension 只在此处绑定；以下入口实现在 causal_conv_update_qkv.cu。
 std::vector<at::Tensor> causal_conv_update_qkv_cuda(const at::Tensor &projected_qkv, const at::Tensor &conv_state,
                                                     const at::Tensor &weight, const at::Tensor &state_slots,

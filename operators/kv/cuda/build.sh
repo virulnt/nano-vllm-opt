@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# 预编译 operators.kv 的手写 CUDA extension。
-#
-# 存在的理由同 operators/gemm/fp8/cuda/build.sh：把首次 JIT 编译挪出计时窗口。
+# 预编译 operators.kv 的 CUDA extension，把首次 JIT 编译挪出计时窗口。
 #
 # host compiler：nvcc 12.8 解析不了 GCC 15/16 的 libstdc++ 头文件，系统默认 gcc
 # 较新时会报几十条 `error: type name is not allowed`。

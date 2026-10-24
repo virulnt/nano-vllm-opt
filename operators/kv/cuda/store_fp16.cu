@@ -1,7 +1,6 @@
 // 原精度 KV 写入：FP16/BF16 K/V -> slot_mapping -> 分页 payload。
 // 每 CTA 写一个 token 的连续 [kv_heads,head_dim] 行；slot=-1 跳过。
 // 输入同卡、cache 连续、slot 为 int32，不满足时报错。
-// 本文件不评分；驱逐分数由 kv_scoring/cuda/store_fp16_score.cu 单独计算。
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

@@ -95,8 +95,6 @@ class StageSpec:
     kvcache_dtype: str
     attention_backend: str
     operator_backend: str
-    kv_eviction_min_retained_tokens: int | None
-    kv_eviction_recent_window: int
     preemption_recovery: str = "recompute"
     # 与 Config 默认一致；开/关对照只需在关的那一级写 `watermark=0`。
     preemption_watermark: bool = True
@@ -134,11 +132,6 @@ def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
         "attention_backend": stage.attention_backend,
         "operator_backend": stage.operator_backend,
     }
-    if stage.kv_eviction_min_retained_tokens is not None:
-        kwargs.update(
-            kv_eviction_min_retained_tokens=stage.kv_eviction_min_retained_tokens,
-            kv_eviction_recent_window=stage.kv_eviction_recent_window,
-        )
     # 抢占恢复方式是消融轴本身，两级都必须显式传，否则「另一级用的是 Config 默认」
     # 会让对照失去意义。prefix cache 不在这里关：Qwen3.5 两档都要求它为 False，
     # 把它挂成某一档的副作用会让两级相差两个变量，正是 stage 机制要防的事。
@@ -237,8 +230,6 @@ _STAGE_FIELDS: dict[str, str] = {
     "attention_backend": "attention_backend",
     "op": "operator_backend",
     "operator_backend": "operator_backend",
-    "evict": "kv_eviction_min_retained_tokens",
-    "evict_window": "kv_eviction_recent_window",
     "recovery": "preemption_recovery",
     "preemption_recovery": "preemption_recovery",
     "watermark": "preemption_watermark",
@@ -280,12 +271,10 @@ _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
     "prefix_cache_eviction_policy": _PREFIX_POLICY_CHOICES,
     "gdn_decode_frontend_backend": ("auto", "cuda"),
     "w8a8_fp8_producer_backend": ("cuda",),
-    "w8a8_fp8_gemm_backend": ("cute", "cuda"),
+    "w8a8_fp8_gemm_backend": ("cute",),
 }
 
 _STAGE_INT_FIELDS = (
-    "kv_eviction_min_retained_tokens",
-    "kv_eviction_recent_window",
     "hybrid_swap_max_checkpoints",
     "hybrid_swap_host_bytes",
     "hybrid_state_host_bytes",
@@ -327,10 +316,6 @@ def parse_stage_spec(text: str, defaults: StageSpec) -> StageSpec:
                 raise argparse.ArgumentTypeError(f"--stage {label!r} 的 {key}={raw!r} 必须是 0 或 1")
             values[field] = raw == "1"
         elif field in _STAGE_INT_FIELDS:
-            # 只有 active eviction retention floor 允许显式关掉。
-            if field == "kv_eviction_min_retained_tokens" and raw in ("none", ""):
-                values[field] = None
-                continue
             try:
                 values[field] = int(raw)
             except ValueError as exc:
@@ -518,11 +503,8 @@ def warmup_shapes(engine, sampling_params_factory, prompt_len: int, max_batch: i
 class _ServingProbe:
     """一次运行的调度压力观测：KV/preemption/recompute/prefix-cache 计数与 mixed shape。"""
 
-    def __init__(self, engine, *, probe_eviction_decisions: bool = False):
+    def __init__(self, engine):
         self.scheduler = engine.scheduler
-        self.eviction = engine.eviction
-        self.probe_eviction_decisions = probe_eviction_decisions
-        self.eviction_decision_samples: list[dict[str, float | int]] = []
         self.max_forward_seqs = 0
         self.max_waiting_before = 0
         self.max_running_before = 0
@@ -541,7 +523,6 @@ class _ServingProbe:
         self._stats_before = None
         self._block_stats_before = None
         self._schedule = None
-        self._reclaim_one_page = None
 
     def __enter__(self):
         self._schedule = self.scheduler.schedule
@@ -549,15 +530,8 @@ class _ServingProbe:
         self._stats_before = {
             name: getattr(stats, name)
             for name in (
-                "evicted_blocks",
-                "freed_blocks",
-                "critical_entries",
-                "critical_steps",
-                "lossy_reclaim_attempts",
-                "lossy_reclaim_successes",
                 "preemptions",
                 "recomputed_prefill_tokens",
-                "preemptions_avoided",
                 "swap_preemptions",
                 "swap_out_bytes",
                 "swap_in_bytes",
@@ -574,29 +548,6 @@ class _ServingProbe:
                 "pure_free_blocks_allocated",
             )
         }
-        if self.eviction is not None and self.probe_eviction_decisions:
-            from time import perf_counter
-
-            import torch
-
-            synchronize = torch.cuda.synchronize if torch.cuda.is_available() else (lambda: None)
-            self._reclaim_one_page = self.eviction.reclaim_one_page
-
-            def reclaim_one_page(seqs, _original=self._reclaim_one_page):
-                # 该探针只为驱逐微路径归因服务：同步让 CUDA score gather/argmin 真正落入
-                # 单次决策样本，但会破坏正常的异步 serving 时间线，故必须显式开启。
-                candidates = sum(len(self.eviction.candidates(seq)) for seq in seqs)
-                synchronize()
-                started = perf_counter()
-                freed = _original(seqs)
-                synchronize()
-                self.eviction_decision_samples.append(
-                    {"candidates": candidates, "elapsed_us": (perf_counter() - started) * 1e6}
-                )
-                return freed
-
-            self.eviction.reclaim_one_page = reclaim_one_page
-
         def schedule(_original=self._schedule):
             self.max_waiting_before = max(self.max_waiting_before, len(self.scheduler.waiting))
             self.max_running_before = max(self.max_running_before, len(self.scheduler.running))
@@ -623,14 +574,8 @@ class _ServingProbe:
 
     def __exit__(self, *exc) -> None:
         self.scheduler.schedule = self._schedule
-        if self.eviction is not None and self._reclaim_one_page is not None:
-            self.eviction.reclaim_one_page = self._reclaim_one_page
 
     def to_json(self) -> dict[str, Any]:
-        from benchmark.steploop import percentile
-
-        decision_elapsed = [sample["elapsed_us"] for sample in self.eviction_decision_samples]
-        decision_candidates = [sample["candidates"] for sample in self.eviction_decision_samples]
         stats = self.scheduler.stats
         deltas = {name: getattr(stats, name) - before for name, before in self._stats_before.items()}
         block_stats = self.scheduler.block_manager.stats
@@ -652,11 +597,6 @@ class _ServingProbe:
             "max_mixed_total_query_tokens": self.max_mixed_total_query_tokens,
             "max_mixed_query_tokens_per_seq": self.max_mixed_query_tokens_per_seq,
             "max_mixed_query_lengths": self.max_mixed_query_lengths,
-            "eviction_decision_samples": self.eviction_decision_samples,
-            "eviction_decision_p50_us": percentile(decision_elapsed, 50),
-            "eviction_decision_p99_us": percentile(decision_elapsed, 99),
-            "eviction_decision_candidate_p50": percentile(decision_candidates, 50),
-            "eviction_decision_candidate_p99": percentile(decision_candidates, 99),
         }
 
 

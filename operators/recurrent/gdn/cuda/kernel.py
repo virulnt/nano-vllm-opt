@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 
 from operators.common.jit import LazyCudaExtension
-from operators.recurrent.gdn.checkpoint_contracts import GDN_CKPT_FP8_QMAX, GDN_CKPT_SCALE_MIN
+from operators.recurrent.gdn.state_format import GDN_CKPT_FP8_QMAX, GDN_CKPT_SCALE_MIN
 
 __all__ = [
     "causal_conv1d_prefill_varlen",

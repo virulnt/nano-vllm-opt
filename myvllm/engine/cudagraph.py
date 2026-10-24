@@ -64,8 +64,6 @@ class CUDAGraphManager:
             config.decode_qkv_preprocess_backend,
             config.qwen35_qk_norm_rope_backend,
             config.qwen35_final_rmsnorm_backend,
-            config.w8a8_fp8_producer_backend,
-            config.w8a8_fp8_gemm_backend,
             "qwen3-decode-qkv-preprocess-v1",
             "hybrid-exact-bucket-v1",
             config.gdn_decode_frontend_backend,

@@ -16,7 +16,7 @@ from myvllm.engine.kv.quant import (
 )
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
-from operators.recurrent.gdn.checkpoint_contracts import ACTIVE_STATE_DTYPES, CHECKPOINT_DTYPES
+from operators.recurrent.gdn.state_format import ACTIVE_STATE_DTYPES, CHECKPOINT_DTYPES
 
 if TYPE_CHECKING:
     from myvllm.config import Config
@@ -29,10 +29,6 @@ HYBRID_SWAP_HOST_BYTES_AUTO = 2 * 2**30
 
 def _cuda_gdn_decode_frontend_error(config: "Config") -> str | None:
     """返回 CUDA GDN frontend 不支持当前配置的原因。"""
-    architectures = getattr(config.hf_config, "architectures", None) or []
-    if "Qwen3_5ForCausalLM" not in architectures:
-        return "CUDA GDN decode frontend 只支持 Qwen3.5 text-only"
-
     geometry = (
         getattr(config.hf_config, "linear_num_key_heads", None),
         getattr(config.hf_config, "linear_num_value_heads", None),
@@ -115,34 +111,16 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
 
 _OPERATOR_BACKEND_ALIASES = {"cuda": "cutlass"}
 
-_OPERATOR_BACKEND_DEFAULTS = {
-    "cutlass": {
-        "attention_backend": "flashinfer",
-        "w8a8_fp8_producer_backend": "cuda",
-        "w8a8_fp8_gemm_backend": "cute",
-    },
-}
-
-_QUANT_SCOPED_BACKEND_FIELDS = {
-    "w8a8_fp8_producer_backend": "w8a8_fp8",
-    "w8a8_fp8_gemm_backend": "w8a8_fp8",
+_W8A8_BACKENDS = {
+    "w8a8_fp8_producer_backend": "cuda",
+    "w8a8_fp8_gemm_backend": "cute",
 }
 
 
 def _auto_gdn_checkpoint_error(config: "Config", feature: str) -> str | None:
     """CPU 层与检查点格式的 auto 解析共用同一组前提：Qwen3.5 且开启前缀缓存。"""
-    architectures = getattr(config.hf_config, "architectures", None) or []
-    if "Qwen3_5ForCausalLM" not in architectures:
-        return f"{feature}只支持 Qwen3.5 text-only"
     if not config.enable_prefix_cache:
         return f"{feature}要求 enable_prefix_cache=True"
-    return None
-
-
-def _auto_hybrid_swap_error(config: "Config") -> str | None:
-    architectures = getattr(config.hf_config, "architectures", None) or []
-    if "Qwen3_5ForCausalLM" not in architectures:
-        return "hybrid_swap 仅支持 Qwen3.5 text-only"
     return None
 
 
@@ -187,23 +165,18 @@ def _resolve_operator_backend(config: "Config") -> None:
     requested = config.operator_backend
     config.operator_backend = _OPERATOR_BACKEND_ALIASES.get(requested, requested)
 
-    if config.operator_backend not in _OPERATOR_BACKEND_DEFAULTS:
+    if config.operator_backend != "cutlass":
         raise ValueError(f"operator_backend 必须是 'cutlass' 或输入别名 'cuda'，实际 {requested!r}")
 
-    defaults = _OPERATOR_BACKEND_DEFAULTS[config.operator_backend]
+    defaults = {"attention_backend": "flashinfer"}
+    if config.quantization == "w8a8_fp8":
+        defaults.update(_W8A8_BACKENDS)
+
     resolved = {}
-
     for name, value in defaults.items():
-        if getattr(config, name) is not None:
-            continue
-
-        # 与当前 quantization 不匹配的量化后端字段保持 None：该路径不存在，进程级 setter 也不会被调用。
-        required = _QUANT_SCOPED_BACKEND_FIELDS.get(name)
-        if required is not None and config.quantization != required:
-            continue
-
-        setattr(config, name, value)
-        resolved[name] = value
+        if getattr(config, name) is None:
+            setattr(config, name, value)
+            resolved[name] = value
 
     logger.info(
         "operator_backend=%r%s 解析为 %s（未列字段为显式值或不适用于 quantization=%r）",
@@ -214,8 +187,8 @@ def _resolve_operator_backend(config: "Config") -> None:
     )
 
 
-def _qwen35_cute_producer_error(field: str, hf: Any, is_qwen35: bool) -> str | None:
-    if not is_qwen35 or hf.dtype != torch.bfloat16:
+def _qwen35_cute_producer_error(field: str, hf: Any) -> str | None:
+    if hf.dtype != torch.bfloat16:
         return f"{field}='cute' 只支持 BF16 Qwen3.5 text-only"
     if field == "qwen35_qk_norm_rope_backend":
         width = getattr(hf, "head_dim", None)
@@ -228,7 +201,7 @@ def _qwen35_cute_producer_error(field: str, hf: Any, is_qwen35: bool) -> str | N
     return None
 
 
-def _check_qwen35_cute_producers(config: "Config", is_qwen35: bool) -> None:
+def _check_qwen35_cute_producers(config: "Config") -> None:
     fields = ("qwen35_qk_norm_rope_backend", "qwen35_final_rmsnorm_backend", "gdn_prefill_gate_backend")
     for field in fields:
         backend = getattr(config, field)
@@ -236,7 +209,7 @@ def _check_qwen35_cute_producers(config: "Config", is_qwen35: bool) -> None:
             raise ValueError(f"{field} 必须是 'auto'、'torch' 或 'cute'")
         if backend == "torch":
             continue
-        error = _qwen35_cute_producer_error(field, config.hf_config, is_qwen35)
+        error = _qwen35_cute_producer_error(field, config.hf_config)
         if backend == "auto":
             resolved = "torch" if error else "cute"
             setattr(config, field, resolved)
@@ -253,7 +226,7 @@ def _mtp_fused_draft_head_error(config: "Config") -> str | None:
     return None
 
 
-def _check_speculative(config: "Config", is_qwen35: bool) -> None:
+def _check_speculative(config: "Config") -> None:
     """校验 MTP 投机配置，并把 MTP 注意力层计入 KV 布局（``hf_config.mtp_kv_layers``）。
 
     MTP 层与主模型共用 block table，但有自己的一层 K/V；KV 字节数、swap 页几何都经
@@ -282,8 +255,6 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
         raise ValueError("num_speculative_tokens 必须是 >= 1 的整数")
     if config.mtp_draft_cuda_graph and (config.enforce_eager or config.num_speculative_tokens < 2):
         raise ValueError("mtp_draft_cuda_graph 要求 enforce_eager=False 且 num_speculative_tokens >= 2")
-    if not is_qwen35:
-        raise ValueError("speculative_method='mtp' 只支持 Qwen3.5 text-only")
     if getattr(config.hf_config, "mtp_num_hidden_layers", 0) != 1:
         raise ValueError(
             f"speculative_method='mtp' 要求 mtp_num_hidden_layers=1，当前 {getattr(config.hf_config, 'mtp_num_hidden_layers', 0)}"
@@ -426,22 +397,6 @@ def run_preflight(
     elif importlib.util.find_spec("flashinfer") is None:
         raise ImportError("attention_backend='flashinfer' 需要安装 flashinfer-python")
     _validate_quantized_prefill_backend(config)
-    if config.kv_eviction_recent_window < 0:
-        raise ValueError("kv_eviction_recent_window 必须 >= 0")
-
-    if not (0.0 <= config.kv_eviction_low_watermark < config.kv_eviction_high_watermark <= 1.0):
-        raise ValueError("KV eviction watermark 必须满足 0 <= low < high <= 1")
-    if config.kv_eviction_preemption_window < 1:
-        raise ValueError("KV eviction preemption window 必须 >= 1")
-    if config.kv_eviction_preemption_threshold < 1:
-        raise ValueError("KV eviction preemption threshold 必须 >= 1")
-
-    if config.kv_eviction_min_retained_tokens is not None:
-        if config.kv_eviction_min_retained_tokens < config.kvcache_block_size:
-            raise ValueError("KV eviction retention floor 必须至少为一个 block size")
-        if config.kv_eviction_min_retained_tokens % config.kvcache_block_size:
-            raise ValueError("KV eviction retention floor 必须对齐 block size")
-
     if config.prefix_cache_eviction_policy not in ("legacy", "lru", "arc"):
         raise ValueError("prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'")
 
@@ -504,22 +459,16 @@ def run_preflight(
 
     if type(config.w8a8_producer_fusion) is not bool:
         raise TypeError("w8a8_producer_fusion 必须是 bool")
-    # 量化后端字段只在对应 quantization 下有值（preflight 解析或显式给出），其余保持 None。
-    allowed = {
-        "w8a8_fp8_producer_backend": ("cuda",),
-        "w8a8_fp8_gemm_backend": ("cute", "cuda"),
-    }
-    if config.w8a8_fp8_gemm_backend == "cutlass":
-        raise ValueError("w8a8_fp8_gemm_backend='cutlass' 已删除（CUTLASS 2.x extension），FP8 GEMM 默认走 'cute'")
-    for name, choices in allowed.items():
+    if config.w8a8_fp8_gemm_backend in ("cutlass", "cuda"):
+        raise ValueError(f"w8a8_fp8_gemm_backend={config.w8a8_fp8_gemm_backend!r} 已删除，FP8 GEMM 只支持 'cute'")
+    for name, backend in _W8A8_BACKENDS.items():
         value = getattr(config, name)
         if value is None:
             continue
-        if value not in choices:
-            raise ValueError(f"{name} 必须是 {' 或 '.join(repr(c) for c in choices)}，实际 {value!r}")
-        required = _QUANT_SCOPED_BACKEND_FIELDS[name]
-        if config.quantization != required:
-            raise ValueError(f"{name} 只能与 quantization={required!r} 一起使用")
+        if value != backend:
+            raise ValueError(f"{name} 必须是 {backend!r}，实际 {value!r}")
+        if config.quantization != "w8a8_fp8":
+            raise ValueError(f"{name} 只能与 quantization='w8a8_fp8' 一起使用")
 
     if config.quantization == "w8a8_fp8":
         config.quant_artifact_metadata = artifact_inspector(config.model)
@@ -541,7 +490,9 @@ def run_preflight(
     if type(config.enable_prefix_cache) is not bool:
         raise TypeError("enable_prefix_cache 必须是 bool")
 
-    is_qwen35 = "Qwen3_5ForCausalLM" in (getattr(config.hf_config, "architectures", None) or [])
+    architectures = getattr(config.hf_config, "architectures", None)
+    if "Qwen3_5ForCausalLM" not in (architectures or ()):
+        raise ValueError(f"推理引擎仅支持 Qwen3.5 text-only，实际架构为 {architectures!r}")
 
     # 先解析 auto，再执行能力矩阵校验。
     if config.enforce_eager is None:
@@ -569,7 +520,7 @@ def run_preflight(
         )
 
     if config.hybrid_state_active_dtype is None:
-        config.hybrid_state_active_dtype = "bf16" if is_qwen35 else "fp32"
+        config.hybrid_state_active_dtype = "bf16"
         logger.info("hybrid_state_active_dtype=None 解析为 %r", config.hybrid_state_active_dtype)
 
     if config.hybrid_state_checkpoint_dtype is None:
@@ -582,13 +533,8 @@ def run_preflight(
         )
 
     if config.preemption_recovery == "auto":
-        error = _auto_hybrid_swap_error(config)
-        config.preemption_recovery = "recompute" if error else "hybrid_swap"
-        logger.info(
-            "preemption_recovery='auto' 解析为 %r%s",
-            config.preemption_recovery,
-            f"（{error}）" if error else "",
-        )
+        config.preemption_recovery = "hybrid_swap"
+        logger.info("preemption_recovery='auto' 解析为 'hybrid_swap'")
 
     if restore_tokens is not None and (
         config.preemption_recovery != "hybrid_swap" or not config.preemption_watermark
@@ -605,71 +551,43 @@ def run_preflight(
             config.hybrid_swap_host_bytes,
         )
 
-    if is_qwen35:
-        unsupported = []
+    unsupported = []
 
-        # attention_backend 取值与页长约束已在上面按 KV dtype 统一校验。
-        if config.kvcache_dtype not in ("fp16", "fp8_per_token_head"):
-            unsupported.append("kvcache_dtype 仅支持 'fp16' 或 'fp8_per_token_head'")
+    # attention_backend 取值与页长约束已在上面按 KV dtype 统一校验。
+    if config.kvcache_dtype not in ("fp16", "fp8_per_token_head"):
+        unsupported.append("kvcache_dtype 仅支持 'fp16' 或 'fp8_per_token_head'")
 
-        if config.kv_eviction_min_retained_tokens is not None:
-            unsupported.append("暂不支持 KV eviction")
-        if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
-            unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
-        if config.hybrid_state_materialization == "in_kernel":
-            if not config.enable_prefix_cache:
-                unsupported.append("hybrid_state_materialization='in_kernel' 要求 enable_prefix_cache=True")
-            # 导出点落在 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
-            if config.max_num_batched_tokens < 64:
-                unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
-        if config.hybrid_state_active_dtype != "bf16":
-            unsupported.append("hybrid_state_active_dtype 固定为 'bf16'")
-        if config.enable_prefix_cache and config.hybrid_state_checkpoint_dtype != "bf16":
-            unsupported.append("hybrid_state_checkpoint_dtype 固定为 'bf16'")
-        if config.hybrid_state_checkpoint_dtype != "fp32" and not config.enable_prefix_cache:
-            unsupported.append(
-                f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
-            )
-
-        if unsupported:
-            raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
-
-    elif config.preemption_recovery == "hybrid_swap":
-        raise ValueError("hybrid_swap 仅支持 Qwen3.5 text-only")
-    elif config.hybrid_state_host_bytes:
-        raise ValueError("hybrid_state_host_bytes 仅支持 Qwen3.5 text-only")
-    elif config.hybrid_state_materialization != "step_end":
-        raise ValueError("hybrid_state_materialization='in_kernel' 仅支持 Qwen3.5 text-only")
-    elif config.hybrid_state_checkpoint_dtype != "fp32":
-        raise ValueError(
-            f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 仅支持 Qwen3.5 text-only"
+    if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
+        unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
+    if config.hybrid_state_materialization == "in_kernel":
+        if not config.enable_prefix_cache:
+            unsupported.append("hybrid_state_materialization='in_kernel' 要求 enable_prefix_cache=True")
+        # 导出点落在 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
+        if config.max_num_batched_tokens < 64:
+            unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
+    if config.hybrid_state_active_dtype != "bf16":
+        unsupported.append("hybrid_state_active_dtype 固定为 'bf16'")
+    if config.enable_prefix_cache and config.hybrid_state_checkpoint_dtype != "bf16":
+        unsupported.append("hybrid_state_checkpoint_dtype 固定为 'bf16'")
+    if config.hybrid_state_checkpoint_dtype != "fp32" and not config.enable_prefix_cache:
+        unsupported.append(
+            f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
         )
-    elif config.hybrid_state_active_dtype != "fp32":
-        raise ValueError(f"hybrid_state_active_dtype={config.hybrid_state_active_dtype!r} 仅支持 Qwen3.5 text-only")
 
-    if is_qwen35:
-        _check_qwen35_gdn_backends(config)
-    elif config.gdn_decode_frontend_backend == "cuda" or config.gdn_decode_core_backend == "cute":
-        raise ValueError("GDN decode backend 只支持 Qwen3.5 text-only")
-    elif config.gdn_decode_core_backend == "cuda":
-        # 非 GDN 模型用 auto 标记未绑定 core，避免默认 CUDA 被误当成需要绑定的后端。
-        config.gdn_decode_core_backend = "auto"
-        logger.info("非 GDN 模型不使用 gdn_decode_core_backend='cuda'")
+    if unsupported:
+        raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
 
-    # decode 的 Q/K norm + RoPE 融合只有 Qwen3.5 的 CUDA 实现（operators.quant.cuda.qk_rmsnorm_rope）：
-    # Qwen3.5 上 auto 解析为 cuda，其余模型解析为 unfused；显式 cuda 用在别的模型上报错。
+    _check_qwen35_gdn_backends(config)
     if config.decode_qkv_preprocess_backend == "auto":
-        config.decode_qkv_preprocess_backend = "cuda" if is_qwen35 else "unfused"
-    elif config.decode_qkv_preprocess_backend == "cuda" and not is_qwen35:
-        raise ValueError("decode_qkv_preprocess_backend='cuda' 只支持 Qwen3.5 text-only")
+        config.decode_qkv_preprocess_backend = "cuda"
 
     config.max_model_len = min(
         config.max_model_len,
         config.hf_config.max_position_embeddings,
     )
 
-    _check_qwen35_cute_producers(config, is_qwen35)
-    _check_speculative(config, is_qwen35)
+    _check_qwen35_cute_producers(config)
+    _check_speculative(config)
     _resolve_gdn_verify_core(config)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:

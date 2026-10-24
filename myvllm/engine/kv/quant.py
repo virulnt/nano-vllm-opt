@@ -1,6 +1,6 @@
 """KV Cache dtype 名称与量化模式映射。"""
 
-from operators.kv.contracts import (
+from operators.kv.quant import (
     KVQuantMode,
     has_scale_cache,
     payload_dtype,

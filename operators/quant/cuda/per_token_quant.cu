@@ -130,46 +130,6 @@ int pick_threads(int64_t work_per_row) {
     return threads;
 }
 
-template <typename QuantPolicy>
-std::vector<at::Tensor> per_token_quant_cuda_impl(const at::Tensor &x, at::ScalarType payload_dtype,
-                                                   const char *unsupported_dtype_message) {
-    const at::cuda::CUDAGuard guard(x.device());
-    TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
-    TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16, unsupported_dtype_message,
-                x.scalar_type());
-    TORCH_CHECK(x.dim() >= 1, "x must have at least 1 dim");
-    TORCH_CHECK(x.stride(-1) == 1, "x must have a contiguous last dimension");
-
-    const int k = static_cast<int>(x.size(-1));
-    const auto x_2d = x.reshape({-1, static_cast<int64_t>(k)});
-    const int64_t m = x_2d.size(0);
-    auto q = at::empty({m, static_cast<int64_t>(k)}, x.options().dtype(payload_dtype));
-    auto scale = at::empty({m}, x.options().dtype(at::kFloat));
-
-    if (m > 0) {
-        const auto stream = at::cuda::getCurrentCUDAStream();
-        AT_DISPATCH_SWITCH(x.scalar_type(), "per_token_quant_cuda_impl", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-                               const scalar_t *x_ptr = x_2d.data_ptr<scalar_t>();
-                               auto *q_ptr = reinterpret_cast<typename QuantPolicy::payload_t *>(q.data_ptr());
-                               const int64_t stride_x = x_2d.stride(0);
-                               const int64_t stride_q = q.stride(0);
-                               // 行首是 base + row * stride，vector path 因而同时要求 base 与 stride 对齐。
-                               const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) &&
-                                                       (stride_q % kVec == 0) && is_aligned(x_ptr, 16) &&
-                                                       is_aligned(q_ptr, 8);
-                               const int threads = pick_threads(vectorized ? k / kVec : k);
-                               auto kernel = vectorized ? per_token_quant_kernel<scalar_t, true, QuantPolicy>
-                                                        : per_token_quant_kernel<scalar_t, false, QuantPolicy>;
-                               kernel<<<static_cast<int>(m), threads, 0, stream>>>(
-                                   x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
-                           }));
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-
-    std::vector<int64_t> scale_shape(x.sizes().begin(), x.sizes().end() - 1);
-    return {q.reshape(x.sizes()), scale.reshape(scale_shape)};
-}
-
 }  // namespace
 
 /// \brief per-token 动态对称 FP8 E4M3 量化。
@@ -179,8 +139,42 @@ std::vector<at::Tensor> per_token_quant_cuda_impl(const at::Tensor &x, at::Scala
 /// 全零行返回 scale=1.0 与全零 payload；+-Inf 饱和到 +-448；NaN 输入原样透传且不污染同行
 /// scale。不做任何 host 同步，可被 CUDA graph 捕获。
 std::vector<at::Tensor> fp8_quant_per_token_cuda(const at::Tensor &x) {
-    return per_token_quant_cuda_impl<nano_activation_quant::Fp8Policy>(
-        x, at::kFloat8_e4m3fn, "operators.quant.cuda fp8 only supports fp16/bf16, got ");
+    using nano_activation_quant::Fp8Policy;
+    const at::cuda::CUDAGuard guard(x.device());
+    TORCH_CHECK(x.is_cuda(), "x must be on CUDA");
+    TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
+                "operators.quant.cuda fp8 only supports fp16/bf16, got ", x.scalar_type());
+    TORCH_CHECK(x.dim() >= 1, "x must have at least 1 dim");
+    TORCH_CHECK(x.stride(-1) == 1, "x must have a contiguous last dimension");
+
+    const int k = static_cast<int>(x.size(-1));
+    const auto x_2d = x.reshape({-1, static_cast<int64_t>(k)});
+    const int64_t m = x_2d.size(0);
+    auto q = at::empty({m, static_cast<int64_t>(k)}, x.options().dtype(at::kFloat8_e4m3fn));
+    auto scale = at::empty({m}, x.options().dtype(at::kFloat));
+
+    if (m > 0) {
+        const auto stream = at::cuda::getCurrentCUDAStream();
+        AT_DISPATCH_SWITCH(x.scalar_type(), "per_token_quant_cuda_impl", AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+                               const scalar_t *x_ptr = x_2d.data_ptr<scalar_t>();
+                               auto *q_ptr = reinterpret_cast<Fp8Policy::payload_t *>(q.data_ptr());
+                               const int64_t stride_x = x_2d.stride(0);
+                               const int64_t stride_q = q.stride(0);
+                               // 行首是 base + row * stride，vector path 因而同时要求 base 与 stride 对齐。
+                               const bool vectorized = (k % kVec == 0) && (stride_x % kVec == 0) &&
+                                                       (stride_q % kVec == 0) && is_aligned(x_ptr, 16) &&
+                                                       is_aligned(q_ptr, 8);
+                               const int threads = pick_threads(vectorized ? k / kVec : k);
+                               auto kernel = vectorized ? per_token_quant_kernel<scalar_t, true, Fp8Policy>
+                                                        : per_token_quant_kernel<scalar_t, false, Fp8Policy>;
+                               kernel<<<static_cast<int>(m), threads, 0, stream>>>(
+                                   x_ptr, q_ptr, scale.data_ptr<float>(), k, stride_x, stride_q);
+                           }));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    std::vector<int64_t> scale_shape(x.sizes().begin(), x.sizes().end() - 1);
+    return {q.reshape(x.sizes()), scale.reshape(scale_shape)};
 }
 
 }  // namespace nano_quant

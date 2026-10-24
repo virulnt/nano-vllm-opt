@@ -806,7 +806,7 @@ class GDNCheckpointManager:
 
         带 draft 的验证行步末含未验证 token，边界改由 ``reserve_speculative`` 在接受后选定。
         """
-        if seq.eviction_dirty or seq.draft_tokens:
+        if seq.draft_tokens:
             return 0
 
         boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
@@ -822,7 +822,7 @@ class GDNCheckpointManager:
         验证步可能一次跨过多个 token；候选仍只来自固定间隔、KV frontier 与 prompt 尾部，
         但状态源是验证产生的中间槽，不要求候选恰好等于本步末端。
         """
-        if seq.eviction_dirty or accepted_tokens <= 0:
+        if accepted_tokens <= 0:
             return 0
         start = seq.num_cached_tokens
         end = start + accepted_tokens
@@ -977,11 +977,6 @@ class GDNCheckpointManager:
         seq.gdn.exports = []
         if not points:
             return
-        if seq.eviction_dirty:
-            # 与步末保存相同：链式身份整体失效，丢弃这批 best-effort 写入。
-            for point in points:
-                self._abort_export(point)
-            return
         mismatched = [
             (point.tokens, point.hash_hint, content_hash)
             for point in points
@@ -1021,7 +1016,7 @@ class GDNCheckpointManager:
 
         # 每个调度到的请求本步都经过 reserve / reserve_step / reserve_speculative，save_tokens 为 -1
         # 就是本步没有检查点边界，不再重算 ``boundary``。
-        boundary = 0 if seq.eviction_dirty or seq.gdn.save_tokens == -1 else seq.gdn.save_tokens
+        boundary = 0 if seq.gdn.save_tokens == -1 else seq.gdn.save_tokens
         content_hash = block_hash_at(seq, boundary) if boundary else -1
         slot = seq.gdn.save_slot
         hash_hint = seq.gdn.save_hash_hint
@@ -1031,8 +1026,6 @@ class GDNCheckpointManager:
             seq.gdn.save_slot = -1
             seq.gdn.save_hash_hint = -1
             if boundary == 0:
-                # 运行中发生 KV eviction 会使链式身份整体失效；沿用旧生命周期，丢弃
-                # 这次 best-effort checkpoint，而不是把正常请求离场变成异常。
                 self.gpu.abort(slot)
             elif content_hash != hash_hint:
                 self.gpu.abort(slot)

@@ -7,7 +7,7 @@ import torch
 
 
 def close_engine(engine):
-    """显式释放 LLMEngine；幂等，可在测试中途提前调用。
+    """显式释放 LLM；幂等，可在测试中途提前调用。
 
     atexit 持有 engine.exit 的 bound method 引用，光 del 不释放权重；
     同进程串行建多个引擎必须显式退出，否则 KV cache 按剩余显存分配会失败。

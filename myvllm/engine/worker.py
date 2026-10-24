@@ -7,7 +7,6 @@ from pathlib import Path
 
 import torch
 
-from myvllm.engine import runtime_memory
 from myvllm.engine.hybrid.transfer import HybridPrefixTransferManager
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.engine.runtime_backends import (
@@ -17,6 +16,7 @@ from myvllm.engine.runtime_backends import (
     build_and_load_mtp,
     install_process_backends,
 )
+from myvllm.engine.runtime_memory import allocate_runtime_resources
 from myvllm.engine.sequence import Sequence
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 
@@ -24,7 +24,7 @@ from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_mani
 class GPUWorker:
     """拥有单卡设备、模型与运行时资源；不管理 scheduler 的主机状态。
 
-    引擎直接调用公开方法，无跨进程 RPC；前缀传输 hook 由 ``prefix_transfer`` 实现。
+    引擎直接调用 runner，无跨进程 RPC；前缀传输 hook 由 ``prefix_transfer`` 实现。
     """
 
     def __init__(self, config) -> None:
@@ -41,14 +41,16 @@ class GPUWorker:
 
             torch.set_default_dtype(config.hf_config.dtype)
             torch.set_default_device("cuda")
-            self.model, _ = build_and_load_model(config)
+            self.model = build_and_load_model(config)
             # MTP 共用目标 embedding；独立的 draft 输出头由 runner 准备。MTP 的一层 KV 随主模型一起绑定。
             self.mtp = build_and_load_mtp(config)
             self.runner = ModelRunner(config, self.model, self.mtp)
             self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, config.enforce_eager)
             bind_qwen35_cute_producers(self.model, self.mtp, config)
             self.runner.warmup_model()
-            self.resources = self._allocate_runtime_resources()
+            self.resources = allocate_runtime_resources(
+                config, self.model, self.device, extra_kv_modules=(self.mtp,) if self.mtp else ()
+            )
             self.runner.bind_state_resources(self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints)
             self.prefix_transfer = (
                 HybridPrefixTransferManager(self.resources.hybrid_prefix_offload, self.resources.hybrid_state_pool)
@@ -90,18 +92,6 @@ class GPUWorker:
         if swap is not None and swap.active_count != 0:
             raise RuntimeError(f"hybrid swap 仍有 {swap.active_count} 份 checkpoint 记录，不能 capture CUDA graph")
 
-    def _allocate_runtime_resources(self):
-        """按历史的两次 CUDA 采样顺序分配 GDN、KV 与 swap 资源。"""
-        before_gdn = runtime_memory.sample_memory_profile()
-        # 从模块解析 planner，使 benchmark probe 能拦截两次预算计算。
-        gdn_plan = runtime_memory.plan_runtime_memory(self.config, before_gdn)
-        state_resources = runtime_memory.allocate_hybrid_state_resources(gdn_plan, self.config, self.model, self.device)
-        after_gdn = runtime_memory.sample_memory_profile()
-        plan = runtime_memory.plan_runtime_memory(self.config, before_gdn, after_gdn)
-        return runtime_memory.allocate_runtime_resources(
-            plan, self.config, self.model, self.device, state_resources, extra_kv_modules=(self.mtp,) if self.mtp else ()
-        )
-
     def _log_w8a8_runtime(self) -> None:
         """记录已加载 artifact 与实际接线的 producer fusion 能力。"""
         metadata = self.config.quant_artifact_metadata
@@ -128,59 +118,6 @@ class GPUWorker:
             ),
             flush=True,
         )
-
-    def execute(self, seqs, is_prefill):
-        return self.runner.run(seqs, is_prefill)
-
-    def execute_speculative(self, seqs):
-        return self.runner.run_speculative(seqs)
-
-    def save_speculative_checkpoints(self, seqs) -> None:
-        """在 CUDA graph replay 之外保存本步接受区间内预留的 GDN checkpoint。"""
-        self.runner.save_speculative_checkpoints(seqs)
-    def release_sequence_states(self, seq_ids) -> None:
-        self.runner.release_sequence_states(seq_ids)
-
-    def prefill_logits(self, seq):
-        return self.runner.prefill_logits(seq)
-
-    def prefill_logits_chunked(self, seq, chunk_size: int):
-        return self.runner.prefill_logits_chunked(seq, chunk_size)
-
-    def _require_swap_manager(self):
-        manager = self.resources.hybrid_swap_manager
-        if manager is None:
-            raise RuntimeError("hybrid swap manager 未初始化")
-        return manager
-
-    def start_hybrid_swap_out(self, seq_id: int, generation: int, block_ids: list[int]) -> dict[str, int]:
-        manager = self._require_swap_manager()
-        manager.start_swap_out(seq_id, generation, block_ids)
-        return manager.checkpoint_bytes(seq_id, generation)
-
-    def poll_hybrid_swap_out(self, seq_id: int, generation: int) -> bool:
-        return self._require_swap_manager().poll_swap_out(seq_id, generation)
-
-    def release_hybrid_swap_source(self, seq_id: int, generation: int) -> None:
-        self._require_swap_manager().release_source(seq_id, generation)
-
-    def start_hybrid_restore(self, seq_id: int, generation: int, block_ids: list[int], h2d_blocks: list[bool]) -> int:
-        record = self._require_swap_manager().start_restore(seq_id, generation, block_ids, h2d_blocks)
-        return record.restore_h2d_bytes
-
-    def poll_hybrid_restore(self, seq_id: int, generation: int) -> bool:
-        return self._require_swap_manager().poll_restore(seq_id, generation)
-
-    def finish_hybrid_restore(self, seq_id: int, generation: int) -> None:
-        manager = self._require_swap_manager()
-        manager.wait_for_restore(seq_id, generation)
-        manager.complete_restore(seq_id, generation)
-
-    def discard_hybrid_checkpoint(self, seq_id: int, generation: int) -> None:
-        self._require_swap_manager().discard_after_completion(seq_id, generation)
-
-    def discard_failed_hybrid_checkpoint(self, seq_id: int, generation: int) -> None:
-        self._require_swap_manager().discard_failed_after_completion(seq_id, generation)
 
     def exit(self) -> None:
         """结束 DMA 并释放 CUDA graph 持有的 stable inputs。"""

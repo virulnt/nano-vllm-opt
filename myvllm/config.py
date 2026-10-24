@@ -57,14 +57,6 @@ class Config:
     gdn_prefill_core_backend: str = "flashinfer"
     gdn_prefill_gate_backend: str = "auto"
 
-    # Active KV eviction 默认关闭
-    kv_eviction_min_retained_tokens: int | None = None
-    kv_eviction_high_watermark: float = 0.95
-    kv_eviction_low_watermark: float = 0.90
-    kv_eviction_preemption_window: int = 32
-    kv_eviction_preemption_threshold: int = 2
-    kv_eviction_recent_window: int = 32
-
     # Prefix Cache。默认 LRU；ARC 保留为显式可选策略。
     prefix_cache_eviction_policy: str = "lru"
     enable_prefix_cache: bool = True
@@ -104,9 +96,8 @@ class Config:
     quantization: str | None = None
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(init=False, default=None, repr=False)
     w8a8_producer_fusion: bool = True
+    # 分别固定为 'cuda' / 'cute'，字段保留供显式配置和 benchmark 记录。
     w8a8_fp8_producer_backend: str | None = None
-    # 'cute'（CuTe DSL，默认；按模型投影形状在 graph capture 前预编译）或 'cuda'（原生 CUDA）。
-    # 旧取值 'cutlass'（CUTLASS 2.x extension）已删除，preflight 显式拒绝。None 由 operator_backend 解析。
     w8a8_fp8_gemm_backend: str | None = None
 
     # 投机解码。当前只支持 Qwen3.5 自带的 MTP 层做 draft：``mtp_model`` 指向

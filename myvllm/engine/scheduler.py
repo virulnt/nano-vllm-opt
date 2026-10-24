@@ -16,16 +16,34 @@ from myvllm.engine.hybrid.prefix import (
 from myvllm.engine.hybrid.state import host_checkpoint_capacity
 from myvllm.engine.hybrid.swap import HybridSwapCapacityError, HybridTransferQuarantined
 from myvllm.engine.kv.block_manager import BlockManager
-from myvllm.engine.kv.eviction import EvictionStats, PagedEvictionRunner
 from myvllm.engine.sequence import Sequence, SequenceStatus
 
 
-@dataclass(frozen=True)
-class PreemptionEvent:
-    """一次会使目标 KV 失效、后续需要重新 prefill 的请求级抢占。"""
+@dataclass
+class SchedulerStats:
+    """KV pressure / preemption / swap 累计统计。"""
 
-    step: int
-    recompute_tokens: int
+    preemptions: int = 0
+    recomputed_prefill_tokens: int = 0
+    max_kv_utilization: float = 0.0
+    swap_preemptions: int = 0
+    swap_out_bytes: int = 0
+    swap_in_bytes: int = 0
+    swap_overflow_recompute: int = 0
+    swap_overflow_lease: int = 0
+    swap_overflow_pages: int = 0
+    swap_release_waits: int = 0
+    # 抢占水位：低水位提前发起的换出、因高水位推迟的准入/换回、同一请求被再次抢占的次数。
+    # headroom_deferrals 按调度步计：同一请求被连续推迟 N 步记 N 次，反映被挡的步数而非请求数。
+    proactive_swap_preemptions: int = 0
+    headroom_deferrals: int = 0
+    repeat_preemptions: int = 0
+    # repeat_preemptions 的子集：自上次抢占以来未产出新 token 就再次被抢占（恢复被白做）。
+    repeat_preemptions_no_progress: int = 0
+    swapped_requests_peak: int = 0
+    swap_restore_reused_blocks: int = 0
+    swap_restore_h2d_blocks: int = 0
+    swap_failures: int = 0
 
 
 class HybridSwapHooks(Protocol):
@@ -166,56 +184,16 @@ class Scheduler:
         self._swap_aborted: set[tuple[int, int]] = set()
         self._hybrid_swap_hooks: HybridSwapHooks | None = None
         self._hybrid_swap_fatal_error: HybridTransferQuarantined | None = None
-        self.eviction_enabled = config.kv_eviction_min_retained_tokens is not None
-        self.eviction: PagedEvictionRunner | None = None
-        self.stats = EvictionStats()
-        self.kv_pressure_critical = False
-        self.step_id = 0
-        self.recent_preemptions: deque[PreemptionEvent] = deque()
-        self.kv_eviction_high_watermark = config.kv_eviction_high_watermark
-        self.kv_eviction_low_watermark = config.kv_eviction_low_watermark
-        self.kv_eviction_preemption_window = config.kv_eviction_preemption_window
-        self.kv_eviction_preemption_threshold = config.kv_eviction_preemption_threshold
-        self._last_critical_step = -1
+        self.stats = SchedulerStats()
         # 本步进入 FINISHED / 被 abort / 被 preempt 的 seq_id；worker 侧 GDN active slot
-        # 只能由这里显式驱动回收，见 ``LLMEngine.step``。
+        # 只能由这里显式驱动回收，见 ``LLM.step``。
         self.dead_seq_ids: list[int] = []
         # MTP 投机：decode 行本步验证 1 + k 个位置，k 取上一步 MTP 给出的 draft 数。
         self.speculative = config.speculative_method == "mtp"
         self.num_speculative_tokens = config.num_speculative_tokens
 
-    def set_eviction_runner(self, runner: PagedEvictionRunner) -> None:
-        """绑定 active reclaim 执行器；CRITICAL 判定仍完全由 scheduler 持有。"""
-        if not self.eviction_enabled:
-            raise ValueError("未配置 kv_eviction_min_retained_tokens，不能绑定 active KV eviction")
-        if runner.block_manager is not self.block_manager:
-            raise ValueError("active KV eviction 必须与 scheduler 共享同一个 BlockManager")
-        if runner.stats is not self.stats:
-            raise ValueError("active KV eviction 必须与 scheduler 共享同一个 EvictionStats")
-        self.eviction = runner
-
-    def _update_pressure_state(self) -> None:
-        """按真实 KV pool utilization 与近期 preemption 更新二态滞回机。"""
-        utilization = self.block_manager.kv_utilization
-        self.stats.max_kv_utilization = max(self.stats.max_kv_utilization, utilization)
-        oldest_step = self.step_id - self.kv_eviction_preemption_window
-        while self.recent_preemptions and self.recent_preemptions[0].step < oldest_step:
-            self.recent_preemptions.popleft()
-
-        if self.kv_pressure_critical:
-            if utilization <= self.kv_eviction_low_watermark:
-                self.kv_pressure_critical = False
-        elif (
-            self.eviction is not None
-            and utilization >= self.kv_eviction_high_watermark
-            and len(self.recent_preemptions) >= self.kv_eviction_preemption_threshold
-        ):
-            self.kv_pressure_critical = True
-            self.stats.critical_entries += 1
-
-        if self.kv_pressure_critical and self._last_critical_step != self.step_id:
-            self.stats.critical_steps += 1
-            self._last_critical_step = self.step_id
+    def _record_kv_utilization(self) -> None:
+        self.stats.max_kv_utilization = max(self.stats.max_kv_utilization, self.block_manager.kv_utilization)
 
     @property
     def _holds_resources_outside_run_queues(self) -> bool:
@@ -242,7 +220,7 @@ class Scheduler:
         return None if self.gdn is None else self.gdn.host
 
     def set_hybrid_swap_hooks(self, hooks: HybridSwapHooks) -> None:
-        """绑定通往 GPUWorker 的 swap 接口；调度器不直接持有 CUDA 张量或 stream。"""
+        """绑定 swap 传输接口；调度器不直接持有 CUDA 张量或 stream。"""
         if self.preemption_recovery != "hybrid_swap":
             raise ValueError("recompute 配置不能绑定 hybrid swap hooks")
         self._hybrid_swap_hooks = hooks
@@ -291,7 +269,6 @@ class Scheduler:
         ``preemption_watermark`` 时，hybrid_swap 按下一步的确定需求提前一步换出，
         准入与换回为活动请求保留增长余量（见 ``_proactive_swap_out``、``_headroom``）。
         """
-        self.step_id += 1
         if self._hybrid_swap_fatal_error is not None:
             raise RuntimeError("hybrid swap CUDA stream 已隔离，engine 不能继续调度") from self._hybrid_swap_fatal_error
         if self._hybrid_prefix_fatal_error is not None:
@@ -304,7 +281,7 @@ class Scheduler:
         # 每步重新评估：让位只持续到下一次调度真正接纳或放弃那个恢复为止。
         self._restore_deferred = False
         self._start_one_hybrid_restore()
-        self._update_pressure_state()
+        self._record_kv_utilization()
         self._proactive_swap_out()
         scheduled_seqs = []
         num_batched_tokens = 0
@@ -321,17 +298,8 @@ class Scheduler:
         ):
             seq = self.running.popleft()
             while not self.block_manager.can_append(seq):
-                self._update_pressure_state()
-                if self.kv_pressure_critical and self.eviction is not None:
-                    # ``kept`` 已从 running 暂时弹出，但仍是 active request；全局
-                    # reclaim 必须把它们也纳入候选，不能让队列遍历位置改变 victim 集合。
-                    freed = self.eviction.reclaim_one_page([*kept, *self.running, seq])
-                    if freed > 0:
-                        self.stats.preemptions_avoided += 1
-                        self._update_pressure_state()
-                        continue
-                # 在途 D2H 足以覆盖需求时等下一步回收，避免重复抢占。
-                # 不计当前空闲块：同批其他请求仍可能消耗它们。
+                self._record_kv_utilization()
+                # 在途换出足以满足需求时不重复抢占；空闲块仍可能被同批其他请求消耗。
                 demand = self.block_manager.append_demand(seq)
                 if demand <= self._swap_out_release_estimate() - reserved_swap_release:
                     reserved_swap_release += demand
@@ -445,7 +413,7 @@ class Scheduler:
             for victim in self.gdn.reserve_step(scheduled_seqs, self.block_manager.preview_block_hash_at):
                 self._demote_gpu_victim(victim)
 
-        self._update_pressure_state()
+        self._record_kv_utilization()
         if not scheduled_seqs and (
             # 没有任何**可调度**工作时，空步永远是正确结果。本步开头的 poll 恰好完成
             # 最后一笔 in-flight 传输就会走到这里：引擎的循环条件是 is_finished()，而它在
@@ -874,10 +842,8 @@ class Scheduler:
 
     def preempt_recompute(self, seq: Sequence) -> None:
         """释放 KV/GDN state 并把请求放回 waiting 队首重新 prefill。"""
-        recompute_tokens = seq.num_cached_tokens
-        self.recent_preemptions.append(PreemptionEvent(self.step_id, recompute_tokens))
         self.stats.preemptions += 1
-        self.stats.recomputed_prefill_tokens += recompute_tokens
+        self.stats.recomputed_prefill_tokens += seq.num_cached_tokens
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         seq.swap_num_blocks = 0
@@ -901,7 +867,7 @@ class Scheduler:
         预测，不能为它付 overflow 的重算或让 ``reject`` 抛错，缺口交给下一步的反应式路径。
         """
         if self._hybrid_swap_hooks is None:
-            raise RuntimeError("hybrid_swap 已启用但没有 ModelRunner transfer hooks")
+            raise RuntimeError("hybrid_swap 已启用但没有绑定 swap transfer hooks")
         if seq.draft_tokens:
             raise RuntimeError("hybrid_swap 不支持带未验证 draft 的 sequence：draft 只在调度与提交之间存在")
         if not seq.block_table:

@@ -7,17 +7,16 @@
 import torch
 
 FLOAT_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
-CHECKPOINT_DTYPES = ("fp32", "bf16", "fp8")
-ACTIVE_STATE_DTYPES = CHECKPOINT_DTYPES
 # 带「负载 + 每（层，头，v）列缩放因子」字段表的格式。
-QUANTIZED_CHECKPOINT_DTYPES = ("fp8",)
+_PAYLOAD_DTYPES = {"fp8": torch.float8_e4m3fn}
+QUANTIZED_CHECKPOINT_DTYPES = tuple(_PAYLOAD_DTYPES)
+CHECKPOINT_DTYPES = (*FLOAT_STATE_DTYPES, *QUANTIZED_CHECKPOINT_DTYPES)
+ACTIVE_STATE_DTYPES = CHECKPOINT_DTYPES
 
 # E4M3FN 最大有限值；FP8 没有 Inf 编码，量化前钳位到 ±448（同 FP8 KV）。
 GDN_CKPT_FP8_QMAX = 448.0
 # 每（层，头，v）列的缩放因子下限：数值与 KV 的 KV_SCALE_MIN 相同，单独立常量以便两者分别调整。
 GDN_CKPT_SCALE_MIN = 1e-6
-
-_PAYLOAD_DTYPES = {"fp8": torch.float8_e4m3fn}
 
 
 def checkpoint_payload_dtype(dtype: str) -> torch.dtype:
@@ -30,16 +29,6 @@ def checkpoint_payload_dtype(dtype: str) -> torch.dtype:
         raise ValueError(f"GDN 量化状态格式必须是 {QUANTIZED_CHECKPOINT_DTYPES} 之一，实际 {dtype!r}")
     return _PAYLOAD_DTYPES[dtype]
 
-
-def state_qmax(payload_dtype: torch.dtype) -> float:
-    """量化负载的上界：float8_e4m3fn 为 448。
-
-    Raises:
-        TypeError: 负载不是 float8_e4m3fn。
-    """
-    if payload_dtype == torch.float8_e4m3fn:
-        return GDN_CKPT_FP8_QMAX
-    raise TypeError(f"GDN 量化状态负载必须是 float8_e4m3fn，实际 {payload_dtype}")
 
 
 def checkpoint_fields(

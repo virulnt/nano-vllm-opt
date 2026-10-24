@@ -2,19 +2,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from myvllm.layers.quant import fp8_quant_per_token
-from myvllm.quant.backend import resolve_linear_backend
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
-
-_ACTIVATION_QUANT_BY_PLAN = {
-    ExecutionPlan.W8A8_FP8: fp8_quant_per_token,
-}
+from operators.gemm.fp8.cute import fp8_gemm
+from operators.quant.cuda import fp8_quant_per_token
 
 _QUANT_MODE: str | None = None
 _QUANTIZED_MODULE_NAMES: frozenset[str] = frozenset()
 _W8A8_PRODUCER_FUSION = True
-_W8A8_FP8_PRODUCER_BACKEND = "cuda"
-_W8A8_FP8_GEMM_BACKEND = "cute"
 
 _EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
     "w8a8_fp8": ExecutionPlan.W8A8_FP8,
@@ -57,28 +51,8 @@ def set_w8a8_producer_fusion(enabled: bool) -> None:
     _W8A8_PRODUCER_FUSION = enabled
 
 
-def set_w8a8_fp8_producer_backend(backend: str) -> None:
-    global _W8A8_FP8_PRODUCER_BACKEND
-    if backend != "cuda":
-        raise ValueError("W8A8 FP8 producer backend 必须是 'cuda'")
-    _W8A8_FP8_PRODUCER_BACKEND = backend
-
-
-def get_w8a8_fp8_producer_backend() -> str:
-    return _W8A8_FP8_PRODUCER_BACKEND
-
-
-def set_w8a8_fp8_gemm_backend(backend: str) -> None:
-    global _W8A8_FP8_GEMM_BACKEND
-    if backend not in ("cute", "cuda"):
-        raise ValueError("W8A8 FP8 GEMM backend 必须是 'cute' 或 'cuda'")
-    _W8A8_FP8_GEMM_BACKEND = backend
-
-
-class LinearBase(nn.Module):
-    """FP / W8A8 Linear 的公共存储与执行入口。"""
-
-    quantizable = False
+class Linear(nn.Module):
+    """单卡完整线性投影，按 checkpoint 元数据使用原精度或 W8A8 FP8。"""
 
     def __init__(
         self,
@@ -91,17 +65,11 @@ class LinearBase(nn.Module):
         super().__init__()
         self.output_dtype = torch.get_default_dtype()
 
-        self.quant_mode = _QUANT_MODE if self.quantizable and quantize else None
-        self.execution_plan = _EXECUTION_PLAN_BY_QUANT_MODE.get(self.quant_mode)
+        self.execution_plan = get_execution_plan() if quantize else None
         self.quantized = self.execution_plan is not None
         self.producer_fused = self.quantized and _W8A8_PRODUCER_FUSION
 
         if self.quantized:
-            self._gemm = resolve_linear_backend(
-                self.execution_plan,
-                fp8_gemm_backend=_W8A8_FP8_GEMM_BACKEND,
-            )
-
             weight_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
             self.weight = nn.Parameter(
                 torch.empty(
@@ -125,9 +93,6 @@ class LinearBase(nn.Module):
             self.bias.weight_loader = self.weight_loader
         else:
             self.register_parameter("bias", None)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
 
     def _copy_loaded_weight(
         self,
@@ -192,7 +157,7 @@ class LinearBase(nn.Module):
                 device=x_q.device,
             )
         else:
-            y = self._gemm(
+            y = fp8_gemm(
                 x_q,
                 self.weight,
                 x_scale,
@@ -216,12 +181,6 @@ class LinearBase(nn.Module):
             out_dtype=self.output_dtype,
         )
 
-
-class ColumnParallelLinear(LinearBase):
-    """完整输出维线性投影。"""
-
-    quantizable = True
-
     def weight_loader(
         self,
         param: nn.Parameter,
@@ -237,20 +196,12 @@ class ColumnParallelLinear(LinearBase):
         x: torch.Tensor,
     ) -> torch.Tensor:
         if self.quantized:
-            x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
-            return self._forward_w8a8(
-                x_q,
-                x_scale,
-                out_dtype=x.dtype,
-            )
-        return F.linear(
-            x,
-            self.weight,
-            self.bias,
-        )
+            x_q, x_scale = fp8_quant_per_token(x)
+            return self._forward_w8a8(x_q, x_scale, out_dtype=x.dtype)
+        return F.linear(x, self.weight, self.bias)
 
 
-class MergedColumnParallelLinear(ColumnParallelLinear):
+class MergedColumnParallelLinear(Linear):
     """将多个 column projection 打包为连续权重。"""
 
     def __init__(
@@ -340,105 +291,4 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             loaded_weight,
             shard_offset,
             shard_size,
-        )
-
-
-class QKVParallelLinear(ColumnParallelLinear):
-    """打包 Q/K/V 的线性投影。"""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        head_size: int,
-        total_num_heads: int,
-        total_num_kv_heads: int | None = None,
-        bias: bool = False,
-        *,
-        quantize: bool = True,
-    ):
-        total_num_kv_heads = total_num_kv_heads or total_num_heads
-
-        self.head_size = head_size
-        self.num_heads = total_num_heads
-        self.num_kv_heads = total_num_kv_heads
-
-        output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
-
-        super().__init__(
-            hidden_size,
-            output_size,
-            bias,
-            quantize=quantize,
-        )
-
-    def weight_loader(
-        self,
-        param: nn.Parameter,
-        loaded_weight: torch.Tensor,
-        loaded_shard_id: str,
-    ):
-        assert loaded_shard_id in (
-            "q",
-            "k",
-            "v",
-        )
-
-        if loaded_shard_id == "q":
-            shard_size = self.num_heads * self.head_size
-            shard_offset = 0
-        elif loaded_shard_id == "k":
-            shard_size = self.num_kv_heads * self.head_size
-            shard_offset = self.num_heads * self.head_size
-        else:
-            shard_size = self.num_kv_heads * self.head_size
-            shard_offset = self.num_heads * self.head_size + self.num_kv_heads * self.head_size
-
-        if self.quantized and param is self.weight_scale:
-            param.narrow(
-                0,
-                shard_offset,
-                shard_size,
-            ).copy_(loaded_weight)
-            return
-
-        self._copy_loaded_weight(
-            param,
-            loaded_weight,
-            shard_offset,
-            shard_size,
-        )
-
-
-class RowParallelLinear(LinearBase):
-    """完整输入维线性投影。"""
-
-    quantizable = True
-
-    def weight_loader(
-        self,
-        param: nn.Parameter,
-        loaded_weight: torch.Tensor,
-    ):
-        if self.quantized and param is self.weight_scale:
-            param.copy_(loaded_weight)
-            return
-
-        self._copy_loaded_weight(param, loaded_weight)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        if self.quantized:
-            x_q, x_scale = _ACTIVATION_QUANT_BY_PLAN[self.execution_plan](x)
-            return self._forward_w8a8(
-                x_q,
-                x_scale,
-                out_dtype=x.dtype,
-            )
-
-        return F.linear(
-            x,
-            self.weight,
-            self.bias,
         )

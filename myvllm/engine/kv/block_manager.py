@@ -95,7 +95,7 @@ class BlockManager:
     def _predicted_hash(self, seq: Sequence, index: int, prefix: int) -> int:
         """预测待写块的内容哈希；不可注册时返回 -1。"""
         is_open_tail = index == seq.num_blocks - 1 and seq.last_block_num_tokens < self.block_size
-        if seq.eviction_dirty or is_open_tail:
+        if is_open_tail:
             return -1
         return self.compute_hash(seq.block(index), prefix)
 
@@ -214,7 +214,6 @@ class BlockManager:
 
         seq.block_table.clear()
         seq.num_cached_tokens = 0
-        seq.num_evicted_tokens = 0
 
     def release_for_swap(self, seq: Sequence) -> list[tuple[int, bool]]:
         """释放 swap source 的 KV 引用，并返回可回滚记录。"""
@@ -268,7 +267,7 @@ class BlockManager:
         """返回 swap checkpoint 中可注册块的链式哈希。
 
         结果按 generation 缓存在 ``seq.swap_chain_hashes``：换出期间 token_ids、
-        num_cached_tokens 与 eviction_dirty 都不再变化（swapped 请求不参与调度与驱逐），
+        num_cached_tokens 不再变化（swapped 请求不参与调度），
         prefix cache 开关是静态配置。缓存的只是身份，GPU 是否仍驻留由调用方每次重查。
         """
         if seq.swap_chain_hashes is None:
@@ -277,7 +276,7 @@ class BlockManager:
 
     def _compute_swap_chain_hashes(self, seq: Sequence) -> list[int]:
         hashes = [-1] * seq.swap_num_blocks
-        if not self.enable_prefix_cache or seq.eviction_dirty:
+        if not self.enable_prefix_cache:
             return hashes
 
         h = -1
@@ -379,25 +378,6 @@ class BlockManager:
         self.hash_to_block_id[content_hash] = block.block_id
         self.free_block_ids.on_register(block.block_id, content_hash)
 
-    def evict(self, seq: Sequence, table_indices: list[int]) -> int:
-        """按块表下标驱逐，返回引用归零的真实回收块数。"""
-        num_freed = 0
-
-        for i in sorted(table_indices, reverse=True):
-            block_id = seq.block_table.pop(i)
-            block = self.blocks[block_id]
-            block.ref_count -= 1
-            if block.ref_count == 0:
-                self._deallocate_block(block_id)
-                num_freed += 1
-
-        if table_indices:
-            # 中间块驱逐后链式前缀身份失效。
-            seq.eviction_dirty = True
-            seq.num_evicted_tokens += self.block_size * len(table_indices)
-
-        return num_freed
-
     def _blocks_for(self, num_tokens: int) -> int:
         return (num_tokens + self.block_size - 1) // self.block_size
 
@@ -407,14 +387,14 @@ class BlockManager:
     def demand_after(self, seq: Sequence, extra_tokens: int) -> int:
         """本步加其后 ``extra_tokens`` 个 token 需要新领的块数。
 
-        ``retained_tokens`` 已含本步要写入 KV 的 token。decode 新块总是 hashless 新分配
+        ``num_tokens`` 已含本步要写入 KV 的 token。decode 新块总是 hashless 新分配
         （见 ``may_append``），不受前缀共享影响，所以这是精确值而非估计。
         """
-        return max(0, self._blocks_for(seq.retained_tokens + extra_tokens) - len(seq.block_table))
+        return max(0, self._blocks_for(seq.num_tokens + extra_tokens) - len(seq.block_table))
 
     def growth_after(self, seq: Sequence, extra_tokens: int) -> int:
         """当前逻辑长度之外再长 ``extra_tokens`` 个 token 要多出的块数（不含已欠的尾块）。"""
-        return self._blocks_for(seq.retained_tokens + extra_tokens) - self._blocks_for(seq.retained_tokens)
+        return self._blocks_for(seq.num_tokens + extra_tokens) - self._blocks_for(seq.num_tokens)
 
     def can_append(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= self.append_demand(seq)
@@ -430,7 +410,7 @@ class BlockManager:
 
     def may_append(self, seq: Sequence):
         # decode 新块内容尚未封闭，走 hashless 分配。
-        target = self._blocks_for(seq.retained_tokens)
+        target = self._blocks_for(seq.num_tokens)
         while len(seq.block_table) < target:
             seq.block_table.append(self._allocate_block(seq))
 
@@ -482,8 +462,7 @@ class BlockManager:
         ``hash_blocks`` 的 canonical 注册结果。
         """
         if (
-            seq.eviction_dirty
-            or prefix_tokens <= 0
+            prefix_tokens <= 0
             or prefix_tokens % self.block_size
             or prefix_tokens <= seq.num_cached_tokens
             or prefix_tokens > seq.num_cached_tokens + seq.num_scheduled_tokens
@@ -512,7 +491,7 @@ class BlockManager:
         prefix_tokens: int,
     ) -> int:
         """返回已注册前缀边界的链式哈希；不可用返回 -1。"""
-        if seq.eviction_dirty or prefix_tokens <= 0 or prefix_tokens % self.block_size:
+        if prefix_tokens <= 0 or prefix_tokens % self.block_size:
             return -1
 
         index = prefix_tokens // self.block_size - 1
@@ -531,9 +510,6 @@ class BlockManager:
     def hash_blocks(self, seq: Sequence):
         """注册本轮刚写满的 blocks。"""
         if not self.enable_prefix_cache:
-            return
-        # 中间驱逐会破坏链式前缀身份，禁止继续注册。
-        if seq.eviction_dirty:
             return
 
         start = seq.num_cached_tokens // self.block_size

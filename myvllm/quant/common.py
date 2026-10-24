@@ -25,7 +25,7 @@ from myvllm.quant.artifact import (
 SCHEMES = {"w8a8_fp8": "FP8_DYNAMIC"}
 
 DEFAULT_MODEL = Path("~/huggingface/Qwen3.5-4B").expanduser()
-# 引擎能加载的架构及其不量化的模块。Qwen3.5 与现有 FP8 产物的 recipe 一致：视觉塔与 MTP 头
+# 离线量化支持的架构及其不量化的模块。Qwen3.5 与现有 FP8 产物的 recipe 一致：视觉塔与 MTP 头
 # 保持原精度（MTP 另由 `mtp_artifact` 抽取），否则 `compressed_tensors.py` 推导的量化 Linear 集合对不上。
 _IGNORE_BY_MODEL_TYPE = {
     "qwen3_5": ("lm_head", r"re:model\.visual\..*", r"re:model\.mtp\..*"),
@@ -35,7 +35,7 @@ _IGNORE_BY_MODEL_TYPE = {
 
 
 def read_model_type(model_dir: Path) -> str:
-    """读取 `config.json` 的 model_type，并确认它是引擎能加载的架构。"""
+    """读取 `config.json` 的 model_type，并确认它是离线量化支持的架构。"""
     model_type = load_json_object(Path(model_dir) / "config.json").get("model_type")
     if model_type not in _IGNORE_BY_MODEL_TYPE:
         raise ValueError(f"离线量化只支持 model_type {tuple(_IGNORE_BY_MODEL_TYPE)}，实际为 {model_type!r}")

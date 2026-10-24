@@ -163,18 +163,11 @@ def _expected_quantized_modules(
     architectures = model_config.get("architectures")
     if not isinstance(architectures, list) or len(architectures) != 1:
         raise QuantArtifactError("config.json.architectures 必须包含一个受支持架构")
-    architecture = architectures[0]
-    if architecture == "Qwen3_5ForConditionalGeneration":
-        text_config = model_config.get("text_config")
-        if not isinstance(text_config, Mapping):
-            raise QuantArtifactError("Qwen3.5 config.json.text_config 必须是 object")
-        config = text_config
-        checkpoint_prefix = "model.language_model."
-    elif architecture in {"Qwen3ForCausalLM", "LlamaForCausalLM"}:
-        config = model_config
-        checkpoint_prefix = "model."
-    else:
+    if architectures[0] != "Qwen3_5ForConditionalGeneration":
         raise QuantArtifactError(f"config.json.architectures 不支持 {architectures!r}")
+    config = model_config.get("text_config")
+    if not isinstance(config, Mapping):
+        raise QuantArtifactError("Qwen3.5 config.json.text_config 必须是 object")
 
     required = (
         "hidden_size",
@@ -197,21 +190,16 @@ def _expected_quantized_modules(
     kv_size = values["num_key_value_heads"] * head_dim
     intermediate = values["intermediate_size"]
     layer_types = config.get("layer_types")
-    if architecture == "Qwen3_5ForConditionalGeneration" and (
-        not isinstance(layer_types, list) or len(layer_types) != values["num_hidden_layers"]
-    ):
+    if not isinstance(layer_types, list) or len(layer_types) != values["num_hidden_layers"]:
         raise QuantArtifactError("Qwen3.5 text_config.layer_types 与 num_hidden_layers 不匹配")
 
     expected: dict[str, tuple[int, int]] = {}
     for layer in range(values["num_hidden_layers"]):
-        prefix = f"{checkpoint_prefix}layers.{layer}."
-        if architecture != "Qwen3_5ForConditionalGeneration" or layer_types[layer] == "full_attention":
+        prefix = f"model.language_model.layers.{layer}."
+        if layer_types[layer] == "full_attention":
             expected.update(
                 {
-                    prefix + "self_attn.q_proj": (
-                        q_size * (2 if architecture == "Qwen3_5ForConditionalGeneration" else 1),
-                        hidden,
-                    ),
+                    prefix + "self_attn.q_proj": (2 * q_size, hidden),
                     prefix + "self_attn.k_proj": (kv_size, hidden),
                     prefix + "self_attn.v_proj": (kv_size, hidden),
                     prefix + "self_attn.o_proj": (hidden, q_size),

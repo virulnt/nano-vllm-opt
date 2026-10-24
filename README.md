@@ -2,6 +2,8 @@
 
 基于 [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm) 的 Qwen3.5-9B 单卡推理优化，目标硬件 RTX 5090 32 GB。Qwen3.5 是 Attention 与 Gated DeltaNet（GDN）的混合架构，GDN 层每个请求带一份固定大小的递归状态和卷积状态，前缀缓存和抢占恢复都要把这份状态和 KV 一起处理。
 
+推理引擎仅支持 Qwen3.5 文本模型；离线量化工具支持的架构不等于引擎可加载的架构。
+
 ## 功能
 
 - FP8 W8A8 权重（compressed-tensors 格式）与 FP8 KV Cache（每 token、每 KV head 一个 scale）
@@ -79,7 +81,7 @@ uv run python main.py --model "$FP8_MODEL" -p "介绍一下 KV Cache"
 uv run python main.py --model "$BF16_MODEL" --no-fp8-kv
 ```
 
-运行 9B 时须显式传入 `--model`，不要依赖默认模型路径。
+运行 9B 时须显式传入 `--model`，不要依赖默认模型路径。Python API 入口是 `from myvllm import LLM, SamplingParams`。
 
 恢复侧的实验参数 `Config.hybrid_swap_restore_headroom_tokens` 默认为 `None`（hybrid swap 且水位开启时预留一整块增长空间）；显式 `0..kvcache_block_size` 只调整换回余量，要求 `preemption_watermark=True`，不改变新请求准入或主动换出。较短视野可能增加重复抢占，默认值未调整。
 
@@ -117,11 +119,11 @@ uv run python -m benchmark.resume render --batch data/resume-run \
 | 路径 | 内容 |
 | --- | --- |
 | `operators/recurrent/gdn/` | GDN 解码 kernel、卷积状态更新、快照量化 |
-| `operators/gemm/fp8/`、`operators/quant/` | FP8 GEMM 与激活量化 |
+| `operators/gemm/fp8/cute/`、`operators/quant/` | CuTe FP8 GEMM 与激活量化 |
 | `operators/kv/`、`myvllm/engine/kv/flashinfer.py` | FP8 KV 写入；attention 经 FlashInfer 规划与执行 |
 | `myvllm/engine/kv/` | KV 块管理、前缀缓存 |
 | `myvllm/engine/hybrid/` | GDN 状态快照、CPU 层、换出 / 换回 |
 | `myvllm/engine/scheduler.py` | 调度、抢占与提前换出 |
-| `benchmark/` | 性能实验配置与入口 |
+| `benchmark/` | 公开性能对照、复现配置与入口 |
 
 架构图见 [docs/README.md](docs/README.md)。

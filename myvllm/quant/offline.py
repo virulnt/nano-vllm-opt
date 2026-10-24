@@ -24,7 +24,7 @@ def quantize(
     seq_len: int | None = None,
     seed: int | None = None,
 ) -> None:
-    """从本地 HF 模型目录导出引擎可加载的 compressed-tensors 产物。
+    """从本地 HF 模型目录导出 compressed-tensors 产物；仅 Qwen3.5 可由本引擎加载。
 
     Args:
         source: 原精度 checkpoint 目录。

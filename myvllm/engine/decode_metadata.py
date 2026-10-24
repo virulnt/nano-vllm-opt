@@ -197,7 +197,7 @@ class DecodeMetadataBuffers:
 
         input_ids = [seq.last_token for seq in seqs]
         positions = [len(seq) - 1 for seq in seqs]
-        context_lens = [seq.retained_tokens for seq in seqs]
+        context_lens = [seq.num_tokens for seq in seqs]
         slot_mapping = [
             table[-1] * block_size + seq.last_block_num_tokens - 1 for seq, table in zip(seqs, tables, strict=True)
         ]
@@ -299,7 +299,7 @@ class _CaptureRow:
     """CUDA graph capture 用 dummy sequence。"""
 
     last_token = 0
-    retained_tokens = 0
+    num_tokens = 0
     block_table = (0,)
     last_block_num_tokens = 1
 

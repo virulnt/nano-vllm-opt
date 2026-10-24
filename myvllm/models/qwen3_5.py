@@ -12,17 +12,15 @@ from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.attention import Attention
 from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from myvllm.layers.linear import (
-    ColumnParallelLinear,
+    Linear,
     MergedColumnParallelLinear,
-    RowParallelLinear,
     get_execution_plan,
-    get_w8a8_fp8_producer_backend,
     is_module_quantized,
 )
-from myvllm.layers.quant import fp8_quant_per_token, get_fp8_quant_backend
 from myvllm.layers.rotary_embedding import get_rope
 from myvllm.quant.scheme import ExecutionPlan
 from myvllm.utils.context import get_context, use_context
+from operators.quant.cuda import fp8_quant_per_token
 
 
 @cache
@@ -39,9 +37,6 @@ class Qwen3_5RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.final_backend = "torch"
         self.execution_plan = get_execution_plan()
-        self.fp8_producer_backend = (
-            get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
-        )
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         x_f32 = x.float()
@@ -62,14 +57,11 @@ class Qwen3_5RMSNorm(nn.Module):
 
     def forward_quantized(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         """融合 1-centered RMSNorm + per-token FP8 量化，保持 `weight_offset=1.0`。"""
-        if self.execution_plan is ExecutionPlan.W8A8_FP8:
-            backend = self.fp8_producer_backend
-            if backend == "cuda":
-                from operators.quant.cuda import rmsnorm_quantized_fp8
-            else:
-                raise ValueError(f"未知 RMSNorm producer backend: {backend!r}")
-            return rmsnorm_quantized_fp8(x, self.weight, self.eps, residual, weight_offset=1.0)
-        raise RuntimeError(f"forward_quantized 只支持 W8A8_FP8，实际 {self.execution_plan!r}")
+        if self.execution_plan is not ExecutionPlan.W8A8_FP8:
+            raise RuntimeError(f"forward_quantized 只支持 W8A8_FP8，实际 {self.execution_plan!r}")
+        from operators.quant.cuda import rmsnorm_quantized_fp8
+
+        return rmsnorm_quantized_fp8(x, self.weight, self.eps, residual, weight_offset=1.0)
 
 
 class Qwen3_5RMSNormGated(nn.Module):
@@ -82,13 +74,7 @@ class Qwen3_5RMSNormGated(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(head_dim))
-        self.execution_plan = get_execution_plan()
-        self.fp8_producer_backend = (
-            get_w8a8_fp8_producer_backend() if self.execution_plan is ExecutionPlan.W8A8_FP8 else None
-        )
-        self.fp8_quantized_output = (
-            self.execution_plan is ExecutionPlan.W8A8_FP8 and self.fp8_producer_backend == "cuda"
-        )
+        self.fp8_quantized_output = get_execution_plan() is ExecutionPlan.W8A8_FP8
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         normalized = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
@@ -115,15 +101,12 @@ class Qwen3_5Attention(nn.Module):
         self.scaling = self.head_dim**-0.5
 
         # q_proj 后半部分是 output gate。
-        self.q_proj = ColumnParallelLinear(config.hidden_size, self.q_size * 2, bias=config.attention_bias)
-        self.k_proj = ColumnParallelLinear(config.hidden_size, self.kv_size, bias=config.attention_bias)
-        self.v_proj = ColumnParallelLinear(config.hidden_size, self.kv_size, bias=config.attention_bias)
-        self.o_proj = RowParallelLinear(self.q_size, config.hidden_size, bias=config.attention_bias)
+        self.q_proj = Linear(config.hidden_size, self.q_size * 2, bias=config.attention_bias)
+        self.k_proj = Linear(config.hidden_size, self.kv_size, bias=config.attention_bias)
+        self.v_proj = Linear(config.hidden_size, self.kv_size, bias=config.attention_bias)
+        self.o_proj = Linear(self.q_size, config.hidden_size, bias=config.attention_bias)
 
-        # attention gate producer fusion 只有 CUDA 实现；未启用 producer 融合时保留模型算子路径。
-        self.attention_quant_fused = self.o_proj.producer_fused and (
-            self.o_proj.execution_plan is ExecutionPlan.W8A8_FP8 and get_w8a8_fp8_producer_backend() == "cuda"
-        )
+        self.attention_quant_fused = self.o_proj.producer_fused
 
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -287,7 +270,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.dt_bias = nn.Parameter(torch.ones(self.num_value_heads))
         self.A_log = nn.Parameter(torch.empty(self.num_value_heads, dtype=torch.float32))
         self.norm = Qwen3_5RMSNormGated(self.value_head_dim, config.rms_norm_eps)
-        self.out_proj = RowParallelLinear(
+        self.out_proj = Linear(
             self.value_dim,
             config.hidden_size,
             bias=False,
@@ -526,16 +509,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return torch.cuda.get_device_capability(device)[0] >= 9
 
     def decode_quant_in_core(self) -> bool:
-        """CUDA decode core 是否在 epilogue 内完成 out_proj 的 per-token 激活量化。
-
-        条件与 `_project_gated_output` 的量化分支相同（out_proj 为 producer 融合的 W8A8），并要求对应的
-        per-token 量化 backend 是 CUDA：core 内量化与 ``operators.quant.cuda`` 逐位一致。
-        """
-        if not self.gdn_quant_fused:
-            return False
-        if self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8:
-            return get_fp8_quant_backend() == "cuda"
-        return False
+        """CUDA core 的 epilogue 与独立 CUDA producer 共用 per-token 量化口径。"""
+        return self.gdn_quant_fused
 
     def _counters_for(self, rows: int, device: torch.device) -> torch.Tensor:
         """返回至少 ``rows`` 个元素的全 0 计数器；不足时在 graph capture 之外扩容（2 的幂，至少 512）。"""
@@ -836,7 +811,7 @@ class Qwen3_5MLP(nn.Module):
             [config.intermediate_size, config.intermediate_size],
             bias=False,
         )
-        self.down_proj = RowParallelLinear(config.intermediate_size, config.hidden_size, bias=False)
+        self.down_proj = Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.act_fn = SiluAndMul()
         mlp_plans = {proj.execution_plan for proj in (self.gate_up_proj, self.down_proj)}
         self.input_quant_fused = (

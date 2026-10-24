@@ -3,32 +3,33 @@
 //   K/V (token, head) --+-> absmax -> scale --+
 //                      |                    +-> 量化 payload
 //                      +--------------------+
-//                      +-> 可选驱逐分数
 //
 // payload 与 scale 按同一个 (slot, head) 写入分页缓存。
 //
 // 对齐且可均分时用一个 warp，否则用 128 线程处理尾元素；两者 payload/scale 逐位相同，
-// 分数只保证浮点容差。FP8 的数值规则由 KVFp8Policy 决定。
-// slot=-1 不写；非有限向量写 scale=1、payload=0，分数贡献为 0。不支持的输入报错。
+// FP8 的数值规则由 KVFp8Policy 决定。
+// slot=-1 不写；非有限向量写 scale=1、payload=0。不支持的输入报错。
 
 #include "kv_quant_policy.cuh"
 #include "lane_vector.cuh"
-#include "reduce.cuh"
-#include "score_mode.cuh"
+#include "../../common/cuda/block_reduce.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_fp8.h>
 #include <torch/types.h>
 
-#include <cfloat>
 #include <cmath>
 #include <cstdint>
-#include <type_traits>
 
 namespace nano_kv_cache {
 
 namespace {
+
+using nano_reduce::block_reduce;
+using nano_reduce::kMaxWarps;
+using nano_reduce::MaxOp;
+using nano_reduce::warp_reduce;
 
 constexpr int kScalarThreads = 128;
 constexpr int kMaxPerScalarThread = 8;
@@ -41,17 +42,15 @@ static_assert(sizeof(KVFp8Policy::payload_t) == 1,
               "warp 路径的 store 对齐按 1 字节 payload 推导");
 
 // warp 路径：一个满 warp = 一个 (token,kv_head)，只用 shuffle，无 shared/barrier。
-//   寄存器载入 -> absmax/scale -> 可选分数 -> 量化写页
-// ScoreMode::None 编译期删除评分；payload/scale 与标量路径逐位相同，分数只保证容差。
-template <typename scalar_t, typename Policy, ScoreMode Mode>
+template <typename scalar_t, typename Policy>
 __global__ void store_quantized_warp_kernel(const scalar_t *__restrict__ key, const scalar_t *__restrict__ value,
                                             const int32_t *__restrict__ slot_mapping,
                                             typename Policy::payload_t *__restrict__ k_cache,
                                             typename Policy::payload_t *__restrict__ v_cache,
                                             float *__restrict__ k_scales, float *__restrict__ v_scales,
-                                            float *__restrict__ score_sum, int num_kv_heads, int head_dim,
+                                            int num_kv_heads, int head_dim,
                                             int64_t stride_kt, int64_t stride_kh, int64_t stride_vt, int64_t stride_vh,
-                                            float qmin, float qmax, float scale_min, float score_eps) {
+                                            float qmin, float qmax, float scale_min) {
     using payload_t = typename Policy::payload_t;
     const int token = blockIdx.x;
     const int kv_head = blockIdx.y;
@@ -89,38 +88,7 @@ __global__ void store_quantized_warp_kernel(const scalar_t *__restrict__ key, co
     const float key_scale = Policy::scale(key_absmax, qmax, scale_min, key_invalid);
     const float value_scale = Policy::scale(value_absmax, qmax, scale_min, value_invalid);
 
-    // 阶段 3: 可选驱逐分数。
-    if constexpr (Mode != ScoreMode::None) {
-        float score = 0.0f;
-        if (!key_invalid && !value_invalid) {
-            // 分数用按 absmax 归一后的 rms，不是原始 sumsq：见 reduce.cuh::score_ratio。
-            float key_sumsq = 0.0f;
-            float value_sumsq = 0.0f;
-#pragma unroll
-            for (int i = 0; i < kMaxPerWarpLane; ++i) {
-                if (i < count) {
-                    const float key_scaled = key_absmax > 0.0f ? static_cast<float>(key_local[i]) / key_absmax : 0.0f;
-                    const float value_scaled =
-                        value_absmax > 0.0f ? static_cast<float>(value_local[i]) / value_absmax : 0.0f;
-                    key_sumsq += key_scaled * key_scaled;
-                    value_sumsq += value_scaled * value_scaled;
-                }
-            }
-            key_sumsq = warp_reduce(key_sumsq, SumOp{});
-            value_sumsq = warp_reduce(value_sumsq, SumOp{});
-            score = score_ratio(key_absmax, value_absmax, sqrtf(key_sumsq), sqrtf(value_sumsq), score_eps);
-        }
-        if (lane == 0) {
-            const int64_t score_index = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
-            if constexpr (Mode == ScoreMode::Overwrite) {
-                score_sum[score_index] = score;
-            } else {
-                atomic_add_score(&score_sum[score_index], score);
-            }
-        }
-    }
-
-    // 阶段 4: 按 Policy 量化写页；qmin/qmax 由 wrapper 的 quant_bounds() 提供。
+    // 阶段 3: 按 Policy 量化写页；qmin/qmax 由 wrapper 的 quant_bounds() 提供。
     alignas(16) payload_t key_quantized[kMaxPerWarpLane];    // (count,) 只前 count 项有效
     alignas(16) payload_t value_quantized[kMaxPerWarpLane];  // 同 key_quantized
 #pragma unroll
@@ -143,13 +111,13 @@ __global__ void store_quantized_warp_kernel(const scalar_t *__restrict__ key, co
 
 // 标量路径：处理无法均分或未对齐的 head，128 线程轮转各维度并缓存输入。
 // 数值同 warp 路径，只把 shuffle 换成 block_reduce。
-template <typename scalar_t, typename Policy, ScoreMode Mode>
+template <typename scalar_t, typename Policy>
 __global__ void store_quantized_scalar_kernel(
     const scalar_t *__restrict__ key, const scalar_t *__restrict__ value, const int32_t *__restrict__ slot_mapping,
     typename Policy::payload_t *__restrict__ k_cache, typename Policy::payload_t *__restrict__ v_cache,
-    float *__restrict__ k_scales, float *__restrict__ v_scales, float *__restrict__ score_sum, int num_kv_heads,
+    float *__restrict__ k_scales, float *__restrict__ v_scales, int num_kv_heads,
     int head_dim, int64_t stride_kt, int64_t stride_kh, int64_t stride_vt, int64_t stride_vh, float qmin, float qmax,
-    float scale_min, float score_eps) {
+    float scale_min) {
     __shared__ float scratch[kMaxWarps];
     const int token = blockIdx.x;
     const int kv_head = blockIdx.y;
@@ -179,36 +147,7 @@ __global__ void store_quantized_scalar_kernel(
     const float key_scale = Policy::scale(key_absmax, qmax, scale_min, key_invalid);
     const float value_scale = Policy::scale(value_absmax, qmax, scale_min, value_invalid);
 
-    // 阶段 3: 可选驱逐分数；四次 block_reduce 共用 scratch，覆盖安全性见 reduce.cuh。
-    if constexpr (Mode != ScoreMode::None) {
-        float score = 0.0f;
-        if (!key_invalid && !value_invalid) {
-            float key_sumsq = 0.0f;
-            float value_sumsq = 0.0f;
-#pragma unroll
-            for (int i = 0; i < kMaxPerScalarThread; ++i) {
-                if (i < local_count) {
-                    const float key_scaled = key_absmax > 0.0f ? key_local[i] / key_absmax : 0.0f;
-                    const float value_scaled = value_absmax > 0.0f ? value_local[i] / value_absmax : 0.0f;
-                    key_sumsq += key_scaled * key_scaled;
-                    value_sumsq += value_scaled * value_scaled;
-                }
-            }
-            key_sumsq = block_reduce(key_sumsq, 0.0f, scratch, SumOp{});
-            value_sumsq = block_reduce(value_sumsq, 0.0f, scratch, SumOp{});
-            score = score_ratio(key_absmax, value_absmax, sqrtf(key_sumsq), sqrtf(value_sumsq), score_eps);
-        }
-        if (threadIdx.x == 0) {
-            const int64_t score_index = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
-            if constexpr (Mode == ScoreMode::Overwrite) {
-                score_sum[score_index] = score;
-            } else {
-                atomic_add_score(&score_sum[score_index], score);
-            }
-        }
-    }
-
-    // 阶段 4: 量化并写回。
+    // 阶段 3: 量化并写回。
     const int64_t payload_base = (static_cast<int64_t>(slot) * num_kv_heads + kv_head) * head_dim;
     const int64_t scale_offset = static_cast<int64_t>(slot) * num_kv_heads + kv_head;
     int index = 0;
@@ -223,13 +162,13 @@ __global__ void store_quantized_scalar_kernel(
     }
 }
 
-// host 入口：校验 -> 选择评分模式 -> 按对齐和维度选择 warp/标量路径。
+// host 入口：校验 -> 按对齐和维度选择 warp/标量路径。
 template <typename Policy>
 void store_quantized_cuda_impl(const char *name, const char *label, at::ScalarType payload_dtype,
                                const char *payload_name, const at::Tensor &key, const at::Tensor &value,
                                const at::Tensor &slot_mapping, at::Tensor &k_cache, at::Tensor &v_cache,
-                               at::Tensor &k_scales, at::Tensor &v_scales, const c10::optional<at::Tensor> &score_sum,
-                               double qmin, double qmax, double score_eps, double scale_min, bool is_first_layer) {
+                               at::Tensor &k_scales, at::Tensor &v_scales,
+                               double qmin, double qmax, double scale_min) {
     using payload_t = typename Policy::payload_t;
     const at::cuda::CUDAGuard guard(key.device());
 
@@ -272,17 +211,6 @@ void store_quantized_cuda_impl(const char *name, const char *label, at::ScalarTy
     TORCH_CHECK(head_dim <= kScalarThreads * kMaxPerScalarThread, name, ": head_dim=", head_dim,
                 " 超出 CUDA backend 单线程寄存器缓存上限 ", kScalarThreads * kMaxPerScalarThread);
 
-    const bool has_score = score_sum.has_value();
-    at::Tensor score_sum_tensor;
-    if (has_score) {
-        // score_eps 只在分数页存在时进入 kernel；主线写入固定传 0，不能因此拒绝。
-        TORCH_CHECK(std::isfinite(score_eps) && score_eps > 0.0, name, ": score_eps 必须是正有限数");
-        score_sum_tensor = score_sum.value();
-        TORCH_CHECK(score_sum_tensor.scalar_type() == at::kFloat, name, ": score_sum 必须为 float32");
-        TORCH_CHECK(score_sum_tensor.is_contiguous() && score_sum_tensor.sizes() == scale_shape, name,
-                    ": score_sum 必须为连续 [num_blocks, block_size, kv_heads]");
-        TORCH_CHECK(score_sum_tensor.device() == key.device(), name, ": score_sum 必须与输入位于同一 CUDA device");
-    }
     if (num_tokens == 0) {
         return;
     }
@@ -314,35 +242,14 @@ void store_quantized_cuda_impl(const char *name, const char *label, at::ScalarTy
                 head_dim % kWarpThreads == 0 && count >= 2 && (count & (count - 1)) == 0 &&
                 load_bytes >= lane_vector_required_bytes(count, static_cast<int>(sizeof(scalar_t))) &&
                 store_bytes >= lane_vector_required_bytes(count, static_cast<int>(sizeof(payload_t)));
-            auto launch = [&](auto mode_tag) {
-                constexpr ScoreMode Mode = decltype(mode_tag)::value;
-                float *score_ptr = nullptr;
-                if constexpr (Mode != ScoreMode::None) {
-                    score_ptr = score_sum_tensor.data_ptr<float>();
-                }
-                auto kernel = use_warp_vector_path ? store_quantized_warp_kernel<scalar_t, Policy, Mode>
-                                                   : store_quantized_scalar_kernel<scalar_t, Policy, Mode>;
-                const int threads = use_warp_vector_path ? kWarpThreads : kScalarThreads;
-                kernel<<<grid, threads, 0, stream>>>(
-                    key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
-                    k_payload, v_payload, k_scales.data_ptr<float>(), v_scales.data_ptr<float>(), score_ptr,
-                    num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
-                    static_cast<float>(qmin), static_cast<float>(qmax), static_cast<float>(scale_min),
-                    static_cast<float>(score_eps));
-            };
-            const auto mode =
-                has_score ? (is_first_layer ? ScoreMode::Overwrite : ScoreMode::Accumulate) : ScoreMode::None;
-            switch (mode) {
-                case ScoreMode::None:
-                    launch(std::integral_constant<ScoreMode, ScoreMode::None>{});
-                    break;
-                case ScoreMode::Overwrite:
-                    launch(std::integral_constant<ScoreMode, ScoreMode::Overwrite>{});
-                    break;
-                case ScoreMode::Accumulate:
-                    launch(std::integral_constant<ScoreMode, ScoreMode::Accumulate>{});
-                    break;
-            }
+            auto kernel = use_warp_vector_path ? store_quantized_warp_kernel<scalar_t, Policy>
+                                               : store_quantized_scalar_kernel<scalar_t, Policy>;
+            const int threads = use_warp_vector_path ? kWarpThreads : kScalarThreads;
+            kernel<<<grid, threads, 0, stream>>>(
+                key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(), slot_mapping.data_ptr<int32_t>(),
+                k_payload, v_payload, k_scales.data_ptr<float>(), v_scales.data_ptr<float>(),
+                num_kv_heads, head_dim, key.stride(0), key.stride(1), value.stride(0), value.stride(1),
+                static_cast<float>(qmin), static_cast<float>(qmax), static_cast<float>(scale_min));
         }));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -357,11 +264,11 @@ void store_quantized_cuda_impl(const char *name, const char *label, at::ScalarTy
 /// clamp(x/scale, qmin, qmax) 后经 __nv_fp8_e4m3 构造转换（见 KVFp8Policy）。
 void store_fp8_cuda(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slot_mapping, at::Tensor &k_cache,
                     at::Tensor &v_cache, at::Tensor &k_scales, at::Tensor &v_scales,
-                    const c10::optional<at::Tensor> &score_sum, double qmin, double qmax, double score_eps,
-                    double scale_min, bool is_first_layer) {
+                    double qmin, double qmax,
+                    double scale_min) {
     store_quantized_cuda_impl<KVFp8Policy>("store_fp8", "FP8", at::kFloat8_e4m3fn, "torch.float8_e4m3fn", key, value,
-                                           slot_mapping, k_cache, v_cache, k_scales, v_scales, score_sum, qmin, qmax,
-                                           score_eps, scale_min, is_first_layer);
+                                           slot_mapping, k_cache, v_cache, k_scales, v_scales, qmin, qmax,
+                                           scale_min);
 }
 
 }  // namespace nano_kv_cache

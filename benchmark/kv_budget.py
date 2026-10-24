@@ -6,9 +6,8 @@ from myvllm.engine.kv.layout import kv_block_bytes
 def probe_kv_budget():
     """挂钩 `GPUWorker` 调用的 planner，返回一个在分配瞬间被填充的 dict。
 
-    必须在构造 LLM **之前**调用。`GPUWorker` 必须在分配时从
-    `runtime_memory.plan_runtime_memory` 解析 planner；按名字直接导入会绕过此探针。
-    挂钩只读不改，分配逻辑仍走原实现。
+    必须在构造 LLM **之前**调用。探针替换
+    `runtime_memory.allocate_runtime_resources` 内部调用的 planner，分配逻辑仍走原实现。
     """
     from myvllm.engine import runtime_memory
 
@@ -43,7 +42,6 @@ def budget_cell(llm, probe: dict) -> dict:
         config.hf_config,
         config.kvcache_block_size,
         config.kvcache_dtype,
-        enable_eviction_score=config.kv_eviction_min_retained_tokens is not None,
     )
     budget = probe["budget_bytes"]
     # 环境占用 = 本进程 torch 已分配之外的一切：桌面、其他进程、本进程 CUDA context。

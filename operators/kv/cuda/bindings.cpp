@@ -12,8 +12,7 @@ void store_fp16_cuda(const at::Tensor &key, const at::Tensor &value, const at::T
 // 定义在 store_quantized.cu：融合量化 K/V 到 scale-only FP8 E4M3FN 分页 KV cache。
 void store_fp8_cuda(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slot_mapping, at::Tensor &k_cache,
                     at::Tensor &v_cache, at::Tensor &k_scales, at::Tensor &v_scales,
-                    const c10::optional<at::Tensor> &score_sum, double qmin, double qmax, double score_eps,
-                    double scale_min, bool is_first_layer);
+                    double qmin, double qmax, double scale_min);
 
 }  // namespace nano_kv_cache
 
@@ -23,6 +22,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("k_cache"), py::arg("v_cache"));
     m.def("store_fp8", &nano_kv_cache::store_fp8_cuda, py::arg("key"), py::arg("value"), py::arg("slot_mapping"),
           py::arg("k_cache"), py::arg("v_cache"), py::arg("k_scales"), py::arg("v_scales"),
-          py::arg("score_sum") = py::none(), py::arg("qmin"), py::arg("qmax"), py::arg("score_eps"),
-          py::arg("scale_min"), py::arg("is_first_layer") = true);
+          py::arg("qmin"), py::arg("qmax"), py::arg("scale_min"));
 }

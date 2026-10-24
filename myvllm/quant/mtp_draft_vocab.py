@@ -84,7 +84,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    from myvllm.llm import LLM
+    from myvllm import LLM
 
     prompts_path = Path(args.prompts)
     prompts = [json.loads(line)["prompt"] for line in prompts_path.read_text(encoding="utf-8").splitlines() if line]

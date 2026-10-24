@@ -11,42 +11,24 @@ import torch
 
 from myvllm.engine.kv.backend import build_kv_backend, set_kv_backend
 from myvllm.layers.linear import (
+    Linear,
     set_quant_mode,
     set_quantized_module_names,
-    set_w8a8_fp8_gemm_backend,
-    set_w8a8_fp8_producer_backend,
     set_w8a8_producer_fusion,
 )
-from myvllm.layers.quant import set_fp8_quant_backend
-from myvllm.models.llama import LlamaForCausalLM
-from myvllm.models.qwen3 import Qwen3ForCausalLM
 from myvllm.models.qwen3_5 import Qwen3_5Attention, Qwen3_5ForCausalLM
 from myvllm.utils.loader import load_model
-from operators.recurrent.gdn.checkpoint_contracts import (
+from operators.recurrent.gdn.state_format import (
     FLOAT_STATE_DTYPES,
     QUANTIZED_CHECKPOINT_DTYPES,
     checkpoint_payload_dtype,
 )
 
-MODEL_REGISTRY = {
-    "Qwen3ForCausalLM": Qwen3ForCausalLM,
-    "Qwen3_5ForCausalLM": Qwen3_5ForCausalLM,
-    "LlamaForCausalLM": LlamaForCausalLM,
-}
-
-
-def get_model_class(hf_config):
-    """按 checkpoint architecture 返回已注册的模型实现。"""
-    for arch in getattr(hf_config, "architectures", None) or ():
-        if arch in MODEL_REGISTRY:
-            return MODEL_REGISTRY[arch]
-    raise ValueError(f"暂不支持的模型架构 {getattr(hf_config, 'architectures', None)}，已支持：{list(MODEL_REGISTRY)}")
-
-
 def build_and_load_model(config):
     """在调用方已设置 CUDA default dtype/device 后构造并加载模型。"""
-    model = get_model_class(config.hf_config)(config.hf_config)
-    return model, load_model(model, config.model, metadata=config.quant_artifact_metadata)
+    model = Qwen3_5ForCausalLM(config.hf_config)
+    load_model(model, config.model, metadata=config.quant_artifact_metadata)
+    return model
 
 
 def build_and_load_mtp(config):
@@ -81,23 +63,14 @@ def build_and_load_mtp(config):
     return mtp
 
 
-def _preload_native_gemm_extension(quantization: str | None, fp8_backend: str | None) -> None:
-    """仅预编译本次量化方案选中的 FP8 GEMM 扩展；取值合法性已由 Config 校验。"""
-    if quantization != "w8a8_fp8":
-        return
-    if fp8_backend == "cute":
-        # 依赖缺失或架构不足时启动即报错，不回退到 CUDA backend。各 kernel 组合在模型加载后按
-        # 投影形状预编译（_warmup_cute_gemm）。
-        try:
-            import cutlass.cute  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 nvidia-cutlass-dsl==4.6.1") from exc
-        if torch.cuda.get_device_capability() < (8, 9):
-            raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 sm_89+ FP8 tensor core")
-        return
-    from operators.gemm.fp8.cuda import load_extension
-
-    load_extension()
+def _check_cute_gemm_support() -> None:
+    """在构造 FP8 模型前拒绝缺依赖或架构不兼容的运行环境。"""
+    try:
+        import cutlass.cute  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 nvidia-cutlass-dsl==4.6.1") from exc
+    if torch.cuda.get_device_capability() < (8, 9):
+        raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 sm_89+ FP8 tensor core")
 
 
 def _warmup_cute_gemm(model, config) -> None:
@@ -107,15 +80,14 @@ def _warmup_cute_gemm(model, config) -> None:
     前向里。capture 内首次编译会显式报错（见 operators.gemm.fp8.cute.kernel）。
     MTP 层保留 BF16；它的独立 FP8 输出头由 runner 预热，不参与验证 graph。
     """
-    if config.quantization != "w8a8_fp8" or config.w8a8_fp8_gemm_backend != "cute":
+    if config.quantization != "w8a8_fp8":
         return
-    from myvllm.layers.linear import LinearBase
     from operators.gemm.fp8.cute import kernel as cute_gemm
 
     shapes = {
         tuple(module.weight.shape)
         for module in model.modules()
-        if isinstance(module, LinearBase) and module.quantized
+        if isinstance(module, Linear) and module.quantized
     }
     rows_per_seq = 1 + (config.num_speculative_tokens if config.speculative_method == "mtp" else 0)
     max_m = max(config.max_num_batched_tokens, config.max_num_seqs * rows_per_seq)
@@ -127,22 +99,14 @@ def _warmup_cute_gemm(model, config) -> None:
 
 
 def install_process_backends(config) -> None:
-    """安装当前 worker 的进程级 backend，并在首次 forward 前预编译 native extension。"""
+    """安装当前 worker 的进程级 backend，并提前校验 FP8 GEMM 依赖。"""
     set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend, config.quantized_prefill_backend))
     set_quant_mode(config.quantization)
     # 量化模块集合以产物为准，不能由全局 dtype 推断；BF16 模型使用空集。
     set_quantized_module_names(config.quant_artifact_metadata.quantized_modules if config.quant_artifact_metadata else ())
-    # 量化后端字段只在对应 quantization 下非 None；None 表示该路径不存在，保持进程级默认（CUDA）。
-    # 未融合路径的激活量化与 producer 融合核共用同一个后端选择：两者是同一段
-    # per-token 量化数学，分开配置只会让“这次跑的到底是哪套 kernel”更难说清。
-    if config.w8a8_fp8_producer_backend is not None:
-        set_w8a8_fp8_producer_backend(config.w8a8_fp8_producer_backend)
-        set_fp8_quant_backend(config.w8a8_fp8_producer_backend)
-    if config.w8a8_fp8_gemm_backend is not None:
-        set_w8a8_fp8_gemm_backend(config.w8a8_fp8_gemm_backend)
     set_w8a8_producer_fusion(config.w8a8_producer_fusion)
-    # 首次前向 / graph capture 前完成扩展构建，编译失败直接在启动时报错。
-    _preload_native_gemm_extension(config.quantization, config.w8a8_fp8_gemm_backend)
+    if config.quantization == "w8a8_fp8":
+        _check_cute_gemm_support()
 
 
 def _warmup_gdn_decode_frontend(config) -> None:

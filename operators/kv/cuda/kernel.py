@@ -4,7 +4,7 @@
                    +-> 按 (token,head) 量化 -> FP8 payload + FP32 scale
 
 非有限向量编码为 scale=1、payload=0；launch 前不同步。
-带分数页的入口见 operators.kv_scoring.cuda；CUDA 或构建不可用时直接报错。
+CUDA 或构建不可用时直接报错。
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 import torch
 
 from operators.common.jit import LazyCudaExtension
-from operators.kv.contracts import KV_SCALE_MIN, KVQuantMode, quant_bounds
+from operators.kv.quant import KV_SCALE_MIN, KVQuantMode, quant_bounds
 
 __all__ = [
     "load_extension",
@@ -68,6 +68,18 @@ def store_fp16(
     load_extension().store_fp16(key, value, slot_mapping, k_cache, v_cache)
 
 
+def _validate_fp8_store_dtypes(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_scales: torch.Tensor,
+) -> None:
+    if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
+        raise TypeError("FP8 CUDA backend 只接受 torch.float8_e4m3fn payload")
+    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
+        raise TypeError("FP8 CUDA backend 要求 float32 缩放页")
+
+
 def store_fp8(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -81,14 +93,10 @@ def store_fp8(
 
     非有限向量写成 ``scale=1, payload=0``；FP8 转换前在有限 E4M3FN 区间钳位。
     """
-    if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
-        raise TypeError("FP8 CUDA backend 只接受 torch.float8_e4m3fn payload")
-    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
-        raise TypeError("FP8 CUDA backend 要求 float32 缩放页")
+    _validate_fp8_store_dtypes(k_cache, v_cache, k_scales, v_scales)
     qmin, qmax = quant_bounds(KVQuantMode.FP8_PER_TOKEN_HEAD)
-    # extension ABI 保留可选分数页参数（kernel 内融合分支），主线固定传 None；score_eps 只在有分数页时生效。
     load_extension().store_fp8(
-        key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, None, qmin, qmax, 0.0, KV_SCALE_MIN, True
+        key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, qmin, qmax, KV_SCALE_MIN
     )
 
 
