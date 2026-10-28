@@ -1,5 +1,5 @@
-"""CuTe DSL BF16 GEMM 实验算子。"""
+"""CuTe DSL BF16 Target Verify 算子。"""
 
-from .draft_head import bf16_draft_argmax
+from .target_verify_head import bf16_verify_argmax
 
-__all__ = ["bf16_draft_argmax"]
+__all__ = ["bf16_verify_argmax"]

@@ -24,6 +24,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from benchmark.config import engine_config_kwargs
 from benchmark.serving_common import (
     _CELL_ERRORS,
     _DEFAULT_SLO_TPOT_MS,
@@ -245,10 +246,11 @@ def op_serving_cell(req) -> dict:
 
     budget_probe = probe_kv_budget()
     try:
+        kwargs = engine_config_kwargs(dict(
+            quantization=req.quantization, kvcache_dtype=req.kvcache_dtype, **engine_kwargs,
+        ))
         llm = LLM(
             req.model_path,
-            quantization=req.quantization,
-            kvcache_dtype=req.kvcache_dtype,
             enforce_eager=bool(cfg.get("enforce_eager", True)),
             tensor_parallel_size=1,
             gpu_memory_utilization=float(cfg.get("gpu_memory_utilization", 0.9)),
@@ -256,22 +258,12 @@ def op_serving_cell(req) -> dict:
             max_num_batched_tokens=int(cfg["max_num_batched_tokens"]),
             max_num_seqs=int(cfg["max_num_seqs"]),
             kvcache_block_size=int(cfg["kvcache_block_size"]),
-            **engine_kwargs,
+            **kwargs,
         )
     except errors as e:
         return {"cell": {**base, "status": f"engine_failed:{e!r}"[:300]}}
 
-    try:
-        base.update(
-            _resolved_backend_fields(
-                llm.config,
-                requested_attention_backend=engine_kwargs["attention_backend"],
-                requested_operator_backend=engine_kwargs["operator_backend"],
-            )
-        )
-    except RuntimeError as e:
-        return {"cell": {**base, "status": f"engine_failed:{e!r}"[:300]}}
-
+    base.update(_resolved_backend_fields(llm.config))
     kv_blocks = llm.config.num_kvcache_blocks
     capacity = {
         "kv_blocks": kv_blocks,
@@ -725,9 +717,7 @@ def render_payload(payload: Mapping[str, Any]) -> str:
 
 def _parser() -> argparse.ArgumentParser:
     from benchmark.serving_common import (
-        _ATTENTION_CHOICES,
         _KV_DTYPE_CHOICES,
-        _OPERATOR_CHOICES,
         _PREFIX_POLICY_CHOICES,
         _QUANT_CHOICES,
         _RECOVERY_CHOICES,
@@ -736,9 +726,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=None, help="checkpoint 或 compressed-tensors 产物路径")
     parser.add_argument("--quantization", default="none", choices=_QUANT_CHOICES)
-    parser.add_argument("--kvcache-dtype", default="fp16", choices=_KV_DTYPE_CHOICES)
-    parser.add_argument("--attention-backend", default="flashinfer", choices=_ATTENTION_CHOICES)
-    parser.add_argument("--operator-backend", default="cutlass", choices=_OPERATOR_CHOICES)
+    parser.add_argument("--kvcache-dtype", default="bf16", choices=_KV_DTYPE_CHOICES)
     parser.add_argument(
         "--stage",
         action="append",
@@ -791,21 +779,9 @@ def _parser() -> argparse.ArgumentParser:
         help="prefix cache 块回收策略；策略对照两级请用 --stage 而不是改这个默认值",
     )
     parser.add_argument(
-        "--gdn-decode-frontend-backend",
-        default="auto",
-        choices=("auto", "cuda"),
-        help="Qwen3.5 GDN decode frontend 融合；融合对照两级请用 --stage",
-    )
-    parser.add_argument(
         "--w8a8-producer-fusion",
         default=None,
         help="1/0；只对 W8A8 路径有效，缺省不传（保持 Config 默认）",
-    )
-    parser.add_argument(
-        "--w8a8-fp8-producer-backend", default=None, choices=("cuda",),
-    )
-    parser.add_argument(
-        "--w8a8-fp8-gemm-backend", default=None, choices=("cute",),
     )
     parser.add_argument("--hybrid-swap-max-checkpoints", type=int, default=1)
     parser.add_argument(
@@ -840,8 +816,6 @@ def _stage_from_args(args: argparse.Namespace) -> StageSpec:
         model=args.model,
         quantization=args.quantization,
         kvcache_dtype=args.kvcache_dtype,
-        attention_backend=args.attention_backend,
-        operator_backend=args.operator_backend,
         preemption_recovery=args.preemption_recovery,
         hybrid_swap_max_checkpoints=args.hybrid_swap_max_checkpoints,
         hybrid_swap_host_bytes=args.hybrid_swap_host_bytes,
@@ -852,12 +826,9 @@ def _stage_from_args(args: argparse.Namespace) -> StageSpec:
         hybrid_state_cache_slots=args.hybrid_state_cache_slots,
         hybrid_state_cache_interval=args.hybrid_state_cache_interval,
         prefix_cache_eviction_policy=args.prefix_cache_eviction_policy,
-        gdn_decode_frontend_backend=args.gdn_decode_frontend_backend,
         # None 表示"没设"，必须原样保留：原精度路径带上 W8A8 专属开关会被 Config 拒绝。
         w8a8_producer_fusion=(None if args.w8a8_producer_fusion is None
                               else args.w8a8_producer_fusion == "1"),
-        w8a8_fp8_producer_backend=args.w8a8_fp8_producer_backend,
-        w8a8_fp8_gemm_backend=args.w8a8_fp8_gemm_backend,
     )
 
 
@@ -878,8 +849,6 @@ def _config_for_manifest(args: argparse.Namespace, stages: Sequence[StageSpec], 
         "lineage": artifact_lineage(args.model),
         "quantization": None if args.quantization == "none" else args.quantization,
         "kvcache_dtype": args.kvcache_dtype,
-        "attention_backend": args.attention_backend,
-        "operator_backend": args.operator_backend,
         "workload": args.workload_label,
         "prompt_tokens": args.prompt_tokens,
         "output_tokens": args.output_tokens,

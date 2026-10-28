@@ -666,10 +666,14 @@ def _summarize_table2(cells: list[dict], blockers: list[str],
         # 预算档（GPU checkpoint 槽位 / dtype / 实际字节）取自真实分配与 resolved Config。
         budget_rows = [row for row in scenario_rows
                        if row.get("arm") != "no_prefix" and row.get("status") == "ok"]
+        def checkpoint_dtype(row):
+            resolved = row.get("resolved_config", {})
+            return resolved.get("gdn_state_dtype", resolved.get("hybrid_state_checkpoint_dtype"))
+
         budgets = {json.dumps({
             "slots": _hybrid_state_allocation(row).get("checkpoint_slots"),
             "bytes": _hybrid_state_allocation(row).get("checkpoint_bytes"),
-            "dtype": row.get("resolved_config", {}).get("hybrid_state_checkpoint_dtype"),
+            "dtype": checkpoint_dtype(row),
             "materialization": row.get("resolved_config", {}).get("hybrid_state_materialization"),
         }, sort_keys=True) for row in budget_rows}
         if len(budgets) > 1:

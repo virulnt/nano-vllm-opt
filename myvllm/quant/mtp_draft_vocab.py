@@ -91,8 +91,7 @@ def main() -> None:
     llm = LLM(
         args.model,
         quantization="w8a8_fp8",
-        kvcache_dtype="fp8_per_token_head",
-        attention_backend="flashinfer",
+        kvcache_dtype="fp8",
         max_num_seqs=args.max_num_seqs,
         max_model_len=4096,
         enable_prefix_cache=False,

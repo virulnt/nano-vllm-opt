@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 import torch
 
-from myvllm.engine.hybrid.offload import HybridPrefixOffloadPool
 from myvllm.engine.hybrid.prefix import is_hybrid_model
+from myvllm.engine.hybrid.prefix_offload import HybridPrefixOffloadPool
 from myvllm.engine.hybrid.state import (
     HybridStateCheckpointPool,
     HybridStatePool,
@@ -83,13 +83,13 @@ def plan_runtime_memory(
     必须在推导 KV block 数之前扣除；等 KV 池吃满预算后才在首次 capture 分配会 OOM。
     """
     hf_config = config.hf_config
-    # active pool 按活动态格式、检查点池与 staging 按检查点格式计字节；三者都是前向必须常驻的显存。
+    # 活动池、检查点和 staging 同格式，分配分别记入常驻预算。
     checkpoint_slots = (
         config.hybrid_state_cache_slots if is_hybrid_model(hf_config) and config.enable_prefix_cache else 0
     )
     host_capacity = (
         host_checkpoint_capacity(
-            hf_config, config.hybrid_state_host_bytes, config.hybrid_state_checkpoint_dtype
+            hf_config, config.hybrid_state_host_bytes, config.gdn_state_dtype
         )
         if is_hybrid_model(hf_config)
         else 0
@@ -98,8 +98,7 @@ def plan_runtime_memory(
     # MTP 投机时每条序列额外持有 k 个验证槽（见 HybridStatePool），活动池按 1+k 倍规划。
     active_slots = config.max_num_seqs * (1 + _spare_state_slots(config)) if is_hybrid_model(hf_config) else 0
     resident = (
-        hybrid_state_bytes(hf_config, active_slots, config.hybrid_state_active_dtype)
-        + hybrid_state_bytes(hf_config, checkpoint_slots + staging_slots, config.hybrid_state_checkpoint_dtype)
+        hybrid_state_bytes(hf_config, active_slots + checkpoint_slots + staging_slots, config.gdn_state_dtype)
         if active_slots
         else 0
     )
@@ -124,7 +123,7 @@ def plan_runtime_memory(
         # 满长度 checkpoint，按上界预留，避免 KV 池静默超出 gpu_memory_utilization。
         swap_reserve = (
             min(config.hybrid_swap_chunk_bytes, max_blocks * block_bytes)
-            + hybrid_state_bytes(hf_config, 1, config.hybrid_state_active_dtype)
+            + hybrid_state_bytes(hf_config, 1, config.gdn_state_dtype)
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
     profile = after_gdn or before_gdn
@@ -171,13 +170,13 @@ def _allocate_hybrid_state_resources(
         config.hf_config,
         plan.gdn_active_slots,
         device,
-        config.hybrid_state_active_dtype,
+        config.gdn_state_dtype,
         spare_slots_per_sequence=_spare_state_slots(config),
     )
     bind_hybrid_state_to_modules(model, state_pool)
     checkpoints = (
         HybridStateCheckpointPool(
-            config.hf_config, plan.gdn_checkpoint_slots, device, config.hybrid_state_checkpoint_dtype
+            config.hf_config, plan.gdn_checkpoint_slots, device, config.gdn_state_dtype
         )
         if plan.gdn_checkpoint_slots
         else None
@@ -187,11 +186,9 @@ def _allocate_hybrid_state_resources(
     offload = (
         HybridPrefixOffloadPool(
             state_pool,
-            config.hf_config,
             plan.prefix_host_capacity,
             plan.gdn_staging_slots,
             checkpoints,
-            config.hybrid_state_checkpoint_dtype,
         )
         if plan.prefix_host_capacity
         else None
@@ -271,7 +268,7 @@ def _allocate_kv_and_swap(
             config.kvcache_dtype,
             config.max_model_len,
             config.hybrid_swap_chunk_bytes,
-            config.hybrid_state_active_dtype,
+            config.gdn_state_dtype,
         )
         allocated = SwapHostGeometry(
             swap.host_page_bytes, swap.gdn_checkpoint_bytes, swap.max_blocks_per_checkpoint, swap.chunk_blocks

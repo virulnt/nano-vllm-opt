@@ -3,18 +3,12 @@ from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
 from myvllm.config import Config
 from myvllm.engine.cudagraph import CUDAGraphManager
 from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
 from myvllm.engine.sequence import Sequence
-from myvllm.engine.speculative import (
-    batched_rejection_verify,
-    cute_batched_rejection_verify,
-    greedy_verify_tokens,
-    warmup_cute_rejection,
-)
+from myvllm.engine.speculative import greedy_verify_tokens
 from myvllm.layers.draft_head import DraftLMHead
 from myvllm.layers.sampler import Sampler
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
@@ -30,7 +24,7 @@ from myvllm.utils.context import (
 )
 
 if TYPE_CHECKING:
-    from myvllm.engine.spec_graph import MTPDraftGraphs, SpecVerifyGraphs
+    from myvllm.engine.cudagraph import MTPDraftGraphs, SpecVerifyGraphs
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +64,7 @@ class ModelRunner:
                     dtype=torch.int64,
                     device=weight.device,
                 )
-            # BF16 Full 只共享原权重；所有 Draft 都用独立执行对象，副本在 KV 定容前分配。
+            # Draft 的独立 FP8 权重须在 KV 定容前分配。
             self._draft_head = DraftLMHead(
                 weight, ids, quantization=config.mtp_draft_head_quantization, backend=config.mtp_draft_head_backend,
             )
@@ -90,10 +84,9 @@ class ModelRunner:
         attention = next((module for module in model.modules() if isinstance(module, Attention)), None)
         if attention is not None:
             from myvllm.engine.kv.flashinfer import FlashInferRuntime
-            from myvllm.engine.kv.quant import KVQuantMode, get_kv_quant_mode
+            from myvllm.engine.kv.quant import get_kv_quant_mode, payload_dtype
 
-            kv_dtype = (torch.float8_e4m3fn if get_kv_quant_mode(config.kvcache_dtype)
-                        is KVQuantMode.FP8_PER_TOKEN_HEAD else config.hf_config.dtype)
+            kv_dtype = payload_dtype(get_kv_quant_mode(config.kvcache_dtype), config.hf_config.dtype)
             self.attention_runtime = FlashInferRuntime(
                 attention.num_heads, attention.num_kv_heads, attention.head_dim, config.hf_config.dtype,
                 kv_dtype, self.block_size, config.max_model_len,
@@ -153,9 +146,14 @@ class ModelRunner:
             self.run(seqs, True)
         if self._draft_head is not None:
             self._draft_head.warmup(min(max_num_batched_tokens, self.config.max_num_seqs))
-        if self.config.mtp_rejection_backend == "cute":
+            from operators.gemm.bf16.cute.target_verify_head import MAX_VERIFY_ROWS
+
             weight = self.model.lm_head.weight
-            warmup_cute_rejection(weight.device, weight.size(0))
+            peak_rows = min(MAX_VERIFY_ROWS, max_num_batched_tokens,
+                            self.config.max_num_seqs * (1 + self.config.num_speculative_tokens))
+            # 两档 BM 使用不同的编译实例；在 worker 定容和 graph capture 前预热可达分档。
+            for rows in (16, peak_rows) if peak_rows > 16 else (peak_rows,):
+                self._verify_argmax(weight.new_zeros((rows, weight.size(1))))
         torch.cuda.empty_cache()
 
     @torch.inference_mode()
@@ -555,9 +553,14 @@ class ModelRunner:
 
     # ---- MTP 投机 ----------------------------------------------------------------
 
-    def _lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
-        """对给定行直接算整词表 logits，不经 Context 的行选择。"""
-        return F.linear(hidden, self.model.lm_head.weight)
+    def _verify_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
+        from operators.gemm.bf16.cute.target_verify_head import MAX_VERIFY_ROWS, bf16_verify_argmax
+
+        weight = self.model.lm_head.weight
+        if hidden.size(0) <= MAX_VERIFY_ROWS:
+            return bf16_verify_argmax(hidden, weight)
+        # 超出单 CTA 行上限时保持验证行顺序，拼接 token ID 后仍然只回传一次。
+        return torch.cat([bf16_verify_argmax(chunk, weight) for chunk in hidden.split(MAX_VERIFY_ROWS)])
 
     def _draft_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
         """draft 的贪心 token；配置了子集时只在子集上算 lm_head，再映射回整词表 id。"""
@@ -610,59 +613,6 @@ class ModelRunner:
         """本步之后 prompt 仍未算完（chunked prefill 中间块）：该行不产出 token。"""
         return seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_tokens
 
-    @staticmethod
-    def _speculative_presence_penalty(logits: torch.Tensor, seqs: list[Sequence], counts: list[int]) -> torch.Tensor:
-        """按位置施加 presence penalty：第 i 个待定位置的历史是已提交的生成 token 加 ``drafts[:i]``。
-
-        验证时 draft 已暂存进 ``seq.token_ids``；直接复用 ``apply_presence_penalty`` 会让前面的
-        位置提前惩罚它之后才出现的 draft，改变目标分布。
-        """
-        if not any(seq.presence_penalty != 0 for seq in seqs):
-            return logits
-        adjusted = logits.float().clone()
-        offset = 0
-        for seq, count in zip(seqs, counts, strict=True):
-            if seq.presence_penalty != 0:
-                drafts = seq.draft_tokens
-                # 与非投机路径同口径：prompt 中的 token 不计入历史。
-                committed = set(seq.token_ids[seq.num_prompt_tokens : seq.num_tokens - len(drafts)])
-                if committed:
-                    index = torch.tensor(sorted(committed), dtype=torch.int64, device=logits.device)
-                    adjusted[offset : offset + count, index] -= seq.presence_penalty
-                seen = set(committed)
-                for i in range(1, count):
-                    seen.add(drafts[i - 1])
-                    extra = [token for token in seen if token not in committed]
-                    if extra:
-                        adjusted[offset + i, extra] -= seq.presence_penalty
-            offset += count
-        return adjusted
-
-    def _verify_sampled(self, seqs: list[Sequence], logits: torch.Tensor) -> list[list[int]]:
-        """温度采样行的整批验证：与非投机同一个 ``Sampler.probs`` 构造目标分布，再拒绝采样。
-
-        ``logits`` 按序列依次排列，每条序列 ``len(draft_tokens) + 1`` 行，已施加 presence penalty。
-        """
-        counts = [len(seq.draft_tokens) + 1 for seq in seqs]
-
-        def per_row(values, dtype):
-            return _to_device([value for value, count in zip(values, counts) for _ in range(count)], dtype)
-
-        temperatures = per_row([seq.temperature for seq in seqs], torch.float32)
-        filters = ()
-        if any(seq.top_p < 1 or seq.top_k > 0 or seq.min_p > 0 for seq in seqs):
-            filters = (
-                per_row([seq.top_p for seq in seqs], torch.float32),
-                per_row([seq.top_k for seq in seqs], torch.int64),
-                per_row([seq.min_p for seq in seqs], torch.float32),
-            )
-        # 缩小 softmax 的归约维度可能让累计概率跨过 top-p 阈值，改变目标分布。
-        probs = self.sampler.probs(logits, temperatures, *filters)
-        drafts = [seq.draft_tokens for seq in seqs]
-        if self.config.mtp_rejection_backend == "cute":
-            return cute_batched_rejection_verify(drafts, probs)
-        return batched_rejection_verify(drafts, probs, self.sampler)
-
     @torch.inference_mode()
     def run_speculative(self, seqs: list[Sequence]) -> tuple[list[list[int]], list[list[int]]]:
         """执行一步 MTP 投机，返回每行的接受 token 与下一步的 draft。
@@ -692,44 +642,23 @@ class ModelRunner:
                 self._save_hybrid_checkpoints(seqs)
 
             # 每条序列需要验证的行：验证行全部，prefill 行只看末行。
-            spans, logit_rows = [], []
+            spans, head_rows = [], []
             offset = 0
             for seq in seqs:
                 rows = seq.num_scheduled_tokens
                 spans.append((offset, rows))
-                logit_rows.extend(range(offset + (0 if not seq.is_prefill else rows - 1), offset + rows))
+                head_rows.extend(range(offset + (0 if not seq.is_prefill else rows - 1), offset + rows))
                 offset += rows
             counts = [1 if seq.is_prefill else seq.num_scheduled_tokens for seq in seqs]
-            # 贪心行与非投机一样，在 presence penalty 之后取 argmax。
-            head_input = hidden if len(logit_rows) == hidden.size(0) else hidden[_to_device(logit_rows, torch.int64)]
-            logits = self._speculative_presence_penalty(self._lm_head(head_input), seqs, counts)
-            # 混采先提交两条 GPU 路径，再搬回贪心结果，避免在概率计算前等待 GPU。
-            greedy_ids = logits.argmax(dim=-1) if any(seq.temperature == 0 for seq in seqs) else None
+            head_input = hidden if len(head_rows) == hidden.size(0) else hidden[_to_device(head_rows, torch.int64)]
+            greedy_tokens = self._verify_argmax(head_input).tolist()
             starts = [0, *accumulate(counts)]
             # chunked prefill 中间块不能产出 token，否则会把预测值插进 prompt 中间。
-            sampled = [
-                index
+            accepted_lists = [
+                [] if self._prefill_incomplete(seq)
+                else greedy_verify_tokens(seq.draft_tokens, greedy_tokens[starts[index] : starts[index + 1]])
                 for index, seq in enumerate(seqs)
-                if seq.temperature != 0 and not self._prefill_incomplete(seq)
             ]
-            sampled_accepts = {}
-            if sampled:
-                rows = [row for index in sampled for row in range(starts[index], starts[index + 1])]
-                sampled_logits = logits[_to_device(rows, torch.int64)]
-                accepts = self._verify_sampled([seqs[index] for index in sampled], sampled_logits)
-                sampled_accepts = dict(zip(sampled, accepts, strict=True))
-            greedy_tokens = greedy_ids.tolist() if greedy_ids is not None else None
-            accepted_lists = []
-            for index, seq in enumerate(seqs):
-                if self._prefill_incomplete(seq):
-                    accepted_lists.append([])
-                elif seq.temperature == 0:
-                    assert greedy_tokens is not None
-                    accepted_lists.append(
-                        greedy_verify_tokens(seq.draft_tokens, greedy_tokens[starts[index] : starts[index + 1]])
-                    )
-                else:
-                    accepted_lists.append(sampled_accepts[index])
 
             pool = self.hybrid_state_pool
             for seq, accepted in zip(seqs, accepted_lists, strict=True):

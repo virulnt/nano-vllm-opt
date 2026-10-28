@@ -6,10 +6,9 @@
     "mtp_draft_cuda_graph": true,
     "mtp_draft_head_quantization": "fp8",
     "mtp_draft_head_backend": "cute_fused",
-    "mtp_rejection_backend": "cute",
     "gdn_decode_core_backend": "cuda",
     "gdn_verify_core_backend": "cute",
-    "hybrid_state_active_dtype": "bf16"
+    "gdn_state_dtype": "bf16"
   },
   "capacity_arms": ["bf16_fp8kv", "w8a8_fp8kv"],
   "capacity_seqs": 16,

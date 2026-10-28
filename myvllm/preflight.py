@@ -9,14 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from myvllm.engine.kv.quant import (
-    KVQuantMode,
-    get_kv_quant_mode,
-    normalize_kvcache_dtype,
-)
+from myvllm.engine.kv.quant import normalize_kvcache_dtype
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
-from operators.recurrent.gdn.state_format import ACTIVE_STATE_DTYPES, CHECKPOINT_DTYPES
 
 if TYPE_CHECKING:
     from myvllm.config import Config
@@ -43,22 +38,10 @@ def _cuda_gdn_decode_frontend_error(config: "Config") -> str | None:
     return None
 
 
-def _cuda_gdn_decode_core_error(config: "Config") -> str | None:
-    """返回 CUDA GDN core 不支持当前配置的原因。"""
-    error = _cuda_gdn_decode_frontend_error(config)
-    if error:
-        return error.replace(
-            "CUDA GDN decode frontend",
-            "CUDA GDN decode core",
-            1,
-        )
-    return None
-
-
 def _cute_gdn_core_error(config: "Config") -> str | None:
     hf = config.hf_config
     geometry = (hf.linear_num_key_heads, hf.linear_num_value_heads, hf.linear_key_head_dim, hf.linear_value_head_dim)
-    if hf.dtype is not torch.bfloat16 or config.hybrid_state_active_dtype != "bf16" or geometry != (16, 32, 128, 128):
+    if hf.dtype is not torch.bfloat16 or config.gdn_state_dtype != "bf16" or geometry != (16, 32, 128, 128):
         return "要求 BF16 模型和活动态，以及 16/32 个 128 维 QK/V heads"
     return None
 
@@ -92,99 +75,21 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
         if head_dims != (128, 128):
             raise ValueError(f"gdn_prefill_conv_backend='cuda' 要求 GDN key/value head_dim=128，当前 {head_dims}")
 
-    frontend_error = _cuda_gdn_decode_frontend_error(config)
-    if config.gdn_decode_frontend_backend == "auto":
-        if frontend_error:
-            raise ValueError(f"gdn_decode_frontend_backend='auto' 无可用后端：{frontend_error}")
-        config.gdn_decode_frontend_backend = "cuda"
-    elif config.gdn_decode_frontend_backend == "cuda" and frontend_error:
-        raise ValueError(frontend_error)
+    if error := _cuda_gdn_decode_frontend_error(config):
+        raise ValueError(error)
 
     if config.gdn_decode_core_backend == "cute":
         if error := _cute_gdn_core_error(config):
             raise ValueError(f"CuTe GDN decode core {error}")
     else:
-        if error := _cuda_gdn_decode_core_error(config):
-            raise ValueError(error)
         config.gdn_decode_core_backend = "cuda"
 
 
-_OPERATOR_BACKEND_ALIASES = {"cuda": "cutlass"}
-
-_W8A8_BACKENDS = {
-    "w8a8_fp8_producer_backend": "cuda",
-    "w8a8_fp8_gemm_backend": "cute",
-}
-
-
 def _auto_gdn_checkpoint_error(config: "Config", feature: str) -> str | None:
-    """CPU 层与检查点格式的 auto 解析共用同一组前提：Qwen3.5 且开启前缀缓存。"""
+    """CPU 层与 in_kernel 导出只在启用前缀缓存时进入自动配置。"""
     if not config.enable_prefix_cache:
         return f"{feature}要求 enable_prefix_cache=True"
     return None
-
-
-def _is_quantized_kv(config: "Config") -> bool:
-    return get_kv_quant_mode(config.kvcache_dtype) is KVQuantMode.FP8_PER_TOKEN_HEAD
-
-
-def _flashinfer_fp8_kv_error(config: "Config", field: str) -> str | None:
-    """FlashInfer 的 per-(token, head) scale 布局只接受 FP8 KV。"""
-    if config.kvcache_dtype != "fp8_per_token_head":
-        return f"{field}='flashinfer' 量化 KV 只支持 fp8_per_token_head，实际 {config.kvcache_dtype!r}"
-    if importlib.util.find_spec("flashinfer") is None:
-        return f"{field}='flashinfer' 需要安装 flashinfer-python"
-    return None
-
-
-def _validate_quantized_prefill_backend(config: "Config") -> None:
-    """解析 / 校验量化 KV 的 prefill 消费端；显式值不满足前提时报错，不做回退。
-
-    原精度 KV 不读这个字段（prefill 跟随 attention_backend），保持原值。
-    """
-    backend = config.quantized_prefill_backend
-    if backend == "flash_attn":
-        raise ValueError("quantized_prefill_backend='flash_attn' 已删除（flash-attn 不再是依赖），量化 KV 的 prefill 走 FlashInfer")
-    if backend not in ("auto", "flashinfer"):
-        raise ValueError(f"quantized_prefill_backend 必须是 'auto' 或 'flashinfer'，实际 {backend!r}")
-    if not _is_quantized_kv(config):
-        if backend != "auto":
-            raise ValueError(f"quantized_prefill_backend={backend!r} 只适用于量化 KV（fp8_per_token_head）")
-        return
-    if backend == "auto":
-        backend = "flashinfer"
-        logger.info("quantized_prefill_backend='auto' 解析为 'flashinfer'")
-    error = _flashinfer_fp8_kv_error(config, "quantized_prefill_backend")
-    if error:
-        raise (ImportError if "需要安装" in error else ValueError)(error)
-    config.quantized_prefill_backend = backend
-
-
-def _resolve_operator_backend(config: "Config") -> None:
-    """解析 operator preset；显式子配置优先。"""
-    requested = config.operator_backend
-    config.operator_backend = _OPERATOR_BACKEND_ALIASES.get(requested, requested)
-
-    if config.operator_backend != "cutlass":
-        raise ValueError(f"operator_backend 必须是 'cutlass' 或输入别名 'cuda'，实际 {requested!r}")
-
-    defaults = {"attention_backend": "flashinfer"}
-    if config.quantization == "w8a8_fp8":
-        defaults.update(_W8A8_BACKENDS)
-
-    resolved = {}
-    for name, value in defaults.items():
-        if getattr(config, name) is None:
-            setattr(config, name, value)
-            resolved[name] = value
-
-    logger.info(
-        "operator_backend=%r%s 解析为 %s（未列字段为显式值或不适用于 quantization=%r）",
-        config.operator_backend,
-        f"（由 {requested!r} 规范化）" if requested != config.operator_backend else "",
-        resolved,
-        config.quantization,
-    )
 
 
 def _qwen35_cute_producer_error(field: str, hf: Any) -> str | None:
@@ -218,36 +123,25 @@ def _check_qwen35_cute_producers(config: "Config") -> None:
             raise ValueError(error)
 
 
-def _mtp_fused_draft_head_error(config: "Config") -> str | None:
-    if config.mtp_draft_head_quantization != "fp8" or config.hf_config.dtype != torch.bfloat16:
-        return "mtp_draft_head_backend='cute_fused' 要求 FP8 draft head + BF16 activation"
-    if torch.cuda.get_device_capability(0) not in {(8, 9), (12, 0)}:
-        return "mtp_draft_head_backend='cute_fused' 只支持 SM89 或 SM120"
-    return None
-
-
 def _check_speculative(config: "Config") -> None:
     """校验 MTP 投机配置，并把 MTP 注意力层计入 KV 布局（``hf_config.mtp_kv_layers``）。
 
     MTP 层与主模型共用 block table，但有自己的一层 K/V；KV 字节数、swap 页几何都经
     ``kv/layout.py`` 的 ``_kv_dims`` 读取这个层数，因此必须在 swap 几何推导之前写入。
     """
-    if config.mtp_draft_head_quantization not in ("fp8", "unquantized"):
-        raise ValueError("mtp_draft_head_quantization 必须是 'fp8' 或 'unquantized'")
+    if config.mtp_draft_head_quantization != "fp8":
+        raise ValueError("mtp_draft_head_quantization 只支持 'fp8'")
     if config.mtp_draft_head_backend not in ("auto", "separate", "cute_fused"):
         raise ValueError("mtp_draft_head_backend 必须是 'auto'、'separate' 或 'cute_fused'")
-    if config.mtp_rejection_backend not in ("auto", "torch", "cute"):
-        raise ValueError("mtp_rejection_backend 必须是 'auto'、'torch' 或 'cute'")
     config.hf_config.mtp_kv_layers = 0
     if config.speculative_method is None:
         if config.mtp_draft_cuda_graph:
             raise ValueError("mtp_draft_cuda_graph 需要 speculative_method='mtp'")
         if config.mtp_draft_vocab is not None:
             raise ValueError("mtp_draft_vocab 只在 speculative_method='mtp' 时有效")
-        if config.mtp_draft_head_backend == "cute_fused" or config.mtp_rejection_backend == "cute":
+        if config.mtp_draft_head_backend == "cute_fused":
             raise ValueError("MTP backend 只在 speculative_method='mtp' 时有效")
         config.mtp_draft_head_backend = "separate"
-        config.mtp_rejection_backend = "torch"
         return
     if config.speculative_method != "mtp":
         raise ValueError(f"speculative_method 只支持 None 或 'mtp'，实际 {config.speculative_method!r}")
@@ -261,25 +155,21 @@ def _check_speculative(config: "Config") -> None:
         )
     if config.mtp_model is None or not os.path.isfile(os.path.join(config.mtp_model, "mtp.safetensors")):
         raise ValueError("speculative_method='mtp' 需要 mtp_model 指向含 mtp.safetensors 的目录")
-    if config.kvcache_dtype != "fp8_per_token_head":
+    if config.kvcache_dtype != "fp8":
         raise ValueError(
-            f"speculative_method='mtp' 要求 kvcache_dtype='fp8_per_token_head'，当前 {config.kvcache_dtype!r}"
+            f"speculative_method='mtp' 要求 kvcache_dtype='fp8'，当前 {config.kvcache_dtype!r}"
         )
-    if config.mtp_draft_head_backend != "separate":
-        error = _mtp_fused_draft_head_error(config)
-        if config.mtp_draft_head_backend == "auto":
-            config.mtp_draft_head_backend = "separate" if error else "cute_fused"
-            logger.info(
-                "mtp_draft_head_backend='auto' 解析为 %r%s",
-                config.mtp_draft_head_backend, f"（{error}）" if error else "",
-            )
-        elif error:
-            raise ValueError(error)
-    if config.mtp_rejection_backend == "auto":
-        config.mtp_rejection_backend = "cute"
-        logger.info("mtp_rejection_backend='auto' 解析为 'cute'")
-    if config.mtp_draft_head_quantization == "fp8" and config.hf_config.hidden_size % 16:
-        raise ValueError("MTP FP8 draft head 要求 hidden_size 能被 16 整除")
+    hf = config.hf_config
+    if torch.cuda.get_device_capability(0) != (12, 0):
+        raise ValueError("MTP BF16 CuTe Target Verify 只支持 SM120")
+    if hf.dtype != torch.bfloat16:
+        raise ValueError("MTP BF16 CuTe Target Verify 要求 BF16 模型")
+    if not (0 < hf.vocab_size < 2**31 and hf.vocab_size % 8 == 0
+            and 0 < hf.hidden_size < 2**31 and hf.hidden_size % 16 == 0):
+        raise ValueError("MTP BF16 CuTe Target Verify 要求 vocab_size、hidden_size 分别是 8、16 的正倍数且在 int32 范围内")
+    if config.mtp_draft_head_backend == "auto":
+        config.mtp_draft_head_backend = "cute_fused"
+        logger.info("mtp_draft_head_backend='auto' 解析为 'cute_fused'")
     if config.mtp_draft_vocab is not None:
         load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size)
     config.hf_config.mtp_kv_layers = 1
@@ -324,7 +214,7 @@ def run_preflight(
         raise ValueError(f"kvcache_block_size 必须是不小于 16 的 2 的幂，实际 {block_size}")
 
     if config.kvcache_dtype in ("int8", "int8_per_token_head"):
-        raise ValueError(f"INT8 KV 已删除，kvcache_dtype 只支持 'fp16' 或 'fp8_per_token_head'，实际 {config.kvcache_dtype!r}")
+        raise ValueError(f"INT8 KV 已删除，kvcache_dtype 只支持 'bf16' 或 'fp8'，实际 {config.kvcache_dtype!r}")
     canonical = normalize_kvcache_dtype(config.kvcache_dtype)
     if canonical != config.kvcache_dtype:
         logger.info(
@@ -334,10 +224,6 @@ def run_preflight(
         )
         config.kvcache_dtype = canonical
 
-    if config.decode_qkv_preprocess_backend not in ("auto", "unfused", "cuda"):
-        raise ValueError("decode_qkv_preprocess_backend 必须是 'auto'、'unfused' 或 'cuda'")
-    if config.gdn_decode_frontend_backend not in ("auto", "cuda"):
-        raise ValueError("gdn_decode_frontend_backend 必须是 'auto' 或 'cuda'")
     if config.gdn_verify_core_backend == "cute_sm120":
         config.gdn_verify_core_backend = "cute"
         logger.info("gdn_verify_core_backend='cute_sm120' 是 'cute' 的兼容别名")
@@ -349,8 +235,6 @@ def run_preflight(
         raise ValueError("gdn_decode_core_backend 必须是 'auto'、'cuda' 或 'cute'")
     if config.gdn_prefill_conv_backend not in ("torch", "cuda"):
         raise ValueError("gdn_prefill_conv_backend 必须是 'torch' 或 'cuda'")
-    if config.gdn_prefill_core_backend != "flashinfer":
-        raise ValueError("gdn_prefill_core_backend 必须是 'flashinfer'")
 
     if config.quantization in ("w8a8", "w8a8_int8"):
         raise ValueError(f"W8A8 INT8 已删除，quantization 只支持 None 或 'w8a8_fp8'，实际 {config.quantization!r}")
@@ -383,20 +267,8 @@ def run_preflight(
                 f"当前 {config.quantization!r}"
             )
 
-    _resolve_operator_backend(config)
-
-    # 自研 FP16/BF16 FlashAttention、flash-attn 与自研 FP8 分页 decode 均已删除，attention 只剩 FlashInfer。
-    if config.attention_backend in ("flash_attn", "cuda"):
-        raise ValueError(f"attention_backend={config.attention_backend!r} 已删除，attention 只支持 'flashinfer'")
-    if config.attention_backend != "flashinfer":
-        raise ValueError(f"attention_backend 只支持 'flashinfer'，实际 {config.attention_backend!r}")
-    if _is_quantized_kv(config):
-        error = _flashinfer_fp8_kv_error(config, "attention_backend")
-        if error:
-            raise (ImportError if "需要安装" in error else ValueError)(error)
-    elif importlib.util.find_spec("flashinfer") is None:
-        raise ImportError("attention_backend='flashinfer' 需要安装 flashinfer-python")
-    _validate_quantized_prefill_backend(config)
+    if importlib.util.find_spec("flashinfer") is None:
+        raise ImportError("FlashInfer attention 需要安装 flashinfer-python")
     if config.prefix_cache_eviction_policy not in ("legacy", "lru", "arc"):
         raise ValueError("prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'")
 
@@ -444,10 +316,8 @@ def run_preflight(
         raise TypeError("hybrid_state_host_sync_restore 必须是 bool")
     if config.hybrid_state_materialization not in (None, "step_end", "in_kernel"):
         raise ValueError("hybrid_state_materialization 必须是 'step_end'、'in_kernel' 或 None")
-    if config.hybrid_state_checkpoint_dtype is not None and config.hybrid_state_checkpoint_dtype not in CHECKPOINT_DTYPES:
-        raise ValueError(f"hybrid_state_checkpoint_dtype 必须是 {CHECKPOINT_DTYPES} 之一或 None")
-    if config.hybrid_state_active_dtype is not None and config.hybrid_state_active_dtype not in ACTIVE_STATE_DTYPES:
-        raise ValueError(f"hybrid_state_active_dtype 必须是 {ACTIVE_STATE_DTYPES} 之一或 None")
+    if config.gdn_state_dtype != "bf16":
+        raise ValueError("gdn_state_dtype 当前仅支持 BF16；FP32 尚未通过端到端验证")
 
     if config.hybrid_swap_chunk_bytes < 1:
         raise ValueError("hybrid_swap_chunk_bytes 必须 >= 1")
@@ -459,17 +329,6 @@ def run_preflight(
 
     if type(config.w8a8_producer_fusion) is not bool:
         raise TypeError("w8a8_producer_fusion 必须是 bool")
-    if config.w8a8_fp8_gemm_backend in ("cutlass", "cuda"):
-        raise ValueError(f"w8a8_fp8_gemm_backend={config.w8a8_fp8_gemm_backend!r} 已删除，FP8 GEMM 只支持 'cute'")
-    for name, backend in _W8A8_BACKENDS.items():
-        value = getattr(config, name)
-        if value is None:
-            continue
-        if value != backend:
-            raise ValueError(f"{name} 必须是 {backend!r}，实际 {value!r}")
-        if config.quantization != "w8a8_fp8":
-            raise ValueError(f"{name} 只能与 quantization='w8a8_fp8' 一起使用")
-
     if config.quantization == "w8a8_fp8":
         config.quant_artifact_metadata = artifact_inspector(config.model)
         if config.quant_artifact_metadata.execution_plan != config.quantization:
@@ -519,19 +378,6 @@ def run_preflight(
             f"（{error}）" if error else "",
         )
 
-    if config.hybrid_state_active_dtype is None:
-        config.hybrid_state_active_dtype = "bf16"
-        logger.info("hybrid_state_active_dtype=None 解析为 %r", config.hybrid_state_active_dtype)
-
-    if config.hybrid_state_checkpoint_dtype is None:
-        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint 格式")
-        config.hybrid_state_checkpoint_dtype = "fp32" if error else "bf16"
-        logger.info(
-            "hybrid_state_checkpoint_dtype=None 解析为 %r%s",
-            config.hybrid_state_checkpoint_dtype,
-            f"（{error}）" if error else "",
-        )
-
     if config.preemption_recovery == "auto":
         config.preemption_recovery = "hybrid_swap"
         logger.info("preemption_recovery='auto' 解析为 'hybrid_swap'")
@@ -553,10 +399,6 @@ def run_preflight(
 
     unsupported = []
 
-    # attention_backend 取值与页长约束已在上面按 KV dtype 统一校验。
-    if config.kvcache_dtype not in ("fp16", "fp8_per_token_head"):
-        unsupported.append("kvcache_dtype 仅支持 'fp16' 或 'fp8_per_token_head'")
-
     if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
         unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
     if config.hybrid_state_materialization == "in_kernel":
@@ -565,21 +407,10 @@ def run_preflight(
         # 导出点落在 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
         if config.max_num_batched_tokens < 64:
             unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
-    if config.hybrid_state_active_dtype != "bf16":
-        unsupported.append("hybrid_state_active_dtype 固定为 'bf16'")
-    if config.enable_prefix_cache and config.hybrid_state_checkpoint_dtype != "bf16":
-        unsupported.append("hybrid_state_checkpoint_dtype 固定为 'bf16'")
-    if config.hybrid_state_checkpoint_dtype != "fp32" and not config.enable_prefix_cache:
-        unsupported.append(
-            f"hybrid_state_checkpoint_dtype={config.hybrid_state_checkpoint_dtype!r} 要求 enable_prefix_cache=True"
-        )
-
     if unsupported:
         raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
 
     _check_qwen35_gdn_backends(config)
-    if config.decode_qkv_preprocess_backend == "auto":
-        config.decode_qkv_preprocess_backend = "cuda"
 
     config.max_model_len = min(
         config.max_model_len,
@@ -601,7 +432,7 @@ def run_preflight(
             config.kvcache_dtype,
             config.max_model_len,
             config.hybrid_swap_chunk_bytes,
-            config.hybrid_state_active_dtype,
+            config.gdn_state_dtype,
         )
         config.hybrid_swap_max_checkpoints = auto_max_checkpoints(
             config.hybrid_swap_host_bytes,

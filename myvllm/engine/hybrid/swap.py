@@ -339,8 +339,7 @@ class HybridSwapManager:
             scale_bytes = self.host_arena[:, scale_start : scale_start + geometry.scale_page_bytes]
             self.scale_host = scale_bytes.view(scale_cache.dtype).view(geometry.page_count, *scale_chunk_shape)
 
-        # GDN 在 Host arena 中按活动态字段表顺序（[conv | recurrent] 或 [conv | recurrent_q |
-        # recurrent_scale]）连续字节流跨页；staging 与活动态同格式，换出 / 换回都是逐字段拷贝。
+        # GDN 在 host arena 按 [conv | recurrent] 跨页；staging 保持活动态格式，逐字段拷贝。
         self.gdn_staging = tuple(
             torch.empty(shape, dtype=dtype, device=payload.device) for _, shape, dtype in state_pool.layout.fields
         )

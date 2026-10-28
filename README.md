@@ -75,13 +75,13 @@ uv sync --extra dev
 export BF16_MODEL="$HOME/huggingface/Qwen3.5-9B"
 export FP8_MODEL="$HOME/huggingface/Qwen3.5-9B-W8A8-FP8"
 
-# FP8 KV 默认开启
-uv run python main.py --model "$FP8_MODEL" -p "介绍一下 KV Cache"
-# BF16 模型 + BF16 KV
-uv run python main.py --model "$BF16_MODEL" --no-fp8-kv
+# FP8 W8A8 模型 + FP8 KV
+uv run python main.py --model "$FP8_MODEL" --kv-cache-dtype fp8 -p "介绍一下 KV Cache"
+# BF16 模型 + 默认 BF16 KV
+uv run python main.py --model "$BF16_MODEL"
 ```
 
-运行 9B 时须显式传入 `--model`，不要依赖默认模型路径。Python API 入口是 `from myvllm import LLM, SamplingParams`。
+运行 9B 时须显式传入 `--model`，不要依赖默认模型路径。Python API 入口是 `from myvllm import LLM, SamplingParams`。 CLI 与 SDK 默认均为 BF16 KV；显式选择 FP8 时用 `--kv-cache-dtype fp8` 或 `LLM(..., kvcache_dtype="fp8")`。两种格式共用 FlashInfer。`gdn_state_dtype` 当前只接受 `bf16`，GPU / CPU 前缀快照和 swap 按活动态原格式保存。
 
 恢复侧的实验参数 `Config.hybrid_swap_restore_headroom_tokens` 默认为 `None`（hybrid swap 且水位开启时预留一整块增长空间）；显式 `0..kvcache_block_size` 只调整换回余量，要求 `preemption_watermark=True`，不改变新请求准入或主动换出。较短视野可能增加重复抢占，默认值未调整。
 

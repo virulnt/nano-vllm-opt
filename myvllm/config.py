@@ -31,30 +31,20 @@ class Config:
 
     # KV cache。
     kvcache_block_size: int = 16
-    kvcache_dtype: str = "fp16"
+    kvcache_dtype: str = "bf16"
     num_kvcache_blocks: int = -1
 
-    # Operator backend。
-    operator_backend: str = "cutlass"
-    attention_backend: str | None = None
-    # 仅选择量化 KV 的 prefill 消费端，不改变写入、decode 或布局。只剩 FlashInfer（新鲜 prefill 读原精度
-    # K/V，分页 prefill 直读 FP8 payload 与 per-(token, head) scale）；auto 解析为 flashinfer。
-    quantized_prefill_backend: str = "auto"
-    # decode 步 attention 的 Q/K norm + RoPE：cuda 为单 kernel 融合（仅 Qwen3.5），unfused 走模型 torch 算子；
-    # auto 在 Qwen3.5 上解析为 cuda。
-    decode_qkv_preprocess_backend: str = "auto"
+    # 算子执行策略。
     # auto 在兼容的 BF16 Qwen3.5 上选 CuTe；Q/K 只用于 Prefill、Verify 和 MTP Draft。
     qwen35_qk_norm_rope_backend: str = "auto"
     qwen35_final_rmsnorm_backend: str = "auto"
 
     # 普通 decode 默认使用 CUDA 融合 core；可显式选拆分的 CuTe core。
-    gdn_decode_frontend_backend: str = "auto"
     gdn_decode_core_backend: str = "cuda"
     # 只替换 MTP Verify 的 post-conv 递归与 gated norm；CuTe SIMT 的 FP32 加法顺序与 CUDA 不同。
     gdn_verify_core_backend: str = "auto"
     # 预填充分块递归只有 FlashInfer，短卷积默认自研 CUDA，torch 仅作参考路径。
     gdn_prefill_conv_backend: str = "cuda"
-    gdn_prefill_core_backend: str = "flashinfer"
     gdn_prefill_gate_backend: str = "auto"
 
     # Prefix Cache。默认 LRU；ARC 保留为显式可选策略。
@@ -72,10 +62,8 @@ class Config:
     # step_end 停步取末态；in_kernel 在 GDN 块起点导出，合法点不截断调度步。
     # None：Qwen3.5 + 前缀缓存 + token 预算 >= 64 时选 in_kernel，否则选 step_end。
     hybrid_state_materialization: str | None = None
-    # Qwen3.5 启用前缀缓存时，GPU / CPU 递归快照均为 BF16；未启用时 fp32 仅是占位且不分配快照。
-    hybrid_state_checkpoint_dtype: str | None = None
-    # Qwen3.5 活动递归状态固定 BF16，swap 原样复制；卷积状态仍按模型 dtype。
-    hybrid_state_active_dtype: str | None = None
+    # GPU / CPU 前缀快照与 swap 跟随递归活动态；卷积状态仍按模型 dtype。
+    gdn_state_dtype: str = "bf16"
 
     # Preemption recovery / hybrid swap。
     preemption_recovery: str = "auto"
@@ -96,9 +84,6 @@ class Config:
     quantization: str | None = None
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(init=False, default=None, repr=False)
     w8a8_producer_fusion: bool = True
-    # 分别固定为 'cuda' / 'cute'，字段保留供显式配置和 benchmark 记录。
-    w8a8_fp8_producer_backend: str | None = None
-    w8a8_fp8_gemm_backend: str | None = None
 
     # 投机解码。当前只支持 Qwen3.5 自带的 MTP 层做 draft：``mtp_model`` 指向
     # ``myvllm/quant/mtp_artifact.py`` 抽出的 BF16 ``mtp.*`` 产物目录。
@@ -106,12 +91,10 @@ class Config:
     num_speculative_tokens: int = DEFAULT_NUM_SPECULATIVE_TOKENS
     mtp_model: str | None = None
     mtp_draft_cuda_graph: bool = False
-    # 仅量化 draft 输出头；'unquantized' 使用目标头原精度，验证始终不受影响。
+    # 仅保留 FP8 配置值，用于显式配置与 benchmark 记录；不改变 Target Head 精度。
     mtp_draft_head_quantization: str = "fp8"
-    # auto 在 SM89 / SM120 的 BF16 MTP + FP8 Draft Head 上选 cute_fused，否则选 separate。
+    # MTP 由 BF16 CuTe Target Verify 限定为 SM120；FP8 Draft Head 默认选 cute_fused。
     mtp_draft_head_backend: str = "auto"
-    # 启用 MTP 时 auto 为非贪心 Verify 选 CuTe；Target 分布仍由同一个 Sampler.probs 构造。
-    mtp_rejection_backend: str = "auto"
     # draft 只在这个高频 token 子集上取 argmax（``myvllm/quant/mtp_draft_vocab.py`` 产出的 JSON）；
     # 验证仍用整词表，只影响接受率。None 表示 draft 用整词表。
     mtp_draft_vocab: str | None = None

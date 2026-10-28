@@ -11,7 +11,13 @@ import os
 from typing import Any
 
 # 编排侧规定了哪些字段必须回填；两边共用同一份清单，避免各记一半。
-from benchmark.config import MTP_FIELDS, RESOLVED_CONFIG_FIELDS, synthetic_prompt_tokens
+from benchmark.config import (
+    MTP_FIELDS,
+    RESOLVED_CONFIG_FIELDS,
+    engine_config_kwargs,
+    fixed_backend_fields,
+    synthetic_prompt_tokens,
+)
 
 
 def resolved_config(config) -> dict[str, Any]:
@@ -24,7 +30,7 @@ def resolved_config(config) -> dict[str, Any]:
         if not hasattr(config, name):
             raise AttributeError(f"Config 没有字段 {name}，回填清单与引擎已经不同步")
         out[name] = getattr(config, name)
-    return out
+    return {**out, **fixed_backend_fields(config.quantization, config.kvcache_dtype)}
 
 
 def hybrid_state_allocation(engine) -> dict[str, int]:
@@ -103,7 +109,7 @@ def op_readme_fp8_cell(req) -> dict:
             "stdout": "", "stderr": "", "error": ""}
 
     try:
-        engine = LLM(cfg["model_path"], **engine_kwargs)
+        engine = LLM(cfg["model_path"], **engine_config_kwargs(engine_kwargs))
     except (RuntimeError, ValueError, AssertionError, torch.cuda.OutOfMemoryError) as exc:
         return {**base, "error": f"engine_failed: {exc!r}"}
 

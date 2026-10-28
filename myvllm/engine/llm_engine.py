@@ -7,7 +7,6 @@ from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 
 from myvllm.config import Config
-from myvllm.engine.hybrid.transfer import HybridSwapTransfer
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.worker import GPUWorker
@@ -44,7 +43,7 @@ class LLM:
             swap = self.worker.resources.hybrid_swap_manager
             if swap is None:
                 raise RuntimeError("hybrid swap manager 未初始化")
-            self.scheduler.set_hybrid_swap_hooks(HybridSwapTransfer(swap, self.scheduler.stats))
+            self.scheduler.set_hybrid_swap_manager(swap)
         if self.scheduler.hybrid_host_index is not None:
             if self.worker.prefix_transfer is None:
                 raise RuntimeError("scheduler 开启了 GDN 检查点 CPU 层，但 worker 没有分配 host 池")
@@ -61,7 +60,7 @@ class LLM:
             return
         self.worker.exit()
         # 解除 scheduler 对两类传输资源的引用，避免 atexit 保留 GPU 池。
-        self.scheduler._hybrid_swap_hooks = None
+        self.scheduler._hybrid_swap_manager = None
         self.scheduler._hybrid_prefix_hooks = None
         del self.model_runner
         del self.worker
@@ -71,8 +70,12 @@ class LLM:
 
         Args:
             prompt: 原始文本或已编码 token id。
-            sampling_params: 该请求的生成参数。
+            sampling_params: 该请求的生成参数。MTP 只支持无 presence penalty 的贪心生成。
         """
+        if self.config.speculative_method == "mtp" and (
+            sampling_params.temperature != 0 or sampling_params.presence_penalty != 0
+        ):
+            raise ValueError("MTP BF16 CuTe Target Verify 要求 temperature=0 且 presence_penalty=0")
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)

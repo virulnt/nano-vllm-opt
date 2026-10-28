@@ -1,7 +1,6 @@
 """仅用于 MTP 提议的输出头，不修改目标模型或量化产物。"""
 
 import torch
-import torch.nn.functional as F
 
 from operators.gemm.fp8.cute import fp8_gemm, fp8_gemm_argmax
 from operators.quant.cuda import fp8_quant_per_token
@@ -13,20 +12,16 @@ class DraftLMHead:
         self, weight: torch.Tensor, token_ids: torch.Tensor | None, *,
         quantization: str, backend: str = "separate",
     ) -> None:
+        if quantization != "fp8":
+            raise ValueError(f"draft head 只支持 FP8 量化，实际为 {quantization!r}")
         if backend not in ("separate", "cute_fused"):
             raise ValueError(f"不支持的 draft head backend：{backend!r}")
-        if backend == "cute_fused" and (quantization != "fp8" or weight.dtype != torch.bfloat16):
-            raise ValueError("cute_fused draft head 要求 BF16 原权重和 FP8 量化")
+        if backend == "cute_fused" and weight.dtype != torch.bfloat16:
+            raise ValueError("cute_fused draft head 要求 BF16 原权重")
         self.backend = backend
         self.token_ids = token_ids
         self.vocab_size = weight.size(0) if token_ids is None else token_ids.numel()
         self.dtype = weight.dtype
-        self.weight_scale = None
-        if quantization == "unquantized":
-            self.weight = weight if token_ids is None else weight.index_select(0, token_ids)
-            return
-        if quantization != "fp8":
-            raise ValueError(f"不支持的 draft head 量化模式：{quantization!r}")
 
         # CuTe 要求 N 按 8 对齐。补齐行不能参与 argmax（有效 logits 可能全为负）。
         padded_size = (self.vocab_size + 7) // 8 * 8
@@ -47,8 +42,6 @@ class DraftLMHead:
         self.weight_scale[self.vocab_size:].fill_(1)
 
     def _logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        if self.weight_scale is None:
-            return F.linear(hidden, self.weight)
         payload, scale = fp8_quant_per_token(hidden)
         logits = fp8_gemm(payload, self.weight, scale, self.weight_scale, out_dtype=hidden.dtype)
         return logits[:, :self.vocab_size]

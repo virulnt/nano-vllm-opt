@@ -16,47 +16,83 @@ from dataclasses import dataclass, replace
 PATHS: dict[str, dict] = {
     "bf16_fp8kv": {
         "model_key": "bf16_model",
-        "kwargs": {"kvcache_dtype": "fp8_per_token_head", "attention_backend": "flashinfer",
-                   "kvcache_block_size": 16, "operator_backend": "cutlass", "enforce_eager": False},
+        "kwargs": {"kvcache_dtype": "fp8",
+                   "kvcache_block_size": 16, "enforce_eager": False},
     },
     "bf16_fp16kv": {
         "model_key": "bf16_model",
-        "kwargs": {"kvcache_dtype": "fp16", "attention_backend": "flashinfer",
-                   "kvcache_block_size": 256, "operator_backend": "cutlass",
+        "kwargs": {"kvcache_dtype": "bf16",
+                   "kvcache_block_size": 256,
                    "enforce_eager": False},
     },
     "w8a8_fp16kv": {
         "model_key": "fp8_model",
-        "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp16",
-                   "attention_backend": "flashinfer", "kvcache_block_size": 256,
-                   "operator_backend": "cutlass", "enforce_eager": False,
-                   "w8a8_fp8_producer_backend": "cuda",
-                   "w8a8_fp8_gemm_backend": "cute"},
+        "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "bf16",
+                   "kvcache_block_size": 256,
+                   "enforce_eager": False},
     },
     "w8a8_fp8kv": {
         "model_key": "fp8_model",
-        "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp8_per_token_head",
-                   "attention_backend": "flashinfer", "kvcache_block_size": 16,
-                   "operator_backend": "cutlass", "enforce_eager": False,
-                   "w8a8_fp8_producer_backend": "cuda",
-                   "w8a8_fp8_gemm_backend": "cute"},
+        "kwargs": {"quantization": "w8a8_fp8", "kvcache_dtype": "fp8",
+                   "kvcache_block_size": 16,
+                   "enforce_eager": False},
     },
 }
 
+
+def fixed_backend_fields(quantization: str | None, kvcache_dtype: str) -> dict:
+    """保留结果协议里的旧键；值描述固定实现，不从 recipe 回显。"""
+    w8a8 = quantization == "w8a8_fp8"
+    fp8_kv = kvcache_dtype in ("fp8", "fp8_per_token_head")
+    return {
+        "attention_backend": "flashinfer",
+        "operator_backend": "cutlass",  # 历史预设名，不表示 GEMM 实现。
+        "quantized_prefill_backend": "flashinfer" if fp8_kv else "auto",
+        "decode_qkv_preprocess_backend": "cuda",
+        "gdn_decode_frontend_backend": "cuda",
+        "gdn_prefill_core_backend": "flashinfer",
+        "w8a8_fp8_producer_backend": "cuda" if w8a8 else None,
+        "w8a8_fp8_gemm_backend": "cute" if w8a8 else None,
+    }
+
+
+def engine_config_kwargs(kwargs: dict) -> dict:
+    """迁移旧 recipe 的固定选项与 GDN 状态精度；不同路径不能静默换跑。"""
+    out = dict(kwargs)
+    fixed = fixed_backend_fields(out.get("quantization"), out.get("kvcache_dtype", "bf16"))
+    aliases = {"operator_backend": "cuda", "gdn_decode_frontend_backend": "auto",
+               "decode_qkv_preprocess_backend": "auto",
+               "quantized_prefill_backend": "auto", "w8a8_fp8_producer_backend": None,
+               "w8a8_fp8_gemm_backend": None, "attention_backend": None}
+    for name, expected in fixed.items():
+        if name in out:
+            requested = out.pop(name)
+            if requested != expected and not (name in aliases and requested == aliases[name]):
+                raise ValueError(f"旧 recipe 的 {name}={requested!r} 与固定实现 {expected!r} 不等价")
+    active = out.pop("hybrid_state_active_dtype", None)
+    checkpoint = out.pop("hybrid_state_checkpoint_dtype", None)
+    if active is not None or checkpoint is not None:
+        dtype = out.get("gdn_state_dtype", "bf16")
+        prefix = out.get("enable_prefix_cache", True)
+        # 关闭 prefix 时，旧 fp32 checkpoint 只是占位，未分配此格式。
+        old_checkpoint = dtype if prefix else "fp32"
+        if dtype != "bf16" or active not in (None, dtype) or checkpoint not in (None, old_checkpoint):
+            raise ValueError("旧 GDN recipe 的状态格式不可等价迁移；请在其原版本复现")
+        out["gdn_state_dtype"] = dtype
+    return out
+
+
 # Table 1 与 Table A 都不研究 prefix reuse，必须显式关闭；依赖 Config 默认值会让两表
 # 静默跑在 `enable_prefix_cache=True`，与冻结协议不符。Table 2 在自己的臂定义里重新开启。
-# Qwen3.5 的 decode 前端只有 CUDA 实现，auto 必然解析为 cuda；请求值写成解析结果，否则 check_resolved 判漂移。
-_FUSION_OFF = {"gdn_decode_frontend_backend": "cuda", "w8a8_producer_fusion": False,
+_FUSION_OFF = {"w8a8_producer_fusion": False,
                "enable_prefix_cache": False}
 # 最终 FP8 stack 融合全开，含 decode core。
-_FUSION_ON = {"gdn_decode_frontend_backend": "cuda", "gdn_decode_core_backend": "cuda",
-              "w8a8_producer_fusion": True, "w8a8_fp8_producer_backend": "cuda",
-              "enable_prefix_cache": False}
+_FUSION_ON = {"gdn_decode_core_backend": "cuda",
+              "w8a8_producer_fusion": True, "enable_prefix_cache": False}
 
 # TableSpec 保留结果解析所需的臂身份；可执行臂只比较 CUDA core 上的 producer 融合。
 FUSION_ARMS: dict[str, dict] = {
-    "core_only": {"path": "w8a8_fp8kv", "gdn_decode_frontend_backend": "cuda",
-                  "gdn_decode_core_backend": "cuda", "w8a8_producer_fusion": False,
+    "core_only": {"path": "w8a8_fp8kv", "gdn_decode_core_backend": "cuda", "w8a8_producer_fusion": False,
                   "enable_prefix_cache": False},
     "core_producer": {"path": "w8a8_fp8kv", **_FUSION_ON},
 }
@@ -64,8 +100,7 @@ FUSION_ARMS: dict[str, dict] = {
 # 容量/PPL 默认关闭 producer 融合，GDN 使用 CUDA core。
 # BF16 档不写 `w8a8_producer_fusion`——没有 W8A8 时显式传 False 会被 Config 拒绝。
 QUANT_ARMS: dict[str, dict] = {
-    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "cuda",
-                     "enable_prefix_cache": False},
+    "bf16_fp16kv": {"path": "bf16_fp16kv", "enable_prefix_cache": False},
     "w8a8_fp16kv": {"path": "w8a8_fp16kv", **_FUSION_OFF},
     "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_OFF},
 }
@@ -73,8 +108,7 @@ QUANT_ARMS: dict[str, dict] = {
 # Table A 的 TPOT 使用生产融合栈重测。BF16 没有 producer fusion，但仍开启 GDN
 # frontend；两个 W8A8 档同时开启 GDN frontend 和 producer fusion。
 QUANT_TPOT_ARMS: dict[str, dict] = {
-    "bf16_fp16kv": {"path": "bf16_fp16kv", "gdn_decode_frontend_backend": "cuda",
-                     "enable_prefix_cache": False},
+    "bf16_fp16kv": {"path": "bf16_fp16kv", "enable_prefix_cache": False},
     "w8a8_fp16kv": {"path": "w8a8_fp16kv", **_FUSION_ON},
     "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_ON},
 }
@@ -83,7 +117,7 @@ QUANT_TPOT_ARMS: dict[str, dict] = {
 FINAL_FP8_STACK = {"path": "w8a8_fp8kv", **_FUSION_ON}
 
 MTP_FIELDS = ("speculative_method", "num_speculative_tokens", "mtp_model", "mtp_draft_cuda_graph",
-              "mtp_draft_head_quantization", "mtp_draft_head_backend", "mtp_rejection_backend",
+              "mtp_draft_head_quantization", "mtp_draft_head_backend",
               "gdn_verify_core_backend")
 
 QWEN35_PRODUCER_FIELDS = (
@@ -92,15 +126,13 @@ QWEN35_PRODUCER_FIELDS = (
 
 # 每格结果里必须回填的真实 Config 字段。少一个都会让「这格到底跑的什么」答不上来。
 RESOLVED_CONFIG_FIELDS = (
-    "model", "quantization", "kvcache_dtype", "attention_backend", "operator_backend",
-    "kvcache_block_size", "gdn_decode_frontend_backend", "gdn_decode_core_backend",
+    "model", "quantization", "kvcache_dtype",
+    "kvcache_block_size", "gdn_decode_core_backend",
     "w8a8_producer_fusion",
-    "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend", "enforce_eager",
+    "enforce_eager",
     "enable_prefix_cache", "max_model_len", "max_num_batched_tokens", "max_num_seqs",
     "gpu_memory_utilization", "num_kvcache_blocks", "preemption_recovery", "preemption_watermark",
-    # 检查点格式可以随活动态变化，记录解析后的格式与取得方式。
-    "hybrid_state_checkpoint_dtype", "hybrid_state_materialization",
-    "hybrid_state_active_dtype", "quantized_prefill_backend",
+    "gdn_state_dtype", "hybrid_state_materialization",
     *QWEN35_PRODUCER_FIELDS,
 )
 
@@ -173,9 +205,8 @@ TABLES: dict[str, TableSpec] = {
         statistic="reduction",
         # 各臂在 frozen 配置中显式钉同一个 num_kvcache_blocks；因此不能把它列为允许差异，
         # comparability 必须用 resolved 值逐 (scenario, seed) 验证实际 KV 容量相同。
-        # checkpoint dtype / materialization 的 auto 默认按 enable_prefix_cache 解析，no_prefix 没有
-        # checkpoint，解析值与另两臂不同是预期；两个 checkpoint 臂之间的一致性由 summary 按场景
-        # 核对（`checkpoint_budget`）。
+        # no_prefix 没有 checkpoint，materialization 可不同；旧结果还记录独立 checkpoint dtype。
+        # 两个 checkpoint 臂的一致性仍由 summary 按场景核对。
         allowed_diff_fields=_HOST_CHECKPOINT_FIELDS | {
             "enable_prefix_cache", "hybrid_state_checkpoint_dtype", "hybrid_state_materialization"},
         min_pairs=6,
@@ -304,8 +335,7 @@ ARM_TABLES: dict[str, dict[str, dict]] = {
 # PPL 的 production 集与 Table A TPOT 同为生产融合栈，用于验证最终部署路径而非无融合路径。
 ARM_SETS: dict[str, dict[str, dict[str, dict]]] = {
     "tableA_capacity": {"mtp_capacity": {
-        "bf16_fp8kv": {"path": "bf16_fp8kv", "gdn_decode_frontend_backend": "cuda",
-                       "enable_prefix_cache": False},
+        "bf16_fp8kv": {"path": "bf16_fp8kv", "enable_prefix_cache": False},
         "w8a8_fp8kv": {"path": "w8a8_fp8kv", **_FUSION_ON},
     }},
     "tableA_ppl": {"production": QUANT_TPOT_ARMS},

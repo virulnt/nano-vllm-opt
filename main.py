@@ -32,7 +32,6 @@ _MTP_OPTION_FIELDS = (
     "mtp_draft_head_quantization",
     "mtp_draft_head_backend",
     "mtp_draft_vocab",
-    "mtp_rejection_backend",
 )
 
 
@@ -58,10 +57,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="启用模型的 thinking mode（默认关闭以优先响应速度）",
     )
     parser.add_argument(
-        "--fp8-kv",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Qwen3.5 使用 FP8 per-token-head KV（默认启用；关闭后使用原精度 KV + FlashInfer）",
+        "--kv-cache-dtype", choices=("bf16", "fp8"),
+        help="KV 存储精度（默认 BF16；FP8 使用 per-token-head scale）",
     )
     parser.add_argument(
         "--mtp",
@@ -75,19 +72,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="MTP 每步最多提议的 draft 数 k（默认 %(default)s）",
     )
     parser.add_argument("--mtp-draft-cuda-graph", action="store_true", default=None, help="启用逐步 Draft CUDA Graph")
-    parser.add_argument("--mtp-draft-head-quantization", choices=("fp8", "unquantized"), help="Draft Head 精度对照")
+    parser.add_argument("--mtp-draft-head-quantization", choices=("fp8",), help="Draft Head 固定为 FP8")
     parser.add_argument(
         "--mtp-draft-head-backend", choices=("auto", "separate", "cute_fused"),
-        help="默认 auto：SM89 / SM120 上的 FP8 Draft Head 用 cute_fused，否则用 separate",
+        help="FP8 Draft Head 后端（默认 auto，选 cute_fused）",
     )
     parser.add_argument("--mtp-draft-vocab", help="Draft 子集的 token_ids JSON；不改变 Target 词表")
-    parser.add_argument(
-        "--mtp-rejection-backend", choices=("auto", "torch", "cute"),
-        help="非贪心 MTP 拒绝采样后端（默认 auto，选 cute）",
-    )
     args = parser.parse_args(argv)
     if args.mtp is not None and args.mode != "qwen35":
         parser.error("--mtp 仅支持 --mode qwen35")
+    if args.mtp is not None and args.kv_cache_dtype != "fp8":
+        parser.error("--mtp 要求 --kv-cache-dtype fp8")
+    if args.mtp is not None and args.temperature != 0:
+        parser.error("--mtp 要求 --temperature 0")
     if args.mtp is None and any(getattr(args, field) is not None for field in _MTP_OPTION_FIELDS):
         parser.error("MTP 相关选项需要 --mtp")
     if args.output_format != "text" and not args.print_mode:
@@ -111,14 +108,10 @@ def build_request(prompt: str | None, piped_input: str) -> str | None:
 
 def build_llm(path: str, args: argparse.Namespace) -> LLM:
     """按选定模式构造离线 LLM。"""
+    kv_options = {"kvcache_dtype": args.kv_cache_dtype} if args.kv_cache_dtype else {}
     if args.mode == "llm":
-        if args.fp8_kv:
-            raise ValueError("--fp8-kv 仅支持 --mode qwen35")
-        return LLM(path, tensor_parallel_size=1)
+        return LLM(path, **kv_options)
 
-    # eager、GDN decode 前端融合、producer 量化融合、prefix cache、GDN checkpoint 的
-    # GPU/CPU 两层与 hybrid_swap 抢占恢复都由 Config 在 Qwen3.5 上按默认值解析；这里只定
-    # KV dtype 绑定的一组与 CLI 的批大小。
     speculative = (
         {"speculative_method": "mtp", "num_speculative_tokens": args.spec_tokens, "mtp_model": args.mtp}
         if args.mtp is not None
@@ -129,13 +122,10 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
     return LLM(
         path,
         **speculative,
-        attention_backend="flashinfer",
-        kvcache_dtype="fp8_per_token_head" if args.fp8_kv else "fp16",
-        kvcache_block_size=16 if args.fp8_kv else 256,
+        **kv_options,
         max_num_batched_tokens=1024,
         max_num_seqs=2,
         gpu_memory_utilization=0.9,
-        operator_backend="cutlass",
     )
 
 

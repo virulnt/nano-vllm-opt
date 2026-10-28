@@ -14,7 +14,7 @@ class WorkerRequest:
     quantization: str | None
     config: dict
     # KV Cache 精度轴，与 quantization 正交；默认 fp16 保持旧调用点行为不变。
-    kvcache_dtype: str = "fp16"
+    kvcache_dtype: str = "bf16"
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self), ensure_ascii=False)

@@ -284,26 +284,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # warmup 后由 HybridStatePool 绑定。
         self.conv_state_cache = torch.tensor([])
         self.recurrent_state_cache = torch.tensor([])
-        # FP8 活动态时为本层缩放因子视图 (capacity, HV, V)，recurrent_state_cache 为 8-bit 负载；
-        # FP32 活动态时为空，recurrent_state_cache 就是 FP32 状态。
-        self.recurrent_scale_cache = torch.tensor([])
         # 本层在 GDN 检查点池里的视图，仅供 in_kernel 前向中途导出；由 HybridStateCheckpointPool 绑定。
         self.checkpoint_conv_states = torch.tensor([])
         self.checkpoint_recurrent_states = torch.tensor([])
-        # FP8 检查点池时为本层缩放因子视图 (capacity, HV, V)，FP32 池时为空。
-        self.checkpoint_recurrent_scales = torch.tensor([])
-
         # core 内 per-token 量化的计数器（int32，全 0、自复位）；只在 graph capture 之外分配或扩容，
         # 扩容时旧 buffer 留在 _retired_token_counters 里，已捕获的 graph 仍引用它们。
         self._token_counters = torch.tensor([], dtype=torch.int32)
         self._retired_token_counters: list[torch.Tensor] = []
 
-        # decode frontend 只有 CUDA 实现；None 表示尚未由 set_gdn_decode_frontend_backend 绑定。
         self.verify_core_backend = "cuda"
-        self.decode_frontend_backend = None
         self.decode_core_backend = "cuda"
         self.prefill_conv_backend = "torch"
-        self.prefill_core_backend = "flashinfer"
         self.prefill_gate_backend = "torch"
         self.flashinfer_workspace = {}
 
@@ -411,8 +402,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             gdn_decode_core_gated_norm_packed,
         )
 
-        if self.decode_frontend_backend != "cuda":
-            raise RuntimeError("CUDA GDN core 要求 decode_frontend_backend='cuda'")
         if self.conv_state_cache.numel() == 0 or self.recurrent_state_cache.numel() == 0:
             raise RuntimeError("CUDA GDN core 需要已绑定 conv/recurrent state")
 
@@ -425,7 +414,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("GDN state_slots 与序列数不一致")
 
         projected_qkv, z = self._split_qkvz(qkvz)
-        state_scale = self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None
         # in_proj GEMM → (conv →) core 以 PDL 串接（sm_90+）：state_slots 是 forward 前写好的 decode metadata，
         # 前驱都不写它，满足 programmatic_launch.cuh 的前驱契约。sm_90+ 上 conv 融进 core（cluster），
         # 更早的架构仍是 causal_conv_update_packed + core 两个 kernel，数值逐位相同。
@@ -454,7 +442,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 context.state_slots,
                 self.norm.weight,
                 self._counters_for(mixed_qkv.shape[0], mixed_qkv.device),
-                state_scale=state_scale,
                 num_key_heads=self.num_key_heads,
                 head_dim=self.key_head_dim,
                 norm_eps=self.norm.eps,
@@ -471,7 +458,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.recurrent_state_cache,
             context.state_slots,
             self.norm.weight,
-            state_scale=state_scale,
             num_key_heads=self.num_key_heads,
             head_dim=self.key_head_dim,
             norm_eps=self.norm.eps,
@@ -658,7 +644,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 projected_qkv, self.conv_state_cache, taps, verify.state_slots, verify.out_slots,
                 verify.verify_cu, programmatic=True,
             )
-        state_scale = self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None
         if fused_conv:
             from operators.recurrent.gdn.cute.kernel import verify5_conv_gated
 
@@ -693,7 +678,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 verify.verify_cu,
                 self.norm.weight,
                 self._counters_for(rows, mixed_qkv.device),
-                state_scale=state_scale,
                 num_key_heads=self.num_key_heads,
                 head_dim=self.key_head_dim,
                 norm_eps=self.norm.eps,
@@ -712,7 +696,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 verify.out_slots,
                 verify.verify_cu,
                 self.norm.weight,
-                state_scale=state_scale,
                 num_key_heads=self.num_key_heads,
                 head_dim=self.key_head_dim,
                 norm_eps=self.norm.eps,
@@ -752,10 +735,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             beta = b.sigmoid().view(1, -1, self.num_value_heads)
             gate = (-self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)).view(1, -1, self.num_value_heads)
 
-        if self.prefill_core_backend != "flashinfer":
-            raise RuntimeError(f"GDN 预填充只有 FlashInfer 实现，当前 prefill_core_backend={self.prefill_core_backend!r}")
         has_cache = self.recurrent_state_cache.numel() > 0
-        # FlashInfer 按 state_slots 行直接读写活动状态池（含 8-bit 编解码）。
+        # FlashInfer 按 state_slots 行读写活动态，内部工作区仍为 FP32。
         if context.gdn_exports is not None:
             output, _ = self._chunk_with_exports(query, key, value, gate, beta, context, qk_normalized)
         else:
@@ -766,7 +747,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 query_lengths=context.query_lengths, workspace=self.flashinfer_workspace,
                 use_qk_l2norm_in_kernel=not qk_normalized,
                 state_pool=self.recurrent_state_cache if has_cache else None,
-                state_pool_scales=self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None,
                 state_pool_rows=context.state_slots if has_cache else None,
             )
         return self._project_output(output, z)
@@ -792,13 +772,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             context.gdn_exports.export_slot,
             self.checkpoint_recurrent_states,
             use_qk_l2norm_in_kernel=not qk_normalized,
-            export_scales=self.checkpoint_recurrent_scales if self.checkpoint_recurrent_scales.numel() else None,
             query_lengths=context.query_lengths,
             export_rows=context.gdn_exports.slots,
             export_plan=getattr(context.gdn_exports, "flashinfer_plan", None),
             workspace=self.flashinfer_workspace,
             state_pool=self.recurrent_state_cache,
-            state_pool_scales=self.recurrent_scale_cache if self.recurrent_scale_cache.numel() else None,
             state_pool_rows=context.state_slots,
         )
 
@@ -906,6 +884,11 @@ class Qwen3_5Model(nn.Module):
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(Qwen3_5DecoderLayer(config, i) for i in range(config.num_hidden_layers))
+        # GDN 层串行消费前向结果，共用 FP32 工作区，避免每层各保留一份。
+        workspace = {}
+        for layer in self.layers:
+            if layer.layer_type == "linear_attention":
+                layer.linear_attn.flashinfer_workspace = workspace
         self.norm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -944,11 +927,6 @@ class Qwen3_5ForCausalLM(nn.Module):
         prefix = "model.language_model."
         return "model." + name[len(prefix) :] if name.startswith(prefix) else name
 
-    def set_gdn_decode_frontend_backend(self, backend: str) -> int:
-        if backend != "cuda":
-            raise ValueError(f"未知 GDN decode frontend backend {backend!r}")
-        return self._set_gdn_backend("decode_frontend_backend", backend)
-
     def set_gdn_prefill_conv_backend(self, backend: str) -> int:
         if backend not in ("torch", "cuda"):
             raise ValueError(f"未知 GDN prefill conv backend {backend!r}")
@@ -958,16 +936,6 @@ class Qwen3_5ForCausalLM(nn.Module):
         if backend not in ("torch", "cute"):
             raise ValueError(f"未知 GDN prefill gate backend {backend!r}")
         return self._set_gdn_backend("prefill_gate_backend", backend)
-
-    def set_gdn_prefill_core_backend(self, backend: str) -> int:
-        if backend != "flashinfer":
-            raise ValueError(f"未知 GDN prefill core backend {backend!r}")
-        # 所有层在同一流串行消费输出；共享工作区避免每层保留 M 份 FP32 检查点造成显存倍增。
-        workspace = {}
-        for module in self.modules():
-            if isinstance(module, Qwen3_5GatedDeltaNet):
-                module.flashinfer_workspace = workspace
-        return self._set_gdn_backend("prefill_core_backend", backend)
 
     def set_decode_qkv_preprocess_backend(self, backend: str) -> int:
         if backend not in ("cuda", "unfused"):

@@ -9,7 +9,6 @@ import json
 
 import torch
 
-from myvllm.engine.kv.backend import build_kv_backend, set_kv_backend
 from myvllm.layers.linear import (
     Linear,
     set_quant_mode,
@@ -18,11 +17,8 @@ from myvllm.layers.linear import (
 )
 from myvllm.models.qwen3_5 import Qwen3_5Attention, Qwen3_5ForCausalLM
 from myvllm.utils.loader import load_model
-from operators.recurrent.gdn.state_format import (
-    FLOAT_STATE_DTYPES,
-    QUANTIZED_CHECKPOINT_DTYPES,
-    checkpoint_payload_dtype,
-)
+from operators.recurrent.gdn.state_format import FLOAT_STATE_DTYPES
+
 
 def build_and_load_model(config):
     """在调用方已设置 CUDA default dtype/device 后构造并加载模型。"""
@@ -68,9 +64,9 @@ def _check_cute_gemm_support() -> None:
     try:
         import cutlass.cute  # noqa: F401
     except ImportError as exc:
-        raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 nvidia-cutlass-dsl==4.6.1") from exc
+        raise RuntimeError("CuTe FP8 GEMM 需要 nvidia-cutlass-dsl==4.6.1") from exc
     if torch.cuda.get_device_capability() < (8, 9):
-        raise RuntimeError("w8a8_fp8_gemm_backend='cute' 需要 sm_89+ FP8 tensor core")
+        raise RuntimeError("CuTe FP8 GEMM 需要 sm_89+ FP8 tensor core")
 
 
 def _warmup_cute_gemm(model, config) -> None:
@@ -98,9 +94,8 @@ def _warmup_cute_gemm(model, config) -> None:
     )
 
 
-def install_process_backends(config) -> None:
-    """安装当前 worker 的进程级 backend，并提前校验 FP8 GEMM 依赖。"""
-    set_kv_backend(build_kv_backend(config.kvcache_dtype, config.attention_backend, config.quantized_prefill_backend))
+def install_quantization(config) -> None:
+    """在构造 Linear / producer 前安装量化配置，提前校验 FP8 GEMM 依赖。"""
     set_quant_mode(config.quantization)
     # 量化模块集合以产物为准，不能由全局 dtype 推断；BF16 模型使用空集。
     set_quantized_module_names(config.quant_artifact_metadata.quantized_modules if config.quant_artifact_metadata else ())
@@ -143,11 +138,7 @@ def _warmup_gdn_decode_core(config) -> None:
     conv_dim = 2 * key_heads * head_dim + value_heads * hf_config.linear_value_head_dim
     device = torch.device("cuda", torch.cuda.current_device())
     value_dim = hf_config.linear_value_head_dim
-    # 每种存储格式有独立的零 spill 门禁，按实际池格式预热。
-    state_format = config.hybrid_state_active_dtype
-    quantized_state = state_format in QUANTIZED_CHECKPOINT_DTYPES
-    state_dtype = checkpoint_payload_dtype(state_format) if quantized_state else FLOAT_STATE_DTYPES[state_format]
-    state = torch.zeros(1, value_heads, head_dim, value_dim, dtype=state_dtype, device=device)
+    state = torch.zeros(1, value_heads, head_dim, value_dim, dtype=FLOAT_STATE_DTYPES[config.gdn_state_dtype], device=device)
     if config.gdn_decode_core_backend == "cute":
         from operators.recurrent.gdn.cute import gdn_decode_core_packed
         from operators.recurrent.gdn.cute.gated_norm import gated_norm
@@ -173,10 +164,6 @@ def _warmup_gdn_decode_core(config) -> None:
         state,
         torch.zeros(1, dtype=torch.int64, device=device),
         torch.ones(value_dim, dtype=torch.bfloat16, device=device),
-        # 显式 FP32：模型构造期把进程默认 dtype 设成了 BF16。
-        state_scale=(
-            torch.zeros(1, value_heads, value_dim, dtype=torch.float32, device=device) if quantized_state else None
-        ),
         num_key_heads=key_heads,
         head_dim=head_dim,
         norm_eps=hf_config.rms_norm_eps,
@@ -208,14 +195,10 @@ def _warmup_gdn_flashinfer(config) -> None:
     if config.hybrid_state_materialization == "in_kernel":
         slots = torch.full(((tokens + 63) // 64,), -1, dtype=torch.int32, device=device)
         slots[1] = 0
-        state_format = config.hybrid_state_checkpoint_dtype
-        quantized = state_format in QUANTIZED_CHECKPOINT_DTYPES
-        payload_dtype = checkpoint_payload_dtype(state_format) if quantized else FLOAT_STATE_DTYPES[state_format]
-        payload = torch.empty(1, heads, dk, dv, dtype=payload_dtype, device=device)
-        scales = torch.empty(1, heads, dv, device=device, dtype=torch.float32) if quantized else None
+        payload = torch.empty_like(state, dtype=FLOAT_STATE_DTYPES[config.gdn_state_dtype])
         chunk_gated_delta_rule_flashinfer(
             q, q, v, g, beta, state, cu, slots, payload,
-            export_scales=scales, query_lengths=(tokens,),
+            query_lengths=(tokens,),
         )
     torch.cuda.synchronize()
 
@@ -244,52 +227,23 @@ def bind_qwen35_cute_producers(model, mtp, config) -> None:
 def bind_model_backends(model, config, enforce_eager: bool) -> int:
     """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
     _warmup_cute_gemm(model, config)
-    qkv_binder = getattr(model, "set_decode_qkv_preprocess_backend", None)
-    if qkv_binder is not None:
-        if config.decode_qkv_preprocess_backend == "cuda":
-            from operators.quant.cuda import load_extension as load_quant_extension
+    from operators.quant.cuda import load_extension as load_quant_extension
 
-            load_quant_extension()  # 服务前完成 JIT，graph capture 时不再编译
-        qkv_binder(config.decode_qkv_preprocess_backend)
-    elif config.decode_qkv_preprocess_backend != "unfused":
-        raise RuntimeError(f"当前模型不支持 decode_qkv_preprocess_backend={config.decode_qkv_preprocess_backend!r}")
-    backend = config.gdn_decode_frontend_backend
-    binder = getattr(model, "set_gdn_decode_frontend_backend", None)
-    if binder is None:
-        # 非 GDN 模型：preflight 让 frontend 与 core 都保持 auto，两者都不参与前向。
-        if backend != "auto":
-            raise RuntimeError(f"当前模型不支持 gdn_decode_frontend_backend={backend!r}")
-        if config.gdn_decode_core_backend != "auto":
-            raise RuntimeError(f"当前模型不支持 gdn_decode_core_backend={config.gdn_decode_core_backend!r}")
-        return 0
-    if backend == "cuda":
-        capability = torch.cuda.get_device_capability()
-        if capability not in {(8, 9), (12, 0)}:
-            raise RuntimeError(f"CUDA GDN decode frontend v1 只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
-        from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
+    load_quant_extension()  # capture 前完成 QKV CUDA 扩展的 JIT。
+    model.set_decode_qkv_preprocess_backend("cuda")
 
-        load_gdn_extension()
-        _warmup_gdn_decode_frontend(config)
-    layers = binder(backend)
-    # 有 decode frontend setter 的模型（Qwen3.5）同样持有 prefill conv setter；两者一起绑定。
+    capability = torch.cuda.get_device_capability()
+    if capability not in {(8, 9), (12, 0)}:
+        raise RuntimeError(f"CUDA GDN decode frontend 只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
+    from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
+
+    load_gdn_extension()
+    _warmup_gdn_decode_frontend(config)
     prefill_conv = config.gdn_prefill_conv_backend
-    if prefill_conv == "cuda":
-        capability = torch.cuda.get_device_capability()
-        if capability not in {(8, 9), (12, 0)}:
-            raise RuntimeError(f"CUDA GDN prefill conv 只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
-        from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
-
-        # 服务前完成 JIT 构建，避免首个预填充请求承担编译时间；已构建时是 no-op。
-        load_gdn_extension()
-    model.set_gdn_prefill_conv_backend(prefill_conv)
-    prefill_core = config.gdn_prefill_core_backend
-    model.set_gdn_prefill_core_backend(prefill_core)
+    layers = model.set_gdn_prefill_conv_backend(prefill_conv)
     _warmup_gdn_flashinfer(config)
     core = config.gdn_decode_core_backend
-    core_binder = getattr(model, "set_gdn_decode_core_backend", None)
-    if core_binder is None:
-        raise RuntimeError("当前模型有 GDN frontend setter 却没有 decode core setter")
-    core_binder(core)
+    model.set_gdn_decode_core_backend(core)
     _warmup_gdn_decode_core(config)
     if config.gdn_verify_core_backend == "cute":
         model.set_gdn_verify_core_backend("cute")
@@ -297,11 +251,11 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
         "GDN_DECODE_FRONTEND "
         + json.dumps(
             {
-                "backend": backend,
+                "backend": "cuda",
                 "core": core,
                 "verify_core": config.gdn_verify_core_backend,
                 "prefill_conv": prefill_conv,
-                "prefill_core": prefill_core,
+                "prefill_core": "flashinfer",
                 "layers": layers,
                 "enforce_eager": enforce_eager,
                 "graph_policy": "hybrid-exact-bucket-v1",

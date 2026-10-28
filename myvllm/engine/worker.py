@@ -7,24 +7,26 @@ from pathlib import Path
 
 import torch
 
-from myvllm.engine.hybrid.transfer import HybridPrefixTransferManager
+from myvllm.engine.hybrid.prefix_offload import HybridPrefixTransferManager
+from myvllm.engine.kv.backend import KVAttention
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.engine.runtime_backends import (
     bind_model_backends,
     bind_qwen35_cute_producers,
     build_and_load_model,
     build_and_load_mtp,
-    install_process_backends,
+    install_quantization,
 )
 from myvllm.engine.runtime_memory import allocate_runtime_resources
 from myvllm.engine.sequence import Sequence
+from myvllm.layers.attention import Attention
 from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 
 
 class GPUWorker:
     """拥有单卡设备、模型与运行时资源；不管理 scheduler 的主机状态。
 
-    引擎直接调用 runner，无跨进程 RPC；前缀传输 hook 由 ``prefix_transfer`` 实现。
+    引擎直接调用 runner，无跨进程 RPC；前缀传输由 ``HybridPrefixTransferManager`` 管理。
     """
 
     def __init__(self, config) -> None:
@@ -37,13 +39,19 @@ class GPUWorker:
         torch.cuda.set_device(self.device)
         default_dtype = torch.get_default_dtype()
         try:
-            install_process_backends(config)
+            install_quantization(config)
 
             torch.set_default_dtype(config.hf_config.dtype)
             torch.set_default_device("cuda")
             self.model = build_and_load_model(config)
             # MTP 共用目标 embedding；独立的 draft 输出头由 runner 准备。MTP 的一层 KV 随主模型一起绑定。
             self.mtp = build_and_load_mtp(config)
+            kv_attention = KVAttention(config.kvcache_dtype)
+            for model in (self.model, self.mtp):
+                if model is not None:
+                    for module in model.modules():
+                        if isinstance(module, Attention):
+                            module.kv_attention = kv_attention
             self.runner = ModelRunner(config, self.model, self.mtp)
             self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, config.enforce_eager)
             bind_qwen35_cute_producers(self.model, self.mtp, config)
@@ -61,7 +69,7 @@ class GPUWorker:
                 self._assert_cudagraph_capture_ready()
                 if self.mtp is not None:
                     # Draft Graph 不包含首遍 KV 写入或 Target 校验，单独捕获和开关。
-                    from myvllm.engine.spec_graph import MTPDraftGraphs, SpecVerifyGraphs
+                    from myvllm.engine.cudagraph import MTPDraftGraphs, SpecVerifyGraphs
 
                     self.runner.spec_graphs = SpecVerifyGraphs(
                         config, self.model, config.kvcache_block_size, self.device, self.runner.attention_runtime

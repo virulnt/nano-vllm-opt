@@ -6,11 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from operators.recurrent.gdn.state_format import (
-    FLOAT_STATE_DTYPES,
-    QUANTIZED_CHECKPOINT_DTYPES,
-    checkpoint_fields,
-)
+from operators.recurrent.gdn.state_format import FLOAT_STATE_DTYPES, checkpoint_fields
 
 
 def _gdn_dims(hf_config) -> tuple[int, int, int, int, int, int]:
@@ -35,7 +31,7 @@ def _gdn_dims(hf_config) -> tuple[int, int, int, int, int, int]:
     )
 
 
-def hybrid_state_bytes(hf_config, capacity: int, dtype: str = "fp32") -> int:
+def hybrid_state_bytes(hf_config, capacity: int, dtype: str = "bf16") -> int:
     """返回 ``capacity`` 份指定格式 GDN state 的字节数。
 
     活动态、GPU 检查点、host 层与 staging 共用 ``CheckpointLayout`` 字段表，同格式时每槽字节相同，
@@ -57,7 +53,9 @@ class CheckpointLayout:
     fields: tuple[tuple[str, tuple[int, ...], torch.dtype], ...]
 
     @classmethod
-    def from_config(cls, hf_config, dtype: str = "fp32") -> "CheckpointLayout":
+    def from_config(cls, hf_config, dtype: str = "bf16") -> "CheckpointLayout":
+        if dtype not in FLOAT_STATE_DTYPES:
+            raise ValueError(f"GDN serving 状态池只接受浮点状态，实际 {dtype!r}")
         layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config)
         return cls(
             dtype,
@@ -84,35 +82,15 @@ class CheckpointLayout:
         return tensors
 
 
-def transcode_state(
-    src_dtype: str, src: tuple[torch.Tensor, ...], dst_dtype: str, dst: tuple[torch.Tensor, ...]
-) -> None:
-    """按 CheckpointLayout 字段顺序搬运状态，各字段以层维开头。
-
-    同格式逐字段拷贝；FP32 和 BF16 直接转换；浮点与 FP8 间按列 absmax 编解码。
-    """
-    dst[0].copy_(src[0])
-    if src_dtype == dst_dtype:
-        for destination, source in zip(dst[1:], src[1:], strict=True):
-            destination.copy_(source)
-        return
-    if src_dtype in FLOAT_STATE_DTYPES and dst_dtype in FLOAT_STATE_DTYPES:
-        dst[1].copy_(src[1])
-        return
-    if src_dtype in FLOAT_STATE_DTYPES and dst_dtype in QUANTIZED_CHECKPOINT_DTYPES:
-        from operators.recurrent.gdn.cuda.kernel import checkpoint_quantize_state
-
-        checkpoint_quantize_state(src[1], dst[1], dst[2])
-        return
-    if src_dtype in QUANTIZED_CHECKPOINT_DTYPES and dst_dtype in FLOAT_STATE_DTYPES:
-        from operators.recurrent.gdn.cuda.kernel import checkpoint_dequantize_state
-
-        checkpoint_dequantize_state(src[1], src[2], dst[1])
-        return
-    raise ValueError(f"不支持的 GDN state 格式转换 {src_dtype!r} -> {dst_dtype!r}")
+def copy_state(src: tuple[torch.Tensor, ...], dst: tuple[torch.Tensor, ...]) -> None:
+    """复制同布局的 GDN 槽；不能借 copy_ 隐式转换 dtype 或广播。"""
+    if len(src) != len(dst) or any(a.dtype != b.dtype or a.shape != b.shape for a, b in zip(src, dst)):
+        raise ValueError("GDN 槽的字段、shape 与 dtype 必须一致")
+    for source, destination in zip(src, dst, strict=True):
+        destination.copy_(source)
 
 
-def host_checkpoint_capacity(hf_config, host_bytes: int, dtype: str = "fp32") -> int:
+def host_checkpoint_capacity(hf_config, host_bytes: int, dtype: str = "bf16") -> int:
     """按 Host 字节预算计算 GDN 检查点容量。"""
     if host_bytes < 0:
         raise ValueError(f"hybrid_state_host_bytes 必须非负，实际 {host_bytes}")
@@ -135,7 +113,6 @@ def host_checkpoint_capacity(hf_config, host_bytes: int, dtype: str = "fp32") ->
 class HybridStatePool:
     """固定容量的 GDN 活动池，与同格式检查点共用字段表，槽维位于层维之后。
 
-    FP32/BF16 存 conv_states / recurrent_states；8-bit 存 conv_states / recurrent_q / recurrent_scale。
     每条序列的已提交槽供普通前向、前缀保存与 swap 使用。MTP 另持备用槽逐位置写入；
     接受 n 个 token 后将 verify_slots[n-1] 提升为已提交槽，其余归为备用，无状态拷贝。
     """
@@ -145,7 +122,7 @@ class HybridStatePool:
         hf_config,
         capacity: int,
         device: torch.device,
-        dtype: str = "fp32",
+        dtype: str = "bf16",
         spare_slots_per_sequence: int = 0,
     ) -> None:
         if capacity < 1:
@@ -221,7 +198,6 @@ class HybridStatePool:
             ]
         # 从零开始的请求依赖零初值；整片覆盖的 restore 不读它，清零只是多一次 memset。
         if zero:
-            # 8-bit 下负载与缩放因子同时清零：反量化结果为 0，与 FP32 零初值一致。
             for field in self.slot_fields(slot):
                 field.zero_()
         self._sequence_to_slot[sequence_id] = slot
@@ -290,18 +266,14 @@ class HybridStatePool:
 
 
 class HybridStateCheckpointPool:
-    """设备侧 GDN prefix checkpoint 存储。
-
-    ``"fp32"`` 和 ``"bf16"`` 字段为 ``conv_states`` / ``recurrent_states``；``"fp8"`` 为 ``conv_states`` /
-    ``recurrent_q`` / ``recurrent_scale``（每（层，头，v）一个缩放因子），不存在 ``recurrent_states``。
-    """
+    """设备侧 GDN 前缀快照，字段布局与活动池相同。"""
 
     def __init__(
         self,
         hf_config,
         capacity: int,
         device: torch.device,
-        dtype: str = "fp32",
+        dtype: str = "bf16",
     ) -> None:
         if capacity < 1:
             raise ValueError("HybridStateCheckpointPool capacity 必须 >= 1")
@@ -337,7 +309,7 @@ class HybridStateCheckpointPool:
         """
         if not 0 <= state_slot < pool.capacity:
             raise IndexError(f"GDN active 槽位 {state_slot} 越界，容量 {pool.capacity}")
-        transcode_state(pool.dtype, pool.slot_fields(state_slot), self.dtype, self.slot_fields(checkpoint_slot))
+        copy_state(pool.slot_fields(state_slot), self.slot_fields(checkpoint_slot))
 
     def save_from(
         self,
@@ -356,7 +328,7 @@ class HybridStateCheckpointPool:
     ) -> None:
         """恢复检查点到请求的 active slot。"""
         slot = pool.slot_for(sequence_id)
-        transcode_state(self.dtype, self.slot_fields(checkpoint_slot), pool.dtype, pool.slot_fields(slot))
+        copy_state(self.slot_fields(checkpoint_slot), pool.slot_fields(slot))
 
 
 def bind_hybrid_state_to_modules(model, pool: HybridStatePool) -> int:
@@ -364,13 +336,7 @@ def bind_hybrid_state_to_modules(model, pool: HybridStatePool) -> int:
     layer_id = 0
     for module in model.modules():
         if hasattr(module, "conv_state_cache") and hasattr(module, "recurrent_state_cache"):
-            fields = pool.layer_fields(layer_id)
-            module.conv_state_cache = fields[0]
-            module.recurrent_state_cache = fields[1]
-            # FP32/BF16 活动态不带缩放因子。
-            module.recurrent_scale_cache = (
-                fields[2] if pool.dtype in QUANTIZED_CHECKPOINT_DTYPES else torch.tensor([])
-            )
+            module.conv_state_cache, module.recurrent_state_cache = pool.layer_fields(layer_id)
             layer_id += 1
 
     if layer_id != pool.conv_states.shape[0]:
@@ -379,22 +345,12 @@ def bind_hybrid_state_to_modules(model, pool: HybridStatePool) -> int:
 
 
 def bind_hybrid_checkpoints_to_modules(model, checkpoints: HybridStateCheckpointPool) -> int:
-    """按执行顺序把检查点池的每层视图绑定给 GDN module，供 in_kernel 前向中途导出直接写入。
-
-    8-bit 池绑定负载与缩放因子：导出 kernel 在旁路里就地量化（与 ``transcode_state`` 同一语义），
-    所以 in_kernel 导出点是 8-bit 格式下的另一个编码写入口，不经过 ``transcode_state``。
-    """
-    quantized = checkpoints.dtype in QUANTIZED_CHECKPOINT_DTYPES
+    """绑定与活动态同格式的池，供 in_kernel 导出直接写入。"""
     layer_id = 0
     for module in model.modules():
         if hasattr(module, "checkpoint_conv_states") and hasattr(module, "checkpoint_recurrent_states"):
             module.checkpoint_conv_states = checkpoints.conv_states[layer_id]
-            if quantized:
-                module.checkpoint_recurrent_states = checkpoints.recurrent_q[layer_id]
-                module.checkpoint_recurrent_scales = checkpoints.recurrent_scale[layer_id]
-            else:
-                module.checkpoint_recurrent_states = checkpoints.recurrent_states[layer_id]
-                module.checkpoint_recurrent_scales = torch.tensor([])
+            module.checkpoint_recurrent_states = checkpoints.recurrent_states[layer_id]
             layer_id += 1
 
     if layer_id != checkpoints.conv_states.shape[0]:

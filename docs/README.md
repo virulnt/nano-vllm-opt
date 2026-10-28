@@ -1,6 +1,6 @@
 # nano-vllm-opt 架构图
 
-这组图说明 Qwen3.5 的三条执行路径：量化解码、混合前缀缓存、抢占恢复。维度以 Qwen3.5-9B 为例；当前引擎支持 FP8 W8A8 + FP8 KV，GDN 递归状态固定为 BF16。图中 FP8 GDN 标注对应历史实验配置。性能结果见 [README](../README.md#性能)，实验条件见[实测明细](benchmark-details.md)。
+这组图说明 Qwen3.5 的三条执行路径：量化解码、混合前缀缓存、抢占恢复。维度以 Qwen3.5-9B 为例；当前引擎支持 FP8 W8A8；KV 可选 BF16 或 FP8，GDN 递归状态仅支持 BF16。图中 FP8 GDN 标注对应历史实验配置。性能结果见 [README](../README.md#性能)，实验条件见[实测明细](benchmark-details.md)。
 
 第一次读可以先看图 01，再看图 03、11；CuTe FP8 GEMM 细节见图 15。图 13 说明 benchmark 证据链，图 14 是可选的 ARC 缓存策略。MTP 不在图中，见[补充说明](#保留能力mtp-投机解码)。
 
@@ -94,7 +94,7 @@
 
 9B 有 32 层：每 3 层 GDN 后接 1 层 full attention，共重复 8 次。hidden size 为 4096，MLP 中间维度为 12288，取自[模型配置](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/config.json)。代码按 `layer_types` 建层，不写死这个比例。
 
-GDN 的状态大小与序列长度无关，注意力 KV 则随长度增长。W8A8 下，输入 RMSNorm 产生的同一份量化激活可供 GDN 的两个投影或注意力的 q/k/v 投影使用；GEMM 和量化后端在启动时确定。
+GDN 的状态大小与序列长度无关，注意力 KV 则随长度增长。W8A8 下，输入 RMSNorm 产生的同一份量化激活可供 GDN 的两个投影或注意力的 q/k/v 投影使用；W8A8 固定使用 CuTe GEMM 与 CUDA 量化。
 
 CUDA graph 默认开启。非投机模式只对纯 decode 批回放，GDN 要求 batch 大小与已捕获的 bucket 完全相同，不能补空行。
 
@@ -120,7 +120,7 @@ A 栏是一步推理，B 栏是一层 decoder 的 GDN、注意力和 MLP。橙�
 
 #### GDN 层
 
-CUDA 单 token core 用于已有状态的纯 decode 批，没有其他 decode 实现，不支持的配置在 preflight 直接报错。prefill、分块 prefill 和混批的分块递归只走 FlashInfer `chunk_gated_delta_rule`（`gdn_prefill_core_backend="flashinfer"`），状态按行直接读写活动池与检查点池，8-bit 编解码与 `[V,K]` 转置由 `checkpoint_quant.cu` 的 gather / scatter kernel 完成；卷积默认自研 CUDA 变长 kernel（`gdn_prefill_conv_backend="cuda"`，`torch` 为逐位一致的参考路径）。
+CUDA 单 token core 默认处理已有状态的纯 decode 批。Prefill、分块 prefill 和混批的递归使用 FlashInfer `chunk_gated_delta_rule`；活动池和快照用同格式，FlashInfer 工作区仍为 FP32，gather / scatter 负责 `[K,V]` 与 `[V,K]` 转置。卷积默认使用自研 CUDA 变长 kernel，`gdn_prefill_conv_backend="torch"` 是参考路径。
 
 sm_90 及以上的单 token core 融合卷积；更早架构先运行独立 `causal_conv_update_packed`。MTP 逐位置验证也使用独立卷积。
 
@@ -129,8 +129,8 @@ sm_90 及以上的单 token core 融合卷积；更早架构先运行独立 `cau
 CUDA core 直接按 slot 读写状态池，不需要逐层收集和回填本批状态。投影与 core 是两段，不能把投影优化计入 core 的收益。
 
 - `in_proj_qkvz` 和 `in_proj_ba` 共用一份量化激活，分别输出 `[q|k|v|z]` 和 `[b|a]`。W8A8 下是两个 GEMM；浮点投影按 `segmented` 执行。
-- 活动递归状态默认 BF16，可显式选 FP32 或 FP8。FP8 路径每步反量化、更新，再沿 K 维按列量化，保存 FP32 scale。
-- epilogue 完成每 head 的 RMSNorm 和输出门控。`out_proj` 开启 W8A8 融合且量化后端为 CUDA 时，最后完成的 CTA 汇总全部 head 的 absmax，生成量化激活及 scale，直接供 `out_proj` 使用；否则输出 BF16，再单独量化。
+- 递归在 FP32 中计算，活动状态写回 BF16。低层 FP8 codec 只保留给独立实验。
+- epilogue 完成每 head 的 RMSNorm 和输出门控。`out_proj` 开启 W8A8 融合时，最后完成的 CTA 汇总全部 head 的 absmax，生成量化激活及 scale，直接供 `out_proj` 使用；否则输出 BF16，再单独量化。
 - 融合卷积时，共享同一 key head 的 CTA 组成 cluster，rank 0 等所有成员读完旧 Q/K 历史后再写回。MTP 验证不走这条融合卷积路径。
 
 ##### CTA 内算法与同步
@@ -144,7 +144,7 @@ CUDA core 直接按 slot 读写状态池，不需要逐层收集和回填本批�
 | 3 | 本 head 的 `SiLU(z)`，以 FP32 暂存 |
 | 4–7 | V 的卷积、SiLU 和历史更新，每 warp 32 个通道 |
 
-随后全部 warp 参与递归：读取状态、计算预测和增量、更新状态、计算输出。三处主要 CTA barrier 分别保护前处理结果、预测部分和、输出部分和及 absmax。8-bit 状态量化后写回，warp 0 完成输出归约和 epilogue。
+随后全部 warp 参与递归：读取状态、计算预测和增量、更新状态、计算输出。三处主要 CTA barrier 分别保护前处理结果、预测部分和、输出部分和及 absmax。更新结果舍入为 BF16 后写回，warp 0 完成输出归约和 epilogue。
 
 输出保留原有舍入顺序：`readout -> BF16 -> RMSNorm -> BF16 -> 乘 norm 权重 -> BF16 -> 乘 SiLU(z) -> BF16`。`SiLU(z)` 自身保持 FP32。融合量化另有跨 CTA 的内存同步和计数；融合卷积另有 cluster 同步，不能把上述三处 barrier 当作全部同步。
 
@@ -154,9 +154,9 @@ CUDA core 直接按 slot 读写状态池，不需要逐层收集和回填本批�
 
 新鲜 prefill 直接用本轮算出的原精度 K/V；decode、前缀命中和分块 prefill 需要读取缓存页。
 
-attention 全部由 FlashInfer（fa2）执行。新鲜 prefill 读本轮原精度 K/V；decode、前缀命中与分块 prefill 直接读 FP8 页及其 per-(token, head) FP32 scale，不先反量化成临时页。每步在 host 上规划一次，所有层共享规划结果；decode 的页索引由 persistent device 页表在 GPU 上展开。KV 写入仍是自研 CUDA kernel。
+Attention 全部由 FlashInfer（fa2）执行。分页路径读取 BF16 页，或直接读取 FP8 页及 per-(token, head) FP32 scale，不先反量化成临时页。每步在 host 上规划一次，所有层共享规划结果；decode 的页索引由 persistent device 页表在 GPU 上展开。KV 写入仍是自研 CUDA kernel。
 
-原精度 KV 与 FP8 KV 都只配 `flashinfer`，页长只要求是 ≥16 的 2 次幂。MTP 验证步同样经 FlashInfer 规划，验证 graph 每个 batch 一份 graph 模式规划、replay 前重新规划，因此与 eager 的 attention 舍入可差 1 个 BF16 ulp。`main.py` 默认选择 FP8 KV。
+`kvcache_dtype` 接受 `bf16` 和 `fp8`，页长为不小于 16 的 2 次幂。MTP 验证步同样经 FlashInfer 规划，验证 graph 每个 batch 一份 graph 模式规划、replay 前重新规划，因此与 eager 的 attention 舍入可差 1 个 BF16 ulp。CLI 与 SDK 均默认 BF16；MTP 需显式选择 FP8。
 
 #### W8A8 与生产者融合
 
@@ -187,25 +187,21 @@ CUDA core 已包含 decode 的门控归一化，因此 `gdn_norm_out_proj` 的�
 
 | 选项 | 适用时的默认值 | 作用范围 |
 | --- | --- | --- |
-| `mtp_draft_head_backend` | `cute_fused` | SM89 / SM120 上的 BF16 MTP + FP8 Draft Head。用 BF16 舍入后的分数归约，屏蔽补齐列，不写完整 logits；未量化 Draft Head 用 `separate`。 |
-| `mtp_rejection_backend` | `cute` | 只替换非贪心 MTP 拒绝采样；仍由同一个 Sampler 构造 Target 概率，只采首拒绝或 bonus 行。随机数消费顺序不同，不保证同 seed 逐 token 一致。 |
-| `qwen35_qk_norm_rope_backend` | `cute` | 替换 Prefill、Verify、Draft 的 Torch Q/K 路径；普通 Decode 仍按 `decode_qkv_preprocess_backend` 选 CUDA 或 Torch。 |
+| `mtp_draft_head_backend` | `cute_fused` | 两个后端都使用 FP8。`cute_fused` 按 BF16 舍入后的分数归约，不写完整 logits；`separate` 先写 logits 再取 argmax。 |
+| `qwen35_qk_norm_rope_backend` | `cute` | 替换 Prefill、Verify、Draft 的 Torch Q/K 路径；普通 Decode 使用 CUDA QKV 预处理。 |
 | `qwen35_final_rmsnorm_backend` | `cute` | Target/MTP 末层 residual + RMSNorm，输出 BF16；不替换 LM Head。 |
 | `gdn_prefill_gate_backend` | `cute` | 仅 prefill 路径，包括 Verify 混批的 Prefill 部分。输出交给原 FlashInfer，不改状态池。 |
-| `gdn_decode_core_backend` | `cuda` | Qwen3.5 普通单 token GDN decode 默认使用 CUDA 融合 core；旧配置 `auto` 仍等价于 `cuda`。非 GDN 模型不绑定该 core。SM89 / SM120 上可显式选 `cute`（相同 BF16 / 16+32 heads / 128 维约束）：独立 CUDA conv、CuTe SIMT 递归原地更新状态、独立 gated RMSNorm。不改变 MTP verify 选择。 |
-| `gdn_verify_core_backend` | `auto` | 启用 MTP 时，SM89 / SM120 上的 BF16 模型和活动态（16 个 Q/K head、32 个 V head、维度 128）默认选 `cute`，其他配置选 `cuda`。`cute_sm120` 是旧别名；RTX 5090 的特化仍由 kernel 按设备和形状选择。显式 `cute` 不满足条件时报错；与原生 CUDA 不保证生成相同 token。 |
+| `gdn_decode_core_backend` | `cuda` | Qwen3.5 普通单 token GDN decode 默认使用 CUDA 融合 core；旧配置 `auto` 仍等价于 `cuda`。SM89 / SM120 上可显式选 `cute`（相同 BF16 / 16+32 heads / 128 维约束）：独立 CUDA conv、CuTe SIMT 递归原地更新状态、独立 gated RMSNorm。不改变 MTP verify 选择。 |
+| `gdn_verify_core_backend` | `auto` | 在支持 MTP 的 SM120 上，兼容的 BF16 活动态（16 个 Q/K head、32 个 V head、维度 128）默认选 `cute`，其他配置选 `cuda`。`cute_sm120` 是旧别名；RTX 5090 的特化仍由 kernel 按设备和形状选择。显式 `cute` 不满足条件时报错；与原生 CUDA 不保证生成相同 token。 |
 
 Q/K 与 Final RMSNorm 的 CuTe 路径和 Torch 路径有数值差异，贪心输出也可能分叉。显式选择
 CuTe 后端时，不满足适用条件会报错。
 
-MTP CLI A/B：给 `--mtp <产物目录>`，分别用 `--mtp-draft-head-backend separate` / `cute_fused`；
-两臂用同一个 `--mtp-draft-vocab`（或都不传），保持默认 FP8 Draft。独立 BF16 对照用
-`--mtp-draft-head-quantization unquantized`，不与 `cute_fused` 混用。
-Target Head 始终保留 BF16；启动时在 graph capture 外预热选中的后端。
+MTP CLI A/B：给 `--kv-cache-dtype fp8 --mtp <产物目录>`，分别用 `--mtp-draft-head-backend separate` / `cute_fused`；
+两臂都只用 FP8 Draft，并用同一个 `--mtp-draft-vocab`（或都不传）。
+Target Head 固定使用全词表 BF16 CuTe GEMM + argmax，不写完整 logits。启动时在 graph capture 外预热。
 
-MTP 验证与普通解码共用全词表的采样概率计算；即使 top-k 很小，也不缩短 softmax 的归约维度，
-以免浮点舍入改变 top-p 边界保留的 token。生成尾部按下步实际剩余预算缩短 Draft 递推，
-负责写 MTP KV 的首遍前向不省略。
+生成尾部按下步实际剩余预算缩短 Draft 递推，负责写 MTP KV 的首遍前向不省略。
 
 Draft GEMM+Argmax 的独立入口在 `operators/gemm/fp8/cute/argmax.py`。它沿用
 `sm120.py` 的 TMA 或 `sm80.py` 的 cp.async、Tensor Core MMA 和 per-token/per-channel scale，
@@ -227,12 +223,6 @@ p50、p95 和原始样本。SM89 / SM120 都先检查 ID 一致再计时。融�
 9B 整词表 FP8 权重约 970 MiB。不应把小词表热权重的延迟直接外推到真实 Draft Step；
 多份轮换权重或端到端生成可以检验 L2 驻留的影响。
 
-真实 MTP 验证可使用本地 `tests.benchmarks.mtp_path_profile_local`（需本地测试文件及
-数据），用同一 `--target`、`--mtp`、`--k 4 --batches 1 8 16` 分别运行
-`--draft-head-backend separate` 与 `cute_fused`，输出到不同的 `--out`。该脚本分别记录
-未插桩的端到端吞吐和插桩的 Draft 阶段延迟；`propose` 包括 Draft Layer、Head、metadata
-和同步，`draft_head[M=...]` 按实际 Head 行数归类。
-
 ### 主线 2 · 混合前缀缓存
 
 #### 混合前缀流程
@@ -243,9 +233,9 @@ KV 命中不等于能直接继续计算：GDN 还需要同一位置的递归状�
 
 `GDNCheckpointManager.clamp` 在两级目录中找最深可用快照；深度相同时优先 GPU。
 
-GPU 和 CPU 快照共用 `hybrid_state_checkpoint_dtype`。Qwen3.5 开启前缀缓存时，递归状态固定为 BF16，卷积状态保持模型 dtype；不再接受显式 FP8 或 FP32 前缀快照。9B 的 BF16 快照约为 25.5 MiB。
+GPU 和 CPU 快照跟随 `gdn_state_dtype`，不再分别配置。当前递归状态仅支持 BF16；FP32 未经端到端验证，仍不开放。卷积状态保持模型 dtype。9B 的 BF16 快照约为 25.5 MiB。
 
-活动态和快照同格式时逐字段拷贝，不再量化。Prefill 中途导出时，FlashInfer 的 FP32 状态直接舍入到 BF16 快照，不经过 FP8。
+活动态和快照之间按原格式逐字段复制。Prefill 中途导出时，FlashInfer 的 FP32 状态直接舍入到 BF16 快照，不经过 FP8。
 
 #### 10 GDN 状态快照：两级缓存与生命周期
 
@@ -271,6 +261,8 @@ CPU 快照经历 `FREE -> CAPTURING -> READY`，传输完成前不可命中。CP
 调度顺序为：检查传输完成情况、尝试换回、按水位提前换出、安排 decode、接纳 prefill。KV 和 GDN 在同一计算位置保存；换出完成前保留源资源，换回完成后才允许继续计算。
 
 #### 12 KV + GDN 状态换出换回状态机
+
+Scheduler 直接调用 worker 持有的 `HybridSwapManager`：Scheduler 管理请求队列、KV 块所有权和统计，manager 按 `(seq_id, generation)` 管理快照和 CUDA 传输。
 
 恢复时优先复用 GPU 上仍驻留且内容一致的 KV 块，只搬运缺失部分。GDN 状态始终从本请求的 swap 快照恢复，不使用前缀快照代替。
 
@@ -303,19 +295,19 @@ B1 命中增大 T1 目标容量 `p`，B2 命中减小它。在用块计入容量
 
 ### 保留能力：MTP 投机解码
 
-9B 主表未开启 MTP，也没有 9B / 5090 的 MTP 性能结论。当前仅支持 Qwen3.5 text-only，并要求 FP8 KV 和 CUDA GDN decode core。
+9B 主表未开启 MTP，不包含 MTP 性能数据。当前 MTP 只支持 SM120 上的 BF16 Qwen3.5 text-only，要求 FP8 KV。
 
 `mtp_model` 指向 `python -m myvllm.quant.mtp_artifact` 从 BF16 base 抽出的 `mtp.*` 产物；W8A8 产物不含这部分权重。使用 `--mtp` 或 `speculative_method="mtp"` 开启后，CLI 与 `Config` 的默认 `k` 都是 4，即每步最多提议 4 个 draft token。可分别用 `--spec-tokens` 或 `num_speculative_tokens` 覆盖。
 
-MTP 开启时，`mtp_draft_head_quantization="fp8"` 默认生效：启动时从目标输出头生成独立的 FP8 E4M3 权重，draft 使用逐行动态激活量化与 CuTe FP8 GEMM。可设为 `"unquantized"` 恢复原精度。可选的 `mtp_draft_vocab` 对两种模式都生效，只缩小 draft 词表。MTP 层仍为 BF16，目标验证仍使用原精度的全词表输出头；draft 量化可能改变接受率。
+MTP 开启时，`mtp_draft_head_quantization` 只接受 `"fp8"`：启动时从目标输出头生成独立的 FP8 E4M3 权重，draft 使用逐行动态激活量化与 CuTe FP8 GEMM。可选的 `mtp_draft_vocab` 只缩小 draft 词表。MTP 层仍为 BF16，目标验证仍使用原精度的全词表输出头；draft 量化可能改变接受率。
 
-Qwen3.5 的 GDN 活动递归状态固定存 BF16。每步在 FP32 中递归更新，写回时舍入 BF16，MTP 验证的下一位置从这个舍入值继续。GPU/CPU 前缀递归快照也固定为 BF16；hybrid swap 按活动态原格式搬运。Attention KV 格式独立。
+Qwen3.5 的 GDN 活动递归状态固定存 BF16。每步在 FP32 中递归更新，写回时舍入 BF16，MTP 验证的下一位置从这个舍入值继续。GPU / CPU 前缀快照和 hybrid swap 均按活动态原格式保存。Attention KV 格式独立。
 
 每条序列持有 `1+k` 个 GDN 状态槽，验证为每个位置保存状态，接受后只移动槽索引，不复制状态。只有已接受 token 才进入 KV 前缀哈希和快照。纯验证批可用 CUDA graph，混批走常规路径。
 
 `mtp_draft_cuda_graph=True`（CLI `--mtp-draft-cuda-graph`）可单独开启 Draft Graph（默认关闭），需要 MTP、`k >= 2`，且不能与 `enforce_eager=True` 并用。首遍 MTP KV 写入仍走 eager；后续逐 token 按实际 batch 大小回放，FlashInfer 仍在图外重规划。没有精确 bucket 的递推步沿用 eager，不补写 KV 页。
 
-验证支持温度、top-p / top-k / min-p 和 presence penalty。由于验证使用 paged prefill，近似平局时可能与非投机路径选出不同 token，不保证整条输出逐 token 一致。实现见 `myvllm/engine/speculative.py`、`myvllm/engine/spec_graph.py` 和 `myvllm/models/qwen3_5_mtp.py`。
+MTP 只支持 `temperature=0`、`presence_penalty=0`。Target Head 使用 `operators/gemm/bf16/cute/target_verify_head.py` 的全词表 BF16 CuTe argmax，超过 32 行就分块，不回退到 Torch。普通非投机采样不受影响。由于验证使用 paged prefill，近似平局时可能与非投机路径选出不同 token，不保证整条输出逐 token 一致。
 
 ## 修改图
 

@@ -1,11 +1,10 @@
 """GDN 前缀检查点的异步保存、降级与恢复。
 
 GPU 状态经 staging 与 pinned host 互传；恢复可回填 GPU 检查点。
-staging 保持传输源稳定；检查点同格式只拷贝，仅与异格式活动态交界时编解码。
+staging 保持传输源稳定；活动池、检查点和 staging 同格式逐字段复制。
 """
 
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from time import monotonic
@@ -13,10 +12,9 @@ from time import monotonic
 import torch
 
 from myvllm.engine.hybrid.state import (
-    CheckpointLayout,
     HybridStateCheckpointPool,
     HybridStatePool,
-    transcode_state,
+    copy_state,
 )
 
 
@@ -66,11 +64,9 @@ class HybridPrefixOffloadPool:
     def __init__(
         self,
         state_pool: HybridStatePool,
-        hf_config,
         capacity: int,
         staging_slots: int,
         checkpoints: HybridStateCheckpointPool | None = None,
-        checkpoint_dtype: str = "fp32",
     ) -> None:
         if capacity < 1:
             raise ValueError("HybridPrefixOffloadPool capacity 必须 >= 1")
@@ -83,21 +79,10 @@ class HybridPrefixOffloadPool:
         self.capacity = capacity
         self.staging_slots = staging_slots
 
-        if checkpoints is not None and checkpoints.dtype != checkpoint_dtype:
-            raise ValueError(f"host 层格式 {checkpoint_dtype!r} 与 GPU 检查点池 {checkpoints.dtype!r} 不一致")
-        self.checkpoint_dtype = checkpoint_dtype
+        self.layout = state_pool.layout
+        if checkpoints is not None and checkpoints.layout != self.layout:
+            raise ValueError("GDN 活动池与 GPU 检查点池的布局必须相同")
         self.device = state_pool.conv_states.device
-        self.layout = CheckpointLayout.from_config(hf_config, checkpoint_dtype)
-
-        # 检查点字段的层内形状必须与 active state pool 一致，编码 / 解码才能直接对位；两边格式可以
-        # 不同（FP32 活动态 + FP8 检查点等），但卷积状态与递归状态负载的层内形状必须相同。
-        active = state_pool.layout.fields
-        host = self.layout.fields
-        if active[0][1:] != host[0][1:] or active[1][1] != host[1][1]:
-            raise RuntimeError(
-                f"GDN 检查点 geometry 不一致：active pool 为 conv {active[0][1]} {active[0][2]} / "
-                f"recurrent {active[1][1]}，按 hf_config 为 conv {host[0][1]} {host[0][2]} / recurrent {host[1][1]}"
-            )
 
         self.host_fields = self.layout.alloc(capacity, "cpu", slot_first=True, pin_memory=True)
         self.staging_fields = self.layout.alloc(staging_slots, self.device, slot_first=True)
@@ -208,10 +193,7 @@ class HybridPrefixOffloadPool:
         self._assert_outside_graph_capture()
         transfer = self._begin(TransferKind.CAPTURE, host_slot, sequence_id)
         source = self.state_pool.slot_fields(transfer.state_slot)
-        return self._snapshot_to_host(
-            transfer,
-            lambda staging: transcode_state(self.state_pool.dtype, source, self.checkpoint_dtype, staging),
-        )
+        return self._snapshot_to_host(transfer, source)
 
     def start_demotion(self, host_slot: int, checkpoint_slot: int) -> HybridPrefixTransfer:
         """快照一个刚被淘汰的 GPU 检查点槽，并异步写入 host。
@@ -227,23 +209,17 @@ class HybridPrefixOffloadPool:
             raise IndexError(f"GDN 检查点槽位 {checkpoint_slot} 越界，容量 {self.checkpoints.capacity}")
         transfer = self._begin(TransferKind.DEMOTE, host_slot, -1, checkpoint_slot)
         source = self.checkpoints.slot_fields(checkpoint_slot)
-
-        def copy_fields(staging: tuple[torch.Tensor, ...]) -> None:
-            # 两层同格式：降级只搬字节，不经过编码。
-            for destination, field in zip(staging, source, strict=True):
-                destination.copy_(field)
-
-        return self._snapshot_to_host(transfer, copy_fields)
+        return self._snapshot_to_host(transfer, source)
 
     def _snapshot_to_host(
-        self, transfer: HybridPrefixTransfer, fill_staging: Callable[[tuple[torch.Tensor, ...]], None]
+        self, transfer: HybridPrefixTransfer, source: tuple[torch.Tensor, ...]
     ) -> HybridPrefixTransfer:
         staging = transfer.staging
         host_slot = transfer.host_slot
         try:
-            # 先在 compute stream 上 D2D 快照（capture 时顺带编码），源随后被覆盖也不影响这一份。
+            # 先在 compute stream 上 D2D 快照，源随后被覆盖也不影响这一份。
             staging_fields = self._staging_at(staging)
-            fill_staging(staging_fields)
+            copy_state(source, staging_fields)
             snapshot_ready = self._snapshot_events[staging]
             snapshot_ready.record(torch.cuda.current_stream(self.device))
 
@@ -286,18 +262,9 @@ class HybridPrefixOffloadPool:
                 staging_fields = self._staging_at(staging)
                 for field, host in zip(staging_fields, self._host_at(host_slot), strict=True):
                     field.copy_(host, non_blocking=True)
-                # 解码在 copy stream 上、完成事件之前：事件同时覆盖解码对 staging 的读取。
-                transcode_state(
-                    self.checkpoint_dtype,
-                    staging_fields,
-                    self.state_pool.dtype,
-                    self.state_pool.slot_fields(destination_slot),
-                )
+                copy_state(staging_fields, self.state_pool.slot_fields(destination_slot))
                 if backfill_slot != -1:
-                    for destination, field in zip(
-                        self.checkpoints.slot_fields(backfill_slot), staging_fields, strict=True
-                    ):
-                        destination.copy_(field)
+                    copy_state(staging_fields, self.checkpoints.slot_fields(backfill_slot))
                 transfer.event = self._transfer_events[staging]
                 transfer.event.record(self.copy_stream)
         except (RuntimeError, TypeError, ValueError) as error:
@@ -374,3 +341,98 @@ class HybridPrefixOffloadPool:
         """在 reset、abort 或退出时结束所有在途传输。"""
         for transfer in list(self._in_flight.values()):
             self.drain_transfer(transfer)
+
+
+class HybridPrefixTransferManager:
+    """管理 prefix capture/restore 及其资源回收；直接实现 ``Scheduler`` 的 ``HybridPrefixHooks``。"""
+
+    def __init__(
+        self,
+        offload: HybridPrefixOffloadPool,
+        states: HybridStatePool,
+    ) -> None:
+        self.offload = offload
+        self.states = states
+        self._prefix_captures: dict[int, HybridPrefixTransfer] = {}
+        # 同一 host checkpoint 可被多个请求同时 restore。
+        self._prefix_restores: dict[tuple[int, int], HybridPrefixTransfer] = {}
+
+    def prefix_capture_available(self) -> bool:
+        """是否有 staging 可发起 capture。"""
+        return self.offload.free_staging() > 0
+
+    def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
+        """发起 GDN capture；无 staging 时返回 False。"""
+        try:
+            transfer = self.offload.start_capture(host_slot, seq_id)
+        except HybridPrefixStagingBusy:
+            return False
+        self._prefix_captures[host_slot] = transfer
+        return True
+
+    def prefix_staging_free(self) -> int:
+        """空闲 staging 份数；降级要给同一次准入里的恢复留出一份时需要确切数量。"""
+        return self.offload.free_staging()
+
+    def start_prefix_demotion(self, checkpoint_slot: int, host_slot: int) -> bool:
+        """发起 GPU 检查点降级；无 staging 时返回 False。与 capture 共用按 host 槽位的轮询与回收。"""
+        try:
+            transfer = self.offload.start_demotion(host_slot, checkpoint_slot)
+        except HybridPrefixStagingBusy:
+            return False
+        self._prefix_captures[host_slot] = transfer
+        return True
+
+    def prefix_restore_available(self) -> bool:
+        """是否有 staging 和 active slot 可发起 restore。"""
+        return self.offload.free_staging() > 0 and self.states.can_bind
+
+    def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
+        """预留 active slot 并发起 restore；``backfill_slot`` 为 -1 时不回填 GPU 检查点。"""
+        if not self.prefix_restore_available():
+            return False
+        if (seq_id, host_slot) in self._prefix_restores:
+            # 禁止覆盖在途租约，否则 staging 泄漏；scheduler 应等旧租约完成再准入。
+            raise RuntimeError(f"seq {seq_id} 对 host 槽位 {host_slot} 已有一趟未归还的 restore")
+
+        destination_slot = self.states.reserve_slot(seq_id)
+        try:
+            transfer = self.offload.start_restore(host_slot, seq_id, backfill_slot)
+        except HybridPrefixStagingBusy:
+            self.states.release_slot(seq_id, destination_slot)
+            return False
+
+        self._prefix_restores[seq_id, host_slot] = transfer
+        return True
+
+    def order_prefix_restore_before_compute(self, seq_id: int, host_slot: int) -> None:
+        """让 compute stream 等待 restore 完成。"""
+        self.offload.wait_on_compute(self._prefix_restores[seq_id, host_slot])
+
+    def release_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        """restore 完成后归还 staging。"""
+        self.offload.release(self._prefix_restores.pop((seq_id, host_slot)))
+
+    def cancel_prefix_restore(self, seq_id: int, host_slot: int) -> None:
+        """取消 restore，并安全回收 staging 与 active slot。"""
+        transfer = self._prefix_restores.pop((seq_id, host_slot), None)
+        if transfer is not None:
+            # 必须先停止 DMA，再允许目标 slot 被复用。
+            self.offload.drain_transfer(transfer)
+
+        self.states.release_slot_if_owned(
+            seq_id,
+            transfer.state_slot if transfer else -1,
+        )
+
+    def poll_prefix_capture(self, host_slot: int) -> bool:
+        """轮询 capture。"""
+        return self.offload.poll(self._prefix_captures[host_slot])
+
+    def release_prefix_capture(self, host_slot: int) -> None:
+        """归还已完成 capture 的 staging。"""
+        self.offload.release(self._prefix_captures.pop(host_slot))
+
+    def poll_prefix_restore(self, seq_id: int, host_slot: int) -> bool:
+        """轮询 restore。"""
+        return self.offload.poll(self._prefix_restores[seq_id, host_slot])

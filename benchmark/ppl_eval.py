@@ -272,7 +272,8 @@ def _dataset_fingerprint(token_ids: Sequence[int], windows: Sequence[PPLWindow],
 
 def op_ppl_eval(req: Any) -> dict[str, Any]:
     """子进程 worker：构造一份 LLM 并计算一格 PPL。"""
-    from benchmark.config import RESOLVED_CONFIG_FIELDS
+    from benchmark.config import engine_config_kwargs
+    from benchmark.readme_fp8_worker import resolved_config
     from myvllm import LLM
 
     cfg = req.config
@@ -289,7 +290,6 @@ def op_ppl_eval(req: Any) -> dict[str, Any]:
     llm_kwargs = {
         "quantization": req.quantization,
         "kvcache_dtype": req.kvcache_dtype,
-        "attention_backend": cfg["attention_backend"],
         "kvcache_block_size": int(cfg["kvcache_block_size"]),
         "tensor_parallel_size": 1,
         "max_num_seqs": 1,
@@ -299,10 +299,10 @@ def op_ppl_eval(req: Any) -> dict[str, Any]:
         "enable_prefix_cache": bool(cfg["enable_prefix_cache"]),
         "enforce_eager": True,
     }
-    # 调用方可以显式钉死 fusion / GEMM backend。默认值里 `w8a8_producer_fusion` 是 True，
-    # 需要「关闭两种 fusion」的对照必须能把它压下来，否则这条路径测的就不是它声称的配置。
     llm_kwargs.update(cfg.get("engine_kwargs") or {})
-    llm = LLM(req.model_path, **llm_kwargs)
+    if "attention_backend" in cfg:
+        llm_kwargs.setdefault("attention_backend", cfg["attention_backend"])
+    llm = LLM(req.model_path, **engine_config_kwargs(llm_kwargs))
     try:
         raw_text, source_sha256 = load_corpus(cfg["corpus"])
         token_ids = llm.tokenizer.encode(raw_text, add_special_tokens=False)
@@ -349,8 +349,7 @@ def op_ppl_eval(req: Any) -> dict[str, Any]:
             "records": records,
         }
         # 回填真实 Config：调用方要能核对这一格实际跑的 fusion/backend，而不是请求值。
-        resolved = {name: getattr(llm.config, name) for name in RESOLVED_CONFIG_FIELDS
-                    if hasattr(llm.config, name)}
+        resolved = resolved_config(llm.config)
         # compile 模式由 worker 进程自己回报：经 pytest 与经 benchmark 入口运行时
         # TORCH_COMPILE_DISABLE 取值不同，落盘的必须是本进程实际生效的那个。
         from benchmark.readme_fp8_worker import compile_mode, hybrid_state_allocation
@@ -367,8 +366,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--quantization", default="none", choices=("none", "w8a8_fp8"))
-    parser.add_argument("--kvcache-dtype", default="fp16", choices=("fp16", "fp8_per_token_head"))
-    parser.add_argument("--attention-backend", default="flashinfer", choices=("flashinfer",))
+    parser.add_argument("--kvcache-dtype", default="bf16", choices=("bf16", "fp8"))
     parser.add_argument("--kvcache-block-size", type=int, default=16)
     # 含 linear_attention 的模型（Qwen3.5）会按 enable_prefix_cache 从 cache budget 里额外扣
     # hybrid_state_cache_slots 份 GDN 检查点池（4B 上 8 槽 ≈ 396 MiB）。PPL 是单序列 teacher
@@ -439,7 +437,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cache_chunk_size": args.cache_chunk_size,
         "max_corpus_tokens": args.max_corpus_tokens,
         "gpu_memory_utilization": args.gpu_memory_utilization,
-        "attention_backend": args.attention_backend,
         "kvcache_block_size": args.kvcache_block_size,
         "enable_prefix_cache": not args.disable_prefix_cache,
         "seed": args.seed,
@@ -459,7 +456,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "model": args.model,
             "quantization": quantization,
             "kvcache_dtype": args.kvcache_dtype,
-            "attention_backend": args.attention_backend,
             "kvcache_block_size": args.kvcache_block_size,
             "enable_prefix_cache": not args.disable_prefix_cache,
             "mode": args.mode,

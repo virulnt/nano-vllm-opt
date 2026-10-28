@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from myvllm.config import Config
-from myvllm.engine.hybrid.offload import HybridPrefixTransferQuarantined
 from myvllm.engine.hybrid.prefix import (
     PLACEMENT_BACKFILL,
     GDNCheckpointManager,
@@ -13,8 +12,9 @@ from myvllm.engine.hybrid.prefix import (
     HybridStateIndex,
     is_hybrid_model,
 )
+from myvllm.engine.hybrid.prefix_offload import HybridPrefixTransferQuarantined
 from myvllm.engine.hybrid.state import host_checkpoint_capacity
-from myvllm.engine.hybrid.swap import HybridSwapCapacityError, HybridTransferQuarantined
+from myvllm.engine.hybrid.swap import HybridSwapCapacityError, HybridSwapManager, HybridTransferQuarantined
 from myvllm.engine.kv.block_manager import BlockManager
 from myvllm.engine.sequence import Sequence, SequenceStatus
 
@@ -44,19 +44,6 @@ class SchedulerStats:
     swap_restore_reused_blocks: int = 0
     swap_restore_h2d_blocks: int = 0
     swap_failures: int = 0
-
-
-class HybridSwapHooks(Protocol):
-    """Scheduler 与持有 CUDA 传输资源的 runtime 之间的窄接口。"""
-
-    def start_hybrid_swap_out(self, seq: Sequence) -> None: ...
-    def poll_hybrid_swap_out(self, seq: Sequence) -> bool: ...
-    def release_hybrid_swap_source(self, seq: Sequence) -> None: ...
-    def start_hybrid_restore(self, seq: Sequence, h2d_blocks: list[bool]) -> None: ...
-    def poll_hybrid_restore(self, seq: Sequence) -> bool: ...
-    def finish_hybrid_restore(self, seq: Sequence) -> None: ...
-    def discard_hybrid_checkpoint(self, seq: Sequence) -> None: ...
-    def discard_failed_hybrid_checkpoint(self, seq: Sequence) -> None: ...
 
 
 class HybridPrefixHooks(Protocol):
@@ -130,7 +117,7 @@ class Scheduler:
         host_bytes = config.hybrid_state_host_bytes
         host_index = (
             HostCheckpointIndex(
-                host_checkpoint_capacity(config.hf_config, host_bytes, dtype=config.hybrid_state_checkpoint_dtype),
+                host_checkpoint_capacity(config.hf_config, host_bytes, dtype=config.gdn_state_dtype),
                 config.hybrid_state_cache_interval,
                 config.kvcache_block_size,
             )
@@ -182,7 +169,7 @@ class Scheduler:
         self.swapped: deque[Sequence] = deque()
         self.restoring: deque[Sequence] = deque()
         self._swap_aborted: set[tuple[int, int]] = set()
-        self._hybrid_swap_hooks: HybridSwapHooks | None = None
+        self._hybrid_swap_manager: HybridSwapManager | None = None
         self._hybrid_swap_fatal_error: HybridTransferQuarantined | None = None
         self.stats = SchedulerStats()
         # 本步进入 FINISHED / 被 abort / 被 preempt 的 seq_id；worker 侧 GDN active slot
@@ -219,11 +206,11 @@ class Scheduler:
         """CPU 层 GDN 检查点目录；所有权在 ``self.gdn``，这里只是只读观测入口。"""
         return None if self.gdn is None else self.gdn.host
 
-    def set_hybrid_swap_hooks(self, hooks: HybridSwapHooks) -> None:
-        """绑定 swap 传输接口；调度器不直接持有 CUDA 张量或 stream。"""
+    def set_hybrid_swap_manager(self, manager: HybridSwapManager) -> None:
+        """绑定 worker 持有的 swap manager；调度器不直接操作 CUDA 资源。"""
         if self.preemption_recovery != "hybrid_swap":
-            raise ValueError("recompute 配置不能绑定 hybrid swap hooks")
-        self._hybrid_swap_hooks = hooks
+            raise ValueError("recompute 配置不能绑定 HybridSwapManager")
+        self._hybrid_swap_manager = manager
 
     def set_hybrid_prefix_hooks(self, hooks: HybridPrefixHooks) -> None:
         """绑定 GDN 检查点 CPU 层的传输执行者；pinned 存储归 worker 所有。"""
@@ -254,8 +241,8 @@ class Scheduler:
         for seq in list(self.swapped):
             if seq.seq_id == seq_id:
                 self.swapped.remove(seq)
-                assert self._hybrid_swap_hooks is not None
-                self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
+                assert self._hybrid_swap_manager is not None
+                self._hybrid_swap_manager.discard_after_completion(seq.seq_id, seq.swap_generation)
                 self.dead_seq_ids.append(seq.seq_id)
                 seq.status = SequenceStatus.FINISHED
                 return True
@@ -866,15 +853,18 @@ class Scheduler:
         ``proactive=True``（低水位预检）时容量不足只返回 False、请求原样留给调用方：预检是
         预测，不能为它付 overflow 的重算或让 ``reject`` 抛错，缺口交给下一步的反应式路径。
         """
-        if self._hybrid_swap_hooks is None:
-            raise RuntimeError("hybrid_swap 已启用但没有绑定 swap transfer hooks")
+        manager = self._hybrid_swap_manager
+        if manager is None:
+            raise RuntimeError("hybrid_swap 已启用但没有绑定 HybridSwapManager")
         if seq.draft_tokens:
             raise RuntimeError("hybrid_swap 不支持带未验证 draft 的 sequence：draft 只在调度与提交之间存在")
         if not seq.block_table:
             raise RuntimeError("hybrid_swap 需要已分配的 KV block table")
         seq.begin_hybrid_swap()
+        seq_id, generation = seq.seq_id, seq.swap_generation
         try:
-            self._hybrid_swap_hooks.start_hybrid_swap_out(seq)
+            manager.start_swap_out(seq_id, generation, list(seq.block_table))
+            self.stats.swap_out_bytes += manager.checkpoint_bytes(seq_id, generation)["total"]
         except HybridSwapCapacityError as error:
             if error.reason == "lease":
                 self.stats.swap_overflow_lease += 1
@@ -903,8 +893,8 @@ class Scheduler:
         queue.remove(seq)
         self.block_manager.deallocate(seq)
         try:
-            assert self._hybrid_swap_hooks is not None
-            self._hybrid_swap_hooks.discard_failed_hybrid_checkpoint(seq)
+            assert self._hybrid_swap_manager is not None
+            self._hybrid_swap_manager.discard_failed_after_completion(seq.seq_id, seq.swap_generation)
         finally:
             self._swap_aborted.discard((seq.seq_id, seq.swap_generation))
             seq.status = SequenceStatus.FINISHED
@@ -917,7 +907,7 @@ class Scheduler:
         teardown；已停止的故障才允许当场回收该 generation 的全部 ownership。
         """
         try:
-            return poll(seq)
+            return poll(seq.seq_id, seq.swap_generation)
         except HybridTransferQuarantined as error:
             self.stats.swap_failures += 1
             self._hybrid_swap_fatal_error = error
@@ -935,8 +925,8 @@ class Scheduler:
         self._swap_aborted.remove(key)
         if deallocate:
             self.block_manager.deallocate(seq)
-        assert self._hybrid_swap_hooks is not None
-        self._hybrid_swap_hooks.discard_hybrid_checkpoint(seq)
+        assert self._hybrid_swap_manager is not None
+        self._hybrid_swap_manager.discard_after_completion(*key)
         self.dead_seq_ids.append(seq.seq_id)
         return True
 
@@ -944,14 +934,14 @@ class Scheduler:
         """在调度边界提交传输完成，不在 CUDA 回调里提交。"""
         if self.preemption_recovery != "hybrid_swap":
             return
-        hooks = self._hybrid_swap_hooks
-        assert hooks is not None
+        manager = self._hybrid_swap_manager
+        assert manager is not None
         for seq in list(self.swapping_out):
-            if not self._poll_swap_transfer(seq, hooks.poll_hybrid_swap_out, self.swapping_out):
+            if not self._poll_swap_transfer(seq, manager.poll_swap_out, self.swapping_out):
                 continue
             released_blocks = self.block_manager.release_for_swap(seq)
             try:
-                hooks.release_hybrid_swap_source(seq)
+                manager.release_source(seq.seq_id, seq.swap_generation)
             except RuntimeError:
                 self.block_manager.restore_swap_source_ownership(seq, released_blocks)
                 self.stats.swap_failures += 1
@@ -965,13 +955,14 @@ class Scheduler:
             self.stats.swapped_requests_peak = max(self.stats.swapped_requests_peak, len(self.swapped))
 
         for seq in list(self.restoring):
-            if not self._poll_swap_transfer(seq, hooks.poll_hybrid_restore, self.restoring):
+            if not self._poll_swap_transfer(seq, manager.poll_restore, self.restoring):
                 continue
             self.restoring.remove(seq)
             if self._consume_swap_abort(seq, deallocate=True):
                 continue
             # 显式 wait_event 保留 stream 依赖：即使日后改为在别的 host 线程轮询就绪，顺序仍成立。
-            hooks.finish_hybrid_restore(seq)
+            manager.wait_for_restore(seq.seq_id, seq.swap_generation)
+            manager.complete_restore(seq.seq_id, seq.swap_generation)
             # 回传块此刻才有内容，按链式 hash 注册回 prefix cache；必须早于请求重新排队，
             # 否则 hash_blocks 会以未注册块为链头给后续块算出错误身份。
             self.block_manager.publish_swap_restore(seq)
@@ -993,7 +984,8 @@ class Scheduler:
         if self._active_state_holders() >= self.max_num_seqs:
             # 换回要 reserve 一个 destination slot；D2H 未落地的换出者仍占着 source slot。
             return
-        assert self._hybrid_swap_hooks is not None
+        manager = self._hybrid_swap_manager
+        assert manager is not None
         seq = self.swapped[0]
         # 仍驻留 prefix cache 的同内容块直接复用，只有被覆盖的块才占新页；plan 与领块在
         # 同一步内完成，中间不让出调度，命中块才不会在领取前被替换策略淘汰。
@@ -1015,7 +1007,8 @@ class Scheduler:
             return
         h2d_blocks = self.block_manager.allocate_for_swap_restore(seq, plan)
         try:
-            self._hybrid_swap_hooks.start_hybrid_restore(seq, h2d_blocks)
+            record = manager.start_restore(seq.seq_id, seq.swap_generation, list(seq.block_table), list(h2d_blocks))
+            self.stats.swap_in_bytes += record.restore_h2d_bytes
         except Exception:
             self.block_manager.deallocate(seq)
             raise

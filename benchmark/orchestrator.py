@@ -25,6 +25,8 @@ from benchmark.config import (
     SYNTHETIC_PROMPT_TABLES,
     TABLES,
     arm_definitions,
+    engine_config_kwargs,
+    fixed_backend_fields,
     synthetic_prompt_tokens,
     table_spec,
 )
@@ -69,6 +71,10 @@ def arm_engine_kwargs(table: str, arm: str, *, models: dict[str, str],
         leaked = sorted(k for k in kwargs if k.startswith("w8a8_"))
         if leaked:
             raise OrchestratorError(f"原精度路径 {path_name} 不能携带 W8A8 专属开关：{leaked}")
+    try:
+        kwargs = engine_config_kwargs(kwargs)
+    except ValueError as exc:
+        raise OrchestratorError(str(exc)) from exc
     return models[path["model_key"]], kwargs
 
 
@@ -208,11 +214,21 @@ def check_resolved(label: str, requested: dict, resolved: dict) -> None:
         if key not in resolved:
             continue
         actual = resolved[key]
+        if key == "kvcache_dtype" and actual != value:
+            from myvllm.engine.kv.quant import normalize_kvcache_dtype
+
+            if normalize_kvcache_dtype(actual) == normalize_kvcache_dtype(value):
+                continue
         if actual != value:
             drift[key] = {"requested": value, "actual": actual}
+    missing = [f for f in RESOLVED_CONFIG_FIELDS if f not in resolved]
+    fixed = fixed_backend_fields(resolved.get("quantization"), resolved.get("kvcache_dtype", "bf16"))
+    missing.extend(key for key in fixed if key not in resolved)
+    for key, expected in fixed.items():
+        if key in resolved and resolved[key] != expected:
+            drift[key] = {"expected": expected, "actual": resolved[key]}
     if drift:
         raise OrchestratorError(f"{label} 的请求配置与真实 Config 漂移：{drift}")
-    missing = [f for f in RESOLVED_CONFIG_FIELDS if f not in resolved]
     if requested.get("speculative_method") == "mtp":
         missing.extend(name for name in MTP_FIELDS if name not in resolved)
     if missing:
@@ -356,7 +372,7 @@ def _decode_worker(payload: dict, workdir: Path | str) -> dict:
         operation="readme_fp8_cell",
         model_path=payload["model_path"],
         quantization=engine_kwargs.get("quantization"),
-        kvcache_dtype=engine_kwargs.get("kvcache_dtype", "fp16"),
+        kvcache_dtype=engine_kwargs.get("kvcache_dtype", "bf16"),
         config=payload,
     )
     return run_worker(request, str(workdir))
@@ -382,7 +398,6 @@ def _ppl_worker(payload: dict, workdir: Path | str) -> dict:
         "max_corpus_tokens": workload.get("max_corpus_tokens"),
         "gpu_memory_utilization": engine_kwargs["gpu_memory_utilization"],
         "enable_prefix_cache": engine_kwargs["enable_prefix_cache"],
-        "attention_backend": engine_kwargs["attention_backend"],
         "kvcache_block_size": engine_kwargs["kvcache_block_size"],
         "engine_kwargs": engine_kwargs,
     }
@@ -390,7 +405,7 @@ def _ppl_worker(payload: dict, workdir: Path | str) -> dict:
         operation="ppl_eval",
         model_path=payload["model_path"],
         quantization=engine_kwargs.get("quantization"),
-        kvcache_dtype=engine_kwargs.get("kvcache_dtype", "fp16"),
+        kvcache_dtype=engine_kwargs.get("kvcache_dtype", "bf16"),
         config=config,
     )
     result = run_worker(request, str(workdir))
@@ -493,10 +508,12 @@ def _span(rows: list[dict], key: str) -> int | None:
 def _table2_resolved_config(payload: dict, cell: dict) -> dict:
     engine_kwargs = payload["engine_kwargs"]
     workload = payload["workload"]
+    fixed = fixed_backend_fields(cell.get("resolved_quantization"), cell["kvcache_dtype"])
     return {
+        **{key: cell[key] for key in fixed},
         "model": payload["model_path"],
         "quantization": cell.get("resolved_quantization"),
-        "kvcache_dtype": engine_kwargs["kvcache_dtype"],
+        "kvcache_dtype": cell["kvcache_dtype"],
         "kvcache_block_size": cell.get("kvcache_block_size", engine_kwargs.get("kvcache_block_size")),
         "num_kvcache_blocks": cell["kv_blocks"],
         "max_model_len": cell["max_model_len"],
@@ -505,17 +522,12 @@ def _table2_resolved_config(payload: dict, cell: dict) -> dict:
         "gpu_memory_utilization": float(workload.get(
             "gpu_memory_utilization", engine_kwargs.get("gpu_memory_utilization"))),
         "enforce_eager": bool(engine_kwargs.get("enforce_eager", True)),
-        "attention_backend": cell["attention_backend"],
-        "operator_backend": cell["operator_backend"],
-        "gdn_decode_frontend_backend": cell["gdn_decode_frontend_backend"],
         "gdn_decode_core_backend": cell["gdn_decode_core_backend"],
+        "gdn_state_dtype": cell["gdn_state_dtype"],
         "w8a8_producer_fusion": cell["w8a8_producer_fusion"],
-        "w8a8_fp8_producer_backend": cell.get("w8a8_fp8_producer_backend"),
-        "w8a8_fp8_gemm_backend": cell.get("w8a8_fp8_gemm_backend"),
         "preemption_recovery": cell["preemption_recovery"],
         "preemption_watermark": cell["preemption_watermark"],
         "enable_prefix_cache": cell["enable_prefix_cache"],
-        "quantized_prefill_backend": cell["quantized_prefill_backend"],
         **{name: cell[name] for name in QWEN35_PRODUCER_FIELDS},
         **{name: cell[name] for name in MTP_FIELDS if name in cell},
         **{key: cell[key] for key in cell
@@ -679,13 +691,9 @@ def _table2_worker_request(payload: dict):
     # 不能同时留在 engine_kwargs 里，否则 LLM(...) 会收到重复关键字。
     block_size = engine_kwargs.pop("kvcache_block_size")
     quantization = engine_kwargs.pop("quantization", None)
-    kvcache_dtype = engine_kwargs.pop("kvcache_dtype", "fp16")
+    kvcache_dtype = engine_kwargs.pop("kvcache_dtype", "bf16")
     gpu_utilization = engine_kwargs.pop("gpu_memory_utilization")
     enforce_eager = engine_kwargs.pop("enforce_eager")
-    # op_serving_cell 用 attention/operator backend 做请求-实际漂移检查，两者都必须在。
-    if "operator_backend" not in engine_kwargs:
-        raise OrchestratorError("Table 2 的 engine kwargs 必须显式给出 operator_backend")
-
     config = {
         "seed": int(payload["seed"]),
         "max_model_len": int(workload["max_model_len"]),

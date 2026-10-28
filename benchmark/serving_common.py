@@ -13,17 +13,14 @@ from dataclasses import asdict, dataclass, replace
 from random import Random
 from typing import Any
 
-from benchmark.config import MTP_FIELDS, QWEN35_PRODUCER_FIELDS
-from myvllm.preflight import _OPERATOR_BACKEND_ALIASES
+from benchmark.config import MTP_FIELDS, QWEN35_PRODUCER_FIELDS, fixed_backend_fields
 
 _CELL_ERRORS = (RuntimeError, AssertionError, MemoryError, ValueError)
 
 # 枚举值由 CLI 与 --stage 解析共用：两处各写一份迟早会漂移，而消融表最怕的就是
 # 某一级悄悄跑了个和标签不符的配置。
 _QUANT_CHOICES = ("none", "w8a8_fp8")
-_KV_DTYPE_CHOICES = ("fp16", "fp8_per_token_head")
-_ATTENTION_CHOICES = ("flashinfer",)
-_OPERATOR_CHOICES = ("cutlass", "cuda")
+_KV_DTYPE_CHOICES = ("bf16", "fp8")
 # Level 2 抢占后的恢复方式；hybrid_swap 只有 Qwen3.5 text-only + eager + TP=1 可选。
 _RECOVERY_CHOICES = ("recompute", "hybrid_swap")
 # 与 `myvllm/config.py` 的 `prefix_cache_eviction_policy` 校验保持同一组取值。
@@ -93,8 +90,6 @@ class StageSpec:
     model: str
     quantization: str  # "none" 表示原精度权重
     kvcache_dtype: str
-    attention_backend: str
-    operator_backend: str
     preemption_recovery: str = "recompute"
     # 与 Config 默认一致；开/关对照只需在关的那一级写 `watermark=0`。
     preemption_watermark: bool = True
@@ -113,25 +108,15 @@ class StageSpec:
     # HBM 里可回收的 KV 前缀块，后者管 GDN 状态的换出），必须能各自单独变一档，
     # 否则表里只会有「两条一起开」的合成收益。
     prefix_cache_eviction_policy: str = "lru"
-    # 融合与 GEMM 轴。Config 的默认值不是"关闭"（`w8a8_producer_fusion` 默认 True、
-    # `gdn_decode_frontend_backend` 默认 "auto"），所以声称"跑在同一条 FP8 stack
-    # 上"的对照必须把它们显式写出来，否则不同表实际跑的是不同路径。
-    # W8A8 专属的三个字段默认 None = 不传：原精度 stage 带上它们会被 Config 拒绝。
-    gdn_decode_frontend_backend: str = "auto"
     w8a8_producer_fusion: bool | None = None
-    w8a8_fp8_producer_backend: str | None = None
-    w8a8_fp8_gemm_backend: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
 
 
 def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
-    """显式传递 stage 的后端选择，不能把 CLI 默认误当作 Config 默认。"""
-    kwargs: dict[str, Any] = {
-        "attention_backend": stage.attention_backend,
-        "operator_backend": stage.operator_backend,
-    }
+    """显式传递 stage 的消融轴。"""
+    kwargs: dict[str, Any] = {}
     # 抢占恢复方式是消融轴本身，两级都必须显式传，否则「另一级用的是 Config 默认」
     # 会让对照失去意义。prefix cache 不在这里关：Qwen3.5 两档都要求它为 False，
     # 把它挂成某一档的副作用会让两级相差两个变量，正是 stage 机制要防的事。
@@ -148,47 +133,19 @@ def _engine_kwargs_for_stage(stage: StageSpec) -> dict[str, Any]:
         hybrid_state_cache_slots=stage.hybrid_state_cache_slots,
         hybrid_state_cache_interval=stage.hybrid_state_cache_interval,
         prefix_cache_eviction_policy=stage.prefix_cache_eviction_policy,
-        # GDN frontend 不是 W8A8 专属，两档都必须显式传：留给 Config 默认会让
-        # 「另一档用的是默认值」成为一个未声明的差异。
-        gdn_decode_frontend_backend=stage.gdn_decode_frontend_backend,
     )
-    # W8A8 专属字段只在被显式设置时才传。Config 对原精度路径会直接拒绝这些键，
-    # 因此"没设"必须表现为"不出现"，而不是"传一个看似无害的默认值"。
-    for name in ("w8a8_producer_fusion", "w8a8_fp8_producer_backend", "w8a8_fp8_gemm_backend"):
-        value = getattr(stage, name)
-        if value is not None:
-            kwargs[name] = value
+    if stage.w8a8_producer_fusion is not None:
+        kwargs["w8a8_producer_fusion"] = stage.w8a8_producer_fusion
     return kwargs
 
 
-def _resolved_backend_fields(
-    config, *, requested_attention_backend: str, requested_operator_backend: str
-) -> dict[str, Any]:
-    """从真实 Config 回填执行路径，并拒绝请求值与解析值漂移。"""
-    # 复用 preflight 的唯一别名表，避免 benchmark 对请求值作出与 Config 不同的
-    # canonicalization。`config` 可以是轻量 fake，不能从实例类型取这份解析契约。
-    requested_operator_backend = _OPERATOR_BACKEND_ALIASES.get(
-        requested_operator_backend, requested_operator_backend
-    )
-    mismatches = {
-        name: (requested, getattr(config, name))
-        for name, requested in (
-            ("attention_backend", requested_attention_backend),
-            ("operator_backend", requested_operator_backend),
-        )
-        if getattr(config, name) != requested
-    }
-    if mismatches:
-        raise RuntimeError(f"stage 请求与实际 Config 后端不一致：{mismatches}")
+def _resolved_backend_fields(config) -> dict[str, Any]:
+    """记录实际配置和固定实现，不从请求推断执行路径。"""
     fields = {
-        "attention_backend": config.attention_backend,
-        "operator_backend": config.operator_backend,
-        "decode_qkv_preprocess_backend": config.decode_qkv_preprocess_backend,
+        **fixed_backend_fields(config.quantization, config.kvcache_dtype),
         **{name: getattr(config, name) for name in QWEN35_PRODUCER_FIELDS},
         "resolved_quantization": config.quantization,
-        # 融合轴必须回填：只记 attention/operator backend，结果表看不出这一格
-        # 到底开没开 GDN frontend 与 producer 融合。
-        "gdn_decode_frontend_backend": config.gdn_decode_frontend_backend,
+        "kvcache_dtype": config.kvcache_dtype,
         "gdn_decode_core_backend": config.gdn_decode_core_backend,
         "w8a8_producer_fusion": config.w8a8_producer_fusion,
         # host checkpoint 与抢占恢复轴同样从真实 Config 取，而不是回显请求值：
@@ -202,20 +159,12 @@ def _resolved_backend_fields(
         "hybrid_state_host_sync_restore": config.hybrid_state_host_sync_restore,
         "hybrid_state_cache_slots": config.hybrid_state_cache_slots,
         "hybrid_state_cache_interval": config.hybrid_state_cache_interval,
-        "hybrid_state_checkpoint_dtype": config.hybrid_state_checkpoint_dtype,
         "hybrid_state_materialization": config.hybrid_state_materialization,
-        "hybrid_state_active_dtype": config.hybrid_state_active_dtype,
-        "quantized_prefill_backend": config.quantized_prefill_backend,
+        "gdn_state_dtype": config.gdn_state_dtype,
         "prefix_cache_eviction_policy": config.prefix_cache_eviction_policy,
     }
     if getattr(config, "speculative_method", None) == "mtp":
         fields.update({name: getattr(config, name) for name in MTP_FIELDS})
-    # 原精度权重不使用量化 producer/GEMM，manifest 只记录实际可达的 backend。
-    if config.quantization == "w8a8_fp8":
-        fields.update(
-            w8a8_fp8_gemm_backend=config.w8a8_fp8_gemm_backend,
-            w8a8_fp8_producer_backend=config.w8a8_fp8_producer_backend,
-        )
     return fields
 
 
@@ -226,10 +175,6 @@ _STAGE_FIELDS: dict[str, str] = {
     "quantization": "quantization",
     "kv": "kvcache_dtype",
     "kvcache_dtype": "kvcache_dtype",
-    "attn": "attention_backend",
-    "attention_backend": "attention_backend",
-    "op": "operator_backend",
-    "operator_backend": "operator_backend",
     "recovery": "preemption_recovery",
     "preemption_recovery": "preemption_recovery",
     "watermark": "preemption_watermark",
@@ -252,26 +197,15 @@ _STAGE_FIELDS: dict[str, str] = {
     "hybrid_state_cache_interval": "hybrid_state_cache_interval",
     "prefix_policy": "prefix_cache_eviction_policy",
     "prefix_cache_eviction_policy": "prefix_cache_eviction_policy",
-    "gdn": "gdn_decode_frontend_backend",
-    "gdn_decode_frontend_backend": "gdn_decode_frontend_backend",
     "producer_fusion": "w8a8_producer_fusion",
     "w8a8_producer_fusion": "w8a8_producer_fusion",
-    "fp8_producer": "w8a8_fp8_producer_backend",
-    "w8a8_fp8_producer_backend": "w8a8_fp8_producer_backend",
-    "fp8_gemm": "w8a8_fp8_gemm_backend",
-    "w8a8_fp8_gemm_backend": "w8a8_fp8_gemm_backend",
 }
 
 _STAGE_ENUMS: dict[str, tuple[str, ...]] = {
     "quantization": _QUANT_CHOICES,
     "kvcache_dtype": _KV_DTYPE_CHOICES,
-    "attention_backend": _ATTENTION_CHOICES,
-    "operator_backend": _OPERATOR_CHOICES,
     "preemption_recovery": _RECOVERY_CHOICES,
     "prefix_cache_eviction_policy": _PREFIX_POLICY_CHOICES,
-    "gdn_decode_frontend_backend": ("auto", "cuda"),
-    "w8a8_fp8_producer_backend": ("cuda",),
-    "w8a8_fp8_gemm_backend": ("cute",),
 }
 
 _STAGE_INT_FIELDS = (
