@@ -112,7 +112,7 @@ def run_case(case, run_index):
     import torch
     from torch.profiler import ProfilerActivity, profile
 
-    from operators.gemm.fp8.cute import fp8_gemm
+    from operators.gemm.fp8 import fp8_gemm
 
     m, n, k = (case[key] for key in ("m", "n", "k"))
     nw, na = copies_for(n * k, 32), copies_for(m * k, 8)
@@ -221,8 +221,8 @@ def main(argv=None):
         "summary": "unweighted geometric mean per scenario; regression means latency increase vs baseline",
         "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "source_sha256": {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in (
-            "operators/gemm/fp8/cute/kernel.py", "operators/gemm/fp8/cute/sm120.py",
-            "operators/gemm/fp8/cute/sm80.py")},
+            "operators/gemm/fp8/dispatch.py", "operators/gemm/fp8/sm120.py",
+            "operators/gemm/fp8/sm80.py", "operators/common/cute_support.py")},
         "cutlass_dsl_version": version("nvidia-cutlass-dsl"),
     }
     args.output.mkdir(parents=True, exist_ok=False)

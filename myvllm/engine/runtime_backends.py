@@ -9,6 +9,7 @@ import json
 
 import torch
 
+from myvllm.engine.hybrid.state import FLOAT_STATE_DTYPES
 from myvllm.layers.linear import (
     Linear,
     set_quant_mode,
@@ -17,7 +18,6 @@ from myvllm.layers.linear import (
 )
 from myvllm.models.qwen3_5 import Qwen3_5Attention, Qwen3_5ForCausalLM
 from myvllm.utils.loader import load_model
-from operators.recurrent.gdn.state_format import FLOAT_STATE_DTYPES
 
 
 def build_and_load_model(config):
@@ -73,12 +73,12 @@ def _warmup_cute_gemm(model, config) -> None:
     """graph capture 与首个请求之前，按量化投影的 (N, K) 预编译 CuTe GEMM 会用到的全部组合。
 
     M 覆盖到 prefill token 预算与 decode / MTP 验证批行数中的较大者；超出这个范围的 M 不会出现在
-    前向里。capture 内首次编译会显式报错（见 operators.gemm.fp8.cute.kernel）。
+    前向里。capture 内首次编译会显式报错（见 operators.gemm.fp8.dispatch）。
     MTP 层保留 BF16；它的独立 FP8 输出头由 runner 预热，不参与验证 graph。
     """
     if config.quantization != "w8a8_fp8":
         return
-    from operators.gemm.fp8.cute import kernel as cute_gemm
+    from operators.gemm.fp8 import dispatch as cute_gemm
 
     shapes = {
         tuple(module.weight.shape)
@@ -110,7 +110,7 @@ def _warmup_gdn_decode_frontend(config) -> None:
     sm_89 的 decode 走 causal_conv_update_packed + core 两个 kernel；sm_90+ 的 conv 融进 core，
     此时这里只完成 packed 入口一次性的 launch 配置核对，不影响前向。
     """
-    from operators.recurrent.gdn.cuda import causal_conv_update_packed
+    from operators.gdn.cuda import causal_conv_update_packed
 
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
@@ -129,7 +129,7 @@ def _warmup_gdn_decode_frontend(config) -> None:
 
 def _warmup_gdn_decode_core(config) -> None:
     """在 graph capture 前以独立 scratch pool 预热生产 decode core。"""
-    from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_packed
+    from operators.gdn.cuda import gdn_decode_core_gated_norm_packed
 
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
@@ -140,8 +140,8 @@ def _warmup_gdn_decode_core(config) -> None:
     value_dim = hf_config.linear_value_head_dim
     state = torch.zeros(1, value_heads, head_dim, value_dim, dtype=FLOAT_STATE_DTYPES[config.gdn_state_dtype], device=device)
     if config.gdn_decode_core_backend == "cute":
-        from operators.recurrent.gdn.cute import gdn_decode_core_packed
-        from operators.recurrent.gdn.cute.gated_norm import gated_norm
+        from operators.gdn.cute import gdn_decode_core_packed
+        from operators.gdn.cute.decode import gated_norm
 
         z = torch.zeros(1, value_heads, value_dim, dtype=torch.bfloat16, device=device)
         raw = torch.empty_like(z)
@@ -173,7 +173,7 @@ def _warmup_gdn_decode_core(config) -> None:
 
 def _warmup_gdn_flashinfer(config) -> None:
     """服务前编译无导出与检查点导出的 FlashInfer 特化，避免首请求承担 JIT。"""
-    from operators.recurrent.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
+    from operators.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
 
     hf = config.hf_config
     heads, dk, dv = hf.linear_num_value_heads, hf.linear_key_head_dim, hf.linear_value_head_dim
@@ -206,7 +206,7 @@ def _warmup_gdn_flashinfer(config) -> None:
 def bind_qwen35_cute_producers(model, mtp, config) -> None:
     """启动时绑定已解析的 Qwen3.5 producer，不改变普通 decode 的后端选择。"""
     if config.qwen35_qk_norm_rope_backend == "cute":
-        from operators.quant.cute import qk_rmsnorm_rope
+        from operators.quant.cute_norm import qk_rmsnorm_rope
 
         for root in (model, mtp):
             if root is None:
@@ -235,7 +235,7 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
     capability = torch.cuda.get_device_capability()
     if capability not in {(8, 9), (12, 0)}:
         raise RuntimeError(f"CUDA GDN decode frontend 只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
-    from operators.recurrent.gdn.cuda import load_extension as load_gdn_extension
+    from operators.gdn.cuda import load_extension as load_gdn_extension
 
     load_gdn_extension()
     _warmup_gdn_decode_frontend(config)

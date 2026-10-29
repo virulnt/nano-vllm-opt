@@ -11,9 +11,9 @@ import torch
 from benchmark.mtp_gemm_sm89_bench import capture, timings
 from benchmark.protocol import fingerprint_dataset, write_result_document
 from myvllm.layers.draft_head import DraftLMHead
-from operators.gemm.fp8.cute import fp8_gemm, fp8_gemm_argmax
-from operators.gemm.fp8.cute.argmax import _fused_plan
-from operators.gemm.fp8.cute.kernel import _default_version, _plan
+from operators.gemm.fp8 import fp8_gemm, fp8_gemm_argmax
+from operators.gemm.fp8.dispatch import _default_version, _plan
+from operators.gemm.fp8.draft_argmax import _fused_plan
 from operators.quant.cuda import fp8_quant_per_token
 
 _INPUTS = 8

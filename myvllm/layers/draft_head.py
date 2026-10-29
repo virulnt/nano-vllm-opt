@@ -2,7 +2,7 @@
 
 import torch
 
-from operators.gemm.fp8.cute import fp8_gemm, fp8_gemm_argmax
+from operators.gemm.fp8 import fp8_gemm, fp8_gemm_argmax
 from operators.quant.cuda import fp8_quant_per_token
 
 
@@ -62,7 +62,7 @@ class DraftLMHead:
             raise ValueError("draft warmup 至少需要一行")
         peak_rows = max_rows
         if self.backend == "cute_fused":
-            from operators.gemm.fp8.cute.argmax import warmup_fp8_gemm_argmax
+            from operators.gemm.fp8.draft_argmax import warmup_fp8_gemm_argmax
 
             peak_rows = warmup_fp8_gemm_argmax(self.weight, max_rows)
         # Draft 在验证 graph 外执行；用真实路径预跑临时空间最大的候选批，供 KV 定容采样。

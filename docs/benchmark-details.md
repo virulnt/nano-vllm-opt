@@ -16,7 +16,7 @@ MTP 算子另跑 `python -m benchmark.mtp_fp8_draft_head_bench --out NEW_HEAD.js
 | --- | --- | --- |
 | FP8 GEMM 的 Decode / Prefill 加速比 | `benchmark.gemm_tensorwise_bench` | 各 21 个形状，5 轮成对测量、完整遍历 3 次；逐形状成对加速比取中位数，再对场景求无权几何平均 |
 | 权重 GiB、KV 容量与 GDN 活动池字节 | 容量 worker，复用 `benchmark.experiments` | 从实际模型参数与分配池读取，不将整个 CUDA allocator 占用算成权重 |
-| GDN decode core，含 FP32 / FP8 状态对照 | `benchmark.gdn_decode_core_bench` | B=1/8/16/32/64，24 层独立状态池，冷 L2、CUDA Graph，默认 40 个 CUDA Event 样本取中位数 |
+| GDN decode core：CUDA FP32 与 FlashInfer BF16 / FP32 | `benchmark.gdn_decode_core_bench` | B=1/8/16/32/64，24 层独立状态池，冷 L2、CUDA Graph，默认 40 个 CUDA Event 样本取中位数 |
 | Mooncake TTFT p50 / p95 | `table2` 的 `slots8` | 前 120 s、24 s 预热、到达拉伸 5 倍；8 槽 GPU 快照，对照无 CPU 层 / 32 GiB CPU 层 |
 | rollout 被抢占集合累计停顿、重算 token | `table3_pressure` 与 `benchmark.rollout_metrics` | 16 题 × 16 条、上限 8,192；四臂统一请求集合与冻结输出长度，含 drain 全生命周期 |
 
@@ -91,7 +91,7 @@ RTX 5090，Qwen3.5-9B 几何（Q/K heads=16、value heads=32、K=V=128），24 �
 
 FlashInfer 版本为 0.7.3。FP32 对照为 `gated_delta_rule_decode` 的 K-major batch state，计时不含状态池 gather/scatter；BF16 对照为 `gated_delta_rule_decode_pretranspose` 的 V-major 索引状态池。Q/K/V 输入均为 BF16，表中的 FP32 / FP8 指递归状态格式，不是输入精度。
 
-测量入口见 `benchmark.gdn_decode_core_bench`。该表仅保留记录批次的中位数；原实验的完整 manifest 与 revision 未恢复，不能据此声称当前版本已重测通过。新运行会保留逐样本值和 manifest。
+当前 `benchmark.gdn_decode_core_bench` 只运行其余三臂，不再运行历史 `ours_fp8`。`benchmark.resume render` 仍可读取含完整 manifest 与四臂样本的历史结果。上表对应的原始 manifest 与 revision 未恢复，仅保留记录批次的中位数；新运行会保留逐样本值和 manifest。
 
 ### 混合前缀缓存：部署预算
 

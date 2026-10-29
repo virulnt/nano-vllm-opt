@@ -127,10 +127,14 @@ def _load_micro(path, kind):
             raise ValueError("GEMM 汇总与逐形状结果不一致")
     else:
         from benchmark.gdn_decode_core_bench import ARMS as GDN_ARMS
-        from benchmark.gdn_decode_core_bench import BATCHES, sample_stats
+        from benchmark.gdn_decode_core_bench import BATCHES, HISTORICAL_ARMS, sample_stats
 
+        # 由记录批次的配置确定完整矩阵，不能把历史四臂缺一格当成新的三臂结果。
+        arms = tuple(manifest.benchmark_config["arms"])
+        if arms not in (GDN_ARMS, HISTORICAL_ARMS):
+            raise ValueError("GDN 微基准 manifest 中的对照臂不受支持")
         rows = result["rows"]
-        expected = {(b, a) for b in BATCHES for a in GDN_ARMS}
+        expected = {(b, a) for b in BATCHES for a in arms}
         if len(rows) != len(expected) or {(r["batch"], r["arm"]) for r in rows} != expected:
             raise ValueError("GDN 微基准缺失或重复形状")
         for row in rows:
@@ -192,7 +196,7 @@ def render(batch, *, gemm=None, gdn=None):
                       "| ---: | --- | ---: | ---: |"])
         for row in micros["gdn"]["rows"]:
             lines.append(f"| {row['batch']} | {row['arm']} | {row['median_us']:.2f} | {row['n']} |")
-        lines.append("\nFP8 与 FP32 是不同状态精度；不代表同精度算法或模型级加速。")
+        lines.append("\n不同递归状态精度的对照不代表同精度算法或模型级加速。")
     from benchmark.protocol import write_json_atomic
 
     report = {"rollout": rollout, "microbenchmarks": micros, "warnings": checked["warnings"],

@@ -27,7 +27,7 @@ def greedy_verify_tokens(draft_tokens: list[int], target_tokens: list[int]) -> l
 
 def warmup_cute_rejection(device: torch.device, vocab: int) -> None:
     """形状为动态参数；用一条 bonus 行预热两个 kernel，不消费 RNG。"""
-    from operators.sampling.cute.rejection import rejection_sample
+    from operators.sampling.cute_vocab import rejection_sample
 
     i32 = {"dtype": torch.int32, "device": device}
     f32 = {"dtype": torch.float32, "device": device}
@@ -38,7 +38,7 @@ def warmup_cute_rejection(device: torch.device, vocab: int) -> None:
 
 def cute_batched_rejection_verify(draft_lists: list[list[int]], probs: torch.Tensor) -> list[list[int]]:
     """复用 Target 概率，GPU 只采每条序列的首拒绝或 bonus；一次回传深度和 token。"""
-    from operators.sampling.cute.rejection import rejection_sample
+    from operators.sampling.cute_vocab import rejection_sample
 
     rows, vocab = probs.shape
     cu_rows = list(accumulate((len(drafts) + 1 for drafts in draft_lists), initial=0))

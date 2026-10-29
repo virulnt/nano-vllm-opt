@@ -1,0 +1,145 @@
+"""Qwen3.5-9B CuTe Raw Decode 实验入口，不参与 serving 的默认分派。"""
+
+import math
+
+import torch
+
+__all__ = ["gdn_decode_core_packed", "gdn_decode_core_simt_multi_packed", "verify5_conv_gated"]
+
+_COMPILED = {}
+
+
+def gdn_decode_core_packed(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    state_slots: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    v_tile: int | None = None,
+    scale: float = 128**-0.5,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """T=1，按 slot 原地更新 BF16 pool，并写入调用方提供的 BF16 raw out[B,32,128]。
+
+    输入是 post-conv [Q|K|V]、投影 [b|a]，两者支持带行距的 view。pool 为连续的
+    [capacity,32,K=128,V=128]。调用方保证 slot 在 [0,capacity) 内且互异，pool/out
+    不与其他参数重叠。SM89 / SM120 默认 B <= 4 用 V32，B >= 8 用 V64；其他架构保留 V128。
+    按 (device, v_tile, dt_bias.dtype, pool 的 8 字节对齐) 预热后可在当前流 capture。
+    """
+    return _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_tile, scale, eps, None)
+
+
+def gdn_decode_core_simt_multi_packed(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots,
+                                      out_slots, verify_cu, *, out, v_tile=None, scale=128**-0.5, eps=1e-6):
+    """按 verify_cu 的实际长度推进 SIMT 递归；显式指定 v_tile 使用通用逐步实现。"""
+    return _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_tile, scale, eps,
+                (out_slots, verify_cu))
+
+
+def verify5_conv_gated(qkv, ba, z, A_log, dt_bias, pool, slots, writes, cu, history, taps, norm, *, out,
+                       norm_eps=1e-6):
+    """5090 满 B1T5：projected QKV -> gated BF16。写五份 recurrent 与 conv checkpoint。
+
+    writes 的有效槽互异，允许第一个是活动槽。qkv 不被改写，两次 launch 必须在同一流。
+    """
+    from .decode import _check_gated_inputs, _compile_verify_conv_epilogue
+
+    _check_gated_inputs(out, z, norm, out)
+    if (out.shape != (5, 32, 128) or out.device != qkv.device
+            or not math.isfinite(norm_eps) or norm_eps <= 0):
+        raise ValueError("invalid B1T5 gated output or epsilon")
+    with torch.cuda.device(qkv.device):
+        epilogue = _compile_verify_conv_epilogue(qkv.device)
+        _run(qkv, ba, A_log, dt_bias, pool, slots, out, None, 128**-0.5, 1e-6, (writes, cu), (history, taps))
+        epilogue(*(t.data_ptr() for t in (out, z, norm, qkv, history, slots, writes)), qkv.stride(0),
+                 z.stride(0), norm_eps, torch.cuda.current_stream().cuda_stream)
+    return out
+
+
+def _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_tile, scale, eps, metadata, conv=None):
+    tensors = (mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out)
+    device = mixed_qkv.device
+    if device.type != "cuda" or any(t.device != device for t in tensors):
+        raise ValueError("GDN Decode requires tensors on the same CUDA device")
+    if v_tile is not None and (v_tile not in (32, 64, 128) or not isinstance(v_tile, int)):
+        raise ValueError("v_tile must be 32, 64 or 128")
+    if not (math.isfinite(scale) and scale > 0 and math.isfinite(eps) and eps > 0):
+        raise ValueError("scale and eps must be positive and finite")
+    if mixed_qkv.ndim != 2 or recurrent_state.ndim != 4:
+        raise ValueError("expected mixed_qkv[B,8192], recurrent_state[capacity,32,128,128]")
+    rows, capacity = mixed_qkv.size(0), recurrent_state.size(0)
+    batch = rows if metadata is None else state_slots.numel()
+    if metadata is not None:
+        writes, cu = metadata
+        if (not 0 < batch <= rows or writes.ndim != 2 or writes.size(0) != batch or not 0 < writes.size(1) < 2**31
+                or cu.shape != (batch + 1,) or any(t.device != device or t.dtype != torch.int64
+                                                   or not t.is_contiguous() for t in metadata)):
+            raise ValueError("invalid packed SIMT Verify slot metadata")
+    if batch > min(65535, capacity):
+        raise ValueError("batch exceeds grid or pool capacity")
+    bf16 = torch.bfloat16
+    specs = (
+        (mixed_qkv, (rows, 8192), (bf16,)), (ba, (rows, 64), (bf16,)),
+        (A_log, (32,), (torch.float32,)), (dt_bias, (32,), (bf16, torch.float32)),
+        (recurrent_state, (capacity, 32, 128, 128), (bf16,)), (state_slots, (batch,), (torch.int64,)),
+        (out, (rows, 32, 128), (bf16,)),
+    )
+    for i, (tensor, shape, dtypes) in enumerate(specs):
+        if tensor.shape != shape or tensor.dtype not in dtypes:
+            raise ValueError(f"argument {i}: expected {shape} {dtypes}, got {tensor.shape} {tensor.dtype}")
+        if i < 2:
+            if tensor.stride(1) != 1 or (rows > 1 and tensor.stride(0) < shape[1]):
+                raise ValueError("packed input requires dense, non-overlapping rows (padding allowed)")
+        elif not tensor.is_contiguous():
+            raise ValueError(f"argument {i} must be contiguous")
+    if not batch:
+        return out
+    verify5 = None
+    if v_tile is None:
+        cap = torch.cuda.get_device_capability(device)
+        full = rows == 5 * batch
+        if (metadata is not None and cap == (12, 0) and writes.size(1) == 5
+                and (batch == 4 or (batch in (1, 16) and full))
+                and torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"):
+            # 只替换实测的几何；不读取 device 上的 verify_cu 来分派，capture 与 replay 契约不变。
+            v_tile, split = {1: (32, 8), 4: (128, 2) if full else (32, 8), 16: (128, 8)}[batch]
+            verify5 = (split, full)
+        elif cap in {(8, 9), (12, 0)}:
+            v_tile = 32 if batch <= 4 else 64
+        else:
+            v_tile = 128
+    if conv is not None:
+        if verify5 is None or batch != 1 or rows != 5:
+            raise ValueError("fused conv requires the RTX 5090 full B=1 Verify5 plan")
+        history, weight = conv
+        if (history.shape != (capacity, 8192, 4) or weight.shape != (8192, 4)
+                or any(t.device != device or t.dtype != bf16 or not t.is_contiguous() or t.data_ptr() % 8 for t in conv)):
+            raise ValueError("invalid Verify5 BF16 conv history or taps")
+    # 连续 BF16 view 的 storage_offset 可能使池首地址不满足宽访存对齐。
+    aligned_pool = recurrent_state.data_ptr() % 8 == 0
+    key = (device, v_tile, dt_bias.dtype, aligned_pool, metadata is not None, verify5, conv is not None)
+    with torch.cuda.device(device):
+        compiled = _COMPILED.get(key)
+        if compiled is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("warm up GDN CuTe Decode before graph capture")
+            from .decode import compile_decode, compile_verify, compile_verify5
+
+            if verify5 is None:
+                compile_kernel = compile_decode if metadata is None else compile_verify
+                compiled = compile_kernel(v_tile, dt_bias.dtype == bf16, aligned_pool)
+            else:
+                compiled = compile_verify5(v_tile, *verify5, dt_bias.dtype == bf16, aligned_pool, conv is not None)
+            _COMPILED[key] = compiled
+        sizes = (batch, capacity)
+        if metadata is not None:
+            tensors = (*tensors[:-1], *metadata, out)
+            sizes += (rows, writes.size(1))
+        if conv is not None:
+            tensors = (*tensors, *conv)
+        compiled(*(t.data_ptr() for t in tensors), *sizes, mixed_qkv.stride(0), ba.stride(0), scale, eps,
+                 torch.cuda.current_stream().cuda_stream)
+    return out

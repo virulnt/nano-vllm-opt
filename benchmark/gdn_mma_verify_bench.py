@@ -11,9 +11,9 @@ import torch
 
 from benchmark.mtp_gemm_sm89_bench import capture, timings
 from benchmark.protocol import write_result_document
-from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_multi_packed
-from operators.recurrent.gdn.cute import gdn_decode_core_packed, gdn_decode_core_simt_multi_packed
-from operators.recurrent.gdn.cute.gated_norm import gated_norm
+from operators.gdn.cuda import gdn_decode_core_gated_norm_multi_packed
+from operators.gdn.cute import gdn_decode_core_packed, gdn_decode_core_simt_multi_packed
+from operators.gdn.cute.decode import gated_norm
 
 _SLOT_GROUPS = 4
 _FLASHINFER_RELATIVE_L2_LIMIT = 0.02

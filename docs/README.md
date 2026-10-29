@@ -129,7 +129,7 @@ sm_90 及以上的单 token core 融合卷积；更早架构先运行独立 `cau
 CUDA core 直接按 slot 读写状态池，不需要逐层收集和回填本批状态。投影与 core 是两段，不能把投影优化计入 core 的收益。
 
 - `in_proj_qkvz` 和 `in_proj_ba` 共用一份量化激活，分别输出 `[q|k|v|z]` 和 `[b|a]`。W8A8 下是两个 GEMM；浮点投影按 `segmented` 执行。
-- 递归在 FP32 中计算，活动状态写回 BF16。低层 FP8 codec 只保留给独立实验。
+- 递归在 FP32 中计算，serving 的活动状态写回 BF16。低层算子也支持 FP32 状态池，不再支持 FP8 递归状态。
 - epilogue 完成每 head 的 RMSNorm 和输出门控。`out_proj` 开启 W8A8 融合时，最后完成的 CTA 汇总全部 head 的 absmax，生成量化激活及 scale，直接供 `out_proj` 使用；否则输出 BF16，再单独量化。
 - 融合卷积时，共享同一 key head 的 CTA 组成 cluster，rank 0 等所有成员读完旧 Q/K 历史后再写回。MTP 验证不走这条融合卷积路径。
 
@@ -144,11 +144,11 @@ CUDA core 直接按 slot 读写状态池，不需要逐层收集和回填本批�
 | 3 | 本 head 的 `SiLU(z)`，以 FP32 暂存 |
 | 4–7 | V 的卷积、SiLU 和历史更新，每 warp 32 个通道 |
 
-随后全部 warp 参与递归：读取状态、计算预测和增量、更新状态、计算输出。三处主要 CTA barrier 分别保护前处理结果、预测部分和、输出部分和及 absmax。更新结果舍入为 BF16 后写回，warp 0 完成输出归约和 epilogue。
+随后全部 warp 参与递归：读取状态、计算预测和增量、更新状态、计算输出。三处主要 CTA barrier 分别保护前处理结果、预测部分和、输出部分和。更新结果舍入为 BF16 后写回，warp 0 完成输出归约和 epilogue。
 
 输出保留原有舍入顺序：`readout -> BF16 -> RMSNorm -> BF16 -> 乘 norm 权重 -> BF16 -> 乘 SiLU(z) -> BF16`。`SiLU(z)` 自身保持 FP32。融合量化另有跨 CTA 的内存同步和计数；融合卷积另有 cluster 同步，不能把上述三处 barrier 当作全部同步。
 
-入口见 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core`；线程分工见 `operators/recurrent/gdn/cuda/gdn_decode_core.cu`。递归 core 对照的测量口径见[实测明细](benchmark-details.md#gdn-decode-core-与-flashinfer)，不与模型级 TPOT 混用。
+入口见 `myvllm/models/qwen3_5.py` 的 `_cuda_decode_core`；线程分工见 `operators/gdn/cuda/gdn_decode_core.cu`。递归 core 对照的测量口径见[实测明细](benchmark-details.md#gdn-decode-core-与-flashinfer)，不与模型级 TPOT 混用。
 
 #### 注意力与 FP8 分页 KV
 
@@ -170,7 +170,7 @@ CUDA core 已包含 decode 的门控归一化，因此 `gdn_norm_out_proj` 的�
 
 ![CuTe FP8 GEMM：分档、TMA 流水与 split-K](15-fp8-gemm.svg)
 
-`operators/gemm/fp8/cute/kernel.py` 先按 M/N/K 与设备选择 tile，确定 split-K 计划，再复用已编译 kernel。图中展开 RTX 5090 的 sm_120 路径，不表示其它设备也使用同一流水。
+`operators/gemm/fp8/dispatch.py` 先按 M/N/K 与设备选择 tile，确定 split-K 计划，再复用已编译 kernel。图中展开 RTX 5090 的 sm_120 路径，不表示其它设备也使用同一流水。
 
 - producer warp 通过 TMA 填充共享内存环；MMA warps 等 full 后用 `ldmatrix` 取数并做 FP32 累加。`consumer_release` 晚于最后一次读取，避免 stage 被提前覆盖。
 - split-K 部分和先写 FP32 workspace，最后到达的 CTA 按固定 split 顺序求和并复位计数器，再融合 per-token / per-channel scale。
@@ -203,7 +203,7 @@ Target Head 固定使用全词表 BF16 CuTe GEMM + argmax，不写完整 logits�
 
 生成尾部按下步实际剩余预算缩短 Draft 递推，负责写 MTP KV 的首遍前向不省略。
 
-Draft GEMM+Argmax 的独立入口在 `operators/gemm/fp8/cute/argmax.py`。它沿用
+Draft GEMM+Argmax 的独立入口在 `operators/gemm/fp8/draft_argmax.py`。它沿用
 `sm120.py` 的 TMA 或 `sm80.py` 的 cp.async、Tensor Core MMA 和 per-token/per-channel scale，
 在 epilogue 按 BF16 舍入后的分数选每行每 tile 的最大值，再归约成 token ID。SM89 在 tile 内
 对 BF16 分数和局部列号做整数打包，用 warp `redux.sync.max.u32` 同时比较分数和并列次序；GEMM
@@ -307,7 +307,7 @@ Qwen3.5 的 GDN 活动递归状态固定存 BF16。每步在 FP32 中递归更�
 
 `mtp_draft_cuda_graph=True`（CLI `--mtp-draft-cuda-graph`）可单独开启 Draft Graph（默认关闭），需要 MTP、`k >= 2`，且不能与 `enforce_eager=True` 并用。首遍 MTP KV 写入仍走 eager；后续逐 token 按实际 batch 大小回放，FlashInfer 仍在图外重规划。没有精确 bucket 的递推步沿用 eager，不补写 KV 页。
 
-MTP 只支持 `temperature=0`、`presence_penalty=0`。Target Head 使用 `operators/gemm/bf16/cute/target_verify_head.py` 的全词表 BF16 CuTe argmax，超过 32 行就分块，不回退到 Torch。普通非投机采样不受影响。由于验证使用 paged prefill，近似平局时可能与非投机路径选出不同 token，不保证整条输出逐 token 一致。
+MTP 只支持 `temperature=0`、`presence_penalty=0`。Target Head 使用 `operators.gemm.bf16.bf16_verify_argmax` 的全词表 BF16 CuTe argmax，超过 32 行就分块，不回退到 Torch。普通非投机采样不受影响。由于验证使用 paged prefill，近似平局时可能与非投机路径选出不同 token，不保证整条输出逐 token 一致。
 
 ## 修改图
 

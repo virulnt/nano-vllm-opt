@@ -146,7 +146,7 @@ class ModelRunner:
             self.run(seqs, True)
         if self._draft_head is not None:
             self._draft_head.warmup(min(max_num_batched_tokens, self.config.max_num_seqs))
-            from operators.gemm.bf16.cute.target_verify_head import MAX_VERIFY_ROWS
+            from operators.gemm.bf16 import MAX_VERIFY_ROWS
 
             weight = self.model.lm_head.weight
             peak_rows = min(MAX_VERIFY_ROWS, max_num_batched_tokens,
@@ -230,7 +230,7 @@ class ModelRunner:
         if self.hybrid_state_checkpoints is None:
             raise RuntimeError("本步有 GDN 导出点，但本 worker 没有检查点池")
         from myvllm.engine.hybrid.prefix import GDN_CHUNK_SIZE
-        from operators.recurrent.gdn.export_slot import build_export_slot
+        from operators.gdn.flashinfer_chunk import build_export_slot, build_flashinfer_export_plan
 
         kernel = self.config.hf_config.linear_conv_kernel_dim
         pairs, slots, conv_rows = [], [], []
@@ -257,8 +257,6 @@ class ModelRunner:
             "slots": _to_device(slots, torch.int64),
             "conv_rows": _to_device(conv_rows, torch.int64),
         }
-        from operators.recurrent.gdn.flashinfer_chunk import build_flashinfer_export_plan
-
         plan = build_flashinfer_export_plan(query_lengths, pairs, device)
         return GDNFlashInferExportMetadata(**fields, flashinfer_plan=plan)
 
@@ -554,7 +552,7 @@ class ModelRunner:
     # ---- MTP 投机 ----------------------------------------------------------------
 
     def _verify_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
-        from operators.gemm.bf16.cute.target_verify_head import MAX_VERIFY_ROWS, bf16_verify_argmax
+        from operators.gemm.bf16 import MAX_VERIFY_ROWS, bf16_verify_argmax
 
         weight = self.model.lm_head.weight
         if hidden.size(0) <= MAX_VERIFY_ROWS:

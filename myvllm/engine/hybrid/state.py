@@ -6,7 +6,29 @@ from dataclasses import dataclass
 
 import torch
 
-from operators.recurrent.gdn.state_format import FLOAT_STATE_DTYPES, checkpoint_fields
+FLOAT_STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
+
+
+def checkpoint_fields(
+    dtype: str,
+    num_layers: int,
+    conv_dim: int,
+    conv_kernel: int,
+    value_heads: int,
+    key_dim: int,
+    value_dim: int,
+    conv_dtype: torch.dtype,
+) -> tuple[tuple[str, tuple[int, ...], torch.dtype], ...]:
+    """返回 ``(字段名, 每槽形状, dtype)``；每槽形状以层维开头，槽维位置由分配方决定。
+
+    Raises:
+        ValueError: ``dtype`` 不在 ``FLOAT_STATE_DTYPES`` 内。
+    """
+    conv = ("conv_states", (num_layers, conv_dim, conv_kernel), conv_dtype)
+    state_shape = (num_layers, value_heads, key_dim, value_dim)
+    if dtype not in FLOAT_STATE_DTYPES:
+        raise ValueError(f"GDN 状态格式必须是 {tuple(FLOAT_STATE_DTYPES)} 之一，实际 {dtype!r}")
+    return conv, ("recurrent_states", state_shape, FLOAT_STATE_DTYPES[dtype])
 
 
 def _gdn_dims(hf_config) -> tuple[int, int, int, int, int, int]:
@@ -54,8 +76,6 @@ class CheckpointLayout:
 
     @classmethod
     def from_config(cls, hf_config, dtype: str = "bf16") -> "CheckpointLayout":
-        if dtype not in FLOAT_STATE_DTYPES:
-            raise ValueError(f"GDN serving 状态池只接受浮点状态，实际 {dtype!r}")
         layers, conv_dim, kernel, value_heads, key_dim, value_dim = _gdn_dims(hf_config)
         return cls(
             dtype,

@@ -75,7 +75,7 @@
 <text x="68.00" y="1116.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#8794a3" text-anchor="start">E  /  支持范围与精度口径</text>
 <text x="68.00" y="1154.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">支持的 decode 实现只有 CUDA。未融合量化时返回 BF16，再经相应量化/投影；不支持的配置由 preflight 拒绝。</text>
 <text x="68.00" y="1177.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">FP8 state 与 FP32 state 属于不同精度/字节量对照，不能归因为同精度算法加速。</text>
-<text x="48.00" y="1250.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：myvllm/models/qwen3_5.py::_cuda_decode_core · operators/recurrent/gdn/cuda/gdn_decode_core.cu</text>
+<text x="48.00" y="1250.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：myvllm/models/qwen3_5.py::_cuda_decode_core · operators/gdn/cuda/gdn_decode_core.cu</text>
 <text x="48.00" y="1281.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · d = hidden_size · C = conv_dim · w = conv_kernel_size · R = HybridStatePool.capacity · H_k = num_key_heads · H_v = num_value_heads · D_k = key_head_dim · D_v = value</text>
 <text x="48.00" y="1299.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">_head_dim · β = beta · g = gate（GDN 衰减门） · S_t = recurrent_state_cache[state_slots[b]] · q_hat / k_hat = L2 归一化后的 query / key</text>
 </svg>

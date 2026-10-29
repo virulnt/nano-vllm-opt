@@ -162,7 +162,7 @@
 <text x="787.00" y="1084.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FP8 producer 融合</text>
 <rect x="1008.00" y="1075.00" width="11.00" height="11.00" fill="#728192" stroke="#728192" stroke-width="1"/>
 <text x="1027.00" y="1084.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">core 输出 / 独立 kernel</text>
-<text x="48.00" y="1111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · myvllm/engine/{model_runner,cudagraph}.py · operators/recurrent/gdn/cuda/ · operators/quant/cuda/producer_*.cu · operators/gemm/fp8/</text>
+<text x="48.00" y="1111.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">源码  myvllm/models/qwen3_5.py · myvllm/engine/{model_runner,cudagraph}.py · operators/gdn/cuda/ · operators/quant/cuda/fp8_quant.cu · operators/gemm/fp8/</text>
 <text x="48.00" y="1147.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · d = hidden_size · I = intermediate_size · C = conv_dim · w = conv_kernel_size · R = HybridStatePool.capacity</text>
 <text x="48.00" y="1167.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">    H_v = num_value_heads · D_k = key_head_dim · D_v = value_head_dim · gate_out = attention 的 gate（q_proj 后半）</text>
 </svg>

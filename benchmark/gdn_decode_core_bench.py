@@ -2,7 +2,7 @@
 
 24 层独立状态池进同一 CUDA Graph，每样本前刷写 256 MiB，40 个样本取中位数。
 包括 Q/K L2 norm 与递归门控，不含卷积、Gated RMSNorm、激活量化或状态 gather/scatter。
-FP8 / FP32 状态是不同精度路径，不能把比值解释为同精度算法或模型级加速。
+BF16 与 FP32 状态的跨精度对照不能解释为同精度算法或模型级加速。
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ from pathlib import Path
 H, HV, D, LAYERS = 16, 32, 128, 24
 C = 2 * H * D + HV * D
 BATCHES = (1, 8, 16, 32, 64)
-ARMS = ("ours_fp8", "ours_fp32", "fi_pool_bf16", "fi_kmajor_fp32")
+ARMS = ("ours_fp32", "fi_pool_bf16", "fi_kmajor_fp32")
+HISTORICAL_ARMS = ("ours_fp8", *ARMS)
 
 
 def build_layer(batch, arm, layer, seed=0):
@@ -26,24 +27,18 @@ def build_layer(batch, arm, layer, seed=0):
     import flashinfer.gdn_decode as fi
     import torch
 
-    from operators.recurrent.gdn.cuda import gdn_decode_core_packed
+    from operators.gdn.cuda import gdn_decode_core_packed
 
     cap = 2 * batch + 1
     rng = torch.Generator(device="cuda").manual_seed(seed + batch * 100 + layer)
     a_log = torch.randn(HV, device="cuda", generator=rng) * 0.1
     dt = torch.randn(HV, device="cuda", dtype=torch.bfloat16, generator=rng)
     slots = torch.randperm(cap, device="cuda", generator=rng)[:batch]
-    if arm in ("ours_fp8", "ours_fp32"):
+    if arm == "ours_fp32":
         mixed = torch.randn(batch, C, device="cuda", dtype=torch.bfloat16, generator=rng)
         ba = torch.randn(batch, 2 * HV, device="cuda", dtype=torch.bfloat16, generator=rng)
-        if arm == "ours_fp8":
-            state = (torch.randn(cap, HV, D, D, device="cuda", generator=rng) * 4).to(torch.float8_e4m3fn)
-            scales = torch.full((cap, HV, D), 0.01, device="cuda")
-        else:
-            state = torch.randn(cap, HV, D, D, device="cuda", generator=rng) * 0.1
-            scales = None
-        return lambda: gdn_decode_core_packed(
-            mixed, ba, a_log, dt, state, slots, state_scale=scales, num_key_heads=H, head_dim=D)
+        state = torch.randn(cap, HV, D, D, device="cuda", generator=rng) * 0.1
+        return lambda: gdn_decode_core_packed(mixed, ba, a_log, dt, state, slots, num_key_heads=H, head_dim=D)
     if arm not in ARMS:
         raise ValueError(f"未知路径：{arm}")
     q = torch.randn(batch, 1, H, D, device="cuda", dtype=torch.bfloat16, generator=rng)
@@ -65,7 +60,7 @@ def check_core(seed):
     import flashinfer.gdn_decode as fi
     import torch
 
-    from operators.recurrent.gdn.cuda import gdn_decode_core_packed
+    from operators.gdn.cuda import gdn_decode_core_packed
 
     torch.manual_seed(seed)
     batch, cap = 2, 5
@@ -78,24 +73,16 @@ def check_core(seed):
     k = mixed[:, H * D:2 * H * D].reshape(batch, 1, H, D).contiguous()
     v = mixed[:, 2 * H * D:].reshape(batch, 1, HV, D).contiguous()
     b, a = (x.reshape(batch, 1, HV).contiguous() for x in ba.split(HV, dim=-1))
-    checks = {}
-    for arm in ("ours_fp32", "ours_fp8"):
-        state = torch.randn(cap, HV, D, D, device="cuda") * 0.1
-        scales = None
-        if arm == "ours_fp8":
-            state = (state * 100).to(torch.float8_e4m3fn)
-            scales = torch.full((cap, HV, D), 0.01, device="cuda")
-        effective = state.float() if scales is None else state.float() * scales.unsqueeze(-2)
-        reference_state = effective.index_select(0, slots).contiguous()
-        reference, _ = fi.gated_delta_rule_decode(q, k, v, reference_state, a_log, a, dt, b)
-        output = gdn_decode_core_packed(mixed, ba, a_log, dt, state, slots, state_scale=scales)
-        torch.cuda.synchronize()
-        error = ((output.float().reshape_as(reference) - reference.float()).norm()
-                 / reference.float().norm().clamp_min(1e-12)).item()
-        if not math.isfinite(error) or error > 0.02:
-            raise RuntimeError(f"{arm} 与 FlashInfer FP32 一步输出不符：relative_l2={error}")
-        checks[arm] = {"output_relative_l2": error, "limit": 0.02}
-    return checks
+    state = torch.randn(cap, HV, D, D, device="cuda") * 0.1
+    reference_state = state.index_select(0, slots).contiguous()
+    reference, _ = fi.gated_delta_rule_decode(q, k, v, reference_state, a_log, a, dt, b)
+    output = gdn_decode_core_packed(mixed, ba, a_log, dt, state, slots)
+    torch.cuda.synchronize()
+    error = ((output.float().reshape_as(reference) - reference.float()).norm()
+             / reference.float().norm().clamp_min(1e-12)).item()
+    if not math.isfinite(error) or error > 0.02:
+        raise RuntimeError(f"ours_fp32 与 FlashInfer FP32 一步输出不符：relative_l2={error}")
+    return {"ours_fp32": {"output_relative_l2": error, "limit": 0.02}}
 
 
 def measure(functions, flush, repeats=40):
@@ -158,9 +145,8 @@ def main(argv=None):
               "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "source_sha256": {name: hashlib.sha256((Path(__file__).resolve().parents[1] / name).read_bytes())
                                 .hexdigest() for name in (
-                                    "operators/recurrent/gdn/cuda/kernel.py",
-                                    "operators/recurrent/gdn/cuda/gdn_decode_core.cu",
-                                    "operators/recurrent/gdn/cuda/fp8_state_codec.cuh")}}
+                                    "operators/gdn/cuda/__init__.py",
+                                    "operators/gdn/cuda/gdn_decode_core.cu")}}
     fingerprint = fingerprint_dataset({"batch": b, "arm": a} for b in BATCHES for a in ARMS)
     result = {"status": "running", "checks": {}, "rows": []}
     write_result_document(args.out, result, config=config, dataset_fingerprint=fingerprint,

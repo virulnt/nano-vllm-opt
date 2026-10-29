@@ -49,7 +49,7 @@ class Qwen3_5RMSNorm(nn.Module):
 
     def forward_final(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         if self.final_backend == "cute":
-            from operators.quant.cute import final_rmsnorm
+            from operators.quant.cute_norm import final_rmsnorm
 
             return final_rmsnorm(x, residual, self.weight, self.eps)
         output, _ = self(x, residual)
@@ -83,7 +83,7 @@ class Qwen3_5RMSNormGated(nn.Module):
 
     def forward_quantized(self, x: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.fp8_quantized_output
-        from operators.recurrent.gdn.cuda import gated_rmsnorm_quantized_fp8
+        from operators.gdn.cuda import gated_rmsnorm_quantized_fp8
 
         return gated_rmsnorm_quantized_fp8(x, gate, self.weight, self.eps)
 
@@ -360,7 +360,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # （FP32 卷积先舍回 BF16 再 SiLU），两者逐位一致。
             if context.cu_seqlens_q is None:
                 raise RuntimeError("CUDA prefill conv 需要 packed cu_seqlens_q")
-            from operators.recurrent.gdn.cuda import causal_conv1d_prefill_varlen
+            from operators.gdn.cuda import causal_conv1d_prefill_varlen
 
             return causal_conv1d_prefill_varlen(
                 mixed_qkv,
@@ -397,7 +397,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return torch.cat(outputs, dim=0)
 
     def _cuda_decode_core(self, qkvz: torch.Tensor, ba: torch.Tensor, context) -> torch.Tensor:
-        from operators.recurrent.gdn.cuda import (
+        from operators.gdn.cuda import (
             causal_conv_update_packed,
             gdn_decode_core_gated_norm_packed,
         )
@@ -415,7 +415,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         projected_qkv, z = self._split_qkvz(qkvz)
         # in_proj GEMM → (conv →) core 以 PDL 串接（sm_90+）：state_slots 是 forward 前写好的 decode metadata，
-        # 前驱都不写它，满足 programmatic_launch.cuh 的前驱契约。sm_90+ 上 conv 融进 core（cluster），
+        # 前驱都不写它，满足 decode_support.cuh 的 PDL 前驱契约。sm_90+ 上 conv 融进 core（cluster），
         # 更早的架构仍是 causal_conv_update_packed + core 两个 kernel，数值逐位相同。
         conv = {}
         if self.decode_conv_in_core(projected_qkv.device):
@@ -430,7 +430,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 programmatic=True,
             )
         if self.decode_quant_in_core():
-            from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_quant_packed
+            from operators.gdn.cuda import gdn_decode_core_gated_norm_quant_packed
 
             output_q, output_scale = gdn_decode_core_gated_norm_quant_packed(
                 mixed_qkv,
@@ -467,9 +467,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return self._project_gated_output(gated_output)
 
     def _cute_decode_core(self, qkvz: torch.Tensor, ba: torch.Tensor, context) -> torch.Tensor:
-        from operators.recurrent.gdn.cuda import causal_conv_update_packed
-        from operators.recurrent.gdn.cute import gdn_decode_core_packed
-        from operators.recurrent.gdn.cute.gated_norm import gated_norm
+        from operators.gdn.cuda import causal_conv_update_packed
+        from operators.gdn.cute import gdn_decode_core_packed
+        from operators.gdn.cute.decode import gated_norm
 
         if self.conv_state_cache.numel() == 0 or self.recurrent_state_cache.numel() == 0:
             raise RuntimeError("CuTe GDN core 需要已绑定 conv/recurrent state")
@@ -561,7 +561,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("GDN state_slots 与序列数不一致")
         if context.cu_seqlens_q is None:
             raise RuntimeError("CUDA prefill conv 需要 packed cu_seqlens_q")
-        from operators.recurrent.gdn.cuda import causal_conv1d_prefill_varlen_qkv
+        from operators.gdn.cuda import causal_conv1d_prefill_varlen_qkv
 
         return causal_conv1d_prefill_varlen_qkv(
             projected_qkv,
@@ -626,7 +626,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _verify_forward(self, qkvz: torch.Tensor, ba: torch.Tensor, verify) -> torch.Tensor:
         """MTP 验证步：批首验证行逐位置推进并写 k+1 个状态槽，批尾 prefill 行走原路径。"""
-        from operators.recurrent.gdn.cuda import (
+        from operators.gdn.cuda import (
             causal_conv_update_packed_multi,
             gdn_decode_core_gated_norm_multi_packed,
         )
@@ -645,7 +645,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 verify.verify_cu, programmatic=True,
             )
         if fused_conv:
-            from operators.recurrent.gdn.cute.kernel import verify5_conv_gated
+            from operators.gdn.cute import verify5_conv_gated
 
             raw = torch.empty_like(z, memory_format=torch.contiguous_format)
             verified = self._project_gated_output(verify5_conv_gated(
@@ -654,8 +654,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 self.norm.weight, out=raw, norm_eps=self.norm.eps,
             ))
         elif self.verify_core_backend == "cute":
-            from operators.recurrent.gdn.cute import gdn_decode_core_simt_multi_packed
-            from operators.recurrent.gdn.cute.gated_norm import gated_norm
+            from operators.gdn.cute import gdn_decode_core_simt_multi_packed
+            from operators.gdn.cute.decode import gated_norm
 
             raw = torch.empty_like(z, memory_format=torch.contiguous_format)
             gdn_decode_core_simt_multi_packed(
@@ -664,7 +664,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             verified = self._project_gated_output(gated_norm(raw, z, self.norm.weight, out=raw, eps=self.norm.eps))
         elif self.decode_quant_in_core() and not self._stage_verify_quant(verify):
-            from operators.recurrent.gdn.cuda import gdn_decode_core_gated_norm_quant_multi_packed
+            from operators.gdn.cuda import gdn_decode_core_gated_norm_quant_multi_packed
 
             output_q, output_scale = gdn_decode_core_gated_norm_quant_multi_packed(
                 mixed_qkv,
@@ -727,7 +727,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         query, key, value, qk_normalized = self._unfused_frontend(projected_qkv)
 
         if self.prefill_gate_backend == "cute":
-            from operators.recurrent.gdn.cute.prefill_gate import prefill_gate_beta
+            from operators.gdn.cute.prefill_gate import prefill_gate_beta
 
             gate, beta = prefill_gate_beta(ba, self.A_log, self.dt_bias)
         else:
@@ -740,7 +740,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if context.gdn_exports is not None:
             output, _ = self._chunk_with_exports(query, key, value, gate, beta, context, qk_normalized)
         else:
-            from operators.recurrent.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
+            from operators.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
 
             output, _ = chunk_gated_delta_rule_flashinfer(
                 query, key, value, gate, beta, None, context.cu_seqlens_q,
@@ -753,7 +753,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _chunk_with_exports(self, query, key, value, gate, beta, context, qk_normalized=False):
         """FlashInfer 前向，并把块起点状态写进检查点池本层。"""
-        from operators.recurrent.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
+        from operators.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
 
         if not context.is_prefill or self.recurrent_state_cache.numel() == 0:
             raise RuntimeError("GDN 前向中途导出只发生在已绑定 state 的 prefill")

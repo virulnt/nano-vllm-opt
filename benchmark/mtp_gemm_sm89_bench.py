@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 
 from benchmark.protocol import write_result_document
-from operators.gemm.fp8.cute import kernel
+from operators.gemm.fp8 import dispatch
 
 # GDN qkvz / b+a / out，attention q / k / v / out，MLP gate+up / down。
 SHAPES = ((12288, 2560), (64, 2560), (2560, 4096), (8192, 2560), (1024, 2560),
@@ -63,7 +63,7 @@ def main():
     args = p.parse_args()
     if torch.cuda.get_device_capability() != (8, 9):
         p.error("本地 SM89 sweep 不应直接用于其他架构")
-    kernel._TILES.update(CANDIDATES)
+    dispatch._TILES.update(CANDIDATES)
     rng = random.Random(args.seed)
     gen = torch.Generator(device="cuda").manual_seed(args.seed)
     cases = []
@@ -83,7 +83,7 @@ def main():
                 name = f"{tile}/{split}" if tile else "auto"
 
                 def call(weight, a=a, sa=sa, sb=sb, *, tile=tile, split=split):
-                    return kernel._fp8_gemm(a, weight, sa, sb, torch.bfloat16, tile, version="sm80", splits=split)
+                    return dispatch._fp8_gemm(a, weight, sa, sb, torch.bfloat16, tile, version="sm80", splits=split)
 
                 try:
                     first = call(b[0])

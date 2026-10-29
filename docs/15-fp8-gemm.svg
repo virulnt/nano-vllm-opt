@@ -127,7 +127,7 @@
 <text x="68.00" y="1510.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">warmup 必须在 capture 外完成首次编译和 split-K 计数器分配；相同设备并发 split-K 调用必须遵守计数器串行化契约。</text>
 <text x="68.00" y="1533.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">微基准：相同输入/scale 的 FP32 reference 校验，再与 torch._scaled_mm 默认算法成对计时；保留全部 GPU activity 和失败形状。</text>
 <text x="68.00" y="1556.94" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">分块与 split-K 可能改变 FP32 累加顺序，不改变 scale-only 数学契约；实现机制不等于已验证的性能收益。</text>
-<text x="48.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：operators/gemm/fp8/cute/{kernel.py,sm120.py} · 微基准：benchmark/gemm_tensorwise_bench.py</text>
+<text x="48.00" y="1644.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：operators/gemm/fp8/{dispatch.py,sm120.py} · 微基准：benchmark/gemm_tensorwise_bench.py</text>
 <text x="48.00" y="1675.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：M / N / K = a.shape[0] / b.shape[0] / a.shape[1] · BM / BN / BK = cfg.bm / cfg.bn / cfg.bk · A_q / s_A = x_q / x_scale · W_q / s_W = weight / weight_scale · N_SM = sm_count</text>
 <text x="48.00" y="1693.04" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">cfg.stages 为流水级数；splits 为 GEMM split-K 段数；两者由 tile / 执行计划确定，不是模型维度</text>
 </svg>

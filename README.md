@@ -28,7 +28,7 @@
 
 ### GDN 解码
 
-CUDA core 直接按请求 slot 原地更新递归状态，并支持 FP8 状态与融合量化输出。单层递归 core 的 FlashInfer 对照及精度边界见[实测明细](docs/benchmark-details.md#gdn-decode-core-与-flashinfer)，测量入口为 `benchmark.gdn_decode_core_bench`；core 耗时不能代替模型级 TPOT。
+CUDA core 直接按请求 slot 原地更新 BF16 / FP32 递归状态，可融合 FP8 输出激活量化；当前 serving 只开放 BF16 状态。单层递归 core 的 FlashInfer 对照及精度边界见[实测明细](docs/benchmark-details.md#gdn-decode-core-与-flashinfer)，测量入口为 `benchmark.gdn_decode_core_bench`；core 耗时不能代替模型级 TPOT。
 
 ### 混合前缀缓存
 
@@ -114,12 +114,24 @@ uv run python -m benchmark.resume render --batch data/resume-run \
 
 新运行测量当前实现，不保证与记录数字完全一致，也不覆盖上述实测表。README 的 295 槽快照结果来自单独的 300 s 窗口，不在这套 8 槽配置内，不能混作同一组对照。
 
+如需在计时前预编译 KV 写入或激活量化扩展，在仓库根目录执行对应命令：
+
+```bash
+uv run --with ninja python -c 'from operators.kv.cuda import load_extension; load_extension(verbose=True)'
+uv run --with ninja python -c 'from operators.quant.cuda import load_extension; load_extension(verbose=True)'
+```
+
+如果 NVCC 12.8 与系统默认 GCC 不兼容，可在命令前设置 `CC=gcc-14 CXX=g++-14`。
+
 ## 代码结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `operators/recurrent/gdn/` | GDN 解码 kernel、卷积状态更新、快照量化 |
-| `operators/gemm/fp8/cute/`、`operators/quant/` | CuTe FP8 GEMM 与激活量化 |
+| `operators/gdn/` | GDN 解码 kernel、卷积状态更新、FlashInfer 状态转换 |
+| `operators/gemm/` | CuTe FP8 GEMM、Draft Head 和 BF16 Target Verify；按 GPU 架构拆分 kernel |
+| `operators/quant/cuda/`、`operators/quant/cute_norm.py` | CUDA 激活量化与 CuTe 归一化 |
+| `operators/sampling/cute_vocab.py` | CuTe 词表 Top-K 与拒绝采样 |
+| `operators/common/jit.py`、`operators/common/cute_support.py` | CUDA 扩展加载、CuTe 发射与 GEMM / 采样共用的归约 |
 | `operators/kv/`、`myvllm/engine/kv/flashinfer.py` | FP8 KV 写入；attention 经 FlashInfer 规划与执行 |
 | `myvllm/engine/kv/` | KV 块管理、前缀缓存 |
 | `myvllm/engine/hybrid/` | GDN 状态快照、CPU 层、换出 / 换回 |

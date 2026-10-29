@@ -3,7 +3,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
-from operators.gemm.fp8.cute import fp8_gemm
+from operators.gemm.fp8 import fp8_gemm
 from operators.quant.cuda import fp8_quant_per_token
 
 _QUANT_MODE: str | None = None
