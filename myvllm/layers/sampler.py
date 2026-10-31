@@ -46,7 +46,7 @@ class Sampler(nn.Module):
         shortlist = None
 
         if max_top_k is not None:
-            from operators.sampling.cute_vocab import top_k_indices
+            from operators.sampling.vocab_sampling import top_k_indices
 
             # 先按 ID 排小表，后续两个稳定排序与宽词表的 Torch radix sort 使用同一并列顺序。
             shortlist = top_k_indices(scores, max_top_k).sort(dim=-1).values

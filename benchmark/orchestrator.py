@@ -215,7 +215,7 @@ def check_resolved(label: str, requested: dict, resolved: dict) -> None:
             continue
         actual = resolved[key]
         if key == "kvcache_dtype" and actual != value:
-            from myvllm.engine.kv.quant import normalize_kvcache_dtype
+            from myvllm.config import normalize_kvcache_dtype
 
             if normalize_kvcache_dtype(actual) == normalize_kvcache_dtype(value):
                 continue

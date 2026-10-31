@@ -83,7 +83,7 @@ def main():
                 name = f"{tile}/{split}" if tile else "auto"
 
                 def call(weight, a=a, sa=sa, sb=sb, *, tile=tile, split=split):
-                    return dispatch._fp8_gemm(a, weight, sa, sb, torch.bfloat16, tile, version="sm80", splits=split)
+                    return dispatch.fp8_gemm(a, weight, sa, sb, torch.bfloat16, tile, version="sm80", splits=split)
 
                 try:
                     first = call(b[0])

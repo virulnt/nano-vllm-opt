@@ -16,8 +16,8 @@ from myvllm.layers.linear import (
     set_quantized_module_names,
     set_w8a8_producer_fusion,
 )
+from myvllm.loader import load_model
 from myvllm.models.qwen3_5 import Qwen3_5Attention, Qwen3_5ForCausalLM
-from myvllm.utils.loader import load_model
 
 
 def build_and_load_model(config):
@@ -38,7 +38,7 @@ def build_and_load_mtp(config):
     from pathlib import Path
 
     from myvllm.models.qwen3_5_mtp import Qwen3_5MTP
-    from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest, validate_artifact_files
+    from quant.manifest import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest, validate_artifact_files
 
     root = Path(config.mtp_model)
     manifest_path = root / ARTIFACT_MANIFEST_FILENAME
@@ -173,7 +173,7 @@ def _warmup_gdn_decode_core(config) -> None:
 
 def _warmup_gdn_flashinfer(config) -> None:
     """服务前编译无导出与检查点导出的 FlashInfer 特化，避免首请求承担 JIT。"""
-    from operators.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
+    from operators.gdn.prefill import chunk_gated_delta_rule_flashinfer
 
     hf = config.hf_config
     heads, dk, dv = hf.linear_num_value_heads, hf.linear_key_head_dim, hf.linear_value_head_dim
@@ -224,7 +224,7 @@ def bind_qwen35_cute_producers(model, mtp, config) -> None:
         model.set_gdn_prefill_gate_backend("cute")
 
 
-def bind_model_backends(model, config, enforce_eager: bool) -> int:
+def bind_model_backends(model, config) -> int:
     """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
     _warmup_cute_gemm(model, config)
     from operators.quant.cuda import load_extension as load_quant_extension
@@ -257,7 +257,7 @@ def bind_model_backends(model, config, enforce_eager: bool) -> int:
                 "prefill_conv": prefill_conv,
                 "prefill_core": "flashinfer",
                 "layers": layers,
-                "enforce_eager": enforce_eager,
+                "enforce_eager": config.enforce_eager,
                 "graph_policy": "hybrid-exact-bucket-v1",
             },
             sort_keys=True,

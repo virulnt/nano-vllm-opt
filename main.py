@@ -58,12 +58,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--kv-cache-dtype", choices=("bf16", "fp8"),
-        help="KV 存储精度（默认 BF16；FP8 使用 per-token-head scale）",
+        help="KV 存储精度（默认值见 Config.kvcache_dtype，FP8 使用 per-token-head scale）",
     )
     parser.add_argument(
         "--mtp",
         default=None,
-        help="MTP draft 产物目录（python -m myvllm.quant.mtp_artifact 抽出的 mtp.*）；给出即开启 MTP 投机",
+        help="MTP draft 产物目录（python -m myvllm.models.mtp_weights 抽出的 mtp.*）；给出即开启 MTP 投机",
     )
     parser.add_argument(
         "--spec-tokens",
@@ -81,8 +81,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.mtp is not None and args.mode != "qwen35":
         parser.error("--mtp 仅支持 --mode qwen35")
-    if args.mtp is not None and args.kv_cache_dtype != "fp8":
-        parser.error("--mtp 要求 --kv-cache-dtype fp8")
     if args.mtp is not None and args.temperature != 0:
         parser.error("--mtp 要求 --temperature 0")
     if args.mtp is None and any(getattr(args, field) is not None for field in _MTP_OPTION_FIELDS):

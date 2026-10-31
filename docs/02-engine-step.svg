@@ -80,6 +80,6 @@
 <text x="68.00" y="1082.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#b77836" text-anchor="start">E  /  graph 与传输的边界</text>
 <text x="68.00" y="1118.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">FlashInfer plan() 在 capture 外、replay 前更新；CPU 恢复在独立流排队，compute stream 通过 CUDA Event 等待。</text>
 <text x="68.00" y="1141.48" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">图中框表示逻辑阶段，不代表每个框都单独启动一个 kernel。</text>
-<text x="48.00" y="1220.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：myvllm/engine/{llm_engine,model_runner,scheduler}.py · myvllm/engine/kv/flashinfer.py</text>
+<text x="48.00" y="1220.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">源码：myvllm/engine/{llm_engine,model_runner,scheduler}.py · operators/kv/flashinfer.py</text>
 <text x="48.00" y="1251.10" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">符号 ↔ 代码：B = len(seqs) · T = cu_seqlens_q[-1] · q_i = seq.num_scheduled_tokens</text>
 </svg>

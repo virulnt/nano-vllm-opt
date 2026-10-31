@@ -57,7 +57,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["myvllm*", "operators*"]
+include = ["myvllm*", "operators*", "quant", "quant.*"]
 namespaces = true
 
 [tool.ruff]

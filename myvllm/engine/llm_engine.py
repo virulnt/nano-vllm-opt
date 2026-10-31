@@ -10,7 +10,7 @@ from myvllm.config import Config
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.worker import GPUWorker
-from myvllm.sampling_params import SamplingParams
+from myvllm.config import SamplingParams
 
 
 def _finish_reason(seq: Sequence, eos: int) -> str:

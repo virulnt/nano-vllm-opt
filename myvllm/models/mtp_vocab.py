@@ -17,7 +17,7 @@ from pathlib import Path
 def build_counts(llm, prompts: list[str], *, max_tokens: int, seed: int) -> Counter:
     import torch
 
-    from myvllm.sampling_params import SamplingParams
+    from myvllm.config import SamplingParams
 
     torch.manual_seed(seed)
     tokenizer = llm.tokenizer

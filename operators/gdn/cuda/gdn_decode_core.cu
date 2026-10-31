@@ -19,8 +19,8 @@
 // PDL 只在 wait 前预取状态，实际读写在 wait 后。
 // multi 按时间推进、逐 token 写 out_slots；下一步使用该位置按存储精度写回的状态。
 
-#include "../../common/cuda/activation_quant_policy.cuh"
-#include "../../common/cuda/block_reduce.cuh"
+#include "../../common/activation_quant_policy.cuh"
+#include "../../common/block_reduce.cuh"
 #include "decode_support.cuh"
 
 #include <cuda_bf16.h>

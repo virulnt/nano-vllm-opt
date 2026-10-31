@@ -1,6 +1,6 @@
 // KV 原精度 scatter 与 FP8 量化写入共用一个 CUDA extension。
 
-#include "../../common/cuda/block_reduce.cuh"
+#include "../common/block_reduce.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -40,15 +40,15 @@ __global__ void store_fp16_kernel(const scalar_t *__restrict__ key, const scalar
 void check_store_fp16_inputs(const at::Tensor &key, const at::Tensor &value, const at::Tensor &slot_mapping,
                              const at::Tensor &k_cache, const at::Tensor &v_cache) {
     TORCH_CHECK(key.is_cuda() && value.is_cuda() && slot_mapping.is_cuda() && k_cache.is_cuda() && v_cache.is_cuda(),
-                "operators.kv.cuda.store_fp16 requires CUDA tensors");
+                "operators.kv.store_fp16 requires CUDA tensors");
     TORCH_CHECK(key.device() == value.device() && key.device() == slot_mapping.device() &&
                     key.device() == k_cache.device() && key.device() == v_cache.device(),
-                "operators.kv.cuda.store_fp16 requires all tensors on one CUDA device");
+                "operators.kv.store_fp16 requires all tensors on one CUDA device");
     TORCH_CHECK(key.scalar_type() == at::kHalf || key.scalar_type() == at::kBFloat16,
-                "operators.kv.cuda.store_fp16 only supports fp16/bf16 key/value");
+                "operators.kv.store_fp16 only supports fp16/bf16 key/value");
     TORCH_CHECK(value.scalar_type() == key.scalar_type() && k_cache.scalar_type() == key.scalar_type() &&
                     v_cache.scalar_type() == key.scalar_type(),
-                "operators.kv.cuda.store_fp16 requires key/value/cache to share dtype");
+                "operators.kv.store_fp16 requires key/value/cache to share dtype");
     TORCH_CHECK(key.dim() == 3 && value.sizes() == key.sizes(),
                 "key/value must share [tokens, kv_heads, head_dim] shape");
     TORCH_CHECK(k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes(),
@@ -59,7 +59,7 @@ void check_store_fp16_inputs(const at::Tensor &key, const at::Tensor &value, con
         key.stride(2) == 1 && key.stride(1) == key.size(2) && value.stride(2) == 1 && value.stride(1) == value.size(2),
         "key/value token rows must have contiguous [kv_heads, head_dim] layout");
     TORCH_CHECK(k_cache.is_contiguous() && v_cache.is_contiguous(),
-                "operators.kv.cuda.store_fp16 requires contiguous caches");
+                "operators.kv.store_fp16 requires contiguous caches");
     // slot_mapping 按连续元素寻址，不能接受带 stride 的视图。
     TORCH_CHECK(slot_mapping.scalar_type() == at::kInt && slot_mapping.dim() == 1 &&
                     slot_mapping.numel() == key.size(0) && slot_mapping.is_contiguous(),
@@ -218,7 +218,7 @@ __global__ void store_quantized_warp_kernel(const scalar_t *__restrict__ key, co
     const float key_scale = fp8_scale(key_absmax, qmax, scale_min, key_invalid);
     const float value_scale = fp8_scale(value_absmax, qmax, scale_min, value_invalid);
 
-    // 阶段 3: 量化写页；qmin/qmax 由 wrapper 的 quant_bounds() 提供。
+    // 写入前钳位到 E4M3FN 的有限区间，超界值不能编码为 NaN。
     alignas(16) payload_t key_quantized[kMaxPerWarpLane];    // (count,) 只前 count 项有效
     alignas(16) payload_t value_quantized[kMaxPerWarpLane];  // 同 key_quantized
 #pragma unroll

@@ -7,29 +7,28 @@ def probe_kv_budget():
     """挂钩 `GPUWorker` 调用的 planner，返回一个在分配瞬间被填充的 dict。
 
     必须在构造 LLM **之前**调用。探针替换
-    `runtime_memory.allocate_runtime_resources` 内部调用的 planner，分配逻辑仍走原实现。
+    `memory.allocate_runtime_resources` 内部调用的 planner，分配逻辑仍走原实现。
     """
-    from myvllm.engine import runtime_memory
+    from myvllm.engine import memory
 
     probe: dict = {}
-    original = runtime_memory.plan_runtime_memory
+    original = memory.plan_kv_memory
 
-    def traced(config, before_gdn, after_gdn=None):
+    def traced(config, before_gdn, after_gdn):
         plan = original(config, before_gdn, after_gdn)
-        if after_gdn is not None:
-            probe.update(
-                total_bytes=after_gdn.total,
-                used_bytes=after_gdn.total - after_gdn.free,
-                peak_bytes=after_gdn.peak,
-                current_bytes=after_gdn.current,
-                utilization=config.gpu_memory_utilization,
-                kv_block_bytes=plan.kv_block_bytes,
-                budget_bytes=plan.kv_budget_bytes,
-            )
-            runtime_memory.plan_runtime_memory = original
+        probe.update(
+            total_bytes=after_gdn.total,
+            used_bytes=after_gdn.total - after_gdn.free,
+            peak_bytes=after_gdn.peak,
+            current_bytes=after_gdn.current,
+            utilization=config.gpu_memory_utilization,
+            kv_block_bytes=plan.kv_block_bytes,
+            budget_bytes=plan.kv_budget_bytes,
+        )
+        memory.plan_kv_memory = original
         return plan
 
-    runtime_memory.plan_runtime_memory = traced
+    memory.plan_kv_memory = traced
     return probe
 
 

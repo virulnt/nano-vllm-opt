@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 import torch
 
-
 __all__ = [
     "DecodeMetadataBuffers",
     "DecodeMetadataView",
@@ -67,6 +66,36 @@ def _bind_packed(target, packed: torch.Tensor, layout, capacity: int, max_num_bl
         if name == "block_tables":
             view = view.view(capacity, max_num_blocks)
         setattr(target, name, view)
+
+
+class _StagingRing:
+    def __init__(self, slots, device):
+        self.slots = slots
+        self.device = device
+        self.next_slot = 0
+
+    def acquire(self):
+        if not self.slots:
+            raise RuntimeError("metadata buffers 已关闭")
+        slot = self.slots[self.next_slot]
+        self.next_slot = (self.next_slot + 1) % len(self.slots)
+        # 上一次 H2D 未完成前不能覆写同一 pinned slot。
+        if slot.event is not None and slot.recorded and not slot.event.query():
+            slot.event.synchronize()
+        return slot
+
+    def record(self, slot):
+        if slot.event is not None:
+            slot.event.record(torch.cuda.current_stream(self.device))
+            slot.recorded = True
+
+    def close(self):
+        if self.slots and self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+            for slot in self.slots:
+                if slot.recorded and not slot.event.query():
+                    slot.event.synchronize()
+        self.slots.clear()
 
 
 class _Staging:
@@ -140,28 +169,15 @@ class DecodeMetadataBuffers:
             device=self.device,
         )
 
-        self._staging = [
-            _Staging(capacity, max_num_blocks, layout, nbytes, pinned=pinned)
-            for _ in range(staging_slots)
-        ]
-        self._next_staging = 0
-        self._closed = False
+        self._ring = _StagingRing([
+            _Staging(capacity, max_num_blocks, layout, nbytes, pinned=pinned) for _ in range(staging_slots)
+        ], self.device)
 
     def device_tensors(self) -> dict[str, torch.Tensor]:
         """返回 CUDA graph 需要保持身份稳定的 device tensors。"""
         tensors = {name: getattr(self, name) for name in METADATA_FIELDS if getattr(self, name) is not None}
         tensors["cu_seqlens_q"] = self.cu_seqlens_q
         return tensors
-
-    def _acquire_staging(self) -> _Staging:
-        staging = self._staging[self._next_staging]
-        self._next_staging = (self._next_staging + 1) % len(self._staging)
-
-        # 上一次 H2D 未完成前不能覆写同一 pinned slot。
-        if staging.event is not None and staging.recorded and not staging.event.query():
-            staging.event.synchronize()
-
-        return staging
 
     def write(
         self,
@@ -172,9 +188,6 @@ class DecodeMetadataBuffers:
         padded_batch: int,
     ) -> DecodeMetadataView:
         """上传本批 decode metadata 并返回 device views。"""
-        if self._closed:
-            raise RuntimeError("DecodeMetadataBuffers 已关闭")
-
         batch = len(seqs)
         if batch < 1 or batch > padded_batch or padded_batch > self.capacity:
             raise ValueError(
@@ -210,7 +223,7 @@ class DecodeMetadataBuffers:
             context_lens += [0] * padding
             tables = tables + [()] * padding
 
-        staging = self._acquire_staging()
+        staging = self._ring.acquire()
         n = padded_batch
         host = staging.np
 
@@ -226,9 +239,7 @@ class DecodeMetadataBuffers:
         nbytes = self._block_tables_offset + n * self._row_bytes
         self._packed[:nbytes].copy_(staging.packed[:nbytes], non_blocking=staging.event is not None)
 
-        if staging.event is not None:
-            staging.event.record(torch.cuda.current_stream(self.device))
-            staging.recorded = True
+        self._ring.record(staging)
 
         self.generation += 1
         return DecodeMetadataView(
@@ -285,14 +296,7 @@ class DecodeMetadataBuffers:
 
     def close(self) -> None:
         """等待在途 H2D 完成并释放 staging。"""
-        if self._closed:
-            return
-
-        if self.device.type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
-
-        self._staging.clear()
-        self._closed = True
+        self._ring.close()
 
 
 class _CaptureRow:
@@ -363,23 +367,9 @@ class SamplingMetadataBuffers:
             )
             for name, dtype in SAMPLING_FIELDS
         }
-        self._staging = [
-            _SamplingStaging(
-                capacity,
-                pinned=pinned,
-            )
-            for _ in range(staging_slots)
-        ]
-        self._next_staging = 0
-
-    def _acquire_staging(self) -> _SamplingStaging:
-        staging = self._staging[self._next_staging]
-        self._next_staging = (self._next_staging + 1) % len(self._staging)
-
-        if staging.event is not None and staging.recorded and not staging.event.query():
-            staging.event.synchronize()
-
-        return staging
+        self._ring = _StagingRing([
+            _SamplingStaging(capacity, pinned=pinned) for _ in range(staging_slots)
+        ], self.device)
 
     def write(
         self,
@@ -398,7 +388,7 @@ class SamplingMetadataBuffers:
         if batch < 1 or batch > self.capacity:
             raise ValueError(f"batch={batch} 必须满足 1 <= batch <= {self.capacity}")
 
-        staging = self._acquire_staging()
+        staging = self._ring.acquire()
         host = staging.np
 
         host["temperature"][:batch] = [seq.temperature for seq in seqs]
@@ -428,9 +418,7 @@ class SamplingMetadataBuffers:
                 non_blocking=non_blocking,
             )
 
-        if staging.event is not None:
-            staging.event.record(torch.cuda.current_stream(self.device))
-            staging.recorded = True
+        self._ring.record(staging)
 
         temperatures = self.columns["temperature"][:batch]
         if not with_filters:
@@ -443,6 +431,4 @@ class SamplingMetadataBuffers:
         )
 
     def close(self) -> None:
-        if self.device.type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
-        self._staging.clear()
+        self._ring.close()

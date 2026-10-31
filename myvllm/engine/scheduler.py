@@ -52,7 +52,6 @@ class HybridPrefixHooks(Protocol):
     前缀按内容共享，swap 则绑定请求；scheduler 只持槽号，CUDA 资源归 worker。
     """
 
-    def prefix_capture_available(self) -> bool: ...
     def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool: ...
     def poll_prefix_capture(self, host_slot: int) -> bool: ...
     def release_prefix_capture(self, host_slot: int) -> None: ...
@@ -450,7 +449,7 @@ class Scheduler:
         if not self.gdn.host_admits(seq):
             index.stats.skipped_not_admitted += 1
             return
-        if not self._hybrid_prefix_hooks.prefix_capture_available():
+        if self._hybrid_prefix_hooks.prefix_staging_free() <= 0:
             # **必须早于 reserve_capture**：后者在池满时会淘汰一份 READY checkpoint，
             # 而这次写入根本不会发生。先淘汰再放弃等于白丢一份已有覆盖，比「少缓存
             # 一次」严重得多。

@@ -263,38 +263,6 @@ def _cu_stream(handle: int):
     return cuda.CUstream(handle)
 
 
-def fp8_gemm(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_scale: torch.Tensor,
-    b_scale: torch.Tensor,
-    out_dtype: torch.dtype = torch.bfloat16,
-    tile: str | None = None,
-) -> torch.Tensor:
-    """计算 ``(a @ b.T) * a_scale[:, None] * b_scale[None, :]``。
-
-    Args:
-        a: [M, K] CUDA float8_e4m3fn，K 连续；允许 16 B 对齐行距的视图。
-        b: [N, K] CUDA float8_e4m3fn，K 连续，与 Linear 权重布局相同。
-        a_scale: [M] 连续 CUDA FP32 per-token scale。
-        b_scale: [N] 连续 CUDA FP32 per-output-channel scale。
-        out_dtype: 输出 dtype，仅 BF16 或 FP16。
-        tile: 显式 tile id（见 ``TILE_IDS``）；``None`` 按 ``select_tile`` 自动分档。换档只改变
-            分块与 FP32 累加顺序，不改变 scale-only 数学契约。
-
-    Returns:
-        [M, N] 连续 CUDA 张量。输入不修改；M/N 为零时返回空输出且不编译。
-
-    Raises:
-        TypeError: A/B 不是 E4M3。
-        ValueError: 输入格式、对齐（K % 16、N % 8、16 B 行距）或 tile id 不合法。
-        RuntimeError: 缺少 CuTe DSL、设备低于 SM89，或在 CUDA graph capture 内首次编译。
-            不回退到其他 backend。每个 (tile, out_dtype, 是否整除) 首次编译须在 capture 外完成，
-            之后对任意 M/N/K 复用，并在调用方当前 stream 上执行。
-    """
-    return _fp8_gemm(a, b, a_scale, b_scale, out_dtype, tile, version=None)
-
-
 def _auto_splits(m: int, n: int, k: int, tile: str, arch: tuple[int, int], name: str) -> int:
     """自动 split-K 段数；1 表示不切 K。只有 5090 分档表内、且 tile 与表中一致时才切 K。"""
     if arch[0] == 12 and name == "NVIDIA GeForce RTX 5090":
@@ -351,9 +319,9 @@ def warmup(
     index = torch.cuda.current_device() if device is None else torch.device("cuda", device).index
     first: dict[tuple, tuple[int, int, int]] = {}
     arch = _device_info(index)[0]
+    ver = version or _default_version(index)
     for n, k in sorted(set(shapes)):
         for m in range(1, max_m + 1):
-            ver = version or _default_version(index)
             tile, even, splits, _, _ = _plan(m, n, k, None, ver, None, index)
             first.setdefault(_key(ver, tile, out_dtype, even, arch, splits), (m, n, k))
     built = 0
@@ -365,13 +333,46 @@ def warmup(
         b = torch.zeros((n, k), dtype=torch.float8_e4m3fn, device=dev)
         s_a = torch.ones(m, dtype=torch.float32, device=dev)
         s_b = torch.ones(n, dtype=torch.float32, device=dev)
-        _fp8_gemm(a, b, s_a, s_b, out_dtype, None, version=key[0])
+        fp8_gemm(a, b, s_a, s_b, out_dtype, version=ver)
         built += 1
     torch.cuda.synchronize(dev)
     return built
 
 
-def _fp8_gemm(a, b, a_scale, b_scale, out_dtype, tile, *, version, splits=None):
+def fp8_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+    tile: str | None = None,
+    *,
+    version: str | None = None,
+    splits: int | None = None,
+) -> torch.Tensor:
+    """计算 ``(a @ b.T) * a_scale[:, None] * b_scale[None, :]``。
+
+    Args:
+        a: [M, K] CUDA float8_e4m3fn，K 连续；允许 16 B 对齐行距的视图。
+        b: [N, K] CUDA float8_e4m3fn，K 连续，与 Linear 权重布局相同。
+        a_scale: [M] 连续 CUDA FP32 per-token scale。
+        b_scale: [N] 连续 CUDA FP32 per-output-channel scale。
+        out_dtype: 输出 dtype，仅 BF16 或 FP16。
+        tile: 显式 tile id（见 ``TILE_IDS``）；``None`` 按 ``select_tile`` 自动分档。换档只改变
+            分块与 FP32 累加顺序，不改变 scale-only 数学契约。
+        version: 指定 sm80 / sm120 实现；默认按设备选择。
+        splits: 显式 split-K 段数；默认按分档选择。
+
+    Returns:
+        [M, N] 连续 CUDA 张量。输入不修改；M/N 为零时返回空输出且不编译。
+
+    Raises:
+        TypeError: A/B 不是 E4M3。
+        ValueError: 输入格式、对齐（K % 16、N % 8、16 B 行距）或 tile id 不合法。
+        RuntimeError: 缺少 CuTe DSL、设备低于 SM89，或在 CUDA graph capture 内首次编译。
+            不回退到其他 backend。每个 (tile, out_dtype, 是否整除) 首次编译须在 capture 外完成，
+            之后对任意 M/N/K 复用，并在调用方当前 stream 上执行。
+    """
     # version=None 按设备选默认实现（见 _default_version）；两份实现的输入校验、分档、stream 与 capture 契约一致。
     _check_inputs(a, b, a_scale, b_scale, out_dtype)
     if tile is not None and tile not in _TILES:

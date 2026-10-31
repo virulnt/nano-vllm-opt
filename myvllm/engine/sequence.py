@@ -4,7 +4,7 @@ from enum import Enum, auto
 from itertools import count
 
 from myvllm.engine.hybrid.prefix import GDNPrefixState
-from myvllm.sampling_params import SamplingParams
+from myvllm.config import SamplingParams
 
 
 class SequenceStatus(Enum):

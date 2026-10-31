@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from myvllm.utils.context import get_context
+from myvllm.context import get_context
 
 
 class VocabParallelEmbedding(nn.Module):

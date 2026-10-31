@@ -9,18 +9,18 @@ import torch
 
 from myvllm.engine.hybrid.prefix_offload import HybridPrefixTransferManager
 from myvllm.engine.kv.backend import KVAttention
+from myvllm.engine.memory import allocate_runtime_resources
 from myvllm.engine.model_runner import ModelRunner
-from myvllm.engine.runtime_backends import (
+from myvllm.engine.model_setup import (
     bind_model_backends,
     bind_qwen35_cute_producers,
     build_and_load_model,
     build_and_load_mtp,
     install_quantization,
 )
-from myvllm.engine.runtime_memory import allocate_runtime_resources
 from myvllm.engine.sequence import Sequence
 from myvllm.layers.attention import Attention
-from myvllm.quant.artifact import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
+from quant.manifest import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 
 
 class GPUWorker:
@@ -53,7 +53,7 @@ class GPUWorker:
                         if isinstance(module, Attention):
                             module.kv_attention = kv_attention
             self.runner = ModelRunner(config, self.model, self.mtp)
-            self.gdn_decode_frontend_layers = bind_model_backends(self.model, config, config.enforce_eager)
+            self.gdn_decode_frontend_layers = bind_model_backends(self.model, config)
             bind_qwen35_cute_producers(self.model, self.mtp, config)
             self.runner.warmup_model()
             self.resources = allocate_runtime_resources(
@@ -61,7 +61,7 @@ class GPUWorker:
             )
             self.runner.bind_state_resources(self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints)
             self.prefix_transfer = (
-                HybridPrefixTransferManager(self.resources.hybrid_prefix_offload, self.resources.hybrid_state_pool)
+                HybridPrefixTransferManager(self.resources.hybrid_prefix_offload)
                 if self.resources.hybrid_prefix_offload is not None
                 else None
             )

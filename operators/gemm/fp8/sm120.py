@@ -496,6 +496,6 @@ def fp8_gemm(a, b, a_scale, b_scale, out_dtype=None, tile: str | None = None, sp
     """显式调用 sm120 版本；参数、返回与异常同 sm80.fp8_gemm，另要求设备是 SM120。"""
     import torch
 
-    from .dispatch import _fp8_gemm
+    from .dispatch import fp8_gemm as dispatch_gemm
 
-    return _fp8_gemm(a, b, a_scale, b_scale, out_dtype or torch.bfloat16, tile, version="sm120", splits=splits)
+    return dispatch_gemm(a, b, a_scale, b_scale, out_dtype or torch.bfloat16, tile, version="sm120", splits=splits)

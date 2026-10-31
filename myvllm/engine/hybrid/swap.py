@@ -142,11 +142,6 @@ def auto_max_checkpoints(host_bytes: int, page_bytes: int, gdn_bytes: int, max_b
     return checkpoints
 
 
-def kv_block_transfer_bytes(hf_config, block_size: int, kvcache_dtype: str) -> int:
-    """返回一个 KV block 的 swap 字节数。"""
-    return kv_block_bytes(hf_config, block_size, kvcache_dtype)
-
-
 @dataclass(frozen=True)
 class SwapHostGeometry:
     """只由配置决定的 swap host 页几何；auto 份数据此推导，分配后逐项核对。"""
@@ -166,7 +161,7 @@ def planned_swap_geometry(
         ValueError: ``chunk_bytes`` 装不下一个 KV block。
     """
     max_blocks = -(-max_model_len // block_size)
-    transfer_bytes = kv_block_transfer_bytes(hf_config, block_size, kvcache_dtype)
+    transfer_bytes = kv_block_bytes(hf_config, block_size, kvcache_dtype)
     chunk_blocks = min(chunk_bytes // transfer_bytes, max_blocks)
     if chunk_blocks < 1:
         raise ValueError(

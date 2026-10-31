@@ -12,13 +12,13 @@ import os
 import struct
 import urllib.request
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
 
-from myvllm.quant.artifact import (
+from quant.manifest import (
     ARTIFACT_MANIFEST_FILENAME,
     ArtifactManifest,
     QuantArtifactError,
@@ -111,7 +111,7 @@ def extract_mtp_weights(fetch: Fetcher, out_dir: str | Path, *, source_model: st
         kernel_version=MTP_KERNEL_VERSION,
         source_model=source_model,
         source_revision=source_revision,
-        created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
         files=build_artifact_files(out, ("config.json", MTP_WEIGHTS_FILENAME)),
     )
     dump_canonical_json(manifest.to_json(), out / ARTIFACT_MANIFEST_FILENAME)

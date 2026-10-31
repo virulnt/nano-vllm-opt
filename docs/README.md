@@ -297,7 +297,7 @@ B1 命中增大 T1 目标容量 `p`，B2 命中减小它。在用块计入容量
 
 9B 主表未开启 MTP，不包含 MTP 性能数据。当前 MTP 只支持 SM120 上的 BF16 Qwen3.5 text-only，要求 FP8 KV。
 
-`mtp_model` 指向 `python -m myvllm.quant.mtp_artifact` 从 BF16 base 抽出的 `mtp.*` 产物；W8A8 产物不含这部分权重。使用 `--mtp` 或 `speculative_method="mtp"` 开启后，CLI 与 `Config` 的默认 `k` 都是 4，即每步最多提议 4 个 draft token。可分别用 `--spec-tokens` 或 `num_speculative_tokens` 覆盖。
+`mtp_model` 指向 `python -m myvllm.models.mtp_weights` 从 BF16 base 抽出的 `mtp.*` 产物；W8A8 产物不含这部分权重。使用 `--mtp` 或 `speculative_method="mtp"` 开启后，CLI 与 `Config` 的默认 `k` 都是 4，即每步最多提议 4 个 draft token。可分别用 `--spec-tokens` 或 `num_speculative_tokens` 覆盖。
 
 MTP 开启时，`mtp_draft_head_quantization` 只接受 `"fp8"`：启动时从目标输出头生成独立的 FP8 E4M3 权重，draft 使用逐行动态激活量化与 CuTe FP8 GEMM。可选的 `mtp_draft_vocab` 只缩小 draft 词表。MTP 层仍为 BF16，目标验证仍使用原精度的全词表输出头；draft 量化可能改变接受率。
 

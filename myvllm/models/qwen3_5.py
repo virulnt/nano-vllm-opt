@@ -14,12 +14,11 @@ from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from myvllm.layers.linear import (
     Linear,
     MergedColumnParallelLinear,
-    get_execution_plan,
+    fp8_enabled,
     is_module_quantized,
 )
 from myvllm.layers.rotary_embedding import get_rope
-from myvllm.quant.scheme import ExecutionPlan
-from myvllm.utils.context import get_context, use_context
+from myvllm.context import get_context, use_context
 from operators.quant.cuda import fp8_quant_per_token
 
 
@@ -36,7 +35,7 @@ class Qwen3_5RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.final_backend = "torch"
-        self.execution_plan = get_execution_plan()
+        self.quantized = fp8_enabled()
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         x_f32 = x.float()
@@ -57,8 +56,8 @@ class Qwen3_5RMSNorm(nn.Module):
 
     def forward_quantized(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         """融合 1-centered RMSNorm + per-token FP8 量化，保持 `weight_offset=1.0`。"""
-        if self.execution_plan is not ExecutionPlan.W8A8_FP8:
-            raise RuntimeError(f"forward_quantized 只支持 W8A8_FP8，实际 {self.execution_plan!r}")
+        if not self.quantized:
+            raise RuntimeError("forward_quantized 只支持 W8A8_FP8")
         from operators.quant.cuda import rmsnorm_quantized_fp8
 
         return rmsnorm_quantized_fp8(x, self.weight, self.eps, residual, weight_offset=1.0)
@@ -74,7 +73,7 @@ class Qwen3_5RMSNormGated(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(head_dim))
-        self.fp8_quantized_output = get_execution_plan() is ExecutionPlan.W8A8_FP8
+        self.fp8_quantized_output = fp8_enabled()
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         normalized = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
@@ -123,12 +122,7 @@ class Qwen3_5Attention(nn.Module):
         # 只有 Target 会绑定普通 decode 后端；MTP 递推仍复用 prefill/verify 的 Q/K 实现。
         self.decode_qkv_preprocess_backend: str | None = None
         self.torch_qk_replacement = None
-        qkv_plans = {proj.execution_plan for proj in (self.q_proj, self.k_proj, self.v_proj)}
-        self.input_quant_fused = (
-            len(qkv_plans) == 1
-            and next(iter(qkv_plans)) is ExecutionPlan.W8A8_FP8
-            and all(proj.producer_fused for proj in (self.q_proj, self.k_proj, self.v_proj))
-        )
+        self.input_quant_fused = all(proj.producer_fused for proj in (self.q_proj, self.k_proj, self.v_proj))
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         return self._forward_projected(
@@ -189,12 +183,7 @@ class Qwen3_5Attention(nn.Module):
 
 def _resolve_in_proj_merge_mode(quantize: bool) -> str:
     """量化投影用 merged，浮点 GDN 投影用 segmented。"""
-    plan = get_execution_plan() if quantize else None
-    if plan is None:
-        return "segmented"
-    if plan is ExecutionPlan.W8A8_FP8:
-        return "merged"
-    raise NotImplementedError(f"未定义执行方案 {plan} 的 merge_mode")
+    return "merged" if quantize and fp8_enabled() else "segmented"
 
 
 def _gdn_projection_quantized(layer_idx: int, name: str) -> bool:
@@ -277,9 +266,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             quantize=quantize_out,
         )
 
-        self.gdn_quant_fused = self.out_proj.producer_fused and (
-            self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8 and self.norm.fp8_quantized_output
-        )
+        self.gdn_quant_fused = self.out_proj.producer_fused and self.norm.fp8_quantized_output
 
         # warmup 后由 HybridStatePool 绑定。
         self.conv_state_cache = torch.tensor([])
@@ -301,27 +288,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.decode_shared_quant = self._resolve_decode_shared_quant()
         self.input_quant_fused = self.decode_shared_quant
 
-    @property
-    def _decode_input_projection_modules(self):
-        return (
-            ("in_proj_qkvz", self.in_proj_qkvz),
-            ("in_proj_ba", self.in_proj_ba),
-        )
-
     def _resolve_decode_shared_quant(self) -> bool:
         """GDN 两路输入投影是否同属一个 W8A8 方案、可共享一次 per-token 激活量化。"""
-        modules = self._decode_input_projection_modules
-        plans = {name: module.execution_plan for name, module in modules}
-        if len(set(plans.values())) != 1:
-            raise RuntimeError(f"GDN 输入投影执行方案不一致: {plans}")
-
-        plan = next(iter(plans.values()))
-        if plan is not ExecutionPlan.W8A8_FP8:
+        qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
+        if qkvz.quantized != ba.quantized:
+            raise RuntimeError("GDN 输入投影执行方案不一致")
+        if not qkvz.quantized:
             return False
 
-        output_dtypes = {name: module.output_dtype for name, module in modules}
-        if len(set(output_dtypes.values())) != 1:
-            raise RuntimeError(f"GDN 输入投影 output dtype 不一致: {output_dtypes}")
+        if qkvz.output_dtype != ba.output_dtype:
+            raise RuntimeError(f"GDN 输入投影 output dtype 不一致: {qkvz.output_dtype}, {ba.output_dtype}")
         return True
 
     def _input_projections(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -585,10 +561,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         """
         flattened = output.flatten(1)
         if self.gdn_quant_fused:
-            if self.out_proj.execution_plan is ExecutionPlan.W8A8_FP8:
-                output_q, output_scale = fp8_quant_per_token(flattened)
-            else:
-                raise RuntimeError(f"GDN quant producer 不支持 {self.out_proj.execution_plan!r}")
+            output_q, output_scale = fp8_quant_per_token(flattened)
             return self.out_proj.forward_quantized(output_q, output_scale)
         return self.out_proj(flattened)
 
@@ -740,7 +713,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if context.gdn_exports is not None:
             output, _ = self._chunk_with_exports(query, key, value, gate, beta, context, qk_normalized)
         else:
-            from operators.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
+            from operators.gdn.prefill import chunk_gated_delta_rule_flashinfer
 
             output, _ = chunk_gated_delta_rule_flashinfer(
                 query, key, value, gate, beta, None, context.cu_seqlens_q,
@@ -753,7 +726,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _chunk_with_exports(self, query, key, value, gate, beta, context, qk_normalized=False):
         """FlashInfer 前向，并把块起点状态写进检查点池本层。"""
-        from operators.gdn.flashinfer_chunk import chunk_gated_delta_rule_flashinfer
+        from operators.gdn.prefill import chunk_gated_delta_rule_flashinfer
 
         if not context.is_prefill or self.recurrent_state_cache.numel() == 0:
             raise RuntimeError("GDN 前向中途导出只发生在已绑定 state 的 prefill")
@@ -791,12 +764,7 @@ class Qwen3_5MLP(nn.Module):
         )
         self.down_proj = Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.act_fn = SiluAndMul()
-        mlp_plans = {proj.execution_plan for proj in (self.gate_up_proj, self.down_proj)}
-        self.input_quant_fused = (
-            len(mlp_plans) == 1
-            and next(iter(mlp_plans)) is ExecutionPlan.W8A8_FP8
-            and all(proj.producer_fused for proj in (self.gate_up_proj, self.down_proj))
-        )
+        self.input_quant_fused = all(proj.producer_fused for proj in (self.gate_up_proj, self.down_proj))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.gate_up_proj(hidden_states)))
@@ -829,7 +797,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         self.input_layernorm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3_5RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-        norm_quantized = self.input_layernorm.execution_plan is ExecutionPlan.W8A8_FP8
+        norm_quantized = self.input_layernorm.quantized
         self.input_norm_fused = norm_quantized and mixer.input_quant_fused
         self.post_norm_fused = norm_quantized and self.mlp.input_quant_fused
 

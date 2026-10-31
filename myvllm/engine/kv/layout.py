@@ -2,12 +2,11 @@
 
 import torch
 
-from myvllm.engine.kv.quant import (
-    KVQuantMode,
-    get_kv_quant_mode,
-    has_scale_cache,
-    payload_dtype,
-)
+from myvllm.config import normalize_kvcache_dtype
+
+
+def kv_payload_dtype(kvcache_dtype: str, model_dtype: torch.dtype) -> torch.dtype:
+    return torch.float8_e4m3fn if normalize_kvcache_dtype(kvcache_dtype) == "fp8" else model_dtype
 
 
 def _kv_dims(hf_config) -> tuple[int, int, int]:
@@ -39,14 +38,9 @@ def kv_block_bytes(
     num_layers, num_kv_heads, head_dim = _kv_dims(hf_config)
     # K/V 两路。
     slots = 2 * num_layers * block_size * num_kv_heads
-    mode = get_kv_quant_mode(kvcache_dtype)
-
-    if mode is KVQuantMode.NONE:
-        return slots * head_dim * hf_config.dtype.itemsize
-
-    payload = slots * head_dim * payload_dtype(mode, hf_config.dtype).itemsize
-    scales = slots * torch.float32.itemsize
-    return payload + scales
+    dtype = kv_payload_dtype(kvcache_dtype, hf_config.dtype)
+    scale_bytes = torch.float32.itemsize if dtype == torch.float8_e4m3fn else 0
+    return slots * (head_dim * dtype.itemsize + scale_bytes)
 
 
 def build_kv_cache(
@@ -69,32 +63,11 @@ def build_kv_cache(
         num_kv_heads,
         head_dim,
     )
-    mode = get_kv_quant_mode(kvcache_dtype)
-
-    if mode is KVQuantMode.NONE:
-        payload = torch.empty(
-            *payload_shape,
-            dtype=hf_config.dtype,
-            device=device,
-        )
-        return payload, None
-
-    payload = torch.empty(
-        *payload_shape,
-        dtype=payload_dtype(mode, hf_config.dtype),
-        device=device,
-    )
-
-    assert has_scale_cache(mode)
-    scale_cache = torch.empty(
-        2,
-        num_layers,
-        num_blocks,
-        block_size,
-        num_kv_heads,
-        dtype=torch.float32,
-        device=device,
-    )
+    dtype = kv_payload_dtype(kvcache_dtype, hf_config.dtype)
+    payload = torch.empty(payload_shape, dtype=dtype, device=device)
+    scale_cache = None
+    if dtype == torch.float8_e4m3fn:
+        scale_cache = torch.empty(payload_shape[:-1], dtype=torch.float32, device=device)
     return payload, scale_cache
 
 
@@ -111,15 +84,14 @@ def bind_kv_cache_to_modules(
     layer_id = start_layer
 
     for module in model.modules():
-        if not (hasattr(module, "k_cache") and hasattr(module, "v_cache")):
+        storage = getattr(module, "kv_storage", None)
+        if storage is None:
             continue
 
-        module.k_cache = payload[0, layer_id]
-        module.v_cache = payload[1, layer_id]
-
-        if scale_cache is not None:
-            module.k_scale_cache = scale_cache[0, layer_id]
-            module.v_scale_cache = scale_cache[1, layer_id]
+        storage.k_cache = payload[0, layer_id]
+        storage.v_cache = payload[1, layer_id]
+        storage.k_scale_cache = None if scale_cache is None else scale_cache[0, layer_id]
+        storage.v_scale_cache = None if scale_cache is None else scale_cache[1, layer_id]
 
         layer_id += 1
 

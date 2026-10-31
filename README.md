@@ -87,13 +87,19 @@ uv run python main.py --model "$BF16_MODEL"
 
 ### 离线量化
 
-Qwen3.5 主线采用 **FP8 W8A8**：权重使用 per-channel RTN，激活使用动态 per-token 量化，不做平滑、无需校准数据。量化方法与接口位于 `myvllm/quant/`，由 `scripts/*.sh` 调用 llm-compressor 导出 compressed-tensors 产物，`lm_head` 保持原精度。
+Qwen3.5 的 W8A8 FP8 权重按输出通道量化，激活在推理时按 token 量化，`lm_head` 保持原精度。离线导出方法由 `myvllm/config.py` 的 `DEFAULT_QUANT_METHOD` 指定，默认 RTN。GPTQ 使用同文件的 `DEFAULT_CALIB_SAMPLES`、`DEFAULT_CALIB_SEQLEN` 和 `DEFAULT_CALIB_SEED`。
 
-在安装 `llmcompressor` 的量化环境中运行，输出目录须不存在或为空：
+在安装 `llmcompressor` 的环境中执行，输出目录须不存在或为空。
 
 ```bash
-bash scripts/quantize_fp8.sh --model "$BF16_MODEL" --output "$FP8_MODEL"
+bash quant/quantize_fp8.sh --model "$BF16_MODEL" --output "$FP8_MODEL"
+# 显式选择 GPTQ，可用 --calib-samples 和 --calib-seqlen 覆盖校准规模
+python -m quant.offline --scheme w8a8_fp8 --method gptq --model "$BF16_MODEL" --output "$GPTQ_MODEL"
 ```
+
+已加载模型可直接调用 `quant.recipes` 中的 `quantize_rtn`、`quantize_gptq` 和 `quantize_awq`。AWQ 导出 W4A16 供外部引擎使用。Qwen3 和 Llama 的 GPTQ 可加 `--smoothing-strength`，手动折叠 RMSNorm 与 Linear 的函数在 `quant.smoothquant`。
+
+推理时在 `Config` 设置 `quantization`、`w8a8_producer_fusion` 和 `kvcache_dtype`。`quantization=None` 自动检测产物，KV 精度可独立选择 `bf16` 或 `fp8`。
 
 ## 性能配置与复现
 
@@ -117,7 +123,7 @@ uv run python -m benchmark.resume render --batch data/resume-run \
 如需在计时前预编译 KV 写入或激活量化扩展，在仓库根目录执行对应命令：
 
 ```bash
-uv run --with ninja python -c 'from operators.kv.cuda import load_extension; load_extension(verbose=True)'
+uv run --with ninja python -c 'from operators.kv import load_extension; load_extension(verbose=True)'
 uv run --with ninja python -c 'from operators.quant.cuda import load_extension; load_extension(verbose=True)'
 ```
 
@@ -129,10 +135,10 @@ uv run --with ninja python -c 'from operators.quant.cuda import load_extension; 
 | --- | --- |
 | `operators/gdn/` | GDN 解码 kernel、卷积状态更新、FlashInfer 状态转换 |
 | `operators/gemm/` | CuTe FP8 GEMM、Draft Head 和 BF16 Target Verify；按 GPU 架构拆分 kernel |
-| `operators/quant/cuda/`、`operators/quant/cute_norm.py` | CUDA 激活量化与 CuTe 归一化 |
-| `operators/sampling/cute_vocab.py` | CuTe 词表 Top-K 与拒绝采样 |
+| `operators/quant/cuda.py`、`operators/quant/cute_norm.py` | CUDA 激活量化与 CuTe 归一化 |
+| `operators/sampling/vocab_sampling.py` | CuTe 词表 Top-K 与拒绝采样 |
 | `operators/common/jit.py`、`operators/common/cute_support.py` | CUDA 扩展加载、CuTe 发射与 GEMM / 采样共用的归约 |
-| `operators/kv/`、`myvllm/engine/kv/flashinfer.py` | FP8 KV 写入；attention 经 FlashInfer 规划与执行 |
+| `operators/kv/` | FP8 KV 写入；attention 经 FlashInfer 规划与执行 |
 | `myvllm/engine/kv/` | KV 块管理、前缀缓存 |
 | `myvllm/engine/hybrid/` | GDN 状态快照、CPU 层、换出 / 换回 |
 | `myvllm/engine/scheduler.py` | 调度、抢占与提前换出 |

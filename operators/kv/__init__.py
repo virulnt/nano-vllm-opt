@@ -14,7 +14,6 @@ from pathlib import Path
 import torch
 
 from operators.common.jit import LazyCudaExtension
-from operators.kv.quant import KV_SCALE_MIN, KVQuantMode, quant_bounds
 
 __all__ = [
     "load_extension",
@@ -22,13 +21,16 @@ __all__ = [
     "store_fp16",
 ]
 
+KV_SCALE_MIN = 1e-6
+_FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
 _NATIVE_DIR = Path(__file__).resolve().parent
 _EXTENSION_NAME = "nano_operators_kv_cuda"
 
 
 _EXTENSION = LazyCudaExtension(
     name=_EXTENSION_NAME,
-    owner="operators.kv.cuda",
+    owner="operators.kv",
     sources=[_NATIVE_DIR / "store.cu"],
     include_dirs=[_NATIVE_DIR],
 )
@@ -90,7 +92,6 @@ def store_fp8(
     非有限向量写成 ``scale=1, payload=0``；FP8 转换前在有限 E4M3FN 区间钳位。
     """
     _validate_fp8_store_dtypes(k_cache, v_cache, k_scales, v_scales)
-    qmin, qmax = quant_bounds(KVQuantMode.FP8_PER_TOKEN_HEAD)
     load_extension().store_fp8(
-        key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, qmin, qmax, KV_SCALE_MIN
+        key, value, slot_mapping, k_cache, v_cache, k_scales, v_scales, -_FP8_MAX, _FP8_MAX, KV_SCALE_MIN
     )

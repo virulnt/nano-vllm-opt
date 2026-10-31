@@ -2,17 +2,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from myvllm.quant.scheme import TORCH_WEIGHT_DTYPE, ExecutionPlan
 from operators.gemm.fp8 import fp8_gemm
 from operators.quant.cuda import fp8_quant_per_token
 
 _QUANT_MODE: str | None = None
 _QUANTIZED_MODULE_NAMES: frozenset[str] = frozenset()
 _W8A8_PRODUCER_FUSION = True
-
-_EXECUTION_PLAN_BY_QUANT_MODE: dict[str, ExecutionPlan] = {
-    "w8a8_fp8": ExecutionPlan.W8A8_FP8,
-}
 
 
 def set_quant_mode(mode: str | None):
@@ -23,9 +18,8 @@ def set_quant_mode(mode: str | None):
     _QUANT_MODE = mode
 
 
-def get_execution_plan() -> ExecutionPlan | None:
-    """返回当前量化模式对应的执行方案。"""
-    return _EXECUTION_PLAN_BY_QUANT_MODE.get(_QUANT_MODE)
+def fp8_enabled() -> bool:
+    return _QUANT_MODE == "w8a8_fp8"
 
 
 def set_quantized_module_names(names) -> None:
@@ -65,17 +59,15 @@ class Linear(nn.Module):
         super().__init__()
         self.output_dtype = torch.get_default_dtype()
 
-        self.execution_plan = get_execution_plan() if quantize else None
-        self.quantized = self.execution_plan is not None
+        self.quantized = quantize and fp8_enabled()
         self.producer_fused = self.quantized and _W8A8_PRODUCER_FUSION
 
         if self.quantized:
-            weight_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
             self.weight = nn.Parameter(
                 torch.empty(
                     output_size,
                     input_size,
-                    dtype=weight_dtype,
+                    dtype=torch.float8_e4m3fn,
                 ),
                 requires_grad=False,
             )
@@ -119,9 +111,8 @@ class Linear(nn.Module):
         if not self.quantized:
             raise RuntimeError("forward_quantized 仅支持 W8A8 Linear")
 
-        expected_dtype = TORCH_WEIGHT_DTYPE[self.execution_plan]
-        if x_q.dtype != expected_dtype:
-            raise TypeError(f"x_q 必须是 {expected_dtype}，实际为 {x_q.dtype}")
+        if x_q.dtype != torch.float8_e4m3fn:
+            raise TypeError(f"x_q 必须是 torch.float8_e4m3fn，实际为 {x_q.dtype}")
         if x_scale.dtype != torch.float32:
             raise TypeError(f"x_scale 必须是 float32，实际为 {x_scale.dtype}")
         if x_q.ndim != 2:
@@ -230,8 +221,8 @@ class MergedColumnParallelLinear(Linear):
         )
 
         if merge_mode == "segmented":
-            if self.execution_plan is not None:
-                raise ValueError(f"merge_mode='segmented' 只支持浮点权重，执行方案 {self.execution_plan} 请用 'merged'")
+            if self.quantized:
+                raise ValueError("merge_mode='segmented' 只支持浮点权重，FP8 请用 'merged'")
             if bias:
                 raise ValueError("merge_mode='segmented' 不支持 bias")
 

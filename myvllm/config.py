@@ -3,14 +3,25 @@ from typing import TYPE_CHECKING
 
 from transformers import AutoConfig
 
-from myvllm.preflight import run_preflight
-from myvllm.quant.compressed_tensors import inspect_quant_artifact
-
 if TYPE_CHECKING:
-    from myvllm.quant.compressed_tensors import QuantArtifactMetadata
+    from quant.compressed_tensors import QuantArtifactMetadata
 
 
 DEFAULT_NUM_SPECULATIVE_TOKENS = 4
+
+# 离线 W8A8 导出；校准参数仅用于 GPTQ。
+DEFAULT_QUANT_METHOD = "rtn"
+DEFAULT_CALIB_SAMPLES = 512
+DEFAULT_CALIB_SEQLEN = 1024
+DEFAULT_CALIB_SEED = 0
+
+
+def normalize_kvcache_dtype(name: str) -> str:
+    if name in ("bf16", "fp16"):
+        return "bf16"
+    if name in ("fp8", "fp8_per_token_head"):
+        return "fp8"
+    raise ValueError(f"未知 kvcache_dtype: {name!r}，只支持 'bf16' 或 'fp8'")
 
 
 @dataclass(slots=True)
@@ -29,7 +40,7 @@ class Config:
     hf_config: AutoConfig | None = None
     eos: int = -1
 
-    # KV cache。
+    # bf16 使用模型原精度，fp8 按 (token, kv_head) 单独保存 FP32 scale。
     kvcache_block_size: int = 16
     kvcache_dtype: str = "bf16"
     num_kvcache_blocks: int = -1
@@ -80,13 +91,13 @@ class Config:
     hybrid_swap_chunk_bytes: int = 16 * 2**20
     hybrid_swap_host_bytes: int | None = None
 
-    # Weight / activation quantization。
+    # None 自动检测 checkpoint，w8a8_fp8 要求已离线量化的 compressed-tensors 权重。
     quantization: str | None = None
     quant_artifact_metadata: "QuantArtifactMetadata | None" = field(init=False, default=None, repr=False)
     w8a8_producer_fusion: bool = True
 
     # 投机解码。当前只支持 Qwen3.5 自带的 MTP 层做 draft：``mtp_model`` 指向
-    # ``myvllm/quant/mtp_artifact.py`` 抽出的 BF16 ``mtp.*`` 产物目录。
+    # ``myvllm/models/mtp_weights.py`` 抽出的 BF16 ``mtp.*`` 产物目录。
     speculative_method: str | None = None
     num_speculative_tokens: int = DEFAULT_NUM_SPECULATIVE_TOKENS
     mtp_model: str | None = None
@@ -95,13 +106,32 @@ class Config:
     mtp_draft_head_quantization: str = "fp8"
     # MTP 由 BF16 CuTe Target Verify 限定为 SM120；FP8 Draft Head 默认选 cute_fused。
     mtp_draft_head_backend: str = "auto"
-    # draft 只在这个高频 token 子集上取 argmax（``myvllm/quant/mtp_draft_vocab.py`` 产出的 JSON）；
+    # draft 只在这个高频 token 子集上取 argmax（``myvllm/models/mtp_vocab.py`` 产出的 JSON）；
     # 验证仍用整词表，只影响接受率。None 表示 draft 用整词表。
     mtp_draft_vocab: str | None = None
 
     def __post_init__(self) -> None:
-        run_preflight(
-            self,
-            auto_config_loader=AutoConfig.from_pretrained,
-            artifact_inspector=inspect_quant_artifact,
-        )
+        from myvllm.preflight import run_preflight
+
+        run_preflight(self)
+
+
+@dataclass(slots=True)
+class SamplingParams:
+    """生成采样参数；temperature=0 表示 greedy。"""
+
+    temperature: float = 1.0
+    max_tokens: int = 64
+    ignore_eos: bool = False
+    top_p: float = 1.0
+    top_k: int = 0
+    min_p: float = 0.0
+    presence_penalty: float = 0.0
+
+    def __post_init__(self):
+        assert self.temperature >= 0, "temperature must be non-negative (0 = greedy)"
+        assert self.max_tokens >= 1, "max_tokens must be >= 1"
+        assert 0 < self.top_p <= 1, "top_p must be in (0, 1]"
+        assert self.top_k >= 0, "top_k must be >= 0 (0 = disabled)"
+        assert 0 <= self.min_p <= 1, "min_p must be in [0, 1]"
+        assert -2 <= self.presence_penalty <= 2, "presence_penalty must be in [-2, 2]"

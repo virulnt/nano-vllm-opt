@@ -8,6 +8,7 @@ import json
 import math
 import os
 import tempfile
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
@@ -35,8 +36,6 @@ class QuantArtifactError(RuntimeError):
 
 def _ensure_finite(value: Any, pointer: str = "") -> None:
     """拒绝非标准 JSON 的 NaN/Inf，异常包含字段路径。"""
-    if isinstance(value, bool):
-        return
     if isinstance(value, float) and not math.isfinite(value):
         raise QuantConfigError(f"{pointer or '<root>'} 处出现非有限浮点数 {value!r}")
     if isinstance(value, Mapping):
@@ -172,7 +171,6 @@ def check_sha256_hex(name: str, value: Any, error: type[Exception]) -> None:
     if (
         not isinstance(value, str)
         or len(value) != _SHA256_HEX_LEN
-        or value != value.lower()
         or any(c not in "0123456789abcdef" for c in value)
     ):
         raise error(f"{name} 必须是 {_SHA256_HEX_LEN} 位小写 sha256 hex，实际是 {value!r}")
@@ -245,9 +243,6 @@ class CalibrationManifest:
     def from_json(
         cls, payload: Mapping[str, Any], source: str = CALIBRATION_MANIFEST_FILENAME
     ) -> "CalibrationManifest":
-        if "format_version" not in payload:
-            raise QuantConfigError(f"{source} 缺少必填字段: format_version")
-        _parse_format_version(payload["format_version"], QuantConfigError)
         check_exact_keys(payload, {f.name for f in fields(cls)}, QuantConfigError, source)
         return cls(**payload)
 
@@ -322,7 +317,7 @@ class ArtifactManifest:
             raise QuantArtifactError("files 不能为空：没有受保护文件的 manifest 没有意义")
         object.__setattr__(self, "files", files)
         names = [f.name for f in files]
-        duplicated = sorted({n for n in names if names.count(n) > 1})
+        duplicated = sorted(name for name, count in Counter(names).items() if count > 1)
         if duplicated:
             raise QuantArtifactError(f"files 出现重复条目: {', '.join(duplicated)}")
         if ARTIFACT_MANIFEST_FILENAME in names:
@@ -339,9 +334,6 @@ class ArtifactManifest:
 
     @classmethod
     def from_json(cls, payload: Mapping[str, Any], source: str = ARTIFACT_MANIFEST_FILENAME) -> "ArtifactManifest":
-        if "format_version" not in payload:
-            raise QuantArtifactError(f"{source} 缺少必填字段: format_version")
-        _parse_format_version(payload["format_version"], QuantArtifactError)
         check_exact_keys(payload, {f.name for f in fields(cls)}, QuantArtifactError, source)
         raw_files = payload["files"]
         if not isinstance(raw_files, (list, tuple)):

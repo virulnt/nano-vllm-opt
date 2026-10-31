@@ -28,8 +28,8 @@
 #include <string>
 #include <vector>
 
-#include "../../common/cuda/activation_quant_policy.cuh"
-#include "../../common/cuda/block_reduce.cuh"
+#include "../../common/activation_quant_policy.cuh"
+#include "../../common/block_reduce.cuh"
 
 namespace nano_gdn {
 

@@ -4,10 +4,10 @@ from dataclasses import dataclass
 
 import torch
 
-from myvllm.engine.kv.flashinfer import run_fresh, run_paged
-from myvllm.engine.kv.quant import KVQuantMode, get_kv_quant_mode
-from myvllm.utils.context import Context, PrefillGroup
-from operators.kv.cuda import store_fp16, store_fp8
+from myvllm.config import normalize_kvcache_dtype
+from operators.kv.flashinfer import run_fresh, run_paged
+from myvllm.context import Context, PrefillGroup
+from operators.kv import store_fp8, store_fp16
 
 
 @dataclass(slots=True)
@@ -24,7 +24,7 @@ class KVAttention:
     """Worker 内共享的 KV 执行路径；先写全批 cache，再按组读取。"""
 
     def __init__(self, kvcache_dtype: str) -> None:
-        self.fp8 = get_kv_quant_mode(kvcache_dtype) is KVQuantMode.FP8_PER_TOKEN_HEAD
+        self.fp8 = normalize_kvcache_dtype(kvcache_dtype) == "fp8"
 
     def prefill(
         self,

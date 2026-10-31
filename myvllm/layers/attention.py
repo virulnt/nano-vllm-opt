@@ -1,8 +1,8 @@
 import torch
 from torch import nn
 
+from myvllm.context import get_context
 from myvllm.engine.kv.backend import KVAttention, KVCacheStorage
-from myvllm.utils.context import get_context
 
 
 class Attention(nn.Module):
@@ -26,22 +26,12 @@ class Attention(nn.Module):
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.kv_attention: KVAttention | None = None
-        self.k_cache = self.v_cache = torch.tensor([])
-        # 8-bit KV 的 per-token-per-kv-head FP32 缩放页；BF16 路径保持空张量。
-        self.k_scale_cache = self.v_scale_cache = torch.tensor([])
-
-    def _storage(self) -> KVCacheStorage:
-        """返回当前层已绑定 KV payload 与 scale 页的轻量视图。"""
-        return KVCacheStorage(
-            self.k_cache,
-            self.v_cache,
-            self.k_scale_cache if self.k_scale_cache.numel() else None,
-            self.v_scale_cache if self.v_scale_cache.numel() else None,
-        )
+        empty = torch.empty(0)
+        self.kv_storage = KVCacheStorage(empty, empty, None, None)
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
-        storage = self._storage()
+        storage = self.kv_storage
         backend = self.kv_attention
         if backend is None:
             raise RuntimeError("Attention 尚未绑定 worker 的 KV 执行对象")

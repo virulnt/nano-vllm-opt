@@ -17,7 +17,7 @@ class LazyCudaExtension:
 
     Args:
         name: extension 模块名，同时是 torch 构建缓存目录名。
-        owner: 报错信息里的算子族名，如 ``"operators.kv.cuda"``。
+        owner: 报错信息里的算子族名，如 ``"operators.kv"``。
         sources: ``.cu`` / ``.cpp`` 源文件。
         include_dirs: 额外 include 路径。
         extra_cuda_cflags: 追加在 ``-O3 -std=... -gencode=...`` 之后的 nvcc flag。

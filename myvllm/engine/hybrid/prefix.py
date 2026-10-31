@@ -878,10 +878,7 @@ class GDNCheckpointManager:
         reserve 阶段为 replacement policy 提供 incoming key。返回被淘汰的已发布条目，
         调用方决定是否在新写入前降级它。
         """
-        seq.gdn.save_no_evictable = False
-        seq.gdn.save_tokens = -1
-        boundary = self.boundary(seq)
-        return None if boundary == 0 else self._reserve_boundary(seq, boundary, preview_block_hash_at)
+        return self._reserve_boundary(seq, self.boundary(seq), preview_block_hash_at)
 
     def reserve_speculative(
         self,
@@ -890,10 +887,7 @@ class GDNCheckpointManager:
         preview_block_hash_at: "Callable[[Sequence, int], int]",
     ) -> GPUCheckpointVictim | None:
         """在已接受区间内预留一个检查点；调用方随后从对应验证槽保存状态。"""
-        seq.gdn.save_no_evictable = False
-        seq.gdn.save_tokens = -1
-        boundary = self.speculative_boundary(seq, accepted_tokens)
-        return None if boundary == 0 else self._reserve_boundary(seq, boundary, preview_block_hash_at)
+        return self._reserve_boundary(seq, self.speculative_boundary(seq, accepted_tokens), preview_block_hash_at)
 
     def _reserve_boundary(
         self,
@@ -901,6 +895,10 @@ class GDNCheckpointManager:
         boundary: int,
         preview_block_hash_at: "Callable[[Sequence, int], int]",
     ) -> GPUCheckpointVictim | None:
+        seq.gdn.save_no_evictable = False
+        seq.gdn.save_tokens = -1
+        if boundary == 0:
+            return None
         hash_hint = self._preview_hash(seq, boundary, preview_block_hash_at)
         result = self.gpu.admit(hash_hint, self.placement(seq, boundary))
         self._bind_boundary_reservation(seq, boundary, hash_hint, result)

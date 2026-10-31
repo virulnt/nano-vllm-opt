@@ -1,18 +1,132 @@
-"""离线 AWQ W4A16 公共接口；只导出 compressed-tensors，不接入本项目推理引擎。
-
-激活统计、通道缩放搜索与权重量化复用 llm-compressor；本模块只校验边界并组装 recipe。
-可选工具链在执行时导入。调用方负责加载 HF 模型及准备预分词校准集。
-"""
+"""对已加载模型应用 llm-compressor 配方。W8A8 使用 RTN 或 GPTQ，W4A16 使用 AWQ。"""
 
 from pathlib import Path
 from typing import Any
 
-from myvllm.quant.artifact import check_integer
-from myvllm.quant.common import check_output_dir, quantization_ignore
+from quant.manifest import check_integer
 
-# 离线可导出不代表引擎可加载，不能扩展 common.SCHEMES 或运行时执行方案表。
+# 引擎 `Config.quantization` 名称 -> llm-compressor 预设。权重为 per-channel 静态对称、
+# 激活为动态 per-token 对称，与 `compressed_tensors.py` 接受的 float-quantized 一致。
+SCHEMES = {"w8a8_fp8": "FP8_DYNAMIC"}
+
+_IGNORE_BY_MODEL_TYPE = {
+    "qwen3_5": ("lm_head", r"re:model\.visual\..*", r"re:model\.mtp\..*"),
+    "qwen3": ("lm_head",),
+    "llama": ("lm_head",),
+}
+
+
+def quantization_ignore(model_type: str) -> list[str]:
+    """返回该架构不量化的模块名或 `re:` 正则。"""
+    if model_type not in _IGNORE_BY_MODEL_TYPE:
+        raise ValueError(f"离线量化不支持 model_type {model_type!r}")
+    return list(_IGNORE_BY_MODEL_TYPE[model_type])
+
+
+def check_output_dir(output_dir: str | Path) -> Path:
+    """返回展开的输出路径；非空目录或已有普通文件一律拒绝，不删除或覆盖任何内容。"""
+    output = Path(output_dir).expanduser()
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError(f"输出目录非空或不是目录，拒绝覆盖：{output}")
+    return output
+
+
+def quantize_rtn(
+    model: Any,
+    tokenizer: Any,
+    output_dir: str | Path,
+    *,
+    scheme: str = "w8a8_fp8",
+    ignore: list[str] | tuple[str, ...] = ("lm_head",),
+) -> Any:
+    """无校准 RTN 原地修改已加载的模型，保留 lm_head 的浮点权重。"""
+    if scheme not in SCHEMES:
+        raise ValueError(f"RTN 只支持 {tuple(SCHEMES)}，实际为 {scheme!r}")
+    if "lm_head" not in ignore:
+        raise ValueError("lm_head 不量化，ignore 必须包含 'lm_head'")
+    output = check_output_dir(output_dir)
+
+    from llmcompressor import oneshot
+    from llmcompressor.modifiers.quantization import QuantizationModifier
+
+    recipe = QuantizationModifier(targets="Linear", scheme=SCHEMES[scheme], ignore=list(ignore))
+    # 权重 observer 只看权重；激活 scale 在推理时计算，不得为此加载数据集或执行校准 forward。
+    return oneshot(model=model, tokenizer=tokenizer, recipe=recipe, output_dir=str(output))
+
+
+def quantize_gptq(
+    model: Any,
+    tokenizer: Any,
+    dataset: Any,
+    output_dir: str | Path,
+    max_seq_length: int,
+    *,
+    scheme: str = "w8a8_fp8",
+    ignore: list[str] | tuple[str, ...] = ("lm_head",),
+    smoothing_strength: float | None = None,
+    batch_size: int | None = None,
+) -> Any:
+    """对已加载模型运行 GPTQ，可选先应用 SmoothQuant。
+
+    Args:
+        model: 调用方持有的模型；上游会原地修改其参数。
+        tokenizer: 与模型及校准数据匹配的 tokenizer。
+        dataset: 带长度的非空校准集；原样交给 oneshot，不重新分词或采样。
+        output_dir: 不存在或为空的输出目录，写出标准 compressed-tensors。
+        max_seq_length: 正整数校准序列长度。
+        scheme: `SCHEMES` 的键，即引擎 `Config.quantization` 的取值。
+        ignore: 不量化的模块名或 `re:` 正则，必须包含 `lm_head`。
+        smoothing_strength: None 表示不平滑，否则先执行强度在 [0, 1] 内的 SmoothQuant。
+        batch_size: 正整数或 None；None 保持上游默认值，不显式覆盖。
+
+    Returns:
+        oneshot 返回的量化模型。
+
+    Raises:
+        ValueError: 不支持的方案、非法校准参数或非空输出目录。
+        ImportError: 执行时缺少 llmcompressor；不降级为 RTN。
+    """
+    if scheme not in SCHEMES:
+        raise ValueError(f"GPTQ 只支持 {tuple(SCHEMES)}，实际为 {scheme!r}")
+    if "lm_head" not in ignore:
+        raise ValueError("lm_head 不量化，ignore 必须包含 'lm_head'")
+    check_integer("max_seq_length", max_seq_length, ValueError, minimum=1)
+    if len(dataset) == 0:
+        raise ValueError("GPTQ 校准集不能为空")
+    if batch_size is not None:
+        check_integer("batch_size", batch_size, ValueError, minimum=1)
+    if smoothing_strength is not None and (
+        isinstance(smoothing_strength, bool)
+        or not isinstance(smoothing_strength, (int, float))
+        or not 0.0 <= smoothing_strength <= 1.0
+    ):
+        raise ValueError("smoothing_strength 必须在 [0, 1] 内或为 None")
+    output = check_output_dir(output_dir)
+
+    from llmcompressor import oneshot
+    from llmcompressor.modifiers.gptq import GPTQModifier
+
+    modifier = GPTQModifier(targets="Linear", scheme=SCHEMES[scheme], ignore=list(ignore))
+    recipe = modifier
+    if smoothing_strength is not None:
+        from llmcompressor.modifiers.transform.smoothquant import SmoothQuantModifier
+
+        recipe = [SmoothQuantModifier(smoothing_strength=smoothing_strength), modifier]
+
+    kwargs = {} if batch_size is None else {"batch_size": batch_size}
+    return oneshot(
+        model=model,
+        tokenizer=tokenizer,
+        dataset=dataset,
+        recipe=recipe,
+        num_calibration_samples=len(dataset),
+        max_seq_length=max_seq_length,
+        output_dir=str(output),
+        **kwargs,
+    )
+
+
 _AWQ_SCHEMES = {"w4a16": "W4A16", "w4a16_asym": "W4A16_ASYM"}
-_MODEL_TYPES = ("llama", "qwen3", "qwen3_5")
 
 
 def _resolve_mappings(model: Any, model_type: str) -> list[Any]:
@@ -79,8 +193,7 @@ def quantize_awq(
     if scheme not in _AWQ_SCHEMES:
         raise ValueError(f"AWQ 只支持 {tuple(_AWQ_SCHEMES)}，实际为 {scheme!r}")
     model_type = getattr(getattr(model, "config", None), "model_type", None)
-    if model_type not in _MODEL_TYPES:
-        raise ValueError(f"AWQ 只支持 model_type {_MODEL_TYPES}，实际为 {model_type!r}")
+    required_ignores = quantization_ignore(model_type)
     check_integer("max_seq_length", max_seq_length, ValueError, minimum=1)
     check_integer("n_grid", n_grid, ValueError, minimum=1)
     if batch_size is not None:
@@ -93,7 +206,6 @@ def quantize_awq(
         raise ValueError(f"duo_scaling={duo_scaling!r} 时 n_grid 必须至少为 {minimum_grid}")
     if len(dataset) == 0:
         raise ValueError("AWQ 校准集不能为空")
-    required_ignores = quantization_ignore(model_type)
     ignore = required_ignores if ignore is None else ignore
     if not isinstance(ignore, (list, tuple)) or any(not isinstance(name, str) or not name.strip() for name in ignore):
         raise ValueError("ignore 必须为非空模块名或正则组成的 list / tuple")

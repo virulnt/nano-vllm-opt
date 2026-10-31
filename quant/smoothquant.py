@@ -4,14 +4,10 @@
 """
 
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
 
 import torch
 
-from myvllm.quant.artifact import (
-    CalibrationManifest,
-    QuantConfigError,
-)
+from quant.manifest import QuantConfigError
 
 # 限制 scale / absmax 下界，避免近零通道的倒数放大噪声。
 DEFAULT_EPS = 1e-5
@@ -139,31 +135,3 @@ def fold_rmsnorm_linears(
     norm_weight.copy_((norm_weight.detach().to(torch.float32) / scale32).to(norm_weight.dtype))
     for weight in linear_weights:
         weight.copy_((weight.detach().to(torch.float32) * scale32[None, :]).to(weight.dtype))
-
-
-def build_calibration_manifest(
-    *,
-    method: str,
-    alpha: float | None,
-    dataset_name: str,
-    dataset_fingerprint: str,
-    num_samples: int,
-    seq_len: int,
-    seed: int,
-    source_model: str,
-    source_revision: str,
-    created_at: str | None = None,
-) -> CalibrationManifest:
-    """组装 `calibration_manifest.json`，让一次校准可以被原样回放。"""
-    return CalibrationManifest(
-        method=method,
-        alpha=None if alpha is None else float(alpha),
-        dataset_name=dataset_name,
-        dataset_fingerprint=dataset_fingerprint,
-        num_samples=num_samples,
-        seq_len=seq_len,
-        seed=seed,
-        source_model=source_model,
-        source_revision=source_revision,
-        created_at=created_at or datetime.now(UTC).isoformat(timespec="seconds"),
-    )

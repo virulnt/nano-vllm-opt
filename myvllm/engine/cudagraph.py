@@ -6,8 +6,8 @@ from pathlib import Path
 
 import torch
 
-from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView
-from myvllm.utils.context import Context, GDNVerifyMetadata, reset_context, set_context, use_context
+from myvllm.context import Context, GDNVerifyMetadata, reset_context, set_context, use_context
+from myvllm.engine.metadata_buffers import DecodeMetadataBuffers, DecodeMetadataView
 
 HYBRID_DENSE_BUCKET_LIMIT = 32
 

@@ -4,14 +4,13 @@ import importlib.util
 import json
 import logging
 import os
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
+from transformers import AutoConfig
 
-from myvllm.engine.kv.quant import normalize_kvcache_dtype
-from myvllm.quant.mtp_draft_vocab import load_draft_vocab
-from myvllm.quant.scheme import FORMAT_TO_EXECUTION_PLAN
+from myvllm.config import normalize_kvcache_dtype
+from quant.compressed_tensors import inspect_quant_artifact
 
 if TYPE_CHECKING:
     from myvllm.config import Config
@@ -20,22 +19,6 @@ logger = logging.getLogger("myvllm.config")
 
 HYBRID_STATE_HOST_BYTES_AUTO = 2 * 2**30
 HYBRID_SWAP_HOST_BYTES_AUTO = 2 * 2**30
-
-
-def _cuda_gdn_decode_frontend_error(config: "Config") -> str | None:
-    """返回 CUDA GDN frontend 不支持当前配置的原因。"""
-    geometry = (
-        getattr(config.hf_config, "linear_num_key_heads", None),
-        getattr(config.hf_config, "linear_num_value_heads", None),
-        getattr(config.hf_config, "linear_key_head_dim", None),
-        getattr(config.hf_config, "linear_value_head_dim", None),
-        getattr(config.hf_config, "linear_conv_kernel_dim", None),
-    )
-    if geometry not in {(16, 32, 128, 128, 4), (16, 48, 128, 128, 4)}:
-        return f"CUDA GDN decode frontend v1 要求 16/32 或 16/48 heads、128/128/4，当前 {geometry}"
-    if getattr(config.hf_config, "dtype", None) is not torch.bfloat16:
-        return f"CUDA GDN decode frontend v1 只支持 BF16，当前 {getattr(config.hf_config, 'dtype', None)}"
-    return None
 
 
 def _cute_gdn_core_error(config: "Config") -> str | None:
@@ -58,25 +41,16 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
     if not callable(flashinfer_chunk):
         raise TypeError("FlashInfer 缺少可调用的 chunk_gated_delta_rule 接口")
 
-    if config.gdn_prefill_conv_backend == "cuda":
-        # native kernel 只实现 BF16 激活 / 权重与 W=4；其余组合在这里拒绝，避免进到 kernel 才报契约错误；
-        # 必须放在 hf_config 加载之后。
-        conv_kernel = getattr(config.hf_config, "linear_conv_kernel_dim", None)
-        if getattr(config.hf_config, "dtype", None) is not torch.bfloat16 or conv_kernel != 4:
-            raise ValueError(
-                "gdn_prefill_conv_backend='cuda' 要求 BF16 且 linear_conv_kernel_dim=4，"
-                f"当前 {getattr(config.hf_config, 'dtype', None)} / {conv_kernel}"
-            )
-        # 预填充卷积直接拆出连续 Q/K/V 并融合 Q/K L2 归一化：一个 warp 归约一个 head，只支持 128。
-        head_dims = (
-            getattr(config.hf_config, "linear_key_head_dim", None),
-            getattr(config.hf_config, "linear_value_head_dim", None),
-        )
-        if head_dims != (128, 128):
-            raise ValueError(f"gdn_prefill_conv_backend='cuda' 要求 GDN key/value head_dim=128，当前 {head_dims}")
-
-    if error := _cuda_gdn_decode_frontend_error(config):
-        raise ValueError(error)
+    # 所有路径都使用 CUDA decode frontend；其支持范围已包含 CUDA prefill conv 的约束。
+    hf = config.hf_config
+    geometry = tuple(getattr(hf, name, None) for name in (
+        "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+        "linear_value_head_dim", "linear_conv_kernel_dim",
+    ))
+    if geometry not in {(16, 32, 128, 128, 4), (16, 48, 128, 128, 4)}:
+        raise ValueError(f"CUDA GDN decode frontend v1 要求 16/32 或 16/48 heads、128/128/4，当前 {geometry}")
+    if getattr(hf, "dtype", None) is not torch.bfloat16:
+        raise ValueError(f"CUDA GDN decode frontend v1 只支持 BF16，当前 {getattr(hf, 'dtype', None)}")
 
     if config.gdn_decode_core_backend == "cute":
         if error := _cute_gdn_core_error(config):
@@ -85,11 +59,28 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
         config.gdn_decode_core_backend = "cuda"
 
 
-def _auto_gdn_checkpoint_error(config: "Config", feature: str) -> str | None:
-    """CPU 层与 in_kernel 导出只在启用前缀缓存时进入自动配置。"""
-    if not config.enable_prefix_cache:
-        return f"{feature}要求 enable_prefix_cache=True"
-    return None
+def _resolve_gdn_checkpoints(config: "Config") -> None:
+    prefix = config.enable_prefix_cache
+    unsupported = []
+    if config.hybrid_state_host_bytes is None:
+        config.hybrid_state_host_bytes = HYBRID_STATE_HOST_BYTES_AUTO if prefix else 0
+        logger.info("hybrid_state_host_bytes=None 解析为 %d", config.hybrid_state_host_bytes)
+    elif config.hybrid_state_host_bytes and not prefix:
+        unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
+
+    # 自动配置降级到 step_end；显式请求 in_kernel 则报告同一组未满足的条件。
+    missing = []
+    if not prefix:
+        missing.append("enable_prefix_cache=True")
+    if config.max_num_batched_tokens < 64:
+        missing.append("max_num_batched_tokens >= 64")
+    if config.hybrid_state_materialization is None:
+        config.hybrid_state_materialization = "step_end" if missing else "in_kernel"
+        logger.info("hybrid_state_materialization=None 解析为 %r", config.hybrid_state_materialization)
+    elif config.hybrid_state_materialization == "in_kernel":
+        unsupported.extend(f"hybrid_state_materialization='in_kernel' 要求 {condition}" for condition in missing)
+    if unsupported:
+        raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
 
 
 def _qwen35_cute_producer_error(field: str, hf: Any) -> str | None:
@@ -171,6 +162,8 @@ def _check_speculative(config: "Config") -> None:
         config.mtp_draft_head_backend = "cute_fused"
         logger.info("mtp_draft_head_backend='auto' 解析为 'cute_fused'")
     if config.mtp_draft_vocab is not None:
+        from myvllm.models.mtp_vocab import load_draft_vocab
+
         load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size)
     config.hf_config.mtp_kv_layers = 1
 
@@ -195,12 +188,7 @@ def _resolve_gdn_verify_core(config: "Config") -> None:
         raise ValueError(f"CuTe GDN Verify {reason}")
 
 
-def run_preflight(
-    config: "Config",
-    *,
-    auto_config_loader: Callable[[str], Any],
-    artifact_inspector: Callable[..., Any],
-) -> None:
+def run_preflight(config: "Config") -> None:
     """规范化 Config，并拒绝不支持的执行组合。
 
     用户可见的校验一律显式抛错而非 ``assert``：``python -O`` 会剥掉断言，非法配置会被静默放行。
@@ -241,8 +229,7 @@ def run_preflight(
     if config.quantization not in (None, "w8a8_fp8"):
         raise ValueError(f"quantization 必须是 None 或 'w8a8_fp8'（compressed-tensors 产物），实际 {config.quantization!r}")
 
-    # 先从 artifact 顶层格式推导量化执行方案，再解析 operator preset：preset 里 W8A8 相关字段
-    # 只对匹配的 quantization 生效，放在推导之前会让未显式传 quantization 的 FP8 产物拿不到默认后端。
+    # 自动检测 compressed-tensors 产物；加载器随后同时校验存储编码与量化粒度。
     config_path = os.path.join(config.model, "config.json")
     try:
         with open(config_path, encoding="utf-8") as handle:
@@ -250,22 +237,10 @@ def run_preflight(
     except (OSError, json.JSONDecodeError, AttributeError):
         raw_quant = None
 
-    detected_plan = None
     if isinstance(raw_quant, dict) and raw_quant.get("quant_method") == "compressed-tensors":
         if raw_quant.get("format") == "int-quantized":
             raise ValueError("W8A8 INT8（compressed-tensors int-quantized）产物已不再支持，只接受 float-quantized FP8 产物")
-        detected_plan = FORMAT_TO_EXECUTION_PLAN.get(raw_quant.get("format"))
-
-    if detected_plan is not None:
-        expected = detected_plan.value
-        if config.quantization is None:
-            config.quantization = expected
-        elif config.quantization != expected:
-            raise ValueError(
-                f"compressed-tensors {raw_quant.get('format')!r} "
-                f"必须使用 quantization={expected!r}，"
-                f"当前 {config.quantization!r}"
-            )
+        config.quantization = "w8a8_fp8"
 
     if importlib.util.find_spec("flashinfer") is None:
         raise ImportError("FlashInfer attention 需要安装 flashinfer-python")
@@ -330,16 +305,11 @@ def run_preflight(
     if type(config.w8a8_producer_fusion) is not bool:
         raise TypeError("w8a8_producer_fusion 必须是 bool")
     if config.quantization == "w8a8_fp8":
-        config.quant_artifact_metadata = artifact_inspector(config.model)
-        if config.quant_artifact_metadata.execution_plan != config.quantization:
-            raise RuntimeError(
-                f"artifact 执行方案 {config.quant_artifact_metadata.execution_plan!r} "
-                f"与 quantization={config.quantization!r} 不一致"
-            )
+        config.quant_artifact_metadata = inspect_quant_artifact(config.model)
     elif not config.w8a8_producer_fusion:
         raise ValueError("w8a8_producer_fusion 只能用于 W8A8 quantization")
 
-    loaded_hf_config = auto_config_loader(config.model)
+    loaded_hf_config = AutoConfig.from_pretrained(config.model)
     if getattr(loaded_hf_config, "model_type", None) == "qwen3_5":
         config.hf_config = loaded_hf_config.text_config
         config.hf_config.architectures = ["Qwen3_5ForCausalLM"]
@@ -358,25 +328,7 @@ def run_preflight(
         config.enforce_eager = False
         logger.info("enforce_eager=None 解析为 False")
 
-    if config.hybrid_state_host_bytes is None:
-        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint CPU 层")
-        config.hybrid_state_host_bytes = 0 if error else HYBRID_STATE_HOST_BYTES_AUTO
-        logger.info(
-            "hybrid_state_host_bytes=None 解析为 %d%s",
-            config.hybrid_state_host_bytes,
-            f"（{error}）" if error else "",
-        )
-
-    if config.hybrid_state_materialization is None:
-        error = _auto_gdn_checkpoint_error(config, "GDN checkpoint in_kernel 导出")
-        if error is None and config.max_num_batched_tokens < 64:
-            error = "GDN checkpoint in_kernel 导出要求 max_num_batched_tokens >= 64"
-        config.hybrid_state_materialization = "step_end" if error else "in_kernel"
-        logger.info(
-            "hybrid_state_materialization=None 解析为 %r%s",
-            config.hybrid_state_materialization,
-            f"（{error}）" if error else "",
-        )
+    _resolve_gdn_checkpoints(config)
 
     if config.preemption_recovery == "auto":
         config.preemption_recovery = "hybrid_swap"
@@ -397,19 +349,6 @@ def run_preflight(
             config.hybrid_swap_host_bytes,
         )
 
-    unsupported = []
-
-    if config.hybrid_state_host_bytes and not config.enable_prefix_cache:
-        unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
-    if config.hybrid_state_materialization == "in_kernel":
-        if not config.enable_prefix_cache:
-            unsupported.append("hybrid_state_materialization='in_kernel' 要求 enable_prefix_cache=True")
-        # 导出点落在 64-token 分块的块起点上；预算装不下一个分块时一步内不存在内部点。
-        if config.max_num_batched_tokens < 64:
-            unsupported.append("hybrid_state_materialization='in_kernel' 要求 max_num_batched_tokens >= 64")
-    if unsupported:
-        raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
-
     _check_qwen35_gdn_backends(config)
 
     config.max_model_len = min(
@@ -422,7 +361,7 @@ def run_preflight(
     _resolve_gdn_verify_core(config)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
-        # 放在 max_model_len 截断之后：index 行宽随它变。runtime_memory 构造 manager 后用同一个
+        # 放在 max_model_len 截断之后：index 行宽随它变。memory 构造 manager 后用同一个
         # planned_swap_geometry 逐项核对实际分配，推导前提不成立时显式报错。
         from myvllm.engine.hybrid.swap import auto_max_checkpoints, planned_swap_geometry
 

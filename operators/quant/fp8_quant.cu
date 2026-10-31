@@ -1,7 +1,7 @@
 // 独立 per-token 量化和融合 FP8 producer 共用激活量化规则，不改变各自的模型 dtype 舍入。
 
-#include "../../common/cuda/activation_quant_policy.cuh"
-#include "../../common/cuda/block_reduce.cuh"
+#include "../common/activation_quant_policy.cuh"
+#include "../common/block_reduce.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>

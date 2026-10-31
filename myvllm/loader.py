@@ -9,7 +9,7 @@ from safetensors import safe_open
 from torch import nn
 
 if TYPE_CHECKING:
-    from myvllm.quant.compressed_tensors import QuantArtifactMetadata
+    from quant.compressed_tensors import QuantArtifactMetadata
 
 
 @dataclass(frozen=True, slots=True)

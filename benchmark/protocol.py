@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from myvllm.quant.artifact import (
+from quant.manifest import (
     ARTIFACT_MANIFEST_FILENAME,
     QuantArtifactError,
     QuantConfigError,

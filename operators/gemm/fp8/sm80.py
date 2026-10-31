@@ -630,6 +630,6 @@ def fp8_gemm(
         RuntimeError: 缺 CuTe DSL、设备低于 SM89，或在 graph capture 中首次编译 / 首次分配 split-K
             计数器。使用 CUDA graph 前须在 capture 外预热该档位 / dtype / 整除路径 / 是否切 K。
     """
-    from .dispatch import _fp8_gemm
+    from .dispatch import fp8_gemm as dispatch_gemm
 
-    return _fp8_gemm(a, b, a_scale, b_scale, out_dtype, tile, version="sm80", splits=splits)
+    return dispatch_gemm(a, b, a_scale, b_scale, out_dtype, tile, version="sm80", splits=splits)

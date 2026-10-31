@@ -21,7 +21,6 @@ from myvllm.engine.hybrid.swap import (
     HybridSwapManager,
     SwapHostGeometry,
     chunk_blocks_for_budget,
-    kv_block_transfer_bytes,
     planned_swap_geometry,
 )
 from myvllm.engine.kv.layout import bind_kv_cache_to_modules, build_kv_cache, kv_block_bytes
@@ -36,15 +35,18 @@ class MemoryProfile:
 
 
 @dataclass(frozen=True)
-class RuntimeMemoryPlan:
+class GDNMemoryPlan:
     gdn_active_slots: int
     gdn_checkpoint_slots: int
     gdn_staging_slots: int
     gdn_resident_bytes: int
     prefix_host_capacity: int
+
+
+@dataclass(frozen=True)
+class KVMemoryPlan:
     swap_staging_reserve: int
     kv_block_bytes: int
-    kv_transfer_block_bytes: int
     swap_chunk_blocks: int
     max_blocks_per_checkpoint: int
     num_kv_blocks: int
@@ -74,29 +76,16 @@ def _spare_state_slots(config) -> int:
     return config.num_speculative_tokens if getattr(config, "speculative_method", None) == "mtp" else 0
 
 
-def plan_runtime_memory(
-    config, before_gdn: MemoryProfile, after_gdn: MemoryProfile | None = None
-) -> RuntimeMemoryPlan:
-    """计算 GDN/KV/swap 的固定资源几何。
-
-    GDN active/checkpoint pool、host-prefix staging 和 swap staging 都与前向同时常驻，
-    必须在推导 KV block 数之前扣除；等 KV 池吃满预算后才在首次 capture 分配会 OOM。
-    """
+def plan_gdn_memory(config, before_gdn: MemoryProfile) -> GDNMemoryPlan:
+    """用分配前的预算校验 GDN 活动池、检查点和 staging 的常驻空间。"""
     hf_config = config.hf_config
-    # 活动池、检查点和 staging 同格式，分配分别记入常驻预算。
-    checkpoint_slots = (
-        config.hybrid_state_cache_slots if is_hybrid_model(hf_config) and config.enable_prefix_cache else 0
-    )
-    host_capacity = (
-        host_checkpoint_capacity(
-            hf_config, config.hybrid_state_host_bytes, config.gdn_state_dtype
-        )
-        if is_hybrid_model(hf_config)
-        else 0
-    )
+    if not is_hybrid_model(hf_config):
+        return GDNMemoryPlan(0, 0, 0, 0, 0)
+    checkpoint_slots = config.hybrid_state_cache_slots if config.enable_prefix_cache else 0
+    host_capacity = host_checkpoint_capacity(hf_config, config.hybrid_state_host_bytes, config.gdn_state_dtype)
     staging_slots = config.hybrid_state_host_staging_slots if host_capacity else 0
     # MTP 投机时每条序列额外持有 k 个验证槽（见 HybridStatePool），活动池按 1+k 倍规划。
-    active_slots = config.max_num_seqs * (1 + _spare_state_slots(config)) if is_hybrid_model(hf_config) else 0
+    active_slots = config.max_num_seqs * (1 + _spare_state_slots(config))
     resident = (
         hybrid_state_bytes(hf_config, active_slots + checkpoint_slots + staging_slots, config.gdn_state_dtype)
         if active_slots
@@ -114,8 +103,12 @@ def plan_runtime_memory(
             f"{max(0, before_available) / 2**20:.1f} MiB；请降低 max_num_seqs={config.max_num_seqs}、"
             f"hybrid_state_cache_slots={config.hybrid_state_cache_slots} 或 hybrid_state_host_staging_slots={staging_slots}"
         )
+    return GDNMemoryPlan(active_slots, checkpoint_slots, staging_slots, resident, host_capacity)
+
+
+def plan_kv_memory(config, before_gdn: MemoryProfile, after_gdn: MemoryProfile) -> KVMemoryPlan:
+    hf_config = config.hf_config
     block_bytes = kv_block_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype)
-    transfer_bytes = kv_block_transfer_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype)
     max_blocks = (config.max_model_len + config.kvcache_block_size - 1) // config.kvcache_block_size
     swap_reserve = 0
     if config.preemption_recovery == "hybrid_swap":
@@ -126,9 +119,9 @@ def plan_runtime_memory(
             + hybrid_state_bytes(hf_config, 1, config.gdn_state_dtype)
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
-    profile = after_gdn or before_gdn
+    profile = after_gdn
     # GDN 常驻分配会抬高 current，不能因此丢掉先前测到的前向临时显存。
-    transient = max(warmup_transient, profile.peak - profile.current)
+    transient = max(0, before_gdn.peak - before_gdn.current, profile.peak - profile.current)
     budget = int(profile.total * config.gpu_memory_utilization - (profile.total - profile.free) - transient)
     auto_num_blocks = (budget - swap_reserve) // block_bytes
     if config.num_kvcache_blocks == -1:
@@ -142,16 +135,10 @@ def plan_runtime_memory(
     else:
         num_blocks = config.num_kvcache_blocks
     assert num_blocks > 0
-    return RuntimeMemoryPlan(
-        active_slots,
-        checkpoint_slots,
-        staging_slots,
-        resident,
-        host_capacity,
+    return KVMemoryPlan(
         swap_reserve,
         block_bytes,
-        transfer_bytes,
-        min(config.hybrid_swap_chunk_bytes // transfer_bytes, max_blocks)
+        min(config.hybrid_swap_chunk_bytes // block_bytes, max_blocks)
         if config.preemption_recovery == "hybrid_swap"
         else 0,
         max_blocks,
@@ -161,7 +148,7 @@ def plan_runtime_memory(
 
 
 def _allocate_hybrid_state_resources(
-    plan: RuntimeMemoryPlan, config, model, device
+    plan: GDNMemoryPlan, config, model, device
 ) -> tuple[HybridStatePool | None, HybridStateCheckpointPool | None, HybridPrefixOffloadPool | None]:
     """按规划分配 GDN 资源；KV 块数必须在随后第二次采样后推导。"""
     if not plan.gdn_active_slots:
@@ -211,7 +198,7 @@ def _allocate_hybrid_state_resources(
 
 
 def _allocate_kv_and_swap(
-    plan: RuntimeMemoryPlan,
+    plan: KVMemoryPlan,
     config,
     model,
     device,
@@ -244,7 +231,7 @@ def _allocate_kv_and_swap(
             scale_cache,
             config.hybrid_swap_chunk_bytes,
             plan.max_blocks_per_checkpoint,
-            plan.kv_transfer_block_bytes,
+            plan.kv_block_bytes,
         )
         if measured_chunk_blocks != plan.swap_chunk_blocks:
             raise RuntimeError(
@@ -285,8 +272,8 @@ def allocate_runtime_resources(config, model, device, *, extra_kv_modules: tuple
     MTP 等额外模块共用 KV block table，按主模型后的层号绑定。
     """
     before_gdn = sample_memory_profile()
-    gdn_plan = plan_runtime_memory(config, before_gdn)
+    gdn_plan = plan_gdn_memory(config, before_gdn)
     state_resources = _allocate_hybrid_state_resources(gdn_plan, config, model, device)
     after_gdn = sample_memory_profile()
-    plan = plan_runtime_memory(config, before_gdn, after_gdn)
+    plan = plan_kv_memory(config, before_gdn, after_gdn)
     return _allocate_kv_and_swap(plan, config, model, device, state_resources, extra_kv_modules)

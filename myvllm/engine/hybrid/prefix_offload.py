@@ -346,20 +346,11 @@ class HybridPrefixOffloadPool:
 class HybridPrefixTransferManager:
     """管理 prefix capture/restore 及其资源回收；直接实现 ``Scheduler`` 的 ``HybridPrefixHooks``。"""
 
-    def __init__(
-        self,
-        offload: HybridPrefixOffloadPool,
-        states: HybridStatePool,
-    ) -> None:
+    def __init__(self, offload: HybridPrefixOffloadPool) -> None:
         self.offload = offload
-        self.states = states
         self._prefix_captures: dict[int, HybridPrefixTransfer] = {}
         # 同一 host checkpoint 可被多个请求同时 restore。
         self._prefix_restores: dict[tuple[int, int], HybridPrefixTransfer] = {}
-
-    def prefix_capture_available(self) -> bool:
-        """是否有 staging 可发起 capture。"""
-        return self.offload.free_staging() > 0
 
     def start_prefix_capture(self, seq_id: int, host_slot: int) -> bool:
         """发起 GDN capture；无 staging 时返回 False。"""
@@ -385,7 +376,7 @@ class HybridPrefixTransferManager:
 
     def prefix_restore_available(self) -> bool:
         """是否有 staging 和 active slot 可发起 restore。"""
-        return self.offload.free_staging() > 0 and self.states.can_bind
+        return self.offload.free_staging() > 0 and self.offload.state_pool.can_bind
 
     def start_prefix_restore(self, seq_id: int, host_slot: int, backfill_slot: int = -1) -> bool:
         """预留 active slot 并发起 restore；``backfill_slot`` 为 -1 时不回填 GPU 检查点。"""
@@ -395,11 +386,11 @@ class HybridPrefixTransferManager:
             # 禁止覆盖在途租约，否则 staging 泄漏；scheduler 应等旧租约完成再准入。
             raise RuntimeError(f"seq {seq_id} 对 host 槽位 {host_slot} 已有一趟未归还的 restore")
 
-        destination_slot = self.states.reserve_slot(seq_id)
+        destination_slot = self.offload.state_pool.reserve_slot(seq_id)
         try:
             transfer = self.offload.start_restore(host_slot, seq_id, backfill_slot)
         except HybridPrefixStagingBusy:
-            self.states.release_slot(seq_id, destination_slot)
+            self.offload.state_pool.release_slot(seq_id, destination_slot)
             return False
 
         self._prefix_restores[seq_id, host_slot] = transfer
@@ -420,7 +411,7 @@ class HybridPrefixTransferManager:
             # 必须先停止 DMA，再允许目标 slot 被复用。
             self.offload.drain_transfer(transfer)
 
-        self.states.release_slot_if_owned(
+        self.offload.state_pool.release_slot_if_owned(
             seq_id,
             transfer.state_slot if transfer else -1,
         )

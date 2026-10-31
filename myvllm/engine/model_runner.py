@@ -5,14 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from myvllm.config import Config
-from myvllm.engine.cudagraph import CUDAGraphManager
-from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
-from myvllm.engine.sequence import Sequence
-from myvllm.engine.speculative import greedy_verify_tokens
-from myvllm.layers.draft_head import DraftLMHead
-from myvllm.layers.sampler import Sampler
-from myvllm.quant.mtp_draft_vocab import load_draft_vocab
-from myvllm.utils.context import (
+from myvllm.context import (
     Context,
     GDNExportMetadata,
     GDNVerifyMetadata,
@@ -22,6 +15,12 @@ from myvllm.utils.context import (
     set_context,
     use_context,
 )
+from myvllm.engine.cudagraph import CUDAGraphManager
+from myvllm.engine.metadata_buffers import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
+from myvllm.engine.sequence import Sequence
+from myvllm.engine.speculative import greedy_verify_tokens
+from myvllm.layers.draft_head import DraftLMHead
+from myvllm.layers.sampler import Sampler
 
 if TYPE_CHECKING:
     from myvllm.engine.cudagraph import MTPDraftGraphs, SpecVerifyGraphs
@@ -59,6 +58,8 @@ class ModelRunner:
             weight = model.lm_head.weight
             ids = None
             if config.mtp_draft_vocab is not None:
+                from myvllm.models.mtp_vocab import load_draft_vocab
+
                 ids = torch.tensor(
                     load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size),
                     dtype=torch.int64,
@@ -83,10 +84,10 @@ class ModelRunner:
 
         attention = next((module for module in model.modules() if isinstance(module, Attention)), None)
         if attention is not None:
-            from myvllm.engine.kv.flashinfer import FlashInferRuntime
-            from myvllm.engine.kv.quant import get_kv_quant_mode, payload_dtype
+            from myvllm.engine.kv.layout import kv_payload_dtype
+            from operators.kv.flashinfer import FlashInferRuntime
 
-            kv_dtype = payload_dtype(get_kv_quant_mode(config.kvcache_dtype), config.hf_config.dtype)
+            kv_dtype = kv_payload_dtype(config.kvcache_dtype, config.hf_config.dtype)
             self.attention_runtime = FlashInferRuntime(
                 attention.num_heads, attention.num_kv_heads, attention.head_dim, config.hf_config.dtype,
                 kv_dtype, self.block_size, config.max_model_len,
@@ -167,7 +168,7 @@ class ModelRunner:
                 raise RuntimeError(f"W8A8 启动检查 logits 形状应为 {expected}，实际 {tuple(logits.shape)}")
             if not torch.isfinite(logits).all().item():
                 raise RuntimeError("W8A8 启动检查发现非有限 logits")
-            temperatures, _ = self.prepare_sample(seqs)
+            temperatures, _ = self.sampling_metadata.write(seqs)
             self.sampler(logits, temperatures)
         finally:
             reset_context()
@@ -230,7 +231,7 @@ class ModelRunner:
         if self.hybrid_state_checkpoints is None:
             raise RuntimeError("本步有 GDN 导出点，但本 worker 没有检查点池")
         from myvllm.engine.hybrid.prefix import GDN_CHUNK_SIZE
-        from operators.gdn.flashinfer_chunk import build_export_slot, build_flashinfer_export_plan
+        from operators.gdn.prefill import build_export_slot, build_flashinfer_export_plan
 
         kernel = self.config.hf_config.linear_conv_kernel_dim
         pairs, slots, conv_rows = [], [], []
@@ -421,10 +422,6 @@ class ModelRunner:
         )
         return view.input_ids, view.positions
 
-    def prepare_sample(self, seqs: list[Sequence]):
-        """本批 sampling 参数的 device 视图；缓冲每步整段复用，见 `SamplingMetadataBuffers`。"""
-        return self.sampling_metadata.write(seqs)
-
     @staticmethod
     def apply_presence_penalty(logits: torch.Tensor, seqs: list[Sequence]) -> torch.Tensor:
         """对每条序列已生成过的 token 各减一次 presence penalty；prompt 中的 token 不计入。"""
@@ -498,7 +495,7 @@ class ModelRunner:
             # 与 Sampler 中 temperature==0 分支取值相同，省掉整词表 softmax 与随机采样。
             sampled = logits.argmax(dim=-1).tolist()
         else:
-            temperatures, filters = self.prepare_sample(sampled_seqs)
+            temperatures, filters = self.sampling_metadata.write(sampled_seqs)
             sampled = (
                 self.sampler(logits, temperatures).tolist()
                 if filters is None
