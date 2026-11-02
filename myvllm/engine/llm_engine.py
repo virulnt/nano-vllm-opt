@@ -98,8 +98,8 @@ class LLM:
         bm = self.scheduler.block_manager
         seq = Sequence(list(token_ids))
         seq.num_scheduled_tokens = seq.num_tokens
-        if len(bm.free_block_ids) < seq.num_blocks:
-            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
+        if len(bm.free_blocks) < seq.num_blocks:
+            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_blocks)}")
         bm.allocate(seq, 0)
         try:
             return self.model_runner.prefill_logits(seq)
@@ -124,8 +124,8 @@ class LLM:
         """
         bm = self.scheduler.block_manager
         seq = Sequence(list(token_ids))
-        if len(bm.free_block_ids) < seq.num_blocks:
-            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_block_ids)}")
+        if len(bm.free_blocks) < seq.num_blocks:
+            raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_blocks)}")
         bm.allocate(seq, 0)
         try:
             return self.model_runner.prefill_logits_chunked(seq, chunk_size)

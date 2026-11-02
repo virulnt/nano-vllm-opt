@@ -19,7 +19,7 @@ from myvllm.engine.hybrid.state import (
 )
 from myvllm.engine.hybrid.swap import (
     HybridSwapManager,
-    SwapHostGeometry,
+    SwapPageGeometry,
     chunk_blocks_for_budget,
     planned_swap_geometry,
 )
@@ -257,7 +257,7 @@ def _allocate_kv_and_swap(
             config.hybrid_swap_chunk_bytes,
             config.gdn_state_dtype,
         )
-        allocated = SwapHostGeometry(
+        allocated = SwapPageGeometry(
             swap.host_page_bytes, swap.gdn_checkpoint_bytes, swap.max_blocks_per_checkpoint, swap.chunk_blocks
         )
         if allocated != planned:

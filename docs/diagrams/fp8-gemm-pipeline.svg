@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1196" height="694" viewBox="0 0 1196 694">
+<title>fp8-gemm-pipeline</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">FP8 GEMM  /  Qwen3.5-9B · RTX 5090</text>
+<text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">FP8 GEMM：从 MLP 输出投影到 tile 流水</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">SiLU 门控直接产出量化激活；投影内部按形状选择 tile，用多级流水重叠搬运与计算。</text>
+<polyline points="48.00,143.00 1146.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<polyline points="387.00,161.00 387.00,617.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<text x="68.00" y="191.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">网络层  /  Decoder</text>
+<text x="68.00" y="221.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#26364a" text-anchor="start">MLP 分支</text>
+<rect x="80.00" y="254.00" width="252.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="206.00" y="285.29" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">RMSNorm</text>
+<rect x="80.00" y="329.00" width="252.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="206.00" y="360.29" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">gate_up_proj</text>
+<rect x="80.00" y="404.00" width="252.00" height="50.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="206.00" y="435.29" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">SiLU(gate) · up + 量化</text>
+<rect x="80.00" y="504.00" width="252.00" height="50.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="206.00" y="535.29" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">down_proj</text>
+<polyline points="206.00,304.00 206.00,325.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="202.00,316.00 206.00,325.00 210.00,316.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="206.00,379.00 206.00,400.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="202.00,391.00 206.00,400.00 210.00,391.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="206.00,454.00 206.00,501.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="202.00,492.00 206.00,501.00 210.00,492.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="218.00" y="476.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#b77836" text-anchor="start">Aq, sA</text>
+<polyline points="206.00,554.00 206.00,581.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="202.00,572.00 206.00,581.00 210.00,572.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="206.00" y="610.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#69798b" text-anchor="middle">hidden [M, 4096]</text>
+<polyline points="333.00,529.00 378.00,529.00 378.00,301.00 418.00,301.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polyline points="409.00,305.00 418.00,301.00 409.00,297.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="420.00" y="191.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">算子  /  CuTe · SM120</text>
+<text x="420.00" y="221.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#26364a" text-anchor="start">down_proj 的一个输出 tile</text>
+<rect x="422.00" y="257.00" width="202.00" height="83.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="523.00" y="293.06" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">Aq [M, 12288]</text>
+<text x="523.00" y="316.52" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">Wq [4096, 12288]</text>
+<polyline points="624.00,298.00 648.00,298.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="639.00,302.00 648.00,298.00 639.00,294.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="652.00" y="257.00" width="210.00" height="83.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="757.00" y="293.06" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">FP8 Tensor Core</text>
+<text x="757.00" y="316.52" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">FP32 累加</text>
+<polyline points="863.00,298.00 885.00,298.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
+<polyline points="876.00,302.00 885.00,298.00 876.00,294.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="889.00" y="257.00" width="235.00" height="83.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="1006.50" y="293.06" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">× sA[row] × sW[col]</text>
+<text x="1006.50" y="316.52" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">BF16 输出</text>
+<text x="422.00" y="385.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">沿 K 推进：producer 搬下一块，MMA 消费上一块</text>
+<text x="645.00" y="425.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">t0</text>
+<text x="766.00" y="425.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">t1</text>
+<text x="887.00" y="425.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">t2</text>
+<text x="1008.00" y="425.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">t3</text>
+<text x="424.00" y="474.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="start">TMA producer</text>
+<text x="424.00" y="532.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="start">MMA warps</text>
+<rect x="594.00" y="441.00" width="106.00" height="46.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="647.00" y="469.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">载入 K0</text>
+<rect x="715.00" y="500.00" width="106.00" height="46.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="768.00" y="528.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">计算 K0</text>
+<rect x="715.00" y="441.00" width="106.00" height="46.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="768.00" y="469.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">载入 K1</text>
+<rect x="836.00" y="500.00" width="106.00" height="46.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="889.00" y="528.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">计算 K1</text>
+<rect x="836.00" y="441.00" width="106.00" height="46.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
+<text x="889.00" y="469.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#b77836" text-anchor="middle">载入 K2</text>
+<rect x="957.00" y="500.00" width="106.00" height="46.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
+<text x="1010.00" y="528.92" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">计算 K2</text>
+<text x="422.00" y="584.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">consumer_release 后 stage 才能复用；stmatrix 整理输出，TMA store 写回。</text>
+<text x="422.00" y="615.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">小 M 可选 split-K：多 CTA 写 FP32 部分和，最后归约；capture 前 warmup。</text>
+<polyline points="48.00,642.00 1146.00,642.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
+<rect x="48.00" y="665.00" width="12.00" height="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
+<text x="68.00" y="675.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 层间数据流</text>
+<rect x="253.00" y="665.00" width="12.00" height="12.00" fill="#8062aa" stroke="#8062aa" stroke-width="1"/>
+<text x="273.00" y="675.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">计算 / GDN 状态</text>
+<rect x="458.00" y="665.00" width="12.00" height="12.00" fill="#b77836" stroke="#b77836" stroke-width="1"/>
+<text x="478.00" y="675.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">传输 / 量化</text>
+</svg>

@@ -4,7 +4,7 @@ from typing import Protocol
 import numpy as np
 import xxhash
 
-from myvllm.engine.kv.prefix_cache import FreeBlockQueue, make_free_block_queue
+from myvllm.engine.kv.free_block_queue import FreeBlockQueue, make_free_block_queue
 from myvllm.engine.sequence import Sequence
 
 
@@ -70,7 +70,7 @@ class BlockManager:
         self.constraint = constraint
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = {}
-        self.free_block_ids: FreeBlockQueue = make_free_block_queue(policy, self.blocks)
+        self.free_blocks: FreeBlockQueue = make_free_block_queue(policy, self.blocks)
         self.used_block_ids: set[int] = set()
         self.stats = BlockManagerStats()
 
@@ -100,7 +100,7 @@ class BlockManager:
         return self.compute_hash(seq.block(index), prefix)
 
     def _allocate_block(self, seq: Sequence, content_hash: int = -1) -> int:
-        block_id = self.free_block_ids.pop_victim(content_hash)
+        block_id = self.free_blocks.pop_victim(content_hash)
         block = self.blocks[block_id]
         assert block.ref_count == 0
 
@@ -120,7 +120,7 @@ class BlockManager:
     def _deallocate_block(self, block_id: int):
         assert self.blocks[block_id].ref_count == 0
         self.used_block_ids.remove(block_id)
-        self.free_block_ids.append(block_id)
+        self.free_blocks.append(block_id)
 
     def reset_prefix_cache(self) -> None:
         """清空 Prefix Cache 与 replacement policy 状态。"""
@@ -138,7 +138,7 @@ class BlockManager:
             block.last_accessed = 0.0
 
         # policy 可能持有独立索引，必须整体 reset。
-        self.free_block_ids.reset(block.block_id for block in self.blocks)
+        self.free_blocks.reset(block.block_id for block in self.blocks)
 
     def allocation_plan(self, seq: Sequence) -> tuple[int, int]:
         """返回 ``(可复用前缀块数, 需从空闲池取的块数)``，不判断容量。
@@ -183,10 +183,10 @@ class BlockManager:
             block.last_accessed = max(block.last_accessed, seq.cache_access_time)
             if block_id in self.used_block_ids:
                 block.ref_count += 1
-                self.free_block_ids.touch(block_id)
+                self.free_blocks.touch(block_id)
             else:
                 block.ref_count = 1
-                self.free_block_ids.remove(block_id)
+                self.free_blocks.remove(block_id)
                 self.used_block_ids.add(block_id)
 
             self.stats.prefix_cached_blocks_reused += 1
@@ -255,7 +255,7 @@ class BlockManager:
             block = self.blocks[block_id]
             if freed:
                 # 回滚只恢复所有权，不是内容访问。
-                self.free_block_ids.claim(block_id)
+                self.free_blocks.claim(block_id)
                 block.ref_count = 1
                 self.used_block_ids.add(block_id)
             else:
@@ -315,7 +315,7 @@ class BlockManager:
             raise RuntimeError("restore 前 sequence block table 必须为空")
         if len(plan) != seq.swap_num_blocks:
             raise ValueError(f"restore plan 长度应为 checkpoint 的 {seq.swap_num_blocks}，实际 {len(plan)}")
-        if len(self.free_block_ids) < self.swap_restore_free_demand(plan):
+        if len(self.free_blocks) < self.swap_restore_free_demand(plan):
             raise RuntimeError("KV blocks 不足，不能开始 hybrid restore")
 
         h2d = [block_id == -1 for block_id in plan]
@@ -329,10 +329,10 @@ class BlockManager:
             block.last_accessed = max(block.last_accessed, seq.cache_access_time)
             if block_id in self.used_block_ids:
                 block.ref_count += 1
-                self.free_block_ids.touch(block_id)
+                self.free_blocks.touch(block_id)
             else:
                 block.ref_count = 1
-                self.free_block_ids.remove(block_id)
+                self.free_blocks.remove(block_id)
                 self.used_block_ids.add(block_id)
 
         chain = self._swap_chain_hashes(seq)
@@ -376,7 +376,7 @@ class BlockManager:
         block.update(content_hash, token_ids)
         block.num_hashed_tokens = (index + 1) * self.block_size
         self.hash_to_block_id[content_hash] = block.block_id
-        self.free_block_ids.on_register(block.block_id, content_hash)
+        self.free_blocks.on_register(block.block_id, content_hash)
 
     def _blocks_for(self, num_tokens: int) -> int:
         return (num_tokens + self.block_size - 1) // self.block_size
@@ -397,7 +397,7 @@ class BlockManager:
         return self._blocks_for(seq.num_tokens + extra_tokens) - self._blocks_for(seq.num_tokens)
 
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= self.append_demand(seq)
+        return len(self.free_blocks) >= self.append_demand(seq)
 
     def swap_release_estimate(self, seq: Sequence) -> int:
         """估计在途 swap-out 完成后 ``release_for_swap`` 会真正归还的块数。
@@ -441,7 +441,7 @@ class BlockManager:
         if canonical_id in self.used_block_ids:
             canonical.ref_count += 1
         else:
-            self.free_block_ids.claim(canonical_id)
+            self.free_blocks.claim(canonical_id)
             canonical.ref_count = 1
             self.used_block_ids.add(canonical_id)
 

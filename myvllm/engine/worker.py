@@ -8,7 +8,6 @@ from pathlib import Path
 import torch
 
 from myvllm.engine.hybrid.prefix_offload import HybridPrefixTransferManager
-from myvllm.engine.kv.backend import KVAttention
 from myvllm.engine.memory import allocate_runtime_resources
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.engine.model_setup import (
@@ -19,7 +18,6 @@ from myvllm.engine.model_setup import (
     install_quantization,
 )
 from myvllm.engine.sequence import Sequence
-from myvllm.layers.attention import Attention
 from quant.manifest import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
 
 
@@ -46,12 +44,6 @@ class GPUWorker:
             self.model = build_and_load_model(config)
             # MTP 共用目标 embedding；独立的 draft 输出头由 runner 准备。MTP 的一层 KV 随主模型一起绑定。
             self.mtp = build_and_load_mtp(config)
-            kv_attention = KVAttention(config.kvcache_dtype)
-            for model in (self.model, self.mtp):
-                if model is not None:
-                    for module in model.modules():
-                        if isinstance(module, Attention):
-                            module.kv_attention = kv_attention
             self.runner = ModelRunner(config, self.model, self.mtp)
             self.gdn_decode_frontend_layers = bind_model_backends(self.model, config)
             bind_qwen35_cute_producers(self.model, self.mtp, config)

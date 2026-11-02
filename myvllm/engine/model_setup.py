@@ -215,7 +215,7 @@ def bind_qwen35_cute_producers(model, mtp, config) -> None:
                 if isinstance(module, Qwen3_5Attention):
                     if module.q_norm.eps != module.k_norm.eps:
                         raise ValueError("CuTe Q/K norm 要求 q_norm 与 k_norm 的 eps 相同")
-                    module.torch_qk_replacement = qk_rmsnorm_rope
+                    module.qk_norm_rope_impl = qk_rmsnorm_rope
     if config.qwen35_final_rmsnorm_backend == "cute":
         model.model.norm.final_backend = "cute"
         if mtp is not None:

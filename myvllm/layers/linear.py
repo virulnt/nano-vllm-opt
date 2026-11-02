@@ -192,7 +192,7 @@ class Linear(nn.Module):
         return F.linear(x, self.weight, self.bias)
 
 
-class MergedColumnParallelLinear(Linear):
+class MergedLinear(Linear):
     """将多个 column projection 打包为连续权重。"""
 
     def __init__(

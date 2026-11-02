@@ -51,9 +51,9 @@ _EXTENSION = LazyCudaExtension(
     name=_EXTENSION_NAME,
     owner="operators.gdn.cuda",
     sources=[
-        _NATIVE_DIR / "gated_rmsnorm_quant.cu",
-        _NATIVE_DIR / "causal_conv.cu",
-        _NATIVE_DIR / "gdn_decode_core.cu",
+        _NATIVE_DIR / "gated_rmsnorm_fp8.cu",
+        _NATIVE_DIR / "causal_conv1d.cu",
+        _NATIVE_DIR / "decode.cu",
         _NATIVE_DIR / "flashinfer_state_io.cu",
     ],
     extra_cuda_cflags=[

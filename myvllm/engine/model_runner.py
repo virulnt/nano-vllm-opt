@@ -18,7 +18,6 @@ from myvllm.context import (
 from myvllm.engine.cudagraph import CUDAGraphManager
 from myvllm.engine.metadata_buffers import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
 from myvllm.engine.sequence import Sequence
-from myvllm.engine.speculative import greedy_verify_tokens
 from myvllm.layers.draft_head import DraftLMHead
 from myvllm.layers.sampler import Sampler
 
@@ -31,6 +30,22 @@ class GDNFlashInferExportMetadata(GDNExportMetadata):
     """沿用公共导出元数据，仅附加所有 GDN 层共享的 FlashInfer 紧凑行映射。"""
 
     flashinfer_plan: dict
+
+
+def _greedy_verify_tokens(draft_tokens: list[int], target_tokens: list[int]) -> list[int]:
+    """按已物化的逐位置 argmax token 验证确定性 draft。
+
+    ``target_tokens`` 必须同时覆盖每个 draft 位置及全部接受后的 bonus 位置；调用方可以把
+    整个 batch 的 argmax 一次性搬回 host 后逐行切片，避免每个位置的 ``int(tensor.argmax())`` 同步。
+    """
+    if len(target_tokens) != len(draft_tokens) + 1:
+        raise ValueError(
+            f"贪心验证需要 {len(draft_tokens) + 1} 个 target token，实际 {len(target_tokens)}"
+        )
+    for index, token in enumerate(draft_tokens):
+        if token != target_tokens[index]:
+            return [*draft_tokens[:index], target_tokens[index]]
+    return [*draft_tokens, target_tokens[-1]]
 
 
 def _to_device(values, dtype: torch.dtype) -> torch.Tensor:
@@ -651,7 +666,7 @@ class ModelRunner:
             # chunked prefill 中间块不能产出 token，否则会把预测值插进 prompt 中间。
             accepted_lists = [
                 [] if self._prefill_incomplete(seq)
-                else greedy_verify_tokens(seq.draft_tokens, greedy_tokens[starts[index] : starts[index + 1]])
+                else _greedy_verify_tokens(seq.draft_tokens, greedy_tokens[starts[index] : starts[index + 1]])
                 for index, seq in enumerate(seqs)
             ]
 

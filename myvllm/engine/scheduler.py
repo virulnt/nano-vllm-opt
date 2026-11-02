@@ -331,7 +331,7 @@ class Scheduler:
                 reserve = self._headroom([seq])
                 # 只算一次前缀哈希：余量判断与「是否只因余量而推迟」的统计共用这一份结果。
                 num_cached_blocks, num_new_blocks = self.block_manager.allocation_plan(seq)
-                free_blocks = len(self.block_manager.free_block_ids)
+                free_blocks = len(self.block_manager.free_blocks)
                 if free_blocks < num_new_blocks + reserve:
                     if free_blocks >= num_new_blocks:
                         self.stats.headroom_deferrals += 1
@@ -756,7 +756,7 @@ class Scheduler:
         白换出一条请求。
         """
         bm = self.block_manager
-        supply_now = len(bm.free_block_ids) + self._swap_out_release_estimate()
+        supply_now = len(bm.free_blocks) + self._swap_out_release_estimate()
         demand_now = demand_through_next = released = 0
         for seq in self.running:
             this_step = bm.demand_after(seq, 0)
@@ -994,7 +994,7 @@ class Scheduler:
         running_headroom = sum(max(0, running.num_blocks - len(running.block_table)) for running in self.running)
         restored_headroom = max(0, seq.num_blocks - seq.swap_num_blocks)
         required_free = self.block_manager.swap_restore_free_demand(plan) + restored_headroom
-        free = len(self.block_manager.free_block_ids)
+        free = len(self.block_manager.free_blocks)
         # 换回视野可短于准入的一整块，但 demand_after(..., 0) 仍覆盖当前欠尾页。
         headroom = (
             self._headroom([seq], growth_tokens=self.hybrid_swap_restore_headroom_tokens)

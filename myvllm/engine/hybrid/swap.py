@@ -40,7 +40,7 @@ def _true_runs(mask: list[bool]) -> list[tuple[int, int]]:
 
 
 @dataclass(frozen=True)
-class HybridSwapHostGeometry:
+class SwapArenaLayout:
     """Hybrid swap Host 页池几何。"""
 
     budget_bytes: int
@@ -65,7 +65,7 @@ def host_pool_geometry(
     max_blocks_per_checkpoint: int,
     chunk_blocks: int,
     host_bytes: int,
-) -> HybridSwapHostGeometry:
+) -> SwapArenaLayout:
     """计算统一 Host 页池几何，不执行实际分配。"""
     if max_checkpoints < 1 or max_blocks_per_checkpoint < 1:
         raise ValueError("hybrid swap checkpoint 容量和 block 容量必须 >= 1")
@@ -103,7 +103,7 @@ def host_pool_geometry(
 
     page_count = (host_bytes - index_bytes) // page_bytes
     arena_bytes = page_count * page_bytes
-    return HybridSwapHostGeometry(
+    return SwapArenaLayout(
         budget_bytes=host_bytes,
         page_bytes=page_bytes,
         payload_page_bytes=payload_page_bytes,
@@ -143,7 +143,7 @@ def auto_max_checkpoints(host_bytes: int, page_bytes: int, gdn_bytes: int, max_b
 
 
 @dataclass(frozen=True)
-class SwapHostGeometry:
+class SwapPageGeometry:
     """只由配置决定的 swap host 页几何；auto 份数据此推导，分配后逐项核对。"""
 
     page_bytes: int
@@ -154,7 +154,7 @@ class SwapHostGeometry:
 
 def planned_swap_geometry(
     hf_config, block_size: int, kvcache_dtype: str, max_model_len: int, chunk_bytes: int, state_dtype: str = "fp32"
-) -> SwapHostGeometry:
+) -> SwapPageGeometry:
     """preflight 推导 ``hybrid_swap_max_checkpoints`` 所用的几何。
 
     Raises:
@@ -168,7 +168,7 @@ def planned_swap_geometry(
             f"hybrid_swap_chunk_bytes={chunk_bytes} 装不下一个 KV block"
             f"（{transfer_bytes} 字节）；请调高预算或降低 kvcache_block_size"
         )
-    return SwapHostGeometry(
+    return SwapPageGeometry(
         chunk_blocks * transfer_bytes, hybrid_state_bytes(hf_config, 1, state_dtype), max_blocks, chunk_blocks
     )
 

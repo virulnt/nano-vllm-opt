@@ -1,0 +1,119 @@
+{
+  "engine": {
+    "gpu_memory_utilization": 0.9,
+    "gdn_state_dtype": "bf16",
+    "speculative_method": "mtp",
+    "num_speculative_tokens": 4,
+    "mtp_draft_cuda_graph": true,
+    "mtp_draft_head_quantization": "fp8",
+    "mtp_draft_head_backend": "cute_fused",
+    "gdn_decode_core_backend": "cuda",
+    "gdn_verify_core_backend": "cute",
+    "kvcache_dtype": "fp8",
+    "kvcache_block_size": 16,
+    "quantization": "w8a8_fp8",
+    "w8a8_producer_fusion": true,
+    "enforce_eager": false,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 32
+  },
+  "prefix_cache": {
+    "seed": 20261003,
+    "trace_url": "https://github.com/kvcache-ai/Mooncake/blob/16b7ba3c7364eb8d36d04378bc7d28013bea1a1e/FAST25-release/traces/toolagent_trace.jsonl",
+    "trace_sha256": "48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71",
+    "window_s": 120,
+    "warmup_s": 24,
+    "stretch": 5,
+    "input_cap": 131072,
+    "engine": {
+      "max_model_len": 133120,
+      "enable_prefix_cache": true,
+      "hybrid_state_cache_slots": 8,
+      "hybrid_state_cache_interval": 512,
+      "hybrid_state_host_staging_slots": 2,
+      "hybrid_swap_host_bytes": 8589934592
+    },
+    "arms": {
+      "gpu_only": {
+        "hybrid_state_host_bytes": 0
+      },
+      "host_async": {
+        "hybrid_state_host_bytes": 34359738368,
+        "hybrid_state_host_sync_restore": false
+      }
+    }
+  },
+  "preemption": {
+    "seed": 20261020,
+    "group_interarrival_s": 16.137233859079306,
+    "per_group": 16,
+    "engine": {
+      "max_model_len": 8704,
+      "enable_prefix_cache": false,
+      "num_kvcache_blocks": 12288
+    },
+    "arms": {
+      "recompute": {
+        "preemption_recovery": "recompute",
+        "preemption_watermark": false
+      },
+      "recompute_watermark": {
+        "preemption_recovery": "recompute",
+        "preemption_watermark": true
+      },
+      "hybrid_swap": {
+        "preemption_recovery": "hybrid_swap",
+        "preemption_watermark": false,
+        "hybrid_swap_host_bytes": 25769803776
+      },
+      "hybrid_swap_watermark": {
+        "preemption_recovery": "hybrid_swap",
+        "preemption_watermark": true,
+        "hybrid_swap_host_bytes": 25769803776
+      }
+    },
+    "dataset": {
+      "parquet_sha256": "534375d6bb8630d22ab46a56e11f2ffec1d288d8f7d04099bc82d68948705941",
+      "repo": "BytedTsinghua-SIA/DAPO-Math-17k",
+      "revision": "65877096c24ffa7abc4e4fa5edb95cf3413a5674",
+      "unique_prompts": 17398
+    },
+    "selected_indices": [
+      "9b798a4f-0000-479b-88ce-953b3829258f",
+      "3a332a9a-ea1c-475e-b3b1-0d577185006d",
+      "65fc311d-b484-4ae8-bbb2-df0a3044bd0a",
+      "e2e4e480-2328-474a-b05b-b5c9f4950a87",
+      "8d9eccc7-928b-49e1-a4eb-b4e928d6d64c",
+      "8143edf4-51f0-4b5a-ac4a-64b89b6b4f26",
+      "0d9c5bd2-662d-4185-bdbe-7a2411661fa3",
+      "a8771b4d-7cf6-4df6-924d-db56c9bbc832",
+      "42bdfe22-cd1a-4bc6-a36b-f5734ac42820",
+      "0332021f-0487-4b0a-8022-08a8071c902a",
+      "8e529d6f-18bb-4d01-b57f-726a6251c46b",
+      "d445b0ff-225c-431b-a4a3-2a82aea89d8f",
+      "836ba360-d589-4635-9bee-6b2c3addeb99",
+      "98731ec1-574e-4ec2-b6df-2039375d0baa",
+      "254330df-8bc0-4b7a-b9d2-4013f69ac50a",
+      "2611ed71-2fc3-49f8-8c19-1471b4b37f17"
+    ],
+    "token_fingerprint": "9257036c86ea0ffe453a4c82517f232cf8ec98db25682244f47cf250c5b45bd3",
+    "lengths": [
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8173, 8192, 8192, 8192, 8055, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 7812, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 7669, 5942, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 3937, 8192, 7892, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 5349, 5540, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 6802, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 7954, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 7949, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192,
+      8192, 8192, 8192, 8192, 5501, 8192, 5967, 8192, 8192, 8192, 6485, 8192, 8192, 8192, 8192, 8192
+    ]
+  }
+}

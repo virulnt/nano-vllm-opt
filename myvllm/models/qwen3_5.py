@@ -10,10 +10,10 @@ from transformers import Qwen3_5TextConfig
 
 from myvllm.layers.activation import SiluAndMul
 from myvllm.layers.attention import Attention
-from myvllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
+from myvllm.layers.embed_head import LMHead, TokenEmbedding
 from myvllm.layers.linear import (
     Linear,
-    MergedColumnParallelLinear,
+    MergedLinear,
     fp8_enabled,
     is_module_quantized,
 )
@@ -121,7 +121,7 @@ class Qwen3_5Attention(nn.Module):
         self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
         # 只有 Target 会绑定普通 decode 后端；MTP 递推仍复用 prefill/verify 的 Q/K 实现。
         self.decode_qkv_preprocess_backend: str | None = None
-        self.torch_qk_replacement = None
+        self.qk_norm_rope_impl = None
         self.input_quant_fused = all(proj.producer_fused for proj in (self.q_proj, self.k_proj, self.v_proj))
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -152,7 +152,7 @@ class Qwen3_5Attention(nn.Module):
         query, gate = q_and_gate.view(-1, self.num_heads, self.head_dim * 2).chunk(2, dim=-1)
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
-        qk_preprocess = self.torch_qk_replacement
+        qk_preprocess = self.qk_norm_rope_impl
         if self.decode_qkv_preprocess_backend is not None and not get_context().is_prefill:
             if self.decode_qkv_preprocess_backend == "cuda":
                 from operators.quant.cuda import qk_rmsnorm_rope
@@ -234,14 +234,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         quantize_out = _gdn_projection_quantized(layer_idx, "out_proj")
 
         # Packed layout: [q | k | v | z] / [b | a].
-        self.in_proj_qkvz = MergedColumnParallelLinear(
+        self.in_proj_qkvz = MergedLinear(
             config.hidden_size,
             [self.conv_dim, self.value_dim],
             bias=False,
             quantize=quantize_qkvz,
             merge_mode=merge_mode_qkvz,
         )
-        self.in_proj_ba = MergedColumnParallelLinear(
+        self.in_proj_ba = MergedLinear(
             config.hidden_size,
             [self.num_value_heads, self.num_value_heads],
             bias=False,
@@ -757,7 +757,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 class Qwen3_5MLP(nn.Module):
     def __init__(self, config: Qwen3_5TextConfig) -> None:
         super().__init__()
-        self.gate_up_proj = MergedColumnParallelLinear(
+        self.gate_up_proj = MergedLinear(
             config.hidden_size,
             [config.intermediate_size, config.intermediate_size],
             bias=False,
@@ -850,7 +850,7 @@ class Qwen3_5DecoderLayer(nn.Module):
 class Qwen3_5Model(nn.Module):
     def __init__(self, config: Qwen3_5TextConfig) -> None:
         super().__init__()
-        self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+        self.embed_tokens = TokenEmbedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(Qwen3_5DecoderLayer(config, i) for i in range(config.num_hidden_layers))
         # GDN 层串行消费前向结果，共用 FP32 工作区，避免每层各保留一份。
         workspace = {}
@@ -882,7 +882,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     def __init__(self, config: Qwen3_5TextConfig) -> None:
         super().__init__()
         self.model = Qwen3_5Model(config)
-        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        self.lm_head = LMHead(config.vocab_size, config.hidden_size)
         # 共享 Parameter 而非仅 .data，让 strict loader 按对象去重，只要求一份 embedding。
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight

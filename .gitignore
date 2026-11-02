@@ -215,6 +215,10 @@ AGENTS.md
 
 # 本地 4B/27B 标定与 AutoDL 工具不入公开 9B 复现链；原路径与 data/ 备份均保留。
 /benchmark/autodl/
+# 本地 kernel 调优入口，不属于公开复现协议。
+/benchmark/gdn_verify_bench.py
+/benchmark/mtp_fp8_draft_head_bench.py
+/benchmark/mtp_gemm_sm89_bench.py
 /benchmark/readme-4b.json
 /benchmark/readme-27b.json
 /benchmark/servegen-4b.json

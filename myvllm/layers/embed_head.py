@@ -5,7 +5,7 @@ from torch import nn
 from myvllm.context import get_context
 
 
-class VocabParallelEmbedding(nn.Module):
+class TokenEmbedding(nn.Module):
     """单卡完整词表 embedding。"""
 
     def __init__(
@@ -25,7 +25,7 @@ class VocabParallelEmbedding(nn.Module):
         return F.embedding(x, self.weight)
 
 
-class ParallelLMHead(VocabParallelEmbedding):
+class LMHead(TokenEmbedding):
     """复用完整词表 embedding 权重计算 logits。"""
 
     def __init__(
