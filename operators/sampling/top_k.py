@@ -5,7 +5,7 @@ import cutlass
 import torch
 from cutlass import Float32, Int32, Int64, cute
 
-from operators.common.cute_support import launch
+from operators.common.launch import launch
 
 _TOP_K_TILE = 4096
 _TOP_K_TILES_PER_PASS = 4
@@ -60,7 +60,7 @@ def top_k_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
         count = min(_TOP_K_TILES_PER_PASS, tiles - first_tile)
         width = count * _TOP_K_TILE
         keys = scratch[:rows * width].view(rows, count, _TOP_K_TILE)
-        launch(_launch_encode, (scores, keys), (Float32, Int64), (Int32(1),) * 4,
+        launch(_launch_encode, (scores, keys), (Float32, Int64), (Int32,) * 4,
                rows, vocab, width, first_tile * _TOP_K_TILE)
         # 全局 top-k 必在各块 top-k 的并集；仅保留这些候选，再复用键缓冲。
         candidates.append(keys.topk(k, dim=-1, sorted=False).values.flatten(1))

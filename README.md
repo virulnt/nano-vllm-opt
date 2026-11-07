@@ -101,16 +101,6 @@ uv run --with pyarrow python -m benchmark.preemption --model "$FP8_MODEL" --mtp-
 
 `benchmark.replay` 的 `--dtype` 指主模型权重格式，两组均使用 FP8 KV。每次输出主模型参数字节数、实际 KV 块数和可容纳的 token 数。前缀缓存和抢占回放各需一个新目录，默认运行全部对照。[实验配置](benchmark/qwen35-9b.json)
 
-<details>
-<summary>预编译 CUDA 扩展（可选）</summary>
-
-```bash
-uv run --with ninja python -c 'from operators.kv import load_extension; load_extension(verbose=True)'
-uv run --with ninja python -c 'from operators.quant.cuda import load_extension; load_extension(verbose=True)'
-```
-
-如果 NVCC 12.8 与系统默认 GCC 不兼容，可在命令前设置 `CC=gcc-14 CXX=g++-14`。
-
-</details>
+生产路径使用 CuTe DSL 和 FlashInfer，不再构建仓库自编的 native CUDA 扩展。旧配置请删除 `gdn_decode_core_backend`、`gdn_verify_core_backend`、`gdn_prefill_conv_backend`、`gdn_prefill_gate_backend`、`qwen35_qk_norm_rope_backend` 和 `qwen35_final_rmsnorm_backend`；这些算子固定使用 CuTe。Attention 和 GDN 分块 prefill 仍由 FlashInfer 执行，CUDA Graph 开关不变。
 
 [推理实现](docs/qwen35-inference-design.md) · [RTX 5090 测试记录](docs/rtx5090-benchmark-evidence.md)

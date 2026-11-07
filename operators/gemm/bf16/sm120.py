@@ -7,7 +7,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, cute, pipeline, utils
 from cutlass._mlir.dialects import llvm
 from cutlass.base_dsl import dsl_user_op
 
-from operators.common.cute_support import INVALID_INDEX, argmax_take_other, launch_argmax_tiles, warp_argmax
+from operators.common.argmax import INVALID_INDEX, argmax_take_other, launch_argmax_tiles, warp_argmax
 
 
 @dsl_user_op

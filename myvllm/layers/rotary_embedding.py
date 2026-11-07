@@ -27,7 +27,6 @@ class RotaryEmbedding(nn.Module):
         base: float,
     ) -> None:
         super().__init__()
-        self.head_size = head_size
         if rotary_dim <= 0 or rotary_dim > head_size or rotary_dim % 2:
             raise ValueError(f"rotary_dim 必须是 (0, head_size] 内的偶数，实际 {rotary_dim}/{head_size}")
         self.rotary_dim = rotary_dim

@@ -1,8 +1,4 @@
-"""FlashInfer attention 的 host 规划与持久 CUDA graph 缓冲。
-
-所有 attention 调用（原精度 KV 的 prefill / decode、FP8 KV 的新鲜与分页 prefill、可选的 FP8 decode、
-MTP 验证步）都在 host prepare 阶段 ``plan()`` 一次，本步所有层共享同一份规划；attention 层只 ``run()``。
-"""
+"""Host 在 capture 外生成 FlashInfer attention 计划，本步各层共享计划，只执行 run()。"""
 
 from dataclasses import dataclass
 from itertools import accumulate
@@ -17,7 +13,6 @@ class FlashInferPlan:
 
     wrapper: object
     token_head_scales: bool = False
-    # 规划时写进 FlashInfer 的 softmax 缩放；执行时与 attention 层的 scale 核对，不一致显式报错。
     sm_scale: float | None = None
 
     def run(self, q, k, v, k_scales=None, v_scales=None):
@@ -132,10 +127,7 @@ class FlashInferRuntime:
         self.max_pages = -(-max_model_len // block_size)
         self._wrappers = {}
         self._gather_staging = _GatherIndexStaging()
-        # 第一次使用前必须清零；在 warmup 前分配，显存规划才能观察到这份常驻成本。
-        # 常驻缓冲（float workspace 与各 wrapper 自带的 int workspace）先清空缓存再一起分配，独占新段：
-        # 若落进加载 / warmup 留下的临时大段，该段在 warmup 后无法归还，规划器会把段内空洞计为已用，
-        # 4B / 4070 上实测 KV 块因此少约 17%。
+        # warmup 前清零常驻 workspace，让显存规划计入它；先释放缓存，避免常驻张量占住临时大段。
         torch.cuda.empty_cache()
         with torch.inference_mode(False):
             self.workspace = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
@@ -158,9 +150,7 @@ class FlashInferRuntime:
         """
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("FlashInfer plan() 必须在 CUDA graph capture 外调用")
-        # 首次 prepare 可能发生在 inference_mode 内（graph capture、warmup），之后的普通 step 在其外重规划，
-        # 而 plan() 会原地写 wrapper 的持久索引与内部缓冲：这些 tensor 必须是普通 tensor，否则 PyTorch 拒绝
-        # 在 inference_mode 外原地更新 inference tensor。
+        # wrapper 的持久缓冲还会在 inference_mode 外被 plan() 原地更新，不能创建为 inference tensor。
         with torch.inference_mode(False):
             return self._prepare(query_lengths, key_lengths, block_tables, decode=decode,
                                  graph_batch=graph_batch, plan_key=plan_key)

@@ -11,70 +11,20 @@ split-K 的最后一个 CTA 按 split 序号求和，到达顺序不影响结果
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 from typing import cast
 
 import cuda.bindings.driver as cuda
 import cutlass
-import torch
 from cutlass import cute
 
-from operators.common.cute_support import INVALID_INDEX, launch_argmax_tiles
+from operators.common.argmax import INVALID_INDEX, launch_argmax_tiles
 
-__all__ = ["Fp8GemmKernel", "TileConfig", "fp8_gemm"]
+from .dispatch import fp8_gemm_sm80 as fp8_gemm
+from .tiles import COPY_BYTES as _COPY_BYTES
+from .tiles import MMA_SHAPE as _MMA_SHAPE
+from .tiles import TILE_CONFIGS, TileConfig
 
-_MMA_SHAPE = (16, 8, 32)
-_COPY_BYTES = 16  # cp.async 与输出写回都用 16 B 向量
-
-# (BM, BN, BK, stages, warps_m, warps_n)。分档阈值与校验共用 dispatch.py，计算主体在本文件展开。
-TILE_CONFIGS = {
-    "m16": (16, 64, 128, 5, 1, 2),
-    "m32": (32, 64, 128, 5, 2, 2),
-    "wide": (128, 64, 128, 3, 2, 2),
-    "vllm_n4k": (128, 128, 64, 5, 2, 4),
-    "vllm_big": (128, 128, 64, 5, 2, 4),
-    "vllm_n8k": (256, 128, 64, 3, 4, 2),
-    "vllm_n4k_streamk": (128, 128, 64, 5, 2, 4),
-}
-
-
-@dataclass(frozen=True)
-class TileConfig:
-    """CTA tile 与 warp 排布；全部是编译期常量。"""
-
-    bm: int
-    bn: int
-    bk: int
-    stages: int
-    warps_m: int
-    warps_n: int
-
-    @property
-    def threads(self) -> int:
-        return self.warps_m * self.warps_n * 32
-
-    def smem_bytes(self, out_bytes: int = 2) -> int:
-        # 主循环 smem 与 epilogue 暂存复用同一块，取两者较大值。
-        return max(self.stages * (self.bm + self.bn) * self.bk, self.bm * self.bn * out_bytes)
-
-    def validate(self) -> None:
-        """编译前检查 tile 合法性；不合法是配置表写错，直接报错。"""
-        mma_m, mma_n, mma_k = _MMA_SHAPE
-        # B 的 permutation 把 N 方向扩成 16，ldmatrix 才能用 x4。
-        if self.bm % (self.warps_m * mma_m) or self.bn % (self.warps_n * mma_n * 2):
-            raise ValueError(f"{self}: BM/BN 必须整除 warp 排布 × MMA 形状")
-        if self.bk not in (64, 128) or self.bk % mma_k:
-            raise ValueError(f"{self}: BK 只支持 64 或 128")
-        if self.stages < 3:
-            raise ValueError(f"{self}: 流水级数至少为 3")
-        chunks_k = self.bk // _COPY_BYTES
-        if self.threads % chunks_k or self.bm % (self.threads // chunks_k) or self.bn % (self.threads // chunks_k):
-            raise ValueError(f"{self}: cp.async 线程排布必须整除 (BM, BK) 与 (BN, BK)")
-        chunks_n = self.bn // 8
-        if self.threads % chunks_n or self.bm % (self.threads // chunks_n):
-            raise ValueError(f"{self}: 输出写回线程排布必须整除 (BM, BN)")
-        if self.smem_bytes() > 101376:
-            raise ValueError(f"{self}: smem {self.smem_bytes()} B 超过 sm_89/sm_120 单 CTA 上限 101376 B")
+__all__ = ["TILE_CONFIGS", "Fp8GemmKernel", "TileConfig", "fp8_gemm"]
 
 
 def _ab_smem_layout(cfg: TileConfig, rows: int):
@@ -599,37 +549,3 @@ class Fp8GemmKernel:
                 else:
                     cute.copy(g2s, tBgB[None, i, None, k_load], tBsB[None, i, None, write], pred=tBpB[None, i, None])
 
-
-def fp8_gemm(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_scale: torch.Tensor,
-    b_scale: torch.Tensor,
-    out_dtype: torch.dtype = torch.bfloat16,
-    tile: str | None = None,
-    splits: int | None = None,
-) -> torch.Tensor:
-    """调用 sm80 版本；不修改输入，在当前 CUDA stream 上执行。
-
-    Args:
-        a: [M, K] CUDA E4M3，K 连续且首地址 / 行距 16 B 对齐，K 为正的 16 倍数。
-        b: [N, K] 同设备 E4M3，布局与 a 相同，N 为 8 的倍数。
-        a_scale: [M] 连续 CUDA FP32 逐行 scale。
-        b_scale: [N] 连续 CUDA FP32 逐通道 scale。
-        out_dtype: 输出 dtype，仅 BF16 或 FP16。
-        tile: kernel.TILE_IDS 中的档位；None 按 kernel.select_tile 分档。
-        splits: split-K 段数；None 按 kernel._auto_splits 选择，1 表示不切 K。实际段数会收缩到
-            每段非空。
-
-    Returns:
-        [M, N] 连续 CUDA 输出；M/N 为零时不编译。
-
-    Raises:
-        TypeError: dtype 不符合输入契约。
-        ValueError: shape、stride、对齐、tile 或 splits 不合法。
-        RuntimeError: 缺 CuTe DSL、设备低于 SM89，或在 graph capture 中首次编译 / 首次分配 split-K
-            计数器。使用 CUDA graph 前须在 capture 外预热该档位 / dtype / 整除路径 / 是否切 K。
-    """
-    from .dispatch import fp8_gemm as dispatch_gemm
-
-    return dispatch_gemm(a, b, a_scale, b_scale, out_dtype, tile, version="sm80", splits=splits)

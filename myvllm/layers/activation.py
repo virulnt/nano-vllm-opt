@@ -3,7 +3,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from myvllm.layers.linear import fp8_enabled
-from operators.quant.cuda import silu_and_mul_quantized_fp8
 
 
 class SiluAndMul(nn.Module):
@@ -26,4 +25,7 @@ class SiluAndMul(nn.Module):
     def forward_quantized(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """SiluAndMul 直接产生 A8，避免写回 FP 中间激活。"""
         assert self.quantized, "forward_quantized 要求构造时启用 W8A8 FP8"
+        # 非量化模型和仅在 CPU 上加载模型结构时不导入 CUDA DSL。
+        from operators.quant.swiglu import silu_and_mul_quantized_fp8
+
         return silu_and_mul_quantized_fp8(x)

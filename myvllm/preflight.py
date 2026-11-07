@@ -4,7 +4,7 @@ import importlib.util
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from transformers import AutoConfig
@@ -21,19 +21,11 @@ HYBRID_STATE_HOST_BYTES_AUTO = 2 * 2**30
 HYBRID_SWAP_HOST_BYTES_AUTO = 2 * 2**30
 
 
-def _cute_gdn_core_error(config: "Config") -> str | None:
-    hf = config.hf_config
-    geometry = (hf.linear_num_key_heads, hf.linear_num_value_heads, hf.linear_key_head_dim, hf.linear_value_head_dim)
-    if hf.dtype is not torch.bfloat16 or config.gdn_state_dtype != "bf16" or geometry != (16, 32, 128, 128):
-        return "要求 BF16 模型和活动态，以及 16/32 个 128 维 QK/V heads"
-    return None
-
-
 def _check_qwen35_gdn_backends(config: "Config") -> None:
     """校验 Qwen3.5 GDN 的预填充 / 解码后端；不支持的显式组合直接报错。"""
     capability = torch.cuda.get_device_capability()
     if capability not in {(8, 9), (12, 0)}:
-        raise ValueError(f"Qwen3.5 GDN（FlashInfer 预填充 + CUDA 解码）只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
+        raise ValueError(f"Qwen3.5 GDN（FlashInfer 预填充 + CuTe 解码）只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
     try:
         from flashinfer.gdn_prefill import chunk_gated_delta_rule as flashinfer_chunk
     except ImportError as exc:
@@ -41,22 +33,13 @@ def _check_qwen35_gdn_backends(config: "Config") -> None:
     if not callable(flashinfer_chunk):
         raise TypeError("FlashInfer 缺少可调用的 chunk_gated_delta_rule 接口")
 
-    # 所有路径都使用 CUDA decode frontend；其支持范围已包含 CUDA prefill conv 的约束。
     hf = config.hf_config
     geometry = tuple(getattr(hf, name, None) for name in (
         "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
         "linear_value_head_dim", "linear_conv_kernel_dim",
     ))
-    if geometry not in {(16, 32, 128, 128, 4), (16, 48, 128, 128, 4)}:
-        raise ValueError(f"CUDA GDN decode frontend v1 要求 16/32 或 16/48 heads、128/128/4，当前 {geometry}")
-    if getattr(hf, "dtype", None) is not torch.bfloat16:
-        raise ValueError(f"CUDA GDN decode frontend v1 只支持 BF16，当前 {getattr(hf, 'dtype', None)}")
-
-    if config.gdn_decode_core_backend == "cute":
-        if error := _cute_gdn_core_error(config):
-            raise ValueError(f"CuTe GDN decode core {error}")
-    else:
-        config.gdn_decode_core_backend = "cuda"
+    if geometry != (16, 32, 128, 128, 4) or hf.dtype != torch.bfloat16:
+        raise ValueError(f"CuTe GDN 要求 BF16、16/32 heads、128/128/4，当前 {geometry}, {hf.dtype}")
 
 
 def _resolve_gdn_checkpoints(config: "Config") -> None:
@@ -83,35 +66,15 @@ def _resolve_gdn_checkpoints(config: "Config") -> None:
         raise ValueError("Qwen3.5 text-only 配置不受支持：" + "；".join(unsupported))
 
 
-def _qwen35_cute_producer_error(field: str, hf: Any) -> str | None:
-    if hf.dtype != torch.bfloat16:
-        return f"{field}='cute' 只支持 BF16 Qwen3.5 text-only"
-    if field == "qwen35_qk_norm_rope_backend":
-        width = getattr(hf, "head_dim", None)
-        rope = getattr(hf, "rope_parameters", None) or {}
-        rotary = int(width * rope.get("partial_rotary_factor", 1.0)) if width in (128, 256) else 0
-        if not rotary or not (width // 16 <= rotary <= width) or rotary & (rotary - 1):
-            return "Qwen3.5 CuTe Q/K norm+RoPE 要求 D=128/256 且 rotary_dim 为 lane 对齐的 2 的幂"
-    if field == "qwen35_final_rmsnorm_backend" and not 0 < getattr(hf, "hidden_size", 0) <= 16384:
-        return "Qwen3.5 CuTe Final RMSNorm 要求 hidden_size 在 [1, 16384]"
-    return None
-
-
 def _check_qwen35_cute_producers(config: "Config") -> None:
-    fields = ("qwen35_qk_norm_rope_backend", "qwen35_final_rmsnorm_backend", "gdn_prefill_gate_backend")
-    for field in fields:
-        backend = getattr(config, field)
-        if backend not in ("auto", "torch", "cute"):
-            raise ValueError(f"{field} 必须是 'auto'、'torch' 或 'cute'")
-        if backend == "torch":
-            continue
-        error = _qwen35_cute_producer_error(field, config.hf_config)
-        if backend == "auto":
-            resolved = "torch" if error else "cute"
-            setattr(config, field, resolved)
-            logger.info("%s='auto' 解析为 %r%s", field, resolved, f"（{error}）" if error else "")
-        elif error:
-            raise ValueError(error)
+    hf = config.hf_config
+    width = getattr(hf, "head_dim", None)
+    rope = getattr(hf, "rope_parameters", None) or {}
+    rotary = int(width * rope.get("partial_rotary_factor", 1.0)) if width in (128, 256) else 0
+    if not rotary or not (width // 16 <= rotary <= width) or rotary & (rotary - 1):
+        raise ValueError("CuTe Q/K norm+RoPE 要求 D=128/256 且 rotary_dim 为 lane 对齐的 2 的幂")
+    if not 0 < getattr(hf, "hidden_size", 0) <= 16384:
+        raise ValueError("CuTe Final RMSNorm 要求 hidden_size 在 [1, 16384]")
 
 
 def _check_speculative(config: "Config") -> None:
@@ -164,28 +127,8 @@ def _check_speculative(config: "Config") -> None:
     if config.mtp_draft_vocab is not None:
         from myvllm.models.mtp_vocab import load_draft_vocab
 
-        load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size)
+        config.mtp_draft_vocab_ids = tuple(load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size))
     config.hf_config.mtp_kv_layers = 1
-
-
-def _resolve_gdn_verify_core(config: "Config") -> None:
-    backend = config.gdn_verify_core_backend
-    if backend == "cuda":
-        return
-    if config.speculative_method is None:
-        config.gdn_verify_core_backend = "cuda"
-        return
-
-    reason = _cute_gdn_core_error(config)
-    if backend == "auto":
-        config.gdn_verify_core_backend = "cuda" if reason else "cute"
-        logger.info(
-            "gdn_verify_core_backend='auto' 解析为 %r%s",
-            config.gdn_verify_core_backend,
-            f"（{reason}）" if reason else "",
-        )
-    elif reason:
-        raise ValueError(f"CuTe GDN Verify {reason}")
 
 
 def run_preflight(config: "Config") -> None:
@@ -211,18 +154,6 @@ def run_preflight(config: "Config") -> None:
             canonical,
         )
         config.kvcache_dtype = canonical
-
-    if config.gdn_verify_core_backend == "cute_sm120":
-        config.gdn_verify_core_backend = "cute"
-        logger.info("gdn_verify_core_backend='cute_sm120' 是 'cute' 的兼容别名")
-    if config.gdn_verify_core_backend not in ("auto", "cuda", "cute"):
-        raise ValueError("gdn_verify_core_backend 必须是 'auto'、'cuda' 或 'cute'")
-    if config.gdn_verify_core_backend == "cute" and config.speculative_method != "mtp":
-        raise ValueError("CuTe GDN Verify 要求 speculative_method='mtp'")
-    if config.gdn_decode_core_backend not in ("auto", "cuda", "cute"):
-        raise ValueError("gdn_decode_core_backend 必须是 'auto'、'cuda' 或 'cute'")
-    if config.gdn_prefill_conv_backend not in ("torch", "cuda"):
-        raise ValueError("gdn_prefill_conv_backend 必须是 'torch' 或 'cuda'")
 
     if config.quantization in ("w8a8", "w8a8_int8"):
         raise ValueError(f"W8A8 INT8 已删除，quantization 只支持 None 或 'w8a8_fp8'，实际 {config.quantization!r}")
@@ -358,7 +289,6 @@ def run_preflight(config: "Config") -> None:
 
     _check_qwen35_cute_producers(config)
     _check_speculative(config)
-    _resolve_gdn_verify_core(config)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:
         # 放在 max_model_len 截断之后：index 行宽随它变。memory 构造 manager 后用同一个

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
@@ -11,11 +12,10 @@ from myvllm.engine.hybrid.prefix_offload import HybridPrefixTransferManager
 from myvllm.engine.memory import allocate_runtime_resources
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.engine.model_setup import (
-    bind_model_backends,
-    bind_qwen35_cute_producers,
     build_and_load_model,
     build_and_load_mtp,
     install_quantization,
+    warmup_model_operators,
 )
 from myvllm.engine.sequence import Sequence
 from quant.manifest import ARTIFACT_MANIFEST_FILENAME, load_artifact_manifest
@@ -35,18 +35,18 @@ class GPUWorker:
         # runtime resource 显式分配在 cuda:0；先重置当前设备，避免进程残留的非零
         # current device 让模型权重与 KV/GDN state 落到不同 GPU。
         torch.cuda.set_device(self.device)
-        default_dtype = torch.get_default_dtype()
-        try:
+        with ExitStack() as setup:
+            setup.callback(torch.set_default_dtype, torch.get_default_dtype())
             install_quantization(config)
 
             torch.set_default_dtype(config.hf_config.dtype)
-            torch.set_default_device("cuda")
+            # 仅初始化时隐式分配在 GPU；退出时移除 DeviceContext，避免拦截每层的 Torch 调用。
+            setup.enter_context(self.device)
             self.model = build_and_load_model(config)
             # MTP 共用目标 embedding；独立的 draft 输出头由 runner 准备。MTP 的一层 KV 随主模型一起绑定。
             self.mtp = build_and_load_mtp(config)
             self.runner = ModelRunner(config, self.model, self.mtp)
-            self.gdn_decode_frontend_layers = bind_model_backends(self.model, config)
-            bind_qwen35_cute_producers(self.model, self.mtp, config)
+            self.gdn_decode_frontend_layers = warmup_model_operators(self.model, config)
             self.runner.warmup_model()
             self.resources = allocate_runtime_resources(
                 config, self.model, self.device, extra_kv_modules=(self.mtp,) if self.mtp else ()
@@ -76,9 +76,6 @@ class GPUWorker:
                     self.runner.cudagraphs.capture(self.resources.hybrid_state_pool)
             if config.quantization == "w8a8_fp8":
                 self._log_w8a8_runtime()
-        finally:
-            torch.set_default_device("cpu")
-            torch.set_default_dtype(default_dtype)
 
     def _assert_cudagraph_capture_ready(self) -> None:
         """捕获前检查传输资源已清空，含已完成但未释放的 swap 快照。
@@ -106,12 +103,7 @@ class GPUWorker:
                     "artifact_path": metadata.path if metadata else self.config.model,
                     "artifact_triple": artifact_triple,
                     "producer_fusion_enabled": self.config.w8a8_producer_fusion,
-                    # 开关不代表所有路径均已融合；由模型报告实际能力，无接口则记 null。
-                    "producer_fusion_capability": (
-                        capability()
-                        if (capability := getattr(self.model, "producer_fusion_capability", None))
-                        else None
-                    ),
+                    "producer_fusion_capability": self.model.producer_fusion_capability(),
                 },
                 ensure_ascii=False,
                 sort_keys=True,

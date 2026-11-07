@@ -8,7 +8,7 @@ Qwen3.5-9B 有 8 层 Attention 和 24 层 GDN。KV 随序列增长，当前 BF16
 
 Decode 的输入行数少，沿 K 拆分可增加并行度，但需要额外归约。分派器按矩阵形状选择 tile 和 split-K。SM120 用 TMA 搬下一块数据，同时用 Tensor Core 计算当前块。
 
-W8A8 路径中，RMSNorm 和 SiLU 门控直接输出 FP8 激活。激活按 token、权重按输出通道缩放。
+W8A8 producer-fused 路径中，RMSNorm 和 SiLU 门控直接输出 FP8 激活。MLP 的 [CuTe SiLU producer](../operators/quant/swiglu.py) 在 FP32 中计算 SiLU(gate) * up，舍回模型 dtype 后按 token 量化，payload 和 scale 直接送入 down projection；权重按输出通道缩放。
 
 ![SM120 FP8 GEMM 的 TMA 与 MMA 流水](diagrams/fp8-gemm-pipeline.svg)
 
@@ -16,7 +16,7 @@ W8A8 路径中，RMSNorm 和 SiLU 门控直接输出 FP8 激活。激活按 toke
 
 ## GDN 解码与 MTP 验证
 
-单 token decode 时，每个 CTA 负责一个请求的一个 value head，读取槽内的 BF16 递归状态，以 FP32 更新后写回原槽。输出经门控 RMSNorm 后送入 BF16 或 W8A8 输出投影。
+单 token GDN decode 固定走 CuTe：先按 slot 更新四步卷积 history，再由递归 kernel 按 value head 和 V 方向的 tile 分工，以 FP32 更新状态并舍回 BF16 活动槽。递归核写出 BF16 读出。W8A8 输出投影启用 producer 融合且 batch 不超过 4 时，[输出量化核](../operators/quant/activation_fp8.py) 在一个 CTA 内完成一个 token 的 gated RMSNorm 和 FP8 量化：每个 warp 处理一个 head，32 个 head 共享一个 scale。其余普通 decode 保留独立 gated RMSNorm。GDN prefill 的递归仍由 FlashInfer 执行，其 FP32 工作区与状态池之间的转置由自研 kernel 完成。
 
 MTP 配置为最多提议 4 个候选。首遍仍为所有行写 MTP KV；首候选的 draft head 和后续递推只处理还有候选额度的请求，并给下轮 correction/bonus 留一个输出位置。纯 decode 的 Target Graph 按实际验证宽度和 batch size 捕获。混合宽度按宽度分组回放，不补虚假 token；各组 hidden 按原请求顺序写回，Target head 和 MTP 首遍仍使用完整批次。包含 prefill 的批次仍走 eager。增加宽度桶会增加捕获时间和常驻资源，分组也会改变算子形状，不能据此推断吞吐或跨形状的 greedy token 一致性。
 
@@ -26,7 +26,7 @@ RTX 5090 的通用 CuTe GDN verify 随 batch 大小选择 `v_tile`，B=16、T=5 
 
 ![单 token GDN 解码的状态池读写与输出量化](diagrams/gdn-decode-fusion.svg)
 
-[CUDA decode](../operators/gdn/cuda/decode.cu) · [CuTe 验证](../operators/gdn/cute/decode.py) · [MTP 状态提交](../myvllm/engine/model_runner.py)
+[卷积更新](../operators/gdn/conv.py) · [decode / verify 分派](../operators/gdn/dispatch.py) · [FlashInfer prefill 与检查点导出](../operators/gdn/flashinfer.py) · [decode / 通用 verify](../operators/gdn/decode.py) · [Verify5 递归与卷积收尾](../operators/gdn/verify5.py) · [Gated RMSNorm](../operators/gdn/gated_norm.py) · [prefill 门控与状态转置](../operators/gdn/prefill.py) · [MTP 状态提交](../myvllm/engine/model_runner.py)
 
 ## 混合前缀缓存
 

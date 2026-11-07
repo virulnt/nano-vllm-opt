@@ -17,7 +17,7 @@ from myvllm.layers.linear import (
     set_w8a8_producer_fusion,
 )
 from myvllm.loader import load_model
-from myvllm.models.qwen3_5 import Qwen3_5Attention, Qwen3_5ForCausalLM
+from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5GatedDeltaNet
 
 
 def build_and_load_model(config):
@@ -107,10 +107,9 @@ def install_quantization(config) -> None:
 def _warmup_gdn_decode_frontend(config) -> None:
     """在 graph capture 前以独立 scratch state 触发 packed conv frontend 的首次开销。
 
-    sm_89 的 decode 走 causal_conv_update_packed + core 两个 kernel；sm_90+ 的 conv 融进 core，
-    此时这里只完成 packed 入口一次性的 launch 配置核对，不影响前向。
+    CuTe 单步 decode 使用独立卷积；warmup 与实际调用使用相同 backend。
     """
-    from operators.gdn.cuda import causal_conv_update_packed
+    from operators.gdn.conv import causal_conv_update_packed
 
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
@@ -129,8 +128,6 @@ def _warmup_gdn_decode_frontend(config) -> None:
 
 def _warmup_gdn_decode_core(config) -> None:
     """在 graph capture 前以独立 scratch pool 预热生产 decode core。"""
-    from operators.gdn.cuda import gdn_decode_core_gated_norm_packed
-
     hf_config = config.hf_config
     key_heads = hf_config.linear_num_key_heads
     value_heads = hf_config.linear_num_value_heads
@@ -139,41 +136,25 @@ def _warmup_gdn_decode_core(config) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     value_dim = hf_config.linear_value_head_dim
     state = torch.zeros(1, value_heads, head_dim, value_dim, dtype=FLOAT_STATE_DTYPES[config.gdn_state_dtype], device=device)
-    if config.gdn_decode_core_backend == "cute":
-        from operators.gdn.cute import gdn_decode_core_packed
-        from operators.gdn.cute.decode import gated_norm
+    from operators.gdn.dispatch import gdn_decode_core_packed
+    from operators.gdn.gated_norm import gated_norm
 
-        z = torch.zeros(1, value_heads, value_dim, dtype=torch.bfloat16, device=device)
-        raw = torch.empty_like(z)
-        gdn_decode_core_packed(
-            torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
-            torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
-            torch.zeros(value_heads, dtype=torch.float32, device=device),
-            torch.zeros(value_heads, dtype=torch.bfloat16, device=device),
-            state, torch.zeros(1, dtype=torch.int64, device=device), out=raw,
-        )
-        gated_norm(raw, z, torch.ones(value_dim, dtype=torch.bfloat16, device=device), out=raw, eps=hf_config.rms_norm_eps)
-        torch.cuda.synchronize()
-        return
-    gdn_decode_core_gated_norm_packed(
+    z = torch.zeros(1, value_heads, value_dim, dtype=torch.bfloat16, device=device)
+    raw = torch.empty_like(z)
+    gdn_decode_core_packed(
         torch.zeros(1, conv_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(1, 2 * value_heads, dtype=torch.bfloat16, device=device),
-        torch.zeros(1, value_heads, value_dim, dtype=torch.bfloat16, device=device),
         torch.zeros(value_heads, dtype=torch.float32, device=device),
         torch.zeros(value_heads, dtype=torch.bfloat16, device=device),
-        state,
-        torch.zeros(1, dtype=torch.int64, device=device),
-        torch.ones(value_dim, dtype=torch.bfloat16, device=device),
-        num_key_heads=key_heads,
-        head_dim=head_dim,
-        norm_eps=hf_config.rms_norm_eps,
+        state, torch.zeros(1, dtype=torch.int64, device=device), out=raw,
     )
+    gated_norm(raw, z, torch.ones(value_dim, dtype=torch.bfloat16, device=device), out=raw, eps=hf_config.rms_norm_eps)
     torch.cuda.synchronize()
 
 
 def _warmup_gdn_flashinfer(config) -> None:
     """服务前编译无导出与检查点导出的 FlashInfer 特化，避免首请求承担 JIT。"""
-    from operators.gdn.prefill import chunk_gated_delta_rule_flashinfer
+    from operators.gdn.flashinfer import chunk_gated_delta_rule_flashinfer
 
     hf = config.hf_config
     heads, dk, dv = hf.linear_num_value_heads, hf.linear_key_head_dim, hf.linear_value_head_dim
@@ -203,58 +184,21 @@ def _warmup_gdn_flashinfer(config) -> None:
     torch.cuda.synchronize()
 
 
-def bind_qwen35_cute_producers(model, mtp, config) -> None:
-    """启动时绑定已解析的 Qwen3.5 producer，不改变普通 decode 的后端选择。"""
-    if config.qwen35_qk_norm_rope_backend == "cute":
-        from operators.quant.cute_norm import qk_rmsnorm_rope
-
-        for root in (model, mtp):
-            if root is None:
-                continue
-            for module in root.modules():
-                if isinstance(module, Qwen3_5Attention):
-                    if module.q_norm.eps != module.k_norm.eps:
-                        raise ValueError("CuTe Q/K norm 要求 q_norm 与 k_norm 的 eps 相同")
-                    module.qk_norm_rope_impl = qk_rmsnorm_rope
-    if config.qwen35_final_rmsnorm_backend == "cute":
-        model.model.norm.final_backend = "cute"
-        if mtp is not None:
-            mtp.norm.final_backend = "cute"
-    if config.gdn_prefill_gate_backend == "cute":
-        model.set_gdn_prefill_gate_backend("cute")
-
-
-def bind_model_backends(model, config) -> int:
-    """绑定 GDN frontend 与 decode core，并保留 extension 预热与 capability 日志的初始化顺序。"""
+def warmup_model_operators(model, config) -> int:
+    """在 graph capture 之前预热固定的 CuTe 与 FlashInfer 路径。"""
     _warmup_cute_gemm(model, config)
-    from operators.quant.cuda import load_extension as load_quant_extension
-
-    load_quant_extension()  # capture 前完成 QKV CUDA 扩展的 JIT。
-    model.set_decode_qkv_preprocess_backend("cuda")
-
-    capability = torch.cuda.get_device_capability()
-    if capability not in {(8, 9), (12, 0)}:
-        raise RuntimeError(f"CUDA GDN decode frontend 只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
-    from operators.gdn.cuda import load_extension as load_gdn_extension
-
-    load_gdn_extension()
     _warmup_gdn_decode_frontend(config)
-    prefill_conv = config.gdn_prefill_conv_backend
-    layers = model.set_gdn_prefill_conv_backend(prefill_conv)
     _warmup_gdn_flashinfer(config)
-    core = config.gdn_decode_core_backend
-    model.set_gdn_decode_core_backend(core)
     _warmup_gdn_decode_core(config)
-    if config.gdn_verify_core_backend == "cute":
-        model.set_gdn_verify_core_backend("cute")
+    layers = sum(isinstance(module, Qwen3_5GatedDeltaNet) for module in model.modules())
     print(
         "GDN_DECODE_FRONTEND "
         + json.dumps(
             {
-                "backend": "cuda",
-                "core": core,
-                "verify_core": config.gdn_verify_core_backend,
-                "prefill_conv": prefill_conv,
+                "backend": "cute",
+                "core": "cute",
+                "verify_core": "cute",
+                "prefill_conv": "cute",
                 "prefill_core": "flashinfer",
                 "layers": layers,
                 "enforce_eager": config.enforce_eager,

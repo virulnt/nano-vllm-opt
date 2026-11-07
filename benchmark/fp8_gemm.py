@@ -222,7 +222,8 @@ def main(argv=None):
         "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "source_sha256": {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in (
             "operators/gemm/fp8/dispatch.py", "operators/gemm/fp8/sm120.py",
-            "operators/gemm/fp8/sm80.py", "operators/common/cute_support.py")},
+            "operators/gemm/fp8/sm80.py", "operators/gemm/fp8/tiles.py",
+            "operators/common/argmax.py", "operators/common/launch.py")},
         "cutlass_dsl_version": version("nvidia-cutlass-dsl"),
     }
     args.output.mkdir(parents=True, exist_ok=False)

@@ -112,7 +112,7 @@ def fp8_gemm_argmax(
         compiled(*args, output.data_ptr())
         return output
 
-    from operators.common.cute_support import reduce_argmax_tiles
+    from operators.common.argmax import reduce_argmax_tiles
 
     with torch.cuda.device(device):
         compiled(*args)

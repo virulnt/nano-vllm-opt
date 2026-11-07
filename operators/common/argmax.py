@@ -1,35 +1,16 @@
-"""CuTe 算子共用的裸指针 JIT 发射与归约；GEMM 和采样复用 tile argmax。"""
-
-from functools import cache
+"""Warp、CTA 和跨 tile 的 argmax 归约。"""
 
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
 from cutlass import Float32, Int32, Int64, cute
-from cutlass.cute.runtime import make_ptr
 from cutlass.utils import SmemAllocator
+
+from operators.common.launch import launch
 
 INVALID_INDEX = 0x7FFFFFFF
 ARGMAX_WARPS = 8
 ARGMAX_THREADS = ARGMAX_WARPS * 32
-
-
-@cache
-def _compile(device, entry, pointer_types, scalars):
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("CuTe 算子必须在 CUDA graph capture 前按相同参数预热")
-    ptrs = tuple(
-        make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=dtype.width // 8)
-        for dtype in pointer_types
-    )
-    return cute.compile(entry, *ptrs, *scalars, cuda.CUstream(0), options="--enable-tvm-ffi")
-
-
-def launch(entry, tensors, pointer_types, scalars, *args):
-    device = tensors[0].device
-    with torch.cuda.device(device):
-        compiled = _compile(device, entry, pointer_types, scalars)
-        compiled(*(t.data_ptr() for t in tensors), *args, torch.cuda.current_stream(device).cuda_stream)
 
 
 @cute.jit
@@ -52,13 +33,6 @@ def warp_argmax(value, index):
         if argmax_take_other(value, index, other, other_index):
             value, index = other, other_index
     return value, index
-
-
-@cute.jit
-def warp_sum(value):
-    for step in cutlass.range_constexpr(5):
-        value += cute.arch.shuffle_sync_bfly(value, 16 >> step)
-    return value
 
 
 @cute.jit
@@ -113,5 +87,5 @@ def reduce_argmax_tiles(pairs: torch.Tensor) -> torch.Tensor:
         raise ValueError("rows 和 tiles 必须落在 int32 范围内，且 tiles > 0")
     output = torch.empty(rows, device=pairs.device, dtype=torch.int64)
     if rows:
-        launch(launch_argmax_tiles, (pairs, output), (Int32, Int64), (Int32(1), Int32(1)), rows, tiles)
+        launch(launch_argmax_tiles, (pairs, output), (Int32, Int64), (Int32, Int32), rows, tiles)
     return output

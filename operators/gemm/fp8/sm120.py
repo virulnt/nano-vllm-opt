@@ -6,9 +6,7 @@
                                       |
           可选 split-K 固定序归约 -> scale -> stmatrix -> TMA store
 
-warp 0..W-1 计算，warp W 搬运；主循环 stage 与输出暂存复用 smem。
-TMA 自动补零输入尾部、裁剪输出，无需整除特化。数学和 split-K 契约同 sm80.py。
-依赖 TMA/mbarrier/stmatrix，入口仅在 sm_120 选用。
+warp 0..W-1 计算，warp W 搬运；TMA 自动补零输入尾部、裁剪输出，无需整除特化。
 """
 
 from __future__ import annotations
@@ -20,13 +18,14 @@ import cutlass
 import cutlass.utils.hopper_helpers as sm90_utils
 from cutlass import cute, pipeline, utils
 
-from operators.common.cute_support import INVALID_INDEX, argmax_take_other, warp_argmax
+from operators.common.argmax import INVALID_INDEX, argmax_take_other, warp_argmax
 
-from .sm80 import TileConfig
+from .dispatch import fp8_gemm_sm120 as fp8_gemm
+from .tiles import MMA_SHAPE as _MMA_SHAPE
+from .tiles import TileConfig
 
 __all__ = ["Fp8GemmKernel", "TileConfig", "fp8_gemm"]
 
-_MMA_SHAPE = (16, 8, 32)
 # mbarrier 段 + scale 段 + split 计数 + 对齐余量，计入 smem 上限检查。
 _SMEM_EXTRA = 1024
 _SMEM_LIMIT = 101376
@@ -185,7 +184,7 @@ class Fp8GemmKernel:
                 if cutlass.const_expr(not self.argmax):
                     cute.nvgpu.cpasync.prefetch_descriptor(tma_c)
 
-            # 阶段 1：stage/sC 复用 smem，128 B swizzle 要求基址 1024 B 对齐。
+            # stage/sC 复用 smem，128 B swizzle 要求基址 1024 B 对齐。
             # mbarrier、scale 和计数器跨阶段存活，单独分配。
             @cute.struct
             class StorageAB:
@@ -213,7 +212,7 @@ class Fp8GemmKernel:
             sB = StorageAB(raw).b.get_tensor(sB_layout.outer, swizzle=sB_layout.inner)  # (BN, BK, stages)
             sC = StorageC(raw).c.get_tensor(sC_layout.outer, swizzle=sC_layout.inner)  # (BM, BN)
 
-            # 阶段 2：full 等 TMA 字节到齐，empty 等每个 MMA warp 的 lane0 释放。
+            # full 等 TMA 字节到齐，empty 等每个 MMA warp 的 lane0 释放。
             # create 内含初始化 fence 与全 CTA 同步。
             stage_bytes = (cfg.bm + cfg.bn) * cfg.bk  # TMA 对越界部分填零，也按整箱计字节
             mainloop = pipeline.PipelineTmaAsync.create(
@@ -244,7 +243,7 @@ class Fp8GemmKernel:
                     tma_c, mma, tidx, warp_idx, tile_m, tile_n, tiles_n, bidz, k_tiles, M, N, valid_n,
                 )
             else:
-                # 阶段 3（生产 warp）：每个 k-tile 等 stage 空出、登记期望字节，再发 A、B 两条 TMA。
+                # 生产 warp：每个 k-tile 等 stage 空出、登记期望字节，再发 A、B 两条 TMA。
                 # TMA copy 由 DSL 自行选出一个发射线程，整个 warp 一起调用。
                 tAsA, tAgA = cute.nvgpu.cpasync.tma_partition(
                     tma_a, 0, cute.make_layout(1), cute.group_modes(sA, 0, 2), cute.group_modes(gA, 0, 2)
@@ -301,8 +300,7 @@ class Fp8GemmKernel:
             cute.copy(s2r_B, tXsB[None, None, kb_next, src], tXrB[None, None, kb_next])
             cute.gemm(mma, acc, tCrA[None, None, kb], tCrB[None, None, kb], acc)
             if cutlass.const_expr(kb == k_blocks - 1):
-                # 必须在这条 MMA 后释放 stage：它等待最后一次 ldmatrix 完成。
-                # mbarrier arrive 本身不等待读取，提前释放会让 TMA 覆盖仍在读的 smem。
+                # 最后一条 MMA 等待 ldmatrix 完成；提前释放 stage 会让 TMA 覆盖仍在读的 smem。
                 mainloop.consumer_release(pipeline.PipelineState(cfg.stages, cutlass.Int32(0), s, phase))
 
     @cute.jit
@@ -336,7 +334,7 @@ class Fp8GemmKernel:
         cfg = self.cfg
         mma_sync = pipeline.NamedBarrier(barrier_id=_MMA_BARRIER_ID, num_threads=self.mma_threads)
 
-        # 阶段 3（MMA warp）：4 B cp.async 预取 scale，尾处理前等待；越界输出由 TMA 裁剪。
+        # MMA warp：4 B cp.async 预取 scale，尾处理前等待；越界输出由 TMA 裁剪。
         scale_atom = cute.make_copy_atom(
             cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.ALWAYS), cutlass.Float32, num_bits_per_copy=32
         )
@@ -358,7 +356,6 @@ class Fp8GemmKernel:
                 )
         cute.arch.cp_async_commit_group()
 
-        # 阶段 4：MMA 片段与 ldmatrix 视图，与 sm80 相同。
         thr_mma = mma.get_slice(tidx)
         tCsA = thr_mma.partition_A(sA)
         tCsB = thr_mma.partition_B(sB)
@@ -382,7 +379,7 @@ class Fp8GemmKernel:
         tXsB = s2r_B.get_slice(tidx).partition_S(sB)
         tXrB = s2r_B.get_slice(tidx).retile(tCrB)
 
-        # 阶段 5：跨 tile 寄存器双缓冲，ldmatrix 与 MMA 交错；每个 split 至少一个 k-tile。
+        # 跨 tile 寄存器双缓冲，ldmatrix 与 MMA 交错；每个 split 至少一个 k-tile。
         # stages 静态展开，固定 swizzle 地址；第 r 轮 full 相位为 r%2，stage 释放点见 _k_tile。
         mainloop.consumer_wait(pipeline.PipelineState(cfg.stages, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)))
         cute.copy(s2r_A, tXsA[None, None, 0, 0], tXrA[None, None, 0])
@@ -405,7 +402,7 @@ class Fp8GemmKernel:
         if cutlass.const_expr(not self.split):
             mma_sync.arrive_and_wait()
 
-        # 阶段 5b：split-K 归约，与 sm80 相同的 workspace 格式与固定 z 序求和。
+        # split-K 归约，与 sm80 相同的 workspace 格式与固定 z 序求和。
         is_last = cutlass.Boolean(True)
         tile_id = tile_m * tiles_n + tile_n
         cW = cute.local_tile(
@@ -435,7 +432,7 @@ class Fp8GemmKernel:
                 if tidx == 0:
                     cute.make_tensor(cnt_ptr + tile_id, cute.make_layout(1))[0] = cutlass.Int32(0)
 
-            # 阶段 6：寄存器内融合 scale，乘法顺序 (acc * a_scale) * b_scale 与 sm80 相同；片段偏移在 trace 期去重。
+            # 寄存器内融合 scale，乘法顺序 (acc * a_scale) * b_scale 与 sm80 相同；片段偏移在 trace 期去重。
             tCcC = thr_mma.partition_C(cute.make_identity_tensor((cfg.bm, cfg.bn)))
             row0, col0 = tCcC[0]
             offsets = [tCcC.layout(i) for i in range(cute.size(acc))]
@@ -445,7 +442,7 @@ class Fp8GemmKernel:
             for i in cutlass.range_constexpr(cute.size(acc)):
                 out[i] = ((acc[i] * sa[offsets[i][0]]) * sb[offsets[i][1]]).to(self.out_dtype)
 
-            # 阶段 7：stmatrix -> sC -> warp0 TMA store；128 B swizzle 同时匹配两侧布局。
+            # stmatrix -> sC -> warp0 TMA store；128 B swizzle 同时匹配两侧布局。
             r2s = cute.make_tiled_copy_S(
                 cute.make_copy_atom(cute.nvgpu.warp.StMatrix8x8x16bOp(False, 4), self.out_dtype),
                 cute.make_tiled_copy_C_atom(
@@ -491,11 +488,3 @@ class Fp8GemmKernel:
                     pairs[global_row, tile_n, 0] = best.bitcast(cutlass.Int32)
                     pairs[global_row, tile_n, 1] = best_id
 
-
-def fp8_gemm(a, b, a_scale, b_scale, out_dtype=None, tile: str | None = None, splits: int | None = None):
-    """显式调用 sm120 版本；参数、返回与异常同 sm80.fp8_gemm，另要求设备是 SM120。"""
-    import torch
-
-    from .dispatch import fp8_gemm as dispatch_gemm
-
-    return dispatch_gemm(a, b, a_scale, b_scale, out_dtype or torch.bfloat16, tile, version="sm120", splits=splits)

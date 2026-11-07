@@ -6,9 +6,9 @@ from statistics import median
 import torch
 
 from benchmark.protocol import fingerprint_dataset, write_result_document
-from operators.gdn.cuda import causal_conv_update_packed_multi
-from operators.gdn.cute import gdn_decode_core_simt_multi_packed, verify5_conv_gated
-from operators.gdn.cute.decode import gated_norm
+from operators.gdn.conv import causal_conv_update_packed_multi
+from operators.gdn.dispatch import gdn_decode_core_simt_multi_packed, verify5_conv_gated
+from operators.gdn.gated_norm import gated_norm
 
 
 def run(args):
@@ -42,7 +42,7 @@ def run(args):
         if name == 'fused':
             return verify5_conv_gated(x, ba, z, log, bias, pool, src, dst, cu, hist, w, norm, out=out)
         if name in ('separate', 'flashinfer'):
-            causal_conv_update_packed_multi(x, hist, w, src, dst, cu, programmatic=True)
+            causal_conv_update_packed_multi(x, hist, w, src, dst, cu)
         if name == 'flashinfer':
             # Preserve projected row strides: do not charge FI for an unnecessary repack.
             q, k, v = [t.view(1, 5, -1, 128) for t in x.split([2048, 2048, 4096], -1)]

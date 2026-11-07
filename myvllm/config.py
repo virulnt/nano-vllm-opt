@@ -26,7 +26,7 @@ def normalize_kvcache_dtype(name: str) -> str:
 
 @dataclass(slots=True)
 class Config:
-    """引擎启动配置；跨模块执行路径由 preflight 统一解析。"""
+    """引擎启动配置；hf_config 从模型目录加载，eos 由 tokenizer 设置，均非构造参数。"""
 
     model: str
     max_num_batched_tokens: int = 16384
@@ -37,26 +37,13 @@ class Config:
 
     # None=auto；False 使用 CUDA graph。
     enforce_eager: bool | None = None
-    hf_config: AutoConfig | None = None
-    eos: int = -1
+    hf_config: AutoConfig = field(init=False)
+    eos: int = field(init=False, default=-1)
 
     # bf16 使用模型原精度，fp8 按 (token, kv_head) 单独保存 FP32 scale。
     kvcache_block_size: int = 16
     kvcache_dtype: str = "bf16"
     num_kvcache_blocks: int = -1
-
-    # 算子执行策略。
-    # auto 在兼容的 BF16 Qwen3.5 上选 CuTe；Q/K 只用于 Prefill、Verify 和 MTP Draft。
-    qwen35_qk_norm_rope_backend: str = "auto"
-    qwen35_final_rmsnorm_backend: str = "auto"
-
-    # 普通 decode 默认使用 CUDA 融合 core；可显式选拆分的 CuTe core。
-    gdn_decode_core_backend: str = "cuda"
-    # 只替换 MTP Verify 的 post-conv 递归与 gated norm；CuTe SIMT 的 FP32 加法顺序与 CUDA 不同。
-    gdn_verify_core_backend: str = "auto"
-    # 预填充分块递归只有 FlashInfer，短卷积默认自研 CUDA，torch 仅作参考路径。
-    gdn_prefill_conv_backend: str = "cuda"
-    gdn_prefill_gate_backend: str = "auto"
 
     # Prefix Cache。默认 LRU；ARC 保留为显式可选策略。
     prefix_cache_eviction_policy: str = "lru"
@@ -114,6 +101,7 @@ class Config:
     # draft 只在这个高频 token 子集上取 argmax（``myvllm/models/mtp_vocab.py`` 产出的 JSON）；
     # 验证仍用整词表，只影响接受率。None 表示 draft 用整词表。
     mtp_draft_vocab: str | None = None
+    mtp_draft_vocab_ids: tuple[int, ...] | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         from myvllm.preflight import run_preflight
@@ -123,7 +111,7 @@ class Config:
 
 @dataclass(slots=True)
 class SamplingParams:
-    """生成采样参数；temperature=0 表示 greedy。"""
+    """生成采样参数；temperature=0 表示 greedy，取值越界时抛 ValueError。"""
 
     temperature: float = 1.0
     max_tokens: int = 64
@@ -134,9 +122,15 @@ class SamplingParams:
     presence_penalty: float = 0.0
 
     def __post_init__(self):
-        assert self.temperature >= 0, "temperature must be non-negative (0 = greedy)"
-        assert self.max_tokens >= 1, "max_tokens must be >= 1"
-        assert 0 < self.top_p <= 1, "top_p must be in (0, 1]"
-        assert self.top_k >= 0, "top_k must be >= 0 (0 = disabled)"
-        assert 0 <= self.min_p <= 1, "min_p must be in [0, 1]"
-        assert -2 <= self.presence_penalty <= 2, "presence_penalty must be in [-2, 2]"
+        if not self.temperature >= 0:
+            raise ValueError("temperature must be non-negative (0 = greedy)")
+        if not self.max_tokens >= 1:
+            raise ValueError("max_tokens must be >= 1")
+        if not 0 < self.top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        if not self.top_k >= 0:
+            raise ValueError("top_k must be >= 0 (0 = disabled)")
+        if not 0 <= self.min_p <= 1:
+            raise ValueError("min_p must be in [0, 1]")
+        if not -2 <= self.presence_penalty <= 2:
+            raise ValueError("presence_penalty must be in [-2, 2]")

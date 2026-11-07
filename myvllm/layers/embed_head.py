@@ -3,6 +3,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from myvllm.context import get_context
+from myvllm.loader import default_weight_loader
 
 
 class TokenEmbedding(nn.Module):
@@ -14,12 +15,8 @@ class TokenEmbedding(nn.Module):
         embedding_dim: int,
     ):
         super().__init__()
-        self.num_embeddings = num_embeddings
         self.weight = nn.Parameter(torch.empty(num_embeddings, embedding_dim))
-        self.weight.weight_loader = self.weight_loader
-
-    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        param.data.copy_(loaded_weight)
+        self.weight.weight_loader = default_weight_loader
 
     def forward(self, x: torch.Tensor):
         return F.embedding(x, self.weight)
@@ -27,15 +24,6 @@ class TokenEmbedding(nn.Module):
 
 class LMHead(TokenEmbedding):
     """复用完整词表 embedding 权重计算 logits。"""
-
-    def __init__(
-        self,
-        num_embeddings: int,
-        embedding_dim: int,
-        bias: bool = False,
-    ):
-        assert not bias
-        super().__init__(num_embeddings, embedding_dim)
 
     def forward(self, x: torch.Tensor):
         context = get_context()

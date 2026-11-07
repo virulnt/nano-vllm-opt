@@ -3,17 +3,15 @@
 import torch
 
 from operators.gemm.fp8 import fp8_gemm, fp8_gemm_argmax
-from operators.quant.cuda import fp8_quant_per_token
+from operators.quant import fp8_quant_per_token
 
 
 class DraftLMHead:
     @torch.inference_mode()
     def __init__(
         self, weight: torch.Tensor, token_ids: torch.Tensor | None, *,
-        quantization: str, backend: str = "separate",
+        backend: str = "separate",
     ) -> None:
-        if quantization != "fp8":
-            raise ValueError(f"draft head 只支持 FP8 量化，实际为 {quantization!r}")
         if backend not in ("separate", "cute_fused"):
             raise ValueError(f"不支持的 draft head backend：{backend!r}")
         if backend == "cute_fused" and weight.dtype != torch.bfloat16:

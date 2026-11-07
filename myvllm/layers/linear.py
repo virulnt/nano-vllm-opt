@@ -3,7 +3,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from operators.gemm.fp8 import fp8_gemm
-from operators.quant.cuda import fp8_quant_per_token
+from operators.quant import fp8_quant_per_token
 
 _QUANT_MODE: str | None = None
 _QUANTIZED_MODULE_NAMES: frozenset[str] = frozenset()

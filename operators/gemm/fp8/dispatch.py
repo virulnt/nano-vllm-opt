@@ -1,12 +1,4 @@
-"""CuTe DSL FP8 GEMM：Torch 入口、分档与编译缓存。
-
-    E4M3 A/B + scale -> 选择 (tile, split-K) -> 缓存 / 编译 -> 当前 stream 发射
-                                                |
-                              sm_120: TMA；其余: cp.async
-
-通用阈值沿用原 CUTLASS 2.x 分档；RTX 5090 的 9B 投影使用实测表 _RTX5090_PLAN。
-其余设备与形状未全部实测。依赖 nvidia-cutlass-dsl==4.6.1，首次非空 CUDA 调用才导入。
-"""
+"""CuTe FP8 GEMM 的 Torch 入口。通用分档沿用 CUTLASS 阈值，5090 的 9B 投影优先用实测表。"""
 
 from __future__ import annotations
 
@@ -16,18 +8,13 @@ from typing import Any
 
 import torch
 
+from .tiles import TILE_CONFIGS, TileConfig
+
 __all__ = ["TILE_IDS", "fp8_gemm", "select_tile", "warmup"]
 
-# (BM, BN, BK, stages, warps_m, warps_n)。CTA tile 沿用 CUTLASS 同名档，warp 只沿 M/N 排布。
-# m16/m32 不做 CTA 内 sliced-K；128x128x64 档用 8 个 warp。
-_TILES: dict[str, tuple[int, int, int, int, int, int]] = {
-    "m16": (16, 64, 128, 5, 1, 2),
-    "m32": (32, 64, 128, 5, 2, 2),
-    "wide": (128, 64, 128, 3, 2, 2),
-    "vllm_n4k": (128, 128, 64, 5, 2, 4),
-    "vllm_big": (128, 128, 64, 5, 2, 4),
-    "vllm_n8k": (256, 128, 64, 3, 4, 2),
-    "vllm_n4k_streamk": (128, 128, 64, 5, 2, 4),
+# 通用档与架构特定候选共同参与分档；扫描脚本可向此表注入候选。
+_TILES = {
+    **TILE_CONFIGS,
     # BM=64/96：只由 RTX 5090 分档表选用，补 32 行与 128 行之间的 M 方向粒度。
     "m64n64": (64, 64, 128, 5, 2, 2),
     "m64n128": (64, 128, 128, 4, 2, 2),
@@ -72,10 +59,8 @@ _RTX4070S_M80_PLAN = {
 # vllm_n4k_streamk 在 CUTLASS 里只改变 CTA 遍历顺序（不切 K），这里用 M 方向分组光栅化近似。
 _RASTER = {"vllm_n4k_streamk": 8}
 
-# 与 CUTLASS 分档同源的阈值，见文件头。
 _STREAMK_RASTER_MIN_M = 4096
 # RTX 5090 表外大 M：按 wave 数 * BM * BN * 成本系数选 tile。
-# 候选排除 vllm_n8k。
 _RTX5090_WAVE_COST = (
     ("m32", 32, 64, 1.259),
     ("wide", 128, 64, 0.840),
@@ -85,7 +70,6 @@ _RTX5090_WAVE_COST = (
 
 # RTX 5090 / 9B：(N,K) -> [(max_m,tile,splits), ...]，取首个 max_m >= M 的档。
 # 表覆盖 M<=2048；超出表尾或形状不匹配时走 _select_rtx5090，不切 K。
-# 版本统一由 _default_version 选择。
 _RTX5090_PLAN: dict[tuple[int, int], tuple[tuple[int, str, int], ...]] = {
     (64, 4096): ((48, "m16w4", 8), (56, "m16w4", 6), (88, "m16w4", 8), (96, "m16w4", 6), (160, "m16w4", 8), (208, "m16w4", 6), (256, "m16w4", 8), (416, "m16w4", 6), (432, "m16w4", 4), (448, "m16w4", 6), (512, "m32w8", 8), (1344, "m32w8", 4), (1536, "m32w8", 2), (1800, "m64n64w8", 4), (2016, "m64n64", 4), (2047, "m64n64w8", 2), (2048, "m64n64w8", 4)),
     (1024, 4096): ((12, "m16w4", 6), (16, "m16w4", 4), (24, "m16w4_p4", 6), (32, "m16w4", 4), (48, "m16w4", 2), (64, "m32w8", 4), (160, "m32w8", 2), (320, "m64n64w8", 2), (640, "m64n64w8", 1), (672, "m32w8", 1), (864, "m96n128w8", 2), (1344, "m64n128w8", 1), (2016, "m96n128w8", 1), (2048, "vllm_big", 1)),
@@ -103,7 +87,6 @@ def _rtx5090_plan(m: int, n: int, k: int) -> tuple[str, int] | None:
             return tile, splits
     return None
 
-# key = (version, tile, out_dtype, even, arch, splits)；两份实现不能复用彼此的编译产物。
 _COMPILED: dict[tuple, Any] = {}
 _VERSIONS = ("sm80", "sm120")
 
@@ -112,8 +95,7 @@ def _default_version(index: int) -> str:
     """sm_120 选 TMA，其余选 cp.async；执行与 warmup 必须选同一版本，缓存不能跨版本复用。"""
     return "sm120" if _device_info(index)[0][0] == 12 else "sm80"
 
-# split-K 计数器：每设备一份、初始为零，kernel 内最后到达的 CTA 自行复位。同一设备上不能有两个
-# split-K launch 并发执行（引擎的 GEMM 都在同一条 compute stream 上顺序执行）。
+# 每设备共用零初始化计数器，由最后到达的 CTA 复位；同设备的 split-K launch 不得并发。
 _SPLIT_COUNTERS = 1 << 16
 _COUNTERS: dict[int, torch.Tensor] = {}
 
@@ -233,8 +215,7 @@ def _compile(tile: str, out_dtype: torch.dtype, even: bool, version: str, splits
     except ImportError as exc:
         raise RuntimeError("CuTe FP8 GEMM requires the optional dependency nvidia-cutlass-dsl==4.6.1") from exc
     implementation = import_module(f".{version}", __package__)
-    # 配置统一取自 _TILES，本地 tile 扫描脚本靠往里注入候选。
-    cfg = implementation.TileConfig(*_TILES[tile])
+    cfg = TileConfig(*_TILES[tile])
     dsl_out = cutlass.BFloat16 if out_dtype == torch.bfloat16 else cutlass.Float16
     kernel_args = (cfg, dsl_out, even, splits) if version == "sm80" else (cfg, dsl_out, splits)
     gemm = implementation.Fp8GemmKernel(*kernel_args, argmax=argmax)
@@ -369,11 +350,9 @@ def fp8_gemm(
     Raises:
         TypeError: A/B 不是 E4M3。
         ValueError: 输入格式、对齐（K % 16、N % 8、16 B 行距）或 tile id 不合法。
-        RuntimeError: 缺少 CuTe DSL、设备低于 SM89，或在 CUDA graph capture 内首次编译。
-            不回退到其他 backend。每个 (tile, out_dtype, 是否整除) 首次编译须在 capture 外完成，
-            之后对任意 M/N/K 复用，并在调用方当前 stream 上执行。
+        RuntimeError: 缺少 CuTe DSL、设备不支持，或在 capture 内首次编译或分配 split-K 计数器。
+            须在 capture 外预热所用分档；执行使用调用方的当前 stream，不回退到其他后端。
     """
-    # version=None 按设备选默认实现（见 _default_version）；两份实现的输入校验、分档、stream 与 capture 契约一致。
     _check_inputs(a, b, a_scale, b_scale, out_dtype)
     if tile is not None and tile not in _TILES:
         raise ValueError(f"unknown CuTe FP8 tile id {tile!r}; valid ids: {', '.join(TILE_IDS)}")
@@ -417,3 +396,19 @@ def fp8_gemm(
         stream,
     )
     return out
+
+def fp8_gemm_sm80(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+    tile: str | None = None,
+    splits: int | None = None,
+) -> torch.Tensor:
+    """显式使用 cp.async 实现；输入、输出与预热要求见 fp8_gemm。"""
+    return fp8_gemm(a, b, a_scale, b_scale, out_dtype, tile, version="sm80", splits=splits)
+
+def fp8_gemm_sm120(a, b, a_scale, b_scale, out_dtype=None, tile: str | None = None, splits: int | None = None):
+    """显式使用 SM120 TMA 实现；输入、输出与预热要求见 fp8_gemm。"""
+    return fp8_gemm(a, b, a_scale, b_scale, out_dtype or torch.bfloat16, tile, version="sm120", splits=splits)

@@ -72,18 +72,10 @@ class ModelRunner:
         if mtp is not None:
             weight = model.lm_head.weight
             ids = None
-            if config.mtp_draft_vocab is not None:
-                from myvllm.models.mtp_vocab import load_draft_vocab
-
-                ids = torch.tensor(
-                    load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size),
-                    dtype=torch.int64,
-                    device=weight.device,
-                )
+            if config.mtp_draft_vocab_ids is not None:
+                ids = torch.tensor(config.mtp_draft_vocab_ids, dtype=torch.int64, device=weight.device)
             # Draft 的独立 FP8 权重须在 KV 定容前分配。
-            self._draft_head = DraftLMHead(
-                weight, ids, quantization=config.mtp_draft_head_quantization, backend=config.mtp_draft_head_backend,
-            )
+            self._draft_head = DraftLMHead(weight, ids, backend=config.mtp_draft_head_backend)
         # 纯验证批的目标前向 graph；由 worker 在资源就绪后按需捕获。
         self.spec_graphs: SpecVerifyGraphs | None = None
         self.mtp_draft_graphs: MTPDraftGraphs | None = None
@@ -246,7 +238,7 @@ class ModelRunner:
         if self.hybrid_state_checkpoints is None:
             raise RuntimeError("本步有 GDN 导出点，但本 worker 没有检查点池")
         from myvllm.engine.hybrid.prefix import GDN_CHUNK_SIZE
-        from operators.gdn.prefill import build_export_slot, build_flashinfer_export_plan
+        from operators.gdn.flashinfer import build_export_slot, build_flashinfer_export_plan
 
         kernel = self.config.hf_config.linear_conv_kernel_dim
         pairs, slots, conv_rows = [], [], []
