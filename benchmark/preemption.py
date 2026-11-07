@@ -1,4 +1,4 @@
-"""Grouped DAPO replay: compare recompute and swap with the same 12,288 KV blocks."""
+"""Grouped DAPO replay: compare recompute and swap with the same KV block budget."""
 
 import ast
 import math
@@ -56,6 +56,7 @@ def observe(records, per_group, *, expected=None):
         rows.append({"request_id": record["request_id"], "planned_arrival_s": arrival,
                      "completed_at_s": completed, "num_output_tokens": record["num_output_tokens"],
                      "num_preemptions": preemptions,
+                     "ttft_s": offsets[0] - arrival if offsets else None,
                      "total_stall_s": sum(max(b - a - STALL_THRESHOLD_S, 0.0) for a, b in pairwise(offsets))})
     group_latencies = []
     incomplete = sum(r["completed_at_s"] is None for r in rows)
@@ -113,9 +114,14 @@ def compare(cells):
                 "affected_stall_sum_s": sum(requests[arm][rid]["total_stall_s"] for rid in union),
                 "group_latency_p50_s": observed[arm]["group_latency_p50_s"],
                 "last_completion_s": observed[arm]["last_completion_s"],
+                "group_latency_s": observed[arm]["group_latency_s"],
+                "ttft_s": [r["ttft_s"] for r in observed[arm]["requests"]],
                 **{k: obs.get(k) for k in ("run_preemptions", "run_swap_preemptions",
                                           "run_recomputed_prefill_tokens", "run_repeat_preemptions",
-                                          "run_swap_out_bytes", "run_swap_in_bytes")},
+                                          "run_repeat_preemptions_no_progress", "run_swap_release_waits",
+                                          "run_swap_restore_reused_blocks", "run_swap_restore_h2d_blocks",
+                                          "run_prefill_tokens", "run_empty_steps", "run_empty_step_time_s",
+                                          "run_batch_size_histogram", "run_swap_out_bytes", "run_swap_in_bytes")},
             }
         baseline = summaries["recompute_watermark"]["affected_stall_sum_s"]
         optimized = summaries["hybrid_swap_watermark"]["affected_stall_sum_s"]
@@ -137,7 +143,7 @@ def load_prompts(parquet, model, cfg):
     ids = cfg['selected_indices']
     prompts = {}
     tokenizer = AutoTokenizer.from_pretrained(model)
-    # Only 16 frozen rows are needed; decoding the full parquet can exhaust CPU RAM.
+    # Only the selected rows are needed; decoding the full parquet can exhaust CPU RAM.
     batches = pq.ParquetFile(parquet).iter_batches(batch_size=128, columns=['prompt', 'extra_info'], use_threads=False)
     for row in (r for batch in batches for r in batch.to_pylist()):
         extra = row['extra_info']
@@ -163,7 +169,7 @@ def requests(prompts, cfg):
 
 
 def make_plan(args, cfg):
-    return requests(load_prompts(args.parquet, args.model, cfg), cfg), 512, 1.0, 3600
+    return requests(load_prompts(args.parquet, args.model, cfg), cfg), 512, 0.0, 3600
 
 
 def summarize(rows, counters, cfg):

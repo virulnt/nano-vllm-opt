@@ -635,12 +635,15 @@ class GDNCheckpointManager:
         block_size: int,
         host_lookup: bool = True,
         materialization: str = "step_end",
+        *,
+        mtp_kv: bool = False,
     ) -> None:
         if materialization not in ("step_end", "in_kernel"):
             raise ValueError(f"未知检查点取得方式 {materialization!r}")
         self.gpu = gpu
         self.host = host
         self.block_size = block_size
+        self.mtp_kv = mtp_kv
         # 仅控制 Host 是否参与命中查找。
         self.host_lookup = host_lookup
         self.materialization = materialization
@@ -810,7 +813,8 @@ class GDNCheckpointManager:
             return 0
 
         boundary = seq.num_cached_tokens + seq.num_scheduled_tokens
-        if boundary == 0:
+        # MTP 步末若刚好到逻辑尾部，后继还没采样，不能用不完整的 KV 身份预留。
+        if boundary == 0 or (self.mtp_kv and boundary == seq.num_tokens):
             return 0
         if boundary % self.gpu.interval and boundary not in (seq.gdn.kv_frontier_tokens, self.prompt_tail(seq)):
             return 0

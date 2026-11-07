@@ -153,7 +153,7 @@ class FlashInferRuntime:
             block_tables: 各行的物理页号（host 列表或 device 补齐页表）；None 表示新鲜 ragged prefill。
             decode: 每行恰好一个 query，使用 decode wrapper。
             graph_batch: 固定 bucket 的行数；给出时复用该 bucket 的持久 GPU 索引。paged prefill 的 graph
-                bucket 还要求 query 总行数不超过捕获时的值（MTP 验证每行固定 1+k）。
+                bucket 还要求 query 总行数不超过捕获时的值（MTP 验证每个宽度桶内的 query 数固定）。
             plan_key: 区分共用同一 bucket 行数、但 graph 不同的调用方（如 MTP 验证 graph）。
         """
         if torch.cuda.is_current_stream_capturing():
@@ -164,6 +164,18 @@ class FlashInferRuntime:
         with torch.inference_mode(False):
             return self._prepare(query_lengths, key_lengths, block_tables, decode=decode,
                                  graph_batch=graph_batch, plan_key=plan_key)
+
+    def prepare_verify_rows(self, query_lengths, key_lengths, block_tables, *, graph_batch=None, plan_key=None):
+        """每个验证位置只看到截至自身的 KV，且与普通 decode 使用同一种 attention 规划。"""
+        lengths = [position for count, end in zip(query_lengths, key_lengths, strict=True)
+                   for position in range(end - count + 1, end + 1)]
+        if graph_batch is None:
+            tables = [table for table, count in zip(block_tables, query_lengths, strict=True) for _ in range(count)]
+        else:
+            # 同一验证 graph 内的请求宽度相同；页表按同样的请求顺序展开。
+            tables = block_tables.repeat_interleave(query_lengths[0], dim=0)
+        return self.prepare([1] * len(lengths), lengths, tables, decode=True,
+                            graph_batch=len(lengths) if graph_batch is not None else None, plan_key=plan_key)
 
     def _wrapper(self, mode, graph_batch, plan_key, total_rows):
         import flashinfer

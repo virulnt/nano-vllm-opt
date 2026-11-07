@@ -266,9 +266,9 @@ def _pinned(values, dtype: torch.dtype) -> torch.Tensor:
 
 
 class SpecVerifyGraphs:
-    """捕获并回放 MTP target 验证；每条序列固定 1+k 行，GDN 逐位置写状态。
+    """按 (batch, 实际验证宽度) 捕获 MTP target 前向，GDN 逐位置写状态。
 
-    混有 prefill 或 draft 不足 k 时走 eager。Target Head 留在图外，与 eager 共用 BF16 CuTe argmax。
+    混有 prefill 时走 eager。Target Head 留在图外，与 eager 共用 BF16 CuTe argmax。
     每个 bucket 持有一份 FlashInfer paged prefill 规划直到 graph 销毁；capture 前用占位 metadata，
     replay 前用真实长度和页表在图外重新 plan。metadata 都是持久缓冲的前缀视图。
     """
@@ -291,39 +291,38 @@ class SpecVerifyGraphs:
         self.cu_seqlens_k = torch.zeros(self.max_bs + 1, dtype=torch.int32, **kwargs)
         self.block_tables = torch.zeros(self.max_bs, self.max_blocks, dtype=torch.int32, **kwargs)
         self.state_slots = torch.zeros(self.max_bs, dtype=torch.int64, **kwargs)
-        self.out_slots = torch.zeros(self.max_bs, self.tokens, dtype=torch.int64, **kwargs)
-        # 每行 T 个位置固定：query 前缀和与验证行区间在任何 batch 下都是 arange * T 的前缀。
-        steps = torch.arange(self.max_bs + 1, **kwargs) * self.tokens
-        self.cu_seqlens_q = steps.to(torch.int32)
-        self.verify_cu = steps.to(torch.int64)
-        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.outputs: dict[int, torch.Tensor] = {}
-        self.attention_plans: dict[int, object] = {}
+        self.out_slots = torch.zeros(rows, dtype=torch.int64, **kwargs)
+        steps = torch.arange(self.max_bs + 1, **kwargs)
+        self.verify_cu = {t: steps * t for t in range(1, self.tokens + 1)}
+        self.cu_seqlens_q = {t: cu.to(torch.int32) for t, cu in self.verify_cu.items()}
+        self.graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self.outputs: dict[tuple[int, int], torch.Tensor] = {}
+        self.attention_plans: dict[tuple[int, int], object] = {}
         self.graph_pool = None
 
     def bucket_sizes(self) -> list[int]:
         return _batch_bucket_sizes(self.max_bs, dense=True)
 
-    def context(self, batch: int) -> Context:
+    def context(self, batch: int, tokens: int) -> Context:
         """前 ``batch`` 条序列的验证 Context，全部字段是持久缓冲的视图。"""
-        rows = batch * self.tokens
+        rows = batch * tokens
         return Context(
             is_prefill=True,
-            cu_seqlens_q=self.cu_seqlens_q[: batch + 1],
+            cu_seqlens_q=self.cu_seqlens_q[tokens][: batch + 1],
             cu_seqlens_k=self.cu_seqlens_k[: batch + 1],
-            max_seqlen_q=self.tokens,
+            max_seqlen_q=tokens,
             # paged prefill kernel 只读 device 前缀和；host 上限按模型最大长度给出，与捕获时一致。
             max_seqlen_k=self.config.max_model_len,
             slot_mapping=self.slot_mapping[:rows],
             block_tables=self.block_tables[:batch],
-            query_lengths=(self.tokens,) * batch,
+            query_lengths=(tokens,) * batch,
             state_slots=self.state_slots[:batch],
-            attention_plan=self.attention_plans.get(batch),
+            attention_plan=self.attention_plans.get((batch, tokens)),
             gdn_verify=GDNVerifyMetadata(
                 num_rows=rows,
                 state_slots=self.state_slots[:batch],
-                out_slots=self.out_slots[:batch],
-                verify_cu=self.verify_cu[: batch + 1],
+                out_slots=self.out_slots[:rows].view(batch, tokens),
+                verify_cu=self.verify_cu[tokens][: batch + 1],
                 rest=None,
             ),
         )
@@ -344,11 +343,13 @@ class SpecVerifyGraphs:
             attention_plan=context.attention_plan,
         )
 
-    def _plan(self, batch: int, key_lengths: list[int]) -> None:
+    def _plan(self, batch: int, tokens: int, key_lengths: list[int]) -> None:
         """在 capture 外规划本 bucket；页表直接读持久 device 缓冲的前 ``batch`` 行，不经 host。"""
-        self.attention_plans[batch] = self.attention_runtime.prepare(
-            (self.tokens,) * batch, key_lengths, self.block_tables[:batch],
-            graph_batch=batch, plan_key="spec_verify",
+        prepare = (self.attention_runtime.prepare_verify_rows if self.config.mtp_causal_row_attention
+                   else self.attention_runtime.prepare)
+        self.attention_plans[batch, tokens] = prepare(
+            (tokens,) * batch, key_lengths, self.block_tables[:batch],
+            graph_batch=batch, plan_key=("spec_verify", tokens),
         )
 
     @torch.inference_mode()
@@ -363,41 +364,67 @@ class SpecVerifyGraphs:
         self.destroy()
         # 捕获用的槽互不相交：每条序列占连续 T 个槽，第 0 个作为初始槽。
         slots = torch.arange(self.max_bs * self.tokens, device=self.state_slots.device).view(self.max_bs, self.tokens)
-        self.out_slots.copy_(slots)
         self.state_slots.copy_(slots[:, 0])
         self.block_tables.zero_()
-        self.cu_seqlens_k.copy_(self.cu_seqlens_q)
+        for tokens in reversed(range(1, self.tokens + 1)):
+            self.out_slots[:self.max_bs * tokens].view(self.max_bs, tokens).copy_(slots[:, :tokens])
+            self.cu_seqlens_k.copy_(self.cu_seqlens_q[tokens])
+            self._capture_width(tokens)
+
+    def _capture_width(self, tokens: int) -> None:
         for batch in reversed(self.bucket_sizes()):
-            rows = batch * self.tokens
+            # 短宽度只捕获 2 的幂次桶；其它组大小可拆开，无须复制全部 dense buckets。
+            if tokens != self.tokens and batch & (batch - 1):
+                continue
+            rows = batch * tokens
             graph = torch.cuda.CUDAGraph()
             # 占位 metadata：每行只看自己的 T 个 token，全部落在物理页 0。
-            self._plan(batch, [self.tokens] * batch)
-            self._apply(self.context(batch))
+            self._plan(batch, tokens, [tokens] * batch)
+            self._apply(self.context(batch, tokens))
             try:
                 self.model(self.input_ids[:rows], self.positions[:rows])
                 with torch.cuda.graph(graph, self.graph_pool):
                     hidden = self.model(self.input_ids[:rows], self.positions[:rows])
                 if self.graph_pool is None:
                     self.graph_pool = graph.pool()
-                self.graphs[batch] = graph
-                self.outputs[batch] = hidden
+                self.graphs[batch, tokens] = graph
+                self.outputs[batch, tokens] = hidden
                 torch.cuda.synchronize()
             finally:
                 reset_context()
 
     def can_replay(self, seqs) -> bool:
-        return (
-            len(seqs) in self.graphs
-            and all(not seq.is_prefill and seq.num_scheduled_tokens == self.tokens for seq in seqs)
-            and all(len(seq.block_table) <= self.max_blocks for seq in seqs)
+        if not seqs:
+            return False
+        tokens = seqs[0].num_scheduled_tokens
+        return (len(seqs), tokens) in self.graphs and all(
+            not seq.is_prefill and seq.num_scheduled_tokens == tokens and len(seq.block_table) <= self.max_blocks
+            for seq in seqs
         )
+
+    def replay_groups(self, seqs):
+        """纯 decode 批按宽度分组，再切成已捕获桶；下标保留原请求顺序。"""
+        by_width = {}
+        for i, seq in enumerate(seqs):
+            t = seq.num_scheduled_tokens
+            if seq.is_prefill or len(seq.block_table) > self.max_blocks or (1, t) not in self.graphs:
+                return []
+            by_width.setdefault(t, []).append(i)
+        groups = []
+        for t, indices in by_width.items():
+            offset = 0
+            for size in sorted((b for b, width in self.graphs if width == t), reverse=True):
+                while len(indices) - offset >= size:
+                    groups.append(indices[offset:offset + size])
+                    offset += size
+        return groups
 
     def replay(self, seqs, state_pool) -> tuple[torch.Tensor, Context]:
         """写入本批 metadata 并回放，返回 ``(hidden [B*T, H], 本批验证 Context)``。
 
         返回的 Context 视图在下一次 ``replay`` 之前有效，供 MTP 首遍复用同一份 attention metadata。
         """
-        batch, tokens = len(seqs), self.tokens
+        batch, tokens = len(seqs), seqs[0].num_scheduled_tokens
         input_ids, positions, slot_mapping, cu_k, block_rows, state_slots, out_slots = [], [], [], [0], [], [], []
         key_lengths = []
         for seq in seqs:
@@ -420,11 +447,11 @@ class SpecVerifyGraphs:
         self.cu_seqlens_k[: batch + 1].copy_(_pinned(cu_k, torch.int32), non_blocking=True)
         self.block_tables[:batch].copy_(_pinned(block_rows, torch.int32), non_blocking=True)
         self.state_slots[:batch].copy_(_pinned(state_slots, torch.int64), non_blocking=True)
-        self.out_slots[:batch].copy_(_pinned(out_slots, torch.int64), non_blocking=True)
+        self.out_slots[:rows].view(batch, tokens).copy_(_pinned(out_slots, torch.int64), non_blocking=True)
         # 页表 H2D 与规划里的 device 索引展开排在同一 stream，后者读到的是本批页表。
-        self._plan(batch, key_lengths)
-        self.graphs[batch].replay()
-        return self.outputs[batch], self.context(batch)
+        self._plan(batch, tokens, key_lengths)
+        self.graphs[batch, tokens].replay()
+        return self.outputs[batch, tokens], self.context(batch, tokens)
 
     def destroy(self) -> None:
         if self.graphs:

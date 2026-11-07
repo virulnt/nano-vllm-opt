@@ -1,4 +1,4 @@
-"""Mooncake: TTFT with 8 GPU checkpoint slots, with and without the CPU tier."""
+"""Mooncake: default (73-slot) and pressure (8-slot) GPU caches, with and without CPU."""
 
 import json
 from dataclasses import dataclass
@@ -86,10 +86,12 @@ def summarize(rows, counters, cfg):
                    if r['planned_arrival_s'] >= cfg['warmup_s'] * cfg['stretch'])
     if not first:
         raise ValueError('empty TTFT measurement cohort')
-    return {"ttft_p50_s": first[(len(first)-1)//2], "measured_requests": len(first)}
+    return {"ttft_p50_s": first[(len(first)-1)//2], "ttft_p95_s": first[((len(first)-1)*95)//100],
+            "measured_requests": len(first), "observation": counters}
 
 
 if __name__ == '__main__':
     cli = parser('prefix_cache')
     cli.add_argument('--trace', required=True, type=Path)
-    run('prefix_cache', cli.parse_args(), make_plan, summarize, lambda cells: {c['arm']: c['ttft_p50_s'] for c in cells})
+    run('prefix_cache', cli.parse_args(), make_plan, summarize, lambda cells: {c['arm']: {k: c[k] for k in ('ttft_p50_s', 'ttft_p95_s', 'kv_blocks', 'observation')}
+                                                                for c in cells})

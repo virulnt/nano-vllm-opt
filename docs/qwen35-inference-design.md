@@ -1,6 +1,6 @@
 # Qwen3.5-9B 单卡推理实现
 
-Qwen3.5-9B 有 8 层 Attention 和 24 层 GDN。KV 随序列增长，每个请求槽的 BF16 GDN 状态固定占 25.5 MiB。
+Qwen3.5-9B 有 8 层 Attention 和 24 层 GDN。KV 随序列增长，当前 BF16 serving 中，每个请求槽的 GDN 状态固定占 25.5 MiB。
 
 ![Qwen3.5-9B 的调度、混合 decoder 和状态池](diagrams/qwen35-system-overview.svg)
 
@@ -18,7 +18,11 @@ W8A8 路径中，RMSNorm 和 SiLU 门控直接输出 FP8 激活。激活按 toke
 
 单 token decode 时，每个 CTA 负责一个请求的一个 value head，读取槽内的 BF16 递归状态，以 FP32 更新后写回原槽。输出经门控 RMSNorm 后送入 BF16 或 W8A8 输出投影。
 
-MTP 每轮提议 4 个候选。CuTe kernel 在 5 个位置融合因果卷积、递归更新和门控 RMSNorm，并逐位置保存状态。若候选只接受一部分，引擎取该边界的卷积和递归状态继续生成。
+MTP 配置为最多提议 4 个候选。首遍仍为所有行写 MTP KV；首候选的 draft head 和后续递推只处理还有候选额度的请求，并给下轮 correction/bonus 留一个输出位置。纯 decode 的 Target Graph 按实际验证宽度和 batch size 捕获。混合宽度按宽度分组回放，不补虚假 token；各组 hidden 按原请求顺序写回，Target head 和 MTP 首遍仍使用完整批次。包含 prefill 的批次仍走 eager。增加宽度桶会增加捕获时间和常驻资源，分组也会改变算子形状，不能据此推断吞吐或跨形状的 greedy token 一致性。
+
+RTX 5090 的通用 CuTe GDN verify 随 batch 大小选择 `v_tile`，B=16、T=5 满宽批使用专用 Verify5。不同拼批可以采用不同的浮点归约顺序，不要求生成结果跨批次逐 token 一致。
+
+在 RTX 5090 的 B=1、T=5 专用路径上，CuTe 实现在 5 个位置融合因果卷积与递归更新，并执行门控 RMSNorm，逐位置保存状态。若候选只接受一部分，引擎取该边界的卷积和递归状态继续生成。
 
 ![单 token GDN 解码的状态池读写与输出量化](diagrams/gdn-decode-fusion.svg)
 
@@ -28,14 +32,48 @@ MTP 每轮提议 4 个候选。CuTe kernel 在 5 个位置融合因果卷积、�
 
 Prefill 在块边界保存 GDN 快照。KV 留在 GPU，被淘汰的快照可异步转存 CPU。新请求沿命中的 KV 块向前查找，从最近一个仍有 GDN 快照的边界继续计算。
 
+CPU 命中时，scheduler 先检查剩余 prefill 能否入批，再领取 KV 引用并发起 GDN 恢复。不做跨批预取；已入批的恢复仍由 compute stream 等待完成事件。
+
+MTP 层和主模型共用页表。MTP 每页最后一行还依赖下一 token，因此开启 MTP 时，块的链式身份包含块内容及一个后继 token；命中查找、重复页合并、GDN 身份和 swap 换回使用同一规则。后继分叉时不能共享这一页。步末尚待采样的后继不用于预留 GDN 快照；KV 在后继确定后发布。
+
 ![GDN 快照的 GPU 淘汰、CPU 转存和命中恢复](diagrams/hybrid-prefix-checkpoints.svg)
 
 [前缀匹配](../myvllm/engine/hybrid/prefix.py) · [异步传输](../myvllm/engine/hybrid/prefix_offload.py)
 
 ## 请求抢占与恢复
 
-抢占时，独立传输流将同一 token 位置的 KV 和 GDN 状态换出到 CPU，拷贝完成后才释放源块。换回时复用仍在 GPU 上的 KV 块。水位控制为后续 KV 增长预留空间，减少刚恢复就再次被抢占的情况。
+抢占时，D2H stream 将同一 token 边界的 KV 和 GDN 状态换出到 CPU。换回使用独立 H2D stream，复用仍在 GPU 的 KV 块，只传缺失的块和请求的 GDN 状态。两个方向各有一套 staging，可以独立提交；实际传输重叠程度取决于设备和负载。
 
 ![抢占时 KV 和 GDN 的换出、换回与事件顺序](diagrams/hybrid-swap-recovery.svg)
 
-[调度与水位控制](../myvllm/engine/scheduler.py) · [换出与恢复](../myvllm/engine/hybrid/swap.py)
+**源页何时释放。** 每个方向的 staging 只容纳一个 KV chunk，逐块搬运并复用。整份 KV/GDN 的 D2H 完成后才释放源块，在途源块持有引用。换回在准入时一并领取历史缺页和恢复后逻辑尾 token 所需页，H2D 只写 checkpoint 覆盖的历史页。
+
+**恢复与新请求如何争用显存。** 水位控制为后续 KV 增长预留空间。仍有 `swapped` 请求排队时暂停接纳新请求。无排队且只剩已领取目标资源的 H2D 在途时，开启水位并关闭前缀缓存可在 KV 页、增长余量和状态槽充足时接纳新请求。恢复启动前失败会回滚目标页，保留 host checkpoint 和 `num_cached_tokens` 供重试。传输已经入队时，manager 等待对应 stream 的完成事件；无法确认停止时隔离资源。
+
+**MTP 如何使用剩余页。** 调度器先满足基础 decode，同时保护未入批 running 请求的基础页需求，再按尾页空间和生成配额截短 draft。开启水位时还要预留全接受时的 bonus 尾页和下一步增长余量。验证提交后释放超出逻辑长度的 draft 尾页。
+
+| 可选策略（默认关闭） | 开启后的行为 |
+| --- | --- |
+| `mtp_reserve_proposal_pages` | 基础页准入后，为仍有生成额度的请求临时补充提案页。 |
+| `mtp_causal_row_attention` | Target verify 和 MTP 首遍按每个 query 的位置确定可见 KV 长度，eager 与 Graph 共用 FlashInfer decode 规划。fresh prefill 仍读原精度 K/V。 |
+| `hybrid_swap_wait_for_decode_pages` | 若最老一笔在途 D2H 足以补齐本批基础页，每次组批至多等待一个 checkpoint，再通过原轮询路径归还源块。 |
+
+[调度与水位控制](../myvllm/engine/scheduler.py) · [换出与恢复](../myvllm/engine/hybrid/swap.py) · [64 请求压力档](rtx5090-benchmark-evidence.md#抢占恢复)
+
+<details>
+<summary>Swap 显存预算与诊断计数</summary>
+
+显存规划扣除 `2 * (chunk_blocks * kv_block_bytes + gdn_bytes) + index_bytes`。`chunk_blocks` 按整块向下取整并受最大上下文限制。Host 页与 index 行按 checkpoint lease 独占，同一 lease 等 D2H 完成后才允许 H2D。
+
+`run_scheduled_draft_tokens` 统计送入验证的候选数，`swap_decode_page_waits` 统计为基础页等待的次数，`run_admissions_during_restore` 统计恢复期间准入的新请求数。整批性能另看 `last_completion_s` 和受影响请求的生成停顿。
+
+</details>
+
+<details>
+<summary>架构图源文件与历史状态格式</summary>
+
+[系统总览](diagrams/qwen35-system-overview.excalidraw) · [FP8 GEMM](diagrams/fp8-gemm-pipeline.excalidraw) · [GDN decode](diagrams/gdn-decode-fusion.excalidraw) · [前缀缓存](diagrams/hybrid-prefix-checkpoints.excalidraw) · [抢占恢复](diagrams/hybrid-swap-recovery.excalidraw)
+
+历史 FP8 递归状态的快照大小和容量测量保存在[测试记录的补充测量](rtx5090-benchmark-evidence.md#补充测量)。
+
+</details>

@@ -57,10 +57,11 @@
 <polyline points="640.03,569.30 632.00,575.00 641.61,577.14" fill="none" stroke="#b65869" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="915.00" y="405.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">传输失败（已确认停止）</text>
 <text x="915.00" y="425.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">回收该 generation 后抛错</text>
-<text x="80.00" y="594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">暂停接纳</text>
-<text x="80.00" y="617.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">swapped / restoring 非空时</text>
-<text x="80.00" y="635.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">不接纳新请求；active 持有者</text>
-<text x="80.00" y="653.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">满 max_num_seqs 时也不接纳</text>
+<text x="80.00" y="594.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#26364a" text-anchor="start">恢复期间的准入</text>
+<text x="80.00" y="617.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">有 swapped 排队时暂停接纳</text>
+<text x="80.00" y="635.72" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">仅 H2D 在途时，开启水位且</text>
+<text x="80.00" y="653.66" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">关闭前缀缓存才可接纳新请求</text>
+<text x="80.00" y="671.60" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">仍需满足 KV 预算和状态槽上限</text>
 <text x="1215.00" y="647.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">abort 在途传输：只标记 (seq, generation)，完成后再回收</text>
 <text x="1215.00" y="667.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#b65869" text-anchor="start">确认不了 stream 已停：隔离，之后 schedule 直接报错</text>
 <polyline points="48.00,716.00 1592.00,716.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
@@ -124,7 +125,7 @@
 <text x="80.00" y="1258.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">默认：hybrid_swap_host_bytes=None → 2 GiB，chunk=16 MiB；rollout swap 为 24 GiB，Mooncake 前缀 CPU 为 32 GiB（不同实验）。</text>
 <text x="80.00" y="1278.16" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">max_checkpoints=None 按页数推导；overflow=recompute，preemption_watermark=True；scale 页偏移按 FP32 对齐。</text>
 <rect x="48.00" y="1330.00" width="1544.00" height="220.00" rx="10" fill="#f2edf8" stroke="#d6e0e9" stroke-width="1"/>
-<text x="66.00" y="1361.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">D  /  copy stream 数据路径 · 一个完成 event 同时覆盖 KV 与 GDN</text>
+<text x="66.00" y="1361.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#8062aa" text-anchor="start">D  /  H2D 与 D2H 独立流及 staging · 每笔 event 覆盖 KV 与 GDN</text>
 <text x="70.00" y="1411.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">换出</text>
 <rect x="190.00" y="1384.00" width="130.00" height="44.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
 <text x="255.00" y="1410.81" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="middle">compute_done</text>

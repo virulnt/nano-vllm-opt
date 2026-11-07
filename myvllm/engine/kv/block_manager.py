@@ -64,10 +64,13 @@ class BlockManager:
         policy: str = "lru",
         enable_prefix_cache: bool = True,
         constraint: PrefixConstraint | None = None,
+        *,
+        mtp_kv: bool = False,
     ):
         self.block_size = block_size
         self.enable_prefix_cache = enable_prefix_cache
         self.constraint = constraint
+        self.identity_width = block_size + int(mtp_kv)
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = {}
         self.free_blocks: FreeBlockQueue = make_free_block_queue(policy, self.blocks)
@@ -92,12 +95,19 @@ class BlockManager:
         h.update(np.array(token_ids).tobytes())
         return h.intdigest()
 
+    def _identity_tokens(self, seq: Sequence, index: int) -> list[int]:
+        # 同一物理页还保存 MTP 层：末行融合下一 token 的 embedding，分叉处不能共享或合并。
+        start = index * self.block_size
+        tokens = seq.token_ids[start : start + self.identity_width]
+        if len(tokens) != self.identity_width:
+            raise ValueError(f"块 {index} 的 KV 身份尚不完整")
+        return tokens
+
     def _predicted_hash(self, seq: Sequence, index: int, prefix: int) -> int:
         """预测待写块的内容哈希；不可注册时返回 -1。"""
-        is_open_tail = index == seq.num_blocks - 1 and seq.last_block_num_tokens < self.block_size
-        if is_open_tail:
+        if index * self.block_size + self.identity_width > seq.num_tokens:
             return -1
-        return self.compute_hash(seq.block(index), prefix)
+        return self.compute_hash(self._identity_tokens(seq, index), prefix)
 
     def _allocate_block(self, seq: Sequence, content_hash: int = -1) -> int:
         block_id = self.free_blocks.pop_victim(content_hash)
@@ -152,7 +162,7 @@ class BlockManager:
         h = -1
         block_hashes: list[int] = []
         for i in range(seq.num_blocks - 1):
-            token_ids = seq.block(i)
+            token_ids = self._identity_tokens(seq, i)
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id.get(h, -1)
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
@@ -175,7 +185,7 @@ class BlockManager:
         h = -1
 
         for i in range(num_cached_blocks):
-            token_ids = seq.block(i)
+            token_ids = self._identity_tokens(seq, i)
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id[h]
             block = self.blocks[block_id]
@@ -214,6 +224,17 @@ class BlockManager:
 
         seq.block_table.clear()
         seq.num_cached_tokens = 0
+
+    def release_unused_tail(self, seq: Sequence) -> None:
+        """验证提交后归还未接受 draft 独占的尾页，保留逻辑尾 token 所需页。"""
+        while len(seq.block_table) > seq.num_blocks:
+            block_id = seq.block_table[-1]
+            block = self.blocks[block_id]
+            # draft 页尚未发布，不得与其他请求共享；不回收已提交前缀。
+            assert block.ref_count == 1 and block.hash == -1
+            seq.block_table.pop()
+            block.ref_count = 0
+            self._deallocate_block(block_id)
 
     def release_for_swap(self, seq: Sequence) -> list[tuple[int, bool]]:
         """释放 swap source 的 KV 引用，并返回可回滚记录。"""
@@ -285,7 +306,7 @@ class BlockManager:
             seq.swap_num_blocks,
         )
         for i in range(limit):
-            h = self.compute_hash(seq.block(i), h)
+            h = self.compute_hash(self._identity_tokens(seq, i), h)
             hashes[i] = h
         return hashes
 
@@ -297,7 +318,7 @@ class BlockManager:
                 continue
 
             block_id = self.hash_to_block_id.get(h, -1)
-            if block_id != -1 and self.blocks[block_id].token_ids == seq.block(i):
+            if block_id != -1 and self.blocks[block_id].token_ids == self._identity_tokens(seq, i):
                 plan[i] = block_id
         return plan
 
@@ -359,7 +380,7 @@ class BlockManager:
     ) -> None:
         """发布 block；已有 canonical 时合并重复副本。"""
         block = self.blocks[seq.block_table[index]]
-        token_ids = seq.block(index)
+        token_ids = self._identity_tokens(seq, index)
         canonical_id = self.hash_to_block_id.get(content_hash)
 
         if canonical_id is not None and canonical_id != block.block_id:
@@ -408,9 +429,9 @@ class BlockManager:
         """
         return sum(1 for block_id in seq.block_table if self.blocks[block_id].ref_count == 1)
 
-    def may_append(self, seq: Sequence):
-        # decode 新块内容尚未封闭，走 hashless 分配。
-        target = self._blocks_for(seq.num_tokens)
+    def may_append(self, seq: Sequence, extra_tokens: int = 0):
+        # MTP 提案的临时尾页也走 hashless 分配；提交后由 release_unused_tail 回收。
+        target = self._blocks_for(seq.num_tokens + extra_tokens)
         while len(seq.block_table) < target:
             seq.block_table.append(self._allocate_block(seq))
 
@@ -479,10 +500,9 @@ class BlockManager:
             if h == -1:
                 return -1
         for index in range(start, end):
-            block = seq.block(index)
-            if len(block) != self.block_size:
+            h = self._predicted_hash(seq, index, h)
+            if h == -1:
                 return -1
-            h = self.compute_hash(block, h)
         return h
 
     def block_hash_at(
@@ -519,5 +539,5 @@ class BlockManager:
 
         h = self.blocks[seq.block_table[start - 1]].hash if start > 0 else -1
         for i in range(start, end):
-            h = self.compute_hash(seq.block(i), h)
+            h = self.compute_hash(self._identity_tokens(seq, i), h)
             self._register_block(seq, i, h)

@@ -1,5 +1,7 @@
 from collections import deque
 from dataclasses import dataclass
+from functools import partial
+from itertools import islice
 from typing import Protocol
 
 from myvllm.config import Config
@@ -23,6 +25,8 @@ from myvllm.engine.sequence import Sequence, SequenceStatus
 class SchedulerStats:
     """KV pressure / preemption / swap 累计统计。"""
 
+    scheduled_sequences: int = 0
+    scheduled_draft_tokens: int = 0
     preemptions: int = 0
     recomputed_prefill_tokens: int = 0
     max_kv_utilization: float = 0.0
@@ -32,6 +36,8 @@ class SchedulerStats:
     swap_overflow_recompute: int = 0
     swap_overflow_lease: int = 0
     swap_overflow_pages: int = 0
+    swap_decode_page_waits: int = 0
+    admissions_during_restore: int = 0
     swap_release_waits: int = 0
     # 抢占水位：低水位提前发起的换出、因高水位推迟的准入/换回、同一请求被再次抢占的次数。
     # headroom_deferrals 按调度步计：同一请求被连续推迟 N 步记 N 次，反映被挡的步数而非请求数。
@@ -102,6 +108,7 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
+        self.speculative = config.speculative_method == "mtp"
         enable_prefix_cache = config.enable_prefix_cache
         gpu_index = (
             HybridStateIndex(
@@ -134,6 +141,7 @@ class Scheduler:
                 # 禁用查找不免除 reset：CPU 目录仍须清空，避免对照组残留 warmup 缓存。
                 config.hybrid_state_host_lookup,
                 config.hybrid_state_materialization,
+                mtp_kv=self.speculative,
             )
             if gpu_index is not None
             else None
@@ -157,9 +165,12 @@ class Scheduler:
             config.prefix_cache_eviction_policy,
             enable_prefix_cache,
             self.gdn,
+            mtp_kv=self.speculative,
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.reserve_proposal_pages = config.mtp_reserve_proposal_pages
+        self.wait_for_decode_pages = config.hybrid_swap_wait_for_decode_pages
         self.preemption_recovery = config.preemption_recovery
         self.hybrid_swap_overflow = config.hybrid_swap_overflow
         self.preemption_watermark = config.preemption_watermark
@@ -175,7 +186,6 @@ class Scheduler:
         # 只能由这里显式驱动回收，见 ``LLM.step``。
         self.dead_seq_ids: list[int] = []
         # MTP 投机：decode 行本步验证 1 + k 个位置，k 取上一步 MTP 给出的 draft 数。
-        self.speculative = config.speculative_method == "mtp"
         self.num_speculative_tokens = config.num_speculative_tokens
 
     def _record_kv_utilization(self) -> None:
@@ -269,6 +279,15 @@ class Scheduler:
         self._start_one_hybrid_restore()
         self._record_kv_utilization()
         self._proactive_swap_out()
+        if self.wait_for_decode_pages and self.swapping_out:
+            # 只为本批必需的基础页等一次最老 D2H；draft 缺页仍按容量截短。
+            limit = min(self.max_num_seqs, self.max_num_batched_tokens)
+            demand = sum(self.block_manager.append_demand(s) for s in islice(self.running, limit))
+            oldest = self.swapping_out[0]
+            deficit = demand - len(self.block_manager.free_blocks)
+            if 0 < deficit <= self.block_manager.swap_release_estimate(oldest):
+                self.stats.swap_decode_page_waits += 1
+                self.poll_hybrid_transfers(wait_source=oldest)
         scheduled_seqs = []
         num_batched_tokens = 0
         num_prefill_seqs = 0
@@ -302,14 +321,43 @@ class Scheduler:
             if seq is None:
                 continue
             seq.is_prefill = False
-            self._stage_drafts(seq, self.max_num_batched_tokens - num_batched_tokens)
-            seq.num_scheduled_tokens = 1 + len(seq.draft_tokens)
+            # 基础 decode 页先兑现给整批；可选 draft 不能触发后续请求的抢占。
+            seq.num_scheduled_tokens = 1
             self.block_manager.may_append(seq)
             num_batched_tokens += seq.num_scheduled_tokens
             scheduled_seqs.append(seq)
             kept.append(seq)
         # 成功调度与让位的 decode 序列放回 running 头部，保持 FIFO 与在跑状态
         self.running.extendleft(reversed(kept))
+
+        # 先保护未入本批请求的基础页需求（batch/token budget 或在途换出可能令其暂缓）。
+        # RESTORING 的逻辑尾页在发起 H2D 前已经实际领取，无需另设易失效的计数预留。
+        reserved_blocks = sum(self.block_manager.append_demand(seq) for seq in self.running)
+        bm = self.block_manager
+        # 下轮低水位还会前瞻一个基础 token。连全接受、bonus 和前瞻都放得下时不逐行预测。
+        max_extra_pages = (self.num_speculative_tokens + 1 + self.block_size) // self.block_size
+        guard_next = (self.preemption_watermark and self.speculative and
+                      num_batched_tokens < self.max_num_batched_tokens and
+                      len(bm.free_blocks) - reserved_blocks < len(self.running) * max_extra_pages)
+        if guard_next:
+            reserved_blocks = sum(bm.demand_after(s, min(1 + int(s.num_scheduled_tokens > 0),
+                                                         s.max_tokens - s.num_completion_tokens - 1))
+                                  for s in self.running)
+        for seq in scheduled_seqs:
+            remaining = seq.max_tokens - seq.num_completion_tokens
+            if guard_next and remaining > 1:
+                reserved_blocks -= bm.demand_after(seq, min(2, remaining - 1))
+            self._stage_drafts(seq, self.max_num_batched_tokens - num_batched_tokens + 1, reserved_blocks,
+                               guard_next=guard_next)
+            if seq.draft_tokens:
+                seq.num_scheduled_tokens += len(seq.draft_tokens)
+                num_batched_tokens += len(seq.draft_tokens)
+                bm.may_append(seq)
+            if guard_next and seq.num_scheduled_tokens < remaining:
+                # 已领取验证页；剩余逻辑需求按最晚的未结束位置计，不依赖未来 EOS。
+                reserved_blocks += bm.demand_after(seq, min(2, remaining - seq.num_scheduled_tokens))
+
+        self.stats.scheduled_draft_tokens += num_batched_tokens - len(scheduled_seqs)
 
         # ---- 用剩余 budget 排 prefill（chunked）：不早退，与 decode 同批 ----
         # 停在 prompt 尾部的行留在 waiting 原位，游标越过它继续准入后面的请求；其余行
@@ -320,10 +368,13 @@ class Scheduler:
         state_holders = self._active_state_holders()
         while index < len(self.waiting) and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[index]
-            if self.preemption_recovery == "hybrid_swap" and (self.swapped or self.restoring) and not seq.block_table:
-                # 换回优先于新请求，防止最老快照缺资源而饥饿。
-                # 已持块的分块 prefill 可继续，其增长余量已计入恢复侧 _headroom。
-                break
+            if not seq.block_table and self.preemption_recovery == "hybrid_swap":
+                # 排队快照仍优先。仅 H2D 在途时，目标页和状态槽已领取；无前缀查找的
+                # 新请求可用剩余容量，下面的水位与 slot 检查都包含 restoring。
+                if self.swapped or (self.restoring and (
+                    self.swapping_out or not self.preemption_watermark or self.block_manager.enable_prefix_cache
+                )):
+                    break
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining <= 0:
                 break
@@ -343,6 +394,13 @@ class Scheduler:
                     if seq.gdn.tier == "host" and num_cached_blocks > 0:
                         self._restore_deferred = True
                     break
+                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+            else:
+                num_tokens = seq.num_tokens - seq.num_cached_tokens
+            # 先定本批能否消费，再领取 KV / staging 或插入 compute wait；仅首个 prefill 可分块。
+            if remaining < num_tokens and num_prefill_seqs > 0:
+                break
+            if not seq.block_table:
                 if seq.gdn.tier == "host" and num_cached_blocks > 0:
                     if self._prior_run_holds_restore_resources(seq):
                         self._restore_deferred = True
@@ -355,18 +413,10 @@ class Scheduler:
                         continue
                     if not self._admit_prefix_restore(seq, num_cached_blocks):
                         break
-                    state_holders += 1
-                    # 已接纳：block_table 已绑好、num_cached_tokens 已提交，
-                    # 本轮循环按普通 chunked prefill 排它。
-                    continue
-                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
-            else:
-                num_tokens = seq.num_tokens - seq.num_cached_tokens
-            # 只允许本步「首个」prefill seq 分块，其余需完整放下，避免碎片
-            if remaining < num_tokens and num_prefill_seqs > 0:
-                break
-            if not seq.block_table:
-                self.block_manager.allocate(seq, num_cached_blocks)
+                else:
+                    self.block_manager.allocate(seq, num_cached_blocks)
+                    if self.restoring:
+                        self.stats.admissions_during_restore += 1
                 state_holders += 1
             chunk = min(num_tokens, remaining)
             # 停在可存 GDN 检查点的位置；策略见 ``GDNCheckpointManager.chunk_limit``。
@@ -392,6 +442,9 @@ class Scheduler:
                 # 停在 prompt 尾部：余下至多一块，留在原位下一步收尾，游标越过它。
                 index += 1
 
+        if self.reserve_proposal_pages:
+            self._reserve_mtp_proposal_pages(scheduled_seqs)
+
         # 预留必须晚于全部 allocate：命中槽位在 allocate 里被钉住，之后淘汰才不会
         # 挑中本步正要载入的那一份。预留失败只是这一步没缓存成，不改变调度结果。
         # 被淘汰的条目在这里就决定是否降级：快照要排在本步前向的步末保存之前。
@@ -400,6 +453,7 @@ class Scheduler:
                 self._demote_gpu_victim(victim)
 
         self._record_kv_utilization()
+        self.stats.scheduled_sequences += len(scheduled_seqs)
         if not scheduled_seqs and (
             # 没有任何**可调度**工作时，空步永远是正确结果。本步开头的 poll 恰好完成
             # 最后一笔 in-flight 传输就会走到这里：引擎的循环条件是 is_finished()，而它在
@@ -808,10 +862,12 @@ class Scheduler:
                 self.stats.repeat_preemptions_no_progress += 1
         seq.num_tokens_at_preemption = seq.num_tokens
 
-    def _stage_drafts(self, seq: Sequence, token_budget: int) -> None:
+    def _stage_drafts(self, seq: Sequence, token_budget: int, reserved_blocks: int, *,
+                      guard_next: bool) -> None:
         """把上一步 MTP 给出的 draft 暂存进本步验证；容量不足时缩短或放弃提案。
 
         ``token_budget`` 包含目标模型必跑的第 1 行，因此 draft 还必须给这一行留出预算。
+        ``reserved_blocks`` 保护其他请求欠的基础页；已有尾页内的空间仍可用于 draft。
         少挂 draft 只降低本步能接受的 token 数，不影响输出分布。
         """
         pending, seq.pending_drafts = seq.pending_drafts, []
@@ -819,12 +875,35 @@ class Scheduler:
             return
         # 本步最多提交 len(draft) + 1 个 token，同时受生成配额和 batch token budget 约束。
         remaining = seq.max_tokens - seq.num_completion_tokens
-        draft = pending[: max(0, min(self.num_speculative_tokens, remaining - 1, token_budget - 1))]
-        if not draft:
+        free = max(0, len(self.block_manager.free_blocks) - reserved_blocks)
+        capacity = (len(seq.block_table) + free) * self.block_size - seq.num_tokens
+        if guard_next and remaining - 1 > capacity:
+            # 超过配额前一行就会结束，无需再留页；否则为 bonus 和下一轮前瞻留空间。
+            capacity -= 2
+        draft = pending[: max(0, min(self.num_speculative_tokens, remaining - 1, token_budget - 1, capacity))]
+        if draft:
+            seq.stage_drafts(draft)
+
+    def _reserve_mtp_proposal_pages(self, seqs: list[Sequence]) -> None:
+        """基本准入完成后，为本步 MTP 递推临时补尾页，不为可选工作抢占。
+
+        验证最多接受本步全部行；从最晚锚点再递推 k-1 个位置，便覆盖任何
+        接受长度。否则即便空闲页充足，页边界也会截短下步 draft，改变 Target 验证分组。
+        提案不推进逻辑长度，多余页在 postprocess_speculative 中回收。
+        """
+        if not self.speculative or self.num_speculative_tokens <= 1:
             return
-        seq.stage_drafts(draft)
-        if not self.block_manager.can_append(seq):
-            seq.drop_drafts()
+        bm = self.block_manager
+        reserved = sum(bm.append_demand(seq) for seq in self.running)
+        for seq in seqs:
+            if seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_tokens:
+                continue
+            remaining = seq.max_tokens - (seq.num_completion_tokens - len(seq.draft_tokens))
+            accepted = 1 if seq.is_prefill else seq.num_scheduled_tokens
+            next_drafts = min(self.num_speculative_tokens, max(0, remaining - accepted - 1))
+            extra = max(0, next_drafts - 1)
+            if bm.demand_after(seq, extra) <= max(0, len(bm.free_blocks) - reserved):
+                bm.may_append(seq, extra_tokens=extra)
 
     def preempt_recompute(self, seq: Sequence) -> None:
         """释放 KV/GDN state 并把请求放回 waiting 队首重新 prefill。"""
@@ -929,14 +1008,15 @@ class Scheduler:
         self.dead_seq_ids.append(seq.seq_id)
         return True
 
-    def poll_hybrid_transfers(self) -> None:
+    def poll_hybrid_transfers(self, *, wait_source: Sequence | None = None) -> None:
         """在调度边界提交传输完成，不在 CUDA 回调里提交。"""
         if self.preemption_recovery != "hybrid_swap":
             return
         manager = self._hybrid_swap_manager
         assert manager is not None
         for seq in list(self.swapping_out):
-            if not self._poll_swap_transfer(seq, manager.poll_swap_out, self.swapping_out):
+            poll = partial(manager.poll_swap_out, wait=True) if seq is wait_source else manager.poll_swap_out
+            if not self._poll_swap_transfer(seq, poll, self.swapping_out):
                 continue
             released_blocks = self.block_manager.release_for_swap(seq)
             try:
@@ -988,13 +1068,15 @@ class Scheduler:
         seq = self.swapped[0]
         # 仍驻留 prefix cache 的同内容块直接复用，只有被覆盖的块才占新页；plan 与领块在
         # 同一步内完成，中间不让出调度，命中块才不会在领取前被替换策略淘汰。
-        plan = self.block_manager.plan_swap_restore(seq)
-        # 为现有 decode 和 restored request 的未缓存逻辑尾 token 留页；否则 FIFO restore
-        # 会吃光刚释放的 pool，让两个 boundary request 在 swap/restore 间永久乒乓。
+        bm = self.block_manager
+        # 关闭前缀查找时所有历史页都需从空闲池领取。容量不足的步无需构造或扫描整份 miss 表。
+        plan = bm.plan_swap_restore(seq) if bm.enable_prefix_cache else None
+        history_pages = bm.swap_restore_free_demand(plan) if plan is not None else seq.swap_num_blocks
+        required_free = history_pages + max(0, seq.num_blocks - seq.swap_num_blocks)
+        free = len(bm.free_blocks)
+        if free < required_free:
+            return
         running_headroom = sum(max(0, running.num_blocks - len(running.block_table)) for running in self.running)
-        restored_headroom = max(0, seq.num_blocks - seq.swap_num_blocks)
-        required_free = self.block_manager.swap_restore_free_demand(plan) + restored_headroom
-        free = len(self.block_manager.free_blocks)
         # 换回视野可短于准入的一整块，但 demand_after(..., 0) 仍覆盖当前欠尾页。
         headroom = (
             self._headroom([seq], growth_tokens=self.hybrid_swap_restore_headroom_tokens)
@@ -1004,12 +1086,21 @@ class Scheduler:
             if free >= required_free + running_headroom:
                 self.stats.headroom_deferrals += 1
             return
-        h2d_blocks = self.block_manager.allocate_for_swap_restore(seq, plan)
+        if plan is None:
+            plan = [-1] * seq.swap_num_blocks
+        h2d_blocks = bm.allocate_for_swap_restore(seq, plan)
+        restore_blocks = list(seq.block_table)
+        cached_tokens = seq.num_cached_tokens
         try:
-            record = manager.start_restore(seq.seq_id, seq.swap_generation, list(seq.block_table), list(h2d_blocks))
+            # 准入检查的尾页必须真正归本请求持有，直到完成/取消/失败后回收。
+            # 尾页没有 host 内容；H2D 仍只传 checkpoint 对应的历史页与掩码。
+            self.block_manager.may_append(seq)
+            record = manager.start_restore(seq.seq_id, seq.swap_generation, restore_blocks, list(h2d_blocks))
             self.stats.swap_in_bytes += record.restore_h2d_bytes
         except Exception:
             self.block_manager.deallocate(seq)
+            # 启动前失败尚未消费 host checkpoint；回滚目标页不能抹掉其恢复边界。
+            seq.num_cached_tokens = cached_tokens
             raise
         self.stats.swap_restore_reused_blocks += len(plan) - h2d_blocks.count(True)
         self.stats.swap_restore_h2d_blocks += h2d_blocks.count(True)
@@ -1101,22 +1192,18 @@ class Scheduler:
                     self._settle_hybrid_checkpoint(seq)
                     seq.num_cached_tokens += seq.num_scheduled_tokens
                 seq.num_scheduled_tokens = 0
-            elif seq.is_prefill:
+            elif seq.is_prefill or not seq.draft_tokens:
+                # MTP 页身份包含末行的后继：先提交采样 token，再发布本步实际写满的页。
+                if accepted:
+                    seq.append_token(accepted[0])
+                elif not seq.is_prefill:
+                    raise RuntimeError("无 draft 的 decode 行未返回 token")
                 self.block_manager.hash_blocks(seq)
                 self._settle_hybrid_checkpoint(seq)
                 seq.num_cached_tokens += seq.num_scheduled_tokens
                 seq.num_scheduled_tokens = 0
                 if not accepted:
                     continue
-                seq.append_token(accepted[0])
-                self._check_finish(seq, accepted[0])
-            elif not seq.draft_tokens:
-                # k=0 的验证行就是普通 decode。
-                self.block_manager.hash_blocks(seq)
-                self._settle_hybrid_checkpoint(seq)
-                seq.num_cached_tokens += seq.num_scheduled_tokens
-                seq.num_scheduled_tokens = 0
-                seq.append_token(accepted[0])
                 self._check_finish(seq, accepted[0])
             else:
                 self._drop_hybrid_checkpoint(seq)
@@ -1128,6 +1215,7 @@ class Scheduler:
                     seq.num_cached_tokens += seq.num_scheduled_tokens
                 seq.num_scheduled_tokens = 0
             if not seq.is_finished:
+                self.block_manager.release_unused_tail(seq)
                 seq.pending_drafts = list(draft)
 
     def _truncate_on_stop(self, seq: Sequence, accepted: list[int]) -> list[int]:

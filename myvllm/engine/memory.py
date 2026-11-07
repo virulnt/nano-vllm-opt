@@ -111,12 +111,13 @@ def plan_kv_memory(config, before_gdn: MemoryProfile, after_gdn: MemoryProfile) 
     block_bytes = kv_block_bytes(hf_config, config.kvcache_block_size, config.kvcache_dtype)
     max_blocks = (config.max_model_len + config.kvcache_block_size - 1) // config.kvcache_block_size
     swap_reserve = 0
+    chunk_blocks = 0
     if config.preemption_recovery == "hybrid_swap":
-        # 一个 KV chunk、一份 GDN state 和 index 表会与前向同时常驻；chunk 至多一个
-        # 满长度 checkpoint，按上界预留，避免 KV 池静默超出 gpu_memory_utilization。
+        # H2D / D2H 各自持有一个 KV chunk 和一份 GDN scratch；index 按 lease 独占，
+        # 两个方向可共用同一表。按实际整块几何预留，避免双 stream 静默挤占 KV 预算。
+        chunk_blocks = min(config.hybrid_swap_chunk_bytes // block_bytes, max_blocks)
         swap_reserve = (
-            min(config.hybrid_swap_chunk_bytes, max_blocks * block_bytes)
-            + hybrid_state_bytes(hf_config, 1, config.gdn_state_dtype)
+            2 * (chunk_blocks * block_bytes + hybrid_state_bytes(hf_config, 1, config.gdn_state_dtype))
             + config.hybrid_swap_max_checkpoints * max_blocks * torch.int64.itemsize
         )
     profile = after_gdn
@@ -138,9 +139,7 @@ def plan_kv_memory(config, before_gdn: MemoryProfile, after_gdn: MemoryProfile) 
     return KVMemoryPlan(
         swap_reserve,
         block_bytes,
-        min(config.hybrid_swap_chunk_bytes // block_bytes, max_blocks)
-        if config.preemption_recovery == "hybrid_swap"
-        else 0,
+        chunk_blocks,
         max_blocks,
         num_blocks,
         budget,

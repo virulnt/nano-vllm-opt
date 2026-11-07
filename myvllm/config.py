@@ -83,11 +83,13 @@ class Config:
     hybrid_swap_max_checkpoints: int | None = None
     hybrid_swap_overflow: str = "recompute"
     # 抢占水位（两种恢复方式都生效）：默认准入与换回给每个活动请求留出再长一块的余量（高水位），
-    # hybrid_swap 下按下一步的确定需求提前一步换出（低水位）。False 时与旧行为逐位一致，供对照。
+    # hybrid_swap 下按下一步的确定需求提前一步换出（低水位）。False 只关闭水位策略，基础页与恢复尾页的保护仍生效。
     preemption_watermark: bool = True
     # 仅 hybrid_swap 换回的增长预留视野；None 保持一整块，显式 0..block_size 用于受控对照。
     # 不改变新请求准入或主动换出；0 仍预留本步欠的尾页，不保证恢复后免于再次抢占。
     hybrid_swap_restore_headroom_tokens: int | None = None
+    # Experimental: only wait for D2H when its pages can admit blocked decode rows.
+    hybrid_swap_wait_for_decode_pages: bool = False
     hybrid_swap_chunk_bytes: int = 16 * 2**20
     hybrid_swap_host_bytes: int | None = None
 
@@ -101,6 +103,9 @@ class Config:
     speculative_method: str | None = None
     num_speculative_tokens: int = DEFAULT_NUM_SPECULATIVE_TOKENS
     mtp_model: str | None = None
+    # Cross-page proposals can change greedy output on SM120; diagnostic use only.
+    mtp_reserve_proposal_pages: bool = False
+    mtp_causal_row_attention: bool = False
     mtp_draft_cuda_graph: bool = False
     # 仅保留 FP8 配置值，用于显式配置与 benchmark 记录；不改变 Target Head 精度。
     mtp_draft_head_quantization: str = "fp8"

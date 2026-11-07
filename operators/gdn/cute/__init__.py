@@ -1,6 +1,7 @@
 """Qwen3.5-9B CuTe Raw Decode 实验入口，不参与 serving 的默认分派。"""
 
 import math
+from functools import cache
 
 import torch
 
@@ -59,6 +60,27 @@ def verify5_conv_gated(qkv, ba, z, A_log, dt_bias, pool, slots, writes, cu, hist
     return out
 
 
+@cache
+def _is_rtx5090(device):
+    return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"
+
+
+def _auto_plan(device, batch, rows, verify_width):
+    cap = torch.cuda.get_device_capability(device)
+    if verify_width is not None and cap == (12, 0) and _is_rtx5090(device):
+        full = rows == 5 * batch
+        if verify_width == 5:
+            if batch == 1 and full:
+                return 32, (8, True)
+            if batch == 4:
+                return (128, (2, True)) if full else (32, (8, False))
+            if batch == 16 and full:
+                return 128, (8, True)
+    if cap in {(8, 9), (12, 0)}:
+        return (32 if batch <= 4 else 64), None
+    return 128, None
+
+
 def _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_tile, scale, eps, metadata, conv=None):
     tensors = (mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out)
     device = mixed_qkv.device
@@ -99,18 +121,7 @@ def _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_til
         return out
     verify5 = None
     if v_tile is None:
-        cap = torch.cuda.get_device_capability(device)
-        full = rows == 5 * batch
-        if (metadata is not None and cap == (12, 0) and writes.size(1) == 5
-                and (batch == 4 or (batch in (1, 16) and full))
-                and torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"):
-            # 只替换实测的几何；不读取 device 上的 verify_cu 来分派，capture 与 replay 契约不变。
-            v_tile, split = {1: (32, 8), 4: (128, 2) if full else (32, 8), 16: (128, 8)}[batch]
-            verify5 = (split, full)
-        elif cap in {(8, 9), (12, 0)}:
-            v_tile = 32 if batch <= 4 else 64
-        else:
-            v_tile = 128
+        v_tile, verify5 = _auto_plan(device, batch, rows, writes.size(1) if metadata is not None else None)
     if conv is not None:
         if verify5 is None or batch != 1 or rows != 5:
             raise ValueError("fused conv requires the RTX 5090 full B=1 Verify5 plan")

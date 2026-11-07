@@ -229,6 +229,8 @@ class HybridStateCheckpoint:
     destination_slot: int | None = None
     source_released: bool = False
     event: torch.cuda.Event | None = None
+    # FAILED 会覆盖 phase；保留本次传输的 stream，故障收尾不能误等另一方向。
+    stream: torch.cuda.Stream | None = None
     error: BaseException | None = None
     swap_out_started_at: float | None = None
     swap_out_ready_at: float | None = None
@@ -240,6 +242,34 @@ class HybridStateCheckpoint:
     restore_h2d_blocks: int = 0
     restore_h2d_chunks: int = 0
     restore_h2d_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class SwapTransferLane:
+    """同方向串行复用 scratch；不同方向的 DMA 与 gather/scatter 不共享 scratch。"""
+
+    stream: torch.cuda.Stream
+    payload: torch.Tensor
+    scale: torch.Tensor | None
+    gdn: tuple[torch.Tensor, ...]
+
+    @classmethod
+    def allocate(cls, payload, scale_cache, state_pool, chunk_blocks: int) -> SwapTransferLane:
+        device = payload.device
+        return cls(
+            stream=torch.cuda.Stream(device=device),
+            payload=torch.empty(
+                (chunk_blocks, *payload.shape[:2], *payload.shape[3:]), dtype=payload.dtype, device=device
+            ),
+            scale=(
+                torch.empty(
+                    (chunk_blocks, *scale_cache.shape[:2], *scale_cache.shape[3:]),
+                    dtype=scale_cache.dtype, device=device,
+                )
+                if scale_cache is not None else None
+            ),
+            gdn=tuple(torch.empty(shape, dtype=dtype, device=device) for _, shape, dtype in state_pool.layout.fields),
+        )
 
 
 class HybridSwapManager:
@@ -282,7 +312,6 @@ class HybridSwapManager:
         self.gdn_checkpoint_bytes = geometry.gdn_bytes
         self.gdn_pages_per_checkpoint = geometry.gdn_pages_per_checkpoint
 
-        self.copy_stream = torch.cuda.Stream(device=payload.device)
         self._records: dict[tuple[int, int], HybridStateCheckpoint] = {}
         self._free_leases = list(range(max_checkpoints - 1, -1, -1))
         self._free_pages = list(range(geometry.page_count - 1, -1, -1))
@@ -313,31 +342,18 @@ class HybridSwapManager:
         # 先落到临时 pageable 缓冲再搬，pageable D2H 还会阻塞调度线程。转置只发生在 GPU 侧的
         # gather / scatter 里。
         chunk_shape = (chunk_blocks, *payload.shape[:2], *payload.shape[3:])
-        self.payload_staging = torch.empty(
-            chunk_shape,
-            dtype=payload.dtype,
-            device=payload.device,
-        )
+        self.d2h = SwapTransferLane.allocate(payload, scale_cache, state_pool, chunk_blocks)
+        self.h2d = SwapTransferLane.allocate(payload, scale_cache, state_pool, chunk_blocks)
         payload_bytes = self.host_arena[:, : geometry.payload_page_bytes]
         self.payload_host = payload_bytes.view(payload.dtype).view(geometry.page_count, *chunk_shape)
 
         if scale_cache is None:
-            self.scale_staging = self.scale_host = None
+            self.scale_host = None
         else:
             scale_chunk_shape = (chunk_blocks, *scale_cache.shape[:2], *scale_cache.shape[3:])
-            self.scale_staging = torch.empty(
-                scale_chunk_shape,
-                dtype=scale_cache.dtype,
-                device=payload.device,
-            )
             scale_start = geometry.payload_page_bytes
             scale_bytes = self.host_arena[:, scale_start : scale_start + geometry.scale_page_bytes]
             self.scale_host = scale_bytes.view(scale_cache.dtype).view(geometry.page_count, *scale_chunk_shape)
-
-        # GDN 在 host arena 按 [conv | recurrent] 跨页；staging 保持活动态格式，逐字段拷贝。
-        self.gdn_staging = tuple(
-            torch.empty(shape, dtype=dtype, device=payload.device) for _, shape, dtype in state_pool.layout.fields
-        )
 
     @property
     def active_count(self) -> int:
@@ -435,16 +451,17 @@ class HybridSwapManager:
             )
             cursor += count
 
-    def _gdn_staging_bytes(self):
+    @staticmethod
+    def _gdn_staging_bytes(lane: SwapTransferLane):
         """按字段顺序返回 ``(逻辑起点, 字节视图)``；逻辑偏移即该字段在 host 字节流中的位置。"""
         offset = 0
-        for field in self.gdn_staging:
+        for field in lane.gdn:
             flat = field.view(torch.uint8).view(-1)
             yield offset, flat
             offset += flat.numel()
 
     def _copy_gdn_to_host(self, record: HybridStateCheckpoint) -> None:
-        for start, flat in self._gdn_staging_bytes():
+        for start, flat in self._gdn_staging_bytes(self.d2h):
             for page_id, page_offset, source_offset, count in self._gdn_spans(record, start, flat.numel()):
                 self.host_arena[page_id, page_offset : page_offset + count].copy_(
                     flat[source_offset : source_offset + count],
@@ -452,7 +469,7 @@ class HybridSwapManager:
                 )
 
     def _copy_gdn_from_host(self, record: HybridStateCheckpoint) -> None:
-        for start, flat in self._gdn_staging_bytes():
+        for start, flat in self._gdn_staging_bytes(self.h2d):
             for page_id, page_offset, destination_offset, count in self._gdn_spans(record, start, flat.numel()):
                 flat[destination_offset : destination_offset + count].copy_(
                     self.host_arena[page_id, page_offset : page_offset + count],
@@ -467,17 +484,19 @@ class HybridSwapManager:
         """标记失败，并跟踪已排队 copy 的完成状态。"""
         record.error = error
         record.phase = TransferPhase.FAILED
+        assert record.stream is not None
         try:
-            with torch.cuda.stream(self.copy_stream):
+            with torch.cuda.stream(record.stream):
                 record.event = self._transfer_events[record.lease]
-                record.event.record(self.copy_stream)
+                record.event.record(record.stream)
         except (RuntimeError, TypeError, ValueError):
             # event 无法记录时，回收前必须同步确认 stream 已停止。
             record.event = None
 
     def _confirm_failed_stream_stopped(self, record: HybridStateCheckpoint) -> None:
+        assert record.stream is not None
         try:
-            self.copy_stream.synchronize()
+            record.stream.synchronize()
         except RuntimeError as error:
             record.error = error
             raise HybridTransferQuarantined(
@@ -546,6 +565,7 @@ class HybridSwapManager:
             host_chunks=host_chunks,
             gdn_pages=gdn_pages,
             phase=TransferPhase.SWAPPING_OUT,
+            stream=self.d2h.stream,
             swap_out_started_at=monotonic(),
         )
         self._records[key] = record
@@ -554,8 +574,8 @@ class HybridSwapManager:
             compute_done = self._compute_events[lease]
             compute_done.record(torch.cuda.current_stream(self.payload.device))
 
-            with torch.cuda.stream(self.copy_stream):
-                self.copy_stream.wait_event(compute_done)
+            with torch.cuda.stream(self.d2h.stream):
+                self.d2h.stream.wait_event(compute_done)
                 indexes = self._fill_indexes(lease, block_ids)
 
                 for chunk_id, start, count in self._chunk_spans(record):
@@ -565,33 +585,33 @@ class HybridSwapManager:
                         self.payload,
                         2,
                         chunk_indexes,
-                        out=self.payload_staging[:count].movedim(0, 2),
+                        out=self.d2h.payload[:count].movedim(0, 2),
                     )
                     self.payload_host[chunk_id, :count].copy_(
-                        self.payload_staging[:count],
+                        self.d2h.payload[:count],
                         non_blocking=True,
                     )
 
                     if self.scale_cache is not None:
-                        assert self.scale_staging is not None and self.scale_host is not None
+                        assert self.d2h.scale is not None and self.scale_host is not None
                         torch.index_select(
                             self.scale_cache,
                             2,
                             chunk_indexes,
-                            out=self.scale_staging[:count].movedim(0, 2),
+                            out=self.d2h.scale[:count].movedim(0, 2),
                         )
                         self.scale_host[chunk_id, :count].copy_(
-                            self.scale_staging[:count],
+                            self.d2h.scale[:count],
                             non_blocking=True,
                         )
 
-                for staging, source in zip(self.gdn_staging, self.state_pool.slot_fields(source_slot), strict=True):
+                for staging, source in zip(self.d2h.gdn, self.state_pool.slot_fields(source_slot), strict=True):
                     staging.copy_(source, non_blocking=True)
                 self._copy_gdn_to_host(record)
 
                 # KV 与 GDN 共用一个 completion event。
                 record.event = self._transfer_events[lease]
-                record.event.record(self.copy_stream)
+                record.event.record(self.d2h.stream)
 
         except (RuntimeError, TypeError, ValueError) as error:
             self._mark_failed(record, error)
@@ -602,8 +622,10 @@ class HybridSwapManager:
         self,
         record: HybridStateCheckpoint,
         failure: str,
+        *,
+        wait: bool = False,
     ) -> bool:
-        """非阻塞查询 transfer；失败时显式抛错。"""
+        """默认轮询；阻塞路径等待同一个 completion event 并沿用失败隔离。"""
         if record.phase is TransferPhase.FAILED:
             if not self._failed_copy_ready(record):
                 return False
@@ -611,6 +633,9 @@ class HybridSwapManager:
 
         assert record.event is not None
         try:
+            if wait:
+                record.event.synchronize()
+                return True
             return record.event.query()
         except RuntimeError as error:
             record.error = error
@@ -618,15 +643,15 @@ class HybridSwapManager:
             self._confirm_failed_stream_stopped(record)
             raise RuntimeError(failure) from error
 
-    def poll_swap_out(self, seq_id: int, generation: int) -> bool:
-        """轮询完整 D2H checkpoint 是否完成。"""
+    def poll_swap_out(self, seq_id: int, generation: int, *, wait: bool = False) -> bool:
+        """检查完整 D2H checkpoint；等待时也只同步此 lease 的完成事件。"""
         record = self._record(seq_id, generation)
         if record.phase not in (
             TransferPhase.FAILED,
             TransferPhase.SWAPPING_OUT,
         ):
             return record.phase is TransferPhase.SWAPPED
-        if not self._transfer_ready(record, "hybrid swap D2H 失败"):
+        if not self._transfer_ready(record, "hybrid swap D2H 失败", wait=wait):
             return False
 
         record.phase = TransferPhase.SWAPPED
@@ -669,6 +694,7 @@ class HybridSwapManager:
         destination_slot = self.state_pool.reserve_slot(seq_id)
         record.destination_slot = destination_slot
         record.phase = TransferPhase.RESTORING
+        record.stream = self.h2d.stream
         record.restore_started_at = monotonic()
         record.cleanup_ready = False
         record.restore_h2d_blocks = 0
@@ -679,8 +705,8 @@ class HybridSwapManager:
             compute_done = self._compute_events[record.lease]
             compute_done.record(torch.cuda.current_stream(self.payload.device))
 
-            with torch.cuda.stream(self.copy_stream):
-                self.copy_stream.wait_event(compute_done)
+            with torch.cuda.stream(self.h2d.stream):
+                self.h2d.stream.wait_event(compute_done)
                 # index 只装 miss 目标块，按 chunk 顺序紧排：每个 chunk 的 scatter
                 # index 是其中连续一段，不必再在 device 上按 miss 位置 gather。
                 miss_block_ids = [block_id for block_id, h2d in zip(block_ids, h2d_blocks) if h2d]
@@ -698,13 +724,13 @@ class HybridSwapManager:
                     num_misses = 0
                     for run_start, run_end in miss_runs:
                         run_len = run_end - run_start
-                        self.payload_staging[num_misses : num_misses + run_len].copy_(
+                        self.h2d.payload[num_misses : num_misses + run_len].copy_(
                             self.payload_host[chunk_id, run_start:run_end],
                             non_blocking=True,
                         )
                         if self.scale_cache is not None:
-                            assert self.scale_staging is not None and self.scale_host is not None
-                            self.scale_staging[num_misses : num_misses + run_len].copy_(
+                            assert self.h2d.scale is not None and self.scale_host is not None
+                            self.h2d.scale[num_misses : num_misses + run_len].copy_(
                                 self.scale_host[chunk_id, run_start:run_end],
                                 non_blocking=True,
                             )
@@ -725,24 +751,24 @@ class HybridSwapManager:
                     self.payload.view(torch.uint8).index_copy_(
                         2,
                         scatter_indexes,
-                        self.payload_staging[:num_misses].view(torch.uint8).movedim(0, 2),
+                        self.h2d.payload[:num_misses].view(torch.uint8).movedim(0, 2),
                     )
                     if self.scale_cache is not None:
                         self.scale_cache.index_copy_(
                             2,
                             scatter_indexes,
-                            self.scale_staging[:num_misses].movedim(0, 2),
+                            self.h2d.scale[:num_misses].movedim(0, 2),
                         )
 
                 self._copy_gdn_from_host(record)
                 for destination, staging in zip(
-                    self.state_pool.slot_fields(destination_slot), self.gdn_staging, strict=True
+                    self.state_pool.slot_fields(destination_slot), self.h2d.gdn, strict=True
                 ):
                     destination.copy_(staging, non_blocking=True)
 
                 # KV 与 GDN 恢复完成后统一发布 event。
                 record.event = self._transfer_events[record.lease]
-                record.event.record(self.copy_stream)
+                record.event.record(self.h2d.stream)
 
         except (RuntimeError, TypeError, ValueError) as error:
             self._mark_failed(record, error)
@@ -829,9 +855,9 @@ class HybridSwapManager:
         blocks = record.num_blocks
         result = {
             "kv_payload": (self.payload[:, :, :blocks].numel() * self.payload.element_size()),
-            "gdn_conv": self.gdn_staging[0].numel() * self.gdn_staging[0].element_size(),
+            "gdn_conv": self.d2h.gdn[0].numel() * self.d2h.gdn[0].element_size(),
             # FP8 活动态时含负载与缩放因子两段。
-            "gdn_recurrent": sum(field.numel() * field.element_size() for field in self.gdn_staging[1:]),
+            "gdn_recurrent": sum(field.numel() * field.element_size() for field in self.d2h.gdn[1:]),
             "kv_scale": (
                 0
                 if self.scale_cache is None

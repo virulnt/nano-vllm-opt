@@ -303,7 +303,8 @@ class ModelRunner:
             key_lengths.append(end)
             fresh = start == 0
             # fresh 读原精度 K/V，其余读分页缓存；单 query 的缓存行单独走 decode kernel。
-            group_keys.append((fresh, not fresh and seqlen_q == 1))
+            verify_rows = self.config.mtp_causal_row_attention and not seq.is_prefill and not fresh
+            group_keys.append((fresh, not verify_rows and not fresh and seqlen_q == 1, verify_rows))
             has_cached |= not fresh
             block_table_rows.append(seq.block_table)
             if not seq.block_table:  # warmup
@@ -335,7 +336,7 @@ class ModelRunner:
             groups = []
             run_start = 0
             while run_start < len(seqs):
-                run_fresh, run_decode = group_keys[run_start]
+                run_fresh, run_decode, run_verify = group_keys[run_start]
                 run_end = run_start + 1
                 while run_end < len(seqs) and group_keys[run_end] == group_keys[run_start]:
                     run_end += 1
@@ -361,7 +362,7 @@ class ModelRunner:
                             query_lengths[run_start:run_end], key_lengths[run_start:run_end],
                             None if run_fresh else block_table_rows[run_start:run_end],
                             # 同一步各分组的规划要同时有效，各用一个 wrapper；第 0 组复用不分组时的 wrapper。
-                            decode=run_decode, plan_key=len(groups) or None,
+                            decode=run_decode, verify_rows=run_verify, plan_key=len(groups) or None,
                         ),
                     )
                 )
@@ -386,16 +387,18 @@ class ModelRunner:
             state_slots=state_slots,
             gdn_exports=gdn_exports,
             attention_plan=(self._prepare_attention(
-                query_lengths, key_lengths, block_table_rows if has_cached else None,
+                query_lengths, key_lengths, block_table_rows if has_cached else None, verify_rows=group_keys[0][2],
             ) if prefill_groups is None else None),
         )
         return input_ids, positions
 
-    def _prepare_attention(self, query_lengths, key_lengths, block_tables=None, **kwargs):
+    def _prepare_attention(self, query_lengths, key_lengths, block_tables=None, *, verify_rows=False, **kwargs):
         """FlashInfer 只在 prepare 阶段规划；不在 attention 层内读取 host 元数据。"""
         runtime = getattr(self, "attention_runtime", None)
         if runtime is None:
             return None
+        if verify_rows:
+            return runtime.prepare_verify_rows(query_lengths, key_lengths, block_tables, plan_key=kwargs.get("plan_key"))
         return runtime.prepare(query_lengths, key_lengths, block_tables, **kwargs)
 
     def _decode_replays_graph(self, batch: int) -> bool:
@@ -642,8 +645,13 @@ class ModelRunner:
             if graphs is not None and graphs.can_replay(seqs):
                 # 纯验证批：metadata 写进持久缓冲后回放；checkpoint 等接受边界确定后在 graph 外保存。
                 hidden, context = graphs.replay(seqs, self.hybrid_state_pool)
-                rows = len(seqs) * graphs.tokens
+                rows = hidden.size(0)
                 input_ids, positions = graphs.input_ids[:rows], graphs.positions[:rows]
+            elif graphs is not None and (groups := graphs.replay_groups(seqs)):
+                hidden = self._replay_verify_groups(seqs, groups)
+                # 子图的 metadata 仅覆盖最后一组；MTP 首遍仍消费原批真实的变长行布局。
+                input_ids, positions = self.prepare_prefill(seqs)
+                context = get_context()
             else:
                 input_ids, positions = self.prepare_prefill(seqs)
                 context = get_context()
@@ -689,22 +697,28 @@ class ModelRunner:
         finally:
             reset_context()
 
-    def _mtp_draft_horizon(self, seqs, accepted_lists) -> int:
-        """下步最多会消费的 draft 数；为目标验证的 correction/bonus 保留一格预算。"""
-        horizon = 0
-        k = self.config.num_speculative_tokens
-        for seq, accepted in zip(seqs, accepted_lists, strict=True):
-            if not accepted or (not seq.ignore_eos and self.config.eos in accepted):
-                continue
-            committed = seq.num_completion_tokens - len(seq.draft_tokens) + len(accepted)
-            horizon = max(horizon, seq.max_tokens - committed - 1)
-            if horizon >= k:
-                return k
-        return horizon
+    def _replay_verify_groups(self, seqs, groups):
+        offsets = [0, *accumulate(seq.num_scheduled_tokens for seq in seqs)]
+        hidden = None
+        for group in groups:
+            part, _ = self.spec_graphs.replay([seqs[i] for i in group], self.hybrid_state_pool)
+            if hidden is None:
+                hidden = part.new_empty((offsets[-1], *part.shape[1:]))
+            # bucket 的输出会被下次 replay 覆盖；在同一 stream 上立即写回原批位置。
+            rows = [r for i in group for r in range(offsets[i], offsets[i + 1])]
+            hidden.index_copy_(0, _to_device(rows, torch.int64), part)
+        return hidden
+
+    def _mtp_draft_limit(self, seq, accepted) -> int:
+        if not accepted or (not seq.ignore_eos and self.config.eos in accepted):
+            return 0
+        committed = seq.num_completion_tokens - len(seq.draft_tokens) + len(accepted)
+        # 下轮验证除候选外还可能提交一个 correction/bonus。
+        return max(0, min(self.config.num_speculative_tokens, seq.max_tokens - committed - 1))
 
     def _propose(self, seqs, spans, accepted_lists, hidden, input_ids, positions, context) -> list[list[int]]:
         """MTP 出 draft：首遍覆盖本批全部行（补齐 MTP 层 KV），其后单 token 递推。"""
-        k = self._mtp_draft_horizon(seqs, accepted_lists)
+        limits = [self._mtp_draft_limit(seq, accepted) for seq, accepted in zip(seqs, accepted_lists, strict=True)]
         host_next: list[int] = []
         anchors: list[tuple[int, int, int]] = []  # (seq 下标, 首遍输出行, 该行位置)
         for index, (seq, (offset, rows), accepted) in enumerate(zip(seqs, spans, accepted_lists, strict=True)):
@@ -732,7 +746,8 @@ class ModelRunner:
         drafts: list[list[int]] = [[] for _ in seqs]
         if not anchors:
             return drafts
-        if not k:
+        anchors = [anchor for anchor in anchors if limits[anchor[0]]]
+        if not anchors:
             # 仍需等待首遍 KV 写入完成，再让调度器结算和释放页。
             torch.cuda.current_stream().synchronize()
             return drafts
@@ -745,12 +760,13 @@ class ModelRunner:
         # 递推期间 draft 留在 device 上，结束后一次搬回 host，避免每步一次同步。
         produced = [(list(range(len(anchors))), current_tokens)]
         members = list(range(len(anchors)))
-        for step in range(1, k):
+        for step in range(1, max(limits)):
             # 位置 = 锚点位置 + step；块表覆盖不到的序列停在这里（下一步 draft 变少）。
             keep = [
                 i
                 for i, member in enumerate(members)
-                if anchors[member][2] + step < len(seqs[anchors[member][0]].block_table) * self.block_size
+                if step < limits[anchors[member][0]]
+                and anchors[member][2] + step < len(seqs[anchors[member][0]].block_table) * self.block_size
             ]
             if not keep:
                 break
