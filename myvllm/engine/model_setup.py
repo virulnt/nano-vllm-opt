@@ -64,7 +64,7 @@ def _check_cute_gemm_support() -> None:
     try:
         import cutlass.cute  # noqa: F401
     except ImportError as exc:
-        raise RuntimeError("CuTe FP8 GEMM 需要 nvidia-cutlass-dsl==4.6.1") from exc
+        raise RuntimeError("CuTe FP8 GEMM 需要安装 pyproject.toml 中指定的 nvidia-cutlass-dsl") from exc
     if torch.cuda.get_device_capability() < (8, 9):
         raise RuntimeError("CuTe FP8 GEMM 需要 sm_89+ FP8 tensor core")
 
