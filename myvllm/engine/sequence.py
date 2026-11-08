@@ -57,6 +57,8 @@ class Sequence:
         self.num_preemptions = 0
         # 上次被抢占时的逻辑长度；再次被抢占时长度没变，说明恢复后一个 token 都没产出。
         self.num_tokens_at_preemption = -1
+        # 重算抢占时已写过 KV 的最远边界；前缀命中和未处理的尾 token 不计入重算。
+        self.recompute_until = 0
         # 字段约束见 GDNPrefixState；仅由 Scheduler 及其委托的 BlockManager 写入。
         self.gdn = GDNPrefixState()
         self.temperature = sampling_params.temperature

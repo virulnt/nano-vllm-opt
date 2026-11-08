@@ -608,13 +608,15 @@ class HostCheckpointIndex:
         else:
             self._pins[slot] = remaining
 
-    def reset(self) -> None:
-        """清空目录；存在 pin 或 capture 时禁止重置。"""
+    def check_resettable(self) -> None:
         if self._pins:
             raise RuntimeError(f"仍有 {len(self._pins)} 个 host 检查点槽位被钉住，不能重置目录")
         if self._capturing:
             raise RuntimeError(f"仍有 {len(self._capturing)} 份 host 检查点在传输，不能重置目录")
 
+    def reset(self) -> None:
+        """清空目录；存在 pin 或 capture 时禁止重置。"""
+        self.check_resettable()
         self._epoch += 1
         self._hash_to_slot.clear()
         self._slot_hash = [-1] * self.capacity
@@ -693,7 +695,9 @@ class GDNCheckpointManager:
         return True
 
     def reset(self) -> None:
-        """清空 GPU / Host 两层目录。"""
+        """两个目录都能重置时才清除已发布的前缀。"""
+        if self.host is not None:
+            self.host.check_resettable()
         self.gpu.reset()
         if self.host is not None:
             self.host.reset()

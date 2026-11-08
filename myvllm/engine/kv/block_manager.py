@@ -1,3 +1,4 @@
+from collections import Counter
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -428,6 +429,15 @@ class BlockManager:
         真实空闲数重新判断。
         """
         return sum(1 for block_id in seq.block_table if self.blocks[block_id].ref_count == 1)
+
+    def release_estimate_for_batch(self, seqs: list[Sequence]) -> int:
+        """同批结束的请求只有共同放掉一页的最后一个引用，该页才会回池。"""
+        if len(seqs) < 2:
+            return self.swap_release_estimate(seqs[0]) if seqs else 0
+        if not self.enable_prefix_cache:
+            return sum(len(seq.block_table) for seq in seqs)
+        refs = Counter(block_id for seq in seqs for block_id in seq.block_table)
+        return sum(count == self.blocks[block_id].ref_count for block_id, count in refs.items())
 
     def may_append(self, seq: Sequence, extra_tokens: int = 0):
         # MTP 提案的临时尾页也走 hashless 分配；提交后由 release_unused_tail 回收。

@@ -840,5 +840,7 @@ class ModelRunner:
 
     def release_sequence_states(self, seq_ids: list[int]) -> None:
         """释放 finish/abort/preempt 序列拥有的 GDN persistent state。"""
+        for seq_id in seq_ids:
+            self._speculative_verify_slots.pop(seq_id, None)
         if self.hybrid_state_pool is not None:
             self.hybrid_state_pool.release(seq_ids)

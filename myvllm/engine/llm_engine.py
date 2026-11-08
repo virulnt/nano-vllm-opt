@@ -6,11 +6,10 @@ import torch
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 
-from myvllm.config import Config
+from myvllm.config import Config, SamplingParams
 from myvllm.engine.scheduler import Scheduler
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.worker import GPUWorker
-from myvllm.config import SamplingParams
 
 
 def _finish_reason(seq: Sequence, eos: int) -> str:
@@ -71,15 +70,23 @@ class LLM:
         Args:
             prompt: 原始文本或已编码 token id。
             sampling_params: 该请求的生成参数。MTP 只支持无 presence penalty 的贪心生成。
+                前向达到模型长度或物理 KV 容量时，在最后一次采样后以 length 结束。
+
+        Raises:
+            ValueError: prompt 为空或超过有效上下文容量，或采样参数与 MTP 不兼容。
         """
+        self.scheduler.add(self._make_request(prompt, sampling_params))
+
+    def _make_request(self, prompt: str | list[int], sampling_params: SamplingParams) -> Sequence:
         if self.config.speculative_method == "mtp" and (
             sampling_params.temperature != 0 or sampling_params.presence_penalty != 0
         ):
             raise ValueError("MTP BF16 CuTe Target Verify 要求 temperature=0 且 presence_penalty=0")
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
-        seq = Sequence(prompt, sampling_params)
-        self.scheduler.add(seq)
+        if not prompt:
+            raise ValueError("prompt 必须至少包含一个 token")
+        return Sequence(prompt, sampling_params)
 
     def forward_logits(self, token_ids: list[int]) -> torch.Tensor:
         """为评测计算 teacher-forced 全位置 logits。
@@ -91,6 +98,7 @@ class LLM:
             ``(len(token_ids), vocab)`` logits。
 
         Raises:
+            ValueError: prompt 超出模型上下文上限。
             RuntimeError: 可用 KV block 不足时。
 
         强制 fresh 分配以绕过 prefix cache；仅 tp=1 可直接调用。
@@ -100,6 +108,7 @@ class LLM:
         seq.num_scheduled_tokens = seq.num_tokens
         if len(bm.free_blocks) < seq.num_blocks:
             raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_blocks)}")
+        self.scheduler.validate_prompt_length(seq.num_tokens)
         bm.allocate(seq, 0)
         try:
             return self.model_runner.prefill_logits(seq)
@@ -118,6 +127,7 @@ class LLM:
             ``(len(token_ids), vocab)`` logits。
 
         Raises:
+            ValueError: prompt 超出模型上下文上限。
             RuntimeError: 可用 KV block 不足时。
 
         后块通过 block table 读取前块的（量化）KV；仅 tp=1 可直接调用。
@@ -126,6 +136,7 @@ class LLM:
         seq = Sequence(list(token_ids))
         if len(bm.free_blocks) < seq.num_blocks:
             raise RuntimeError(f"KV block 不足：需 {seq.num_blocks}，剩 {len(bm.free_blocks)}")
+        self.scheduler.validate_prompt_length(seq.num_tokens)
         bm.allocate(seq, 0)
         try:
             return self.model_runner.prefill_logits_chunked(seq, chunk_size)
@@ -149,14 +160,16 @@ class LLM:
             sum(seq.num_scheduled_tokens for seq in seqs) - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
         )
         if self.scheduler.speculative:
-            accepted, drafts = self.model_runner.run_speculative(seqs)
-            accepted, prepared = self.scheduler.prepare_speculative_postprocess(seqs, accepted)
             try:
+                accepted, drafts = self.model_runner.run_speculative(seqs)
+                accepted, prepared = self.scheduler.prepare_speculative_postprocess(seqs, accepted)
                 self.model_runner.save_speculative_checkpoints(seqs)
-            except Exception:
-                self.scheduler.abort_speculative_checkpoint_transaction(seqs)
+                self.scheduler.postprocess_speculative(seqs, accepted, drafts, prepared)
+            except BaseException:
+                # 前向可能已经覆写活动槽，无法重试本批；结算到一半时也须释放已结束行的槽。
+                self.scheduler.abort_speculative_batch(seqs)
+                self.model_runner.release_sequence_states(self.scheduler.drain_dead_seq_ids())
                 raise
-            self.scheduler.postprocess_speculative(seqs, accepted, drafts, prepared)
         else:
             token_ids = self.model_runner.run(seqs, is_prefill)
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
@@ -188,8 +201,8 @@ class LLM:
         prompts: list[str] | list[list[int]],
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
-    ) -> list[str]:
-        """同步生成一批 completion。
+    ) -> list[dict]:
+        """在空闲引擎上同步生成一批 completion。
 
         Args:
             prompts: 文本或 token id prompt 列表。
@@ -197,41 +210,51 @@ class LLM:
             use_tqdm: 是否显示进度条。
 
         Returns:
-            与 ``prompts`` 顺序一致的解码文本列表。
+            与 ``prompts`` 顺序一致的结果，每条包含 text 和 token_ids。
+
+        Raises:
+            ValueError: 参数列表长度不匹配，或批内某条请求不满足准入条件。
+            RuntimeError: 引擎尚有工作，请先通过 step 消费已有请求的输出。
         """
-        pbar = tqdm(
+        if isinstance(sampling_params, list):
+            if len(sampling_params) != len(prompts):
+                raise ValueError("sampling_params 列表长度必须与 prompts 一致")
+        else:
+            sampling_params = [sampling_params] * len(prompts)
+        if not prompts:
+            return []
+        if not self.is_finished():
+            raise RuntimeError("generate 需要空闲引擎，请先通过 step 完成已有请求")
+
+        seqs = [self._make_request(prompt, sp) for prompt, sp in zip(prompts, sampling_params, strict=True)]
+        self.scheduler.add_batch(seqs)
+        outputs = {seq.seq_id: [] for seq in seqs}
+        del seqs
+        with tqdm(
             total=len(prompts),
             desc="Generating",
             dynamic_ncols=True,
             disable=not use_tqdm,
-        )
-        if not isinstance(sampling_params, list):
-            sampling_params = [sampling_params] * len(prompts)
-        for prompt, sp in zip(prompts, sampling_params):
-            self.add_request(prompt, sp)
-        outputs = {}
-        prefill_throughput = decode_throughput = 0.0
-        while not self.is_finished():
-            t = perf_counter()
-            output, prefill_tokens, decode_tokens = self.step()
-            elapsed = perf_counter() - t
-            if prefill_tokens:
-                prefill_throughput = prefill_tokens / elapsed
-            if decode_tokens:
-                decode_throughput = decode_tokens / elapsed
-            # 随请求完成刷新，避免每个 decode 步重绘终端。
-            pbar.set_postfix(
-                {
-                    "Prefill": f"{int(prefill_throughput)}tok/s",
-                    "Decode": f"{int(decode_throughput)}tok/s",
-                },
-                refresh=False,
-            )
-            for seq_id, delta, finish in output:
-                outputs.setdefault(seq_id, []).extend(delta)
-                if finish is not None:
-                    pbar.update(1)
-        pbar.close()
-        outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
-        outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
-        return outputs
+        ) as pbar:
+            prefill_throughput = decode_throughput = 0.0
+            while not self.is_finished():
+                t = perf_counter()
+                output, prefill_tokens, decode_tokens = self.step()
+                elapsed = perf_counter() - t
+                if prefill_tokens:
+                    prefill_throughput = prefill_tokens / elapsed
+                if decode_tokens:
+                    decode_throughput = decode_tokens / elapsed
+                # 随请求完成刷新，避免每个 decode 步重绘终端。
+                pbar.set_postfix(
+                    {
+                        "Prefill": f"{int(prefill_throughput)}tok/s",
+                        "Decode": f"{int(decode_throughput)}tok/s",
+                    },
+                    refresh=False,
+                )
+                for seq_id, delta, finish in output:
+                    outputs[seq_id].extend(delta)
+                    if finish is not None:
+                        pbar.update(1)
+        return [{"text": self.tokenizer.decode(tokens), "token_ids": tokens} for tokens in outputs.values()]

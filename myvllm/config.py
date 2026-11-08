@@ -69,7 +69,7 @@ class Config:
     # hybrid_swap_host_bytes 决定、lease 不会先于页耗尽；显式整数供对照与回归。
     hybrid_swap_max_checkpoints: int | None = None
     hybrid_swap_overflow: str = "recompute"
-    # 抢占水位（两种恢复方式都生效）：默认准入与换回给每个活动请求留出再长一块的余量（高水位），
+    # 抢占水位（两种恢复方式都生效）：准入与换回默认按剩余生成配额预留至多一块增长余量（高水位），
     # hybrid_swap 下按下一步的确定需求提前一步换出（低水位）。False 只关闭水位策略，基础页与恢复尾页的保护仍生效。
     preemption_watermark: bool = True
     # 仅 hybrid_swap 换回的增长预留视野；None 保持一整块，显式 0..block_size 用于受控对照。

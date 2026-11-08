@@ -104,6 +104,7 @@ class Scheduler:
 
     def __init__(self, config: Config):
         # 默认值只在 Config 定义；测试桩也须提供全部必需字段。
+        self.context_capacity = min(config.max_model_len, config.num_kvcache_blocks * config.kvcache_block_size)
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
@@ -226,7 +227,19 @@ class Scheduler:
         self._hybrid_prefix_hooks = hooks
 
     def add(self, seq: Sequence):
-        self.waiting.append(seq)
+        self.add_batch([seq])
+
+    def validate_prompt_length(self, length: int) -> None:
+        if length > self.context_capacity:
+            raise ValueError(f"prompt 长度 {length} 超出模型与 KV 池的有效上下文容量 {self.context_capacity} tokens")
+
+    def add_batch(self, seqs: list[Sequence]) -> None:
+        for seq in seqs:
+            self.validate_prompt_length(seq.num_prompt_tokens)
+        # 最后一个采样结果不再送入前向。这个配额也约束 MTP 的验证行与后续提案。
+        for seq in seqs:
+            seq.max_tokens = min(seq.max_tokens, self.context_capacity - seq.num_prompt_tokens + 1)
+        self.waiting.extend(seqs)
 
     def abort(self, seq_id: int) -> bool:
         # 外部仅在引擎线程的两步之间取消；内部仅允许已标记 fail-stop 的恢复故障清理。
@@ -234,6 +247,11 @@ class Scheduler:
         for q in (self.waiting, self.running):
             for seq in q:
                 if seq.seq_id == seq_id:
+                    if isinstance(self._hybrid_prefix_fatal_error, HybridPrefixTransferQuarantined) and (
+                        seq.gdn.handle is not None or any(lease.seq_id == seq_id for lease in self.prefix_restore_leases)
+                    ):
+                        # abort_request 会立即释放 dead_seq_ids 的 active slot，隔离中的 H2D 仍可能写它。
+                        raise RuntimeError("前缀恢复已隔离，不能释放该请求的状态槽") from self._hybrid_prefix_fatal_error
                     q.remove(seq)
                     self.block_manager.deallocate(seq)
                     self._drop_hybrid_checkpoint(seq)
@@ -279,15 +297,10 @@ class Scheduler:
         self._start_one_hybrid_restore()
         self._record_kv_utilization()
         self._proactive_swap_out()
-        if self.wait_for_decode_pages and self.swapping_out:
-            # 只为本批必需的基础页等一次最老 D2H；draft 缺页仍按容量截短。
-            limit = min(self.max_num_seqs, self.max_num_batched_tokens)
-            demand = sum(self.block_manager.append_demand(s) for s in islice(self.running, limit))
-            oldest = self.swapping_out[0]
-            deficit = demand - len(self.block_manager.free_blocks)
-            if 0 < deficit <= self.block_manager.swap_release_estimate(oldest):
-                self.stats.swap_decode_page_waits += 1
-                self.poll_hybrid_transfers(wait_source=oldest)
+        wait_source = self._decode_page_wait_source()
+        if wait_source is not None:
+            self.stats.swap_decode_page_waits += 1
+            self.poll_hybrid_transfers(wait_source=wait_source)
         scheduled_seqs = []
         num_batched_tokens = 0
         num_prefill_seqs = 0
@@ -301,7 +314,7 @@ class Scheduler:
             and len(scheduled_seqs) < self.max_num_seqs
             and num_batched_tokens < self.max_num_batched_tokens
         ):
-            seq = self.running.popleft()
+            seq = self.running[0]
             while not self.block_manager.can_append(seq):
                 self._record_kv_utilization()
                 # 在途换出足以满足需求时不重复抢占；空闲块仍可能被同批其他请求消耗。
@@ -309,26 +322,29 @@ class Scheduler:
                 if demand <= self._swap_out_release_estimate() - reserved_swap_release:
                     reserved_swap_release += demand
                     self.stats.swap_release_waits += 1
-                    kept.append(seq)
-                    seq = None
+                    kept.append(self.running.popleft())
                     break
-                if self.running:
-                    self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
-                    seq = None
+                victim = self.running[-1]
+                try:
+                    self.preempt(victim)
+                except Exception:
+                    # 失败的 victim 与当前行仍在队内；此前已成功换出的行归传输队列。
+                    self.running.extendleft(reversed(kept))
+                    raise
+                self.running.pop()
+                if victim is seq:
                     break
-            if seq is None:
-                continue
-            seq.is_prefill = False
-            # 基础 decode 页先兑现给整批；可选 draft 不能触发后续请求的抢占。
-            seq.num_scheduled_tokens = 1
-            self.block_manager.may_append(seq)
-            num_batched_tokens += seq.num_scheduled_tokens
-            scheduled_seqs.append(seq)
-            kept.append(seq)
-        # 成功调度与让位的 decode 序列放回 running 头部，保持 FIFO 与在跑状态
+            else:
+                # 基础 decode 页先兑现给整批；可选 draft 不能触发后续请求的抢占。
+                self.block_manager.may_append(seq)
+                num_batched_tokens += 1
+                scheduled_seqs.append(seq)
+                kept.append(self.running.popleft())
         self.running.extendleft(reversed(kept))
+        # 后续行仍可能拒绝抢占，整批选定后再发布本步的 decode 标记。
+        for seq in scheduled_seqs:
+            seq.is_prefill = False
+            seq.num_scheduled_tokens = 1
 
         # 先保护未入本批请求的基础页需求（batch/token budget 或在途换出可能令其暂缓）。
         # RESTORING 的逻辑尾页在发起 H2D 前已经实际领取，无需另设易失效的计数预留。
@@ -368,13 +384,14 @@ class Scheduler:
         state_holders = self._active_state_holders()
         while index < len(self.waiting) and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[index]
-            if not seq.block_table and self.preemption_recovery == "hybrid_swap":
-                # 排队快照仍优先。仅 H2D 在途时，目标页和状态槽已领取；无前缀查找的
-                # 新请求可用剩余容量，下面的水位与 slot 检查都包含 restoring。
-                if self.swapped or (self.restoring and (
+            # 排队快照仍优先。仅 H2D 在途时，目标页和状态槽已领取；无前缀查找的
+            # 新请求可用剩余容量，下面的水位与 slot 检查都包含 restoring。
+            if not seq.block_table and self.preemption_recovery == "hybrid_swap" and (
+                self.swapped or (self.restoring and (
                     self.swapping_out or not self.preemption_watermark or self.block_manager.enable_prefix_cache
-                )):
-                    break
+                ))
+            ):
+                break
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining <= 0:
                 break
@@ -550,16 +567,18 @@ class Scheduler:
             self._restore_deferred = True
             return False
         self.hybrid_host_index.stats.admitted += 1
-        if self.host_sync_restore:
-            # 对照臂：就地忙等 H2D 落地再排序。**阻塞调度线程正是这条路径的全部
-            # 意义**——它测的就是「CPU 等这一趟 DMA」值多少。
-            while not hooks.poll_prefix_restore(seq.seq_id, handle.slot):
-                pass
         try:
+            if self.host_sync_restore:
+                # 同步对照在调度线程等 H2D；轮询和 event 排序成功后才能兑现前缀。
+                while not hooks.poll_prefix_restore(seq.seq_id, handle.slot):
+                    pass
             hooks.order_prefix_restore_before_compute(seq.seq_id, handle.slot)
+        except HybridPrefixTransferQuarantined as error:
+            # DMA 可能仍在读 host 或写 active / 回填槽，保留全部持有者。
+            self._hybrid_prefix_fatal_error = error
+            raise
         except RuntimeError as error:
-            # 入队阶段就失败：还没有任何东西提交，完整回滚后 fail-stop。本轮 batch 可能已
-            # 部分组装，所以 fatal 先于回滚记下——回滚本身再失败也不会丢掉故障状态。
+            # 本轮 batch 可能已部分组装，先标记 fail-stop，再排空传输并回滚。
             self._hybrid_prefix_fatal_error = error
             self.hybrid_host_index.stats.transfer_failures += 1
             self._cancel_prefix_restore(seq, backfill_slot)
@@ -742,7 +761,11 @@ class Scheduler:
             return
         assert self._hybrid_prefix_hooks is not None and self.hybrid_host_index is not None
         # cancel 同步排空传输，无法确认停止时抛隔离错误，回填槽随之保留不回收。
-        self._hybrid_prefix_hooks.cancel_prefix_restore(seq.seq_id, handle.slot)
+        try:
+            self._hybrid_prefix_hooks.cancel_prefix_restore(seq.seq_id, handle.slot)
+        except HybridPrefixTransferQuarantined as error:
+            self._hybrid_prefix_fatal_error = error
+            raise
         self._abort_prefix_backfill(backfill_slot)
         self.hybrid_host_index.release(handle)
         seq.gdn.release_host()
@@ -797,32 +820,73 @@ class Scheduler:
             return 0
         bm = self.block_manager
         growth = self.block_size if growth_tokens is None else growth_tokens
-        return sum(bm.demand_after(s, growth) for s in active) + sum(
-            bm.growth_after(s, growth) for s in candidates
+
+        def remaining_growth(seq: Sequence) -> int:
+            # 最后一个采样结果不再写 KV；已暂存的 draft 已计入逻辑长度。
+            return min(growth, max(0, seq.max_tokens - seq.num_completion_tokens - 1))
+
+        return sum(bm.demand_after(s, remaining_growth(s)) for s in active) + sum(
+            bm.growth_after(s, remaining_growth(s)) for s in candidates
         )
 
-    def _next_step_covered(self) -> bool:
-        """本步与下一步的确定块需求是否都盖得住。
+    def _decode_page_wait_source(self) -> Sequence | None:
+        # 只为本批必需的基础页等一次最老 D2H；draft 缺页仍按容量截短。
+        if self.wait_for_decode_pages and self.swapping_out:
+            limit = min(self.max_num_seqs, self.max_num_batched_tokens)
+            bm = self.block_manager
+            deficit = sum(bm.append_demand(s) for s in islice(self.running, limit)) - len(bm.free_blocks)
+            oldest = self.swapping_out[0]
+            if 0 < deficit <= bm.swap_release_estimate(oldest):
+                return oldest
+        return None
 
-        两步的供给不同，分开核算：在途换出的块下一步 poll 才回池，本步只能靠「让位」兑现；
-        本步因 max_tokens 结束的请求在 postprocess 里归还块，只能供下一步用。合成一个总量
-        比较会让结束请求的释放去填本步的缺口，或者（不计释放时）把确定会空出的块当成缺口，
-        白换出一条请求。
+    def _next_step_covered(self, *, lookahead: bool = True) -> bool:
+        """检查本步的页需求，并在启用前瞻时检查下一步。
+
+        在途换出可使缺页行暂缓。本步真正入批并达到生成上限的行才会在 postprocess
+        归还页，这些页只能供下一步使用。
         """
         bm = self.block_manager
         supply_now = len(bm.free_blocks) + self._swap_out_release_estimate()
-        demand_now = demand_through_next = released = 0
+        if not lookahead:
+            return supply_now >= sum(bm.append_demand(seq) for seq in self.running)
+        demand_now = demand_through_next = 0
+        has_finisher = False
         for seq in self.running:
             this_step = bm.demand_after(seq, 0)
             demand_now += this_step
             if seq.num_completion_tokens + 1 >= seq.max_tokens:
-                # 没有下一步；结束时归还独占块和本步新领的块。共享块只减引用、不回池，
-                # 与 release_for_swap 同一口径（swap_release_estimate）。
                 demand_through_next += this_step
-                released += bm.swap_release_estimate(seq) + this_step
+                has_finisher = True
             else:
                 demand_through_next += bm.demand_after(seq, 1)
-        return supply_now >= demand_now and supply_now + released >= demand_through_next
+        if supply_now < demand_now:
+            return False
+        if supply_now >= demand_through_next:
+            return True
+        if not has_finisher:
+            return False
+
+        # 普通在途 D2H 只能让缺页行等待，只有本轮显式等待的那笔可以计入可领取的页。
+        available = len(bm.free_blocks)
+        wait_source = self._decode_page_wait_source()
+        if wait_source is not None:
+            available += bm.swap_release_estimate(wait_source)
+        remaining_rows = min(self.max_num_seqs, self.max_num_batched_tokens)
+        finishing = []
+        new_pages_released = 0
+        for seq in self.running:
+            pages = bm.append_demand(seq)
+            if pages > available:
+                continue
+            available -= pages
+            if seq.num_completion_tokens + 1 >= seq.max_tokens:
+                finishing.append(seq)
+                new_pages_released += pages
+            remaining_rows -= 1
+            if not remaining_rows:
+                break
+        return supply_now + new_pages_released + bm.release_estimate_for_batch(finishing) >= demand_through_next
 
     def _proactive_swap_out(self) -> None:
         """hybrid_swap 下预判下一步缺页，从队尾提前换出，但保留最后一条 running。
@@ -833,12 +897,14 @@ class Scheduler:
         if not (self.preemption_watermark and self.preemption_recovery == "hybrid_swap"):
             return
         while len(self.running) > 1:
-            if self._next_step_covered():
+            victim = self.running[-1]
+            # 刚换回的队尾请求先跑一个 token；本步确实缺页时仍按原顺序换出。
+            just_restored = victim.swap_generation > 0 and victim.num_tokens == victim.num_tokens_at_preemption
+            if self._next_step_covered(lookahead=not just_restored):
                 return
-            victim = self.running.pop()
             if not self.preempt_hybrid_swap(victim, proactive=True):
-                self.running.append(victim)
                 return
+            self.running.pop()
             self._count_preemption(victim)
             self.stats.proactive_swap_preemptions += 1
 
@@ -848,11 +914,11 @@ class Scheduler:
 
     def preempt(self, seq: Sequence):
         """按显式配置走 recompute baseline 或完整 hybrid-state swap。"""
-        self._count_preemption(seq)
         if self.preemption_recovery == "hybrid_swap":
             self.preempt_hybrid_swap(seq)
         else:
             self.preempt_recompute(seq)
+        self._count_preemption(seq)
 
     def _count_preemption(self, seq: Sequence) -> None:
         seq.num_preemptions += 1
@@ -908,7 +974,7 @@ class Scheduler:
     def preempt_recompute(self, seq: Sequence) -> None:
         """释放 KV/GDN state 并把请求放回 waiting 队首重新 prefill。"""
         self.stats.preemptions += 1
-        self.stats.recomputed_prefill_tokens += seq.num_cached_tokens
+        seq.recompute_until = max(seq.recompute_until, seq.num_cached_tokens)
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         seq.swap_num_blocks = 0
@@ -938,25 +1004,23 @@ class Scheduler:
             raise RuntimeError("hybrid_swap 不支持带未验证 draft 的 sequence：draft 只在调度与提交之间存在")
         if not seq.block_table:
             raise RuntimeError("hybrid_swap 需要已分配的 KV block table")
-        seq.begin_hybrid_swap()
-        seq_id, generation = seq.seq_id, seq.swap_generation
+        seq_id, generation = seq.seq_id, seq.swap_generation + 1
         try:
             manager.start_swap_out(seq_id, generation, list(seq.block_table))
-            self.stats.swap_out_bytes += manager.checkpoint_bytes(seq_id, generation)["total"]
         except HybridSwapCapacityError as error:
             if error.reason == "lease":
                 self.stats.swap_overflow_lease += 1
             elif error.reason == "pages":
                 self.stats.swap_overflow_pages += 1
             if proactive:
-                # start 在领资源前失败，没有任何拷贝入队；新 generation 号只是作废不用。
-                seq.swap_num_blocks = 0
                 return False
             if self.hybrid_swap_overflow == "recompute":
                 self.stats.swap_overflow_recompute += 1
                 self.preempt_recompute(seq)
                 return True
             raise
+        seq.begin_hybrid_swap()
+        self.stats.swap_out_bytes += manager.checkpoint_bytes(seq_id, generation)["total"]
         # D2H 读的是 live GDN slot，不是 prefix 检查点槽位，所以冻结请求此刻就该归还
         # 它 pin 住的检查点槽位与 KV frontier；换回时 GDN 从 swap checkpoint 精确恢复，
         # 之后再按正常边界重新进入 prefix 检查点生命周期。
@@ -1000,11 +1064,11 @@ class Scheduler:
         key = (seq.seq_id, seq.swap_generation)
         if key not in self._swap_aborted:
             return False
-        self._swap_aborted.remove(key)
-        if deallocate:
-            self.block_manager.deallocate(seq)
         assert self._hybrid_swap_manager is not None
         self._hybrid_swap_manager.discard_after_completion(*key)
+        if deallocate:
+            self.block_manager.deallocate(seq)
+        self._swap_aborted.remove(key)
         self.dead_seq_ids.append(seq.seq_id)
         return True
 
@@ -1036,15 +1100,17 @@ class Scheduler:
         for seq in list(self.restoring):
             if not self._poll_swap_transfer(seq, manager.poll_restore, self.restoring):
                 continue
-            self.restoring.remove(seq)
             if self._consume_swap_abort(seq, deallocate=True):
+                self.restoring.remove(seq)
                 continue
             # 显式 wait_event 保留 stream 依赖：即使日后改为在别的 host 线程轮询就绪，顺序仍成立。
             manager.wait_for_restore(seq.seq_id, seq.swap_generation)
-            manager.complete_restore(seq.seq_id, seq.swap_generation)
             # 回传块此刻才有内容，按链式 hash 注册回 prefix cache；必须早于请求重新排队，
             # 否则 hash_blocks 会以未注册块为链头给后续块算出错误身份。
             self.block_manager.publish_swap_restore(seq)
+            # 发布可重试；在 wait、发布和归还租约均成功前，队列始终持有这一代恢复。
+            manager.complete_restore(seq.seq_id, seq.swap_generation)
+            self.restoring.remove(seq)
             seq.swap_num_blocks = 0
             if seq.num_cached_tokens < seq.num_prompt_tokens:
                 # 只有未缓存 prompt suffix 才是 chunked prefill。完整 prefill 刚产出首个
@@ -1108,6 +1174,15 @@ class Scheduler:
         seq.status = SequenceStatus.RESTORING
         self.restoring.append(seq)
 
+    def _commit_cache_step(self, seq: Sequence) -> None:
+        self.block_manager.hash_blocks(seq)
+        self._settle_hybrid_checkpoint(seq)
+        start = seq.num_cached_tokens
+        end = start + seq.num_scheduled_tokens
+        if start < seq.recompute_until:
+            self.stats.recomputed_prefill_tokens += min(end, seq.recompute_until) - start
+        seq.num_cached_tokens = end
+
     def postprocess(self, seqs: list[Sequence], token_ids: list[int | None], is_prefill: bool):
         """提交普通解码结果并同步缓存进度、停止状态与 block 引用。
 
@@ -1116,9 +1191,7 @@ class Scheduler:
         if len(token_ids) != len(seqs):
             raise RuntimeError(f"token_ids 行数 {len(token_ids)} 与序列数 {len(seqs)} 不一致")
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
-            self._settle_hybrid_checkpoint(seq)
-            seq.num_cached_tokens += seq.num_scheduled_tokens
+            self._commit_cache_step(seq)
             seq.num_scheduled_tokens = 0
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
@@ -1160,16 +1233,10 @@ class Scheduler:
             normalized.append(accepted)
         return normalized, prepared
 
-    def abort_speculative_checkpoint_transaction(self, seqs: list[Sequence]) -> None:
-        """在投机 checkpoint 保存失败后回收本批所有未发布的 GDN 资源。
-
-        保存发生在接受边界已确定、KV 哈希发布之前。此时继续 postprocess 会把没有对应 state
-        的身份发布出去；直接丢弃本批 pending reservation（含 prefill 的中途导出）既不会让
-        半份 checkpoint 可见，也不会泄漏目录 pin。调用方随后必须传播原始保存异常。
-        """
-        if self.gdn is not None:
-            for seq in seqs:
-                self.gdn.drop(seq)
+    def abort_speculative_batch(self, seqs: list[Sequence]) -> None:
+        """终止失败投机步的全部请求。abort 按所有权释放 KV 和待发布快照，保留在途恢复租约。"""
+        for seq in seqs:
+            self.abort(seq.seq_id)
 
     def postprocess_speculative(
         self,
@@ -1188,9 +1255,7 @@ class Scheduler:
         for seq, accepted, draft in zip(seqs, accepted_lists, draft_lists, strict=True):
             if seq.seq_id in prepared_seq_ids:
                 if not seq.is_finished:
-                    self.block_manager.hash_blocks(seq)
-                    self._settle_hybrid_checkpoint(seq)
-                    seq.num_cached_tokens += seq.num_scheduled_tokens
+                    self._commit_cache_step(seq)
                 seq.num_scheduled_tokens = 0
             elif seq.is_prefill or not seq.draft_tokens:
                 # MTP 页身份包含末行的后继：先提交采样 token，再发布本步实际写满的页。
@@ -1198,9 +1263,7 @@ class Scheduler:
                     seq.append_token(accepted[0])
                 elif not seq.is_prefill:
                     raise RuntimeError("无 draft 的 decode 行未返回 token")
-                self.block_manager.hash_blocks(seq)
-                self._settle_hybrid_checkpoint(seq)
-                seq.num_cached_tokens += seq.num_scheduled_tokens
+                self._commit_cache_step(seq)
                 seq.num_scheduled_tokens = 0
                 if not accepted:
                     continue
@@ -1242,4 +1305,9 @@ class Scheduler:
     def drain_dead_seq_ids(self) -> list[int]:
         """取走并清空本步累计的死亡 seq_id，交给 worker 释放 GDN active slot。"""
         dead, self.dead_seq_ids = self.dead_seq_ids, []
+        if isinstance(self._hybrid_prefix_fatal_error, HybridPrefixTransferQuarantined):
+            # 隔离前的抢占可能已登记 active slot，取消其他请求也会顺带取走这些 ID。
+            pinned = {lease.seq_id for lease in self.prefix_restore_leases}
+            self.dead_seq_ids = [seq_id for seq_id in dead if seq_id in pinned]
+            dead = [seq_id for seq_id in dead if seq_id not in pinned]
         return dead
