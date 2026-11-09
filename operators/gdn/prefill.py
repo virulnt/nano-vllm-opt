@@ -1,11 +1,10 @@
-"""GDN prefill 的 CuTe 门控与状态转置实现。"""
+"""GDN prefill 的 CuTe 门控与状态槽搬运。"""
 
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 from cutlass._mlir.dialects import llvm
-from cutlass.utils import SmemAllocator
 
 from operators.common.launch import launch
 
@@ -94,56 +93,50 @@ def prefill_gate_beta(
 
 
 @cute.kernel
-def _transpose(pool: cute.Pointer, fi: cute.Pointer, slots: cute.Pointer, capacity: Int64, stride: Int64,
-               heads: cutlass.Constexpr, kd: cutlass.Constexpr, vd: cutlass.Constexpr, gather: cutlass.Constexpr):
-    block, h, n = cute.arch.block_idx()
-    tid, _, _ = cute.arch.thread_idx()
-    slot = cute.make_tensor(slots + n, (1,))[0]
+def _copy_rows(pool: cute.Pointer, fi: cute.Pointer, slots: cute.Pointer, capacity: Int64, stride: Int64,
+               heads: cutlass.Constexpr, size: cutlass.Constexpr, gather: cutlass.Constexpr):
+    block, head, batch = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    slot = cute.make_tensor(slots + batch, (1,))[0]
     if (slot < 0) | (slot >= capacity):
         llvm.inline_asm(None, [], 'trap;', '', has_side_effects=True)
-    p = cute.make_tensor(pool + slot * stride + Int64(h) * kd * vd, cute.make_layout((kd, vd), stride=(vd, 1)))
-    f = cute.make_tensor(fi + (Int64(n) * heads + h) * vd * kd, cute.make_layout((vd, kd), stride=(kd, 1)))
-    tile = SmemAllocator().allocate_tensor(Float32, cute.make_layout((32, 32), stride=(33, 1)))
-    k0, v0 = block // cute.ceil_div(vd, 32) * 32, block % cute.ceil_div(vd, 32) * 32
+    pool_head = cute.make_tensor(pool + slot * stride + Int64(head) * size, (size,))
+    fi_head = cute.make_tensor(fi + (Int64(batch) * heads + head) * size, (size,))
     for i in cutlass.range_constexpr(4):
-        r, c = tid // 32 + i * 8, tid % 32
-        if cutlass.const_expr(gather):
-            if (k0 + r < kd) & (v0 + c < vd):
-                tile[r, c] = Float32(p[k0 + r, v0 + c])
-        else:
-            if (k0 + c < kd) & (v0 + r < vd):
-                tile[r, c] = f[v0 + r, k0 + c]
-    cute.arch.sync_threads()
-    for i in cutlass.range_constexpr(4):
-        r, c = tid // 32 + i * 8, tid % 32
-        if cutlass.const_expr(gather):
-            if (k0 + c < kd) & (v0 + r < vd):
-                f[v0 + r, k0 + c] = tile[c, r]
-        else:
-            if (k0 + r < kd) & (v0 + c < vd):
-                p[k0 + r, v0 + c] = p.element_type(tile[c, r])
+        element = (block * 4 + i) * _THREADS + thread
+        if element < size:
+            if cutlass.const_expr(gather):
+                fi_head[element] = Float32(pool_head[element])
+            else:
+                pool_head[element] = pool_head.element_type(fi_head[element])
 
 
 @cute.jit
-def _launch_transpose(pool: cute.Pointer, fi: cute.Pointer, slots: cute.Pointer, n: Int32, capacity: Int64, stride: Int64,
-            heads: cutlass.Constexpr, kd: cutlass.Constexpr, vd: cutlass.Constexpr, gather: cutlass.Constexpr,
-            stream: cuda.CUstream):
-    _transpose(pool, fi, slots, capacity, stride, heads, kd, vd, gather).launch(
-        grid=(cute.ceil_div(kd, 32) * cute.ceil_div(vd, 32), heads, n), block=(256, 1, 1), stream=stream)
+def _launch_copy_rows(pool: cute.Pointer, fi: cute.Pointer, slots: cute.Pointer, n: Int32, capacity: Int64,
+                      stride: Int64, heads: cutlass.Constexpr, size: cutlass.Constexpr,
+                      gather: cutlass.Constexpr, stream: cuda.CUstream):
+    _copy_rows(pool, fi, slots, capacity, stride, heads, size, gather).launch(
+        grid=(cute.ceil_div(size, 4 * _THREADS), heads, n), block=(_THREADS, 1, 1), stream=stream)
+
+
+def validate_state_pool(pool, rows, shape, device):
+    n, h, v, k = shape
+    if (not pool.is_cuda or pool.device != device or rows.device != device
+            or pool.dtype not in (torch.bfloat16, torch.float32) or pool.ndim != 4
+            or pool.shape[1:] != (h, v, k) or pool.stride()[1:] != (v * k, k, 1)
+            or pool.stride(0) < h * v * k or n > 65535 or h > 65535
+            or rows.shape != (n,) or rows.dtype != torch.int64 or not rows.is_contiguous()):
+        raise ValueError('expected BF16/FP32 CUDA pool [capacity, HV, V, K] with dense rows and int64 slots')
 
 
 def _copy(pool, fi, rows, gather):
-    if (not pool.is_cuda or any(t.device != pool.device for t in (fi, rows)) or pool.ndim != 4
-            or fi.ndim != 4 or not fi.is_contiguous() or fi.dtype != torch.float32
-            or pool.dtype not in (torch.bfloat16, torch.float32)):
-        raise ValueError('invalid state pool or FlashInfer workspace')
+    if fi.ndim != 4 or not fi.is_contiguous() or fi.dtype != torch.float32:
+        raise ValueError('expected contiguous FP32 FlashInfer workspace [N, HV, V, K]')
+    validate_state_pool(pool, rows, fi.shape, fi.device)
     n, h, v, k = fi.shape
-    if (pool.shape[1:] != (h, k, v) or pool.stride()[1:] != (k * v, v, 1) or n > 65535 or h > 65535
-            or rows.shape != (n,) or rows.dtype != torch.int64 or not rows.is_contiguous()):
-        raise ValueError('invalid pool layout or state slots')
     if fi.numel():
-        launch(_launch_transpose, (pool, fi, rows), (BFloat16 if pool.dtype == torch.bfloat16 else Float32, Float32, Int64),
-               (Int32, Int64, Int64, h, k, v, gather), n, pool.size(0), pool.stride(0))
+        launch(_launch_copy_rows, (pool, fi, rows), (BFloat16 if pool.dtype == torch.bfloat16 else Float32, Float32, Int64),
+               (Int32, Int64, Int64, h, v * k, gather), n, pool.size(0), pool.stride(0))
 
 
 def checkpoint_gather_flashinfer(pool, rows, dst):

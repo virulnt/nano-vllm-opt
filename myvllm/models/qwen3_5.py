@@ -467,6 +467,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 use_qk_l2norm_in_kernel=False,
                 state_pool=self.recurrent_state_cache if has_cache else None,
                 state_pool_rows=context.state_slots if has_cache else None,
+                return_final_state=False,
             )
         return self._project_output(output, z)
 
@@ -497,6 +498,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             workspace=self.flashinfer_workspace,
             state_pool=self.recurrent_state_cache,
             state_pool_rows=context.state_slots,
+            return_final_state=False,
         )
 
 

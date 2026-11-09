@@ -21,11 +21,13 @@ def checkpoint_fields(
 ) -> tuple[tuple[str, tuple[int, ...], torch.dtype], ...]:
     """返回 ``(字段名, 每槽形状, dtype)``；每槽形状以层维开头，槽维位置由分配方决定。
 
+    每头递归状态按 [V, K] 存储，K 维连续。
+
     Raises:
         ValueError: ``dtype`` 不在 ``FLOAT_STATE_DTYPES`` 内。
     """
     conv = ("conv_states", (num_layers, conv_dim, conv_kernel), conv_dtype)
-    state_shape = (num_layers, value_heads, key_dim, value_dim)
+    state_shape = (num_layers, value_heads, value_dim, key_dim)
     if dtype not in FLOAT_STATE_DTYPES:
         raise ValueError(f"GDN 状态格式必须是 {tuple(FLOAT_STATE_DTYPES)} 之一，实际 {dtype!r}")
     return conv, ("recurrent_states", state_shape, FLOAT_STATE_DTYPES[dtype])

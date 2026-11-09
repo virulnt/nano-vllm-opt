@@ -30,9 +30,7 @@ def run(args):
     cu = torch.tensor([0, 5], device='cuda')
     out = rand(5, 32, 128)
     initial = hist.clone(), pool.clone()
-    fi_initial = pool.transpose(-1, -2).contiguous()
-    fi_state = fi_initial.clone()
-    fi_ckpt = fi_state[:20].view(4, 1, 5, 32, 128, 128)
+    fi_ckpt = pool[:20].view(4, 1, 5, 32, 128, 128)
     fi_idx = torch.zeros(4, 8, device='cuda', dtype=torch.int32)
     fi_idx[:, 0] = slots[:, 0]
     def step(name, i):
@@ -48,7 +46,7 @@ def run(args):
             q, k, v = [t.view(1, 5, -1, 128) for t in x.split([2048, 2048, 4096], -1)]
             b, a = [t.view(1, 5, 32) for t in ba.chunk(2, -1)]
             gated_delta_rule_decode_pretranspose(q, k, v, None, log, a, bias, b, output=out.unsqueeze(0),
-                initial_state=fi_state, initial_state_indices=fi_idx[g, :1], intermediate_states_buffer=fi_ckpt[g],
+                initial_state=pool, initial_state_indices=fi_idx[g, :1], intermediate_states_buffer=fi_ckpt[g],
                 disable_state_update=True, backend='flashinfer')
         else:
             gdn_decode_core_simt_multi_packed(x, ba, log, bias, pool, src, dst, cu, out=out)
@@ -61,7 +59,7 @@ def run(args):
         if name == 'separate':
             ref = actual, hist.clone(), pool.clone()
         torch.testing.assert_close(hist, ref[1], rtol=0, atol=0)
-        state = fi_ckpt[0, 0].transpose(-1, -2) if name == 'flashinfer' else pool[:5]
+        state = pool[:5]
         errors = [(v.float() - r.float()).norm().item() / r.float().norm().item()
                   for v, r in [(actual, ref[0]), (state, ref[2][:5])]]
         if not max(errors) <= (0.02 if name == 'flashinfer' else 0.001):
@@ -75,14 +73,13 @@ def run(args):
                 step(name, i)
         graphs[name] = graph
         hist.copy_(initial[0])
-        (fi_state if name == 'flashinfer' else pool).copy_(fi_initial if name == 'flashinfer' else initial[1])
+        pool.copy_(initial[1])
         inputs.copy_(source)
         graph.replay()
-        replay_pool = fi_state.transpose(-1, -2) if name == 'flashinfer' else pool
         if name == 'separate':
             replay_ref = out.clone(), hist.clone(), pool.clone()
         torch.testing.assert_close(hist, replay_ref[1], rtol=0, atol=0)
-        for val, expected in [(out, replay_ref[0]), (replay_pool, replay_ref[2])]:
+        for val, expected in [(out, replay_ref[0]), (pool, replay_ref[2])]:
             err = (val.float() - expected.float()).norm() / expected.float().norm()
             if not err < (0.02 if name == 'flashinfer' else 0.001):
                 raise RuntimeError((name, 'graph replay', float(err)))
@@ -92,7 +89,7 @@ def run(args):
         for name in order:
             inputs.copy_(source)
             hist.copy_(initial[0])
-            (fi_state if name == 'flashinfer' else pool).copy_(fi_initial if name == 'flashinfer' else initial[1])
+            pool.copy_(initial[1])
             a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             a.record(); graphs[name].replay(); b.record(); b.synchronize()
             samples[name].append(a.elapsed_time(b) * 1000 / args.steps)

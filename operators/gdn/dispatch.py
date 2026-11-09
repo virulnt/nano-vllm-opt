@@ -30,9 +30,10 @@ def gdn_decode_core_packed(
     """T=1，按 slot 原地更新 BF16/FP32 pool，并写入调用方提供的 BF16 raw out[B,32,128]。
 
     输入是 post-conv [Q|K|V]、投影 [b|a]，两者支持带行距的 view。pool 为连续的
-    [capacity,32,K=128,V=128]。调用方保证 slot 在 [0,capacity) 内且互异，pool/out
-    不与其他参数重叠。SM89 / SM120 默认 B <= 4 用 V32，B >= 8 用 V64；其他架构保留 V128。
-    按 (device, v_tile, dt_bias.dtype, pool 的 8 字节对齐) 预热后可在当前流 capture。
+    [capacity,HV=32,V=128,K=128]。调用方保证 slot 在 [0,capacity) 内且互异，pool/out
+    不与其他参数重叠。SM89 / SM120 默认 B <= 4 用 V32，否则用 V64；RTX 5090 的 B=8
+    BF16 状态池也用 V32。其他架构保留 V128。
+    按 (device, v_tile, dt_bias.dtype, pool 的 16 字节对齐) 预热后可在当前流 capture。
     """
     return _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_tile, scale, eps, None)
 
@@ -70,8 +71,10 @@ def _is_rtx5090(device):
     return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"
 
 
-def _auto_plan(device, batch, rows, verify_width):
+def _auto_plan(device, batch, rows, verify_width, state_dtype):
     cap = torch.cuda.get_device_capability(device)
+    if verify_width is None and batch == 8 and state_dtype == torch.bfloat16 and cap == (12, 0) and _is_rtx5090(device):
+        return 32, None
     if verify_width is not None and cap == (12, 0) and _is_rtx5090(device):
         full = rows == 5 * batch
         if verify_width == 5:
@@ -103,7 +106,7 @@ def _compile_verify(v_tile, verify5, bf16_bias, aligned_pool, fp32_pool, fused_c
         kernel = ConvVerify5(v_tile, split, full, fused_conv) if fused_conv else Verify5(v_tile, split, full)
     types = (BFloat16, BFloat16, Float32, BFloat16 if bf16_bias else Float32, state_type,
              Int64, Int64, Int64, BFloat16)
-    ptrs = [make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=8 if i == 4 and aligned_pool else t.width // 8)
+    ptrs = [make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=16 if i == 4 and aligned_pool else t.width // 8)
             for i, t in enumerate(types)]
     if fused_conv:
         ptrs += [make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=8) for _ in range(2)]
@@ -121,7 +124,7 @@ def _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_til
     if not (math.isfinite(scale) and scale > 0 and math.isfinite(eps) and eps > 0):
         raise ValueError("scale and eps must be positive and finite")
     if mixed_qkv.ndim != 2 or recurrent_state.ndim != 4:
-        raise ValueError("expected mixed_qkv[B,8192], recurrent_state[capacity,32,128,128]")
+        raise ValueError("expected mixed_qkv[B,8192], recurrent_state[capacity,HV=32,V=128,K=128]")
     rows, capacity = mixed_qkv.size(0), recurrent_state.size(0)
     batch = rows if metadata is None else state_slots.numel()
     if metadata is not None:
@@ -151,7 +154,8 @@ def _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_til
         return out
     verify5 = None
     if v_tile is None:
-        v_tile, verify5 = _auto_plan(device, batch, rows, writes.size(1) if metadata is not None else None)
+        verify_width = writes.size(1) if metadata is not None else None
+        v_tile, verify5 = _auto_plan(device, batch, rows, verify_width, recurrent_state.dtype)
     fp32_pool = recurrent_state.dtype == torch.float32
     if fp32_pool:
         # Verify5 的 carry 固定为 BF16；FP32 池走保留完整跨步精度的 SIMT kernel。
@@ -164,7 +168,7 @@ def _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_til
                 or any(t.device != device or t.dtype != bf16 or not t.is_contiguous() or t.data_ptr() % 8 for t in conv)):
             raise ValueError("invalid Verify5 BF16 conv history or taps")
     # 连续 BF16 view 的 storage_offset 可能使池首地址不满足宽访存对齐。
-    aligned_pool = recurrent_state.data_ptr() % 8 == 0
+    aligned_pool = recurrent_state.data_ptr() % 16 == 0
     key = (device, v_tile, dt_bias.dtype, aligned_pool, metadata is not None, verify5, conv is not None, fp32_pool)
     with torch.cuda.device(device):
         compiled = _COMPILED.get(key)

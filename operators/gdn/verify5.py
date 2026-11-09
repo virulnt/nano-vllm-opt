@@ -19,10 +19,30 @@ from operators.common.warp_sum import warp_sum_k as _sum_k
 from .gated_norm import _gated_rows
 
 
+@cute.jit
+def _conv5_channel(qkv, history, weight, src, ch, lo, qs, dest, col, stride: cutlass.Constexpr):
+    h = cute.make_rmem_tensor(4, BFloat16)
+    w = cute.make_rmem_tensor(4, BFloat16)
+    cute.autovec_copy(cute.make_tensor(history + cute.assume((src * 8192 + ch) * 4, divby=4), (4,)), h)
+    cute.autovec_copy(cute.make_tensor(weight + cute.assume(ch * 4, divby=4), (4,)), w)
+    a, b, c = h[1], h[2], h[3]
+    for t in cutlass.range_constexpr(5):
+        x = cute.make_tensor(qkv + (lo + t) * qs + ch, (1,))[0]
+        acc = Float32(a) * Float32(w[0])
+        acc = cute.math.fma(Float32(b), Float32(w[1]), acc)
+        acc = cute.math.fma(Float32(c), Float32(w[2]), acc)
+        # 与独立卷积一致：卷积和 SiLU 各舍入一次 BF16。
+        acc = Float32(BFloat16(cute.math.fma(Float32(x), Float32(w[3]), acc)))
+        dest[t * stride + col] = Float32(BFloat16(acc * (1.0 / (1.0 + cute.math.exp(-acc)))))
+        a, b, c = b, c, x
+
+
 class Verify5:
     """SM120 BF16 verify：CTA 预计算最多五步的 Q/K 与门控，跨步保留 BF16 状态。"""
 
     def __init__(self, tile, split, full, fused_conv=False):
+        if fused_conv and (tile, split, full) != (32, 8, True):
+            raise ValueError('fused B1T5 requires V32, split=8 and five full positions')
         self.fused_conv = fused_conv
         self.tile = tile
         self.split = split
@@ -47,8 +67,9 @@ class Verify5:
         tile, split = self.tile, self.split
         hv = bx // (128 // tile)
         v0 = (bx % (128 // tile)) * tile
-        part, vc = warp % split, (warp // split) * 32 + (lane % 8) * 4
-        kr = part * 4 + lane // 8
+        # 每组 split 个相邻 lane 对应一行 V，每个 lane 连续访问四个 K。
+        vc, part = tid // split, tid % split
+        k_mask = (hv * 16) % 128
         bounds = cute.make_tensor(cu + seq, (2,))
         lo, hi = bounds[0], bounds[1]
         src = cute.make_tensor(slots + seq, (1,))[0]
@@ -66,42 +87,25 @@ class Verify5:
         aux = sm.allocate_tensor(Float32, cute.make_layout(5 * 258))
         values = sm.allocate_tensor(Float32, cute.make_layout(5 * tile))
         destinations = sm.allocate_tensor(Int64, cute.make_layout(5))
-        # 下一步写另一个缓冲区；连续两次跨 warp 归约之间不再需要读后 barrier。
-        pred_part = sm.allocate_tensor(Float32, cute.make_layout(2 * tile * split))
         raw_part = sm.allocate_tensor(Float32, cute.make_layout(5 * tile * split))
         carry = cute.make_rmem_tensor((32 // split, 4), BFloat16)
-        base = pool + cute.assume((src * 32 + hv) * 16384 + v0 + vc, divby=4)
+        row_offset = (v0 + vc) * 128
+        base = pool + cute.assume((src * 32 + hv) * 16384 + row_offset, divby=128)
         for i in cutlass.range_constexpr(32 // split):
-            kpos = (kr + i * 4 * split) ^ ((hv * 16) % 128)
+            kpos = ((i * split + part) * 4) ^ k_mask
             buf = cute.make_rmem_tensor(4, BFloat16)
-            cute.autovec_copy(cute.make_tensor(base + cute.assume(kpos * 128, divby=128), (4,)), buf)
+            cute.autovec_copy(cute.make_tensor(base + cute.assume(kpos, divby=4), (4,)), buf)
             for e in cutlass.range_constexpr(4):
                 carry[i, e] = buf[e]
 
         if cutlass.const_expr(self.fused_conv):
-            # 对齐独立卷积路径：卷积和 SiLU 后各舍入一次 BF16。
-            for idx in range(tid, 256 + tile, tile * split):
-                ch = (hv // 2) * 128 + idx % 128 + (idx // 128) * 2048
-                if idx >= 256:
-                    ch = 4096 + hv * 128 + v0 + idx - 256
-                h = cute.make_rmem_tensor(4, BFloat16)
-                w = cute.make_rmem_tensor(4, BFloat16)
-                cute.autovec_copy(cute.make_tensor(history + cute.assume((src * 8192 + ch) * 4, divby=4), (4,)), h)
-                cute.autovec_copy(cute.make_tensor(weight + cute.assume(ch * 4, divby=4), (4,)), w)
-                a, b, c = h[1], h[2], h[3]
-                for t in cutlass.range_constexpr(5):
-                    x = cute.make_tensor(qkv + (lo + t) * qs + ch, (1,))[0]
-                    acc = Float32(a) * Float32(w[0])
-                    acc = cute.math.fma(Float32(b), Float32(w[1]), acc)
-                    acc = cute.math.fma(Float32(c), Float32(w[2]), acc)
-                    acc = Float32(BFloat16(cute.math.fma(Float32(x), Float32(w[3]), acc)))
-                    y = Float32(BFloat16(acc * (1.0 / (1.0 + cute.math.exp(-acc)))))
-                    if idx < 256:
-                        aux[t * 258 + idx] = y
-                    else:
-                        values[t * tile + idx - 256] = y
-                    a, b, c = b, c, x
+            ch = (hv // 2) * 128 + tid % 128 + (tid // 128) * 2048
+            _conv5_channel(qkv, history, weight, src, ch, lo, qs, aux, tid, 258)
             cute.arch.sync_threads()
+            # V 到递归才被读取；warp 5 算 V 时，warp 0–4 可同时准备五步 Q/K 和门控。
+            if warp == 5:
+                _conv5_channel(qkv, history, weight, src, 4096 + hv * 128 + v0 + lane,
+                               lo, qs, values, lane, tile)
         # 时间维的输入互不依赖；每个 warp 先为一个位置准备 Q/K 和门控，再开始串行递归。
         for u in range(warp, n, (tile // 32) * split):
             tok = qkv + (lo + u) * qs + (hv // 2) * 128
@@ -146,48 +150,42 @@ class Verify5:
         # 时间步必须串行：每步写出目标槽的 BF16 快照，下一步从同一份寄存器副本继续。
         for t in cutlass.range(n, unroll_full=self.full):
             dst = destinations[t]
-            target = pool + cute.assume((dst * 32 + hv) * 16384 + v0 + vc, divby=4)
+            target = pool + cute.assume((dst * 32 + hv) * 16384 + row_offset, divby=128)
             decay, beta = aux[t * 258 + 256], aux[t * 258 + 257]
             pred = cute.make_rmem_tensor(4, Float32)
             pred.fill(0.0)
             for i in cutlass.range_constexpr(32 // split):
-                kval = aux[t * 258 + 128 + ((kr + i * 4 * split) ^ ((hv * 16) % 128))]
+                kpos = ((i * split + part) * 4) ^ k_mask
                 for e in cutlass.range_constexpr(4):
+                    kval = aux[t * 258 + 128 + kpos + e]
                     pred[e] = cute.math.fma(kval, Float32(carry[i, e]) * decay, pred[e])
-            for e in cutlass.range_constexpr(4):
-                partial = _sum_k(pred[e], 8)
-                if lane < 8:
-                    pred_part[((t % 2) * split + part) * tile + vc + e] = partial
-            cute.arch.sync_threads()
-            for e in cutlass.range_constexpr(4):
-                subtotal = Float32(0)
-                for j in cutlass.range_constexpr(split):
-                    subtotal += pred_part[((t % 2) * split + j) * tile + vc + e]
-                pred[e] = beta * (values[t * tile + vc + e] - subtotal)
+            # 保留原点积归约树：四个 K 分量先按 2、1 的 XOR 次序相加，再按 part 顺序求和。
+            partial = (pred[0] + pred[2]) + (pred[1] + pred[3])
+            subtotal = Float32(0)
+            for j in cutlass.range_constexpr(split):
+                subtotal += cute.arch.shuffle_sync(partial, (lane // split) * split + j)
+            delta = beta * (values[t * tile + vc] - subtotal)
             raw = cute.make_rmem_tensor(4, Float32)
             raw.fill(0.0)
             for i in cutlass.range_constexpr(32 // split):
-                kpos = (kr + i * 4 * split) ^ ((hv * 16) % 128)
-                qval, kval = aux[t * 258 + kpos], aux[t * 258 + 128 + kpos]
+                kpos = ((i * split + part) * 4) ^ k_mask
                 buf = cute.make_rmem_tensor(4, BFloat16)
                 for e in cutlass.range_constexpr(4):
-                    new = cute.math.fma(kval, pred[e], Float32(carry[i, e]) * decay)
+                    qval, kval = aux[t * 258 + kpos + e], aux[t * 258 + 128 + kpos + e]
+                    new = cute.math.fma(kval, delta, Float32(carry[i, e]) * decay)
                     buf[e] = BFloat16(new)
                     carry[i, e] = buf[e]
-                    # 本步读出用未舍入的 FP32 新状态，而不是下一步使用的 BF16 carry。
+                    # 本步读出用未舍入的 FP32 新状态；下一步从 BF16 快照继续。
                     raw[e] = cute.math.fma(qval, new, raw[e])
-                cute.autovec_copy(buf, cute.make_tensor(target + cute.assume(kpos * 128, divby=128), (4,)))
-            for e in cutlass.range_constexpr(4):
-                partial = _sum_k(raw[e], 8)
-                if lane < 8:
-                    raw_part[(t * split + part) * tile + vc + e] = partial
+                cute.autovec_copy(buf, cute.make_tensor(target + cute.assume(kpos, divby=4), (4,)))
+            raw_part[(t * tile + vc) * split + part] = (raw[0] + raw[2]) + (raw[1] + raw[3])
         # raw 不反馈递归，一次 barrier 后可并行收尾所有有效位置。
         cute.arch.sync_threads()
         for idx in range(tid, n * tile, tile * split):
             tpos, col = idx // tile, idx % tile
             total = Float32(0)
             for j in cutlass.range_constexpr(split):
-                total += raw_part[(tpos * split + j) * tile + col]
+                total += raw_part[idx * split + j]
             cute.make_tensor(out + (lo + tpos) * 4096 + hv * 128 + v0, (tile,))[col] = BFloat16(total)
 
 
