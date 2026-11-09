@@ -145,7 +145,7 @@ class LLM:
             self.model_runner.release_sequence_states([seq.seq_id])
 
     def step(self):
-        """调度并执行一个批次，然后提交模型结果。"""
+        """调度并执行一个批次，然后提交模型结果；前向或结算抛错时先中止整批再重新抛出。"""
         seqs, is_prefill = self.scheduler.schedule()
         dead_seq_ids = self.scheduler.drain_dead_seq_ids()
         if dead_seq_ids:
@@ -159,20 +159,21 @@ class LLM:
         prefill_tokens = (
             sum(seq.num_scheduled_tokens for seq in seqs) - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
         )
-        if self.scheduler.speculative:
-            try:
+        try:
+            if self.scheduler.speculative:
                 accepted, drafts = self.model_runner.run_speculative(seqs)
                 accepted, prepared = self.scheduler.prepare_speculative_postprocess(seqs, accepted)
                 self.model_runner.save_speculative_checkpoints(seqs)
                 self.scheduler.postprocess_speculative(seqs, accepted, drafts, prepared)
-            except BaseException:
-                # 前向可能已经覆写活动槽，无法重试本批；结算到一半时也须释放已结束行的槽。
-                self.scheduler.abort_speculative_batch(seqs)
-                self.model_runner.release_sequence_states(self.scheduler.drain_dead_seq_ids())
-                raise
-        else:
-            token_ids = self.model_runner.run(seqs, is_prefill)
-            self.scheduler.postprocess(seqs, token_ids, is_prefill)
+            else:
+                token_ids = self.model_runner.run(seqs, is_prefill)
+                self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        except BaseException:
+            # GDN 前向原地推进活动槽，而 num_cached_tokens 尚未提交，重试会把同一批 token
+            # 再叠加一次；结算到一半时也须释放已结束行的槽。
+            self.scheduler.abort_batch(seqs)
+            self.model_runner.release_sequence_states(self.scheduler.drain_dead_seq_ids())
+            raise
         finished_seq_ids = self.scheduler.drain_dead_seq_ids()
         if finished_seq_ids:
             self.model_runner.release_sequence_states(finished_seq_ids)
@@ -215,6 +216,8 @@ class LLM:
         Raises:
             ValueError: 参数列表长度不匹配，或批内某条请求不满足准入条件。
             RuntimeError: 引擎尚有工作，请先通过 step 消费已有请求的输出。
+
+        生成途中任何异常（含 KeyboardInterrupt）都会先取消本批剩余请求，引擎恢复空闲后再抛出。
         """
         if isinstance(sampling_params, list):
             if len(sampling_params) != len(prompts):
@@ -230,8 +233,20 @@ class LLM:
         self.scheduler.add_batch(seqs)
         outputs = {seq.seq_id: [] for seq in seqs}
         del seqs
+        try:
+            self._run_generate_loop(outputs, len(prompts), use_tqdm)
+        except BaseException:
+            # 调用方拿不到 seq_id，引擎又要求空闲才能再 generate；中断或失败时由这里取消本批
+            # 剩余请求，已结束的 id 在 abort 中返回 False。
+            for seq_id in outputs:
+                self.abort_request(seq_id)
+            raise
+        return [{"text": self.tokenizer.decode(tokens), "token_ids": tokens} for tokens in outputs.values()]
+
+    def _run_generate_loop(self, outputs: dict[int, list[int]], total: int, use_tqdm: bool) -> None:
+        """驱动 step 直到引擎空闲，把增量 token 累积到 ``outputs``。"""
         with tqdm(
-            total=len(prompts),
+            total=total,
             desc="Generating",
             dynamic_ncols=True,
             disable=not use_tqdm,
@@ -257,4 +272,3 @@ class LLM:
                     outputs[seq_id].extend(delta)
                     if finish is not None:
                         pbar.update(1)
-        return [{"text": self.tokenizer.decode(tokens), "token_ids": tokens} for tokens in outputs.values()]

@@ -1233,8 +1233,8 @@ class Scheduler:
             normalized.append(accepted)
         return normalized, prepared
 
-    def abort_speculative_batch(self, seqs: list[Sequence]) -> None:
-        """终止失败投机步的全部请求。abort 按所有权释放 KV 和待发布快照，保留在途恢复租约。"""
+    def abort_batch(self, seqs: list[Sequence]) -> None:
+        """终止失败步的全部请求。abort 按所有权释放 KV 和待发布快照，保留在途恢复租约。"""
         for seq in seqs:
             self.abort(seq.seq_id)
 
