@@ -198,7 +198,7 @@ class Fp8GemmKernel:
         K = cute.size(mA, mode=[1])
         tiles_n = cute.ceil_div(N, cfg.bn)
 
-        if tile_m * cfg.bm < M and tile_n * cfg.bn < N:
+        if tile_m * cfg.bm < M and tile_n < tiles_n:
             coord = (tile_m, tile_n, None)
             # 阶段 1：CTA 视图。通用版本把 K 余数放到第一个 k-tile：整体左移 residue，越界列由坐标判定跳过。
             gA = cute.local_tile(mA, tiler, coord, proj=(1, None, 1))  # (BM, BK, k_tiles)

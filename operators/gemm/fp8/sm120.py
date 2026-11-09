@@ -177,7 +177,7 @@ class Fp8GemmKernel:
         tiles_n = cute.ceil_div(N, cfg.bn)
 
         # 光栅化补出的越界 CTA 整体退出；判定对全 CTA 一致，后面的 CTA 级同步不受影响。
-        if tile_m * cfg.bm < M and tile_n * cfg.bn < N:
+        if tile_m * cfg.bm < M and tile_n < tiles_n:
             if warp_idx == self.mma_warps:
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_a)
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_b)

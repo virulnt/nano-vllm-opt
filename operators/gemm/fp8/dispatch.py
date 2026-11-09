@@ -41,6 +41,8 @@ _TILES = {
     "m16n256": (16, 256, 64, 5, 1, 8),
     "m32n256": (32, 256, 64, 4, 2, 4),
     "m64n256w8": (64, 256, 64, 4, 2, 4),
+    # 4 warp、smem 42 KB：每个 SM 可驻留两个 CTA，一个的 epilogue 与另一个的主循环重叠。
+    "m96n128k64w4": (96, 128, 64, 3, 1, 4),
 }
 TILE_IDS = tuple(_TILES)
 
@@ -58,6 +60,7 @@ _RTX4070S_M80_PLAN = {
 # 对应 CUTLASS 的 GemmIdentityThreadblockSwizzle<1>：blockIdx.x 走 M、blockIdx.y 走 N。
 # vllm_n4k_streamk 在 CUTLASS 里只改变 CTA 遍历顺序（不切 K），这里用 M 方向分组光栅化近似。
 _RASTER = {"vllm_n4k_streamk": 8}
+_MAX_GRID_YZ = 65535
 
 _STREAMK_RASTER_MIN_M = 4096
 # RTX 5090 表外大 M：按 wave 数 * BM * BN * 成本系数选 tile。
@@ -73,10 +76,10 @@ _RTX5090_WAVE_COST = (
 _RTX5090_PLAN: dict[tuple[int, int], tuple[tuple[int, str, int], ...]] = {
     (64, 4096): ((48, "m16w4", 8), (56, "m16w4", 6), (88, "m16w4", 8), (96, "m16w4", 6), (160, "m16w4", 8), (208, "m16w4", 6), (256, "m16w4", 8), (416, "m16w4", 6), (432, "m16w4", 4), (448, "m16w4", 6), (512, "m32w8", 8), (1344, "m32w8", 4), (1536, "m32w8", 2), (1800, "m64n64w8", 4), (2016, "m64n64", 4), (2047, "m64n64w8", 2), (2048, "m64n64w8", 4)),
     (1024, 4096): ((12, "m16w4", 6), (16, "m16w4", 4), (24, "m16w4_p4", 6), (32, "m16w4", 4), (48, "m16w4", 2), (64, "m32w8", 4), (160, "m32w8", 2), (320, "m64n64w8", 2), (640, "m64n64w8", 1), (672, "m32w8", 1), (864, "m96n128w8", 2), (1344, "m64n128w8", 1), (2016, "m96n128w8", 1), (2048, "vllm_big", 1)),
-    (4096, 4096): ((2, "m16w4", 1), (4, "m32w8", 1), (32, "m16n128w8", 1), (48, "m16n128", 1), (64, "m32n128", 2), (96, "m32n128w8", 1), (104, "m64n64w8", 1), (128, "m64n128w8", 2), (192, "m96n128w8", 2), (320, "m64n128w8", 1), (480, "m96n128w8", 1), (640, "vllm_big", 1), (832, "m64n64w8", 1), (960, "m96n128w8", 1), (1088, "m64n64w8", 1), (1280, "vllm_big", 1), (1344, "m64n256", 1), (1440, "m96n128w8", 1), (1472, "m64n64w8", 1), (1664, "widew8", 1), (1920, "vllm_big", 1), (1984, "m64n256", 1), (2016, "m96n128w8", 1), (2048, "m64n128w8", 1)),
-    (4096, 12288): ((1, "m16n128", 2), (2, "m16n128w8", 2), (4, "m16n128", 2), (8, "m32", 2), (16, "m16w4", 2), (32, "m32", 2), (64, "m64n64w8", 2), (80, "m96n128w8", 3), (128, "m64n128w8", 2), (192, "m96n128w8", 2), (320, "m64n128w8", 1), (480, "m96n128w8", 1), (640, "vllm_big", 1), (672, "m96n128w8", 2), (736, "m64n64w8", 1), (768, "widew8", 2), (800, "m64n64w8", 1), (832, "m64n128w8", 2), (960, "m96n128w8", 1), (1056, "m64n64w8", 1), (1280, "vllm_big", 1), (1344, "m64n256", 1), (1440, "m96n128w8", 1), (1472, "m64n128w8", 2), (1664, "m64n128w8", 1), (1728, "m96n128w8", 2), (1920, "vllm_big", 1), (1984, "m64n256", 1), (2016, "m96n128w8", 1), (2048, "m64n128w8", 1)),
+    (4096, 4096): ((2, "m16w4", 1), (4, "m32w8", 1), (32, "m16n128w8", 1), (48, "m16n128", 1), (64, "m32n128", 2), (96, "m32n128w8", 1), (128, "m64n64w8", 1), (192, "m96n128w8", 2), (320, "m64n128w8", 1), (480, "m96n128w8", 1), (640, "vllm_big", 1), (832, "m64n64w8", 1), (960, "m96n128w8", 1), (1088, "m64n64w8", 1), (1280, "vllm_big", 1), (1344, "m64n256", 1), (1440, "m96n128w8", 1), (1472, "m64n64w8", 1), (1664, "widew8", 1), (1920, "vllm_big", 1), (1984, "m64n256", 1), (2016, "m96n128w8", 1), (2048, "m64n128w8", 1)),
+    (4096, 12288): ((1, "m16n128", 2), (2, "m16n128w8", 2), (4, "m16n128", 2), (8, "m32", 2), (16, "m16w4", 2), (32, "m32", 2), (64, "m64n64w8", 2), (80, "m96n128w8", 3), (128, "m64n64w8", 1), (192, "m96n128w8", 2), (320, "m64n128w8", 1), (480, "m96n128w8", 1), (640, "vllm_big", 1), (672, "m96n128w8", 2), (736, "m64n64w8", 1), (768, "widew8", 2), (800, "m64n64w8", 1), (832, "m64n128w8", 2), (960, "m96n128w8", 1), (1056, "m64n64w8", 1), (1280, "vllm_big", 1), (1344, "m64n256", 1), (1440, "m96n128w8", 1), (1472, "m64n128w8", 2), (1664, "m64n128w8", 1), (1728, "m96n128w8", 2), (1920, "vllm_big", 1), (1984, "m64n256", 1), (2016, "m96n128w8", 1), (2048, "m64n128w8", 1)),
     (8192, 4096): ((2, "m16w4", 1), (4, "m16n128w8", 1), (16, "m16w4", 1), (24, "m32", 1), (32, "m32w8", 1), (56, "m32n128w8", 1), (64, "m64n64w8", 1), (128, "m64n128w8", 1), (192, "m96n128w8", 1), (256, "vllm_big", 1), (320, "m64n256", 1), (384, "m64n64w8", 1), (480, "m96n128w8", 1), (512, "m64n64w8", 1), (640, "vllm_big", 1), (672, "m96n128w8", 1), (704, "m64n64w8", 1), (832, "m64n128w8", 1), (896, "vllm_big", 1), (960, "m64n256", 1), (1152, "m64n128w8", 1), (1248, "m96n128w8", 1), (1280, "vllm_big", 1), (1344, "m64n256", 1), (1440, "m96n128w8", 1), (1472, "m64n128w8", 1), (1664, "vllm_big", 1), (1728, "m96n128w8", 1), (1856, "m64n128w8", 1), (1920, "vllm_big", 1), (1984, "m64n256", 1), (2016, "m96n128w8", 1), (2048, "m64n128w8", 1)),
-    (12288, 4096): ((16, "m16n128w8", 1), (24, "m32n256", 1), (28, "m32n128w8", 1), (32, "m32n256", 1), (64, "m64n128k64w8", 1), (96, "m96n128w8", 1), (128, "m64n64w8", 1), (192, "m64n256", 1), (256, "m64n64w8", 1), (288, "m96n128w8", 1), (320, "m64n128w8", 1), (384, "vllm_big", 1), (448, "m64n256", 1), (480, "m96n128w8", 1), (511, "m64n128w8", 1), (512, "m64n128k64w8", 1), (640, "vllm_big", 1), (672, "m96n128w8", 1), (768, "m64n128w8", 1), (896, "vllm_big", 1), (960, "m96n128w8", 1), (1024, "vllm_big", 1), (1088, "m64n256", 1), (1152, "m96n128w8", 1), (1216, "m64n128w8", 1), (1280, "vllm_big", 1), (1344, "m64n256", 1), (1408, "widew8", 1), (1440, "m96n128w8", 1), (1472, "m64n128w8", 1), (1536, "vllm_big", 1), (1632, "m96n128w8", 1), (1664, "widew8", 1), (1792, "vllm_big", 1), (1824, "m96n128w8", 1), (1920, "m64n128w8", 1), (1984, "m64n256", 1), (2048, "m96n128w8", 1)),
+    (12288, 4096): ((16, "m16n128w8", 1), (24, "m32n256", 1), (28, "m32n128w8", 1), (32, "m32n256", 1), (64, "m64n128k64w8", 1), (96, "m96n128w8", 1), (128, "m64n64w8", 1), (192, "m64n256", 1), (256, "m64n64w8", 1), (288, "m96n128w8", 1), (320, "m64n128w8", 1), (384, "vllm_big", 1), (448, "m64n256", 1), (480, "m96n128w8", 1), (511, "m64n128w8", 1), (512, "m64n128k64w8", 1), (640, "vllm_big", 1), (672, "m96n128w8", 1), (768, "m64n128w8", 1), (896, "vllm_big", 1), (960, "m96n128w8", 1), (1024, "vllm_big", 1), (1088, "m64n256", 1), (1152, "m96n128w8", 1), (1216, "m64n128w8", 1), (1280, "vllm_big", 1), (1344, "m64n256", 1), (1408, "widew8", 1), (1440, "m96n128w8", 1), (1472, "m64n128w8", 1), (1536, "vllm_big", 1), (1632, "m96n128w8", 1), (1664, "widew8", 1), (1792, "vllm_big", 1), (1824, "m96n128w8", 1), (1920, "m64n128w8", 1), (1984, "m64n256", 1), (2048, "m96n128k64w4", 1)),
     (24576, 4096): ((16, "m16n256", 1), (32, "m32n256", 1), (64, "m64n256w8", 1), (80, "m32n128w8", 1), (96, "m32n128", 1), (128, "m64n64w8", 1), (192, "m64n256", 1), (256, "m64n128w8", 1), (320, "m64n256", 1), (384, "widew8", 1), (448, "m64n256", 1), (480, "m96n128w8", 1), (512, "vllm_big", 1), (576, "m96n128w8", 1), (640, "vllm_big", 1), (672, "m96n128w8", 1), (704, "m64n128w8", 1), (896, "vllm_big", 1), (1024, "m64n128w8", 1), (1056, "m96n128w8", 1), (1088, "m64n256", 1), (1152, "m96n128w8", 1), (1216, "m64n256", 1), (1248, "m96n128w8", 1), (1280, "vllm_big", 1), (1792, "m64n256", 1), (1824, "m96n128w8", 1), (1920, "vllm_big", 1), (1984, "m64n256", 1), (2016, "m96n128w8", 1), (2048, "vllm_big", 1)),
 }
 
@@ -213,7 +216,7 @@ def _compile(tile: str, out_dtype: torch.dtype, even: bool, version: str, splits
         from cutlass import cute
         from cutlass.cute.runtime import make_ptr
     except ImportError as exc:
-        raise RuntimeError("CuTe FP8 GEMM requires the optional dependency nvidia-cutlass-dsl==4.6.1") from exc
+        raise RuntimeError("CuTe FP8 GEMM requires the nvidia-cutlass-dsl dependency pinned in pyproject.toml") from exc
     implementation = import_module(f".{version}", __package__)
     cfg = TileConfig(*_TILES[tile])
     dsl_out = cutlass.BFloat16 if out_dtype == torch.bfloat16 else cutlass.Float16
@@ -242,6 +245,11 @@ def _cu_stream(handle: int):
     import cuda.bindings.driver as cuda
 
     return cuda.CUstream(handle)
+
+
+def _launch_raster(tile: str, tiles_n: int) -> int:
+    # 超宽投影把更多 N 方向的 tile 放入 grid.x，保留原分档在常规形状上的遍历顺序。
+    return max(_RASTER.get(tile, 1), -(-tiles_n // _MAX_GRID_YZ))
 
 
 def _auto_splits(m: int, n: int, k: int, tile: str, arch: tuple[int, int], name: str) -> int:
@@ -277,6 +285,8 @@ def _plan(m: int, n: int, k: int, tile: str | None, version: str, splits: int | 
     splits = min(splits or 1, k_tiles)
     k_per = -(-k_tiles // splits)
     splits = -(-k_tiles // k_per)  # 保证每个 split 非空
+    if splits > _MAX_GRID_YZ:
+        raise ValueError(f"split-K 段数 {splits} 超过 CUDA grid.z 上限 {_MAX_GRID_YZ}")
     if splits > 1 and -(-m // bm) * -(-n // bn) > _SPLIT_COUNTERS:
         raise ValueError(f"split-K 只支持至多 {_SPLIT_COUNTERS} 个输出 tile")
     return tile, even, splits, k_per, bn
@@ -380,12 +390,13 @@ def fp8_gemm(
             raise RuntimeError("warm up this CuTe GEMM tile/dtype outside CUDA graph capture before calling it")
         with torch.cuda.device(index):
             compiled = _COMPILED[key] = _compile(tile, out_dtype, even, version, splits)
-    raster = _RASTER.get(tile, 1)
+    tiles_n = -(-n // bn)
+    raster = _launch_raster(tile, tiles_n)
     # 调用方在 index 设备上的当前 stream（含 graph capture stream）；raw 接口省掉构造 Stream 对象。
     stream = torch._C._cuda_getCurrentRawStream(index)
     if splits > 1:
         # 每个 split 的 FP32 部分和；列补齐到 BN 的倍数，行只写有效行，所以不需要清零。
-        ws = torch.empty((splits, m, -(-n // bn) * bn), dtype=torch.float32, device=a.device)
+        ws = torch.empty((splits, m, tiles_n * bn), dtype=torch.float32, device=a.device)
         cnt = _counters(a.device)
     else:
         ws = cnt = out  # 不切 K 的 kernel 不访问这两个指针，只需满足对齐的合法地址

@@ -4,7 +4,7 @@ from functools import cache, lru_cache
 
 import torch
 
-from .dispatch import _RASTER, _TILES, _check_inputs, _counters, _device_info, _plan
+from .dispatch import _TILES, _check_inputs, _counters, _device_info, _launch_raster, _plan
 from .dispatch import _compile as _compile_gemm
 
 
@@ -105,7 +105,7 @@ def fp8_gemm_argmax(
     args = (
         a.data_ptr(), b.data_ptr(), a_scale.data_ptr(), b_scale.data_ptr(), pairs.data_ptr(),
         ws.data_ptr(), cnt.data_ptr(), rows, n, k, a.stride(0), b.stride(0),
-        _RASTER.get(tile, 1), k_per, stream, valid_n,
+        _launch_raster(tile, tiles_n), k_per, stream, valid_n,
     )
     if version == "sm80":
         output = torch.empty(rows, device=device, dtype=torch.int64)
