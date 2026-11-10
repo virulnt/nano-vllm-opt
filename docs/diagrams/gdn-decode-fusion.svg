@@ -3,7 +3,7 @@
 <rect width="100%" height="100%" fill="white"/>
 <text x="48.00" y="40.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">GDN DECODE  /  Qwen3.5-9B · RTX 5090</text>
 <text x="48.00" y="88.86" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="31" fill="#26364a" text-anchor="start">GDN 解码：输入投影、状态更新与输出融合</text>
-<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">已有状态的单 token decode · W8A8 融合路径。输入、输出投影仍是 GEMM，不计入 CUDA core。</text>
+<text x="48.00" y="121.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#69798b" text-anchor="start">已有状态的单 token decode · W8A8 路径。输入、输出投影是 FP8 GEMM，不属于右侧三个 CuTe kernel。</text>
 <polyline points="48.00,143.00 1146.00,143.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <polyline points="387.00,161.00 387.00,617.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <text x="68.00" y="191.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">网络层  /  Decoder</text>
@@ -23,7 +23,7 @@
 <polyline points="283.00,379.00 283.00,401.00 249.00,401.00 249.00,424.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
 <polyline points="245.00,415.00 249.00,424.00 253.00,415.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="76.00" y="429.00" width="260.00" height="57.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="206.00" y="463.79" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">融合 CUDA core</text>
+<text x="206.00" y="463.79" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">CuTe 卷积 · 递归 · 输出核</text>
 <polyline points="206.00,486.00 206.00,531.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round"/>
 <polyline points="202.00,522.00 206.00,531.00 210.00,522.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="217.00" y="512.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#b77836" text-anchor="start">Aq, sA</text>
@@ -34,21 +34,21 @@
 <text x="206.00" y="626.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="middle">回到 decoder 残差分支</text>
 <polyline points="337.00,457.00 380.00,457.00 380.00,305.00 418.00,305.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="6 5"/>
 <polyline points="409.00,309.00 418.00,305.00 409.00,301.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="420.00" y="191.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">算子  /  CUDA decode core</text>
-<text x="420.00" y="221.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#26364a" text-anchor="start">单个请求 · 按 value head 并行</text>
+<text x="420.00" y="191.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">算子  /  CuTe decode · 3 个 kernel</text>
+<text x="420.00" y="221.14" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="19" fill="#26364a" text-anchor="start">按请求 × value head × V tile 并行</text>
 <rect x="423.00" y="272.00" width="166.00" height="66.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="506.00" y="299.88" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">Q / K / V</text>
+<text x="506.00" y="299.88" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">① Q / K / V</text>
 <text x="506.00" y="321.96" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="16" fill="#8062aa" text-anchor="middle">因果卷积 + SiLU</text>
 <polyline points="590.00,305.00 622.00,305.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
 <polyline points="613.00,309.00 622.00,305.00 613.00,301.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="626.00" y="272.00" width="208.00" height="66.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="730.00" y="299.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">Q/K 归一化</text>
-<text x="730.00" y="323.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">FP32 递归更新</text>
+<text x="730.00" y="299.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">② Q/K 归一化</text>
+<text x="730.00" y="323.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">FP32 递归 + readout</text>
 <polyline points="835.00,305.00 882.00,305.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
 <polyline points="873.00,309.00 882.00,305.00 873.00,301.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="886.00" y="272.00" width="226.00" height="66.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
-<text x="999.00" y="299.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">readout</text>
-<text x="999.00" y="323.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">门控 RMSNorm</text>
+<text x="999.00" y="299.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">③ 门控 RMSNorm</text>
+<text x="999.00" y="323.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">+ FP8 量化（B ≤ 4）</text>
 <text x="730.00" y="243.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="middle">b, a → 写入与衰减</text>
 <polyline points="728.00,247.00 728.00,269.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round"/>
 <polyline points="724.00,260.00 728.00,269.00 732.00,260.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
@@ -57,7 +57,7 @@
 <polyline points="994.00,260.00 998.00,269.00 1002.00,260.00" fill="none" stroke="#4566a9" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="597.00" y="419.00" width="267.00" height="75.00" rx="10" fill="#f2edf8" stroke="#8062aa" stroke-width="1.5"/>
 <text x="730.50" y="451.06" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">活动状态池 · slot[b]</text>
-<text x="730.50" y="474.52" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">BF16 recurrent state</text>
+<text x="730.50" y="474.52" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#8062aa" text-anchor="middle">BF16 递归态 [V, K]</text>
 <polyline points="652.00,418.00 652.00,342.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round"/>
 <polyline points="656.00,351.00 652.00,342.00 648.00,351.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="806.00,340.00 806.00,415.00" fill="none" stroke="#8062aa" stroke-width="1.8" stroke-linejoin="round"/>
@@ -67,11 +67,11 @@
 <polyline points="999.00,339.00 999.00,411.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round"/>
 <polyline points="995.00,402.00 999.00,411.00 1003.00,402.00" fill="none" stroke="#b77836" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="888.00" y="418.00" width="224.00" height="76.00" rx="10" fill="#fcf3e6" stroke="#b77836" stroke-width="1.5"/>
-<text x="1000.00" y="450.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">跨 head 汇总 absmax</text>
+<text x="1000.00" y="450.56" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">32 个 head 汇总 absmax</text>
 <text x="1000.00" y="474.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#b77836" text-anchor="middle">输出 FP8 Aq 与 sA</text>
 <text x="425.00" y="559.02" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#26364a" text-anchor="start">状态沿时间保留，激活沿网络层流动。</text>
-<text x="425.00" y="598.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">一个 CTA 更新一个 value head；最后完成的 CTA 汇总 token scale。</text>
-<text x="425.00" y="619.60" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">不启用 out_proj 量化融合时，core 输出 BF16 激活。</text>
+<text x="425.00" y="598.90" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">卷积核原地推进 conv history；递归核按 value head 与 V tile 分 CTA，FP32 更新后舍回 BF16。</text>
+<text x="425.00" y="619.60" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="15" fill="#69798b" text-anchor="start">输出核每个 token 一个 CTA、每个 warp 一个 head；B &gt; 4 时先做独立 gated RMSNorm 再量化。</text>
 <polyline points="48.00,642.00 1146.00,642.00" fill="none" stroke="#dce3ec" stroke-width="1" stroke-linejoin="round"/>
 <rect x="48.00" y="665.00" width="12.00" height="12.00" fill="#4566a9" stroke="#4566a9" stroke-width="1"/>
 <text x="68.00" y="675.84" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="14" fill="#69798b" text-anchor="start">token / 层间数据流</text>

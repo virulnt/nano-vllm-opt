@@ -261,7 +261,7 @@
 <text x="862.00" y="1851.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">供给 = 空闲块 + 在途换出落地后归还的块</text>
 <text x="862.00" y="1873.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">本步：供给 ≥ 各 running 本步需求</text>
 <text x="862.00" y="1895.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#26364a" text-anchor="start">下一步：供给 + 本步结束请求归还的块 ≥ 至下一步的需求（每请求再写 1 行）</text>
-<text x="862.00" y="1917.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="start">两步都盖得住才停；否则 running 队尾 → preempt_hybrid_swap(proactive=True)，直到只剩 1 条</text>
+<text x="862.00" y="1917.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#4566a9" text-anchor="start">两步都盖得住才停；否则队尾 → preempt_hybrid_swap(proactive=True)，直到只剩 1 条；刚换回的队尾只查本步</text>
 <text x="846.00" y="1953.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">两步供给分开核算：在途换出下一步才回池，本步只能靠「让位」兑现；结束请求的块只供下一步用。</text>
 <text x="846.00" y="1975.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">预检是预测：换出容量不足直接放弃，不走 overflow 重算，缺口留给反应式路径兜底。</text>
 <text x="846.00" y="1997.78" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="13" fill="#69798b" text-anchor="start">预测落空（下一步有请求 EOS）只多付一次换出往返；重算模式不预检，误判要付整段 prefill。</text>

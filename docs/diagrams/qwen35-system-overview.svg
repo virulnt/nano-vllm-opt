@@ -25,7 +25,7 @@
 <polyline points="351.00,275.00 355.00,284.00 359.00,275.00" fill="none" stroke="#287e78" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
 <polyline points="359.00,277.00 355.00,268.00 351.00,277.00" fill="none" stroke="#287e78" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="560.00" y="196.00" width="260.00" height="70.00" rx="10" fill="#edf2fc" stroke="#4566a9" stroke-width="1.5"/>
-<text x="690.00" y="220.11" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">ModelRunner.prepare</text>
+<text x="690.00" y="220.11" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="17" fill="#4566a9" text-anchor="middle">ModelRunner.prepare_*</text>
 <text x="690.00" y="241.21" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">input_ids · positions · slot_mapping</text>
 <text x="690.00" y="256.39" font-family="Noto Sans CJK SC,PingFang SC,Arial,sans-serif" font-size="11" fill="#69798b" text-anchor="middle">cu_seqlens · block_tables · state_slots</text>
 <polyline points="482.00,229.00 556.00,229.00" fill="none" stroke="#4566a9" stroke-width="1.7" stroke-linejoin="round"/>

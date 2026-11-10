@@ -1,106 +1,51 @@
 # nano-vllm-opt
 
-基于 [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm) 的 Qwen3.5 文本推理引擎。以下实验面向单张 RTX 5090 32 GB 和 Qwen3.5-9B。
+基于 [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm) 的 Qwen3.5 单卡文本推理引擎。用 CuTe 实现 W8A8 FP8 矩阵乘和 Gated DeltaNet（GDN）多 token 验证；调度器同时管理 Attention KV 与 GDN 状态，让请求能复用共享前缀，也能在显存不足时换出到 CPU 后恢复。
 
-## 实现与性能
+## 代表性实测
 
-### FP8 GEMM 与量化
+Qwen3.5-9B，单张 RTX 5090（32 GB），PyTorch 2.13.0+cu129。以下是固定实验批次的结果，不代表所有负载。
 
-| 测量项 | 对照 | 结果 |
-| --- | --- | ---: |
-| Decode tensorwise FP8 GEMM，21 个形状 | CuTe / cuBLASLt 默认算法 | 几何平均加速 1.19 倍 |
-| Prefill tensorwise FP8 GEMM，21 个形状 | CuTe / cuBLASLt 默认算法 | 几何平均加速 1.08 倍 |
-| 9B 主模型权重 | BF16 → W8A8 | 16.68 → 10.23 GiB |
-| KV 容量（FP8 KV、CuTe verify、并发上限 32） | BF16 主模型 → W8A8 主模型 | 280,944 → 653,376 token |
+| 场景 | 对照与结果 |
+| --- | --- |
+| FP8 解码 | 同一引擎、batch 8，只把 vLLM 0.32 GEMM 换成 CuTe：每个输出 token 的耗时（TPOT p50）从 **8.29 降至 7.84 ms**。 |
+| GDN 验证 | batch 1、5 个位置，比较单层耗时：vLLM 0.32 为 **19.04 µs**，CuTe 卷积配 FlashInfer 递归为 **8.58 µs**，CuTe 融合卷积与递归为 **6.31 µs**。 |
+| 共享前缀 | Mooncake 回放，GPU 只留 8 个快照槽时，加 32 GiB CPU 缓存使首 token 延迟（TTFT p50）从 **9.36 降至 6.15 s**（517 条请求，每组一次）。 |
+| 抢占恢复 | 64 条 DAPO 请求，Swap 取代重算：被抢占请求的最长中断 p90 从 **7.6 降至 4.1 s**；整批耗时从 144.7 增至 149.9 s（三轮中位数）。 |
 
-容量测量沿用实验三的无缓存配置，最大序列长度 133,120，显存比例 0.9，每块 16 个 token。[容量测量记录](docs/rtx5090-benchmark-evidence.md#fp8-gemm-与量化)
-
-### GDN MTP 验证
-
-MTP 最多提议 4 个候选。满宽时主模型一次验证 5 个位置，GDN 逐位置保存卷积和递归状态，部分接受时从接受边界继续生成。
-
-| 实现 | 单层中位耗时（B=1，5 个位置） |
-| --- | ---: |
-| CUDA 卷积 + FlashInfer 递归 + CuTe gated RMSNorm | 8.22 µs |
-| CUDA 卷积 + CuTe 递归 + CuTe gated RMSNorm | 7.94 µs |
-| CuTe 融合卷积与递归，再做 gated RMSNorm 和卷积检查点写入 | **7.27 µs** |
-
-融合路径用两次 kernel launch，省去卷积结果的中间写回。按未舍入的中位数计算，相对 FlashInfer 分步实现，单层耗时少 0.96 µs（11.7%）。计时从已投影的 QKV、门控输入到归一化输出，包含两类状态检查点，不含投影 GEMM、draft 和 token 接受。数据取三个 seed 各自 CUDA Graph replay 中位数的中位数。[复现脚本](benchmark/gdn_verify.py) · [各 seed 结果](docs/rtx5090-benchmark-evidence.md#gdn-解码与-mtp-验证)
-
-### 混合前缀缓存
-
-单张 RTX 5090，W8A8 主模型、FP8 draft head、CuTe GDN verify。五组各运行一次，回放同一段 120 s Mooncake Tool&Agent trace，到达间隔拉长 5 倍。每组完成 643 条请求。按计划到达时间排除 trace 前 24 s 后，517 条计入 TTFT。
-
-| GPU 前缀快照 | CPU 快照缓存 | 实际 KV 块 | 整轮 prefill token | TTFT p50 | TTFT p95 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 关闭 | 关闭 | 40,836 | 6,355,499 | 11.33 s | 23.87 s |
-| 73 槽 | 关闭 | 34,318 | 4,590,683 | 5.40 s | 20.20 s |
-| 73 槽 | 32 GiB | 33,674 | 4,520,075 | 5.38 s | 19.79 s |
-| 8 槽 | 关闭 | 40,164 | 5,396,971 | 7.84 s | 21.96 s |
-| 8 槽 | 32 GiB | 39,520 | 4,521,611 | 5.85 s | 20.39 s |
-
-本批单次对照中，73 槽仅 GPU 缓存相对无缓存将 TTFT p50 降低 52.4%。增加 32 GiB CPU 缓存后，73 槽 p50 从 5.40 s 降到 5.38 s（0.3%），较早一次对照中则上升。8 槽压力档加入 CPU 缓存后，p50 降低 25.3%，p95 降低 7.2%。[完整结果与历史对照](docs/rtx5090-benchmark-evidence.md#混合前缀缓存)
-
-### 抢占恢复
-
-默认按配置中固定的 4 个 DAPO prompt ID 回放，每题 16 条请求，共 64 条。四种策略固定 10,240 个 KV 块，关闭前缀缓存，使用 FP8 draft head 和 CuTe verify，并开启逐行因果注意力、提案页预留和等待换出释放页。两个 Swap 组均使用 24 GiB host 预算。
-
-| 恢复策略 | 重算 prefill token | 累计生成停顿 | 整批耗时 |
-| --- | ---: | ---: | ---: |
-| 重算 | 59,812 | 64.76 s | 144.73 s |
-| 重算＋水位 | 60,163 | 76.94 s | 146.71 s |
-| Swap | 0 | 46.97 s | 145.23 s |
-| Swap＋水位 | 0 | 57.39 s | 144.60 s |
-
-11 月 23 日 RTX 5090 单次对照中，开启水位时，Swap 消除重复 prefill，累计生成停顿减少 25.4%。停顿对四组中曾被抢占的同一批 22 条请求求和，只计相邻交付间隔超出 1 s 的部分。整批耗时另列。[测试记录](docs/rtx5090-benchmark-evidence.md#抢占恢复)
+[完整对照与测量条件](docs/rtx5090-benchmark-evidence.md) · [架构图与实现](docs/qwen35-inference-design.md)
 
 ## 快速开始
 
-环境为 Linux x86_64、Python 3.12、CUDA 12.8。在仓库根目录运行：
+在 Linux x86_64、Python 3.12 环境，从仓库根目录运行。`--model` 指向本地 W8A8 权重目录；`--kv-cache-dtype fp8` 启用 FP8 KV 缓存，默认是 BF16。
 
 ```bash
-uv sync --extra dev
+uv sync
+uv run python main.py --model "$HOME/huggingface/Qwen3.5-9B-W8A8-FP8" --kv-cache-dtype fp8 -p "介绍一下 KV Cache"
+```
+
+<details>
+<summary>只有 BF16 权重？先导出 W8A8 模型</summary>
+
+量化环境需安装 `llmcompressor`。选择 RTN 或 GPTQ，输出到新目录或空目录；`lm_head` 保持 BF16。
+
+```bash
 export BF16_MODEL="$HOME/huggingface/Qwen3.5-9B"
-export FP8_MODEL="$HOME/huggingface/Qwen3.5-9B-W8A8-FP8"
-
-# FP8 W8A8 模型 + FP8 KV
-uv run python main.py --model "$FP8_MODEL" --kv-cache-dtype fp8 -p "介绍一下 KV Cache"
-# BF16 模型 + 默认 BF16 KV
-uv run python main.py --model "$BF16_MODEL"
+bash quant/quantize_fp8.sh --model "$BF16_MODEL" --output "$HOME/huggingface/Qwen3.5-9B-W8A8-FP8"  # RTN
+python -m quant.offline --scheme w8a8_fp8 --method gptq \
+  --model "$BF16_MODEL" --output "$HOME/huggingface/Qwen3.5-9B-W8A8-GPTQ"  # GPTQ
 ```
 
-Python API 使用 `from myvllm import LLM, SamplingParams`。KV 默认 BF16，传入 `LLM(..., kvcache_dtype="fp8")` 可启用 FP8 KV。
+</details>
 
-### 离线量化
+## 复现
 
-安装 `llmcompressor`，将 W8A8 权重导出到新目录或空目录。默认使用 RTN，`lm_head` 保持 BF16。
+[混合前缀缓存边界测试](examples/test_hybrid_prefix.py)（无需 GPU）：`uv run --extra dev pytest -q examples/test_hybrid_prefix.py`。KV 命中 4 块但 GDN 快照只到第 2 块时，检查 prefill 是否计划补算第 3、4 块，不比较模型输出。
+
+在 RTX 5090 上从仓库根目录运行 GDN 单层验证微基准，无需模型权重或数据集。输出路径不能已存在。
 
 ```bash
-bash quant/quantize_fp8.sh --model "$BF16_MODEL" --output "$FP8_MODEL"
-# GPTQ
-export GPTQ_MODEL="$HOME/huggingface/Qwen3.5-9B-W8A8-GPTQ"
-python -m quant.offline --scheme w8a8_fp8 --method gptq --model "$BF16_MODEL" --output "$GPTQ_MODEL"
+uv run python -m benchmark.gdn_verify --out data/verify.json
 ```
 
-## 性能配置与复现
-
-回放数据使用 [Mooncake Tool&Agent trace](https://github.com/kvcache-ai/Mooncake/blob/16b7ba3c7364eb8d36d04378bc7d28013bea1a1e/FAST25-release/traces/toolagent_trace.jsonl) 和 [DAPO parquet](https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k/tree/65877096c24ffa7abc4e4fa5edb95cf3413a5674)。`MTP_MODEL` 指向含 `mtp.safetensors` 的目录。
-
-```bash
-uv run python -m benchmark.fp8_gemm data/gemm
-for seed in 17 18 19; do
-  uv run python -m benchmark.gdn_verify --seed "$seed" --out "data/verify-${seed}.json"
-done
-uv run python -m benchmark.replay --model "$BF16_MODEL" --mtp-model "$MTP_MODEL" --dtype bf16 --out data/bf16.json
-uv run python -m benchmark.replay --model "$FP8_MODEL" --mtp-model "$MTP_MODEL" --dtype fp8 --out data/fp8.json
-uv run python -m benchmark.prefix_cache --model "$FP8_MODEL" --mtp-model "$MTP_MODEL" \
-  --trace data/mooncake/toolagent_trace.jsonl --out data/prefix-run
-uv run --with pyarrow python -m benchmark.preemption --model "$FP8_MODEL" --mtp-model "$MTP_MODEL" \
-  --parquet data/dapo/dapo-math-17k.parquet --out data/preemption-run
-```
-
-`benchmark.replay` 的 `--dtype` 指主模型权重格式，两组均使用 FP8 KV。每次输出主模型参数字节数、实际 KV 块数和可容纳的 token 数。前缀缓存和抢占回放各需一个新目录，默认运行全部对照。[实验配置](benchmark/qwen35-9b.json)
-
-生产路径使用 CuTe DSL 和 FlashInfer，不再构建仓库自编的 native CUDA 扩展。旧配置请删除 `gdn_decode_core_backend`、`gdn_verify_core_backend`、`gdn_prefill_conv_backend`、`gdn_prefill_gate_backend`、`qwen35_qk_norm_rope_backend` 和 `qwen35_final_rmsnorm_backend`；这些算子固定使用 CuTe。Attention 和 GDN 分块 prefill 仍由 FlashInfer 执行，CUDA Graph 开关不变。
-
-[推理实现](docs/qwen35-inference-design.md) · [RTX 5090 测试记录](docs/rtx5090-benchmark-evidence.md)
+整模 FP8 解码、Mooncake 前缀缓存和 DAPO 抢占回放见[完整复现命令与数据集](docs/rtx5090-benchmark-evidence.md#复现)。
