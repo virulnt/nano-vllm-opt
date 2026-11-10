@@ -27,7 +27,7 @@ class Request:
 
 
 def replay(engine, plan, params, timeout, *, clock=time.perf_counter, sleep=time.sleep,
-           diagnostics=None, records=None):
+           diagnostics=None, records=None, record_token_ids=False):
     """A speculative step delivers its entire burst at one timestamp, not interpolated token times."""
     # Caller owns partial records so a failed step/timeout cannot discard earlier deliveries.
     rows, active = records if records is not None else [], {}
@@ -72,6 +72,8 @@ def replay(engine, plan, params, timeout, *, clock=time.perf_counter, sleep=time
                     row['token_delivery_offsets_s'].append(now)
                     row['delivery_chunk_sizes'].append(len(tokens))
                     row['num_output_tokens'] += len(tokens)
+                    if record_token_ids:
+                        row.setdefault('output_token_ids', []).extend(tokens)
                 if finish is not None:
                     if row['num_output_tokens'] != expected:
                         length_errors.append(row['request_id'])

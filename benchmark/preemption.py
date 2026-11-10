@@ -26,10 +26,23 @@ def group_arrivals(num_groups: int, mean_s: float, seed: int) -> list[float]:
 
 ARMS = ("recompute", "recompute_watermark", "hybrid_swap", "hybrid_swap_watermark")
 STALL_THRESHOLD_S = 1.0
+# 主指标每段先扣阈值，同样长的等待被切成多段时会少报；原始断流秒数与段数随之一起报告，
+# 并给出几档阈值，供判断策略差异是否只来自切段。
+STALL_SENSITIVITY_THRESHOLDS_S = (0.5, 1.0, 2.0)
+
+
+def _stall_profile(offsets, threshold):
+    gaps = [b - a for a, b in pairwise(offsets) if b - a > threshold]
+    return {"threshold_s": threshold, "episodes": len(gaps), "wall_s": sum(gaps),
+            "excess_s": sum(g - threshold for g in gaps)}
 
 
 def observe(records, per_group, *, expected=None):
-    """停顿为相邻真实交付间隔超过 1 s 的部分之和，不等于纯抢占开销。"""
+    """停顿只看相邻真实交付间隔，不等于纯抢占开销；TTFT 另报。
+
+    ``total_stall_s`` 为超过 1 s 的部分之和，``stall_wall_s`` 为这些间隔的完整长度，
+    ``stall_episodes`` 为段数；``max_gap_s`` 是该请求最长的一次交付间隔（max ITL）。
+    """
     if type(per_group) is not int or per_group < 1:
         raise ValueError("rollouts_per_prompt 必须为正整数")
     records = sorted(records, key=lambda r: r["request_id"])
@@ -53,11 +66,16 @@ def observe(records, per_group, *, expected=None):
             raise ValueError("请求到达或完成时刻非法")
         if completed is not None and (record.get("timed_out") or not offsets):
             raise ValueError("超时或没有交付记录的请求不能标记为完成")
+        primary = _stall_profile(offsets, STALL_THRESHOLD_S)
         rows.append({"request_id": record["request_id"], "planned_arrival_s": arrival,
                      "completed_at_s": completed, "num_output_tokens": record["num_output_tokens"],
                      "num_preemptions": preemptions,
                      "ttft_s": offsets[0] - arrival if offsets else None,
-                     "total_stall_s": sum(max(b - a - STALL_THRESHOLD_S, 0.0) for a, b in pairwise(offsets))})
+                     "total_stall_s": primary["excess_s"],
+                     "stall_wall_s": primary["wall_s"],
+                     "stall_episodes": primary["episodes"],
+                     "max_gap_s": max((b - a for a, b in pairwise(offsets)), default=0.0),
+                     "stall_sensitivity": [_stall_profile(offsets, t) for t in STALL_SENSITIVITY_THRESHOLDS_S]})
     group_latencies = []
     incomplete = sum(r["completed_at_s"] is None for r in rows)
     for offset in range(0, len(rows), per_group):
@@ -66,8 +84,10 @@ def observe(records, per_group, *, expected=None):
             raise ValueError("同一题的 rollout 必须同时到达")
         if not incomplete:
             group_latencies.append(max(r["completed_at_s"] for r in group) - group[0]["planned_arrival_s"])
-    return {"stall_threshold_s": STALL_THRESHOLD_S, "per_group": per_group, "incomplete": incomplete,
-            "requests": rows, "group_latency_s": group_latencies if not incomplete else None,
+    return {"stall_threshold_s": STALL_THRESHOLD_S,
+            "stall_sensitivity_thresholds_s": list(STALL_SENSITIVITY_THRESHOLDS_S),
+            "per_group": per_group, "incomplete": incomplete, "requests": rows,
+            "group_latency_s": group_latencies if not incomplete else None,
             "group_latency_p50_s": statistics.median(group_latencies) if group_latencies else None,
             "last_completion_s": max(r["completed_at_s"] for r in rows) if not incomplete else None}
 
@@ -94,6 +114,9 @@ def compare(cells):
             raise ValueError("存在未完成请求，拒绝报告完整批次收益")
         if any(o["stall_threshold_s"] != STALL_THRESHOLD_S for o in observed.values()):
             raise ValueError("停顿阈值不一致")
+        if any(o.get("stall_sensitivity_thresholds_s") != list(STALL_SENSITIVITY_THRESHOLDS_S)
+               for o in observed.values()):
+            raise ValueError("缺少停顿段数与原始断流指标或阈值档位不一致；旧结果须先用 records 重新 observe")
         requests = {a: {r["request_id"]: r for r in o["requests"]} for a, o in observed.items()}
         ids = set(requests[ARMS[0]])
         if any(set(r) != ids for r in requests.values()):
@@ -110,8 +133,17 @@ def compare(cells):
             obs = arms[arm]["observation"]
             if arm.startswith("hybrid_swap") and obs.get("run_swap_overflow_recompute") != 0:
                 raise ValueError("swap 退回重算，不能视为纯 swap 对照")
+            affected = [requests[arm][rid] for rid in union]
             summaries[arm] = {
-                "affected_stall_sum_s": sum(requests[arm][rid]["total_stall_s"] for rid in union),
+                "affected_stall_sum_s": sum(r["total_stall_s"] for r in affected),
+                "affected_stall_wall_s": sum(r["stall_wall_s"] for r in affected),
+                "affected_stall_episodes": sum(r["stall_episodes"] for r in affected),
+                "stall_sensitivity": [
+                    {"threshold_s": t, **{k: sum(r["stall_sensitivity"][i][k] for r in affected)
+                                          for k in ("episodes", "wall_s", "excess_s")}}
+                    for i, t in enumerate(STALL_SENSITIVITY_THRESHOLDS_S)],
+                # 先取每条请求的最长单次中断，再在受影响请求间取分位；总等待相近时它反映等待是否被切碎。
+                "affected_max_gap_s": _nearest_rank_summary([r["max_gap_s"] for r in affected]),
                 "group_latency_p50_s": observed[arm]["group_latency_p50_s"],
                 "last_completion_s": observed[arm]["last_completion_s"],
                 "group_latency_s": observed[arm]["group_latency_s"],
@@ -123,15 +155,36 @@ def compare(cells):
                                           "run_prefill_tokens", "run_empty_steps", "run_empty_step_time_s",
                                           "run_batch_size_histogram", "run_swap_out_bytes", "run_swap_in_bytes")},
             }
-        baseline = summaries["recompute_watermark"]["affected_stall_sum_s"]
-        optimized = summaries["hybrid_swap_watermark"]["affected_stall_sum_s"]
         comparisons.append({"scenario": scenario, "seed": seed, "affected_ids": union,
                             "affected_requests": len(union), "arms": summaries,
-                            "stall_reduction": (baseline - optimized) / baseline if baseline else None})
-    reductions = [r["stall_reduction"] for r in comparisons]
-    return {"stall_threshold_s": STALL_THRESHOLD_S, "comparisons": comparisons,
-            "median_stall_reduction": (statistics.median(reductions)
-                                       if all(x is not None for x in reductions) else None)}
+                            "stall_reduction": _reduction(summaries, "affected_stall_sum_s"),
+                            "stall_wall_reduction": _reduction(summaries, "affected_stall_wall_s")})
+    return {"stall_threshold_s": STALL_THRESHOLD_S,
+            "stall_sensitivity_thresholds_s": list(STALL_SENSITIVITY_THRESHOLDS_S),
+            "comparisons": comparisons,
+            "median_stall_reduction": _median([r["stall_reduction"] for r in comparisons]),
+            "median_stall_wall_reduction": _median([r["stall_wall_reduction"] for r in comparisons])}
+
+
+def _reduction(summaries, key):
+    """Swap + 水位相对重算 + 水位的降幅；基线为 0 时无定义。"""
+    baseline = summaries["recompute_watermark"][key]
+    return (baseline - summaries["hybrid_swap_watermark"][key]) / baseline if baseline else None
+
+
+def _nearest_rank_summary(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+
+    def rank(q):
+        return ordered[max(math.ceil(q * len(ordered)) - 1, 0)]
+
+    return {"p50": rank(0.5), "p90": rank(0.9), "max": ordered[-1]}
+
+
+def _median(values):
+    return statistics.median(values) if all(x is not None for x in values) else None
 
 
 def load_prompts(parquet, model, cfg):
