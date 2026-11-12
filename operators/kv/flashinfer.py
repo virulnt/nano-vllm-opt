@@ -89,13 +89,15 @@ def _page_indices(block_tables, counts: np.ndarray, staging: _GatherIndexStaging
         return block_tables.view(-1).index_select(0, index)
     if len(block_tables) != len(counts):
         raise ValueError("FlashInfer block table 行数与 key_lengths 不一致")
-    parts = []
+    values = []
     for table, count in zip(block_tables, counts.tolist(), strict=True):
-        part = np.asarray(table[:count], dtype=np.int32)
-        if part.size != count or (count and part.min() < 0):
+        if count < 0 or len(table) < count:
             raise ValueError("FlashInfer block table 不能覆盖可见 KV，或包含负页号")
-        parts.append(part)
-    return torch.from_numpy(np.concatenate(parts) if parts else np.empty(0, dtype=np.int32))
+        values.extend(table[:count])
+    indices = np.asarray(values, dtype=np.int32)
+    if indices.size and indices.min() < 0:
+        raise ValueError("FlashInfer block table 不能覆盖可见 KV，或包含负页号")
+    return torch.from_numpy(indices)
 
 
 # 4B 几何下 fa2 prefill / decode 的规划在 256 行、8192 token 内实测不超过 16 KiB；1 MiB 留足余量。
@@ -210,7 +212,7 @@ class FlashInferRuntime:
     def _prepare(self, query_lengths, key_lengths, block_tables, *, decode, graph_batch, plan_key):
         mode = "decode" if decode else "ragged" if block_tables is None else "paged"
         wrapper, uploaded = self._wrapper(mode, graph_batch, plan_key, sum(query_lengths))
-        cu_q = _host_int32([0, *accumulate(query_lengths)])
+        cu_q = None if decode else _host_int32([0, *accumulate(query_lengths)])
         common = {"q_data_type": self.dtype, "kv_data_type": self.kv_dtype, "sm_scale": self.head_dim**-0.5}
         token_head_scales = self.kv_dtype == torch.float8_e4m3fn and mode != "ragged"
         if mode == "ragged":
@@ -220,7 +222,13 @@ class FlashInferRuntime:
         else:
             lengths = np.asarray(key_lengths, dtype=np.int64)
             counts = -(-lengths // self.block_size)
-            args = (_host_int32(np.concatenate(([0], np.cumsum(counts)))), _page_indices(block_tables, counts, self._gather_staging),
+            indices = _page_indices(block_tables, counts, self._gather_staging)
+            if decode:
+                common["seq_lens"] = torch.from_numpy(lengths.astype(np.int32))
+                if graph_batch is not None and indices.device.type == "cpu":
+                    # FlashInfer 的 graph wrapper 对 host indices 使用同步拷贝。
+                    indices = indices.pin_memory().to(self.workspace.device, non_blocking=True)
+            args = (_host_int32(np.concatenate(([0], np.cumsum(counts)))), indices,
                     _host_int32(np.where(lengths > 0, (lengths - 1) % self.block_size + 1, 0)),
                     self.num_heads, self.num_kv_heads, self.head_dim, self.block_size)
             common["use_token_head_sf"] = token_head_scales

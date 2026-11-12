@@ -324,14 +324,24 @@ class Scheduler:
                     self.stats.swap_release_waits += 1
                     kept.append(self.running.popleft())
                     break
-                victim = self.running[-1]
+                victim_index = -1
+                victim = self.running[victim_index]
+                # 无水位时刚换回的请求仍在队尾；若相邻请求能独立释放所需页，
+                # 让它先交付一次，避免把同一份未推进的快照立刻换出。
+                if (self.preemption_recovery == "hybrid_swap" and not self.preemption_watermark
+                        and len(self.running) > 1 and victim.swap_generation
+                        and victim.num_tokens == victim.num_tokens_at_preemption):
+                    other = self.running[-2]
+                    if (other.num_tokens != other.num_tokens_at_preemption
+                            and self.block_manager.swap_release_estimate(other) >= demand):
+                        victim_index, victim = -2, other
                 try:
                     self.preempt(victim)
                 except Exception:
                     # 失败的 victim 与当前行仍在队内；此前已成功换出的行归传输队列。
                     self.running.extendleft(reversed(kept))
                     raise
-                self.running.pop()
+                del self.running[victim_index]
                 if victim is seq:
                     break
             else:

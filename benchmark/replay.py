@@ -181,6 +181,17 @@ def run(module, args, make_plan, summarize, compare):
         for k in range(2, 17):
             engine.generate([[9, 9, 9, k] for _ in range(k)],
                             [SamplingParams(temperature=0, max_tokens=3, ignore_eos=True) for _ in range(k)], use_tqdm=False)
+        warmup_batches = 16
+        if module == 'preemption':
+            # 三个输出 token 无法覆盖 k=4 的满宽验证。按实际到达批次预热，
+            # 避免首次调用耗时改变后续请求到达时的 KV 压力。
+            for size in (cfg['per_group'], engine.config.max_num_seqs):
+                batch = plan[:size]
+                started = time.perf_counter()
+                engine.generate([r.prompt for r in batch], [params(min(64, r.length)) for r in batch], use_tqdm=False)
+                torch.cuda.synchronize()
+                print(f"Preemption warmup B={len(batch)}: {time.perf_counter() - started:.3f} s", flush=True)
+                warmup_batches += 1
         torch.cuda.synchronize()
         engine.scheduler.block_manager.reset_prefix_cache()
         stats = engine.scheduler.stats
@@ -205,7 +216,7 @@ def run(module, args, make_plan, summarize, compare):
         write_result_document(path, result, config=config, dataset_fingerprint=digest)
         raise
     write_result_document(path, result, config=config, artifact_path=artifact(args.model),
-                          dataset_fingerprint=digest, warmup=16, repeats=1)
+                          dataset_fingerprint=digest, warmup=warmup_batches, repeats=1)
 
 
 def parser(module):

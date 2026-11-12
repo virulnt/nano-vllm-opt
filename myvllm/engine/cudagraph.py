@@ -422,9 +422,14 @@ class SpecVerifyGraphs:
         返回的 Context 视图在下一次 ``replay`` 之前有效，供 MTP 首遍复用同一份 attention metadata。
         """
         batch, tokens = len(seqs), seqs[0].num_scheduled_tokens
-        input_ids, positions, slot_mapping, cu_k, block_rows, state_slots, out_slots = [], [], [], [0], [], [], []
+        input_ids, positions, slot_mapping, cu_k, state_slots, out_slots = [], [], [], [0], [], []
+        # 每次 replay 独占 pinned 源，异步 H2D 完成前不复用。零填充不经 Python 整数列表。
+        host_tables = torch.empty(
+            (batch, self.max_blocks), dtype=torch.int32, device="cpu", pin_memory=self.block_tables.is_cuda
+        )
+        table_rows = host_tables.numpy()
         key_lengths = []
-        for seq in seqs:
+        for index, seq in enumerate(seqs):
             start = seq.num_cached_tokens
             input_ids.extend(seq.token_ids[start : start + tokens])
             positions.extend(range(start, start + tokens))
@@ -434,7 +439,9 @@ class SpecVerifyGraphs:
             )
             cu_k.append(cu_k[-1] + start + tokens)
             key_lengths.append(start + tokens)
-            block_rows.append(seq.block_table + [0] * (self.max_blocks - len(seq.block_table)))
+            count = len(seq.block_table)
+            table_rows[index, :count] = seq.block_table
+            table_rows[index, count:] = 0
             state_slots.append(state_pool.slot_for(seq.seq_id))
             out_slots.append(state_pool.verify_slots(seq.seq_id)[:tokens])
         rows = batch * tokens
@@ -442,7 +449,7 @@ class SpecVerifyGraphs:
         self.positions[:rows].copy_(_pinned(positions, torch.int64), non_blocking=True)
         self.slot_mapping[:rows].copy_(_pinned(slot_mapping, torch.int32), non_blocking=True)
         self.cu_seqlens_k[: batch + 1].copy_(_pinned(cu_k, torch.int32), non_blocking=True)
-        self.block_tables[:batch].copy_(_pinned(block_rows, torch.int32), non_blocking=True)
+        self.block_tables[:batch].copy_(host_tables, non_blocking=True)
         self.state_slots[:batch].copy_(_pinned(state_slots, torch.int64), non_blocking=True)
         self.out_slots[:rows].view(batch, tokens).copy_(_pinned(out_slots, torch.int64), non_blocking=True)
         # 页表 H2D 与规划里的 device 索引展开排在同一 stream，后者读到的是本批页表。

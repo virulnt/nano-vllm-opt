@@ -154,7 +154,8 @@ class LLM:
             self.model_runner.release_sequence_states(dead_seq_ids)
         if not seqs:
             return [], 0, 0
-        befores = [seq.num_completion_tokens - len(seq.draft_tokens) for seq in seqs]
+        # 暂存的 draft 尚未交付；结算后从已提交边界切片，避免每步复制整段生成历史。
+        committed_lengths = [seq.num_tokens - len(seq.draft_tokens) for seq in seqs]
         decode_tokens = sum(1 for seq in seqs if not seq.is_prefill)
         prefill_tokens = (
             sum(seq.num_scheduled_tokens for seq in seqs) - sum(len(seq.draft_tokens) for seq in seqs) - decode_tokens
@@ -178,8 +179,8 @@ class LLM:
         if finished_seq_ids:
             self.model_runner.release_sequence_states(finished_seq_ids)
         outputs = []
-        for seq, before in zip(seqs, befores):
-            delta = seq.completion_token_ids[before:]
+        for seq, committed in zip(seqs, committed_lengths):
+            delta = seq.token_ids[committed:]
             finish = _finish_reason(seq, self.eos) if seq.is_finished else None
             if delta or finish:
                 outputs.append((seq.seq_id, delta, finish))
