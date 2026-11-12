@@ -38,8 +38,7 @@ class RotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1).unsqueeze_(1)
         self.register_buffer("cos_sin_cache", cache, persistent=False)
 
-    @torch.compile
-    def forward(
+    def forward_eager(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
@@ -52,6 +51,8 @@ class RotaryEmbedding(nn.Module):
         query = torch.cat((apply_rotary_emb(query_rot, cos, sin), query_pass), dim=-1)
         key = torch.cat((apply_rotary_emb(key_rot, cos, sin), key_pass), dim=-1)
         return query, key
+
+    forward = torch.compile(forward_eager)
 
 
 @cache

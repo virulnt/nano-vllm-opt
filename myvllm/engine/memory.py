@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -265,12 +265,16 @@ def _allocate_kv_and_swap(
     return RuntimeResources(payload, state_pool, checkpoints, offload, swap)
 
 
-def allocate_runtime_resources(config, model, device, *, extra_kv_modules: tuple = ()) -> RuntimeResources:
+def allocate_runtime_resources(config, model, device, *, extra_kv_modules: tuple = (),
+                               warmup_transient_bytes: int = 0) -> RuntimeResources:
     """在 warmup 后分配 GDN，再按剩余显存分配 KV/swap。
 
     MTP 等额外模块共用 KV block table，按主模型后的层号绑定。
     """
     before_gdn = sample_memory_profile()
+    if warmup_transient_bytes:
+        # 规划器用 peak - current 预留前向空间，保留分阶段采样得到的较大值。
+        before_gdn = replace(before_gdn, peak=max(before_gdn.peak, before_gdn.current + warmup_transient_bytes))
     gdn_plan = plan_gdn_memory(config, before_gdn)
     state_resources = _allocate_hybrid_state_resources(gdn_plan, config, model, device)
     after_gdn = sample_memory_profile()

@@ -23,6 +23,23 @@ class GDNExportMetadata:
 
 
 @dataclass(frozen=True, slots=True)
+class GenericGDNExports:
+    # 递归切段由 Python 驱动，只有卷积检查点的 gather/scatter 需要 device 索引。
+    export_slot: tuple[int, ...]
+    slots: torch.Tensor
+    conv_rows: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class GenericBatchMetadata:
+    """当前批（或 attention 分组）的 host 视图，避免 eager 层从 CUDA 回读元数据。"""
+
+    cu_q: tuple[int, ...]
+    key_lengths: tuple[int, ...]
+    state_slots: tuple[int, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class GDNVerifyMetadata:
     """MTP 验证步的 GDN 视图：批首 ``num_rows`` 行是各验证序列的 1+k 个位置，其余是 prefill 行。
 
@@ -53,6 +70,7 @@ class PrefillGroup:
     block_tables: torch.Tensor | None
     context_lens: torch.Tensor | None = None
     attention_plan: object | None = None
+    generic_batch: GenericBatchMetadata | None = None
 
 
 @dataclass(slots=True)
@@ -79,8 +97,9 @@ class Context:
     # GDN 状态映射与前向中途导出点。
     query_lengths: tuple[int, ...] | None = None
     state_slots: torch.Tensor | None = None
-    gdn_exports: GDNExportMetadata | None = None
+    gdn_exports: GDNExportMetadata | GenericGDNExports | None = None
     gdn_verify: GDNVerifyMetadata | None = None
+    generic_batch: GenericBatchMetadata | None = None
 
 
 _CONTEXT = Context()
@@ -106,6 +125,7 @@ def set_context(
     gdn_exports=None,
     gdn_verify=None,
     attention_plan=None,
+    generic_batch=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -124,6 +144,7 @@ def set_context(
         gdn_exports=gdn_exports,
         gdn_verify=gdn_verify,
         attention_plan=attention_plan,
+        generic_batch=generic_batch,
     )
 
 

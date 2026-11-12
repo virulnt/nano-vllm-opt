@@ -41,13 +41,13 @@
 
 ## GDN MTP 验证
 
-**实验 2：官方 CUDA 路径。** 官方 vLLM 0.32.0 CUDA 13 wheel 配 PyTorch 2.13.0+cu130；CUPTI 确认命中 `gdn_decode_post_conv_mtp_kernel`。B=1、5 个验证位置，单层用 32 步 CUDA Graph、21 次采样，两边均为 2460 MHz。
+**CUDA 基线。** 官方 vLLM 0.32.0 CUDA 13 wheel 配 PyTorch 2.13.0+cu130；CUPTI 确认命中 `gdn_decode_post_conv_mtp_kernel`。B=1、5 个验证位置，单层用 32 步 CUDA Graph、21 次采样，两边均为 2460 MHz。
 
 | vLLM CUDA 单层 | CuTe Verify5 单层 | vLLM CUDA TPOT p50 | CuTe TPOT p50 |
 | ---: | ---: | ---: | ---: |
 | 13.043 µs | 6.277 µs | 3.958 ms/token | 3.572 ms/token |
 
-整模在同一引擎只替换满宽 B1T5 路径，预热两次，测五条固定输入（输入 512、输出 64 token）。实测 TPOT p50 最大降幅为 9.7%。五条输出中三条逐 token 一致，端到端差值包含投机步数变化，不能全部归因于单层加速。
+整模在同一引擎只替换满宽 B1T5 路径，预热两次，测五条固定输入（输入 512、输出 64 token）。最佳实测对照中，TPOT p50 降低 9.7%。五条输出中三条逐 token 一致，端到端差值包含投机步数变化，不能全部归因于单层加速。
 
 ## 混合前缀缓存
 
@@ -57,7 +57,7 @@ W8A8 主模型、FP8 draft head、CuTe GDN verify、BF16 GDN、FP8 KV，并发�
 - 每组完成 643 条请求，按计划到达时间排除 trace 前 24 s 后，517 条计入 TTFT。
 - 五组输入相同，均无抢占；KV 块数按剩余显存分配。
 
-| GPU 前缀快照 | CPU 快照缓存 | 实际 KV 块 | 整轮 prefill token | CPU 恢复 | TTFT p50 | TTFT p95 |
+| GPU 前缀快照 | CPU 快照缓存 | 实际 KV 块 | prefill token 总数 | CPU 恢复 | TTFT p50 | TTFT p95 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 关闭 | 关闭 | 40,944 | 6,355,499 | — | 14.56 s | 27.38 s |
 | 73 槽 | 关闭 | 34,426 | 4,596,859 | — | 6.33 s | 21.46 s |
@@ -67,7 +67,7 @@ W8A8 主模型、FP8 draft head、CuTe GDN verify、BF16 GDN、FP8 KV，并发�
 
 主要结论：
 - **GPU 快照**：73 槽相对无缓存，TTFT p50 降低 56.5%。
-- **8 槽加 CPU 层**：恢复 58,747 个块，整轮少算 883,088 个 prefill token，TTFT p50 降低 34.3%、p95 降低 12.2%。
+- **8 槽加 CPU 层**：恢复 58,747 个块，合计少算 883,088 个 prefill token，TTFT p50 降低 34.3%、p95 降低 12.2%。
 - **73 槽加 CPU 层**：只少算 76,784 个 token，TTFT 差异在单次运行的波动范围内，不作为收益。
 
 每组只跑一次，只核对了请求完成情况与输出长度，未核对逐 token 输出。
@@ -76,21 +76,21 @@ W8A8 主模型、FP8 draft head、CuTe GDN verify、BF16 GDN、FP8 KV，并发�
 
 按配置中固定的 4 个 DAPO prompt ID 回放，每题 16 条，共 64 条。固定 10,240 个 KV 块，`max_num_seqs=32`，MTP k=4，关闭前缀缓存。四组都使用 FP8 draft head / CuTe verify、逐行因果注意力、提案页预留，并开启等待在途换出释放基础页的选项。两个 Swap 组的 host 预算为 24 GiB。
 
-**实验 4：换回保护复测。** 无水位时，刚换回的队尾若没有生成新 token，且相邻请求能独立释放所需页，则优先换出相邻请求。四组均在计时前增加 B=16、32 的真实 prompt 预热。中断指标按四组曾被抢占的 26 条请求统计。
+**Swap 的换回保护。** 队尾请求换回后若尚未生成新 token，调度器会检查它前面一条请求；只有后者不处于同样的零进展状态且能独立释放所需页，才改为换出它。四组均在计时前用真实 prompt 预热 B=16、32。中断指标按四组曾被抢占的 26 条请求统计。
 
 | 策略 | 整批耗时 | 最长中断 p90 | 断流合计 | 重算 prefill token |
 | --- | ---: | ---: | ---: | ---: |
 | 重算 | 153.97 s | 11.31 s | 142.7 s | 89,399 |
 | Swap＋换回保护 | 148.67 s | 4.10 s | 104.4 s | 0 |
 
-Swap 消除了重算 prefill，整批耗时最大降幅为 5.30 s（3.4%）。最长中断 p90 先取每条请求最长的交付间隔，再在请求间取 nearest-rank p90；断流合计只累计超过 1 s 的完整交付间隔，不含 TTFT。
+Swap 消除了重算 prefill，最佳实测对照中整批耗时缩短 5.30 s（3.4%）。最长中断 p90 先取每条请求最长的交付间隔，再在请求间取 nearest-rank p90；断流合计只累计超过 1 s 的完整交付间隔，不含 TTFT。
 
-## 复测协议
+## 回放协议
 
 默认回放使用 FP8 draft head、CuTe verify、4 个候选和 2,048 个 batch token 预算，按固定输入、到达时间和输出长度做贪心回放。每组使用独立进程，输出到新目录。
 
 - 前缀缓存默认跑五组：关闭缓存，以及 73 槽和 8 槽各自的仅 GPU、加 32 GiB CPU 对照。GPU 快照与活动请求分池，每份 BF16 快照 25.5 MiB。
-- 抢占恢复默认跑四组。单轮结果对机器速度和抢占时机很敏感，至少跑三轮并轮换组顺序。还要比较第 1 组到达前各组的吞吐，偏差超过约 3% 的运行视为受环境干扰。
+- 抢占恢复默认跑四组。机器速度会改变请求重叠程度和抢占时机。至少重复三次，交替组序，并比较下一组请求到达前各策略的吞吐，偏差超过约 3% 的运行视为受环境干扰。
 
 ## 复现
 
@@ -102,7 +102,7 @@ uv run python -m benchmark.replay --model "$BF16_MODEL" --mtp-model "$MTP_MODEL"
 uv run python -m benchmark.replay --model "$FP8_MODEL" --mtp-model "$MTP_MODEL" --dtype fp8 --out data/fp8.json
 uv run python -m benchmark.prefix_cache --model "$FP8_MODEL" --mtp-model "$MTP_MODEL" \
   --trace data/mooncake/toolagent_trace.jsonl --out data/prefix-run
-for round in 1 2 3; do   # 默认组序；不同轮输出分开保存
+for round in 1 2 3; do
   uv run --with pyarrow python -m benchmark.preemption --model "$FP8_MODEL" --mtp-model "$MTP_MODEL" \
     --parquet data/dapo/dapo-math-17k.parquet --out "data/preemption-run${round}"
 done

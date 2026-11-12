@@ -26,6 +26,9 @@ class Attention(nn.Module):
     由 worker 在 warmup 后按层绑定。
     """
 
+    generic = False
+    use_flashinfer = True
+
     def __init__(
         self,
         num_heads,
@@ -47,7 +50,11 @@ class Attention(nn.Module):
         groups = _validated_prefill_groups(context, q.size(0)) if context.is_prefill else None
         # 先写全批再按组读取；首次 warmup 还没有缓存，fresh prefill 直接读本步 K/V。
         if storage.k_cache.numel() and storage.v_cache.numel():
-            if storage.k_cache.dtype == torch.float8_e4m3fn:
+            if self.generic:
+                from myvllm.generic import write_kv
+
+                write_kv(storage, context.slot_mapping, k, v, unpadded=True)
+            elif storage.k_cache.dtype == torch.float8_e4m3fn:
                 _require_fp8_storage(storage)
                 store_fp8(k, v, context.slot_mapping, storage.k_cache, storage.v_cache,
                           storage.k_scale_cache, storage.v_scale_cache)
@@ -55,6 +62,10 @@ class Attention(nn.Module):
                 store_fp16(k, v, context.slot_mapping, storage.k_cache, storage.v_cache)
 
         if not context.is_prefill:
+            if not self.use_flashinfer:
+                from myvllm.generic import torch_attention
+
+                return torch_attention(q, k, v, storage, context, self.scale)
             return run_paged(q, storage, context, self.scale)
         if groups is None:
             return self._prefill(q, k, v, context)
@@ -65,6 +76,10 @@ class Attention(nn.Module):
         return torch.cat(outputs, dim=0)
 
     def _prefill(self, q, k, v, metadata: Context | PrefillGroup):
+        if not self.use_flashinfer:
+            from myvllm.generic import torch_attention
+
+            return torch_attention(q, k, v, self.kv_storage, metadata, self.scale)
         if metadata.block_tables is None:
             return run_fresh(q, k, v, metadata, self.scale)
 

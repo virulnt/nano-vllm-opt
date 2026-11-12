@@ -47,6 +47,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="-p 模式的输出格式（默认 text）",
     )
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"本地模型目录，默认 {DEFAULT_MODEL}")
+    parser.add_argument("--execution-backend", choices=("auto", "generic", "rtx5090"), default="auto")
     parser.add_argument("--mode", choices=("qwen35", "llm"), default="qwen35")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-tokens", type=int, default=256)
@@ -107,6 +108,8 @@ def build_request(prompt: str | None, piped_input: str) -> str | None:
 def build_llm(path: str, args: argparse.Namespace) -> LLM:
     """按选定模式构造离线 LLM。"""
     kv_options = {"kvcache_dtype": args.kv_cache_dtype} if args.kv_cache_dtype else {}
+    if args.execution_backend != "auto":
+        kv_options["execution_backend"] = args.execution_backend
     if args.mode == "llm":
         return LLM(path, **kv_options)
 

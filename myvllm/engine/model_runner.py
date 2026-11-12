@@ -9,6 +9,8 @@ from myvllm.context import (
     Context,
     GDNExportMetadata,
     GDNVerifyMetadata,
+    GenericBatchMetadata,
+    GenericGDNExports,
     PrefillGroup,
     get_context,
     reset_context,
@@ -82,6 +84,8 @@ class ModelRunner:
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
         self.sampler = Sampler()
+        if config.execution_backend == "generic":
+            self.sampler.forward = self.sampler.forward_eager
         self.last_decode_execution: str | None = None
         self.decode_execution_counts: dict[str, int] = {"eager": 0, "graph": 0}
         self.cudagraphs = CUDAGraphManager(config, model, self.block_size)
@@ -90,7 +94,7 @@ class ModelRunner:
         from myvllm.layers.attention import Attention
 
         attention = next((module for module in model.modules() if isinstance(module, Attention)), None)
-        if attention is not None:
+        if attention is not None and attention.use_flashinfer:
             from myvllm.engine.kv.layout import kv_payload_dtype
             from operators.kv.flashinfer import FlashInferRuntime
 
@@ -136,7 +140,7 @@ class ModelRunner:
             self.decode_metadata = None
         self.sampling_metadata.close()
 
-    def warmup_model(self):
+    def warmup_model(self) -> int:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = (
@@ -152,6 +156,14 @@ class ModelRunner:
             self._startup_health_check(seqs)
         else:
             self.run(seqs, True)
+        transient_bytes = 0
+        if self.config.execution_backend == "generic":
+            from myvllm.engine.generic_warmup import warmup_generic_paged
+
+            fresh = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
+            transient_bytes = max(fresh, warmup_generic_paged(self))
+            # 模拟缓存已释放；定容阶段不能再从 allocator 读到包含它们的旧峰值。
+            torch.cuda.reset_peak_memory_stats()
         if self._draft_head is not None:
             self._draft_head.warmup(min(max_num_batched_tokens, self.config.max_num_seqs))
             from operators.gemm.bf16 import MAX_VERIFY_ROWS
@@ -163,6 +175,7 @@ class ModelRunner:
             for rows in (16, peak_rows) if peak_rows > 16 else (peak_rows,):
                 self._verify_argmax(weight.new_zeros((rows, weight.size(1))))
         torch.cuda.empty_cache()
+        return transient_bytes
 
     @torch.inference_mode()
     def _startup_health_check(self, seqs: list[Sequence]) -> None:
@@ -227,7 +240,7 @@ class ModelRunner:
 
     def _gdn_export_metadata(
         self, seqs: list[Sequence], cu_seqlens_q_host: list[int], query_lengths: list[int]
-    ) -> GDNExportMetadata | None:
+    ) -> GDNExportMetadata | GenericGDNExports | None:
         """把调度器预留好的前向中途导出点编成设备元数据；本步没有导出点时返回 None。
 
         预填充 kernel 对每条序列从本次切片起点重新按 64 分块，全局块号 = 前面各序列块数之和 + 本地块号。
@@ -238,7 +251,7 @@ class ModelRunner:
         if self.hybrid_state_checkpoints is None:
             raise RuntimeError("本步有 GDN 导出点，但本 worker 没有检查点池")
         from myvllm.engine.hybrid.prefix import GDN_CHUNK_SIZE
-        from operators.gdn.flashinfer import build_export_slot, build_flashinfer_export_plan
+        from operators.gdn.flashinfer import build_export_slot, build_flashinfer_export_plan, build_host_export_slots
 
         kernel = self.config.hf_config.linear_conv_kernel_dim
         pairs, slots, conv_rows = [], [], []
@@ -251,6 +264,8 @@ class ModelRunner:
                         f"seq {seq.seq_id} 的导出点 {tokens} 不是本步 prefill 切片 "
                         f"[{seq.num_cached_tokens}, {seq.num_cached_tokens + length}) 内部的 64 块起点"
                     )
+                if relative < kernel:
+                    raise RuntimeError("GDN 导出点早于本序列本步的完整卷积历史")
                 pairs.append((chunk_offset + relative // GDN_CHUNK_SIZE, slot))
                 slots.append(slot)
                 # relative ≥ 64 > kernel：conv state 全部来自本步输入，不涉及旧 active conv state。
@@ -259,16 +274,20 @@ class ModelRunner:
             chunk_offset += (length + GDN_CHUNK_SIZE - 1) // GDN_CHUNK_SIZE
         if not pairs:
             return None
-        device = torch.device("cuda", torch.cuda.current_device())
         fields = {
-            "export_slot": build_export_slot(chunk_offset, pairs, self.hybrid_state_checkpoints.capacity, device),
             "slots": _to_device(slots, torch.int64),
             "conv_rows": _to_device(conv_rows, torch.int64),
         }
+        if self.config.execution_backend == "generic":
+            host_map = build_host_export_slots(chunk_offset, pairs, self.hybrid_state_checkpoints.capacity)
+            return GenericGDNExports(**fields, export_slot=host_map)
+        device = torch.device("cuda", torch.cuda.current_device())
+        export_slot = build_export_slot(chunk_offset, pairs, self.hybrid_state_checkpoints.capacity, device)
         plan = build_flashinfer_export_plan(query_lengths, pairs, device)
-        return GDNFlashInferExportMetadata(**fields, flashinfer_plan=plan)
+        return GDNFlashInferExportMetadata(**fields, export_slot=export_slot, flashinfer_plan=plan)
 
     def prepare_prefill(self, seqs: list[Sequence]):
+        generic = self.config.execution_backend == "generic"
         input_ids = []
         positions = []
         cu_seqlens_q_host = [0]
@@ -350,6 +369,8 @@ class ModelRunner:
                         max_seqlen_k=max(key_lengths[run_start:run_end]),
                         block_tables=(None if run_fresh else block_tables[run_start:run_end].contiguous()),
                         context_lens=(_to_device(key_lengths[run_start:run_end], torch.int32) if run_decode else None),
+                        generic_batch=(GenericBatchMetadata(tuple(local_cu_q), tuple(key_lengths[run_start:run_end]))
+                                       if generic else None),
                         attention_plan=self._prepare_attention(
                             query_lengths[run_start:run_end], key_lengths[run_start:run_end],
                             None if run_fresh else block_table_rows[run_start:run_end],
@@ -361,7 +382,14 @@ class ModelRunner:
                 run_start = run_end
             prefill_groups = tuple(groups)
 
-        state_slots = self._hybrid_state_slots(seqs)
+        generic_batch = None
+        if generic:
+            slots = self._hybrid_state_slot_ids(seqs)
+            generic_batch = GenericBatchMetadata(tuple(cu_seqlens_q_host), tuple(key_lengths),
+                                                 None if slots is None else tuple(slots))
+            state_slots = None
+        else:
+            state_slots = self._hybrid_state_slots(seqs)
         gdn_exports = self._gdn_export_metadata(seqs, cu_seqlens_q_host, query_lengths)
         # prefill 用独立的变长 metadata；上一步 decode 的 persistent 视图到此失效。
         self._decode_view = None
@@ -375,6 +403,7 @@ class ModelRunner:
             None,
             block_tables,
             prefill_groups=prefill_groups,
+            generic_batch=generic_batch,
             query_lengths=tuple(query_lengths),
             state_slots=state_slots,
             gdn_exports=gdn_exports,
@@ -410,11 +439,17 @@ class ModelRunner:
         padded_batch = self.cudagraphs.padded_batch_for(batch) if replays_graph else batch
         view = self.decode_metadata.write(seqs, self.block_size, state_slots, padded_batch=padded_batch)
         self._decode_view = view
+        key_lengths = [seq.num_tokens for seq in seqs] + [0] * (padded_batch - batch)
+        generic_batch = None
+        if self.config.execution_backend == "generic":
+            generic_batch = GenericBatchMetadata(tuple(range(batch + 1)), tuple(key_lengths),
+                                                 None if state_slots is None else tuple(state_slots))
         set_context(
             False,
             cu_seqlens_q=view.cu_seqlens_q,
             max_seqlen_q=1,
-            max_seqlen_k=max(seq.num_tokens for seq in seqs),
+            max_seqlen_k=max(key_lengths),
+            generic_batch=generic_batch,
             slot_mapping=view.slot_mapping,
             context_lens=view.context_lens,
             block_tables=view.block_tables,
@@ -422,7 +457,7 @@ class ModelRunner:
             state_slots=view.state_slots,
             attention_plan=self._prepare_attention(
                 [1] * padded_batch,
-                [seq.num_tokens for seq in seqs] + [0] * (padded_batch - batch),
+                key_lengths,
                 # 直接读刚写入的 persistent device 页表（同一 stream 的 H2D 之后），GPU 上展开页索引，
                 # 不在 host 逐行拼接（大 batch 长上下文时是 ms 级的 Python 开销）。
                 view.block_tables,

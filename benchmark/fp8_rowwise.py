@@ -49,7 +49,7 @@ def run_case(case, cutlass_mm, *, sweep, arms_mode="all"):
 
     tile = splits = None
     if with_cute:
-        tile, _, splits, _, _ = _plan(m, n, k, None, "sm120", None, torch.cuda.current_device())
+        tile, splits, _, _ = _plan(m, n, k, None, None, torch.cuda.current_device())
         if not sweep and (tile, splits) != ("m16w4", 2):
             raise RuntimeError(f"首格生产分档已变化：{tile=}, {splits=}")
     tile_arg = None if sweep else "m16w4"
@@ -60,7 +60,7 @@ def run_case(case, cutlass_mm, *, sweep, arms_mode="all"):
         a, w = acts[i % na], weights[i % nw]
         if arm == "vllm":
             return cutlass_mm(a, w.T, sa, sw, torch.bfloat16)
-        return fp8_gemm(a, w, sa, sw, torch.bfloat16, tile=tile_arg, version="sm120", splits=split_args[arm])
+        return fp8_gemm(a, w, sa, sw, torch.bfloat16, tile=tile_arg, splits=split_args[arm])
 
     errors = {arm: [] for arm in arms}
     for i in range(reps):

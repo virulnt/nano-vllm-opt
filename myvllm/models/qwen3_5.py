@@ -1,6 +1,5 @@
 """Qwen3.5 hybrid text backbone：full attention + GDN。"""
 
-from functools import cache
 from typing import ClassVar
 
 import torch
@@ -20,11 +19,6 @@ from myvllm.layers.linear import (
 )
 from myvllm.layers.rotary_embedding import get_rope
 from operators.quant import fp8_quant_per_token
-
-
-@cache
-def _is_rtx5090(device: torch.device) -> bool:
-    return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -86,6 +80,8 @@ class Qwen3_5RMSNormGated(nn.Module):
 class Qwen3_5Attention(nn.Module):
     """Gated GQA + partial RoPE。"""
 
+    generic = False
+
     def __init__(self, config: Qwen3_5TextConfig) -> None:
         super().__init__()
         self.num_heads = config.num_attention_heads
@@ -145,12 +141,15 @@ class Qwen3_5Attention(nn.Module):
         query, gate = q_and_gate.view(-1, self.num_heads, self.head_dim * 2).chunk(2, dim=-1)
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
-        from operators.common.qk_rmsnorm_rope import qk_rmsnorm_rope
+        if self.generic:
+            query, key = self.rotary_emb.forward_eager(positions, self.q_norm(query), self.k_norm(key))
+        else:
+            from operators.common.qk_rmsnorm_rope import qk_rmsnorm_rope
 
-        query, key = qk_rmsnorm_rope(
-            query, key, self.q_norm.weight, self.k_norm.weight, self.rotary_emb.cos_sin_cache, positions,
-            self.rotary_emb.rotary_dim, self.q_norm.eps,
-        )
+            query, key = qk_rmsnorm_rope(
+                query, key, self.q_norm.weight, self.k_norm.weight, self.rotary_emb.cos_sin_cache, positions,
+                self.rotary_emb.rotary_dim, self.q_norm.eps,
+            )
         output = self.attn(query, key, value).view(-1, self.num_heads, self.head_dim)
         return self._project_output(output, gate)
 
@@ -179,6 +178,8 @@ def _gdn_projection_quantized(layer_idx: int, name: str) -> bool:
 
 class Qwen3_5GatedDeltaNet(nn.Module):
     """Qwen3.5 Gated DeltaNet。"""
+
+    generic = False
 
     def __init__(self, config: Qwen3_5TextConfig, layer_idx: int) -> None:
         super().__init__()
@@ -402,7 +403,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_qkv, z = self._split_qkvz(qkvz[:rows])
         # 只对同卡验过的完整 B1T5 桶分派，不读 device metadata；短步及其它 backend 保持原链。
         fused_conv = (rows == 5 and verify.out_slots.shape == (1, 5)
-                      and self.recurrent_state_cache.dtype == torch.bfloat16 and _is_rtx5090(projected_qkv.device))
+                      and self.recurrent_state_cache.dtype == torch.bfloat16)
         taps = self.conv1d.weight.squeeze(1)
         if not fused_conv:
             from operators.gdn.conv import causal_conv_update_packed_multi
@@ -438,6 +439,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _forward_projected(self, qkvz: torch.Tensor, ba: torch.Tensor) -> torch.Tensor:
         context = get_context()
+        if self.generic:
+            from myvllm.generic import generic_gdn
+
+            return generic_gdn(self, qkvz, ba, context)
         if context.gdn_verify is not None:
             return self._verify_forward(qkvz, ba, context.gdn_verify)
         if context.cu_seqlens_q is None:
@@ -596,6 +601,8 @@ class Qwen3_5DecoderLayer(nn.Module):
 
 
 class Qwen3_5Model(nn.Module):
+    generic = False
+
     def __init__(self, config: Qwen3_5TextConfig) -> None:
         super().__init__()
         self.embed_tokens = TokenEmbedding(config.vocab_size, config.hidden_size)
@@ -612,6 +619,8 @@ class Qwen3_5Model(nn.Module):
         residual = None
         for layer in self.layers:
             hidden_states, residual = layer(positions, hidden_states, residual)
+        if self.generic:
+            return self.norm(hidden_states, residual)[0]
         return self.norm.forward_final(hidden_states, residual)
 
 

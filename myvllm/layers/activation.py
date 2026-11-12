@@ -17,10 +17,11 @@ class SiluAndMul(nn.Module):
         # 捕获构造时的配置，避免后续全局重置影响已有层。
         self.quantized = fp8_enabled()
 
-    @torch.compile
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_eager(self, x: torch.Tensor) -> torch.Tensor:
         x, y = x.chunk(2, -1)
         return F.silu(x) * y
+
+    forward = torch.compile(forward_eager)
 
     def forward_quantized(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """SiluAndMul 直接产生 A8，避免写回 FP 中间激活。"""

@@ -20,11 +20,10 @@ from cutlass import cute, pipeline, utils
 
 from operators.common.argmax import INVALID_INDEX, argmax_take_other, warp_argmax
 
-from .dispatch import fp8_gemm_sm120 as fp8_gemm
 from .tiles import MMA_SHAPE as _MMA_SHAPE
 from .tiles import TileConfig
 
-__all__ = ["Fp8GemmKernel", "TileConfig", "fp8_gemm"]
+__all__ = ["Fp8GemmKernel", "TileConfig"]
 
 # mbarrier 段 + scale 段 + split 计数 + 对齐余量，计入 smem 上限检查。
 _SMEM_EXTRA = 1024
@@ -40,14 +39,13 @@ def smem_bytes(cfg: TileConfig, out_bytes: int = 2) -> int:
 class Fp8GemmKernel:
     """``out[M,N] = (a[M,K] @ b[N,K]^T) * a_scale[M,None] * b_scale[None,N]``，sm_120 TMA 版本。
 
-    入口参数与 sm80 相同（裸指针 + 运行时整数）。对齐假设由 Torch 入口校验：a/b 首地址与行距 16 B 对齐、
+    入口接收裸指针和运行时整数。对齐假设由 Torch 入口校验：a/b 首地址与行距 16 B 对齐、
     K 是 16 的倍数、N 是 8 的倍数、out 行主序连续；这些也正是 TMA 描述符对全局地址与步长的要求。
 
-    ``splits > 1`` 的 workspace / 计数器契约与 sm80 完全相同（见 sm80.Fp8GemmKernel）。
+    ``splits > 1`` 时各 CTA 写 FP32 部分和，最后到达的 CTA 归约并复位计数器。
     """
 
     def __init__(self, cfg: TileConfig, out_dtype: type[cutlass.Numeric], splits: int = 1, *, argmax: bool = False):
-        # 不复用 sm80 的 cp.async 线程约束；TMA 允许不同的 tile/warp 排布。
         mma_m, mma_n, _ = _MMA_SHAPE
         if cfg.bm % (cfg.warps_m * mma_m) or cfg.bn % (cfg.warps_n * mma_n * 2):
             raise ValueError(f"{cfg}: BM/BN 必须整除 warp 排布 × MMA 形状")
@@ -101,7 +99,7 @@ class Fp8GemmKernel:
         mSB = cute.make_tensor(b_scale_ptr, cute.make_layout(n))  # (N,)，FP32
 
         tiler = (cfg.bm, cfg.bn, cfg.bk)
-        # BK=128/64 B 对应同宽 swizzle，TMA 写布局与 sm80 的 ldmatrix 读视图一致。
+        # BK=128/64 B 对应同宽 swizzle，供 ldmatrix 读取。
         sA_layout = sm90_utils.make_smem_layout_a(utils.LayoutEnum.ROW_MAJOR, tiler, cutlass.Float8E4M3FN, cfg.stages)
         sB_layout = sm90_utils.make_smem_layout_b(utils.LayoutEnum.ROW_MAJOR, tiler, cutlass.Float8E4M3FN, cfg.stages)
         # 输出 N-major，BN >= 64 个 16 位元素恰为 128 B swizzle 原子宽；TMA store 按 64 列拆成多条指令。
@@ -402,7 +400,7 @@ class Fp8GemmKernel:
         if cutlass.const_expr(not self.split):
             mma_sync.arrive_and_wait()
 
-        # split-K 归约，与 sm80 相同的 workspace 格式与固定 z 序求和。
+        # split-K 归约，按固定 z 序累加 workspace 中的部分和。
         is_last = cutlass.Boolean(True)
         tile_id = tile_m * tiles_n + tile_n
         cW = cute.local_tile(
@@ -432,7 +430,7 @@ class Fp8GemmKernel:
                 if tidx == 0:
                     cute.make_tensor(cnt_ptr + tile_id, cute.make_layout(1))[0] = cutlass.Int32(0)
 
-            # 寄存器内融合 scale，乘法顺序 (acc * a_scale) * b_scale 与 sm80 相同；片段偏移在 trace 期去重。
+            # 寄存器内融合 scale，乘法顺序 (acc * a_scale) * b_scale；片段偏移在 trace 期去重。
             tCcC = thr_mma.partition_C(cute.make_identity_tensor((cfg.bm, cfg.bn)))
             row0, col0 = tCcC[0]
             offsets = [tCcC.layout(i) for i in range(cute.size(acc))]

@@ -11,16 +11,16 @@ from itertools import accumulate
 
 import torch
 
-__all__ = ["build_export_slot", "build_flashinfer_export_plan", "chunk_gated_delta_rule_flashinfer"]
+__all__ = [
+    "build_export_slot",
+    "build_flashinfer_export_plan",
+    "build_host_export_slots",
+    "chunk_gated_delta_rule_flashinfer",
+]
 
 
-def build_export_slot(
-    num_chunks: int,
-    exports: Sequence[tuple[int, int]],
-    num_rows: int,
-    device: torch.device,
-) -> torch.Tensor:
-    """生成长度为 sum(ceil(length/64)) 的 int32 映射，未导出的块标为 -1。
+def build_host_export_slots(num_chunks: int, exports: Sequence[tuple[int, int]], num_rows: int) -> tuple[int, ...]:
+    """生成长度为 sum(ceil(length/64)) 的 host 映射，未导出的块标为 -1。
 
     exports 中的块号和目标行号必须分别唯一，且落在 [0,num_chunks)、[0,num_rows) 内。
     """
@@ -35,6 +35,12 @@ def build_export_slot(
             raise ValueError(f"导出目标行 {row} 越界或重复（共 {num_rows} 行）")
         slot_of_chunk[chunk] = row
         rows.add(row)
+    return tuple(slot_of_chunk)
+
+
+def build_export_slot(num_chunks: int, exports: Sequence[tuple[int, int]], num_rows: int,
+                      device: torch.device) -> torch.Tensor:
+    slot_of_chunk = build_host_export_slots(num_chunks, exports, num_rows)
     # 用 pinned 缓冲支持异步 H2D，避免 pageable 拷贝阻塞 host 提交后续 kernel。
     return torch.tensor(slot_of_chunk, dtype=torch.int32, pin_memory=True).to(device, non_blocking=True)
 
@@ -90,13 +96,13 @@ def _can_update_pool_in_place(use_cp, query_lengths, heads, device):
         return True
     if use_cp is True:
         return False
-    from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import should_use_cp_host, should_use_cp_sm80_host
+    from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import should_use_cp_host
     from flashinfer.utils import get_compute_capability, get_device_name, get_device_sm_count
 
     capability = get_compute_capability(device)
     parallel_work = len(query_lengths) * heads
-    if capability[0] == 8:
-        return not should_use_cp_sm80_host(longest, parallel_work, capability)
+    if capability != (12, 0):
+        return False
     return not should_use_cp_host(
         parallel_work, get_device_sm_count(device), get_device_name(device), device_capability=capability
     )

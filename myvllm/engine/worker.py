@@ -47,9 +47,10 @@ class GPUWorker:
             self.mtp = build_and_load_mtp(config)
             self.runner = ModelRunner(config, self.model, self.mtp)
             self.gdn_decode_frontend_layers = warmup_model_operators(self.model, config)
-            self.runner.warmup_model()
+            transient_bytes = self.runner.warmup_model()
             self.resources = allocate_runtime_resources(
-                config, self.model, self.device, extra_kv_modules=(self.mtp,) if self.mtp else ()
+                config, self.model, self.device, extra_kv_modules=(self.mtp,) if self.mtp else (),
+                warmup_transient_bytes=transient_bytes,
             )
             self.runner.bind_state_resources(self.resources.hybrid_state_pool, self.resources.hybrid_state_checkpoints)
             self.prefix_transfer = (
@@ -102,7 +103,7 @@ class GPUWorker:
                 {
                     "artifact_path": metadata.path if metadata else self.config.model,
                     "artifact_triple": artifact_triple,
-                    "producer_fusion_enabled": self.config.w8a8_producer_fusion,
+                    "producer_fusion_enabled": self.config.w8a8_producer_fusion and self.config.execution_backend == "rtx5090",
                     "producer_fusion_capability": self.model.producer_fusion_capability(),
                 },
                 ensure_ascii=False,

@@ -23,6 +23,23 @@ from myvllm.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5GatedDeltaNet
 def build_and_load_model(config):
     """在调用方已设置 CUDA default dtype/device 后构造并加载模型。"""
     model = Qwen3_5ForCausalLM(config.hf_config)
+    if config.execution_backend == "generic":
+        from myvllm.layers.activation import SiluAndMul
+        from myvllm.layers.attention import Attention
+        from myvllm.models.qwen3_5 import Qwen3_5Attention, Qwen3_5DecoderLayer, Qwen3_5Model
+
+        for module in model.modules():
+            if isinstance(module, (Linear, Qwen3_5Attention, Qwen3_5GatedDeltaNet, Qwen3_5Model, Attention)):
+                module.generic = True
+            if isinstance(module, SiluAndMul):
+                module.forward = module.forward_eager
+            if isinstance(module, Qwen3_5GatedDeltaNet):
+                module.decode_shared_quant = module.input_quant_fused = False
+                module.generic_fi_gdn = config.flashinfer_gdn
+            if isinstance(module, Qwen3_5DecoderLayer):
+                module.input_norm_fused = False
+            if isinstance(module, Attention):
+                module.use_flashinfer = config.flashinfer_attention
     load_model(model, config.model, metadata=config.quant_artifact_metadata)
     return model
 
@@ -65,8 +82,9 @@ def _check_cute_gemm_support() -> None:
         import cutlass.cute  # noqa: F401
     except ImportError as exc:
         raise RuntimeError("CuTe FP8 GEMM 需要安装 pyproject.toml 中指定的 nvidia-cutlass-dsl") from exc
-    if torch.cuda.get_device_capability() < (8, 9):
-        raise RuntimeError("CuTe FP8 GEMM 需要 sm_89+ FP8 tensor core")
+    from operators.common.device import require_rtx5090
+
+    require_rtx5090(torch.cuda.current_device())
 
 
 def _warmup_cute_gemm(model, config) -> None:
@@ -99,8 +117,8 @@ def install_quantization(config) -> None:
     set_quant_mode(config.quantization)
     # 量化模块集合以产物为准，不能由全局 dtype 推断；BF16 模型使用空集。
     set_quantized_module_names(config.quant_artifact_metadata.quantized_modules if config.quant_artifact_metadata else ())
-    set_w8a8_producer_fusion(config.w8a8_producer_fusion)
-    if config.quantization == "w8a8_fp8":
+    set_w8a8_producer_fusion(config.w8a8_producer_fusion and config.execution_backend == "rtx5090")
+    if config.quantization == "w8a8_fp8" and config.execution_backend == "rtx5090":
         _check_cute_gemm_support()
 
 
@@ -186,6 +204,8 @@ def _warmup_gdn_flashinfer(config) -> None:
 
 def warmup_model_operators(model, config) -> int:
     """在 graph capture 之前预热固定的 CuTe 与 FlashInfer 路径。"""
+    if config.execution_backend == "generic":
+        return 0  # runner 随后通过真实前向预热选中的 eager 实现。
     _warmup_cute_gemm(model, config)
     _warmup_gdn_decode_frontend(config)
     _warmup_gdn_flashinfer(config)

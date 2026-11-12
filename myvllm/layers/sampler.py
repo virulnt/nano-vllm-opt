@@ -9,8 +9,7 @@ class Sampler(nn.Module):
     presence penalty 依赖每条序列的历史 token，由 ``ModelRunner`` 在调用前处理。
     """
 
-    @torch.compile
-    def forward(
+    def forward_eager(
         self,
         logits: torch.Tensor,
         temperatures: torch.Tensor,
@@ -29,6 +28,8 @@ class Sampler(nn.Module):
             )
         )
         return torch.where(temperatures == 0, logits.argmax(dim=-1), sampled)
+
+    forward = torch.compile(forward_eager)
 
     def probs(
         self,

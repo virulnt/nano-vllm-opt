@@ -44,17 +44,15 @@ MTP 层和主模型共用页表。MTP 每页最后一行还依赖下一 token，
 
 抢占时，D2H stream 将同一 token 边界的 KV 和 GDN 状态换出到 CPU。换回使用独立 H2D stream，复用仍在 GPU 的 KV 块，只传缺失的块和请求的 GDN 状态。两个方向各有一套 staging，可以独立提交；实际传输重叠程度取决于设备和负载。
 
-![抢占恢复：请求状态机、资源释放时机、host 页池、D2H / H2D 双流与抢占水位](diagrams/hybrid-swap-recovery.svg)
+![抢占恢复：请求状态机、资源释放时机、host 页池与 D2H / H2D 双流](diagrams/hybrid-swap-recovery.svg)
 
 **源页何时释放。** 每个方向的 staging 只容纳一个 KV chunk，逐块搬运并复用。整份 KV/GDN 的 D2H 完成后才释放源块，在途源块持有引用。换回在准入时一并领取历史缺页和恢复后逻辑尾 token 所需页，H2D 只写 checkpoint 覆盖的历史页。
 
-**无水位 Swap 如何选换出请求。** 基础 decode 缺页时通常换出队尾。如果队尾请求刚换回、生成长度仍停在上次抢占处，调度器检查倒数第二条。只有当倒数第二条不处于同样的零进展状态，而且能独立释放本行所需的页时，才改为换出它。
+**如何选换出请求。** 基础 decode 缺页时通常换出队尾。如果队尾请求刚换回、生成长度仍停在上次抢占处，调度器检查倒数第二条。只有当倒数第二条不处于同样的零进展状态，而且能独立释放本行所需的页时，才改为换出它。
 
-**恢复与新请求如何争用显存。** 准入和换回按剩余生成配额估算 KV 增长，最后一个采样结果不再写入 KV。仍有 `swapped` 请求排队时暂停接纳新请求。无排队且只剩已领取目标资源的 H2D 在途时，开启水位并关闭前缀缓存可在 KV 页、增长余量和状态槽充足时接纳新请求。恢复启动前失败会回滚目标页，保留 host checkpoint 和 `num_cached_tokens` 供重试。传输已经入队时，manager 等待对应 stream 的完成事件；无法确认停止时隔离资源。
+**换回如何分配资源。** 有请求在排队换回或 H2D 在途时，调度器暂停接纳尚未分配 KV 页的新请求。发起换回前，调度器为运行中的请求保留基础 decode 所需页，并检查换回所需的 KV 页和 GDN 状态槽是否充足。恢复启动前失败会回滚目标页，保留 host checkpoint 和 `num_cached_tokens` 供重试。传输已经入队时，manager 等待对应 stream 的完成事件；无法确认停止时隔离资源。
 
-**何时提前换出。** 调度器分别核算本步和下一步的基础 decode 页。本步结束的请求可以为下一步腾出页，多个请求共同持有的页只在最后一个引用也归还时计一次。换回队尾的请求尚未生成新 token 时，只检查本步的基础页需求，给它一次继续生成的机会。本步确实缺页时仍可换出它。
-
-**MTP 如何使用剩余页。** 调度器先满足基础 decode，同时保护未入批 running 请求的基础页需求，再按尾页空间和生成配额截短 draft。开启水位时还要预留全接受时的 bonus 尾页和下一步增长余量。验证提交后释放超出逻辑长度的 draft 尾页。
+**MTP 如何使用剩余页。** 调度器先满足基础 decode，同时保护未入批 running 请求的基础页需求，再按尾页空间和生成配额截短 draft。验证提交后释放超出逻辑长度的 draft 尾页。
 
 | 可选策略（默认关闭） | 开启后的行为 |
 | --- | --- |
@@ -62,14 +60,14 @@ MTP 层和主模型共用页表。MTP 每页最后一行还依赖下一 token，
 | `mtp_causal_row_attention` | Target verify 和 MTP 首遍按每个 query 的位置确定可见 KV 长度，eager 与 Graph 共用 FlashInfer decode 规划。fresh prefill 仍读原精度 K/V。 |
 | `hybrid_swap_wait_for_decode_pages` | 若最老一笔在途 D2H 足以补齐本批基础页，每次组批至多等待一个 checkpoint，再通过原轮询路径归还源块。 |
 
-[调度与水位控制](../myvllm/engine/scheduler.py) · [换出与恢复](../myvllm/engine/hybrid/swap.py) · [抢占恢复测量](rtx5090-benchmark-evidence.md#抢占恢复)
+[请求调度](../myvllm/engine/scheduler.py) · [换出与恢复](../myvllm/engine/hybrid/swap.py) · [抢占恢复测量](rtx5090-benchmark-evidence.md#抢占恢复)
 
 <details>
 <summary>Swap 显存预算与诊断计数</summary>
 
 显存规划扣除 `2 * (chunk_blocks * kv_block_bytes + gdn_bytes) + index_bytes`。`chunk_blocks` 按整块向下取整并受最大上下文限制。Host 页与 index 行按 checkpoint lease 独占，同一 lease 等 D2H 完成后才允许 H2D。
 
-`run_scheduled_draft_tokens` 统计送入验证的候选数，`swap_decode_page_waits` 统计为基础页等待的次数，`run_admissions_during_restore` 统计恢复期间准入的新请求数。整批性能另看 `last_completion_s`，被抢占请求看最长单次中断与断流合计。
+`run_scheduled_draft_tokens` 统计送入验证的候选数，`swap_decode_page_waits` 统计为基础页等待的次数。整批性能另看 `last_completion_s`，被抢占请求看最长单次中断与断流合计。
 
 </details>
 

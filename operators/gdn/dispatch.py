@@ -1,9 +1,10 @@
 """GDN 单步 decode 与多位置 verify 的分派、编译和发射。"""
 
 import math
-from functools import cache
 
 import torch
+
+from operators.common.device import require_rtx5090
 
 __all__ = [
     "gdn_decode_core_packed",
@@ -31,7 +32,7 @@ def gdn_decode_core_packed(
 
     输入是 post-conv [Q|K|V]、投影 [b|a]，两者支持带行距的 view。pool 为连续的
     [capacity,HV=32,V=128,K=128]。调用方保证 slot 在 [0,capacity) 内且互异，pool/out
-    不与其他参数重叠。SM89 / SM120 默认 B <= 4 用 V32，否则用 V64；RTX 5090 的 B=8
+    不与其他参数重叠。SM120 默认 B <= 4 用 V32，否则用 V64；RTX 5090 的 B=8
     BF16 状态池也用 V32。其他架构保留 V128。
     按 (device, v_tile, dt_bias.dtype, pool 的 16 字节对齐) 预热后可在当前流 capture。
     """
@@ -66,16 +67,10 @@ def verify5_conv_gated(qkv, ba, z, A_log, dt_bias, pool, slots, writes, cu, hist
     return out
 
 
-@cache
-def _is_rtx5090(device):
-    return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"
-
-
-def _auto_plan(device, batch, rows, verify_width, state_dtype):
-    cap = torch.cuda.get_device_capability(device)
-    if verify_width is None and batch == 8 and state_dtype == torch.bfloat16 and cap == (12, 0) and _is_rtx5090(device):
+def _auto_plan(batch, rows, verify_width, state_dtype):
+    if verify_width is None and batch == 8 and state_dtype == torch.bfloat16:
         return 32, None
-    if verify_width is not None and cap == (12, 0) and _is_rtx5090(device):
+    if verify_width is not None:
         full = rows == 5 * batch
         if verify_width == 5:
             if batch == 1 and full:
@@ -84,9 +79,7 @@ def _auto_plan(device, batch, rows, verify_width, state_dtype):
                 return (128, (2, True)) if full else (32, (8, False))
             if batch == 16 and full:
                 return 128, (8, True)
-    if cap in {(8, 9), (12, 0)}:
-        return (32 if batch <= 4 else 64), None
-    return 128, None
+    return (32 if batch <= 4 else 64), None
 
 
 def _compile_verify(v_tile, verify5, bf16_bias, aligned_pool, fp32_pool, fused_conv):
@@ -150,12 +143,13 @@ def _run(mixed_qkv, ba, A_log, dt_bias, recurrent_state, state_slots, out, v_til
                 raise ValueError("packed input requires dense, non-overlapping rows (padding allowed)")
         elif not tensor.is_contiguous():
             raise ValueError(f"argument {i} must be contiguous")
+    require_rtx5090(device)
     if not batch:
         return out
     verify5 = None
     if v_tile is None:
         verify_width = writes.size(1) if metadata is not None else None
-        v_tile, verify5 = _auto_plan(device, batch, rows, verify_width, recurrent_state.dtype)
+        v_tile, verify5 = _auto_plan(batch, rows, verify_width, recurrent_state.dtype)
     fp32_pool = recurrent_state.dtype == torch.float32
     if fp32_pool:
         # Verify5 的 carry 固定为 BF16；FP32 池走保留完整跨步精度的 SIMT kernel。

@@ -10,6 +10,7 @@ import torch
 from transformers import AutoConfig
 
 from myvllm.config import normalize_kvcache_dtype
+from operators.common.device import require_rtx5090
 from quant.compressed_tensors import inspect_quant_artifact
 
 if TYPE_CHECKING:
@@ -23,9 +24,6 @@ HYBRID_SWAP_HOST_BYTES_AUTO = 2 * 2**30
 
 def _check_qwen35_gdn_backends(config: "Config") -> None:
     """校验 Qwen3.5 GDN 的预填充 / 解码后端；不支持的显式组合直接报错。"""
-    capability = torch.cuda.get_device_capability()
-    if capability not in {(8, 9), (12, 0)}:
-        raise ValueError(f"Qwen3.5 GDN（FlashInfer 预填充 + CuTe 解码）只支持 sm_89 / sm_120，当前 sm_{capability[0]}{capability[1]}")
     try:
         from flashinfer.gdn_prefill import chunk_gated_delta_rule as flashinfer_chunk
     except ImportError as exc:
@@ -51,8 +49,12 @@ def _resolve_gdn_checkpoints(config: "Config") -> None:
     elif config.hybrid_state_host_bytes and not prefix:
         unsupported.append("hybrid_state_host_bytes 要求 enable_prefix_cache=True")
 
+    from myvllm.engine.hybrid.prefix import GDN_CHUNK_SIZE
+
     # 自动配置降级到 step_end；显式请求 in_kernel 则报告同一组未满足的条件。
     missing = []
+    if config.hf_config.linear_conv_kernel_dim > GDN_CHUNK_SIZE:
+        missing.append(f"linear_conv_kernel_dim <= {GDN_CHUNK_SIZE}")
     if not prefix:
         missing.append("enable_prefix_cache=True")
     if config.max_num_batched_tokens < 64:
@@ -114,8 +116,7 @@ def _check_speculative(config: "Config") -> None:
             f"speculative_method='mtp' 要求 kvcache_dtype='fp8'，当前 {config.kvcache_dtype!r}"
         )
     hf = config.hf_config
-    if torch.cuda.get_device_capability(0) != (12, 0):
-        raise ValueError("MTP BF16 CuTe Target Verify 只支持 SM120")
+    require_rtx5090(0)
     if hf.dtype != torch.bfloat16:
         raise ValueError("MTP BF16 CuTe Target Verify 要求 BF16 模型")
     if not (0 < hf.vocab_size < 2**31 and hf.vocab_size % 8 == 0
@@ -129,6 +130,86 @@ def _check_speculative(config: "Config") -> None:
 
         config.mtp_draft_vocab_ids = tuple(load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size))
     config.hf_config.mtp_kv_layers = 1
+
+
+def _accepts_keywords(fn, *names):
+    from inspect import Parameter, signature
+
+    if not callable(fn):
+        return False
+    try:
+        params = signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(name in params and params[name].kind != Parameter.POSITIONAL_ONLY for name in names)
+
+
+def _compatible_fi_attention(fi):
+    for wrapper, paged, decode in (
+        ("BatchPrefillWithRaggedKVCacheWrapper", False, False),
+        ("BatchPrefillWithPagedKVCacheWrapper", True, False),
+        ("BatchDecodeWithPagedKVCacheWrapper", True, True),
+    ):
+        cls = getattr(fi, wrapper, None)
+        init = ("kv_layout", "backend") + (("use_tensor_cores",) if decode else ())
+        plan = ("q_data_type", "kv_data_type", "sm_scale") + (("seq_lens",) if decode else ("causal",))
+        if paged:
+            plan += ("use_token_head_sf",)
+        if not (_accepts_keywords(cls, *init) and _accepts_keywords(getattr(cls, "plan", None), *plan)
+                and callable(getattr(cls, "reset_workspace_buffer", None)) and callable(getattr(cls, "run", None))):
+            return False
+    return True
+
+
+def _resolve_execution_backend(config) -> None:
+    if config.execution_backend not in ("auto", "generic", "rtx5090"):
+        raise ValueError("execution_backend 必须是 auto、generic 或 rtx5090")
+    if not torch.cuda.is_available():
+        raise RuntimeError("推理引擎需要 CUDA GPU")
+    cap = torch.cuda.get_device_capability(0)
+    name = torch.cuda.get_device_name(0)
+    if config.execution_backend == "auto":
+        config.execution_backend = "rtx5090" if cap == (12, 0) and name == "NVIDIA GeForce RTX 5090" else "generic"
+    if config.execution_backend == "rtx5090":
+        require_rtx5090(0)
+        if importlib.util.find_spec("flashinfer") is None:
+            raise ImportError("RTX 5090 优化路径需要 flashinfer-python；可显式选择 generic")
+        logger.info("rtx5090 (%s): attention/GDN prefill=FlashInfer, GDN decode/FP8 GEMM=CuTe", name)
+        return
+    if config.enforce_eager is False or config.speculative_method is not None:
+        raise ValueError("generic 只支持 eager 基础推理，不支持 CUDA Graph 或 MTP")
+    config.enforce_eager = True
+    config.flashinfer_attention = config.flashinfer_gdn = False
+    hf = config.hf_config
+    if cap >= (8, 0) and hf.dtype in (torch.bfloat16, torch.float16):
+        try:
+            import flashinfer
+        except (ImportError, OSError) as exc:
+            logger.warning("FlashInfer 不可用，使用 Torch: %s", exc)
+        else:
+            # 通用路径只启用已知的 FA2 NHD 原精度组合；FP8 KV 由 Torch 按页反量化。
+            config.flashinfer_attention = (
+                hf.head_dim in (64, 128, 256) and config.kvcache_dtype == "bf16"
+                and _compatible_fi_attention(flashinfer)
+            )
+            if (cap in ((8, 9), (12, 0)) and hf.dtype == torch.bfloat16
+                    and (hf.linear_num_key_heads, hf.linear_num_value_heads, hf.linear_key_head_dim,
+                         hf.linear_value_head_dim) == (16, 32, 128, 128)):
+                try:
+                    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+                except (ImportError, OSError) as exc:
+                    logger.warning("FlashInfer GDN 不可用，使用 Torch: %s", exc)
+                else:
+                    config.flashinfer_gdn = _accepts_keywords(
+                        chunk_gated_delta_rule, "g", "beta", "output", "initial_state", "output_state",
+                        "output_final_state", "cu_seqlens", "cu_seqlens_cpu", "use_qk_l2norm_in_kernel",
+                        "use_gate_in_kernel", "A_log", "dt_bias", "beta_is_logit", "gate_domain", "use_cp", "backend",
+                    )
+    logger.warning("generic eager (%s): attention=%s, GDN prefill=%s, GDN decode/Linear=Torch", name,
+                   "FlashInfer" if config.flashinfer_attention else "Torch",
+                   "FlashInfer" if config.flashinfer_gdn else "Torch")
 
 
 def run_preflight(config: "Config") -> None:
@@ -173,8 +254,6 @@ def run_preflight(config: "Config") -> None:
             raise ValueError("W8A8 INT8（compressed-tensors int-quantized）产物已不再支持，只接受 float-quantized FP8 产物")
         config.quantization = "w8a8_fp8"
 
-    if importlib.util.find_spec("flashinfer") is None:
-        raise ImportError("FlashInfer attention 需要安装 flashinfer-python")
     if config.prefix_cache_eviction_policy not in ("legacy", "lru", "arc"):
         raise ValueError("prefix_cache_eviction_policy 必须是 'legacy'、'lru' 或 'arc'")
 
@@ -254,6 +333,7 @@ def run_preflight(config: "Config") -> None:
     if "Qwen3_5ForCausalLM" not in (architectures or ()):
         raise ValueError(f"推理引擎仅支持 Qwen3.5 text-only，实际架构为 {architectures!r}")
 
+    _resolve_execution_backend(config)
     # 先解析 auto，再执行能力矩阵校验。
     if config.enforce_eager is None:
         config.enforce_eager = False
@@ -280,14 +360,15 @@ def run_preflight(config: "Config") -> None:
             config.hybrid_swap_host_bytes,
         )
 
-    _check_qwen35_gdn_backends(config)
+    if config.execution_backend == "rtx5090":
+        _check_qwen35_gdn_backends(config)
+        _check_qwen35_cute_producers(config)
 
     config.max_model_len = min(
         config.max_model_len,
         config.hf_config.max_position_embeddings,
     )
 
-    _check_qwen35_cute_producers(config)
     _check_speculative(config)
 
     if config.preemption_recovery == "hybrid_swap" and config.hybrid_swap_max_checkpoints is None:

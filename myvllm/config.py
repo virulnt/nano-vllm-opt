@@ -37,6 +37,9 @@ class Config:
 
     # None=auto；False 使用 CUDA graph。
     enforce_eager: bool | None = None
+    execution_backend: str = "auto"
+    flashinfer_attention: bool = field(init=False, default=True)
+    flashinfer_gdn: bool = field(init=False, default=True)
     hf_config: AutoConfig = field(init=False)
     eos: int = field(init=False, default=-1)
 
@@ -69,9 +72,9 @@ class Config:
     # hybrid_swap_host_bytes 决定、lease 不会先于页耗尽；显式整数供对照与回归。
     hybrid_swap_max_checkpoints: int | None = None
     hybrid_swap_overflow: str = "recompute"
-    # 抢占水位（两种恢复方式都生效）：准入与换回默认按剩余生成配额预留至多一块增长余量（高水位），
+    # 抢占水位默认关闭。开启时，准入与换回按剩余生成配额预留至多一块增长余量（高水位），
     # hybrid_swap 下按下一步的确定需求提前一步换出（低水位）。False 只关闭水位策略，基础页与恢复尾页的保护仍生效。
-    preemption_watermark: bool = True
+    preemption_watermark: bool = False
     # 仅 hybrid_swap 换回的增长预留视野；None 保持一整块，显式 0..block_size 用于受控对照。
     # 不改变新请求准入或主动换出；0 仍预留本步欠的尾页，不保证恢复后免于再次抢占。
     hybrid_swap_restore_headroom_tokens: int | None = None

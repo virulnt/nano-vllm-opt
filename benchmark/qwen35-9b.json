@@ -25,6 +25,7 @@
     "input_cap": 131072,
     "engine": {
       "max_model_len": 133120,
+      "preemption_watermark": true,
       "enable_prefix_cache": true,
       "hybrid_state_cache_slots": 73,
       "hybrid_state_cache_interval": 512,

@@ -9,8 +9,7 @@ dependencies = [
     "torch==2.13.0+cu129; sys_platform == 'linux'",
     "torch==2.13.0; sys_platform != 'linux'",
     "transformers==5.10.1",
-    # Qwen3.5 Gated DeltaNet 预填充分块递归（含检查点导出）；解码走自研 CUDA。缺包时 preflight 显式报错，
-    # 不走 Torch fallback。0.7.3 的 SM8x / SM120 非 CP 路径与已验证的 commit 7a13d7ba 逐字节相同。
+    # 默认安装 5090 快路径依赖；通用 eager 模式不要求可导入 FlashInfer 或 CuTe。
     "flashinfer-python==0.7.3",
     "nvidia-cutlass-dsl==4.8.1",
     # CuTe DSL 4.8 将 SASS 反汇编工具改为可选，保留 Linux profiling 环境中的版本。

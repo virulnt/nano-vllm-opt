@@ -48,6 +48,8 @@ def set_w8a8_producer_fusion(enabled: bool) -> None:
 class Linear(nn.Module):
     """单卡完整线性投影，按 checkpoint 元数据使用原精度或 W8A8 FP8。"""
 
+    generic = False
+
     def __init__(
         self,
         input_size: int,
@@ -186,6 +188,11 @@ class Linear(nn.Module):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
+        if self.quantized and self.generic:
+            from myvllm.generic import w8a8_linear
+
+            y = w8a8_linear(x, self.weight, self.weight_scale)
+            return y if self.bias is None else y + self.bias
         if self.quantized:
             x_q, x_scale = fp8_quant_per_token(x)
             return self._forward_w8a8(x_q, x_scale, out_dtype=x.dtype)
