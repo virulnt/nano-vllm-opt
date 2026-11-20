@@ -97,27 +97,52 @@ def _preload_native_gemm_extension(quantization: str | None, fp8_backend: str | 
 
 
 def _warmup_cute_gemm(model, config) -> None:
-    """graph capture 与首个请求之前，按量化投影的 (N, K) 预编译 CuTe GEMM 会用到的全部组合。
+    """Precompile body GEMMs and the independent FP8 draft head before serving.
 
-    M 覆盖到 prefill token 预算与 decode / MTP 验证批行数中的较大者；超出这个范围的 M 不会出现在
-    前向里。capture 内首次编译会显式报错（见 operators.gemm.fp8.cute.kernel）。MTP draft 层是 BF16，
-    不走 FP8 GEMM，不需要预热。
+    Body GEMMs can appear in prefill/verification graphs and require a full
+    warmup. Draft remains eager: precompile the common batch sizes (<=16);
+    larger M values compile on first use rather than allocating full-vocab
+    output buffers for every configured max_num_seqs during initialization.
     """
-    if config.quantization != "w8a8_fp8" or config.w8a8_fp8_gemm_backend != "cute":
+    body_fp8 = config.quantization == "w8a8_fp8" and config.w8a8_fp8_gemm_backend == "cute"
+    draft_fp8 = config.speculative_method == "mtp" and config.draft_lm_head_dtype == "fp8"
+    if not body_fp8 and not draft_fp8:
         return
-    from myvllm.layers.linear import LinearBase
     from operators.gemm.fp8.cute import kernel as cute_gemm
 
-    shapes = {
-        tuple(module.weight.shape)
-        for module in model.modules()
-        if isinstance(module, LinearBase) and module.quantized
-    }
-    rows_per_seq = 1 + (config.num_speculative_tokens if config.speculative_method == "mtp" else 0)
-    max_m = max(config.max_num_batched_tokens, config.max_num_seqs * rows_per_seq)
-    built = cute_gemm.warmup(shapes, max_m, out_dtype=config.hf_config.dtype)
+    shapes = set()
+    built = 0
+    if body_fp8:
+        from myvllm.layers.linear import LinearBase
+
+        shapes = {
+            tuple(module.weight.shape)
+            for module in model.modules()
+            if isinstance(module, LinearBase) and module.quantized
+        }
+        rows_per_seq = 1 + (config.num_speculative_tokens if config.speculative_method == "mtp" else 0)
+        max_m = max(config.max_num_batched_tokens, config.max_num_seqs * rows_per_seq)
+        built += cute_gemm.warmup(shapes, max_m, out_dtype=config.hf_config.dtype)
+
+    draft_shape = None
+    if draft_fp8:
+        from myvllm.quant.mtp_draft_vocab import load_draft_vocab
+
+        vocab_size = (
+            len(load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size))
+            if config.mtp_draft_vocab is not None
+            else config.hf_config.vocab_size
+        )
+        draft_shape = (vocab_size, config.hf_config.hidden_size)
+        built += cute_gemm.warmup(
+            {draft_shape},
+            min(config.max_num_seqs, 16),
+            out_dtype=config.hf_config.dtype,
+        )
     print(
-        "CUTE_FP8_GEMM_WARMUP " + json.dumps({"shapes": sorted(shapes), "max_m": max_m, "compiled": built}),
+        "CUTE_FP8_GEMM_WARMUP " + json.dumps(
+            {"shapes": sorted(shapes), "draft_shape": draft_shape, "compiled": built}
+        ),
         flush=True,
     )
 
