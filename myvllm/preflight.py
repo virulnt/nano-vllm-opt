@@ -210,6 +210,10 @@ def _check_speculative(config: "Config", is_qwen35: bool) -> None:
     MTP 层与主模型共用 block table，但有自己的一层 K/V；KV 字节数、swap 页几何都经
     ``kv/layout.py`` 的 ``_kv_dims`` 读取这个层数，因此必须在 swap 几何推导之前写入。
     """
+    if config.draft_lm_head_dtype not in ("fp8", "bf16"):
+        raise ValueError(
+            f"draft_lm_head_dtype must be 'fp8' or 'bf16', got {config.draft_lm_head_dtype!r}"
+        )
     config.hf_config.mtp_kv_layers = 0
     if config.speculative_method is None:
         if config.mtp_draft_vocab is not None:
