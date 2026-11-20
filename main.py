@@ -59,6 +59,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="MTP draft 产物目录（python -m myvllm.quant.mtp_artifact 抽出的 mtp.*）；给出即开启 MTP 投机",
     )
     parser.add_argument("--spec-tokens", type=int, default=2, help="MTP 每步 draft 数 k（默认 2）")
+    parser.add_argument(
+        "--draft-head-dtype", choices=("fp8", "bf16"), default="fp8",
+        help="MTP Draft LM Head 精度（默认 fp8；bf16 为原始基线），不改变 Target LM Head",
+    )
     args = parser.parse_args(argv)
     if args.mtp is not None and args.mode != "qwen35":
         parser.error("--mtp 仅支持 --mode qwen35")
@@ -92,7 +96,12 @@ def build_llm(path: str, args: argparse.Namespace) -> LLM:
     # GPU/CPU 两层与 hybrid_swap 抢占恢复都由 Config 在 Qwen3.5 上按默认值解析；这里只定
     # KV dtype 绑定的一组与 CLI 的批大小。
     speculative = (
-        {"speculative_method": "mtp", "num_speculative_tokens": args.spec_tokens, "mtp_model": args.mtp}
+        {
+            "speculative_method": "mtp",
+            "num_speculative_tokens": args.spec_tokens,
+            "mtp_model": args.mtp,
+            "draft_lm_head_dtype": args.draft_head_dtype,
+        }
         if args.mtp is not None
         else {}
     )
