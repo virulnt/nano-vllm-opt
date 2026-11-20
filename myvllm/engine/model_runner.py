@@ -9,6 +9,7 @@ from myvllm.engine.cudagraph import CUDAGraphManager
 from myvllm.engine.decode_metadata import DecodeMetadataBuffers, DecodeMetadataView, SamplingMetadataBuffers
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.speculative import batched_rejection_verify, greedy_verify_tokens
+from myvllm.engine.draft_lm_head import DraftLMHead
 from myvllm.layers.sampler import Sampler
 from myvllm.quant.mtp_draft_vocab import load_draft_vocab
 from myvllm.utils.context import (
@@ -49,19 +50,23 @@ class ModelRunner:
     def __init__(self, config: Config, model, mtp=None) -> None:
         self.config = config
         self.model = model
-        # MTP draft 层；None 表示不投机。它与目标模型共用 embedding / lm_head 与 block table。
+        # MTP draft 层与目标模型共享 embedding / block table；Target LM Head 保持 BF16。
         self.mtp = mtp
-        # draft 子集 lm_head：(子集权重 (n, hidden)，子集 → 整词表 id (n,))。构造期就切出来，
-        # 让这份拷贝早于 KV cache 按剩余显存定容。
-        self._draft_head: tuple[torch.Tensor, torch.Tensor] | None = None
-        if mtp is not None and config.mtp_draft_vocab is not None:
+        # Draft Head 在 KV/GDN 内存定容之前创建，可使用完整或子集词表。
+        # FP8 使用独立量化副本；BF16 全词表直接复用 target weight。
+        self._draft_head: DraftLMHead | None = None
+        if mtp is not None:
             weight = model.lm_head.weight
-            ids = torch.tensor(
-                load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size),
-                dtype=torch.int64,
-                device=weight.device,
+            ids = (
+                torch.tensor(
+                    load_draft_vocab(config.mtp_draft_vocab, config.hf_config.vocab_size),
+                    dtype=torch.int64,
+                    device=weight.device,
+                )
+                if config.mtp_draft_vocab is not None
+                else None
             )
-            self._draft_head = (weight.index_select(0, ids).contiguous(), ids)
+            self._draft_head = DraftLMHead(weight, dtype=config.draft_lm_head_dtype, vocab_ids=ids)
         # 纯验证批的目标前向 graph；由 worker 在资源就绪后按需捕获。
         self.spec_graphs = None
         self.block_size = config.kvcache_block_size
@@ -550,11 +555,10 @@ class ModelRunner:
         return F.linear(hidden, self.model.lm_head.weight)
 
     def _draft_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
-        """draft 的贪心 token；配置了子集时只在子集上算 lm_head，再映射回整词表 id。"""
+        """MTP Draft greedy token；可选 FP8/BF16，与 Target Head 精度独立。"""
         if self._draft_head is None:
-            return self._lm_head(hidden).argmax(dim=-1)
-        weight, ids = self._draft_head
-        return ids[F.linear(hidden, weight).argmax(dim=-1)]
+            raise RuntimeError("MTP draft head is unavailable")
+        return self._draft_head.argmax(hidden)
 
     def _gdn_verify_metadata(self, seqs: list[Sequence]) -> GDNVerifyMetadata | None:
         """批首验证行的逐位置状态槽，以及批尾 prefill 行按行重新定基的 GDN Context。
