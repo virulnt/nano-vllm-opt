@@ -93,6 +93,28 @@ Qwen3.5 主线采用 **FP8 W8A8**：权重使用 per-channel RTN，激活使用�
 bash scripts/quantize_fp8.sh --model "$BF16_MODEL" --output "$FP8_MODEL"
 ```
 
+### MTP Draft LM Head（默认 FP8，BF16 可选）
+
+MTP 模式默认用独立的 FP8 W8A8 Draft LM Head：从原始 BF16 Head 按 output channel 量化权重，
+每个 Draft Step 的 hidden 按 token 动态量化，复用 CuTe FP8 GEMM，并执行 greedy argmax。
+**Target LM Head 不量化**，继续使用 BF16 `F.linear` 做普通 Decode / Target Verification。
+MTP Layer 本身也继续使用 BF16。FP8 Head 在 KV/GDN 显存定容之前分配；全词表模式额外常驻约 0.95 GiB 权重。
+
+```bash
+# 使用已有的 MTP BF16 产物；默认 fp8。
+uv run python main.py --model "$FP8_MODEL" --mtp "$MTP_MODEL" --spec-tokens 2 -p "介绍一下 MTP"
+# 复现旧 BF16 Draft Head 行为，比较速度与接受率。
+uv run python main.py --model "$FP8_MODEL" --mtp "$MTP_MODEL" --draft-head-dtype bf16 -p "介绍一下 MTP"
+
+# 微基准：Head（含量化/Argmax）耗时，不代表真实 MTP 收益。
+uv run python -m benchmark.draft_lm_head_bench --batch-sizes 1 8 16
+```
+
+`Config.draft_lm_head_dtype` 允许 `"fp8"`、`"bf16"`，默认 `"fp8"`，只在 MTP 启用时生效；
+可与 `mtp_draft_vocab` 的完整/子集词表模式组合。FP8 可能改变 Draft Token 和接受率，
+应以端到端 tok/s、ITL、Mean Accepted Length 为准。完整算子覆盖审计见
+[Qwen3.5-9B 算子覆盖审计](docs/operator-coverage-9b.md)。
+
 ## 性能配置与复现
 
 `benchmark/resume-9b.json` 固定权重容量、8 槽 GPU / 32 GiB CPU 的 Mooncake 前缀缓存，以及 256 条分组 rollout 的四臂对照。先准备模型目录并设置 `BF16_MODEL`、`FP8_MODEL`，再从仓库根目录执行：
