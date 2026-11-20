@@ -109,6 +109,10 @@ class Config:
     speculative_method: str | None = None
     num_speculative_tokens: int = 3
     mtp_model: str | None = None
+    # 只影响 MTP Draft LM Head；Target LM Head 始终保持原精度。
+    # fp8: per-channel E4M3 weight + per-token E4M3 activation，走 CuTe GEMM；
+    # bf16: 保持原 F.linear 路径，作为速度/接受率的对照。
+    draft_lm_head_dtype: str = "fp8"
     # draft 只在这个高频 token 子集上取 argmax（``myvllm/quant/mtp_draft_vocab.py`` 产出的 JSON）；
     # 验证仍用整词表，只影响接受率。None 表示 draft 用整词表。
     mtp_draft_vocab: str | None = None
